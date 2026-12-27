@@ -645,6 +645,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         checks,
       };
       const summary = summarizePrWatchChanges(evaluation.changes);
+      const checksPassed = evaluation.changes.some((change) => change.kind === "checks_passed");
       try {
         await deps.messageSession({
           sessionId: record.sessionId,
@@ -656,6 +657,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
               prId: pr.id,
               githubPrNumber: pr.githubPrNumber,
               mode: record.mode,
+              ...(checksPassed ? { checksPassed: true as const } : {}),
               card: {
                 ...buildPrWatchWakeCard({ ...ctx, watchId: record.id, deliveredAt }),
                 navTarget: {

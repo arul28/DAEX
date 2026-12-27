@@ -623,7 +623,13 @@ function CloudHero({
               ) : null}
             </li>
           </ul>
-          {freeModelsUsage ? <FreeModelsDayBar usage={freeModelsUsage} title={`${BRAND.NAME} Free Models`} /> : null}
+          {freeModelsUsage ? (
+            <FreeModelsDayBar
+              usage={freeModelsUsage}
+              title={`${BRAND.NAME} Free Models`}
+              hasNoBarModels={(account.freeModels?.noBarModelIds?.length ?? 0) > 0}
+            />
+          ) : null}
         </div>
       </div>
       <CloudAdsBand account={account} />

@@ -175,7 +175,10 @@ export function reasoningEffortLabel(effort: string | null, model?: ModelDescrip
  * rows apart (the route, e.g. "Anthropic (via Cursor)", and the context size).
  * The line can then be empty; the row keeps its height either way.
  */
-export function modelDetailLine(model: ModelDescriptor, options?: { omitProvider?: boolean; omitContext?: boolean }): string {
+export function modelDetailLine(
+  model: ModelDescriptor,
+  options?: { omitProvider?: boolean; omitContext?: boolean; omitFreeUsageRate?: boolean },
+): string {
   // A Copilot custom model leads with who supplies it, so it never reads as
   // Copilot's own model of the same name and a narrow row still shows it.
   const parts: string[] = model.family === "github-copilot" && model.copilotCustomSource ? [model.copilotCustomSource] : [];
@@ -186,7 +189,8 @@ export function modelDetailLine(model: ModelDescriptor, options?: { omitProvider
   // allowance, not the harness DAEX runs it on.
   const adeFree = model.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID ? adeFreeModelById(model.id) : null;
   if (adeFree) {
-    parts.push(ADE_FREE_MODEL_MAKER_LABELS[adeFree.maker], COST_LABELS[adeFree.cost]);
+    parts.push(ADE_FREE_MODEL_MAKER_LABELS[adeFree.maker]);
+    if (!options?.omitFreeUsageRate) parts.push(ADE_FREE_USAGE_RATE_LABELS[adeFree.cost]);
   } else if (options?.omitProvider) {
     if (distinctSub) parts.push(distinctSub);
   } else {
@@ -208,9 +212,25 @@ const COPILOT_CATEGORY_LABELS: Record<NonNullable<ModelDescriptor["copilotCatego
   lightweight: "Lightweight",
 };
 
-/** A model's cost in words: Copilot's own price bands, and a DAEX Free Model's use of the day's allowance. */
-const COST_LABELS: Record<NonNullable<ModelDescriptor["costTier"]> | AdeFreeModelCost, string> = {
-  very_low: "Very low cost",
+/** How fast a DAEX Free Model uses the daily limit (plain labels paired with the 3-bar gauge). */
+export const ADE_FREE_USAGE_RATE_LABELS: Record<AdeFreeModelCost, string> = {
+  very_low: "Low usage",
+  low: "Low usage",
+  medium: "Med usage",
+  high: "High usage",
+};
+
+export const ADE_FREE_USAGE_RATE_TOOLTIPS: Record<AdeFreeModelCost, string> = {
+  very_low: "Free — uses a very small share of your daily limit",
+  low: "Free — uses a small share of your daily limit",
+  medium: "Free — uses a moderate share of your daily limit",
+  high: "Free — uses a larger share of your daily limit",
+};
+
+export const ADE_FREE_USAGE_RATE_TOOLTIP = "Free — share of your daily limit used by this model";
+
+/** Copilot's own price bands in words. */
+const COST_LABELS: Record<NonNullable<ModelDescriptor["costTier"]>, string> = {
   low: "Low cost",
   medium: "Medium cost",
   high: "High cost",

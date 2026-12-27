@@ -17,6 +17,25 @@ import type { DeleteLaneResult, LaneDeleteProgress } from "./types/lanes";
 import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError, errorMessage } from "./runtimeErrors";
 import { BRAND } from "./brand";
 
+/** Decode only at the owning host, before preparing any teardown. */
+export function readDeleteLaneTarget(input: {
+  laneId?: unknown;
+  checkedLaneId?: unknown;
+  expectedBranchRef?: unknown;
+}): { laneId: string; expectedBranchRef?: string | null } {
+  const { checkedLaneId, expectedBranchRef } = input;
+  const checked = checkedLaneId !== undefined;
+  const id = checked ? checkedLaneId : input.laneId;
+  if (typeof id !== "string" || !id.trim() || (checked && input.laneId !== undefined)) {
+    throw new Error("lanes.delete requires one laneId.");
+  }
+  if (expectedBranchRef === undefined && !checked) return { laneId: id.trim() };
+  if (expectedBranchRef !== null && typeof expectedBranchRef !== "string") {
+    throw new Error("lanes.delete requires the confirmed branch.");
+  }
+  return { laneId: id.trim(), expectedBranchRef };
+}
+
 /** How often the progress is read while the delete runs there. */
 export const LANE_DELETE_FOLLOW_POLL_MS = 3_000;
 /** How long the start keeps being sent while the machine cannot be reached. */
@@ -67,9 +86,11 @@ function terminalError(progress: LaneDeleteProgress): Error {
  */
 export async function deleteLaneAndFollow(deps: LaneDeleteFollowDeps): Promise<DeleteLaneResult> {
   const now = deps.now ?? Date.now;
-  const done = (result?: Partial<Pick<DeleteLaneResult, "leftoverWorktree" | "savedWork">> | null): DeleteLaneResult => ({
+  const done = (result?: Partial<Pick<DeleteLaneResult, "leftoverWorktree" | "savedWork" | "warnings" | "keptChats">> | null): DeleteLaneResult => ({
     leftoverWorktree: result?.leftoverWorktree ?? null,
     savedWork: result?.savedWork ?? null,
+    ...(result?.warnings ? { warnings: result.warnings } : {}),
+    ...(result?.keptChats ? { keptChats: result.keptChats } : {}),
   });
 
   /** "follow" when the delete runs there; a result when it is over. */

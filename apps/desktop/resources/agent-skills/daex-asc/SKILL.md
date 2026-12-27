@@ -14,9 +14,10 @@ Apple's encryption question, an app icon) and keeps Send off until each is
 done. A "Fix it for me" click is the person's OK for that one change only:
 run the steps the plan returns, then plan ship again. When the person only
 asks what TestFlight would take, run the plan without `--ask` and answer in
-text. If `--ask` is still waiting, end your turn with "Waiting for your answer
-below." and pick nothing (see **daex-apple**). Confirm the app,
-team and destination before an upload, submission or change to tester access. Tell the person in
+text. If `--ask` is still waiting, pick nothing and do what it prints. The
+card's Send approves that upload; without a card, confirm the app, team and
+destination first. Always ask before an App Store submission or a change to
+tester access. Tell the person in
 plain words what TestFlight needs: a paid Apple Developer account, the app in
 App Store Connect, a build (usually under 30 min in cloud, then ~5–30 min for
 Apple to process), and Apple's review (~1 day) before outside testers can

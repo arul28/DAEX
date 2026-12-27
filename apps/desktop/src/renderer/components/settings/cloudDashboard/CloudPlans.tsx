@@ -431,7 +431,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
                     ? `Off. When on, free ${SPONSORED_SETTINGS_DO}`
                     : sponsoredToggle.ads
                       ? `On.${sponsoredStartsOn || toldHere ? " They start on where you are; you can turn them off here." : ""} Free ${SPONSORED_SETTINGS_DO}`
-                      : `On, but none show for you now: sponsored cards run only in Free ${BRAND.CLOUD_NAME} chats, in the countries Gravity serves.`}
+                      : `On, but none show for you now: sponsored cards run in supported countries.`}
                 </small>
                 {!sponsoredOn && sponsoredToggle.gpcOff ? (
                   <small className="adecd-addon-state">{SPONSORED_GPC_OFF}</small>

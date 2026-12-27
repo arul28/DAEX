@@ -2173,6 +2173,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The picker on a machine with nothing signed in: it opens on the Free
   /// page listing OpenCode Zen's free models. See `WorkFreeModelsPreviewHost`.
   case modelPickerFree = "model-picker-free"
+  /// Real `WorkModelPickerSheet` seeded with all 10 DAEX Free Models (3 Unlimited,
+  /// 4 metered Free, 3 Included with Plus) and the daily allowance bar.
+  case modelPickerDaexFree = "model-picker-daex-free"
   /// The Free page on a machine without OpenCode: "Get free models".
   case modelPickerFreeSetup = "model-picker-free-setup"
   /// The Free page while OpenCode downloads: "Getting free models…".
@@ -2462,6 +2465,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case turnErrorFreeModels = "turn-error-free-models"
   /// The "why" sheet of a sponsored card in a DAEX Free Models chat.
   case sponsoredWhyFreeModels = "sponsored-why-free-models"
+  /// A running DAEX Free Models chat with an immediate Send ad docked above the composer.
+  case sponsoredDockRunning = "sponsored-dock-running"
   /// Import session on a lane, and an ended shell that ran two agent sessions.
   case importSession = "import-session"
   case endedShellSessions = "ended-shell-sessions"
@@ -2906,6 +2911,8 @@ struct ADEPreviewScreenHost: View {
       WorkCopilotAutoPickerPreviewHost()
     case .modelPickerFree:
       WorkFreeModelsPickerPreviewHost(opencode: .ready)
+    case .modelPickerDaexFree:
+      WorkDaexFreeModelsPickerPreviewHost()
     case .modelPickerFreeSetup:
       WorkFreeModelsPickerPreviewHost(opencode: .missing)
     case .modelPickerFreeDownloading:
@@ -3169,7 +3176,10 @@ struct ADEPreviewScreenHost: View {
         view: WorkListPreviewData.chatFallbackChain, accent: ADEColor.accent, isFixture: true, owner: .chat("preview"), onSave: { _ in nil }
       )
     case .turnErrorFreeModels: WorkFreeModelErrorPreviewHarness()
-    case .sponsoredWhyFreeModels: WorkSponsoredWhySheet(context: .freeModels)
+    case .sponsoredWhyFreeModels:
+      WorkSponsoredWhyPreviewHost()
+    case .sponsoredDockRunning:
+      WorkSponsoredDockRunningPreviewHost()
     }
   }
 }
@@ -6518,34 +6528,226 @@ private struct CloudIphoneIdlePreviewHost: View {
   }
 }
 
-/// A free model that can't answer, as the transcript draws it: held for this
-/// connection, held without GitHub, its day over, and every one of them used up.
+/// Helper that seeds `AccountCloudStore.shared` with the full 10-model DAEX Free Models
+/// catalog (7 Free-plan including 3 Unlimited + 3 Plus upgrades) for DEBUG preview harnesses.
+@MainActor
+private func seedDaexFreeModelsPreviewAccount(leftPercent: Int = 78) -> CloudFreeModelsState {
+  let resetMs = workAdeFreeNextReset(after: Date()).timeIntervalSince1970 * 1000
+  let noBarIds = [
+    "opencode/ade-free/glm-5.3-flash",
+    "opencode/ade-free/deepseek-v4.1-flash-1214",
+    "opencode/ade-free/deepseek-v4.1-flash",
+  ]
+  let freeIds = noBarIds + [
+    "opencode/ade-free/muse-ember-1.1",
+    "opencode/ade-free/minimax-m3.1-flash",
+    "opencode/ade-free/gpt-6-luna",
+    "opencode/ade-free/claude-haiku-5-5",
+  ]
+  let upgradeIds = [
+    "opencode/ade-free/particle-1",
+    "opencode/ade-free/gpt-6.1-terra",
+    "opencode/ade-free/gpt-6.2-sol",
+  ]
+  let freeState = CloudFreeModelsState(
+    modelIds: freeIds,
+    available: true,
+    consent: "granted",
+    format: .abovePrompt,
+    test: false,
+    usage: CloudFreeModelsUsage(leftPercent: leftPercent, resetsAt: resetMs),
+    noBarModelIds: noBarIds,
+    upgradeModelIds: upgradeIds
+  )
+  let baseJSON = #"{"plan":"free","planId":"free","hours":{"includedMilli":60000,"leftMilli":45000,"state":"none"}}"#
+  if var account = try? JSONDecoder().decode(CloudPhoneAccount.self, from: Data(baseJSON.utf8)) {
+    account.freeModels = freeState
+    AccountCloudStore.shared.seedPreview(access: nil, account: account)
+  }
+  return freeState
+}
+
+/// `-adePreviewScreen model-picker-daex-free` (+ `-adePreviewFreeBarZero`):
+/// real `WorkModelPickerSheet` seeded with all 10 DAEX Free Models (3 Unlimited,
+/// 4 metered Free, 3 Included with Plus) and the daily allowance bar.
+private struct WorkDaexFreeModelsPickerPreviewHost: View {
+  @StateObject private var machine = WorkFreeModelsPreviewMachine(opencode: .ready)
+
+  init() {
+    let zero = ProcessInfo.processInfo.arguments.contains("-adePreviewFreeBarZero")
+    _ = seedDaexFreeModelsPreviewAccount(leftPercent: zero ? 0 : 78)
+    if let catalog = WorkFreeModelsPreviewData.catalog(includeFree: true) {
+      SyncMenuSafePublisher.shared.service.seedPreviewChatModelCatalog(catalog)
+    }
+  }
+
+  var body: some View {
+    NavigationStack {
+      WorkModelPickerSheet(
+        currentModelId: "opencode/ade-free/deepseek-v4.1-flash-1214",
+        currentProvider: "opencode",
+        isBusy: false,
+        freeModelsMachine: .host(machine),
+        onSelect: { _, _, _, _ in }
+      )
+      .environmentObject(WorkPreviewData.syncService)
+    }
+  }
+}
+
+/// `-adePreviewScreen sponsored-why-free-models`: presents the fitted
+/// `WorkSponsoredWhySheet` over a realistic chat screen so its real sheet
+/// height, detents, and surface hierarchy are visible on simulator.
+private struct WorkSponsoredWhyPreviewHost: View {
+  @State private var open = true
+
+  var body: some View {
+    WorkSponsoredDockRunningPreviewHost()
+      .sheet(isPresented: $open) {
+        WorkSponsoredWhySheet(
+          context: .init(kind: .freeModels, chatId: "session-preview-1234", chatTitle: "Review the latest changes", isCurrentChat: false)
+        ) { _ in }
+      }
+  }
+}
+
+/// `-adePreviewScreen sponsored-dock-running`: a running DAEX Free Models chat
+/// with an immediate Send ad docked cleanly above the composer.
+private struct WorkSponsoredDockRunningPreviewHost: View {
+  @StateObject private var slot = WorkSponsoredSlotModel()
+  private let sessionId = "preview-dock-chat"
+  private let turnId = "turn-running-1"
+  private let freeState: CloudFreeModelsState
+
+  init() {
+    let state = seedDaexFreeModelsPreviewAccount(leftPercent: 78)
+    self.freeState = state
+    let turnKey = CloudSponsoredStore.turnKey(chatId: "preview-dock-chat", turnId: "turn-running-1")
+    let ad = CloudSponsoredAd(
+      id: "ad-preview-1",
+      brand: "Vercel",
+      title: "Ship faster with Fluid Compute",
+      text: "Zero-config scaling for TypeScript backends and streaming AI routes.",
+      cta: "Learn more",
+      clickUrl: "https://trygravity.ai/c/preview",
+      impUrl: nil,
+      test: false
+    )
+    CloudSponsoredStore.shared.seedPreview(turnKey: turnKey, ad: ad)
+  }
+
+  var body: some View {
+    NavigationStack {
+      VStack(spacing: 0) {
+        ScrollView {
+          VStack(alignment: .leading, spacing: 14) {
+            Text("Refactor the billing webhook handler to retry transient 502s cleanly.")
+              .font(.system(size: 15))
+              .foregroundStyle(ADEColor.textPrimary)
+              .padding(.horizontal, 14)
+              .padding(.vertical, 10)
+              .background(ADEColor.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+              .frame(maxWidth: .infinity, alignment: .trailing)
+
+            VStack(alignment: .leading, spacing: 8) {
+              HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Working · DeepSeek V4.1 Flash 1214")
+                  .font(.caption.weight(.medium))
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+              Text("Checking `apps/account-directory/src/cloud/billing.ts` and the webhook idempotency tests before applying the retry backoff...")
+                .font(.system(size: 15))
+                .foregroundStyle(ADEColor.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          .padding(16)
+        }
+        .background(ADEColor.pageBackground)
+
+        VStack(spacing: 0) {
+          WorkSponsoredDockSlot(
+            instanceId: nil,
+            sessionId: sessionId,
+            turnActive: true,
+            waitingOnPerson: false,
+            turn: nil,
+            slot: slot,
+            freeModels: freeState,
+            holdsPhone: false,
+            chatTitle: "Refactor billing webhook retries",
+            events: [],
+            sentTurn: CloudSponsoredSentTurn(
+              turnId: turnId,
+              startedAt: Date().addingTimeInterval(-34),
+              messages: [CloudSponsoredMessage(role: "user", content: "Refactor the billing webhook handler to retry transient 502s cleanly.")]
+            )
+          )
+          HStack(spacing: 10) {
+            Text("Steer the active turn…")
+              .font(.system(size: 15))
+              .foregroundStyle(ADEColor.textMuted)
+            Spacer()
+            Image(systemName: "stop.circle.fill")
+              .font(.system(size: 24))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 11)
+          .workChatGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+        .background(ADEColor.pageBackground)
+      }
+      .navigationTitle("Refactor billing webhook")
+      .navigationBarTitleDisplayMode(.inline)
+      .onAppear {
+        slot.seedPreviewOnScreen()
+      }
+    }
+  }
+}
+
+/// A free model that can't answer, as the transcript draws it: daily limit with
+/// Unlimited DeepSeek/GLM quick-switches + provider chips, Plus upgrade, and GitHub hold.
 struct WorkFreeModelErrorPreviewHarness: View {
-  /// The card the chat draws for this refusal of a GPT-6.2 Sol turn.
-  private func card(_ code: String, _ message: String) -> WorkEventCardModel? {
+  init() {
+    _ = seedDaexFreeModelsPreviewAccount(leftPercent: 0)
+  }
+
+  /// The card the chat draws for this refusal of a free model turn.
+  private func card(_ code: String, _ message: String, modelId: String = "opencode/ade-free/gpt-6-luna") -> WorkEventCardModel? {
     var card = eventCard(for: WorkChatEnvelope(
       sessionId: "preview", timestamp: "2026-12-18T18:02:00Z", sequence: nil,
       event: .error(message: message, detail: code, category: "rate_limit", turnId: "turn-3", title: "", nextAction: "")
     ))
-    card?.turnModelLabel = prettyWorkChatModelName("opencode/ade-free/gpt-6.2-sol")
+    card?.turnModelLabel = prettyWorkChatModelName(modelId)
     card?.turnDurationLabel = "1.2s"
     return card
   }
 
   private var cards: [WorkEventCardModel] {
     [
-      card(WorkAdeFreeHeldRefusal.noAds.rawValue, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
-      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to DeepSeek/GLM or your own provider."),
-      card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "\(Brand.name) has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider."),
-      card("free_models_limit", "You've used today's \(Brand.name) Free Models."),
+      card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "You've used today's allowance for this model. It resets at midnight UTC. Keep coding right now with DeepSeek or GLM, or switch to your own provider."),
+      card(WorkAdeFreeHeldRefusal.planRequired.rawValue, "This free model is included with \(Brand.name) Plus and above, along with 2× daily allowance.", modelId: "opencode/ade-free/gpt-6.2-sol"),
+      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used the smaller daily limit for this model. It resets at midnight UTC. Connect a GitHub account at least 30 days old in Settings to raise it, or switch to another free model or a provider you already have an account for."),
     ].compactMap { $0 }
   }
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
-        ForEach(cards, id: \.title) { card in
-          WorkTurnErrorBlockView(card: card, onRetry: {}, onSwitchModel: {}, onConnectGitHub: {})
+      VStack(alignment: .leading, spacing: 16) {
+        ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
+          WorkTurnErrorBlockView(
+            card: card,
+            onRetry: {},
+            onSwitchModel: {},
+            onPickProvider: { _ in },
+            onSelectFreeModel: { _ in },
+            onConnectGitHub: {}
+          )
         }
       }
       .padding(16)
