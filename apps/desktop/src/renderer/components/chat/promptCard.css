@@ -517,3 +517,23 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
 @media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing, .ade-pc-time > i { animation: none; } :is(.ade-pc-turn, .ade-pc-plug) { transition: none; } }
 html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing, .ade-pc-time > i) { animation: none; }
 html[data-motion="reduced"] :is(.ade-pc-turn, .ade-pc-plug) { transition: none; }
+
+/* Access stays visible on the chat approval before the user shares anything. */
+.ade-pc-mcp-access { min-width: 0; font-size: 0.95em; overflow-wrap: anywhere; }
+.ade-pc-mcp-access > summary { cursor: pointer; }
+.ade-pc-mcp-access > summary span { display: inline-block; margin-inline-start: 8px; text-decoration: underline; }
+.ade-pc-mcp-access > div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.ade-pc-mcp-access > div > label { flex: 1 1 180px; display: grid; min-width: 0; gap: 4px; }
+.ade-pc-mcp-access select {
+  background: var(--pc-field);
+  color: var(--pc-ink);
+  font: inherit;
+  padding: 6px 8px;
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--pc-line);
+  border-radius: 8px;
+  text-overflow: ellipsis;
+}
+.ade-pc-mcp-access p { margin: 6px 0 0; }
+.ade-pc-mcp-access input { accent-color: var(--pc-accent); vertical-align: middle; }

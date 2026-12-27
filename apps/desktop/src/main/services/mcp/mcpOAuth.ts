@@ -429,6 +429,8 @@ export function createMcpOAuthSignIns(options: {
       return { ok: false, message: `${server.name} does not let apps register themselves for a sign-in, so ${BRAND.NAME} can't sign in to it. Add its API key as a header instead.` };
     }
 
+    const serviceName = server.name.trim() || "this service";
+
     return await new Promise<McpOAuthOutcome>((resolve) => {
       const state = randomUUID();
       const pkce = createPkcePair();
@@ -466,8 +468,13 @@ export function createMcpOAuthSignIns(options: {
         const error = requestUrl.searchParams.get("error");
         const code = requestUrl.searchParams.get("code");
         if (error || !code) {
-          res.writeHead(400, SIGN_IN_RETURN_HEADERS)
-            .end(signInReturnPage({ title: "Sign-in was not completed", detail: `You can close this tab and go back to ${BRAND.NAME}.` }));
+          const denied = error?.toLowerCase() === "access_denied";
+          res.writeHead(400, SIGN_IN_RETURN_HEADERS).end(signInReturnPage({
+            title: denied ? "Access denied" : "Sign-in was not completed",
+            detail: denied
+              ? `Access to ${serviceName} was not granted. Return to ${BRAND.NAME} if you want to try again.`
+              : `Return to ${BRAND.NAME} to see what happened or try again.`,
+          }));
           finish({ ok: false, message: requestUrl.searchParams.get("error_description") ?? (error ? `The server said: ${error}` : "The server sent no code.") });
           return;
         }
@@ -492,8 +499,16 @@ export function createMcpOAuthSignIns(options: {
           // Cancelled while the exchange ran: the token is dropped, not saved.
           const ok = typeof token !== "string" && !signal.aborted;
           res.writeHead(ok ? 200 : 502, SIGN_IN_RETURN_HEADERS).end(ok
-            ? signInReturnPage({ title: `Signed in to ${server.name}`, detail: `Every ${BRAND.NAME} agent can use it now. You can close this tab.` })
-            : signInReturnPage({ title: "Sign-in did not finish", detail: `Go back to ${BRAND.NAME} to see why.` }));
+            ? signInReturnPage({
+                title: `Authorization complete for ${serviceName}`,
+                detail: `Return to ${BRAND.NAME} to finish setup. You can close this tab.`,
+              })
+            : signInReturnPage({
+                title: signal.aborted ? "Sign-in cancelled" : "Sign-in did not finish",
+                detail: signal.aborted
+                  ? "Nothing was saved. You can close this tab."
+                  : `Return to ${BRAND.NAME} to see why or try again.`,
+              }));
           finish(typeof token === "string" ? { ok: false, message: token } : { ok: true, token });
         });
       });

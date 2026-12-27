@@ -121,7 +121,7 @@ Agent-focused command-line interface for DAEX.
     $ daex scouts list | show | ask | create        DAEX Scouts: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -1171,7 +1171,7 @@ Agent-focused command-line interface for DAEX.
     $ daex scouts list | show | ask | create        DAEX Scouts: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -1511,7 +1511,7 @@ Agent-focused command-line interface for DAEX.
     $ daex scouts list | show | ask | create        DAEX Scouts: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer

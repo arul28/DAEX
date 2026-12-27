@@ -1,11 +1,19 @@
-import React, { useMemo, useState } from "react";
-import { Plus, X } from "@phosphor-icons/react";
-import { ADE_RESERVED_MCP_SERVER_NAMES } from "../../../../shared/callerMcpServers";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
-  isValidMcpFieldName,
-  isValidMcpRegistryName,
+  BracketsCurly,
+  CaretRight,
+  CheckCircle,
+  Globe,
+  Plugs,
+  Terminal,
+  WarningCircle,
+} from "@phosphor-icons/react";
+import {
+  MCP_REGISTRY_LIMITS,
+  MCP_TRANSPORT_LABEL,
   mcpSecretVaultKey,
   normalizeMcpRegistryServer,
+  sameMcpServerTarget,
   type McpRegistryServer,
   type McpRegistryTransport,
   type McpSecretField,
@@ -13,101 +21,50 @@ import {
 import { parseMcpServerSnippet, type McpServerDefinition } from "../../../../shared/mcpServerImport";
 import {
   DEFAULT_PROJECTS_SCOPE,
+  formatProjectsLabel,
+  formatWhereLabel,
+  whereAllowsMachine,
   normalizeProjectsScope,
   normalizeWhereScope,
   type ProjectsScope,
   type WhereScope,
 } from "../../../../shared/whereScope";
+import { BRAND } from "../../../../shared/brand";
+import { isImeComposing } from "../../../lib/imeComposition";
+import { plainErrorText } from "../../../lib/plainError";
 import { Dialog } from "../../ui/dialog";
-import { Banner, noticeKindModel, type NoticeKind } from "../../ui/notice";
-import { ModernRows } from "../primitives";
-import { SettingsSegmented } from "../primitives/SettingsControls";
-import { ProjectScopeRow } from "../integrations/integrationAppShared";
+import { Banner, noticeKindModel } from "../../ui/notice";
+import { ModernRows, roveButtons, SettingsSegmented } from "../primitives";
+import { IntegrationScopeRows } from "../integrations/integrationAppShared";
 import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
-import { McpComputersGrid } from "./McpComputersGrid";
+import { McpProjectExceptions, useMcpAccountChoice } from "./McpConnectionAccess";
+import { mcpDestinationChanged, mcpDestinationEditError, type McpAccountChoice } from "../../../../shared/mcpRegistration";
+import type { McpSettingsIndex } from "./mcpProjectSettings";
 import { McpSecretWarnings } from "./McpSecretWarnings";
 import type { McpSecretValue } from "./useMcpRegistry";
-import { BRAND } from "../../../../shared/brand";
-// The dialog also opens from the Integrations home, which does not load this.
+import { captureProblem } from "../../../../shared/sentry/capture";
+import { SecretFieldsDisclosure, SnippetImportPanel } from "./McpServerFields";
+import {
+  EMPTY_TOUCHED, URL_TRANSPORTS, canOfferCommandSplit, countLabel, createEmptyFieldRow, fieldRows,
+  formFromServer, preserveEditingMetadata, validateServerForm, validateServerName,
+  type DialogMode, type FieldRow, type FormState, type ImportFeedback, type PendingFocusTarget,
+  type ServerKind, type TouchedFields,
+} from "./mcpServerForm";
+// The dialog also opens from callers that may not load these stylesheets first.
+import "../integrations/connectApps.css";
 import "./mcpServers.css";
 
 /**
- * Add or edit one MCP server.
+ * Add or edit one custom MCP server.
  *
- * A server is a name plus either a command (with arguments and env variables)
- * or a URL (with headers). The values of those variables and headers are
- * secrets: this form sends them to the vault and the list only ever keeps their
- * names, so an edit shows a saved value as "Saved", never as text. Leaving a
- * saved value's box empty keeps it.
- *
- * The name is the key everything else hangs off (the vault items, the "off
- * here" lists, the tool names agents see), so it is set once and not edited.
+ * Keeps URL, Command, and Paste JSON drafts independent so switching modes
+ * never discards typed values. Values of headers and environment variables go
+ * to the account vault while the server list keeps only their names; on edit,
+ * saved values stay masked behind a placeholder and leaving a box empty keeps
+ * the saved value.
  */
-
-type FieldRow = { id: number; name: string; value: string };
-
-type FormState = {
-  name: string;
-  transport: McpRegistryTransport;
-  command: string;
-  /** One argument per line: an argument may hold spaces, a line cannot be misread. */
-  argsText: string;
-  url: string;
-  fields: FieldRow[];
-};
-
-type ServerKind = "url" | "command";
-
-const KINDS: ReadonlyArray<{ value: ServerKind; label: string }> = [
-  { value: "url", label: "URL" },
-  { value: "command", label: "Command" },
-];
-
-/**
- * HTTP is Streamable HTTP, what MCP servers speak today; SSE is the older
- * transport. Not a guess the person has to get right: after a save DAEX
- * connects to the server and corrects the saved choice if the server answers
- * the other way (`mcpRegistry.connections`).
- */
-const URL_TRANSPORTS: ReadonlyArray<{ value: Exclude<McpRegistryTransport, "stdio">; label: string }> = [
-  { value: "http", label: "HTTP (most servers)" },
-  { value: "sse", label: "SSE (older servers)" },
-];
-
-const SNIPPET_PLACEHOLDER = '{ "mcpServers": { "context7": { "type": "http", "url": "https://mcp.context7.com/mcp" } } }';
-
-let nextFieldId = 1;
-
-function fieldRows(values: Record<string, string>): FieldRow[] {
-  return Object.entries(values).map(([name, value]) => ({ id: nextFieldId++, name, value }));
-}
-
-function formFromDefinition(definition: McpServerDefinition): FormState {
-  return {
-    name: definition.name,
-    transport: definition.transport,
-    command: definition.command ?? "",
-    argsText: (definition.args ?? []).join("\n"),
-    url: definition.url ?? "",
-    fields: fieldRows(definition.transport === "stdio" ? definition.env : definition.headers),
-  };
-}
-
-function formFromServer(server: McpRegistryServer | null): FormState {
-  // Most servers people add by hand are remote, and most remote ones speak HTTP.
-  if (!server) return { name: "", transport: "http", command: "", argsText: "", url: "", fields: [] };
-  const names = server.transport === "stdio" ? server.envNames : server.headerNames;
-  return {
-    name: server.name,
-    transport: server.transport,
-    command: server.command ?? "",
-    argsText: (server.args ?? []).join("\n"),
-    url: server.url ?? "",
-    fields: names.map((name) => ({ id: nextFieldId++, name, value: "" })),
-  };
-}
-
 export function McpServerDialog({
+  index,
   editing,
   existingNames,
   heldSecretKeys,
@@ -115,6 +72,7 @@ export function McpServerDialog({
   onClose,
   onSave,
 }: {
+  index?: McpSettingsIndex;
   /** The server being edited, or null to add one. */
   editing: McpRegistryServer | null;
   existingNames: readonly string[];
@@ -124,355 +82,911 @@ export function McpServerDialog({
   scopes: IntegrationScopesState;
   onClose: () => void;
   /** Resolves to null when saved, or a sentence to show in the dialog. */
-  onSave: (server: McpRegistryServer, secrets: McpSecretValue[]) => Promise<string | null>;
+  onSave: (server: McpRegistryServer, secrets: McpSecretValue[], choice?: McpAccountChoice) => Promise<string | null>;
 }) {
+  const isEditing = editing !== null;
+  const { defaultWhereForNewConnection, defaultProjectsForApp } = scopes;
+
   const [form, setForm] = useState<FormState>(() => formFromServer(editing));
-  const [where, setWhere] = useState<WhereScope>(() =>
-    editing?.where
-      ? normalizeWhereScope(editing.where)
-      : scopes.defaultWhereForNewConnection(),
+  const [mode, setMode] = useState<DialogMode>(() => (editing?.transport === "stdio" ? "command" : "url"));
+  const [where, setWhereState] = useState<WhereScope>(() =>
+    editing?.where ? normalizeWhereScope(editing.where) : defaultWhereForNewConnection(),
   );
-  // A new server goes to the open project until the person picks something
-  // else. Worked out on each render, not once at mount: the project list loads
-  // after the dialog opens. With no project open there is no safe guess, so
-  // it stays null and the person has to choose.
-  const [pickedProjects, setPickedProjects] = useState<ProjectsScope | null>(() =>
-    editing ? normalizeProjectsScope(editing.projects ?? DEFAULT_PROJECTS_SCOPE) : null,
+  const [projects, setProjectsState] = useState<ProjectsScope>(() =>
+    editing
+      ? normalizeProjectsScope(editing.projects ?? DEFAULT_PROJECTS_SCOPE)
+      : defaultProjectsForApp("all_projects"),
   );
-  const projects = pickedProjects ?? (scopes.currentProject ? scopes.defaultProjectsForApp("current_project") : null);
-  const [snippetOpen, setSnippetOpen] = useState(false);
+  const scopeEditedRef = useRef({ where: false, projects: false });
+
+  useEffect(() => {
+    if (!isEditing && !scopeEditedRef.current.where) {
+      setWhereState(defaultWhereForNewConnection());
+    }
+  }, [defaultWhereForNewConnection, isEditing]);
+
+  useEffect(() => {
+    if (!isEditing && !scopeEditedRef.current.projects) {
+      setProjectsState(defaultProjectsForApp("all_projects"));
+    }
+  }, [defaultProjectsForApp, isEditing]);
+
+  // Collapsible optional sections: closed when empty/default, open when populated.
+  const [headersOpen, setHeadersOpen] = useState(() => (editing?.headerNames.length ?? 0) > 0);
+  const [protocolOpen, setProtocolOpen] = useState(() => editing?.transport === "sse");
+  const [envOpen, setEnvOpen] = useState(() => (editing?.envNames.length ?? 0) > 0);
+  const [revealedFieldIds, setRevealedFieldIds] = useState<ReadonlySet<number>>(() => new Set());
+
+  // Paste JSON state (kept intact across mode switches).
   const [snippet, setSnippet] = useState("");
-  const [snippetNote, setSnippetNote] = useState<string | null>(null);
+  const [snippetChoice, setSnippetChoice] = useState<{ text: string; index: number } | null>(null);
+  const [jsonAttempted, setJsonAttempted] = useState(false);
+  const [importFeedback, setImportFeedback] = useState<ImportFeedback | null>(null);
+
+  // Validation & submission state.
+  const [touched, setTouched] = useState<TouchedFields>(EMPTY_TOUCHED);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const [error, setError] = useState<{ message: string; kind: NoticeKind } | null>(null);
+  // Focus refs for initial focus, newly added secret rows, JSON apply, and validation jumps.
+  const accessRef = useRef<HTMLDivElement>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const commandInputRef = useRef<HTMLInputElement | null>(null);
+  const argsInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const snippetInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const firstSnippetOptionRef = useRef<HTMLButtonElement | null>(null);
+  const fieldNameRefs = useRef(new Map<number, HTMLInputElement>());
+  const pendingFocusRef = useRef<PendingFocusTarget>(null);
 
-  const patch = (next: Partial<FormState>) => {
-    setForm((prev) => ({ ...prev, ...next }));
-    setError(null);
-  };
-  const isCommand = form.transport === "stdio";
+  const idPrefix = useId();
+  const nameId = `${idPrefix}-name`;
+  const urlId = `${idPrefix}-url`;
+  const commandId = `${idPrefix}-command`;
+  const argsId = `${idPrefix}-args`;
+  const snippetId = `${idPrefix}-json`;
+  const headersPanelId = `${idPrefix}-headers-panel`;
+  const protocolPanelId = `${idPrefix}-protocol-panel`;
+  const envPanelId = `${idPrefix}-env-panel`;
+  const formPanelId = `${idPrefix}-panel`;
+
+  useEffect(() => {
+    const target = pendingFocusRef.current;
+    if (!target) return;
+    let element: HTMLElement | null = null;
+    if (target === "name") element = nameInputRef.current;
+    else if (target === "url") element = urlInputRef.current;
+    else if (target === "command") element = commandInputRef.current;
+    else element = fieldNameRefs.current.get(target.fieldId) ?? null;
+    if (element) {
+      pendingFocusRef.current = null;
+      element.focus();
+    }
+  });
+
+  const isJsonMode = !isEditing && mode === "json";
+  const isCommand = form.kind === "command";
+  const activeTransport: McpRegistryTransport = isCommand ? "stdio" : form.urlTransport;
   const secretField: McpSecretField = isCommand ? "env" : "header";
-  const name = form.name.trim();
+  const activeFieldRows = isCommand ? form.envVars : form.headers;
+
+  const trimmedName = form.name.trim();
   const argList = useMemo(
     () => form.argsText.split("\n").map((arg) => arg.trim()).filter(Boolean),
     [form.argsText],
   );
 
-  const savedHere = (fieldName: string): boolean =>
-    editing != null
-    && (editing.transport === "stdio") === isCommand
-    && (isCommand ? editing.envNames : editing.headerNames).includes(fieldName)
-    && heldSecretKeys?.has(mcpSecretVaultKey(editing.name, secretField, fieldName)) === true;
+  const preview = useMemo(() => ({
+    name: trimmedName, transport: activeTransport, command: form.command.trim(), args: argList, url: form.url.trim(),
+    envNames: [], headerNames: [], enabled: true,
+  }), [activeTransport, argList, form.command, form.url, trimmedName]);
+  const other = !editing ? index?.servers.find((s) => sameMcpServerTarget(s, preview)) : null;
+  const proposed = { ...preview, groupId: other?.groupId ?? other?.name };
+  const review = useMcpAccountChoice({
+    server: editing ? null : proposed, index, scopes, projects, where, disabled: saving, label: trimmedName,
+  });
+  // A blank value normally keeps the saved credential. Changing the
+  // destination needs a separate decision, even on a computer where the
+  // selected fields are withheld and we can't inspect their presence.
+  const [approvedDestination, setApprovedDestination] = useState<string | null>(null);
+  const previousFields = isCommand ? editing?.envNames : editing?.headerNames;
+  const changedDestination = editing && mcpDestinationChanged(editing, preview);
+  const reusedFields = changedDestination
+    ? activeFieldRows.filter((row) => !row.value && previousFields?.includes(row.name.trim())).map((row) => row.name.trim())
+    : [];
+  const replacingValues = changedDestination && activeFieldRows.some((row) => row.value.length > 0);
+  const destination = !replacingValues && reusedFields.length
+    ? JSON.stringify([isCommand ? [preview.command, ...argList] : preview.url, reusedFields])
+    : null;
+  const needsDestinationApproval = destination != null && approvedDestination !== destination;
+  const confirmRequired = review.needsConfirmation || needsDestinationApproval;
+  const parsedServers = useMemo(() => parseMcpServerSnippet(snippet), [snippet]);
+  const selectedSnippetIndex = snippetChoice && snippetChoice.text === snippet && snippetChoice.index < parsedServers.length
+    ? snippetChoice.index
+    : null;
+  const chosenSnippetServer = parsedServers.length === 1
+    ? (parsedServers[0] ?? null)
+    : selectedSnippetIndex !== null
+      ? (parsedServers[selectedSnippetIndex] ?? null)
+      : null;
 
-  const problem = useMemo((): string | null => {
-    if (!name) return "Give it a name.";
-    if (!isValidMcpRegistryName(name)) return "The name can use letters, numbers, - and _.";
-    if (ADE_RESERVED_MCP_SERVER_NAMES.includes(name)) return `${BRAND.NAME} uses that name itself. Pick another.`;
-    if (!editing && existingNames.includes(name)) return `You already have a server named ${name}.`;
-    if (isCommand && !form.command.trim()) return "Enter the command that starts it.";
-    if (!isCommand && !/^https?:\/\/\S+$/i.test(form.url.trim())) return "Enter a URL that starts with http:// or https://.";
-    const names = form.fields.map((field) => field.name.trim()).filter(Boolean);
-    const bad = names.find((entry) => !isValidMcpFieldName(entry));
-    if (bad) return `${bad} can use letters, numbers, - and _ only.`;
-    if (new Set(names).size !== names.length) return "Two values have the same name.";
-    if (!projects) return "Choose which projects get it.";
+  const patch = (next: Partial<FormState>) => {
+    setForm((prev) => ({ ...prev, ...next }));
+    setSubmitError(null);
+  };
+
+  const markTouched = (key: keyof TouchedFields) => {
+    setTouched((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+  };
+
+  const savedHere = (kind: ServerKind, fieldName: string): boolean => {
+    if (!editing || !fieldName) return false;
+    const editingIsCommand = editing.transport === "stdio";
+    if (editingIsCommand !== (kind === "command")) return false;
+    const existingFieldNames = editingIsCommand ? editing.envNames : editing.headerNames;
+    const field: McpSecretField = editingIsCommand ? "env" : "header";
+    return existingFieldNames.includes(fieldName)
+      && heldSecretKeys?.has(mcpSecretVaultKey(editing, field, fieldName)) === true;
+  };
+
+  const { nameError, urlError, commandError, argsError, fieldValidation, firstFormProblem } = useMemo(
+    () => validateServerForm(form, argList, existingNames, isEditing),
+    [form, argList, existingNames, isEditing],
+  );
+  const editProblem = editing && changedDestination && !firstFormProblem
+    ? mcpDestinationEditError(editing, {
+        ...editing, ...preview,
+        [isCommand ? "envNames" : "headerNames"]: activeFieldRows.map((row) => row.name.trim()).filter(Boolean),
+      }, activeFieldRows.filter((row) => row.value).map((row) => row.name.trim()))
+    : null;
+  const jsonProblem = useMemo((): string | null => {
+    if (!snippet.trim()) return "Paste a JSON snippet from the server's setup docs.";
+    if (parsedServers.length === 0) return "No server definition found in that JSON.";
+    if (parsedServers.length > 1 && selectedSnippetIndex === null) {
+      return `Choose one of the ${parsedServers.length} servers above to fill the form.`;
+    }
     return null;
-  }, [editing, existingNames, form.command, form.fields, form.url, isCommand, name, projects]);
+  }, [parsedServers.length, selectedSnippetIndex, snippet]);
 
-  const fillFromSnippet = () => {
-    const servers = parseMcpServerSnippet(snippet);
-    const first = servers[0];
-    if (!first) {
-      setSnippetNote("No server found in that. Paste the JSON a server's own page gives you.");
+  const showNameError = Boolean(nameError && (touched.name || submitAttempted));
+  const showUrlError = Boolean(urlError && (touched.url || submitAttempted));
+  const showCommandError = Boolean(commandError && (touched.command || submitAttempted));
+  const showArgsError = Boolean(argsError && (touched.args || submitAttempted));
+  const fieldsTouched = isCommand ? touched.envVars : touched.headers;
+  const showFieldsError = Boolean(fieldValidation.sectionError && (fieldsTouched || submitAttempted));
+
+  const switchMode = (next: DialogMode) => {
+    if (next === mode) return;
+    pendingFocusRef.current = null;
+    setMode(next);
+    if (next === "url" || next === "command") {
+      setForm((prev) => (prev.kind === next ? prev : { ...prev, kind: next }));
+    }
+    setSubmitError(null);
+    setSubmitAttempted(false);
+    if (next === "json") setJsonAttempted(false);
+  };
+
+  const applySnippetDefinition = (definition: McpServerDefinition, totalInSnippet: number) => {
+    const nextKind: ServerKind = definition.transport === "stdio" ? "command" : "url";
+    const nextRows = fieldRows(nextKind === "command" ? definition.env : definition.headers);
+    const nextName = definition.name || form.name;
+    const needsNameAttention = Boolean(validateServerName(nextName.trim(), existingNames));
+
+    setForm((prev) => ({
+      ...prev,
+      name: definition.name || prev.name,
+      kind: nextKind,
+      ...(nextKind === "command"
+        ? {
+            command: definition.command ?? "",
+            argsText: (definition.args ?? []).join("\n"),
+            envVars: nextRows,
+          }
+        : {
+            urlTransport: definition.transport === "sse" ? "sse" : "http",
+            url: definition.url ?? "",
+            headers: nextRows,
+          }),
+    }));
+    if (nextKind === "command") {
+      setEnvOpen(nextRows.length > 0);
+    } else {
+      setHeadersOpen(nextRows.length > 0);
+      setProtocolOpen(definition.transport === "sse");
+    }
+    pendingFocusRef.current = needsNameAttention ? "name" : nextKind;
+    setMode(nextKind);
+    setImportFeedback({
+      name: definition.name,
+      unnamed: !definition.name,
+      kind: nextKind,
+      totalInSnippet,
+    });
+    setJsonAttempted(false);
+    setSubmitAttempted(false);
+    setTouched({ ...EMPTY_TOUCHED, name: needsNameAttention && nextName.trim().length > 0 });
+    setSubmitError(null);
+  };
+
+  const handleApplyJson = () => {
+    setJsonAttempted(true);
+    if (!chosenSnippetServer) {
+      if (parsedServers.length > 1) {
+        firstSnippetOptionRef.current?.focus();
+      } else {
+        snippetInputRef.current?.focus();
+      }
       return;
     }
-    setForm(formFromDefinition(first));
-    setError(null);
-    setSnippetNote(servers.length > 1 ? `That has ${servers.length} servers. This is the first, ${first.name}.` : null);
-    setSnippetOpen(false);
+    applySnippetDefinition(chosenSnippetServer, parsedServers.length);
+  };
+
+  const toggleFieldsDisclosure = () => {
+    const nextOpen = isCommand ? !envOpen : !headersOpen;
+    if (!nextOpen) pendingFocusRef.current = null;
+    if (isCommand) {
+      setEnvOpen(nextOpen);
+      if (nextOpen && form.envVars.length === 0) {
+        const row = createEmptyFieldRow();
+        pendingFocusRef.current = { fieldId: row.id };
+        patch({ envVars: [row] });
+      }
+    } else {
+      setHeadersOpen(nextOpen);
+      if (nextOpen && form.headers.length === 0) {
+        const row = createEmptyFieldRow();
+        pendingFocusRef.current = { fieldId: row.id };
+        patch({ headers: [row] });
+      }
+    }
+  };
+
+  const addFieldRow = () => {
+    const row = createEmptyFieldRow();
+    pendingFocusRef.current = { fieldId: row.id };
+    if (isCommand) {
+      setEnvOpen(true);
+      patch({ envVars: [...form.envVars, row] });
+    } else {
+      setHeadersOpen(true);
+      patch({ headers: [...form.headers, row] });
+    }
+  };
+
+  const updateFieldRow = (id: number, key: "name" | "value", value: string) => {
+    const mapRows = (rows: readonly FieldRow[]) =>
+      rows.map((entry) => (entry.id === id ? { ...entry, [key]: value } : entry));
+    if (isCommand) patch({ envVars: mapRows(form.envVars) });
+    else patch({ headers: mapRows(form.headers) });
+  };
+
+  const removeFieldRow = (id: number) => {
+    setRevealedFieldIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    if (isCommand) patch({ envVars: form.envVars.filter((entry) => entry.id !== id) });
+    else patch({ headers: form.headers.filter((entry) => entry.id !== id) });
+  };
+
+  const toggleRevealField = (id: number) => {
+    setRevealedFieldIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const splitCommandIntoArgs = () => {
+    const parts = form.command.trim().split(/\s+/).filter(Boolean);
+    if (parts.length < 2) return;
+    patch({
+      command: parts[0] ?? "",
+      argsText: parts.slice(1).join("\n"),
+    });
+    argsInputRef.current?.focus();
+  };
+
+  const focusInvalidField = (field: "name" | "url" | "command" | "args" | "fields") => {
+    if (field === "name") {
+      nameInputRef.current?.focus();
+      return;
+    }
+    if (field === "url") {
+      urlInputRef.current?.focus();
+      return;
+    }
+    if (field === "command") {
+      commandInputRef.current?.focus();
+      return;
+    }
+    if (field === "args") {
+      argsInputRef.current?.focus();
+      return;
+    }
+    const mounted = fieldValidation.firstBadRowId !== null
+      ? fieldNameRefs.current.get(fieldValidation.firstBadRowId)
+      : null;
+    if (mounted) {
+      mounted.focus();
+      return;
+    }
+    if (isCommand) setEnvOpen(true);
+    else setHeadersOpen(true);
+    if (fieldValidation.firstBadRowId !== null) {
+      pendingFocusRef.current = { fieldId: fieldValidation.firstBadRowId };
+    }
   };
 
   const save = async () => {
-    if (problem || saving || !projects) {
-      setError(problem ? { message: problem, kind: "hint" } : null);
+    if (saving) return;
+    setSubmitAttempted(true);
+    setSubmitError(null);
+    if (firstFormProblem) {
+      focusInvalidField(firstFormProblem.field);
       return;
     }
-    const fields = form.fields.map((field) => ({ ...field, name: field.name.trim() })).filter((field) => field.name);
+    if (editProblem) return;
+    const namedFields = activeFieldRows
+      .map((field) => ({ ...field, name: field.name.trim() }))
+      .filter((field) => field.name.length > 0);
+
+    if (confirmRequired) {
+      setSubmitError(needsDestinationApproval ? "Review where the saved values will be sent."
+        : "Review the other connection before adding this account.");
+      return;
+    }
+    const editingMetadata = preserveEditingMetadata(editing);
+    const includeWhere = !isEditing && where.mode !== "everywhere";
+    const includeProjects = !isEditing && (projects.mode !== "all" || projects.personalChats === false);
+
     const server = normalizeMcpRegistryServer({
-      name,
-      ...(editing?.label ? { label: editing.label } : {}),
-      ...(editing?.catalogueId ? { catalogueId: editing.catalogueId } : {}),
-      ...(where.mode !== "everywhere" ? { where } : {}),
-      ...(projects.mode !== "all" || projects.personalChats === false ? { projects } : {}),
-      transport: form.transport,
-      command: form.command,
-      args: argList,
-      url: form.url,
-      envNames: isCommand ? fields.map((field) => field.name) : [],
-      headerNames: isCommand ? [] : fields.map((field) => field.name),
+      ...editingMetadata,
+      ...(other ? { groupId: other.groupId ?? other.name } : {}),
+      name: editing ? editing.name : trimmedName,
+      ...(includeWhere ? { where } : {}),
+      ...(includeProjects ? { projects } : {}),
+      transport: activeTransport,
+      ...(isCommand
+        ? {
+            command: form.command.trim(),
+            ...(argList.length ? { args: argList } : {}),
+            envNames: namedFields.map((field) => field.name),
+            headerNames: [],
+          }
+        : {
+            url: form.url.trim(),
+            envNames: [],
+            headerNames: namedFields.map((field) => field.name),
+          }),
       enabled: editing?.enabled ?? true,
     });
+
     if (!server) {
-      setError({ message: `${BRAND.NAME} can't save that server. Check its name and its command or URL.`, kind: "hint" });
+      setSubmitError(`${BRAND.NAME} can't save that server. Check its name and its command or URL.`);
       return;
     }
+
     setSaving(true);
-    const outcome = await onSave(server, fields.map((field) => ({ field: secretField, name: field.name, value: field.value })));
-    setSaving(false);
-    if (outcome) setError({ message: outcome, kind: "failure" });
+    try {
+      const outcome = await onSave(
+        server,
+        namedFields.map((field) => ({ field: secretField, name: field.name, value: field.value })),
+        review.choice,
+      );
+      if (outcome) setSubmitError(outcome);
+    } catch (err) {
+      // Expected validation failures are returned by onSave. Keep the
+      // unexpected exception's potentially sensitive text on the device.
+      captureProblem("mcp_dialog_save_failed", { fingerprint: ["mcp_registry", "dialog_save"] });
+      setSubmitError(plainErrorText(err, `${BRAND.NAME} couldn't save this MCP server.`));
+    } finally {
+      setSaving(false);
+    }
   };
+
+  const handlePrimaryAction = () => {
+    if (isJsonMode) {
+      handleApplyJson();
+      return;
+    }
+    void save();
+  };
+
+  const namedFieldCount = useMemo(
+    () => activeFieldRows.filter((row) => row.name.trim().length > 0).length,
+    [activeFieldRows],
+  );
+
+  // Live summary kept pinned in the dialog footer so it stays visible on short screens.
+  const footerSummary = useMemo((): string => {
+    if (isJsonMode) {
+      if (!snippet.trim()) return "Paste JSON from a server's setup page.";
+      if (parsedServers.length === 0) return "No server definition found yet.";
+      if (parsedServers.length === 1) {
+        const only = parsedServers[0]!;
+        return `Ready: ${only.name || "Unnamed server"} (${MCP_TRANSPORT_LABEL[only.transport]})`;
+      }
+      if (chosenSnippetServer && selectedSnippetIndex !== null) {
+        const label = chosenSnippetServer.name || `Server ${selectedSnippetIndex + 1}`;
+        return `Selected: ${label} (${MCP_TRANSPORT_LABEL[chosenSnippetServer.transport]})`;
+      }
+      return `Found ${parsedServers.length} servers · choose one above`;
+    }
+    const parts: string[] = [MCP_TRANSPORT_LABEL[activeTransport]];
+    if (namedFieldCount > 0) {
+      parts.push(countLabel(namedFieldCount, isCommand ? "variable" : "header", isCommand ? "variables" : "headers"));
+    }
+    if (!isEditing) {
+      const computers = formatWhereLabel(where, scopes.machines);
+      const cloud = whereAllowsMachine(where, null, true);
+      parts.push(computers.includes(BRAND.CLOUD_NAME) ? computers
+        : where.mode === "everywhere" ? `All computers including ${BRAND.CLOUD_NAME}`
+          : `${computers} · ${cloud ? BRAND.CLOUD_NAME : "Cloud off"}`);
+      const displayProjects: ProjectsScope = {
+        ...projects,
+        personalChats: projects.mode !== "only",
+      };
+      parts.push(formatProjectsLabel(displayProjects, scopes.projects));
+    }
+    return parts.join(" · ");
+  }, [
+    activeTransport,
+    chosenSnippetServer,
+    isCommand,
+    isEditing,
+    isJsonMode,
+    namedFieldCount,
+    parsedServers,
+    projects,
+    scopes.machines,
+    scopes.projects,
+    selectedSnippetIndex,
+    snippet,
+    where,
+  ]);
+
+  const footerValidationHint = isJsonMode
+    ? (jsonAttempted ? jsonProblem : null)
+    : editProblem ?? (submitAttempted && firstFormProblem ? firstFormProblem.message : null);
+
+  const primaryActionLabel = isJsonMode
+    ? (parsedServers.length > 1 && selectedSnippetIndex !== null ? "Use selected" : "Fill form")
+    : isEditing
+      ? (saving ? "Saving…" : "Save")
+      : (saving ? "Adding…" : "Add");
+
+  const primaryActionDisabled = saving || Boolean(editProblem) || (isJsonMode ? !snippet.trim() : confirmRequired);
+
+  const modeTabs: ReadonlyArray<{ id: DialogMode; label: string; icon: typeof Globe }> = isEditing
+    ? [
+        { id: "url", label: "URL", icon: Globe },
+        { id: "command", label: "Command", icon: Terminal },
+      ]
+    : [
+        { id: "url", label: "URL", icon: Globe },
+        { id: "command", label: "Command", icon: Terminal },
+        { id: "json", label: "Paste JSON", icon: BracketsCurly },
+      ];
+
+  const showImportFeedback = Boolean(importFeedback && importFeedback.kind === form.kind);
+  const showCommandSplitHint = isCommand && !showCommandError && canOfferCommandSplit(form.command, form.argsText);
+  const initialFocusRef = isEditing ? (isCommand ? commandInputRef : urlInputRef) : nameInputRef;
 
   return (
     <Dialog
       open
       onOpenChange={(next) => {
-        if (!next) onClose();
+        if (!next && !saving) onClose();
       }}
       title={editing ? `Edit ${editing.name}` : "Add an MCP server"}
-      size="md"
-      maxHeight="min(720px, calc(100vh - 48px))"
+      description={editing
+        ? `Update how ${BRAND.NAME} connects to ${editing.name}. Saved secret values stay in your vault.`
+        : `Connect a remote URL or local command for your ${BRAND.NAME} agents.`}
+      icon={<Plugs size={16} weight="duotone" />}
+      tone="accent"
+      width={560}
+      maxHeight="min(880px, calc(100vh - 32px))"
+      panelClassName="ade-mcp-dlg"
+      bodyStyle={{ marginTop: 8, paddingTop: 6, paddingBottom: 14 }}
       dismissible={!saving}
+      initialFocusRef={initialFocusRef}
+      onEscapeKeyDown={(event) => {
+        const panel = event.currentTarget instanceof HTMLElement
+          ? event.currentTarget
+          : document.querySelector('[data-testid="mcp-server-dialog"]');
+        if (panel?.querySelector(".ade-where-menu")) {
+          event.preventDefault();
+        }
+      }}
       testId="mcp-server-dialog"
-      footerStart={error ? (
+      footerStart={submitError ? (
         <Banner
           layout="inline"
           style={{ minWidth: 0 }}
           model={{
             id: "mcp-server-dialog-error",
-            ...noticeKindModel(error.kind, error.kind === "failure" ? { surface: "mcp_server_save" } : undefined),
-            title: error.message,
-            dismiss: { onDismiss: () => setError(null) },
+            ...noticeKindModel("failure", { surface: "mcp_server_save" }),
+            title: submitError,
+            dismiss: { onDismiss: () => setSubmitError(null) },
           }}
         />
-      ) : null}
+      ) : footerValidationHint ? (
+        <div className="ade-mcp-dlg-footer-status" data-tone="warn" role="status" aria-live="polite">
+          <WarningCircle size={14} weight="fill" aria-hidden />
+          <span>{footerValidationHint}</span>
+        </div>
+      ) : !isEditing && !isJsonMode ? (
+        <button type="button" className="ade-mcp-dlg-review" title="Review computers and projects" data-ph-mask=""
+          aria-label={`Review access. ${footerSummary}`}
+          onClick={() => {
+            accessRef.current?.scrollIntoView({ block: "start" });
+            accessRef.current?.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
+          }}>
+          <span className="ade-mcp-dlg-summary" aria-live="polite">{footerSummary}</span>
+          <CaretRight size={12} aria-hidden />
+        </button>
+      ) : (
+        <div className="ade-mcp-dlg-summary" data-ph-mask="" title={footerSummary} aria-live="polite">
+          {footerSummary}
+        </div>
+      )}
       actions={[
-        { label: editing ? "Save" : "Add", onClick: () => void save(), busy: saving, disabled: saving },
-        { label: "Cancel", onClick: onClose, disabled: saving },
+        {
+          label: primaryActionLabel,
+          variant: "solid",
+          onClick: handlePrimaryAction,
+          busy: saving,
+          disabled: primaryActionDisabled,
+        },
+        { label: "Cancel", variant: "secondary", onClick: onClose, disabled: saving },
       ]}
     >
-      <div className="ade-mcp-form">
-        {!editing ? (
-          <div className="ade-ap-field">
-            <div>
-              <button type="button" className="ade-modern-btn" data-variant="link" onClick={() => setSnippetOpen((prev) => !prev)}>
-                {snippetOpen ? "Fill it in by hand" : "Paste JSON instead"}
-              </button>
-            </div>
-            {snippetOpen ? (
-              <>
-                <textarea
-                  className="ade-modern-field"
-                  aria-label="MCP server JSON"
-                  rows={6}
-                  spellCheck={false}
-                  placeholder={SNIPPET_PLACEHOLDER}
-                  value={snippet}
-                  onChange={(event) => setSnippet(event.target.value)}
-                />
-                <div>
-                  <button type="button" className="ade-modern-btn" onClick={fillFromSnippet} disabled={!snippet.trim()}>
-                    Fill the form
-                  </button>
-                </div>
-              </>
-            ) : null}
-            {snippetNote ? <p className="ade-modern-muted">{snippetNote}</p> : null}
-          </div>
-        ) : null}
-
-        <div className="ade-ap-field">
-          <label htmlFor="mcp-server-name">Name</label>
-          <input
-            id="mcp-server-name"
-            className="ade-modern-field"
-            data-mono="true"
-            value={form.name}
-            disabled={editing != null}
-            placeholder="context7"
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            onChange={(event) => patch({ name: event.target.value })}
-          />
-          <p className="ade-modern-muted">
-            {editing
-              ? "The name can't be changed. To rename it, remove the server and add it again."
-              : "Agents see its tools under this name. It can't be changed later."}
-          </p>
-        </div>
-
-        <div className="ade-ap-field">
-          <span className="ade-mcp-label">How {BRAND.NAME} reaches it</span>
-          <div>
-            <SettingsSegmented
-              ariaLabel={`How ${BRAND.NAME} reaches it`}
-              value={isCommand ? "command" : "url"}
-              options={KINDS}
-              onChange={(kind) => {
-                if ((kind === "command") === isCommand) return;
-                // Env variables and headers are different things: switching
-                // between a command and a URL starts their list again.
-                patch({ transport: kind === "command" ? "stdio" : "http", fields: [] });
-              }}
-            />
-          </div>
-          <p className="ade-modern-muted">
-            {isCommand
-              ? "A program this computer starts, like npx or uvx."
-              : "A server on the internet (or your network) at a web address."}
-          </p>
-        </div>
-
-        {isCommand ? (
-          <>
-            <div className="ade-ap-field">
-              <label htmlFor="mcp-server-command">Command</label>
-              <input
-                id="mcp-server-command"
-                className="ade-modern-field"
-                data-mono="true"
-                value={form.command}
-                placeholder="npx"
-                spellCheck={false}
-                autoCapitalize="off"
-                autoCorrect="off"
-                onChange={(event) => patch({ command: event.target.value })}
-              />
-            </div>
-            <div className="ade-ap-field">
-              <label htmlFor="mcp-server-args">Arguments, one per line</label>
-              <textarea
-                id="mcp-server-args"
-                className="ade-modern-field"
-                rows={3}
-                spellCheck={false}
-                placeholder={"-y\n@upstash/context7-mcp"}
-                value={form.argsText}
-                onChange={(event) => patch({ argsText: event.target.value })}
-              />
-              <McpSecretWarnings server={{ transport: "stdio", args: argList }} where="args" />
-            </div>
-          </>
-        ) : (
-          <div className="ade-ap-field">
-            <label htmlFor="mcp-server-url">URL</label>
-            <input
-              id="mcp-server-url"
-              className="ade-modern-field"
-              data-mono="true"
-              value={form.url}
-              placeholder="https://mcp.example.com/mcp"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              onChange={(event) => patch({ url: event.target.value })}
-            />
-            <p className="ade-modern-muted">
-              If it asks you to sign in with a browser, {BRAND.NAME} shows a Sign in button on its row once it&apos;s added. {BRAND.NAME} signs in once for every agent.
-            </p>
-            <McpSecretWarnings server={{ transport: form.transport, url: form.url }} where="url" />
-          </div>
-        )}
-
-        {!isCommand ? (
-          <div className="ade-ap-field">
-            <span className="ade-mcp-label">Connection type</span>
-            <div>
-              <SettingsSegmented
-                ariaLabel="Connection type"
-                value={form.transport === "sse" ? "sse" : "http"}
-                options={URL_TRANSPORTS}
-                onChange={(transport) => patch({ transport })}
-              />
-            </div>
-            <p className="ade-modern-muted">
-              Not sure? Leave HTTP. {BRAND.NAME} connects to the server after you save and switches to SSE by itself if that&apos;s what it speaks.
-            </p>
-          </div>
-        ) : null}
-
-        <div className="ade-ap-field">
-          <span className="ade-mcp-label">{isCommand ? "Environment variables" : "Headers"}</span>
-          <p className="ade-modern-muted">
-            Values are kept in your account vault, not in the list. Leave a saved one empty to keep it.
-          </p>
-          {form.fields.map((field) => (
-            <div key={field.id} className="ade-mcp-pair">
-              <input
-                className="ade-modern-field"
-                data-mono="true"
-                aria-label={isCommand ? "Variable name" : "Header name"}
-                placeholder={isCommand ? "API_KEY" : "Authorization"}
-                value={field.name}
-                spellCheck={false}
-                autoCapitalize="off"
-                autoCorrect="off"
-                onChange={(event) => patch({
-                  fields: form.fields.map((entry) => (entry.id === field.id ? { ...entry, name: event.target.value } : entry)),
-                })}
-              />
-              <input
-                className="ade-modern-field"
-                data-mono="true"
-                type="password"
-                autoComplete="off"
-                aria-label={`Value of ${field.name || "this one"}`}
-                placeholder={savedHere(field.name.trim()) ? "Saved" : "Value"}
-                value={field.value}
-                onChange={(event) => patch({
-                  fields: form.fields.map((entry) => (entry.id === field.id ? { ...entry, value: event.target.value } : entry)),
-                })}
-              />
+      <form
+        className="ade-mcp-dlg-form"
+        noValidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          handlePrimaryAction();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && isImeComposing(event)) {
+            event.preventDefault();
+          }
+        }}
+      >
+        <div
+          className="ade-mcp-dlg-tabs"
+          data-cols={modeTabs.length}
+          role="tablist"
+          aria-label="Setup method"
+          onKeyDown={(event) => roveButtons(event, "tab")}
+        >
+          {modeTabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = mode === tab.id;
+            return (
               <button
+                key={tab.id}
+                id={`${idPrefix}-tab-${tab.id}`}
                 type="button"
-                className="ade-modern-btn"
-                data-variant="ghost"
-                data-icon="true"
-                aria-label={`Remove ${field.name || "this one"}`}
-                title="Remove"
-                onClick={() => patch({ fields: form.fields.filter((entry) => entry.id !== field.id) })}
+                role="tab"
+                aria-selected={active}
+                aria-controls={formPanelId}
+                tabIndex={active ? 0 : -1}
+                disabled={saving}
+                className="ade-mcp-dlg-tab"
+                onClick={() => switchMode(tab.id)}
               >
-                <X size={12} weight="bold" />
+                <Icon size={13} weight={active ? "bold" : "regular"} aria-hidden />
+                <span>{tab.label}</span>
               </button>
-            </div>
-          ))}
-          <div>
-            <button
-              type="button"
-              className="ade-modern-btn"
-              onClick={() => patch({ fields: [...form.fields, { id: nextFieldId++, name: "", value: "" }] })}
-            >
-              <Plus size={12} weight="bold" /> {isCommand ? "Add a variable" : "Add a header"}
-            </button>
-          </div>
+            );
+          })}
         </div>
 
-        {!editing ? (
-          <div className="ade-ap-field ade-mcp-dialog-scope">
-            <McpComputersGrid
-              value={where}
-              machines={scopes.machines}
-              loading={scopes.machinesLoading}
+        <div
+          id={formPanelId}
+          role="tabpanel"
+          aria-labelledby={`${idPrefix}-tab-${mode}`}
+          className="ade-mcp-dlg-panel"
+        >
+          {isJsonMode ? (
+            <SnippetImportPanel
+              idPrefix={idPrefix}
+              snippetId={snippetId}
+              snippet={snippet}
+              parsedServers={parsedServers}
+              selectedIndex={selectedSnippetIndex}
+              chosenServer={chosenSnippetServer}
+              existingNames={existingNames}
+              attempted={jsonAttempted}
               disabled={saving}
-              onChange={setWhere}
+              textareaRef={snippetInputRef}
+              firstOptionRef={firstSnippetOptionRef}
+              onChangeSnippet={(value) => {
+                setSnippet(value);
+                setJsonAttempted(false);
+                setSubmitError(null);
+              }}
+              onClear={() => {
+                setSnippet("");
+                setSnippetChoice(null);
+                setJsonAttempted(false);
+                snippetInputRef.current?.focus();
+              }}
+              onSelectIndex={(index) => {
+                setSnippetChoice({ text: snippet, index });
+                setJsonAttempted(false);
+                setSubmitError(null);
+              }}
+              onApplyDefinition={applySnippetDefinition}
             />
-            <ModernRows>
-              <ProjectScopeRow
-                projects={projects}
-                scopes={scopes}
-                inDialog
-                hidePersonalChats
-                disabled={saving}
-                onChangeProjects={(next) => {
-                  setPickedProjects(next);
-                  setError(null);
-                }}
-              />
-            </ModernRows>
-          </div>
-        ) : null}
-      </div>
+          ) : (
+            <div className="ade-mcp-dlg-stack">
+              {showImportFeedback && importFeedback ? (
+                <div className="ade-mcp-dlg-import-bar" role="status">
+                  <CheckCircle size={14} weight="fill" aria-hidden />
+                  <span className="ade-mcp-dlg-import-bar-text">
+                    {importFeedback.unnamed
+                      ? "Filled from JSON. Give this server a name before adding."
+                      : `Filled ${importFeedback.name} from JSON. Review the details below before adding.`}
+                  </span>
+                  {importFeedback.totalInSnippet > 1 ? (
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      data-variant="link"
+                      disabled={saving}
+                      onClick={() => switchMode("json")}
+                    >
+                      Choose another
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div className="ade-mcp-dlg-field">
+                <div className="ade-mcp-dlg-label-row">
+                  <label htmlFor={nameId}>Name</label>
+                  {isEditing ? <span className="ade-mcp-dlg-optional">Can&apos;t be changed</span> : null}
+                </div>
+                <input
+                  id={nameId}
+                  ref={nameInputRef}
+                  className="kit-input ade-mcp-dlg-mono"
+                  value={form.name}
+                  disabled={isEditing || saving}
+                  placeholder="context7"
+                  maxLength={MCP_REGISTRY_LIMITS.maxNameLength}
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  aria-invalid={showNameError || undefined}
+                  aria-describedby={showNameError ? `${nameId}-error` : `${nameId}-hint`}
+                  onChange={(event) => patch({ name: event.target.value })}
+                  onBlur={() => markTouched("name")}
+                />
+                {showNameError ? (
+                  <p id={`${nameId}-error`} className="ade-mcp-dlg-field-error" role="alert">{nameError}</p>
+                ) : (
+                  <p id={`${nameId}-hint`} className="ade-mcp-dlg-hint">
+                    {isEditing
+                      ? "This tool name is fixed. You can change the account label on the connection page."
+                      : "Agents see its tools under this name. It can't be changed later."}
+                  </p>
+                )}
+              </div>
+
+              {isCommand ? (
+                <>
+                  <div className="ade-mcp-dlg-field">
+                    <label htmlFor={commandId}>Command</label>
+                    <input
+                      id={commandId}
+                      ref={commandInputRef}
+                      className="kit-input ade-mcp-dlg-mono"
+                      value={form.command}
+                      disabled={saving}
+                      placeholder="npx"
+                      spellCheck={false}
+                      autoCapitalize="off"
+                      autoCorrect="off"
+                      aria-invalid={showCommandError || undefined}
+                      aria-describedby={showCommandError ? `${commandId}-error` : `${commandId}-hint`}
+                      onChange={(event) => patch({ command: event.target.value })}
+                      onBlur={() => markTouched("command")}
+                    />
+                    {showCommandError ? (
+                      <p id={`${commandId}-error`} className="ade-mcp-dlg-field-error" role="alert">{commandError}</p>
+                    ) : showCommandSplitHint ? (
+                      <div id={`${commandId}-hint`} className="ade-mcp-dlg-inline-hint">
+                        <span>Looks like arguments are in the command box.</span>
+                        <button
+                          type="button"
+                          className="ade-modern-btn"
+                          data-size="sm"
+                          disabled={saving}
+                          onClick={splitCommandIntoArgs}
+                        >
+                          Move to arguments
+                        </button>
+                      </div>
+                    ) : (
+                      <p id={`${commandId}-hint`} className="ade-mcp-dlg-hint">
+                        A program this computer starts, like <code>npx</code> or <code>uvx</code>.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="ade-mcp-dlg-field">
+                    <div className="ade-mcp-dlg-label-row">
+                      <label htmlFor={argsId}>Arguments</label>
+                      <span className="ade-mcp-dlg-optional">Optional · one per line</span>
+                    </div>
+                    <textarea
+                      id={argsId}
+                      ref={argsInputRef}
+                      className="kit-input ade-mcp-dlg-mono ade-mcp-dlg-textarea"
+                      rows={3}
+                      spellCheck={false}
+                      disabled={saving}
+                      placeholder={"-y\n@upstash/context7-mcp"}
+                      aria-invalid={showArgsError || undefined}
+                      aria-describedby={showArgsError ? `${argsId}-error` : undefined}
+                      value={form.argsText}
+                      onChange={(event) => patch({ argsText: event.target.value })}
+                      onBlur={() => markTouched("args")}
+                    />
+                    {showArgsError ? (
+                      <p id={`${argsId}-error`} className="ade-mcp-dlg-field-error" role="alert">{argsError}</p>
+                    ) : null}
+                    <McpSecretWarnings server={{ transport: "stdio", args: argList }} where="args" />
+                  </div>
+                </>
+              ) : (
+                <div className="ade-mcp-dlg-field">
+                  <label htmlFor={urlId}>Server URL</label>
+                  <input
+                    id={urlId}
+                    ref={urlInputRef}
+                    type="url"
+                    className="kit-input ade-mcp-dlg-mono"
+                    value={form.url}
+                    disabled={saving}
+                    placeholder="https://mcp.example.com/mcp"
+                    spellCheck={false}
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    aria-invalid={showUrlError || undefined}
+                    aria-describedby={showUrlError ? `${urlId}-error` : `${urlId}-hint`}
+                    onChange={(event) => patch({ url: event.target.value })}
+                    onBlur={() => markTouched("url")}
+                  />
+                  {showUrlError ? (
+                    <p id={`${urlId}-error`} className="ade-mcp-dlg-field-error" role="alert">{urlError}</p>
+                  ) : (
+                    <p id={`${urlId}-hint`} className="ade-mcp-dlg-hint">
+                      {editing ? "Changing the URL may require you to sign in again."
+                        : "If this server needs a browser sign-in, you can sign in after adding it."}
+                    </p>
+                  )}
+                  <McpSecretWarnings server={{ transport: form.urlTransport, url: form.url }} where="url" />
+                </div>
+              )}
+
+              {destination && !editProblem ? (
+                <label className="ade-mcp-share-confirm">
+                  <input type="checkbox" checked={!needsDestinationApproval} disabled={saving}
+                    onChange={(event) => {
+                      setApprovedDestination(event.target.checked ? destination : null);
+                      setSubmitError(null);
+                    }} />
+                  {isCommand
+                    ? "Allow the new command to use saved environment variables. Remove or replace any values it shouldn’t receive."
+                    : "Send saved headers to the new URL. Remove or replace any values it shouldn’t receive."}
+                </label>
+              ) : null}
+              <ModernRows>
+                <SecretFieldsDisclosure
+                  idPrefix={idPrefix}
+                  panelId={isCommand ? envPanelId : headersPanelId}
+                  isCommand={isCommand}
+                  isEditing={isEditing}
+                  open={isCommand ? envOpen : headersOpen}
+                  rows={activeFieldRows}
+                  validation={fieldValidation}
+                  showErrors={showFieldsError}
+                  disabled={saving}
+                  revealedIds={revealedFieldIds}
+                  fieldNameRefs={fieldNameRefs}
+                  isSavedField={(fieldName) => savedHere(form.kind, fieldName)}
+                  onToggleOpen={toggleFieldsDisclosure}
+                  onAddRow={addFieldRow}
+                  onUpdateRow={updateFieldRow}
+                  onRemoveRow={removeFieldRow}
+                  onToggleReveal={toggleRevealField}
+                  onBlurField={() => markTouched(isCommand ? "envVars" : "headers")}
+                />
+
+                {!isCommand ? (
+                  <div className="ade-mcp-dlg-disclosure" data-open={protocolOpen ? "true" : undefined}>
+                    <button
+                      type="button"
+                      className="ade-mcp-dlg-disclosure-trigger"
+                      aria-expanded={protocolOpen}
+                      aria-controls={protocolPanelId}
+                      disabled={saving}
+                      onClick={() => setProtocolOpen((prev) => !prev)}
+                    >
+                      <CaretRight size={12} weight="bold" className="ade-mcp-dlg-disclosure-caret" aria-hidden />
+                      <span className="ade-mcp-dlg-disclosure-title">Connection type</span>
+                      <span className="ade-mcp-dlg-disclosure-meta">
+                        {form.urlTransport === "sse" ? "SSE" : "HTTP (auto)"}
+                      </span>
+                    </button>
+
+                    {protocolOpen ? (
+                      <div id={protocolPanelId} className="ade-mcp-dlg-disclosure-body">
+                        <div>
+                          <SettingsSegmented
+                            ariaLabel="Connection type"
+                            value={form.urlTransport}
+                            options={URL_TRANSPORTS}
+                            disabled={saving}
+                            onChange={(urlTransport) => patch({ urlTransport })}
+                          />
+                        </div>
+                        <p className="ade-mcp-dlg-hint">
+                          Not sure? Leave HTTP. {BRAND.NAME} connects after you save and switches to SSE automatically if the server speaks it.
+                        </p>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </ModernRows>
+
+              {!isEditing ? (
+                <div className="ade-mcp-dlg-scope" ref={accessRef}>
+                  <span className="ade-mcp-dlg-section-label">Where it runs</span>
+                  <ModernRows>
+                    <IntegrationScopeRows
+                      where={where}
+                      projects={projects}
+                      scopes={scopes}
+                      inDialog
+                      hidePersonalChats
+                      defaultScopeKind="all_projects"
+                      disabled={saving}
+                      onChangeWhere={(next) => {
+                        scopeEditedRef.current.where = true;
+                        setWhereState(next);
+                        setSubmitError(null);
+                      }}
+                      onChangeProjects={(next) => {
+                        scopeEditedRef.current.projects = true;
+                        setProjectsState(next);
+                        setSubmitError(null);
+                      }}
+                    />
+                    {!review.choice ? <McpProjectExceptions server={proposed}
+                      projects={projects} scopes={scopes} index={index} /> : null}
+                  </ModernRows>
+                  {review.controls}
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+
+        {/* Allows pressing Return inside text inputs to run the primary action. */}
+        <button type="submit" hidden aria-hidden="true" tabIndex={-1} />
+      </form>
     </Dialog>
   );
 }

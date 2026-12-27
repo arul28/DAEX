@@ -7,7 +7,8 @@ import SwiftUI
 /// - `-adePreviewScreen settings-jira-connect` / `settings-jira-connected` / `settings-jira-broken`: the Jira page
 /// - `-adePreviewScreen settings-linear-unchecked`: the Linear page when nobody answered
 /// - `-adePreviewScreen settings-mcp-detail`: Unified MCP detail page (`sentry`, scoped to Mac Studio + DAEX Cloud)
-/// - `-adePreviewScreen settings-mcp-add`: Add MCP server sheet with `"Use it on"` computer tiles (DAEX Cloud unchecked)
+/// - `-adePreviewScreen settings-mcp-project`: Choose accounts and preview project access on a computer or Cloud
+/// - `-adePreviewScreen settings-mcp-add`: Add MCP server sheet (defaults to all current and future computers including DAEX Cloud)
 struct SettingsMcpPreviewHost: View {
   enum Kind {
     case integrations
@@ -15,6 +16,7 @@ struct SettingsMcpPreviewHost: View {
     case jira(SettingsJiraStatus)
     case linear(LinearConnectionStatus)
     case detail
+    case projectDetail
     case addSheet
   }
 
@@ -54,6 +56,10 @@ struct SettingsMcpPreviewHost: View {
       NavigationStack {
         LinearConnectionScreen(store: LinearPaneStore(sync: syncService), previewStatus: status)
       }
+    case .projectDetail:
+      NavigationStack {
+        SettingsProjectDetailPage(projectId: "proj_ade", syncService: syncService, mcpStore: mcpStore)
+      }
     case .detail:
       NavigationStack {
         SettingsMcpDetailPage(
@@ -67,8 +73,7 @@ struct SettingsMcpPreviewHost: View {
         mode: .create,
         machines: mcpStore.previewMachines ?? [],
         knownProjects: mcpStore.previewProjects ?? [],
-        store: mcpStore,
-        initialWhere: IntegrationWhereScope(mode: "only", machines: ["mac_studio", "macbook_pro"])
+        store: mcpStore
       )
     }
   }

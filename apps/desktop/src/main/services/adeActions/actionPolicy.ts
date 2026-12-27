@@ -591,6 +591,9 @@ export function personOnlyAccountSettingRefusal(
   }
   // One computer's own copy of a setting is guarded like the setting.
   const plainKey = splitAccountDeviceSettingKey(key.trim())?.key ?? key.trim();
+  if (plainKey === "mcp.access" || plainKey.startsWith("mcp.access.") || plainKey === "mcp.off" || plainKey === "mcp.servers") {
+    return { kind: "policy", message: "Use the MCP connection card or let the person manage connections in Settings." };
+  }
   if (PERSON_ONLY_ACCOUNT_SETTINGS.has(plainKey)) {
     return { kind: "policy", message: LANE_SHARE_PERSON_ONLY_MESSAGE };
   }

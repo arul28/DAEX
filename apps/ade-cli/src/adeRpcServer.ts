@@ -10012,6 +10012,7 @@ async function runTool(args: {
       const userMcp = await resolveTrackedCliUserMcp({
         provider,
         cwd: laneWorktreePath,
+        projectRoot: runtime.projectRoot,
         instance: launchInstance,
         presetEnv: trackedPreset?.preset?.env ?? null,
       });
