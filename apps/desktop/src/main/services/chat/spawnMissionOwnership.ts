@@ -62,6 +62,119 @@ export const countHumanChildMessagesForTurn = (
   return count;
 };
 
+const isActiveTurnUserMessage = (
+  event: Extract<AgentChatEvent, { type: "user_message" }>,
+): boolean => {
+  if (
+    event.deliveryState === "queued"
+    || event.deliveryState === "submitted"
+    || event.deliveryState === "unconfirmed"
+    || event.deliveryState === "failed"
+    || event.deliveryState === "unprocessed"
+  ) {
+    return false;
+  }
+  const steerId = event.steerId?.trim();
+  if (steerId && !steerReachedModel(event.deliveryState)) return false;
+  return true;
+};
+
+const isOpeningTurnUserMessage = (
+  event: Extract<AgentChatEvent, { type: "user_message" }>,
+): boolean => isActiveTurnUserMessage(event) && (!event.steerId?.trim() || event.deliveryState === "delivered");
+
+const ownTurnEventId = (event: AgentChatEvent): string => {
+  switch (event.type) {
+    case "user_message":
+    case "status":
+    case "done":
+    case "text":
+    case "reasoning":
+    case "tool_call":
+    case "tool_result":
+    case "error":
+      return event.turnId?.trim() || "";
+    default:
+      return "";
+  }
+};
+
+/**
+ * True when `turnId` was opened (or steered) by a PR Watch / Ship wake whose
+ * structured metadata reported `checksPassed: true`. Handles both direct
+ * `user_message.turnId` (Claude/ACP) and id-less opening `user_message` rows
+ * whose turn id lands on a subsequent own turn event (Codex optimistic start
+ * or queued opening), skipping late events/receipts from earlier turns without
+ * bleeding into later turns.
+ */
+export const turnHasChecksPassedPrWatchWake = (
+  history: readonly AgentChatEventEnvelope[],
+  turnId: string,
+): boolean => {
+  const targetTurnId = turnId.trim();
+  if (!targetTurnId) return false;
+  const seenTurnIdsBefore = new Set<string>();
+  let historyHasTargetTurnId: boolean | null = null;
+  const hasOwnTargetTurnId = (): boolean => {
+    if (historyHasTargetTurnId !== null) return historyHasTargetTurnId;
+    historyHasTargetTurnId = history.some((envelope) => {
+      if (envelope.provenance?.targetKind === "codex_subagent") return false;
+      return ownTurnEventId(envelope.event) === targetTurnId;
+    });
+    return historyHasTargetTurnId;
+  };
+  for (let index = 0; index < history.length; index += 1) {
+    const envelope = history[index];
+    if (envelope.provenance?.targetKind === "codex_subagent") continue;
+    const event = envelope.event;
+    const envelopeTurnId = ownTurnEventId(event);
+    if (
+      event?.type === "user_message"
+      && event.metadata?.prWatchWake?.checksPassed === true
+      && isActiveTurnUserMessage(event)
+    ) {
+      const messageTurnId = event.turnId?.trim();
+      if (messageTurnId) {
+        if (messageTurnId === targetTurnId) return true;
+      } else if (isOpeningTurnUserMessage(event)) {
+        let resolvedId: string | null = null;
+        let boundaryReached = false;
+        for (let next = index + 1; next < history.length; next += 1) {
+          const nextEnvelope = history[next];
+          if (nextEnvelope.provenance?.targetKind === "codex_subagent") continue;
+          const nextEvent = nextEnvelope.event;
+          const nextTurnId = ownTurnEventId(nextEvent);
+          // A late event or receipt belonging to a turn that already existed
+          // before this optimistic opening cannot own or close the new turn.
+          if (nextTurnId && seenTurnIdsBefore.has(nextTurnId)) continue;
+          if (nextEvent.type === "user_message") {
+            if (isOpeningTurnUserMessage(nextEvent)) {
+              boundaryReached = true;
+              break;
+            }
+            continue;
+          }
+          if (nextTurnId) {
+            resolvedId = nextTurnId;
+            break;
+          }
+          if (nextEvent.type === "done") {
+            boundaryReached = true;
+            break;
+          }
+        }
+        if (resolvedId) {
+          if (resolvedId === targetTurnId) return true;
+        } else if (!boundaryReached && !hasOwnTargetTurnId()) {
+          return true;
+        }
+      }
+    }
+    if (envelopeTurnId) seenTurnIdsBefore.add(envelopeTurnId);
+  }
+  return false;
+};
+
 export const formatHumanChildMessageAnnotation = (count: number): string | null => {
   if (count <= 0) return null;
   if (count === 1) return "The user also sent 1 message to this chat.";
