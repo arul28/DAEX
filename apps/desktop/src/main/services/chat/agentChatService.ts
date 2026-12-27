@@ -4527,6 +4527,7 @@ type AcceptedCodexSteer = {
   metadata?: AgentChatEventMetadata | null | undefined;
   turnId: string;
   acceptedAt: string;
+  queuedOpening?: boolean;
   unanswered?: boolean;
   ended?: "unprocessed" | "unconfirmed";
 };
@@ -57921,6 +57922,14 @@ export function createAgentChatService(args: {
     });
   };
 
+  const registerCodexSteer = (runtime: CodexRuntime, steer: AcceptedCodexSteer) => {
+    const accepted = runtime.acceptedSteersByTurnId.get(steer.turnId) ?? new Map<string, AcceptedCodexSteer>();
+    accepted.set(steer.steerId, steer);
+    runtime.acceptedSteersByTurnId.set(steer.turnId, accepted);
+    evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
+    return accepted;
+  };
+
   // Register before the RPC. Codex may emit the item, or even finish the
   // turn, before replying. Both direct and compaction-held steers use the
   // same identity and the full text input (including attachment labels).
@@ -57930,13 +57939,10 @@ export function createAgentChatService(args: {
     onRefused?: (steer: AcceptedCodexSteer) => void,
   ): Promise<void> => {
     const { steerId } = row;
-    const accepted = runtime.acceptedSteersByTurnId.get(turnId) ?? new Map<string, AcceptedCodexSteer>();
     const steer: AcceptedCodexSteer = {
       ...row, turnId, acceptedAt: "", providerText: codexUserMessageItemText({ content: input }) || row.providerText,
     };
-    accepted.set(steerId, steer);
-    runtime.acceptedSteersByTurnId.set(turnId, accepted);
-    evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
+    const accepted = registerCodexSteer(runtime, steer);
     let writeAttempted = false;
     try {
       await runtime.request("turn/steer", { threadId, expectedTurnId: turnId, input, clientUserMessageId: steerId }, {
@@ -58082,12 +58088,18 @@ export function createAgentChatService(args: {
     const normalizedTurnId = turnId?.trim();
     if (!opening || !normalizedTurnId) return;
     if (opening.turnId && opening.turnId !== normalizedTurnId) return;
-    emitAcceptedCodexSteerState(managed, {
+    const restored: AcceptedCodexSteer = {
       ...opening,
       steerId: opening.steerId ?? normalizedTurnId,
       turnId: normalizedTurnId,
       acceptedAt: "",
-    }, "unprocessed");
+    };
+    // A queued opening bypassed turn/steer. Keep the same ended candidate
+    // that transcript hydration would restore for Run next's receipt check.
+    if (restored.steerId !== normalizedTurnId) {
+      registerCodexSteer(runtime, { ...restored, queuedOpening: true, ended: "unprocessed" });
+    }
+    emitAcceptedCodexSteerState(managed, restored, "unprocessed");
     logger.info("agent_chat.codex_opening_prompt_unread", {
       sessionId: managed.session.id,
       turnId: normalizedTurnId,
@@ -58127,6 +58139,12 @@ export function createAgentChatService(args: {
       // An omitted page, missing item list or possible legacy text match
       // cannot establish absence. Never infer it from an RPC failure.
       if (replay && turn.id === replay.turnId && turn.status === "interrupted" && Array.isArray(turn.items)) {
+        // For the opening itself, any item is evidence the turn got under
+        // way. Its first user item cannot be dismissed as a different prompt.
+        if (replay.queuedOpening) {
+          unread = turn.items.length === 0;
+          continue;
+        }
         // The opening prompt can lack an id. Further unidentified
         // user items could be a transformed steer without its receipt.
         unread = turn.items.every((value, index) => {
@@ -58175,6 +58193,7 @@ export function createAgentChatService(args: {
       state: string;
     }>();
     const terminalTurnIds = new Map<string, boolean>();
+    const queuedOpenings = new Set<string>();
     const resolvedSteerIds = new Set<string>();
     const noticedSteerIds = new Set<string>();
 
@@ -58194,6 +58213,8 @@ export function createAgentChatService(args: {
         continue;
       }
       if (event.type !== "user_message" || !event.steerId) continue;
+      // turn/start writes the queued bubble as delivered before it has a turn id.
+      if (!event.turnId && event.deliveryState === "delivered") queuedOpenings.add(event.steerId);
       if (!event.turnId && event.deliveryState !== "queued") continue;
       latestBySteerId.set(event.steerId, {
         steer: {
@@ -58205,6 +58226,7 @@ export function createAgentChatService(args: {
           contextAttachments: event.contextAttachments ?? [],
           ...(event.metadata ? { metadata: event.metadata } : {}),
           acceptedAt: envelope.timestamp,
+          queuedOpening: queuedOpenings.has(event.steerId) || !!event.metadata?.scheduledWake,
         },
         state: event.deliveryState ?? "",
       });
@@ -58257,12 +58279,8 @@ export function createAgentChatService(args: {
         steer.ended = terminalTurnIds.get(steer.turnId) ? "unprocessed" : "unconfirmed";
         emitAcceptedCodexSteerState(managed, steer, steer.ended);
       }
-      const acceptedForTurn = runtime.acceptedSteersByTurnId.get(steer.turnId)
-        ?? new Map<string, AcceptedCodexSteer>();
-      acceptedForTurn.set(steer.steerId, steer);
-      runtime.acceptedSteersByTurnId.set(steer.turnId, acceptedForTurn);
+      registerCodexSteer(runtime, steer);
     }
-    evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
     void readCodexSteerReceipts(managed, runtime);
   };
 
