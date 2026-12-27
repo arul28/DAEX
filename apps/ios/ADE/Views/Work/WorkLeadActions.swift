@@ -437,7 +437,7 @@ struct WorkLeadPresentations: ViewModifier {
           sessionId: lead.id,
           chatTitle: lead.session.title,
           machineKey: lead.place.machineKey == syncService.focusedMachineKey ? nil : lead.place.machineKey,
-          machineName: syncService.chatMachineName(sessionId: lead.id) ?? "this computer",
+          machineName: syncService.machineName(of: lead.place),
           onMade: { _ in onMadeScout() }
         )
       }

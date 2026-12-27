@@ -348,6 +348,21 @@ extension SyncService {
     )
   }
 
+  /// The copy that one computer's part of an "every computer" list is about.
+  func place(of copy: ProjectCopyMachine) -> SyncPlace {
+    guard !copy.isFocused else { return openProjectPlace }
+    let projectId = syncFleetParseMarkedProjectId(copy.projectId)?.projectId ?? copy.projectId
+    return place(machineKey: copy.machineKey, projectId: projectId, rootPath: copy.rootPath)
+  }
+
+  /// The computer of a place, by the name every list shows.
+  func machineName(of place: SyncPlace) -> String {
+    if let machineKey = place.machineKey, machineKey != focusedMachineKey {
+      return machineFleet?.machine(for: machineKey)?.name ?? "that computer"
+    }
+    return isCloudFleetKey(focusedMachineKey) ? ADECloudMachine.name : focusedMachineAccountName ?? "this computer"
+  }
+
   /// Where a command about this chat goes now.
   func place(ofSession sessionId: String) -> SyncPlace {
     // A row of one saved copy names its computer itself.

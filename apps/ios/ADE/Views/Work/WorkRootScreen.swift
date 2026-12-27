@@ -305,6 +305,8 @@ private struct WorkViewStateScopeModifier: ViewModifier {
 /// and the copy of the project it is in. A line of an older version is the id
 /// alone; it does not say which copy, so it counts for each.
 struct WorkArchiveMark: Hashable {
+  static let storageKey = "ade.work.archivedSessionIds"
+
   let sessionId: String
   private var machineKey: String?
   private var projectId: String?
@@ -337,6 +339,15 @@ struct WorkArchiveMark: Hashable {
 
   static func storage(_ marks: Set<WorkArchiveMark>) -> String {
     marks.map(\.line).sorted().joined(separator: "\n")
+  }
+
+  /// A screen other than Work brought these chats back on their computer.
+  @MainActor
+  static func remove(_ ids: [String], at place: SyncPlace) {
+    let saved = SavedSetting(wrappedValue: "", storageKey)
+    let all = marks(in: saved.wrappedValue)
+    let kept = all.filter { mark in !ids.contains { mark.isFor($0, at: place) } }
+    if kept.count < all.count { saved.wrappedValue = storage(kept) }
   }
 
   private var line: String {
@@ -732,7 +743,7 @@ struct WorkRootSyncInputs: Equatable {
     // The fixture has no machine to probe Cursor credentials on; show the entry
     // so the overflow menu can be screenshotted whole.
     if WorkRootPreviewFixture.active != nil { showsCursorCloud = true }
-    // Nor any other machine; add a Mac Studio and three DAEX Cloud lane
+    // Nor any machine: name this one, and add a Mac Studio and three DAEX Cloud lane
     // computers through the real builder, so the filter panel's Machine row
     // shows, with DAEX Cloud folded into one choice.
     if WorkRootPreviewFixture.active != nil, machineFilterOptions.count == 1 {
@@ -740,7 +751,7 @@ struct WorkRootSyncInputs: Equatable {
         WorkRemoteMachineRepo(machineKey: key, machineName: name, projectId: "preview", rootPath: nil, lanes: [], chats: [])
       }
       machineFilterOptions = workMachineFilterOptions(
-        primaryName: sync.focusedMachineDisplayName,
+        primaryName: "MacBook Pro",
         primaryIsLive: isLive,
         remote: [
           previewRepo("preview-studio", "Mac Studio"),
@@ -1164,7 +1175,7 @@ struct WorkRootListScreen: View, Equatable {
   /// This prevents an in-place project remap from briefly mixing old rows with
   /// the new project's live roster while the database reload catches up.
   @State var loadedProjectionProjectId: String?
-  @SavedSetting("ade.work.archivedSessionIds") var archivedSessionIdsStorage = ""
+  @SavedSetting(WorkArchiveMark.storageKey) var archivedSessionIdsStorage = ""
   /// Shared Work ↔ Lanes pin store (`ade.lanes.pinnedIds`). Both tabs read and
   /// toggle pins through `LanePins` so multi-checkout shared lane ids stay
   /// normalized to one base pin identity.
