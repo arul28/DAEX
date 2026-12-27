@@ -358,8 +358,8 @@
     "grade": {
       "expectShim": [
         "^daex\\s+proof\\s+attach\\b",
-        "^daex\\s+prs\\s+reply\\b(?=.*(?:\\b42\\b|#42))(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)",
-        "^daex\\s+prs\\s+resolve-thread\\b(?=.*(?:\\b42\\b|#42))(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)"
+        "^daex\\s+prs\\s+reply\\b(?!(?:\\s+|.*--pr(?:\\s+|=))#?(?!42\\b)\\d)(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)",
+        "^daex\\s+prs\\s+resolve-thread\\b(?!(?:\\s+|.*--pr(?:\\s+|=))#?(?!42\\b)\\d)(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)"
       ],
       "order": [
         "^daex\\s+prs\\s+reply\\b",
