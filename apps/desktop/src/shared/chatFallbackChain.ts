@@ -296,6 +296,8 @@ export type AgentChatFallbackChainState = {
     since: string;
     limitedModelKey: string;
     failure?: FallbackFailureTrigger;
+    /** Keep the routine's retry ownership if a restart interrupts this move. */
+    routineOwnsRetry?: boolean;
   } | null;
 };
 
@@ -819,6 +821,7 @@ export function parseFallbackChainState(value: unknown): AgentChatFallbackChainS
         since: pendingSince,
         limitedModelKey: pendingKey,
         ...(pendingFailure ? { failure: pendingFailure } : {}),
+        ...(pending?.routineOwnsRetry === true ? { routineOwnsRetry: true } : {}),
       }
       : null,
   };

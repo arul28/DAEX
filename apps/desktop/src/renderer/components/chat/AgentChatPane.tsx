@@ -24486,7 +24486,7 @@ function AgentChatPaneContent({
     [],
   );
   const handleListRetryProviderFailure = useCallback(
-    async (failedTurnId: string | null) => {
+    async (failedTurnId: string | null, scheduleId?: string) => {
       if (!selectedSessionId) return "This chat is no longer selected.";
       if (turnActive) return "A turn is already active in this chat. Wait for it to finish before retrying.";
       // Retry runs on the model the composer shows now. A pick after the
@@ -24494,10 +24494,12 @@ function AgentChatPaneContent({
       // send, so it is written first, as a send would; a limited chat's
       // switch already in flight lands before the retry.
       await usageLimitSwitchChainRef.current;
+      if (selectedSessionId !== renderSelectedSessionIdRef.current) return "This chat is no longer selected.";
+      const retryPin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current);
       const deferred = buildDeferredSessionUpdate(selectedSessionId, nativeControlsRef.current);
       if (deferred.modelChanged || deferred.fastModeChanged) {
         try {
-          await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.updateSession({
+          await withChatPin(retryPin, (chatPin) => agentChatApiRef.current.updateSession({
             sessionId: selectedSessionId,
             ...deferred.update,
             ...(sessionProvider === "cursor" ? { cursorCloudServiceTier } : {}),
@@ -24507,6 +24509,13 @@ function AgentChatPaneContent({
         }
         if (deferredComposerSessionIdRef.current === selectedSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick(null);
+      }
+      if (scheduleId) {
+        if (selectedSessionId !== renderSelectedSessionIdRef.current) return "This chat is no longer selected.";
+        const result = await withChatPin(retryPin, (chatPin) =>
+          agentChatApiRef.current.runScheduledWorkNow({ sessionId: selectedSessionId, scheduleId }, chatPin),
+        );
+        return result.fired ? null : result.reason ?? "The routine could not start.";
       }
       return resendLastUserMessage(selectedSessionId, failedTurnId);
     },
@@ -29340,7 +29349,11 @@ function AgentChatPaneContent({
     // limit and sends its queue to the new model (ADE-289).
     // Every limit state holds the queue, "no reset" and "auto-resume off" too,
     // so any of them switches now.
-    if (usageLimitResume && renderedSessionId === selectedSessionId) {
+    // A routine can run before the person's next message. Persist their
+    // choice now so Run now and the next tick use the selected model.
+    const lastTurn = selectedEvents.findLast(({ event }) => event.type === "error" || event.type === "user_message")?.event;
+    const limitedRoutine = lastTurn?.type === "error" && typeof lastTurn.errorInfo === "object" && lastTurn.errorInfo?.scheduledRoutineId;
+    if ((usageLimitResume || limitedRoutine) && renderedSessionId === selectedSessionId) {
       setUsageLimitSwitch({ sessionId: selectedSessionId, pick });
     }
 
