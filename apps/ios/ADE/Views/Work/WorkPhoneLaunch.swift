@@ -276,6 +276,8 @@ struct WorkPhoneLaunchPlan {
   var projectId: String?
   var projectRootPath: String?
   var originClientId: String?
+  /// Set when the chat starts as a Lead, so its row shows on the Leads shelf at once.
+  var lead: SessionLeadConfig? = nil
 
   /// A chat links the picked issues after its create; a CLI carries them in its own call.
   var linksIssues: Bool { kind == .chat && !issues.isEmpty }
@@ -804,6 +806,7 @@ final class WorkPhoneLaunches {
       sequence: -1
     )
     snapshot.runByPhone = true
+    snapshot.lead = plan.lead
     let run = WorkPhoneLaunchRun(launchId: launchId, plan: plan, machine: machine, store: store, pendingFileRefs: pendingFileRefs)
     runs[launchId] = run
     targets[launchId] = target

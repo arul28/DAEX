@@ -659,8 +659,8 @@ struct WorkSidebarSectionHeader: View {
 /// a colour row that silently fails.
 ///
 /// Desktop items with no phone analogue are deliberately absent, not forgotten:
-/// Open in / Remove from Split, Close Other Tabs, Select All Lanes and Reveal in
-/// Finder all describe a windowing model a phone does not have.
+/// Open in / Remove from Split, Close Other Tabs and Select All Lanes need tabs
+/// and splits; Reveal in Finder and Open in an editor need the lane's own files.
 struct WorkSessionLaneMenuActions {
   var colorAvailable: Bool = false
   var manageAvailable: Bool = false
@@ -678,15 +678,20 @@ struct WorkSessionLaneMenuActions {
   /// Per lane: it has its own DAEX Cloud computer, so the account can delete
   /// it, awake or asleep.
   var canDelete: (LaneSummary) -> Bool = { _ in false }
+  /// Per lane: its computer renames branches.
+  var canRenameBranch: (LaneSummary) -> Bool = { _ in false }
+  /// The lane's share target, or nil when the phone can't share it now.
+  var shareTarget: (LaneSummary) -> LaneShareTarget? = { _ in nil }
+  var onOpenInLanes: (LaneSummary) -> Void = { _ in }
   var onStartChat: (LaneSummary) -> Void = { _ in }
   var onToggleWorkPin: (LaneSummary) -> Void = { _ in }
   var isWorkPinned: (LaneSummary) -> Bool = { _ in false }
-  var onOpenInWeb: (LaneSummary) -> Void = { _ in }
-  var onCopyLaneLink: (LaneSummary) -> Void = { _ in }
-  var onCopyBranchLink: (LaneSummary) -> Void = { _ in }
-  var onCopyLinearLink: (LaneSummary) -> Void = { _ in }
-  var onCopyPath: (LaneSummary) -> Void = { _ in }
+  /// The lane's pull request, for its links.
+  var pullRequest: (LaneSummary) -> PullRequestListItem? = { _ in nil }
   var onSetColor: (LaneSummary, String?) -> Void = { _, _ in }
+  var onSetEmoji: (LaneSummary, String?) -> Void = { _, _ in }
+  var onAskEmoji: (LaneSummary) -> Void = { _ in }
+  var onRenameBranch: (LaneSummary) -> Void = { _ in }
   var onManage: (LaneSummary) -> Void = { _ in }
   var onWakeComputer: (LaneSummary) -> Void = { _ in }
   var onDelete: (LaneSummary) -> Void = { _ in }
@@ -718,8 +723,17 @@ struct WorkLaneContextMenuContent: View {
   let actions: WorkSessionLaneMenuActions
   /// Its computer takes nothing now: only what needs no computer stays.
   var isBlocked = false
+  /// The chat's own menu has "Go to lane" and "Share lane…" beside this one.
+  var isInChatMenu = false
 
   var body: some View {
+    if !isInChatMenu {
+      Button {
+        actions.onOpenInLanes(lane)
+      } label: {
+        Label("Open in Lanes", systemImage: "arrow.up.forward.square")
+      }
+    }
     if !isBlocked {
       Button {
         actions.onStartChat(lane)
@@ -736,37 +750,11 @@ struct WorkLaneContextMenuContent: View {
         systemImage: isPinned ? "pin.slash" : "pin"
       )
     }
-    Button {
-      actions.onOpenInWeb(lane)
-    } label: {
-      Label("Open in web", systemImage: "safari")
+    LaneOpenInWebMenuItem(lane: lane, pullRequest: actions.pullRequest(lane))
+    if !isInChatMenu, !isBlocked, let shareTarget = actions.shareTarget(lane) {
+      LaneShareMenuButton(target: shareTarget)
     }
-    ADEMenu {
-      Button {
-        actions.onCopyLaneLink(lane)
-      } label: {
-        Label("\(Brand.name) lane link", systemImage: "link")
-      }
-      Button {
-        actions.onCopyBranchLink(lane)
-      } label: {
-        Label("Branch link", systemImage: "arrow.triangle.branch")
-      }
-      if primaryLaneLinearIssue(for: lane)?.url != nil {
-        Button {
-          actions.onCopyLinearLink(lane)
-        } label: {
-          Label("Linear issue link", systemImage: "square.on.square")
-        }
-      }
-      Button {
-        actions.onCopyPath(lane)
-      } label: {
-        Label("Path", systemImage: "folder")
-      }
-    } label: {
-      Label("Copy", systemImage: "doc.on.doc")
-    }
+    LaneCopyMenu(lane: lane, pullRequest: actions.pullRequest(lane))
     if !isBlocked { computerItems }
   }
 
@@ -793,6 +781,14 @@ struct WorkLaneContextMenuContent: View {
         }
       } label: {
         Label("Color", systemImage: "paintpalette")
+      }
+      LaneEmojiMenu(lane: lane, onSet: { actions.onSetEmoji(lane, $0) }, onAsk: { actions.onAskEmoji(lane) })
+    }
+    if !resting, actions.canRenameBranch(lane) {
+      Button {
+        actions.onRenameBranch(lane)
+      } label: {
+        Label("Rename branch…", systemImage: "arrow.triangle.branch")
       }
     }
     if resting {
@@ -887,6 +883,14 @@ struct WorkSessionLeadMenuActions {
   var onSaveAsScout: ((TerminalSessionSummary) -> Void)? = nil
 }
 
+/// The rest of the desktop's session menu. A nil action is not offered.
+struct WorkSessionMoreMenuActions {
+  var onOpenInWeb: ((TerminalSessionSummary) -> Void)? = nil
+  var onFallbackChain: ((TerminalSessionSummary) -> Void)? = nil
+  /// Opens the chat that started this one.
+  var onOpenParent: ((TerminalSessionSummary) -> Void)? = nil
+}
+
 /// "Save as Scout" on a Lead, with the scout's own face.
 struct WorkSaveAsScoutLabel: View {
   var body: some View {
@@ -894,8 +898,17 @@ struct WorkSaveAsScoutLabel: View {
   }
 }
 
+/// A chat that a menu, a question or a sheet is about, with where it was as that opened.
+struct WorkSessionTarget: Identifiable, Equatable {
+  let session: TerminalSessionSummary
+  let place: SyncPlace
+  var id: String { session.id }
+}
+
 struct WorkSessionListRow: View {
   let session: TerminalSessionSummary
+  /// Where the row's delete, archive and Lead changes go: the copy it was drawn for.
+  let place: SyncPlace
   let lane: LaneSummary?
   var pullRequest: LanePrTag? = nil
   let chatSummary: AgentChatSessionSummary?
@@ -987,6 +1000,7 @@ struct WorkSessionListRow: View {
   var onRestartAgent: (TerminalSessionSummary) -> Void = { _ in }
   /// Lead menu actions. Nil hides Lead items when the host cannot accept Lead mutations.
   var leadMenu: WorkSessionLeadMenuActions? = nil
+  var moreMenu = WorkSessionMoreMenuActions()
   /// `Hand off ▸` destinations, asked of the brain that owns THIS chat. Each
   /// false hides its item: `chat.handoff`, `chat.startCrossMachineHandoff`, and
   /// the three `automations.*` rule commands.
@@ -1068,8 +1082,13 @@ struct WorkSessionListRow: View {
       || session.attentionRequestedAt != nil
   }
 
+  /// A Lead stays open until the person archives or deletes it: no settle, no
+  /// snooze (desktop `LEAD_STAYS_OPEN_MESSAGE`).
+  private var offersSettle: Bool { lifecycleAvailable && !session.isLead }
+  fileprivate var offersSnooze: Bool { snoozeAvailable && !session.isLead }
+
   fileprivate var canSettle: Bool {
-    lifecycleAvailable
+    offersSettle
       && canonicalPhase != .settled
       && !isActivelyRunning
       && canDismissNeedsYou
@@ -1086,11 +1105,11 @@ struct WorkSessionListRow: View {
   /// here rather than nothing: an item that silently disappears reads as a bug,
   /// while "Resolve input to settle" states the precondition.
   fileprivate var settleBlockedOnInput: Bool {
-    lifecycleAvailable && canonicalPhase == .needsYou && !canDismissNeedsYou
+    offersSettle && canonicalPhase == .needsYou && !canDismissNeedsYou
   }
 
   fileprivate var canUnsettle: Bool {
-    lifecycleAvailable && canonicalPhase == .settled
+    offersSettle && canonicalPhase == .settled
   }
 
   /// "Keep active" only means something against a DECLARED settle — one an
@@ -1098,7 +1117,7 @@ struct WorkSessionListRow: View {
   /// UI merely derived has no column for the pin to hold down, so desktop
   /// restricts the item the same way (`SessionContextMenu.tsx:209`, `:250`).
   fileprivate var canKeepActive: Bool {
-    lifecycleAvailable && cloudRest == nil
+    offersSettle && cloudRest == nil
       && session.settledAt != nil
       && session.resolvedSettleOverride != .active
       && canonicalPhase == .settled
@@ -1166,6 +1185,7 @@ struct WorkSessionListRow: View {
   /// Every field but the actions: a new field belongs in here too.
   fileprivate func offersTheSame(as other: WorkSessionListRow) -> Bool {
     guard session == other.session,
+          place == other.place,
           lane == other.lane,
           chatSummary == other.chatSummary,
           pullRequest == other.pullRequest,
@@ -1204,6 +1224,9 @@ struct WorkSessionListRow: View {
       && autoHandoffAvailable == other.autoHandoffAvailable
       && autoHandoffRuleCount == other.autoHandoffRuleCount
       && (laneMenu == nil) == (other.laneMenu == nil)
+      && (leadMenu == nil) == (other.leadMenu == nil)
+      && (moreMenu.onFallbackChain == nil) == (other.moreMenu.onFallbackChain == nil)
+      && (moreMenu.onOpenParent == nil) == (other.moreMenu.onOpenParent == nil)
       && (onAssignWorkGroup == nil) == (other.onAssignWorkGroup == nil)
       && (onCreateWorkGroup == nil) == (other.onCreateWorkGroup == nil)
   }
@@ -1288,7 +1311,7 @@ struct WorkSessionListRow: View {
           }
           .tint(ADEColor.accent)
         }
-        if snoozeAvailable {
+        if offersSnooze {
           if isSnoozed {
             Button {
               onWake(session)
@@ -1508,11 +1531,20 @@ struct WorkSessionListRow: View {
         }
       }
       if isChat {
-        Button {
-          PushNotificationService.shared.setMuted(!isMuted, sessionId: session.id)
+        ADEMenu {
+          Button {
+            PushNotificationService.shared.setMuted(!isMuted, sessionId: session.id)
+          } label: {
+            Label(isMuted ? "Unmute notifications" : "Mute notifications",
+                  systemImage: isMuted ? "bell" : "bell.slash")
+          }
+          Button {
+            SyncMenuSafePublisher.shared.service.presentSettings(.notifications)
+          } label: {
+            Label("Notification settings…", systemImage: "gearshape")
+          }
         } label: {
-          Label(isMuted ? "Unmute notifications" : "Mute notifications",
-                systemImage: isMuted ? "bell" : "bell.slash")
+          Label(isMuted ? "Notifications, muted" : "Notifications", systemImage: isMuted ? "bell.slash" : "bell")
         }
       }
       if includesSelect {
@@ -1561,7 +1593,7 @@ struct WorkSessionListRow: View {
           Label("Keep active", systemImage: "pin.circle")
         }
       }
-      if snoozeAvailable {
+      if offersSnooze {
         if isSnoozed {
           Button {
             onWake(session)
@@ -1622,8 +1654,16 @@ struct WorkSessionListRow: View {
   /// Section 5 — the agent itself: restart, Lead promotion/customization, promote / demote.
   @ViewBuilder
   fileprivate var agentMenuSection: some View {
-    if isChat && (restartAvailable || leadMenu != nil || canDemoteToPeer || canPromoteToSubagent) {
+    if isChat && (restartAvailable || leadMenu != nil || canDemoteToPeer || canPromoteToSubagent
+      || moreMenu.onFallbackChain != nil || moreMenu.onOpenParent != nil) {
       Section {
+        if let onOpenParent = moreMenu.onOpenParent {
+          Button {
+            onOpenParent(session)
+          } label: {
+            Label("Open \(parentChatTitle ?? "the chat that started it")", systemImage: "arrow.up.left")
+          }
+        }
         if let leadMenu {
           if session.isLead {
             Button {
@@ -1631,6 +1671,7 @@ struct WorkSessionListRow: View {
             } label: {
               Label("Customize Lead…", systemImage: "sparkles")
             }
+            WorkLeadStepsMenuItem(sessionId: session.id)
             if let saveAsScout = leadMenu.onSaveAsScout {
               Button {
                 saveAsScout(session)
@@ -1649,6 +1690,13 @@ struct WorkSessionListRow: View {
             } label: {
               Label("Promote to Lead", systemImage: "sparkles")
             }
+          }
+        }
+        if let onFallbackChain = moreMenu.onFallbackChain {
+          Button {
+            onFallbackChain(session)
+          } label: {
+            Label("Fallback chain…", systemImage: "arrow.triangle.swap")
           }
         }
         if restartAvailable {
@@ -1725,7 +1773,7 @@ struct WorkSessionListRow: View {
       }
       if let lane, let laneMenu {
         ADEMenu {
-          WorkLaneContextMenuContent(lane: lane, actions: laneMenu)
+          WorkLaneContextMenuContent(lane: lane, actions: laneMenu, isInChatMenu: true)
         } label: {
           Label("Lane", systemImage: "square.stack.3d.up")
         }
@@ -1736,6 +1784,13 @@ struct WorkSessionListRow: View {
   /// Section 7 — Copy ▸.
   fileprivate var copyMenuSection: some View {
     Section {
+      if let onOpenInWeb = moreMenu.onOpenInWeb {
+        Button {
+          onOpenInWeb(session)
+        } label: {
+          Label("Open in web", systemImage: "safari")
+        }
+      }
       ADEMenu {
         Button {
           onCopyId(session)
@@ -1768,15 +1823,6 @@ struct WorkSessionListRow: View {
       }
     }
     copyMenuSection
-    if let lane, let laneMenu {
-      Section {
-        Button {
-          laneMenu.onOpenInWeb(lane)
-        } label: {
-          Label("Open in web", systemImage: "safari")
-        }
-      }
-    }
   }
 
   /// Destructive, last, and behind a divider — the whole point of the reorder.
@@ -1795,7 +1841,7 @@ struct WorkSessionListRow: View {
         Button(role: .destructive) {
           onDelete(session)
         } label: {
-          Label(session.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
+          Label(session.isLead ? "Delete Lead…" : "Delete chat", systemImage: "trash")
         }
       }
       if canDeleteStoppedSession(status: status) {
@@ -1848,11 +1894,19 @@ struct WorkSessionActionsMenuContent: View {
       row.blockedMenu(blockedLine, saysWhy: !includesSelect)
     } else {
       let status = normalizedWorkChatSessionStatus(session: row.session, summary: row.chatSummary)
-      if let machineName = row.machineName {
-        // Not an action: where the session runs, at the top of its menu.
+      // A Lead's tile has room for its name only; the desktop says this in the
+      // tile's tooltip.
+      let leadLine = row.session.isLead ? workLeadRowLine(session: row.session, summary: row.chatSummary) : nil
+      if row.machineName != nil || leadLine != nil {
+        // Not actions: what a Lead does or waits for, and where the session runs.
         Section {
-          Label("On \(machineName)", systemImage: "desktopcomputer")
-            .accessibilityLabel("Runs on \(machineName)")
+          if let leadLine { Text(leadLine) }
+          if let machineName = row.machineName {
+            // Inside a sentence the stand-in name has no capital.
+            let place = machineName == SyncService.unnamedComputer ? "this computer" : machineName
+            Label("On \(place)", systemImage: "desktopcomputer")
+              .accessibilityLabel("Runs on \(place)")
+          }
         }
       }
       if let lane = row.lane, let laneMenu = row.laneMenu {

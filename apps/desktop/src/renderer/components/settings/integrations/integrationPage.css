@@ -16,25 +16,6 @@
 .ade-pv-provider.ade-ig-page { container: integrationpage providerpage / inline-size; }
 .ade-ig-route { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 
-/* ── Back to the grid ── */
-.ade-ig-back {
-  align-self: flex-start;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 10px 0 6px;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--kit-text-2, var(--color-muted-fg));
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-.ade-ig-back:hover { color: var(--color-fg); background: color-mix(in srgb, var(--color-fg) 6%, transparent); }
-.ade-ig-back:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
-
 /* ── Header: the maker's banner, then a solid bar ── */
 /* One card. The banner on top carries the identity and is decoration only;
    every control sits on the bar under it, on the theme's own surface, so it
@@ -95,21 +76,12 @@
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 22px;
-  padding: 20px 24px;
+  gap: 20px;
+  padding: 16px 22px;
 }
-.ade-ig-hero-id { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.ade-ig-hero-name {
-  margin: 0;
-  font-size: 28px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.05;
-  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.25);
-}
-.ade-ig-hero-banner[data-light="true"] .ade-ig-hero-name { text-shadow: none; }
-.ade-ig-hero-tagline { margin: 0; font-size: 13px; line-height: 1.45; opacity: 0.9; max-width: 52ch; text-wrap: balance; }
-.ade-ig-hero-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+.ade-ig-hero-id { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ade-ig-hero-tagline { margin: 0; font-size: 13.5px; font-weight: 500; line-height: 1.45; opacity: 0.94; max-width: 52ch; text-wrap: balance; }
+.ade-ig-hero-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
 .ade-ig-chip {
   display: inline-flex;
@@ -209,7 +181,6 @@
 
 @container integrationpage (max-width: 620px) {
   .ade-ig-hero-row { gap: 16px; padding: 16px 18px; }
-  .ade-ig-hero-name { font-size: 24px; }
 }
 
 /* ── Connection details: folded away at the foot of a page ── */

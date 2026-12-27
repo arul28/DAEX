@@ -15,7 +15,7 @@ func workCanBeLead(toolType: String?) -> Bool {
 extension SyncService {
   /// Makes a chat a Lead. It keeps its default look only until the machine has
   /// drawn one that fits the chat.
-  func promoteToLead(sessionId: String, title: String?) async throws {
+  func promoteToLead(sessionId: String, title: String?, at place: SyncPlace? = nil) async throws {
     let draws = supportsLeadAvatarGeneration(sessionId: sessionId)
     try await setSessionLead(
       sessionId: sessionId,
@@ -23,7 +23,8 @@ extension SyncService {
         seed: leadAvatarSeed(title: title, sessionId: sessionId),
         generating: draws
       ),
-      generateAvatar: draws
+      generateAvatar: draws,
+      at: place
     )
   }
 
@@ -141,7 +142,7 @@ extension SyncService {
     return copy
   }
 
-  /// The copy a Lead's own delete goes to.
+  /// The copy a Lead's threads are looked for in.
   private func leadCopy(_ lead: TerminalSessionSummary) -> WorkSessionCopy {
     guard let home = leadHomeOutsideOpenProject(lead) else { return sessionCopy(of: lead) }
     return WorkSessionCopy(
@@ -151,19 +152,19 @@ extension SyncService {
     )
   }
 
-  /// Whether `remote:<deviceId>:<lead id>` is this Lead: its machine, and no
-  /// other project there has a chat with its id. An id two of them share cannot
-  /// say which one it means.
-  private func remoteParentIsLead(_ deviceId: String, leadId: String, copy: WorkSessionCopy) -> Bool {
-    let named = HiddenMachineStore.fleetKey(deviceId: deviceId)
-    if named != copy.machineKey, named == focusedMachineKey || machineFleet?.machine(for: named) != nil { return false }
+  /// Whether `remote:<deviceId>:<chat id>` is the chat of `copy`, by the rule of
+  /// the Work list (`WorkSessionParents.chat`): the computer it names is that
+  /// copy's, and no other project there has a chat with its id. A computer that
+  /// this phone does not know is never the one.
+  private func remoteParentIs(_ deviceId: String, chatId: String, copy: WorkSessionCopy) -> Bool {
+    guard copy.machineKey == HiddenMachineStore.fleetKey(deviceId: deviceId) else { return false }
     let projects = copy.machineKey == focusedMachineKey
       ? rosterProjectsIncludingOlderChats
       : copy.machineKey.flatMap { machineFleet?.machine(for: $0) }?.projects ?? []
-    return projects.filter { project in project.chats.contains { $0.id == leadId } }.count < 2
+    return projects.filter { project in project.chats.contains { $0.id == chatId } }.count < 2
   }
 
-  private func leadThreadLocation(_ thread: TerminalSessionSummary) -> SyncFleetChatLocation? {
+  func leadThreadLocation(_ thread: TerminalSessionSummary) -> SyncFleetChatLocation? {
     let lane = workParseRemoteLaneId(thread.laneId)
     return fleetChatLocation(
       sessionId: thread.id,
@@ -172,26 +173,12 @@ extension SyncService {
     )
   }
 
-  /// Throws unless a call that names only `session`'s id goes to `copy`: a
-  /// chat with this id can be open in another copy of the project, and a row of
-  /// a copy with no route would go to the open project.
-  private func requireLeadThreadRoute(_ session: TerminalSessionSummary, to copy: WorkSessionCopy) throws {
-    guard cloudSessionCopyRef(rowId: session.id) == nil else { return }
-    let owner = leadOwner(of: session.id)
-    guard owner.keepsPhoneRow == copy.isOpenProject,
-          owner.machineKey != copy.machineKey || copy.projectId == nil || owner.projectId == copy.projectId
-    else {
-      throw NSError(domain: "ADE", code: 51, userInfo: [
-        NSLocalizedDescriptionKey: "It is in another copy of this project. Open that copy, then try again.",
-      ])
-    }
-  }
-
-  /// The threads a Lead's delete is about, or nil when it manages none.
-  /// `listedCount` is the Lead's mark, which also counts settled threads the
-  /// list leaves out.
+  /// The threads a Lead's delete is about. Nil for a chat that is no Lead.
+  /// `listedCount` is the host's count of settled threads, which the compact
+  /// list leaves out. `place` is where the Lead was when the menu opened.
   func leadDeletePlan(
     for lead: TerminalSessionSummary,
+    at place: SyncPlace,
     sessions: [TerminalSessionSummary],
     chatSummaries: [String: AgentChatSessionSummary],
     listedCount: Int
@@ -204,97 +191,67 @@ extension SyncService {
       sessions: sessions,
       chatSummaries: chatSummaries,
       copyOf: sessionCopy(of:),
-      remoteParentIsLead: { remoteParentIsLead($0, leadId: lead.id, copy: copy) }
+      remoteParentIs: { remoteParentIs($0, chatId: $1, copy: $2) }
     )
     let count = max(threads.count, listedCount)
-    guard count > 0 else { return nil }
-    let cloudKeys = threads.compactMap { thread -> String? in
-      let key = workParseRemoteLaneId(thread.laneId)?.machineKey
-        ?? remoteChatMachineKey(sessionId: thread.id)
-        ?? focusedMachineKey
-      return isCloudFleetKey(key) ? key : nil
-    }
     let deletedThreadIds = Set(threads.compactMap { cloudSessionRest(for: $0) == .deleted ? $0.id : nil })
-    let borrowedByLead = cloudBorrowedInstances(deletingChats: [lead.id], keepsSubagents: true)
-    let ownIds = Set(borrowedByLead.map(\.id))
-    let borrowedByAll = cloudBorrowedInstances(deletingChats: Set(threads.map(\.id) + [lead.id]))
     let leadRest = cloudSessionRest(for: lead)
     return WorkLeadDeletePlan(
       lead: lead,
+      place: place,
       threads: threads,
+      threadPlaces: Dictionary(threads.map { ($0.id, self.place(ofRow: $0)) }, uniquingKeysWith: { first, _ in first }),
       threadCount: count,
-      cloudCount: Set(cloudKeys).count,
       leadComputerGone: leadRest == .deleted,
       leadComputerAsleep: leadRest == .asleep,
-      deletedThreadIds: deletedThreadIds,
-      borrowedByLead: borrowedByLead,
-      borrowedByThreads: borrowedByAll.filter { !ownIds.contains($0.id) }
+      deletedThreadIds: deletedThreadIds
     )
   }
 
-  /// Deletes a Lead as the person chose. A thread that can't be released or
-  /// deleted stops it with the Lead still there, so no thread is lost with it.
-  func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async throws {
-    if keepsThreads && plan.leadComputerGone {
-      throw NSError(domain: "ADE", code: 50, userInfo: [
-        NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its threads can’t be kept separately.",
-      ])
-    }
-    let copy = leadCopy(plan.lead)
-    let addedTemporaryLeadRoute = registerTemporaryLeadThreadRouteIfNeeded(plan.lead)
-    defer {
-      if addedTemporaryLeadRoute {
-        clearCrossProjectChatScope(sessionId: plan.lead.id)
-      }
-    }
-    try requireLeadThreadRoute(plan.lead, to: copy)
-    if keepsThreads && cloudSessionRest(for: plan.lead) == .asleep {
+  /// Lets a thread go from its Lead, so that the Lead's delete leaves it alone.
+  /// A CLI thread takes no such change: `keepSubagents` keeps it. A thread on
+  /// another resting DAEX Cloud computer stays as it is, with no wake.
+  func releaseLeadThread(_ thread: TerminalSessionSummary, of plan: WorkLeadDeletePlan, at place: SyncPlace) async throws {
+    guard isChatSession(thread) else { return }
+    if let rest = cloudSessionRest(for: thread) {
+      guard rest == .asleep, place.isSame(as: plan.place) else { return }
       try await wakeCloudComputerForChat(sessionId: plan.lead.id)
     }
-    for thread in plan.threads {
-      let isChat = isChatSession(thread)
-      let addedTemporaryRoute = registerTemporaryLeadThreadRouteIfNeeded(thread)
-      defer {
-        if addedTemporaryRoute {
-          clearCrossProjectChatScope(sessionId: thread.id)
-        }
-      }
-      do {
-        if keepsThreads {
-          // CLI threads don't take `updateChatSession`; `keepSubagents: true`
-          // on `chat.delete` keeps them from cascading with the Lead. Threads
-          // on OTHER resting Cloud computers (asleep or deleted) stay as they
-          // are without waking them and burning credits (matches desktop
-          // `DeleteLeadDialog.tsx`).
-          guard isChat, cloudSessionRest(for: thread) == nil else { continue }
-          try requireLeadThreadRoute(thread, to: sessionCopy(of: thread))
-          _ = try await updateChatSession(sessionId: thread.id, spawnKind: AgentChatSpawnKind.peer.wireValue)
-        } else {
-          // Only pass `permanent: true` for saved copies whose own deleted Cloud
-          // computer was called out in the warning dialog — never for live or
-          // sleeping computers, even when the Lead's own computer is gone.
-          let isPermanent = plan.permanentlyDeletesThread(thread.id)
-          try requireLeadThreadRoute(thread, to: sessionCopy(of: thread))
-          if isChat {
-            try await deleteChatSession(sessionId: thread.id, permanent: isPermanent)
-          } else {
-            try await deleteWorkSession(sessionId: thread.id, permanent: isPermanent)
-          }
-        }
-      } catch {
-        let name = thread.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        throw NSError(domain: "ADE", code: 50, userInfo: [
-          NSLocalizedDescriptionKey:
-            "Couldn’t \(keepsThreads ? "release" : "delete") “\(name.isEmpty ? "Untitled" : name)”, so the Lead is still here. \(error.localizedDescription)",
-          NSUnderlyingErrorKey: error,
-        ])
+    try await withLeadThreadRoute(thread) {
+      _ = try commandTarget(ofSession: thread.id, at: place)
+      _ = try await updateChatSession(sessionId: thread.id, spawnKind: AgentChatSpawnKind.peer.wireValue)
+    }
+  }
+
+  /// `permanent`: the sheet said that this saved copy is the last one, because
+  /// its own computer is gone. Never for a live or a sleeping computer.
+  func deleteLeadThread(_ thread: TerminalSessionSummary, at place: SyncPlace, permanent: Bool) async throws {
+    try await withLeadThreadRoute(thread) {
+      if isChatSession(thread) {
+        try await deleteChatSession(sessionId: thread.id, at: place, permanent: permanent)
+      } else {
+        try await deleteWorkSession(sessionId: thread.id, at: place, permanent: permanent)
       }
     }
-    try await deleteChatSession(
-      sessionId: plan.lead.id,
-      permanent: plan.leadComputerGone,
-      keepSubagents: keepsThreads
-    )
+  }
+
+  /// Deletes the Lead's chat and nothing else. On a deleted computer only saved
+  /// copies are left, and they go with it.
+  func deleteLeadChat(_ plan: WorkLeadDeletePlan) async throws {
+    try await withLeadThreadRoute(plan.lead) {
+      try await deleteChatSession(
+        sessionId: plan.lead.id,
+        at: plan.place,
+        permanent: plan.leadComputerGone,
+        keepSubagents: !plan.leadComputerGone
+      )
+    }
+  }
+
+  private func withLeadThreadRoute(_ thread: TerminalSessionSummary, _ run: () async throws -> Void) async throws {
+    let added = registerTemporaryLeadThreadRouteIfNeeded(thread)
+    defer { if added { clearCrossProjectChatScope(sessionId: thread.id) } }
+    try await run()
   }
 
   /// Ensures a cross-machine or foreign-project thread discovered outside
@@ -323,66 +280,24 @@ extension SyncService {
 
 // MARK: - Delete
 
-/// A Lead waiting on the person's answer about its threads.
+/// What a Lead's delete is about, as the phone knew it when the person asked.
 struct WorkLeadDeletePlan: Identifiable, Equatable {
   let lead: TerminalSessionSummary
+  /// Where the Lead and each thread were when the sheet opened.
+  let place: SyncPlace
   let threads: [TerminalSessionSummary]
+  let threadPlaces: [String: SyncPlace]
+  /// With the settled threads that the compact list leaves out.
   let threadCount: Int
-  /// The DAEX Cloud computers its threads run on.
-  let cloudCount: Int
-  /// True when the Lead's own DAEX Cloud computer is gone (saved copies only):
-  /// server deletion cascades to all saved threads and cannot be undone.
+  /// The Lead's own DAEX Cloud computer is gone: only saved copies are left,
+  /// and they go with the Lead.
   var leadComputerGone: Bool = false
-  /// True when the Lead's own DAEX Cloud computer is asleep: choosing "Delete
-  /// Lead, keep threads" wakes that computer so its threads can be preserved.
+  /// The Lead's own DAEX Cloud computer sleeps.
   var leadComputerAsleep: Bool = false
-  /// Managed threads whose own DAEX Cloud computer is already deleted (saved
-  /// copies only): deleting threads permanently destroys these copies.
+  /// Threads whose own DAEX Cloud computer is gone: these saved copies are the last ones.
   var deletedThreadIds: Set<String> = []
-  /// The DAEX Cloud computers it borrowed itself: they go either way.
-  var borrowedByLead: [CloudServerInstance] = []
-  /// Those its threads borrowed: they go only with the threads.
-  var borrowedByThreads: [CloudServerInstance] = []
-
-  var deletedThreadCount: Int { deletedThreadIds.count }
-
-  /// Whether deleting `threadId` permanently destroys a saved copy from a
-  /// deleted DAEX Cloud computer. Strictly per-thread so a deleted Lead
-  /// computer never passes `permanent: true` to threads on other Cloud computers.
-  func permanentlyDeletesThread(_ threadId: String) -> Bool {
-    deletedThreadIds.contains(threadId)
-  }
 
   var id: String { lead.id }
-
-  var message: String {
-    if leadComputerGone {
-      let base = "Its \(Brand.cloudName) computer is gone, so deleting this Lead permanently deletes its saved copies and \(threadCount) thread\(threadCount == 1 ? "" : "s"). This can’t be undone."
-      return cloudPrependingBorrowedDelete(borrowedByLead + borrowedByThreads, subject: .chats, to: base)
-    }
-    var line = "This Lead manages \(threadCount) thread\(threadCount == 1 ? "" : "s")"
-    if cloudCount > 0 {
-      line += " (including \(cloudCount) Cloud computer\(cloudCount == 1 ? "" : "s"))"
-    }
-    let borrowed = cloudBorrowedLeadDeleteSentence(lead: borrowedByLead, threads: borrowedByThreads)
-    let savedNote: String? = deletedThreadCount > 0
-      ? (deletedThreadCount == 1
-        ? "1 thread is a saved copy from a deleted \(Brand.cloudName) computer — deleting threads permanently deletes that saved copy and can’t be undone."
-        : "\(deletedThreadCount) threads are saved copies from deleted \(Brand.cloudName) computers — deleting threads permanently deletes those saved copies and can’t be undone.")
-      : nil
-    let stayComputers: String
-    switch (borrowed != nil, savedNote != nil) {
-    case (false, false): stayComputers = "computers"
-    case (false, true): stayComputers = "live computers"
-    case (true, false): stayComputers = "their own computers"
-    case (true, true): stayComputers = "their own live computers"
-    }
-    let asleepNote: String? = leadComputerAsleep
-      ? "Keeping threads will wake this Lead’s sleeping \(Brand.cloudName) computer."
-      : nil
-    let parts = [borrowed, "\(line).", savedNote, "Lanes and \(stayComputers) stay either way.", asleepNote].compactMap { $0 }
-    return parts.joined(separator: " ")
-  }
 }
 
 // MARK: - Sheets and questions
@@ -390,52 +305,19 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
 /// Everything a Lead's actions put on screen, for the Work list and the open chat.
 struct WorkLeadPresentations: ViewModifier {
   private var syncService: SyncService { SyncMenuSafePublisher.shared.service }
-  @Binding var customizing: TerminalSessionSummary?
-  @Binding var savingAsScout: TerminalSessionSummary?
+  @Binding var customizing: WorkSessionTarget?
+  @Binding var savingAsScout: WorkSessionTarget?
   @Binding var deleting: WorkLeadDeletePlan?
   @Binding var errorMessage: String?
   let onChanged: @MainActor (_ sessionId: String) async -> Void
-  let onDelete: @MainActor (WorkLeadDeletePlan, _ keepsThreads: Bool) async -> Void
+  /// The Lead is gone. The sheet may be hidden by then.
+  let onDeleted: @MainActor (WorkLeadDeletePlan) async -> Void
   let onMadeScout: () -> Void
-  @State private var deletingLead = false
-
-  private func runDelete(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) {
-    guard !deletingLead else { return }
-    deletingLead = true
-    UIAccessibility.post(notification: .announcement, argument: "Deleting Lead")
-    Task { @MainActor in
-      await onDelete(plan, keepsThreads)
-      deletingLead = false
-    }
-  }
 
   func body(content: Content) -> some View {
     content
-      .accessibilityHidden(deletingLead)
-      .overlay {
-        if deletingLead {
-          ZStack {
-            Color.black.opacity(0.18)
-              .ignoresSafeArea()
-            HStack(spacing: 10) {
-              ProgressView()
-                .tint(ADEColor.accent)
-              Text("Deleting…")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .workChatGlass(in: Capsule(style: .continuous))
-          }
-          .transition(.opacity)
-          .accessibilityElement(children: .combine)
-          .accessibilityLabel("Deleting Lead")
-        }
-      }
-      .animation(.default, value: deletingLead)
       .sheet(item: $customizing) { lead in
-        WorkLeadCustomizeSheet(session: lead) {
+        WorkLeadCustomizeSheet(target: lead) {
           await onChanged(lead.id)
         }
       }
@@ -443,24 +325,15 @@ struct WorkLeadPresentations: ViewModifier {
         MakeScoutFromChatSheet(
           store: BotsStore.shared,
           sessionId: lead.id,
-          chatTitle: lead.title,
-          machineKey: syncService.remoteChatMachineKey(sessionId: lead.id),
-          machineName: syncService.chatMachineName(sessionId: lead.id) ?? "this computer",
+          chatTitle: lead.session.title,
+          machineKey: lead.place.machineKey == syncService.focusedMachineKey ? nil : lead.place.machineKey,
+          machineName: syncService.machineName(of: lead.place),
+          place: lead.place,
           onMade: { _ in onMadeScout() }
         )
       }
-      .alert(
-        "Delete this Lead?",
-        isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-        presenting: deleting
-      ) { plan in
-        if !plan.leadComputerGone {
-          Button("Delete Lead, keep threads", role: .destructive) { runDelete(plan, keepsThreads: true) }
-        }
-        Button("Delete Lead & threads", role: .destructive) { runDelete(plan, keepsThreads: false) }
-        Button("Cancel", role: .cancel) {}
-      } message: { plan in
-        Text(plan.message)
+      .sheet(item: $deleting) { plan in
+        WorkLeadDeleteSheet(plan: plan, onDeleted: onDeleted)
       }
       .alert(
         "Couldn’t change this Lead",
@@ -518,7 +391,7 @@ struct WorkLeadPromotionCard: View {
   }
 
   private var threads: String {
-    "\(offer.threadCount) \(offer.threadCount == 1 ? "thread" : "threads")"
+    "\(offer.threadCount) \(offer.threadCount == 1 ? "chat" : "chats")"
   }
 
   var body: some View {
@@ -534,7 +407,7 @@ struct WorkLeadPromotionCard: View {
             Text("Manage these \(threads) as a Lead")
               .font(.subheadline.weight(.semibold))
               .foregroundStyle(.white)
-            Text("Built for longer tasks spanning multiple agents and threads.")
+            Text("Built for longer tasks spanning multiple agents and chats.")
               .font(.caption)
               .foregroundStyle(.white.opacity(0.84))
           }

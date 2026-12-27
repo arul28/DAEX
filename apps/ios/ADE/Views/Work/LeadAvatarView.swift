@@ -86,7 +86,8 @@ func workLeadStatus(
     needsYou: needsYou,
     hasFailed: hasFailed,
     isWaiting: canonical.restingOnPrWatch
-      || session.isSnoozed(now: now)
+      // A thread that only waits is not at work, and the Lead waits for it.
+      || (crew?.status == .running && activeCrewCount == 0)
       || workScheduledWakeIsPending(workEffectiveNextWakeAt(session: session, summary: summary), now: now),
     isDone: !atWork && !needsYou && !hasFailed
       && (phase == .ready || phase == .idle) && !interrupted && !neverPrompted
@@ -100,6 +101,49 @@ func workLeadStatus(
     urgency = .none
   }
   return WorkLeadStatus(appearance: appearance, urgency: urgency)
+}
+
+// MARK: - What a Lead at rest says
+
+/// A Lead's status line while no turn of it runs: what it waits for, else its
+/// own whole note, told as the past, as what it said can be over by now.
+/// `asleep`: its computer sleeps. Mirrors desktop `leadLineAtRest`.
+func workLeadLineAtRest(restLine: String?, statusNote: String?, asleep: Bool = false) -> String? {
+  if let line = nonEmptyTrimmed(restLine) { return line }
+  return nonEmptyTrimmed(statusNote).map { "\(asleep ? "Asleep. " : "")Last note: \($0)" }
+}
+
+/// What a chat at rest waits for on its own: a pull request it watches or its
+/// next scheduled check. Mirrors desktop `leadWaitsForLine`.
+func workSessionWaitsLine(
+  session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  now: Date
+) -> String? {
+  if let watch = summary?.activePrWatch {
+    if watch.count > 1 { return "Waiting for \(watch.count) pull requests" }
+    return watch.githubPrNumber.map { "Waiting for PR #\($0)" } ?? "Waiting for a pull request"
+  }
+  guard let wakeAt = workParsedDate(workEffectiveNextWakeAt(session: session, summary: summary)), wakeAt > now else { return nil }
+  return workNextCheckWaitsLine
+}
+
+let workNextCheckWaitsLine = "Waiting for its next check"
+
+/// The status line of a Lead's row or tile: its own note while its turn runs,
+/// else the line at rest.
+func workLeadRowLine(
+  session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  now: Date = Date()
+) -> String? {
+  if let saved = session.savedLeadLine { return saved }
+  let canonical = workCanonicalSessionState(session: session, summary: summary, now: now)
+  if canonical.phase == .running || canonical.phase == .starting, !canonical.restingOnPrWatch { return nonEmptyTrimmed(session.statusNote) }
+  return workLeadLineAtRest(
+    restLine: workSessionWaitsLine(session: session, summary: summary, now: now),
+    statusNote: session.statusNote
+  )
 }
 
 /// The appearance of a Lead's row or shelf tile. The crew's own trouble shows on

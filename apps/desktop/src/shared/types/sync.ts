@@ -1461,6 +1461,12 @@ export type SyncRosterChat = {
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
   /**
+   * A peer only: whether a person took it out from its parent (`spawnTakeoverMark`),
+   * so a client keeps a Lead's crew under the Lead. Optional: older hosts omit it,
+   * and such a peer stays a row of its own.
+   */
+  reportingTakenOver?: boolean;
+  /**
    * Identity-session marker used to reject stale/legacy roster rows on clients.
    * Current hosts omit identity sessions from the normal roster entirely.
    */

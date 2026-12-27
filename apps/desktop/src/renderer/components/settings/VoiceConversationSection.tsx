@@ -576,7 +576,7 @@ export function VoiceConversationSection({ dictation, moreLines }: { dictation: 
 
       <ModernSection
         group="Voice"
-        title="Voice"
+        title="Call voice"
         hint={off
           ? CALLS_OFF
           : !isDaex

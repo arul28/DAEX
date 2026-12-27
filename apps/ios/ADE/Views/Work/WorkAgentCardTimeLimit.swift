@@ -111,10 +111,7 @@ struct WorkTimedOutCardFold {
     case .pendingInputResolved(let itemId, let resolution, _):
       if resolution == "timed_out", askers[itemId] != nil, !itemIds.contains(itemId) { itemIds.append(itemId) }
     case .userMessage:
-      // Another agent's message (`sentBy`) is not the person's either.
-      if !envelope.userMessageWrittenByAde, !envelope.userMessageFromSideChat, envelope.userMessageProvenance == nil {
-        itemIds.removeAll()
-      }
+      if !envelope.userMessageIsAutomatic { itemIds.removeAll() }
     case .status(let turnStatus, _, _):
       if turnStatus == "started", envelope.statusSilentTurn != true { itemIds.removeAll() }
     case .done:

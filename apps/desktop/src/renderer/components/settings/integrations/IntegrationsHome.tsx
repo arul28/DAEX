@@ -54,6 +54,7 @@ import { Banner } from "../../ui/notice";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { useAnchoredActionMenu } from "../../remoteTargets/MachineActionsMenu";
 import { Z_LAYERS } from "../../ui/zLayers";
+import { SettingsHeaderActions } from "../primitives";
 import { ComposioAppIcon, MacAppIcon } from "./appIcons";
 import type { ComposioConnectionsState } from "./useComposioConnections";
 import type { AllMacAppsState } from "./useAllMacApps";
@@ -509,10 +510,7 @@ export function IntegrationsHome({
 
   return (
     <div id="connect-apps" data-settings-anchor="connect-apps" className="ade-ig-home ade-ca-home">
-      <MachineIntegrationWarning />
-
-      <div className="ade-ca-header">
-        <h3 className="ade-ca-title">Connect apps</h3>
+      <SettingsHeaderActions>
         <button
           type="button"
           className="ade-ca-connected"
@@ -533,7 +531,9 @@ export function IntegrationsHome({
             {attentionCount > 0 ? <span className="ade-ca-attention">, {attentionCount} {attentionCount === 1 ? "needs" : "need"} you</span> : null}
           </span>
         </button>
-      </div>
+      </SettingsHeaderActions>
+
+      <MachineIntegrationWarning />
 
       <label className="ade-ca-search">
         <MagnifyingGlass size={15} aria-hidden />

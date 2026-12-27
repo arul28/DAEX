@@ -209,7 +209,8 @@ extension HubInlineComposer {
       machineName: target.remoteRepo?.machineName,
       projectId: listedProjectId,
       projectRootPath: listedRootPath,
-      originClientId: syncService.pairingDeviceId
+      originClientId: syncService.pairingDeviceId,
+      lead: request.lead
     )
     let syncService = syncService
     let machine = WorkPhoneLaunchMachine.live(
