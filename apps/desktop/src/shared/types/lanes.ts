@@ -664,6 +664,8 @@ export type RecreateMissingWorktreeResult =
 
 export type DeleteLaneArgs = {
   laneId: string;
+  /** Exact branch shown at confirmation. Omitted by legacy callers. */
+  expectedBranchRef?: string | null;
   deleteBranch?: boolean;
   deleteRemoteBranch?: boolean;
   requireRemoteBranchDelete?: boolean;
@@ -686,6 +688,15 @@ export type DeleteLaneArgs = {
    */
   background?: boolean;
 };
+
+/**
+ * Protected requests omit laneId on the wire. An older dispatcher that drops
+ * unknown fields then has no target, even if the host changed after preview.
+ */
+export type DeleteLaneRequest = DeleteLaneArgs | (Omit<DeleteLaneArgs, "laneId"> & {
+  checkedLaneId: string;
+  expectedBranchRef: string | null;
+});
 
 /** The branch on GitHub of a lane whose computer is gone: any copy of the project can delete it. */
 export type DeleteGithubBranchArgs = { branchRef: string };
@@ -973,6 +984,8 @@ export type LaneDeleteRisk = {
   envInitialized: boolean;
   /** This DAEX knows `DeleteLaneArgs.keepChats`. */
   canKeepChats?: boolean;
+  /** Accepts checkedLaneId and enforces expectedBranchRef on delete. */
+  canBindBranch?: boolean;
 };
 
 export type PushMode = "none" | "review_then_push";

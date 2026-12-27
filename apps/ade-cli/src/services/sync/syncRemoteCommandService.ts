@@ -1,4 +1,5 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
+import { readDeleteLaneTarget } from "../../../../desktop/src/shared/laneDeleteFollow";
 import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
 import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../../desktop/src/shared/lead";
 import { spawnTakeoverMark, unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
@@ -2434,7 +2435,7 @@ function parseArchiveLaneArgs(value: Record<string, unknown>, action: string): A
 
 function parseDeleteLaneArgs(value: Record<string, unknown>): DeleteLaneArgs {
   return {
-    laneId: requireString(value.laneId, "lanes.delete requires laneId."),
+    ...readDeleteLaneTarget(value),
     deleteBranch: asOptionalBoolean(value.deleteBranch),
     deleteRemoteBranch: asOptionalBoolean(value.deleteRemoteBranch),
     ...(asTrimmedString(value.remoteName) ? { remoteName: asTrimmedString(value.remoteName)! } : {}),

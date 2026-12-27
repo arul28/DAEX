@@ -166,7 +166,7 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
       const record = asRecord(args);
       emitLifecycle({
         type: "lane-deleted",
-        laneId: stringField(record, "laneId"),
+        laneId: stringField(record, "checkedLaneId") || stringField(record, "laneId"),
         laneName: stringField(record, "laneName") || stringField(record, "name") || "Lane",
       });
       return { leftoverWorktree: null, ...result };

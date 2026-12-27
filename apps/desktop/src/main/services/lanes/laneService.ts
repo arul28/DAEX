@@ -4847,6 +4847,7 @@ export function createLaneService({
   const deleteProgressByLaneId = new Map<string, LaneDeleteProgress>();
   /** A delete running for a lane: its outcome, and the answer a `background` join waits for. */
   type LaneDeleteInFlight = {
+    choices: string;
     result: Promise<DeleteLaneResult>;
     accepted: Promise<DeleteLaneResult>;
   };
@@ -6203,6 +6204,8 @@ export function createLaneService({
     return true;
   };
 
+  const canKeepChats = () => onDeletedLaneRestored != null && laneServiceApi.getPrimaryLane() != null;
+
   /** The delete put the lane's chats in Recently deleted; they go on in the main checkout. The lane is gone either way. */
   const keepChatsOfDeletedLane = async (laneId: string): Promise<RestoredLaneChats | null> => {
     const toLaneId = laneServiceApi.getPrimaryLane()?.laneId;
@@ -6238,8 +6241,21 @@ export function createLaneService({
     if (branchMove) await Promise.race([branchMove, new Promise((resolve) => { setTimeout(resolve, 10_000).unref?.(); })]);
     const row = getLaneRow(laneId);
     if (!row) throw new Error(`Lane not found: ${laneId}`);
+    const checkChoices = (current: LaneRow | null | undefined) => {
+      if (args.expectedBranchRef !== undefined && (branchMovesRunning.has(laneId) || !current || current.branch_ref !== args.expectedBranchRef)) {
+        throw new LaneKeptError("The lane's branch changed or is moving. Open Delete again to check it.");
+      }
+      if (args.keepChats && !canKeepChats()) {
+        throw new LaneKeptError("This computer can't move the chats to the main checkout.");
+      }
+    };
+    checkChoices(row);
     if (args.onlyIfArchived === true && row.status !== "archived") throw new LaneKeptError("Kept: it was restored.");
-    const refuseIfKept = laneDeleteGuard(db, { laneId, wasArchived: row.status === "archived", automatic: runtimeOpts?.automatic });
+    const checkKept = laneDeleteGuard(db, { laneId, wasArchived: row.status === "archived", automatic: runtimeOpts?.automatic });
+    const refuseIfKept = () => {
+      checkChoices(args.expectedBranchRef === undefined ? row : getLaneRow(laneId));
+      checkKept();
+    };
     if (laneReclaimInFlight.has(laneId)) {
       throw new Error("Archive & Reclaim is already running for this lane.");
     }
@@ -6248,6 +6264,18 @@ export function createLaneService({
     }
     if (row.lane_type === "primary") {
       throw new Error("Primary lane cannot be deleted");
+    }
+    // A checkout outside DAEX can move before the lane row catches up.
+    // Detached HEAD has no substitute branch. Its work is saved as usual.
+    const checkCheckout = async () => {
+      const head = (await readHeadSymbolicRef(row.worktree_path))?.trim();
+      if (head !== "HEAD" && head !== "refs/heads/" + branchNameForDelete(row.branch_ref, remoteName)) {
+        throw new LaneKeptError("The checked-out branch doesn't match the lane. Check it before deleting.");
+      }
+    };
+    if (args.expectedBranchRef !== undefined && row.worktree_path && fs.existsSync(row.worktree_path)) {
+      if (await isExpectedGitWorktreeRoot(row.worktree_path)) await checkCheckout();
+      refuseIfKept();
     }
     const deleteOperation = (() => {
       try {
@@ -6429,6 +6457,7 @@ export function createLaneService({
             // An answer for the user, not a defect: keep it out of Sentry issues.
             throw new AdeExpectedError(`${unsavedWork} Enable force delete after confirming warnings.`, "user");
           }
+          if (args.expectedBranchRef !== undefined) await checkCheckout();
           return { detail: unsavedWork ? "dirty (force enabled)" : "clean" };
         });
       }
@@ -6647,6 +6676,7 @@ export function createLaneService({
             });
             await laneServiceApi.pruneDeletedLanes();
           }
+          if (args.expectedBranchRef !== undefined && worktreeIsCheckout) await checkCheckout();
         })();
         return savedWorkPromise;
       };
@@ -6664,6 +6694,7 @@ export function createLaneService({
         // git writes.
         await runStep("git_worktree_remove", async () => {
           await ensureWorkSaved();
+          refuseIfKept();
           const targetPath = normAbs(row.worktree_path);
           // Rails that must hold for ANY worktree path, not just the ones ADE
           // created: never the repository itself, never the worktrees folder,
@@ -10004,11 +10035,19 @@ export function createLaneService({
     ): Promise<DeleteLaneResult> {
       const laneId = args.laneId;
       const background = args.background === true;
+      // Background changes only how the caller waits. Join only the same
+      // confirmed operation, including the distinction between unbound and null.
+      const choices = JSON.stringify([
+        args.expectedBranchRef !== undefined, args.expectedBranchRef,
+        args.deleteBranch ?? true, args.deleteRemoteBranch ?? false, args.requireRemoteBranchDelete ?? false,
+        args.remoteName ?? "origin", args.force ?? false, args.keepChats ?? false,
+        args.onlyIfArchived ?? false, runtimeOpts?.automatic ?? false,
+      ]);
       const running = deleteInFlightByLaneId.get(laneId);
       if (running) {
-        // The first call's options (force, branches) stand, and so does its
-        // answer: a background join waits for the same checks, so a refusal
-        // reaches it as a refusal and not as `accepted`.
+        if (running.choices !== choices) {
+          throw new LaneKeptError("Another delete with different choices is running for this lane.");
+        }
         return background ? await running.accepted : await running.result;
       }
       if (background && !getLaneRow(laneId)) {
@@ -10018,13 +10057,13 @@ export function createLaneService({
       const accepted = new Promise<null>((resolve) => {
         markAccepted = () => resolve(null);
       });
-      const run = runLaneDelete(args, runtimeOpts, () => markAccepted());
+      const run = runLaneDelete({ ...args }, runtimeOpts, () => markAccepted());
       // `accepted` resolves after the checks; `run` rejects when one of them
       // refuses. Racing them answers `accepted` early without hiding a refusal.
       const acceptedResult = Promise.race([accepted, run]).then(
         (result): DeleteLaneResult => result ?? { leftoverWorktree: null, savedWork: null, accepted: true },
       );
-      const inFlight: LaneDeleteInFlight = { result: run, accepted: acceptedResult };
+      const inFlight: LaneDeleteInFlight = { choices, result: run, accepted: acceptedResult };
       // A non-background caller never reads `acceptedResult`; keep its refusal
       // from going unhandled.
       void acceptedResult.catch(() => undefined);
@@ -10305,7 +10344,8 @@ export function createLaneService({
         activePtyCount,
         activeWatcherCount,
         envInitialized: false,
-        canKeepChats: true,
+        canKeepChats: canKeepChats(),
+        canBindBranch: true,
       };
     },
 

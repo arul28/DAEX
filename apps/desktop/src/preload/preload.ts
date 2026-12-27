@@ -703,7 +703,7 @@ import type {
   ArchiveAndReclaimLaneResult,
   DeleteGithubBranchArgs,
   DeleteGithubBranchResult,
-  DeleteLaneArgs,
+  DeleteLaneRequest,
   DeleteLaneResult,
   DevToolsCheckResult,
   DiffChanges,
@@ -9367,9 +9367,10 @@ const adeBridge = {
       clearGitReadCaches();
       return result;
     },
-    delete: async (args: DeleteLaneArgs, pin?: OpenProjectBinding | null): Promise<DeleteLaneResult> => {
+    delete: async (args: DeleteLaneRequest, pin?: OpenProjectBinding | null): Promise<DeleteLaneResult> => {
       clearGitReadCaches();
-      rememberLaneDeleteOrigin(args.laneId, pin ?? currentProjectBinding);
+      const laneId = "checkedLaneId" in args ? args.checkedLaneId : args.laneId;
+      rememberLaneDeleteOrigin(laneId, pin ?? currentProjectBinding);
       // A lane on another machine: the machine answers once the delete is
       // under way, and short progress reads say when it is done, so a slow or
       // dropped link cannot fail it (shared/laneDeleteFollow.ts). The machine
@@ -9379,7 +9380,7 @@ const adeBridge = {
       let result: DeleteLaneResult | null | undefined;
       if (remotePin) {
         result = await deleteLaneAndFollow({
-          laneId: args.laneId,
+          laneId,
           start: () => callPinnedRuntimeAction<DeleteLaneResult>(remotePin, "lane", "delete", { args: { ...args, background: true } }),
           readProgress: () => callPinnedRuntimeAction<LaneDeleteProgress[]>(remotePin, "lane", "listDeleteProgress", {}),
           wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

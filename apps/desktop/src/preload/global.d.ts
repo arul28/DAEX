@@ -363,7 +363,7 @@ import type {
   ArchiveAndReclaimLaneResult,
   DeleteGithubBranchArgs,
   DeleteGithubBranchResult,
-  DeleteLaneArgs,
+  DeleteLaneRequest,
   DevToolsCheckResult,
   DiffChanges,
   DockLayout,
@@ -2885,7 +2885,7 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<ArchiveAndReclaimLaneResult>;
         unarchive: (args: ArchiveLaneArgs, pin: OpenProjectBinding) => Promise<RestoreLaneResult>;
-        delete: (args: DeleteLaneArgs, pin: OpenProjectBinding) => Promise<DeleteLaneResult>;
+        delete: (args: DeleteLaneRequest, pin: OpenProjectBinding) => Promise<DeleteLaneResult>;
         revealWorktree: (args: { laneId: string }, pin: OpenProjectBinding) => Promise<void>;
         /** `rootPath` names a project on this machine; `pin` a project on another one. */
         revealLeftoverWorktree: (
