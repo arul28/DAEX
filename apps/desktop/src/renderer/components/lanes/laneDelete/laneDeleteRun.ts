@@ -190,8 +190,15 @@ async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep:
       else row?.leaveWhenGone();
       if (!done.deleted) return { pick, deleted: false, stays: done.message ? [done.message] : [], ...(done.later ? { later: true } : {}) };
       copied = done.copied;
-      if (done.chatsLeft) stays.push(`${BRAND.NAME} couldn't delete all its chats. Remove the rest in Work.`);
-      if (choices.keepChats && !place.onlyChats) keptChats = "Its chats stay in Work to read.";
+      if (done.withoutCopy && (choices.keepChats || place.onlyChats)) {
+        stays.push("Unsaved chats and recent messages may have been lost. Check Work for saved chats.");
+      } else if (choices.keepChats && !place.onlyChats) {
+        if (done.chatsKept) keptChats = "Saved chats stay in Work to read.";
+        else stays.push(`${BRAND.NAME} couldn't confirm that its chats were kept. Check Work.`);
+      }
+      if (done.chatsKept && !choices.keepChats && !place.onlyChats) {
+        stays.push(`${BRAND.NAME} couldn't delete all its chats. Remove the rest in Work.`);
+      }
     }
   } catch (error) {
     console.warn("[lanes] deleting a lane failed", error);

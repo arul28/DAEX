@@ -57,8 +57,8 @@ export function useCloudLaneDeletes(): ReadonlyMap<string, CloudLaneDeletePhase>
 const CHECK_FRESH_MS = 60_000;
 
 export type CloudLaneRemoval =
-  /** `copied`: DAEX saved its work first, for the undo. `chatsLeft`: chats that should have gone are still there. */
-  | { deleted: true; copied: boolean; chatsLeft: boolean }
+  /** A clean lane can have no undo copy even after a successful save. `chatsKept` covers saved chats only. */
+  | { deleted: true; copied: boolean; withoutCopy: boolean; chatsKept: boolean }
   /** `message` null: the person kept it. `later`: nothing broke, it can't go yet. */
   | { deleted: false; message: string | null; later?: boolean };
 
@@ -78,40 +78,43 @@ export async function removeCloudLane(input: {
   work: { lines: readonly CloudLaneWorkLane[]; unchecked: boolean; copyKept: boolean; restedAt?: number; readAt: number };
   onStep: (message: string) => void;
 }): Promise<CloudLaneRemoval> {
-  const { instanceId, laneName, work, onStep } = input;
+  const { instanceId, laneName, keepChats, work, onStep } = input;
+  const onlyChats = input.onlyChats?.slice();
   if (cloudLaneDeleteUnderWay(instanceId)) return { deleted: false, message: "It is being deleted already." };
   let deleted = false;
   try {
     setCloudLaneDeletePhase(instanceId, "checking");
     const mayLose = work.unchecked || work.lines.length > 0;
-    if (!mayLose && work.restedAt == null && Date.now() - work.readAt > CHECK_FRESH_MS) {
+    let { restedAt } = work;
+    if (!mayLose && restedAt == null && Date.now() - work.readAt > CHECK_FRESH_MS) {
       onStep("Checking for work that isn't on GitHub…");
       const now = await cloudLaneWorkState(instanceId);
       if (now.unpushed !== false) return { deleted: false, message: "Something changed on it since the check. Delete it again to see what." };
+      restedAt = now.restedAt;
     }
     setCloudLaneDeletePhase(instanceId, "deleting");
     const remove = (withoutCopy: boolean) => {
       onStep("This can take a few minutes.");
       return deleteCloudLane(instanceId, {
         skipCheck: true,
-        keepChats: input.keepChats,
-        ...(input.onlyChats ? { onlyChats: input.onlyChats } : {}),
-        ...(work.restedAt != null ? { onlyIfRestedAt: work.restedAt } : {}),
+        keepChats,
+        ...(onlyChats ? { onlyChats } : {}),
+        ...(restedAt != null ? { onlyIfRestedAt: restedAt } : {}),
         ...(withoutCopy ? { withoutCopy: true } : {}),
       });
     };
     let done = await remove(false);
-    let copied = mayLose && work.copyKept;
-    if (!done.ok && done.notSaved) {
+    const withoutCopy = !done.ok && done.notSaved === true;
+    if (withoutCopy) {
+      const chatRisk = keepChats || onlyChats ? " Unsaved chats and recent messages may be lost." : "";
       const anyway = await confirmDialog({
         title: `${BRAND.NAME} couldn't save a copy of ${laneName}`,
-        message: `${done.message} If you delete it now, work that isn't on GitHub is gone.`,
+        message: `${done.message} If you delete it now, work that isn't on GitHub is gone.${chatRisk}`,
         tone: "warning",
         confirmLabel: "Delete without a copy",
         destructive: true,
       });
       if (!anyway) return { deleted: false, message: null };
-      copied = false;
       done = await remove(true);
     }
     if (!done.ok) return { deleted: false, message: done.message, ...(done.retryLater ? { later: true } : {}) };
@@ -120,7 +123,7 @@ export async function removeCloudLane(input: {
     // Its chats went, or move to the lanes without a computer: the list says so now, not after its 30 s wait.
     requestCloudSavedChatsRead();
     readBorrowedComputersAgain();
-    return { deleted: true, copied, chatsLeft: done.chatsKept && !input.keepChats && !input.onlyChats };
+    return { deleted: true, copied: !withoutCopy && mayLose && work.copyKept, withoutCopy, chatsKept: done.chatsKept };
   } finally {
     if (!deleted) setCloudLaneDeletePhase(instanceId, null);
   }
