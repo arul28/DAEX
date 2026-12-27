@@ -1114,6 +1114,7 @@ private struct WorkReportBackMenuPreviewHost: View {
         ForEach(chats, id: \.0.id) { session, summary in
           WorkSessionListRow(
             session: session,
+            place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
             lane: WorkPreviewData.lane,
             chatSummary: summary,
             isArchived: false,
@@ -1159,6 +1160,7 @@ private struct WorkPreviewSessionListScreen: View {
 
           WorkSessionListRow(
             session: WorkPreviewData.terminalSession,
+            place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
             lane: WorkPreviewData.lane,
             chatSummary: WorkPreviewData.chatSummary,
             isArchived: false,
@@ -1240,6 +1242,7 @@ private struct WorkRootPreviewHarness: View {
               ForEach(group.sessions) { session in
                 WorkSessionListRow(
                   session: session,
+                  place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
                   lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
                   chatSummary: WorkPreviewData.rootChatSummaries[session.id],
                   isArchived: false,
@@ -1428,6 +1431,7 @@ private struct WorkStreamGroupsPreviewHost: View {
   ) -> some View {
     WorkSessionListRow(
       session: session,
+      place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
       lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
       chatSummary: WorkPreviewData.rootChatSummaries[session.id],
       isArchived: false,

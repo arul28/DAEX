@@ -485,17 +485,18 @@ extension LanesTabView {
   @ViewBuilder
   func archiveOrRestoreButton(_ snapshot: LaneListSnapshot, archiveRole: ButtonRole? = nil) -> some View {
     let laneLive = canRunLiveActions(for: snapshot.lane.id)
+    let place = Result { try syncService.place(ofLane: snapshot.lane.id) }
     if snapshot.lane.laneType != "primary" {
       if snapshot.lane.archivedAt == nil {
         Button(role: archiveRole) {
-          archiveLane(snapshot)
+          setLane(snapshot, archived: true, at: place)
         } label: {
           Label("Archive", systemImage: "archivebox")
         }
         .disabled(!laneLive)
       } else {
         Button {
-          restoreLane(snapshot)
+          setLane(snapshot, archived: false, at: place)
         } label: {
           Label("Restore", systemImage: "tray.and.arrow.up")
         }
@@ -906,12 +907,8 @@ extension LanesTabView {
     }
   }
 
-  func archiveLane(_ snapshot: LaneListSnapshot) {
-    changeLane(laneArchiveChange(snapshot.lane.id, archived: true, sync: syncService))
-  }
-
-  func restoreLane(_ snapshot: LaneListSnapshot) {
-    changeLane(laneArchiveChange(snapshot.lane.id, archived: false, sync: syncService))
+  func setLane(_ snapshot: LaneListSnapshot, archived: Bool, at place: Result<SyncPlace, Error>) {
+    changeLane(laneArchiveChange(snapshot.lane.id, archived: archived, at: place, sync: syncService))
   }
 
   /// The row changes with the tap; a refusal puts it back and says why.

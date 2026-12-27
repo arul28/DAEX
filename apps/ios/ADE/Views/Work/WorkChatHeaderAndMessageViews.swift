@@ -54,6 +54,8 @@ struct WorkChatHeaderMenuModel: Equatable {
   var sideChatStatus: String? = nil
   /// The chat is a Lead: its items say so.
   var isLead: Bool = false
+  /// Where the chat is: what Delete is about, so the menu follows a change of it.
+  var place: SyncPlace? = nil
   /// The chat's computer takes voice calls, and calls are on for this account.
   var offersCall: Bool = false
 }

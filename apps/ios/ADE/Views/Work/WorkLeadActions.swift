@@ -141,7 +141,7 @@ extension SyncService {
     return copy
   }
 
-  /// The copy a Lead's own delete goes to.
+  /// The copy a Lead's threads are looked for in.
   private func leadCopy(_ lead: TerminalSessionSummary) -> WorkSessionCopy {
     guard let home = leadHomeOutsideOpenProject(lead) else { return sessionCopy(of: lead) }
     return WorkSessionCopy(
@@ -172,26 +172,12 @@ extension SyncService {
     )
   }
 
-  /// Throws unless a call that names only `session`'s id goes to `copy`: a
-  /// chat with this id can be open in another copy of the project, and a row of
-  /// a copy with no route would go to the open project.
-  private func requireLeadThreadRoute(_ session: TerminalSessionSummary, to copy: WorkSessionCopy) throws {
-    guard cloudSessionCopyRef(rowId: session.id) == nil else { return }
-    let owner = leadOwner(of: session.id)
-    guard owner.keepsPhoneRow == copy.isOpenProject,
-          owner.machineKey != copy.machineKey || copy.projectId == nil || owner.projectId == copy.projectId
-    else {
-      throw NSError(domain: "ADE", code: 51, userInfo: [
-        NSLocalizedDescriptionKey: "It is in another copy of this project. Open that copy, then try again.",
-      ])
-    }
-  }
-
   /// The threads a Lead's delete is about, or nil when it manages none.
   /// `listedCount` is the host's count of settled threads, which the compact
-  /// list leaves out.
+  /// list leaves out. `place` is where the Lead was when the menu opened.
   func leadDeletePlan(
     for lead: TerminalSessionSummary,
+    at place: SyncPlace,
     sessions: [TerminalSessionSummary],
     chatSummaries: [String: AgentChatSessionSummary],
     listedCount: Int
@@ -221,7 +207,9 @@ extension SyncService {
     let leadRest = cloudSessionRest(for: lead)
     return WorkLeadDeletePlan(
       lead: lead,
+      place: place,
       threads: threads,
+      threadPlaces: Dictionary(threads.map { ($0.id, self.place(ofRow: $0)) }, uniquingKeysWith: { first, _ in first }),
       threadCount: count,
       cloudCount: Set(cloudKeys).count,
       leadComputerGone: leadRest == .deleted,
@@ -240,14 +228,13 @@ extension SyncService {
         NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its threads can’t be kept separately.",
       ])
     }
-    let copy = leadCopy(plan.lead)
     let addedTemporaryLeadRoute = registerTemporaryLeadThreadRouteIfNeeded(plan.lead)
     defer {
       if addedTemporaryLeadRoute {
         clearCrossProjectChatScope(sessionId: plan.lead.id)
       }
     }
-    try requireLeadThreadRoute(plan.lead, to: copy)
+    _ = try commandTarget(ofSession: plan.lead.id, at: plan.place)
     if keepsThreads && cloudSessionRest(for: plan.lead) == .asleep {
       try await wakeCloudComputerForChat(sessionId: plan.lead.id)
     }
@@ -260,6 +247,7 @@ extension SyncService {
         }
       }
       do {
+        guard let place = plan.threadPlaces[thread.id] else { throw syncPlaceChangedError }
         if keepsThreads {
           // CLI threads don't take `updateChatSession`; `keepSubagents: true`
           // on `chat.delete` keeps them from cascading with the Lead. Threads
@@ -267,18 +255,17 @@ extension SyncService {
           // are without waking them and burning credits (matches desktop
           // `DeleteLeadDialog.tsx`).
           guard isChat, cloudSessionRest(for: thread) == nil else { continue }
-          try requireLeadThreadRoute(thread, to: sessionCopy(of: thread))
+          _ = try commandTarget(ofSession: thread.id, at: place)
           _ = try await updateChatSession(sessionId: thread.id, spawnKind: AgentChatSpawnKind.peer.wireValue)
         } else {
           // Only pass `permanent: true` for saved copies whose own deleted Cloud
           // computer was called out in the warning dialog — never for live or
           // sleeping computers, even when the Lead's own computer is gone.
           let isPermanent = plan.permanentlyDeletesThread(thread.id)
-          try requireLeadThreadRoute(thread, to: sessionCopy(of: thread))
           if isChat {
-            try await deleteChatSession(sessionId: thread.id, permanent: isPermanent)
+            try await deleteChatSession(sessionId: thread.id, at: place, permanent: isPermanent)
           } else {
-            try await deleteWorkSession(sessionId: thread.id, permanent: isPermanent)
+            try await deleteWorkSession(sessionId: thread.id, at: place, permanent: isPermanent)
           }
         }
       } catch {
@@ -292,6 +279,7 @@ extension SyncService {
     }
     try await deleteChatSession(
       sessionId: plan.lead.id,
+      at: plan.place,
       permanent: plan.leadComputerGone,
       keepSubagents: keepsThreads
     )
@@ -326,7 +314,10 @@ extension SyncService {
 /// A Lead waiting on the person's answer about its threads.
 struct WorkLeadDeletePlan: Identifiable, Equatable {
   let lead: TerminalSessionSummary
+  /// Where the Lead and each thread were when the question opened.
+  let place: SyncPlace
   let threads: [TerminalSessionSummary]
+  let threadPlaces: [String: SyncPlace]
   let threadCount: Int
   /// The DAEX Cloud computers its threads run on.
   let cloudCount: Int

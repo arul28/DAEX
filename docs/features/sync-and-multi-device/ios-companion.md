@@ -781,7 +781,11 @@ tabs or a tab gets new content.
   unless the caller names the project or the id names it. A named copy is never
   changed for another one. Chat ids repeat in such a folder too: a Lead's
   delete takes only the threads of its own copy (`workLeadThreads`), and a chat
-  asked for in one copy is there or nowhere (`fleetChatLocation`). A lane or
+  asked for in one copy is there or nowhere (`fleetChatLocation`). Each menu
+  and question for a delete or an archive, of a chat or a lane, takes a
+  `SyncPlace` (computer and project) when it opens. `commandTarget(…, at:)`
+  compares it at each send: when the id leads somewhere else by then, nothing
+  is sent and the person reads why. A lane or
   file that a launch reopens under the focused computer's name keeps that id
   until the computer says which copies it has (`ownLaneId`).
   Lists that show both copies (Lanes, Files, the PR links and lane picker) add
@@ -946,11 +950,17 @@ drift).
 - **A Lead never settles or snoozes.** The phone offers neither action for it
   and ignores a settle or snooze that an older host sent (`snoozeState`,
   `workIsActiveEffectiveLead`): only the archive takes a Lead off its shelf. At
-  rest its line follows `shared/leadRestLine.ts` (`workLeadLineAtRest`).
+  rest its line follows `shared/leadRestLine.ts` (`workLeadLineAtRest`). A
+  settle or snooze that waits in the queue goes out only after the computer's
+  first list on that connection, and is dropped when the chat is a Lead by then.
 - **A Lead keeps its crew** at any depth, in any lane and on any computer
-  (`workCrewLeadId`, the copy of `crewLeadIdOf`). A peer leaves only when the
-  host says `reportingTakenOver: true`. A host that does not send the field
-  leaves its peers as rows of their own.
+  (`WorkSessionParents.crewLeadId`, the copy of `crewLeadIdOf`). A peer leaves
+  when the host says `reportingTakenOver: true`. A host that does not send the
+  field leaves its peers as rows of their own.
+- **One parent rule** (`WorkSessionParents`) for the Work list and Chat Info: a
+  parent is one chat of one project on one computer. When the listed chat with
+  that id is another copy's, or two projects on the named computer have the id,
+  the child keeps a row of its own.
 - `hubChatBoardState` is the Swift copy of the brain's `rosterBoardColumn`.
 
 ### Work session list rows

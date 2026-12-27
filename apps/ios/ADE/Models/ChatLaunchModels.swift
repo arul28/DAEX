@@ -818,7 +818,7 @@ func chatLaunchOptimisticSnapshot(
   now: Date = Date()
 ) -> ChatLaunchSnapshot {
   let timestamp = chatLaunchTimestampFormatter.string(from: now)
-  return ChatLaunchSnapshot(
+  var snapshot = ChatLaunchSnapshot(
     launchId: request.launchId,
     kind: .chat,
     mode: .foreground,
@@ -840,6 +840,8 @@ func chatLaunchOptimisticSnapshot(
     updatedAt: timestamp,
     sequence: -1
   )
+  snapshot.lead = request.chat.lead
+  return snapshot
 }
 
 let chatLaunchTimestampFormatter: ISO8601DateFormatter = {
@@ -876,7 +878,11 @@ func mergeChatLaunchSnapshot(
   _ next: ChatLaunchSnapshot
 ) -> ChatLaunchSnapshot {
   guard let current, current.launchId == next.launchId else { return next }
-  return next.sequence >= current.sequence ? next : current
+  guard next.sequence >= current.sequence else { return current }
+  var merged = next
+  // An older computer does not say the role that this phone asked for.
+  merged.lead = next.lead ?? current.lead
+  return merged
 }
 
 /// Session id → launch id, for an `ade_card` whose cardId is `lane-setup:<launchId>`.

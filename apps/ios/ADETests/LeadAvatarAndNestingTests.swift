@@ -248,6 +248,13 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       spawnKind: .subagent,
       parentId: "remote:mac-studio:lead-1"
     )
+    // The same chat id on another computer is another chat.
+    let otherComputerChild = makeSession(
+      id: "child-other-computer",
+      laneId: "lane-feature-b",
+      spawnKind: .subagent,
+      parentId: "remote:other-mac:lead-1"
+    )
     let crossLaneRegularChild = makeSession(
       id: "child-reg-cross",
       laneId: "lane-feature-c",
@@ -255,10 +262,11 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: "reg-1"
     )
 
-    let all = [leadParent, regularParent, crossLaneLeadChild, remoteRefLeadChild, crossLaneRegularChild]
+    let all = [leadParent, regularParent, crossLaneLeadChild, remoteRefLeadChild, otherComputerChild, crossLaneRegularChild]
     let index = workIndexNestedSubagents(
       sessions: all,
       chatSummaries: [:],
+      parentage: WorkSessionParents(sessions: all, chatSummaries: [:], focusedMachineKey: "machine:mac-studio"),
       now: now,
       visibleParentIds: Set(all.map(\.id))
     )
@@ -267,6 +275,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(index.nestedChildToRootParentId["child-cross"], "lead-1")
     XCTAssertTrue(index.nestedChildIds.contains("child-remote-ref"))
     XCTAssertEqual(index.nestedChildToRootParentId["child-remote-ref"], "lead-1")
+    XCTAssertFalse(index.nestedChildIds.contains("child-other-computer"))
 
     // Non-Lead must NOT tuck cross-lane children
     XCTAssertFalse(index.nestedChildIds.contains("child-reg-cross"))
@@ -689,6 +698,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
 
     let plan = try XCTUnwrap(service.leadDeletePlan(
       for: leadOnGoneCloud,
+      at: service.place(ofRow: leadOnGoneCloud),
       sessions: [leadOnGoneCloud, threadOnGoneCloud, threadOnAsleepCloud, threadOnLiveMac, savedCliCopyOnGoneCloud],
       chatSummaries: [:],
       listedCount: 0
@@ -716,6 +726,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertNil(service.cloudSessionRest(for: threadOnRemoteMac))
     let focusedGonePlan = try XCTUnwrap(service.leadDeletePlan(
       for: focusedGoneLead,
+      at: service.place(ofRow: focusedGoneLead),
       sessions: [focusedGoneLead, threadOnRemoteMac],
       chatSummaries: [:],
       listedCount: 0
@@ -1130,8 +1141,9 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     }
 
     // Sleeping Lead computer notice on WorkLeadDeletePlan.
-    let awakePlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: false)
-    let asleepPlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: true)
+    let place = SyncPlace(machineKey: nil, projectId: nil, rootPath: nil)
+    let awakePlan = WorkLeadDeletePlan(lead: lead, place: place, threads: [runningChild], threadPlaces: [:], threadCount: 1, cloudCount: 0, leadComputerAsleep: false)
+    let asleepPlan = WorkLeadDeletePlan(lead: lead, place: place, threads: [runningChild], threadPlaces: [:], threadCount: 1, cloudCount: 0, leadComputerAsleep: true)
     XCTAssertNotEqual(asleepPlan.message, awakePlan.message)
   }
 
@@ -1314,8 +1326,10 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       chatSummaries: [:],
       now: now
     )
-    // Its shells stay bound to `lead-settled`, never hopping to `outer`.
-    XCTAssertEqual(shellFiling.groupsByParentId["lead-settled"]?.children.map(\.id), ["cli-asking", "shell-idle"])
+    // An idle shell stays bound to `lead-settled`, never hopping to `outer`.
+    // One that waits for input keeps its own row: the shelf has no shell drawer.
+    XCTAssertEqual(shellFiling.groupsByParentId["lead-settled"]?.children.map(\.id), ["shell-idle"])
+    XCTAssertFalse(shellFiling.filedShellIds.contains("cli-asking"))
     XCTAssertNil(shellFiling.groupsByParentId["outer"])
 
     // 3. A corrupted parent loop refuses to nest.

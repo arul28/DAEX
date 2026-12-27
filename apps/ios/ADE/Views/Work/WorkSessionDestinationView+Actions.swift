@@ -2088,8 +2088,9 @@ extension WorkSessionDestinationContent {
     }
   }
 
+  /// `place` is where the chat was as the menu or the question opened.
   @MainActor
-  func deleteCurrentChatSession(confirmed: Bool = false) async {
+  func deleteCurrentChatSession(at place: SyncPlace, confirmed: Bool = false) async {
     let isDeletedCopy = syncService.cloudSessionRest(sessionId) == .deleted
     // A Lead's delete is also about its threads: evaluate the Lead delete plan
     // BEFORE the saved-copy shortcut so deleting a Lead from Hub, notifications,
@@ -2105,6 +2106,7 @@ extension WorkSessionDestinationContent {
       let summaries = syncService.chatSummaryCache.merging(effectiveChatChildRoster.summaries) { _, roster in roster }
       if let plan = syncService.leadDeletePlan(
         for: lead,
+        at: place,
         sessions: candidates,
         chatSummaries: summaries,
         listedCount: lead.settledSubagentCount ?? 0
@@ -2116,11 +2118,12 @@ extension WorkSessionDestinationContent {
     // Ask first when its computer was deleted (no Recently deleted) or when deleting
     // this chat also deletes a borrowed DAEX Cloud computer.
     if !confirmed, isDeletedCopy || !syncService.cloudBorrowedInstances(deletingChats: [sessionId]).isEmpty {
+      savedCopyDeletePlace = place
       savedCopyDeleteConfirmPresented = true
       return
     }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed && isDeletedCopy)
+      try await syncService.deleteChatSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }

@@ -113,6 +113,8 @@ final class WorkPendingInputRescueTests: XCTestCase {
     // Another agent's message is not the person's: the card stays.
     var fromScout = message("How far are you?", sequence: 3)
     fromScout.userMessageProvenance = WorkChatProvenance(metadata: ["sentBy": ["kind": "bot", "botId": "bot-1"]])
+    // Every read of a `sentBy` message sets both.
+    fromScout.userMessageIsAutomatic = true
     XCTAssertNotNil(fromScout.userMessageProvenance)
     transcript.append(fromScout)
     for queue in queues() { XCTAssertEqual(queue.timedOut.map(\.itemId), ["child:1"]) }

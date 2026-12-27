@@ -1053,7 +1053,7 @@ struct WorkRootListScreen: View, Equatable {
   @State var renameText = ""
   @WorkBoxedState var stopRuntimeTarget: TerminalSessionSummary?
   /// A session of a deleted DAEX Cloud computer, asked about before its copy goes.
-  @WorkBoxedState var savedCopyDeleteTarget: TerminalSessionSummary?
+  @WorkBoxedState var savedCopyDeleteTarget: WorkSessionDeleteTarget?
   /// Session-menu sheets and prompts added for desktop parity.
   @WorkBoxedState var tagTarget: TerminalSessionSummary?
   @State var tagText = ""
@@ -1084,6 +1084,8 @@ struct WorkRootListScreen: View, Equatable {
   @State var bulkExportShare: WorkArtifactShareItem?
   @State var bulkBusy: Bool = false
   @State var bulkDeleteConfirmPresented: Bool = false
+  /// What the bulk delete question is about, taken when it opens.
+  @State var bulkDeleteTargets: [WorkSessionDeleteTarget] = []
   @State var navigationMutationPending = false
   /// Coalesces expensive per-lane `listChatSessions` refreshes when the work projection bumps during CRDT sync.
   @State var lastCoalescedChatSummaryRefresh = Date.distantPast
@@ -3021,6 +3023,7 @@ struct WorkRootListScreen: View, Equatable {
       chatSummaries: effectiveChatSummaries,
       archivedSessionIds: sessionPresentation.archivedSessionIds,
       focusedMachineKey: syncService.focusedMachineKey,
+      sharedChatIds: sessionPresentation.sharedChatIds,
       now: Date()
     ))
     // The chat's ⋯ is the list row's own menu (Select aside), wired to the
@@ -3035,7 +3038,11 @@ struct WorkRootListScreen: View, Equatable {
         // run before the list's copy catches up.
         mutedSessionIds: PushNotificationService.shared.mutedSessionIdsSnapshot,
         // The same for what the chat's computer offers.
-        asksCapabilities: true
+        asksCapabilities: true,
+        // The list can hold another copy's row for the open chat, or an older
+        // one: the menu takes the open chat's own place and role.
+        place: syncService.place(ofSession: session.id),
+        openLead: .some(session.lead)
       )
     })
     .environmentObject(syncService)
@@ -3503,7 +3510,10 @@ struct WorkRootListScreen: View, Equatable {
             onStopRuntime: { Task { await performBulkStopRuntime() } },
             onArchive: { Task { await performBulkArchive() } },
             onRestore: { Task { await performBulkRestore() } },
-            onDelete: { bulkDeleteConfirmPresented = true },
+            onDelete: {
+              bulkDeleteTargets = bulkTargets()
+              bulkDeleteConfirmPresented = true
+            },
             onExport: performBulkExport
           )
           .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -3647,14 +3657,14 @@ struct WorkRootListScreen: View, Equatable {
           }
         )
       }
-      .alert("Delete \(bulkSelectedDeletableCount) chat\(bulkSelectedDeletableCount == 1 ? "" : "s")?",
+      .alert("Delete \(bulkDeleteTargets.count) chat\(bulkDeleteTargets.count == 1 ? "" : "s")?",
              isPresented: $bulkDeleteConfirmPresented) {
         Button("Cancel", role: .cancel) {}
         Button("Delete", role: .destructive) {
           Task { await performBulkDelete() }
         }
       } message: {
-        let chatIds = Set(bulkSelectedSessions.filter { isChatSession($0) }.map(\.id))
+        let chatIds = Set(bulkDeleteTargets.map(\.id))
         let borrowed = syncService.cloudBorrowedInstances(deletingChats: chatIds)
         Text(cloudPrependingBorrowedDelete(
           borrowed,
@@ -3868,19 +3878,20 @@ struct WorkRootListScreen: View, Equatable {
         Text("Tags the Claude session so you can find it in Claude's own session list.")
       }
       .alert(
-        savedCopyDeleteTarget.map { isChatSession($0) ? "Delete this chat?" : "Delete this session?" } ?? "Delete this session?",
+        savedCopyDeleteTarget.map { isChatSession($0.session) ? "Delete this chat?" : "Delete this session?" } ?? "Delete this session?",
         isPresented: Binding(
           get: { savedCopyDeleteTarget != nil },
           set: { if !$0 { savedCopyDeleteTarget = nil } }
         ),
         presenting: savedCopyDeleteTarget
-      ) { session in
+      ) { target in
         Button("Cancel", role: .cancel) { savedCopyDeleteTarget = nil }
         Button("Delete", role: .destructive) {
           savedCopyDeleteTarget = nil
-          deleteSavedCopy(session)
+          deleteSavedCopy(target)
         }
-      } message: { session in
+      } message: { target in
+        let session = target.session
         let borrowed = syncService.cloudBorrowedInstances(deletingChats: [session.id])
         let base = syncService.cloudSessionRest(session.id) == .deleted
           ? "Its computer was deleted, so this can't be undone."
@@ -4704,11 +4715,17 @@ struct WorkRootListScreen: View, Equatable {
     boardCard: Bool = false,
     carriesNote: Bool = false,
     mutedSessionIds: Set<String>? = nil,
-    asksCapabilities: Bool = false
+    asksCapabilities: Bool = false,
+    place openPlace: SyncPlace? = nil,
+    openLead: SessionLeadConfig?? = nil
   ) -> WorkSessionListRow {
     // A held order keeps older copies of the rows; what a row says is new.
-    let session = sessionPresentation.rowById[listed.id] ?? listed
+    var session = sessionPresentation.rowById[listed.id] ?? listed
+    if let openLead { session.lead = openLead }
     let rest = syncService.cloudSessionRest(session.id)
+    // Taken as the row and its menu are drawn: the list can go over to another
+    // copy of the project while the menu is open.
+    let place = openPlace ?? syncService.place(ofRow: session)
     let offers = asksCapabilities
       ? WorkRowCapabilities(syncService, sessionId: session.id, rest: rest)
       : bookkeeping.rowCapabilities.capabilities(syncService, sessionId: session.id, rest: rest)
@@ -4723,7 +4740,7 @@ struct WorkRootListScreen: View, Equatable {
         onPromote: promoteSessionToLead,
         onCustomize: { customizeLeadTarget = $0 },
         onDemote: demoteSessionFromLead,
-        onToggleArchive: toggleArchive,
+        onToggleArchive: { toggleArchive($0, at: place) },
         onSaveAsScout: session.isLead && syncService.canSaveLeadAsScout(sessionId: session.id)
           ? { scoutLeadTarget = $0 }
           : nil
@@ -4740,6 +4757,7 @@ struct WorkRootListScreen: View, Equatable {
     )
     return WorkSessionListRow(
       session: session,
+      place: place,
       lane: laneById[session.laneId],
       // Fall back to the resolved lane (name/branch match) so legacy sessions
       // with a stale laneId still surface their PR shortcut.
@@ -4768,7 +4786,7 @@ struct WorkRootListScreen: View, Equatable {
       onPin: togglePin,
       onRename: beginRename,
       onStopRuntime: { session in stopRuntimeTarget = session },
-      onDelete: deleteChatSession,
+      onDelete: { deleteChatSession($0, at: place) },
       onCopyId: copySessionId,
       onCopyDeepLink: copySessionDeepLink,
       onGoToLane: goToLane,
@@ -4793,7 +4811,7 @@ struct WorkRootListScreen: View, Equatable {
       },
       spawnKindUpdateAvailable: offers.spawnKind,
       deleteSessionAvailable: offers.deleteSession,
-      onDeleteSession: deleteWorkSession,
+      onDeleteSession: { deleteWorkSession($0, at: place) },
       // An archived lane's row keeps its chip but offers no lane actions.
       laneMenu: laneById[session.laneId]?.archivedAt == nil ? workLaneMenuActions : nil,
       generateNamesAvailable: offers.generateNames,

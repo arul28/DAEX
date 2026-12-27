@@ -6111,14 +6111,20 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.listSessions", { viewerAllowed: true }, async (payload) => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
     const parsed = parseAgentChatListArgs(payload);
-    return agentChatService.listSessions(parsed.laneId, {
+    const summaries = await agentChatService.listSessions(parsed.laneId, {
       includeAutomation: parsed.includeAutomation,
       includeArchived: parsed.includeArchived,
       includeIdentity: parsed.includeIdentity,
     });
+    return summaries.map((summary) => ({ ...summary, ...spawnTakeoverMark(summary) }));
   });
-  register("chat.getSummary", { viewerAllowed: true }, async (payload) =>
-    requireService(args.agentChatService, "Agent chat service not available.").getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId));
+  // A peer says whether a person took it out (`spawnTakeoverMark`): a phone
+  // leaves the peer of a computer that does not say a row of its own.
+  register("chat.getSummary", { viewerAllowed: true }, async (payload) => {
+    const summary = await requireService(args.agentChatService, "Agent chat service not available.")
+      .getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId);
+    return summary && { ...summary, ...spawnTakeoverMark(summary) };
+  });
   register("chat.createEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const chat = requireService(args.agentChatService, "Agent chat service not available.");
     return chat.createEventWait(createEventWaitSchema.parse(payload));

@@ -139,9 +139,10 @@ extension WorkRootListScreen {
     await reload(refreshRemote: refreshRemote)
   }
 
-  func leadDeletePlan(for session: TerminalSessionSummary) -> WorkLeadDeletePlan? {
+  func leadDeletePlan(for session: TerminalSessionSummary, at place: SyncPlace) -> WorkLeadDeletePlan? {
     syncService.leadDeletePlan(
       for: session,
+      at: place,
       sessions: syncService.leadDeleteCandidateSessions(of: session, additional: mergedSessions),
       chatSummaries: chatSummaries,
       // Not the row's mark: that also counts the crew this delete leaves alone.
@@ -884,15 +885,15 @@ extension WorkRootListScreen {
     }
   }
 
-  func toggleArchive(_ session: TerminalSessionSummary) {
+  func toggleArchive(_ session: TerminalSessionSummary, at place: SyncPlace) {
     Task {
       do {
         if isChatSession(session) {
           if archivedSessionIds.contains(session.id) {
-            try await syncService.unarchiveChatSession(sessionId: session.id)
+            try await syncService.unarchiveChatSession(sessionId: session.id, at: place)
             applyArchivedSessionOverride(sessionIds: [session.id], archived: false)
           } else {
-            try await syncService.archiveChatSession(sessionId: session.id)
+            try await syncService.archiveChatSession(sessionId: session.id, at: place)
             applyArchivedSessionOverride(sessionIds: [session.id], archived: true)
           }
           await reload(refreshRemote: true)
@@ -1591,30 +1592,31 @@ extension WorkRootListScreen {
     syncService.requestedWorkLaneNavigation = nil
   }
 
-  func deleteChatSession(_ session: TerminalSessionSummary) {
-    deleteChatSession(session, confirmed: false)
+  /// `place`: where the row was when its menu opened.
+  func deleteChatSession(_ session: TerminalSessionSummary, at place: SyncPlace) {
+    deleteChatSession(session, at: place, confirmed: false)
   }
 
   /// Asks first when the session's computer was deleted (no Recently deleted)
   /// or when this chat borrowed a DAEX Cloud computer that deleting it also deletes.
-  private func asksBeforeDeleting(_ session: TerminalSessionSummary, confirmed: Bool) -> Bool {
+  private func asksBeforeDeleting(_ session: TerminalSessionSummary, at place: SyncPlace, confirmed: Bool) -> Bool {
     guard !confirmed else { return false }
     let deletedCopy = syncService.cloudSessionRest(session.id) == .deleted
     let hasBorrowed = !syncService.cloudBorrowedInstances(deletingChats: [session.id]).isEmpty
     guard deletedCopy || hasBorrowed else { return false }
-    savedCopyDeleteTarget = session
+    savedCopyDeleteTarget = WorkSessionDeleteTarget(session: session, place: place)
     return true
   }
 
-  func deleteSavedCopy(_ session: TerminalSessionSummary) {
-    if isChatSession(session) {
-      deleteChatSession(session, confirmed: true)
+  func deleteSavedCopy(_ target: WorkSessionDeleteTarget) {
+    if isChatSession(target.session) {
+      deleteChatSession(target.session, at: target.place, confirmed: true)
     } else {
-      deleteWorkSession(session, confirmed: true)
+      deleteWorkSession(target.session, at: target.place, confirmed: true)
     }
   }
 
-  private func deleteChatSession(_ session: TerminalSessionSummary, confirmed: Bool) {
+  private func deleteChatSession(_ session: TerminalSessionSummary, at place: SyncPlace, confirmed: Bool) {
     // Deleting a pending-sync row cancels the queued creation locally.
     if workIsPendingChatCreationSession(session) {
       syncService.cancelPendingChatCreation(id: workPendingChatCreationCommandId(session))
@@ -1635,15 +1637,15 @@ extension WorkRootListScreen {
       return
     }
     // A Lead's delete is also about its threads: ask what happens to them (the question names what they borrowed too).
-    if !confirmed, let plan = leadDeletePlan(for: session) {
+    if !confirmed, let plan = leadDeletePlan(for: session, at: place) {
       leadDeletePlan = plan
       return
     }
-    if asksBeforeDeleting(session, confirmed: confirmed) { return }
+    if asksBeforeDeleting(session, at: place, confirmed: confirmed) { return }
     let isDeletedCopy = syncService.cloudSessionRest(session.id) == .deleted
     Task {
       do {
-        try await syncService.deleteChatSession(sessionId: session.id, permanent: confirmed && isDeletedCopy)
+        try await syncService.deleteChatSession(sessionId: session.id, at: place, permanent: confirmed && isDeletedCopy)
         forgetArchivedSession(session.id)
         await reload(refreshRemote: true)
       } catch {
@@ -1675,17 +1677,17 @@ extension WorkRootListScreen {
   /// runtime first (`deleteTerminalSessionWithRuntimeCleanup`), so the same call
   /// serves both "Stop & delete" and "Delete session" — the label differs
   /// because the consequence does, not the transport.
-  func deleteWorkSession(_ session: TerminalSessionSummary) {
-    deleteWorkSession(session, confirmed: false)
+  func deleteWorkSession(_ session: TerminalSessionSummary, at place: SyncPlace) {
+    deleteWorkSession(session, at: place, confirmed: false)
   }
 
-  private func deleteWorkSession(_ session: TerminalSessionSummary, confirmed: Bool) {
+  private func deleteWorkSession(_ session: TerminalSessionSummary, at place: SyncPlace, confirmed: Bool) {
     if discardPhoneRunLaunch(session) { return }
-    if asksBeforeDeleting(session, confirmed: confirmed) { return }
+    if asksBeforeDeleting(session, at: place, confirmed: confirmed) { return }
     let isDeletedCopy = syncService.cloudSessionRest(session.id) == .deleted
     Task {
       do {
-        try await syncService.deleteWorkSession(sessionId: session.id, permanent: confirmed && isDeletedCopy)
+        try await syncService.deleteWorkSession(sessionId: session.id, at: place, permanent: confirmed && isDeletedCopy)
         await reload(refreshRemote: true)
       } catch {
         ADEHaptics.error()
@@ -2351,10 +2353,10 @@ func workPrepareAndBuildRootSessionPresentation(
   // `awaitingOwnWorkAt`, `turnOpenWorkCount`, `currentTurnStartedAt`) directly
   // onto `TerminalSessionSummary` without injecting stale `syncChatSummaryCache`
   // entries into `chatSummariesSnapshot`.
-  var rosterChatsById: [String: RemoteRosterChat] = [:]
-  for chat in input.activeRoster?.chats ?? [] where rosterChatsById[chat.id] == nil {
-    rosterChatsById[chat.id] = chat
-  }
+  let openProjectChatsById = Dictionary(
+    (input.activeRoster?.chats ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
+  )
+  var rosterChatsById = openProjectChatsById
   for repo in input.remoteMachineRepos {
     for chat in repo.chats where rosterChatsById[chat.id] == nil {
       rosterChatsById[chat.id] = chat
@@ -2404,6 +2406,14 @@ func workPrepareAndBuildRootSessionPresentation(
               let stableStartedAt = nonEmptyTrimmed(rosterChat?.startedAt)
                 ?? nonEmptyTrimmed(knownSummary?.startedAt) {
       session.startedAt = stableStartedAt
+    }
+    // The database has no place for whether a person took a peer over, so the
+    // open project's roster says it, about the same parent.
+    if session.reportingTakenOver == nil, !isWorkRemoteLaneId(session.laneId),
+       let listed = openProjectChatsById[session.id],
+       let parentId = nonEmptyTrimmed(session.orchestrationParentSessionId ?? knownSummary?.orchestrationParentSessionId),
+       parentId == nonEmptyTrimmed(listed.orchestrationParentSessionId) {
+      session.reportingTakenOver = listed.reportingTakenOver
     }
     if session.launchedBySessionId == nil,
        let value = nonEmptyTrimmed(rosterChat?.launchedBySessionId)
@@ -2532,8 +2542,11 @@ func workPrepareAndBuildRootSessionPresentation(
     foldBusyLanes: input.foldBusyLanes,
     seenAtBySessionId: seenAtSnapshot,
     laneReturnState: input.laneReturnState,
-    workGroupReturnState: input.workGroupReturnState
+    workGroupReturnState: input.workGroupReturnState,
+    focusedMachineKey: input.focusedMachineKey,
+    sharedChatIds: remoteMerge.sharedChatIds
   )
+  presentation.sharedChatIds = remoteMerge.sharedChatIds
   for chat in input.activeRoster?.chats ?? [] where effectiveChatSummaries[chat.id] == nil {
     presentation.savedModelById[chat.id] = chat.model
   }

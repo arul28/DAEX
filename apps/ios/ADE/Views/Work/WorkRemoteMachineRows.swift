@@ -400,6 +400,9 @@ struct WorkRemoteMachineMerge {
   var lanes: [LaneSummary]
   /// Session id -> where the session lives, for routing and navigation.
   var remoteChats: [String: SyncRemoteMachineChat]
+  /// Listed chats whose id a second project on the same computer has too: a
+  /// parent id that names the computer cannot say which of them it means.
+  var sharedChatIds: Set<String> = []
 }
 
 /// Qualifies remote `fetchRemoteLaneSnapshots` rows with their checkout id (so
@@ -501,12 +504,17 @@ func workMergeRemoteMachineRows(
   })
   var seenLaneIds = Set(lanes.map(\.id))
   var remoteChats: [String: SyncRemoteMachineChat] = [:]
+  var sharedChatIds = Set<String>()
   for repo in remote {
     let laneById = Dictionary(repo.lanes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     var usedLaneIds: [String] = []
     var usedLaneIdSet = Set<String>()
     for chat in repo.chats {
-      guard seenSessionIds.insert(chat.id).inserted else { continue }
+      guard seenSessionIds.insert(chat.id).inserted else {
+        // A row without a route is the open project's.
+        if (remoteChats[chat.id]?.machineKey ?? focusedMachineKey) == repo.machineKey { sharedChatIds.insert(chat.id) }
+        continue
+      }
       mergedSessions.append(workRemoteChatRow(chat, in: repo, laneById: laneById, copyLaneIds: copyLaneIds))
       if usedLaneIdSet.insert(chat.laneId).inserted { usedLaneIds.append(chat.laneId) }
       remoteChats[chat.id] = SyncRemoteMachineChat(
@@ -526,7 +534,9 @@ func workMergeRemoteMachineRows(
       mergedLanes.append(summary)
     }
   }
-  return WorkRemoteMachineMerge(sessions: mergedSessions, lanes: mergedLanes, remoteChats: remoteChats)
+  return WorkRemoteMachineMerge(
+    sessions: mergedSessions, lanes: mergedLanes, remoteChats: remoteChats, sharedChatIds: sharedChatIds
+  )
 }
 
 // MARK: - Computers that are away

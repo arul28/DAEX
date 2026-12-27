@@ -1527,6 +1527,8 @@ struct WorkSessionDestinationContent: View {
   /// "Restart agent session" was refused mid-turn; asks before stopping it.
   @State var restartStopTurnConfirmPresented = false
   @State var savedCopyDeleteConfirmPresented = false
+  /// Where the chat was as that question opened.
+  @State var savedCopyDeletePlace: SyncPlace?
   @State var sessionActionRenamePresented = false
   @State var sessionActionRenameText = ""
   @State var sessionIdCopied = false
@@ -2219,6 +2221,7 @@ struct WorkSessionDestinationContent: View {
       LaneShareHeaderButton(state: shareState, inToolbar: true)
     }
     if let session, isChatSession(session) {
+      let place = syncService.place(ofSession: sessionId)
       WorkChatRailButtons(
         model: headerMenuModel(session),
         session: session,
@@ -2230,7 +2233,7 @@ struct WorkSessionDestinationContent: View {
         onCreatePullRequest: { presentCreateLanePr() },
         onOpenLane: { openSessionLane() },
         onRename: { presentSessionRename() },
-        onDelete: { Task { await deleteCurrentChatSession() } },
+        onDelete: { Task { await deleteCurrentChatSession(at: place) } },
         onCopySessionId: { copyCurrentSessionId() },
         onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
         onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
@@ -2243,7 +2246,8 @@ struct WorkSessionDestinationContent: View {
 
   /// Chat Actions & Info menu (Desktop `flowchart` icon, strictly Chat Info + Chat Actions).
   func sessionHeaderMenu(_ session: TerminalSessionSummary, toolbarLabel: Bool) -> some View {
-    WorkChatHeaderMenu(
+    let place = syncService.place(ofSession: sessionId)
+    return WorkChatHeaderMenu(
       model: headerMenuModel(session),
       session: session,
       onShowChatInfo: { showChatInfo() },
@@ -2252,7 +2256,7 @@ struct WorkSessionDestinationContent: View {
       onCreatePullRequest: { presentCreateLanePr() },
       onOpenLane: { openSessionLane() },
       onRename: { presentSessionRename() },
-      onDelete: { Task { await deleteCurrentChatSession() } },
+      onDelete: { Task { await deleteCurrentChatSession(at: place) } },
       onCopySessionId: { copyCurrentSessionId() },
       onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
       onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
@@ -3100,6 +3104,7 @@ struct WorkSessionDestinationContent: View {
   /// menu model as the phone's ⋯ (DuoWorkSplit.swift).
   private func duoChatRail(_ pane: DuoWorkPaneModel) -> DuoChatRail {
     let current = session ?? initialSession
+    let place = syncService.place(ofSession: sessionId)
     let menu = current.map(headerMenuModel) ?? WorkChatHeaderMenuModel(
       chatInfoCount: 0,
       artifactCount: 0,
@@ -3143,7 +3148,7 @@ struct WorkSessionDestinationContent: View {
         onCopySessionId: { copyCurrentSessionId() },
         onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
         onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
-        onDelete: { Task { await deleteCurrentChatSession() } }
+        onDelete: { Task { await deleteCurrentChatSession(at: place) } }
       )
     )
   }
@@ -3265,6 +3270,7 @@ struct WorkSessionDestinationContent: View {
         )
         : nil,
       isLead: chatLead != nil,
+      place: syncService.place(ofSession: sessionId),
       offersCall: VoicePreferencesStore.shared.value.enabled && syncService.offersVoiceCall(sessionId: session.id)
     )
   }
@@ -3693,7 +3699,8 @@ struct WorkSessionDestinationContent: View {
       ) {
         Button("Cancel", role: .cancel) {}
         Button("Delete", role: .destructive) {
-          Task { await deleteCurrentChatSession(confirmed: true) }
+          guard let place = savedCopyDeletePlace else { return }
+          Task { await deleteCurrentChatSession(at: place, confirmed: true) }
         }
       } message: {
         let borrowed = syncService.cloudBorrowedInstances(deletingChats: [sessionId])

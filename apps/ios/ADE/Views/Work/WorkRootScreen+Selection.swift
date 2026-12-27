@@ -6,6 +6,12 @@ extension WorkRootListScreen {
     mergedSessions.filter { selectedSessionIds.contains($0.id) }
   }
 
+  /// The selected chats, each with where it is as the person asks.
+  func bulkTargets(where matches: (TerminalSessionSummary) -> Bool = { _ in true }) -> [WorkSessionDeleteTarget] {
+    bulkSelectedSessions.filter { isChatSession($0) && matches($0) }
+      .map { WorkSessionDeleteTarget(session: $0, place: syncService.place(ofRow: $0)) }
+  }
+
   var bulkSelectedRunningCount: Int {
     bulkSelectedSessions.filter { session in
       isStoppableRuntimeSession(session, summary: chatSummaries[session.id])
@@ -15,7 +21,7 @@ extension WorkRootListScreen {
   /// Deleting a Lead takes its threads along, so the question says so.
   var bulkDeleteMessage: String {
     let base = "This permanently removes the saved chat history from \(Brand.name)."
-    let threads = bulkSelectedSessions.compactMap { leadDeletePlan(for: $0)?.threadCount }.reduce(0, +)
+    let threads = bulkDeleteTargets.compactMap { leadDeletePlan(for: $0.session, at: $0.place)?.threadCount }.reduce(0, +)
     guard threads > 0 else { return base }
     return "\(base) The \(threads) thread\(threads == 1 ? "" : "s") your selected Leads manage go too."
   }
@@ -119,20 +125,20 @@ extension WorkRootListScreen {
 
   @MainActor
   func performBulkArchive() async {
-    let targets = bulkSelectedSessions.filter { isChatSession($0) && !archivedSessionIds.contains($0.id) }
+    let targets = bulkTargets { !archivedSessionIds.contains($0.id) }
     guard !targets.isEmpty else { return }
     bulkBusy = true
     defer { bulkBusy = false }
     var failed = 0
     var succeededIds = Set<String>()
     await withTaskGroup(of: (String, Bool).self) { group in
-      for session in targets {
+      for target in targets {
         group.addTask {
           do {
-            try await syncService.archiveChatSession(sessionId: session.id)
-            return (session.id, true)
+            try await syncService.archiveChatSession(sessionId: target.id, at: target.place)
+            return (target.id, true)
           } catch {
-            return (session.id, false)
+            return (target.id, false)
           }
         }
       }
@@ -156,22 +162,20 @@ extension WorkRootListScreen {
 
   @MainActor
   func performBulkRestore() async {
-    let targets = bulkSelectedSessions.filter { isChatSession($0) && archivedSessionIds.contains($0.id) }
+    let targets = bulkTargets { archivedSessionIds.contains($0.id) }
     guard !targets.isEmpty else { return }
     bulkBusy = true
     defer { bulkBusy = false }
     var failed = 0
     var succeededIds = Set<String>()
     await withTaskGroup(of: (String, Bool).self) { group in
-      for session in targets {
+      for target in targets {
         group.addTask {
           do {
-            if isChatSession(session) {
-              try await syncService.unarchiveChatSession(sessionId: session.id)
-            }
-            return (session.id, true)
+            try await syncService.unarchiveChatSession(sessionId: target.id, at: target.place)
+            return (target.id, true)
           } catch {
-            return (session.id, false)
+            return (target.id, false)
           }
         }
       }
@@ -195,23 +199,22 @@ extension WorkRootListScreen {
 
   @MainActor
   func performBulkDelete() async {
-    let targets = bulkSelectedSessions.filter { session in
-      isChatSession(session)
-    }
+    let targets = bulkDeleteTargets
+    bulkDeleteTargets = []
     guard !targets.isEmpty else { return }
     bulkBusy = true
     defer { bulkBusy = false }
     var failed = 0
     var succeededIds = Set<String>()
     await withTaskGroup(of: (String, Bool).self) { group in
-      for session in targets {
+      for target in targets {
         group.addTask {
           do {
             // The question before this said it is permanent.
-            try await syncService.deleteChatSession(sessionId: session.id, permanent: true)
-            return (session.id, true)
+            try await syncService.deleteChatSession(sessionId: target.id, at: target.place, permanent: true)
+            return (target.id, true)
           } catch {
-            return (session.id, false)
+            return (target.id, false)
           }
         }
       }

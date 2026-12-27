@@ -896,7 +896,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
       archivedSessionIds: [archRow.id], selectedStatus: .all, selectedLaneId: "all",
       searchText: "", organization: .byLane, orderedLanes: [laneA, lanePr],
-      pullRequests: [pendingPr], foldBusyLanes: true, now: now
+      pullRequests: [pendingPr], foldBusyLanes: true, focusedMachineKey: "machine:mac1", now: now
     )
     let bucketsByName = Dictionary(uniqueKeysWithValues: mainPres.workStreamGroups.map { ($0.group.name, $0) })
     XCTAssertEqual(bucketsByName["Remote Coord"]?.shelf, .working)

@@ -629,6 +629,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     func threads(of lead: TerminalSessionSummary, listed: [TerminalSessionSummary]) -> [String] {
       service.leadDeletePlan(
         for: lead,
+        at: service.place(ofSession: lead.id),
         sessions: service.leadDeleteCandidateSessions(of: lead, additional: listed),
         chatSummaries: [:],
         listedCount: 0
@@ -655,18 +656,24 @@ final class AccountProjectsJoinTests: XCTestCase {
     let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
 
     let named = try await sent("lanes.delete", by: service) {
-      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone"))
+      let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone")
+      guard let place = try? service.place(ofLane: laneId) else { return }
+      _ = service.beginLaneDeletion(laneId, at: place)
     }
     XCTAssertEqual(named.projectId, "clone")
     XCTAssertEqual(named.args?["laneId"] as? String, "lane-both")
 
     let onlyThere = try await sent("lanes.delete", by: service) {
-      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone"))
+      let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone")
+      guard let place = try? service.place(ofLane: laneId) else { return }
+      _ = service.beginLaneDeletion(laneId, at: place)
     }
     XCTAssertEqual(onlyThere.projectId, "clone")
 
     let ambiguous = await firstSent("lanes.delete", by: service) {
-      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-both"))
+      let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-both")
+      guard let place = try? service.place(ofLane: laneId) else { return }
+      _ = service.beginLaneDeletion(laneId, at: place)
     }
     XCTAssertNil(ambiguous)
 
@@ -685,6 +692,39 @@ final class AccountProjectsJoinTests: XCTestCase {
       ).lane.id
     }
     XCTAssertEqual(restored, workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone"))
+  }
+
+  /// The menu names one copy. When the id means another copy at the send, the
+  /// delete goes to neither, and the person reads why.
+  @MainActor
+  func testADeleteWhoseOwnerChangedSendsNothing() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let laneId = "lane-both"
+    let chatPlace = service.place(ofSession: "lead")
+    let cloneLane = workRemoteLaneId(machineKey: machineKey, laneId: laneId, checkoutProjectId: "clone")
+    let clonePlace = try service.place(ofLane: cloneLane)
+    service.setRemoteMachineChatScope(
+      sessionId: "lead", machineKey: machineKey, projectId: "clone", projectRootPath: "/clone/Repo"
+    )
+
+    var refusals: [String] = []
+    func refused(_ action: String, _ run: @escaping @MainActor () async throws -> Void) async {
+      let command = await firstSent(action, by: service) {
+        do { try await run() } catch { refusals.append(error.localizedDescription) }
+      }
+      XCTAssertNil(command, action)
+    }
+    await refused("chat.delete") { try await service.deleteChatSession(sessionId: "lead", at: chatPlace) }
+    await refused("chat.archive") { try await service.archiveChatSession(sessionId: "lead", at: chatPlace) }
+    await refused("lanes.delete") { try await service.deleteLane(laneId, at: clonePlace) }
+    XCTAssertEqual(refusals, Array(repeating: syncPlaceChangedError.localizedDescription, count: 3))
+    XCTAssertEqual(service.pendingOperationCount, 0)
+
+    let current = try await sent("chat.delete", by: service) {
+      try? await service.deleteChatSession(sessionId: "lead", at: service.place(ofSession: "lead"))
+    }
+    XCTAssertEqual(current.projectId, "clone")
   }
 
   /// A chat asked for in one copy is there or nowhere: another copy's chat with
@@ -756,7 +796,7 @@ final class AccountProjectsJoinTests: XCTestCase {
       "brain": ["deviceId": "host-two-clones", "deviceName": "Mac Studio"],
       "features": ["crossProjectChat": true],
     ])
-    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "lanes.delete", "lanes.restoreDeleted", "chat.approve", "chat.openBundle"].map {
+    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "lanes.delete", "lanes.restoreDeleted", "chat.approve", "chat.openBundle", "chat.delete", "chat.archive"].map {
       SyncRemoteCommandDescriptor(action: $0, policy: SyncRemoteCommandPolicy(viewerAllowed: true))
     })
     service.seedRemoteProjectCatalogForTesting(["main", "clone"].map { id in

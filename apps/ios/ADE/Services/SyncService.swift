@@ -19027,6 +19027,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
+  /// A Lead stays open: it never settles or snoozes. The chat can have become
+  /// one since the row's menu was drawn.
+  private func refuseRestOfLead(_ sessionId: String) throws {
+    guard currentLead(sessionId: sessionId) != nil else { return }
+    throw NSError(domain: "ADE", code: 52, userInfo: [
+      NSLocalizedDescriptionKey: "A Lead stays open, so it can't settle or snooze.",
+    ])
+  }
+
   private func normalizedLifecycleSessionId(_ sessionId: String) -> String? {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmed.isEmpty ? nil : trimmed
@@ -19047,6 +19056,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// argument itself is optional host-side and defaults to today's behaviour, so
   /// a host that predates it simply settles the row and leaves the prompt.
   func settleSession(sessionId: String, dismissPendingInput: Bool = false) async throws {
+    try refuseRestOfLead(sessionId)
     if try await settleSavedCloudChatIfApplicable(sessionId: sessionId, settled: true) {
       return
     }
@@ -19136,6 +19146,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Set (or clear, with `nil`) the tri-state settle override. `"active"` is the
   /// "keep active" pin that suppresses an explicit settle.
   func setSessionSettleOverride(sessionId: String, override: SessionSettleOverride?) async throws {
+    if override == .settled { try refuseRestOfLead(sessionId) }
     try await sendSessionSettleCommand(
       sessionId: sessionId,
       action: "session.setSettleOverride",
@@ -19166,6 +19177,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// `isSessionFiledAsSnoozed` read `snoozed_until` only. Same reasoning as
   /// `unsettleSession` leaving `settle_override` to the machine.
   func snoozeSession(sessionId: String, until deadline: Date) async throws {
+    try refuseRestOfLead(sessionId)
     let untilIso = iso8601WithFractionalSecondsFormatter.string(from: deadline)
     if try await editSavedCloudSession(sessionId, .snoozedUntil(untilIso)) { return }
     try await sendSessionSnoozeCommand(
@@ -21647,10 +21659,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   ///
   /// `permanent`: the person agreed that a session whose DAEX Cloud computer is
   /// deleted can't come back (`deleteSavedCloudSession`).
-  func deleteWorkSession(sessionId: String, permanent: Bool = false) async throws {
+  func deleteWorkSession(sessionId: String, at place: SyncPlace, permanent: Bool = false) async throws {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
     defer { refreshBorrowedAfterDelete() }
+    _ = try commandTarget(ofSession: trimmed, at: place)
     if try await deleteSavedCloudSession(trimmed, permanent: permanent) {
       evictWorkExtraRetainedSession(id: trimmed)
       return
@@ -21661,12 +21674,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           "This machine's \(Brand.name) is too old to delete sessions from a phone. Update the desktop app and try again.",
       ])
     }
-    let scope = chatCommandScope(for: trimmed)
+    let target = try commandTarget(ofSession: trimmed, at: place)
     _ = try await sendCommand(
       action: "work.deleteSession",
       args: ["sessionId": trimmed],
-      targetProjectId: scope.projectId,
-      targetProjectRootPath: scope.rootPath
+      targetProjectId: target.projectId,
+      targetProjectRootPath: target.rootPath
     )
     evictWorkExtraRetainedSession(id: trimmed)
   }
@@ -21857,29 +21870,45 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     _ = try await sendCommand(action: "lanes.updateAppearance", args: args)
   }
 
-  func archiveLane(_ laneId: String) async throws {
-    _ = try await sendCommand(action: "lanes.archive", args: ["laneId": laneId])
+  func archiveLane(_ laneId: String, at place: SyncPlace) async throws {
+    try await sendLaneArchive("lanes.archive", laneId: laneId, at: place)
   }
 
-  func unarchiveLane(_ laneId: String) async throws {
-    _ = try await sendCommand(action: "lanes.unarchive", args: ["laneId": laneId])
+  func unarchiveLane(_ laneId: String, at place: SyncPlace) async throws {
+    try await sendLaneArchive("lanes.unarchive", laneId: laneId, at: place)
+  }
+
+  private func sendLaneArchive(_ action: String, laneId: String, at place: SyncPlace) async throws {
+    let target = try commandTarget(ofLane: laneId, at: place)
+    _ = try await sendCommand(
+      action: action,
+      args: ["laneId": laneId],
+      targetProjectId: target.projectId,
+      targetProjectRootPath: target.rootPath
+    )
   }
 
   /// Work the host kept (Recently deleted) goes to `laneDeletionsKept`, which
-  /// the Lanes tab offers to restore.
+  /// the Lanes tab offers to restore. `place` is where the person was asked about
+  /// it; a start that takes its own new lane back names its project instead.
   func deleteLane(
     _ laneId: String,
+    at place: SyncPlace? = nil,
     deleteBranch: Bool = true,
     deleteRemoteBranch: Bool = false,
     remoteName: String = "origin",
     force: Bool = false,
-    targetProjectId: String? = nil,
-    targetProjectRootPath: String? = nil
+    targetProjectId namedProjectId: String? = nil,
+    targetProjectRootPath namedProjectRootPath: String? = nil
   ) async throws {
     defer { refreshBorrowedAfterDelete() }
+    var target: (projectId: String?, rootPath: String?) = (namedProjectId, namedProjectRootPath)
+    if let place { target = try commandTarget(ofLane: laneId, at: place) }
+    let targetProjectId = target.projectId
+    let targetProjectRootPath = target.rootPath
     // Deletes run in the background; the project may change before this answers.
     let shownInProjectId = activeProjectId
-    var keptProjectId = targetProjectId ?? activeProjectId
+    var keptProjectId = targetProjectId.map { syncFleetParseMarkedProjectId($0)?.projectId ?? $0 } ?? activeProjectId
     var keptRootPath = targetProjectRootPath ?? (targetProjectId == nil ? activeProjectRootPath : nil)
     let repo = remoteLaneRepo(laneId: laneId)
     if let repo {
@@ -22091,16 +22120,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   @discardableResult
   func beginLaneDeletion(
     _ laneId: String,
+    at place: SyncPlace,
     deleteBranch: Bool = true,
     deleteRemoteBranch: Bool = false,
     remoteName: String = "origin",
     force: Bool = false
   ) -> Bool {
     guard !pendingLaneDeletionIds.contains(laneId) else { return false }
-    // A namespaced lane names its own machine and copy. The open project beside
-    // it would send the delete to another copy, and it needs no open project.
+    // A namespaced lane names its own machine and copy, and needs no open project.
     let scope = try? captureHydrationProjectScope()
-    let target = isWorkRemoteLaneId(laneId) ? nil : scope
     guard isWorkRemoteLaneId(laneId) || scope != nil else { return false }
     let shownIn = (projectId: activeProjectId, rootPath: activeProjectRootPath)
 
@@ -22116,12 +22144,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       do {
         try await self.deleteLane(
           laneId,
+          at: place,
           deleteBranch: deleteBranch,
           deleteRemoteBranch: deleteRemoteBranch,
           remoteName: remoteName,
-          force: force,
-          targetProjectId: target?.projectId,
-          targetProjectRootPath: target?.rootPath
+          force: force
         )
       } catch {
         self.laneDeletionFailure = LaneDeletionFailure(
@@ -25091,8 +25118,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
-  func archiveChatSession(sessionId: String) async throws {
-    let scope = chatCommandScope(for: sessionId)
+  func archiveChatSession(sessionId: String, at place: SyncPlace) async throws {
+    let scope = try commandTarget(ofSession: sessionId, at: place)
     _ = try await sendChatCommand(
       action: chatActionName("chat.archive", sessionId: sessionId),
       payload: AgentChatSessionIdRequest(sessionId: sessionId),
@@ -25102,8 +25129,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
   }
 
-  func unarchiveChatSession(sessionId: String) async throws {
-    let scope = chatCommandScope(for: sessionId)
+  func unarchiveChatSession(sessionId: String, at place: SyncPlace) async throws {
+    let scope = try commandTarget(ofSession: sessionId, at: place)
     _ = try await sendChatCommand(
       action: chatActionName("chat.unarchive", sessionId: sessionId),
       payload: AgentChatSessionIdRequest(sessionId: sessionId),
@@ -25118,8 +25145,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// `permanent`: as for `deleteWorkSession`.
   /// `keepSubagents`: a deleted Lead's threads stay; without it the host deletes them too.
-  func deleteChatSession(sessionId: String, permanent: Bool = false, keepSubagents: Bool = false) async throws {
+  func deleteChatSession(
+    sessionId: String,
+    at place: SyncPlace,
+    permanent: Bool = false,
+    keepSubagents: Bool = false
+  ) async throws {
     defer { refreshBorrowedAfterDelete() }
+    _ = try commandTarget(ofSession: sessionId, at: place)
     if keepSubagents {
       // Saved-copy deletion on the account server cascades to every subagent,
       // so keeping threads requires the live host (`chat.delete` with `keepSubagents`).
@@ -25135,7 +25168,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
       return
     }
-    let scope = chatCommandScope(for: sessionId)
+    let scope = try commandTarget(ofSession: sessionId, at: place)
     _ = try await sendChatCommand(
       action: chatActionName("chat.delete", sessionId: sessionId),
       payload: AgentChatDeleteRequest(sessionId: sessionId, keepSubagents: keepSubagents ? true : nil),
@@ -33734,6 +33767,49 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       && lhs.payload == rhs.payload
   }
 
+  /// The settle and snooze changes that wait in the queue. They keep their
+  /// order, so all of them wait for the computer's list together.
+  private static let sessionRestActions: Set<String> = [
+    "session.settleSessions", "session.unsettleSessions", "session.setSettleOverride",
+    "session.snoozeSession", "session.wakeSession", "session.clearWokeMarker",
+  ]
+
+  /// The chat may be a Lead by now, and only the list that the computer sends
+  /// on this connection says so. A computer with no list to send is not waited for.
+  private func pendingOperationWaitsForList(_ operation: PendingOperation) -> Bool {
+    operation.kind == "command" && Self.sessionRestActions.contains(operation.action)
+      && !rosterLiveOnConnection && (rosterSupported || supportsRosterFocus)
+  }
+
+  /// A saved settle or snooze whose chat is a Lead now: it is not sent.
+  private func pendingOperationRestsLead(_ operation: PendingOperation, args: [String: Any]) -> Bool {
+    let ids: [String]
+    switch operation.action {
+    case "session.settleSessions": ids = args["sessionIds"] as? [String] ?? []
+    case "session.setSettleOverride" where args["override"] as? String == SessionSettleOverride.settled.rawValue,
+         "session.snoozeSession":
+      ids = [args["sessionId"] as? String].compactMap { $0 }
+    default: return false
+    }
+    return ids.contains { id in
+      if let row = rosterChat(id, machineKey: focusedMachineKey, projectId: operation.projectId, rootPath: operation.projectRootPath) {
+        return row.chat.lead != nil
+      }
+      return pendingOperationMatchesActiveProject(operation) && database.fetchSession(id: id)?.isLead == true
+    }
+  }
+
+  /// Takes a saved settle or snooze off the queue, and off the phone's own row.
+  private func dropPendingRest(_ operation: PendingOperation, args: [String: Any]) {
+    removePendingOperation(operation)
+    clearPendingSessionSettle(forOperation: operation.id)
+    guard operation.action == "session.snoozeSession",
+          let sessionId = args["sessionId"] as? String, let until = args["untilIso"] as? String,
+          database.fetchSession(id: sessionId)?.snoozedUntil == until
+    else { return }
+    try? database.updateSessionSnoozeOverlay(sessionId: sessionId, snoozedUntil: .some(nil))
+  }
+
   private func removePendingOperation(_ operation: PendingOperation) {
     var queued = loadPendingOperations()
     if let index = queued.firstIndex(where: { pendingOperationMatches($0, operation) }) {
@@ -33762,9 +33838,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return false
     }
 
-    while let operation = queued.first(where: pendingOperationIsDrainable) {
+    while let operation = queued.first(where: { pendingOperationIsDrainable($0) && !pendingOperationWaitsForList($0) }) {
       do {
         let args = try decodeQueuedArgs(operation)
+        if pendingOperationRestsLead(operation, args: args) {
+          dropPendingRest(operation, args: args)
+          queued = loadPendingOperations()
+          continue
+        }
         switch operation.kind {
         case "command":
           guard supportsRemoteAction(operation.action) else {
@@ -33782,12 +33863,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           }
           // Replay with the operation's stored scope — a queued foreign-project
           // command must not silently retarget to whatever project is active
-          // at drain time.
+          // at drain time, nor to another computer that lists its chat by now.
+          let replayProjectId = operation.projectId.map { projectId in
+            focusedMachineKey.map { syncFleetMarkedProjectId(machineKey: $0, projectId: projectId) } ?? projectId
+          }
           _ = try await performCommandRequest(
             action: operation.action,
             args: args,
             commandId: operation.id,
-            targetProjectId: operation.projectId,
+            targetProjectId: replayProjectId,
             targetProjectRootPath: operation.projectRootPath,
             fallbackToActiveProjectScope: operation.fallbackToActiveProjectScope ?? true
           )
@@ -33853,8 +33937,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       }
       queued = loadPendingOperations()
     }
-    setPendingOperationCount(loadPendingOperations().count)
-    return false
+    queued = loadPendingOperations()
+    setPendingOperationCount(queued.count)
+    return queued.contains { pendingOperationIsDrainable($0) && pendingOperationWaitsForList($0) }
   }
 
   func performCommandRequest(
@@ -33868,7 +33953,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectRootPath rawTargetProjectRootPath: String? = nil,
     fallbackToActiveProjectScope: Bool = true,
     keepsProjectForRuntimeAction: Bool = false,
-    holdLateWriteResult: Bool? = nil
+    holdLateWriteResult: Bool? = nil,
+    /// The caller has found the route and waited for the link: this one is for the focused computer.
+    isRouted: Bool = false
   ) async throws -> Any {
     // Field diagnostics: one line per host command (name and round trip), so
     // a screen's request fan-out can be counted. No-op unless enabled.
@@ -33881,14 +33968,17 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let targetProjectId: String?
     let targetProjectRootPath: String?
     let args: [String: Any]
-    switch try await routeOrStripFleetTarget(
-      action: action,
-      args: rawArgs,
-      targetProjectId: rawTargetProjectId,
-      targetProjectRootPath: rawTargetProjectRootPath,
-      timeoutNanoseconds: timeoutNanoseconds,
-      commandId: commandId
-    ) {
+    let resolution: SyncFleetTargetResolution = isRouted
+      ? .focused(projectId: rawTargetProjectId, rootPath: rawTargetProjectRootPath, args: rawArgs)
+      : try await routeOrStripFleetTarget(
+        action: action,
+        args: rawArgs,
+        targetProjectId: rawTargetProjectId,
+        targetProjectRootPath: rawTargetProjectRootPath,
+        timeoutNanoseconds: timeoutNanoseconds,
+        commandId: commandId
+      )
+    switch resolution {
     case .routed(let result): return result
     case .focused(let projectId, let rootPath, let focusedArgs):
       targetProjectId = projectId
@@ -34043,6 +34133,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       throw NSError(domain: "ADE", code: 26, userInfo: [NSLocalizedDescriptionKey: "This action needs the lane's project scope. Refresh lanes and try again."])
     }
     let commandId = requestedCommandId ?? makeRequestId()
+    let sentToMachineKey = focusedMachineKey
     if canSendLiveRequests() {
       let holdLateWrite = syncShouldHoldLateWriteResult(
         action: action,
@@ -34063,11 +34154,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           targetProjectRootPath: targetProjectRootPath,
           fallbackToActiveProjectScope: fallbackToActiveProjectScope,
           keepsProjectForRuntimeAction: keepsProjectForRuntimeAction,
-          holdLateWriteResult: holdLateWrite
+          holdLateWriteResult: holdLateWrite,
+          // The computer the caller named stays: the chat's id could lead to another one by now.
+          isRouted: syncFleetParseMarkedProjectId(rawTargetProjectId) != nil
         )
       } catch {
         let stillLive = canSendLiveRequests()
         if queueWhenOffline, attemptedLiveFailurePolicy == .enqueueSafely,
+           // The queue belongs to the focused computer, which can be another one by now.
+           focusedMachineKey == sentToMachineKey,
            syncShouldQueueCommandAfterSendFailure(
           error: error,
           canSendLiveRequests: stillLive,
@@ -37193,7 +37288,8 @@ extension SyncService {
     rosterSeq = snapshot.seq
     // Its first lists on this connection count as new: only now can it be asked.
     let previous = rosterLiveOnConnection ? rosterProjects : []
-    if !rosterLiveOnConnection { rosterLiveOnConnection = true }
+    let firstOnConnection = !rosterLiveOnConnection
+    if firstOnConnection { rosterLiveOnConnection = true }
     rosterOlderChatsGeneration &+= 1
     let olderChats = rosterOlderChatsAfterSnapshot(rosterOlderChats, previous: rosterProjects, next: nextProjects)
     let changedOlderChats = Set(rosterOlderChats.keys.filter { rosterOlderChats[$0]?.chats != olderChats[$0]?.chats })
@@ -37204,6 +37300,14 @@ extension SyncService {
     applyRosterToolUse(nextProjects)
     readStaleOlderRosterChatsAgain()
     readUnlistedBorrowers(after: previous, now: nextProjects)
+    if firstOnConnection { sendRestThatWaitedForList() }
+  }
+
+  /// The computer's first list on this connection says which chats are Leads.
+  /// While the first reads still run, their end sends the queue.
+  private func sendRestThatWaitedForList() {
+    guard canSendLiveRequests(), initialHydrationsRunning == 0 else { return }
+    flushPendingOperationsAndScheduleRetry()
   }
 
   /// Keeps `next`, and publishes it only when a screen can draw it
@@ -37265,6 +37369,7 @@ extension SyncService {
       readUnlistedBorrowers(after: previous, now: firstOnConnection ? nextProjects : nextProjects.filter { changedProjectIds.contains($0.projectId) })
       applyChatThreadRosterFreshness(delivered)
       applyRosterToolUse(delivered)
+      if firstOnConnection { sendRestThatWaitedForList() }
     }
   }
 

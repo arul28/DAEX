@@ -302,3 +302,109 @@ struct SyncHelloNegotiation {
     return false
   }
 }
+
+// MARK: - The place of a delete or an archive
+
+/// The computer and the project a delete or an archive is about. A menu or a
+/// question takes it when it opens, and every send compares it with where the
+/// command would go then: two copies of a project have chats and lanes with the
+/// same ids, and the list can go over to the other copy meanwhile.
+struct SyncPlace: Equatable {
+  /// Nil while no computer is focused.
+  let machineKey: String?
+  /// Nil for a DAEX Cloud computer, which has one copy, and outside a project.
+  let projectId: String?
+  let rootPath: String?
+
+  /// One folder on one computer. The phone and the computer can know an open
+  /// project by two ids, so the folder says it too.
+  func isSame(as other: SyncPlace) -> Bool {
+    guard machineKey == other.machineKey else { return false }
+    return projectId == other.projectId || (rootPath != nil && rootPath == other.rootPath)
+  }
+}
+
+/// Code 51: the command was never sent.
+let syncPlaceChangedError = NSError(domain: "ADE", code: 51, userInfo: [
+  NSLocalizedDescriptionKey: "This moved to another computer or copy, so nothing changed.",
+])
+
+extension SyncService {
+  private func place(machineKey: String?, projectId: String?, rootPath: String?) -> SyncPlace {
+    if isCloudFleetKey(machineKey) { return SyncPlace(machineKey: machineKey, projectId: nil, rootPath: nil) }
+    return SyncPlace(
+      machineKey: machineKey,
+      projectId: nonEmptyTrimmed(projectId),
+      rootPath: rootPath.flatMap { syncNormalizedProjectRootScope($0) }
+    )
+  }
+
+  /// The project that is open on the focused computer.
+  private var openProjectPlace: SyncPlace {
+    place(
+      machineKey: focusedMachineKey,
+      projectId: activeProject.flatMap { rosterProject(for: $0) }?.projectId ?? activeProjectId,
+      rootPath: activeProjectRootPath
+    )
+  }
+
+  /// Where a command about this chat goes now.
+  func place(ofSession sessionId: String) -> SyncPlace {
+    // A row of one saved copy names its computer itself.
+    if let saved = cloudSessionCopyRef(rowId: sessionId) {
+      return SyncPlace(machineKey: saved.machineKey, projectId: nil, rootPath: nil)
+    }
+    let remote = remoteMachineChat(sessionId: sessionId)
+    if isPersonalChatScope(sessionId: sessionId) || botChatId(for: sessionId) != nil || remote?.projectId.isEmpty == true {
+      return SyncPlace(machineKey: remote?.machineKey ?? focusedMachineKey, projectId: nil, rootPath: nil)
+    }
+    let owner = leadOwner(of: sessionId)
+    guard !owner.keepsPhoneRow else { return openProjectPlace }
+    return place(machineKey: owner.machineKey, projectId: owner.projectId, rootPath: chatCommandScope(for: sessionId).rootPath)
+  }
+
+  /// Where a listed row says its chat is.
+  func place(ofRow row: TerminalSessionSummary) -> SyncPlace {
+    guard cloudSessionCopyRef(rowId: row.id) == nil else { return place(ofSession: row.id) }
+    guard let lane = workParseRemoteLaneId(row.laneId) else { return openProjectPlace }
+    let route = remoteMachineChat(sessionId: row.id).flatMap { $0.machineKey == lane.machineKey ? $0 : nil }
+    let projectId = lane.checkoutProjectId ?? row.checkoutProjectId ?? route?.projectId
+    return place(machineKey: lane.machineKey, projectId: projectId, rootPath: nil)
+  }
+
+  /// Where a command about this lane goes now. Throws where its id can mean two copies.
+  func place(ofLane laneId: String) throws -> SyncPlace {
+    guard let lane = workParseRemoteLaneId(laneId) else { return openProjectPlace }
+    if let workCopy = SyncRemoteWorkCopyProjects.shared.project(laneId: laneId) {
+      return place(machineKey: lane.machineKey, projectId: workCopy.projectId, rootPath: workCopy.rootPath)
+    }
+    guard let repo = try laneRepo(laneId: laneId) else { return openProjectPlace }
+    return place(machineKey: repo.machineKey, projectId: repo.projectId, rootPath: repo.rootPath)
+  }
+
+  /// The target of a command about a chat that must still be at `place`, or an
+  /// error when it is not. The target names its computer, so nothing that
+  /// happens before the send can take the command to another one.
+  func commandTarget(ofSession sessionId: String, at place: SyncPlace) throws -> (projectId: String?, rootPath: String?) {
+    guard self.place(ofSession: sessionId).isSame(as: place) else { throw syncPlaceChangedError }
+    let scope = chatCommandScope(for: sessionId)
+    guard !isPersonalChatScope(sessionId: sessionId), botChatId(for: sessionId) == nil,
+          cloudSessionCopyRef(rowId: sessionId) == nil,
+          syncFleetParseMarkedProjectId(scope.projectId) == nil else { return scope }
+    let owner = leadOwner(of: sessionId)
+    guard !owner.keepsPhoneRow else { return openProjectCommandTarget }
+    guard let machineKey = owner.machineKey, let projectId = nonEmptyTrimmed(owner.projectId) else { return scope }
+    return (syncFleetMarkedProjectId(machineKey: machineKey, projectId: projectId), scope.rootPath)
+  }
+
+  /// The same for a lane. A namespaced id names its computer and finds its copy.
+  func commandTarget(ofLane laneId: String, at place: SyncPlace) throws -> (projectId: String?, rootPath: String?) {
+    guard try self.place(ofLane: laneId).isSame(as: place) else { throw syncPlaceChangedError }
+    return isWorkRemoteLaneId(laneId) ? (nil, nil) : openProjectCommandTarget
+  }
+
+  private var openProjectCommandTarget: (projectId: String?, rootPath: String?) {
+    guard let machineKey = focusedMachineKey, let activeProjectId else { return (nil, nil) }
+    return (syncFleetMarkedProjectId(machineKey: machineKey, projectId: activeProjectId), activeProjectRootPath)
+  }
+}

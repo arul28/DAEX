@@ -894,8 +894,17 @@ struct WorkSaveAsScoutLabel: View {
   }
 }
 
+/// A chat the person is asked about, with where it was as the question opened.
+struct WorkSessionDeleteTarget: Identifiable, Equatable {
+  let session: TerminalSessionSummary
+  let place: SyncPlace
+  var id: String { session.id }
+}
+
 struct WorkSessionListRow: View {
   let session: TerminalSessionSummary
+  /// Where the row's delete and archive go: the copy it was drawn for.
+  let place: SyncPlace
   let lane: LaneSummary?
   var pullRequest: LanePrTag? = nil
   let chatSummary: AgentChatSessionSummary?
@@ -1171,6 +1180,7 @@ struct WorkSessionListRow: View {
   /// Every field but the actions: a new field belongs in here too.
   fileprivate func offersTheSame(as other: WorkSessionListRow) -> Bool {
     guard session == other.session,
+          place == other.place,
           lane == other.lane,
           chatSummary == other.chatSummary,
           pullRequest == other.pullRequest,

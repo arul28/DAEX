@@ -27,6 +27,8 @@ struct LaneManageSheet: View {
   @State private var confirmBorrowedDelete = false
   @State private var busyAction: String?
   @State private var errorMessage: String?
+  /// Where the lane was as the sheet opened: the copy its archive and delete are about.
+  @State private var place: Result<SyncPlace, Error>
 
   init(
     snapshot: LaneListSnapshot,
@@ -42,6 +44,7 @@ struct LaneManageSheet: View {
     self.onRenamed = onRenamed
     self.onChange = onChange
     self.onComplete = onComplete
+    _place = State(initialValue: Result { try SyncMenuSafePublisher.shared.service.place(ofLane: snapshot.lane.id) })
     _displayedName = State(initialValue: snapshot.lane.name)
     _renameText = State(initialValue: snapshot.lane.name)
     _colorText = State(initialValue: snapshot.lane.color ?? "")
@@ -602,12 +605,12 @@ struct LaneManageSheet: View {
 
       if snapshot.lane.archivedAt == nil {
         ADEKitActionButton(title: "Archive lane", symbol: "archivebox", tint: ADEColor.warning) {
-          perform("archive lane", laneArchiveChange(snapshot.lane.id, archived: true, sync: syncService))
+          perform("archive lane", laneArchiveChange(snapshot.lane.id, archived: true, at: place, sync: syncService))
         }
         .disabled(!canRunLiveActions || !canArchive)
       } else {
         ADEKitActionButton(title: "Restore lane", symbol: "tray.and.arrow.up") {
-          perform("restore lane", laneArchiveChange(snapshot.lane.id, archived: false, sync: syncService))
+          perform("restore lane", laneArchiveChange(snapshot.lane.id, archived: false, at: place, sync: syncService))
         }
         .disabled(!canRunLiveActions)
       }
@@ -645,8 +648,17 @@ struct LaneManageSheet: View {
       return
     }
     errorMessage = nil
+    let place: SyncPlace
+    do {
+      place = try self.place.get()
+    } catch {
+      ADEHaptics.error()
+      errorMessage = error.localizedDescription
+      return
+    }
     guard syncService.beginLaneDeletion(
       snapshot.lane.id,
+      at: place,
       deleteBranch: deleteSelection.localBranch,
       deleteRemoteBranch: deleteSelection.remoteBranch,
       force: deleteForce

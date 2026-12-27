@@ -306,6 +306,8 @@ struct WorkRootSessionPresentation: Equatable {
   /// The model of each chat whose summary has not been read yet, from the saved
   /// roster: a launch's first rows already say what they will say.
   var savedModelById: [String: String] = [:]
+  /// `WorkRemoteMachineMerge.sharedChatIds`, for Chat Info's own calculation.
+  var sharedChatIds: Set<String> = []
   private var renderSignature: Int
   /// Which rows and sections there are, and in what order; nothing about what
   /// they say.
@@ -500,6 +502,9 @@ func buildWorkRootSessionPresentation(
   seenAtBySessionId: [String: Date] = [:],
   laneReturnState: WorkLaneReturnState = .empty,
   workGroupReturnState: WorkLaneReturnState = .empty,
+  focusedMachineKey: String? = nil,
+  /// `WorkRemoteMachineMerge.sharedChatIds`.
+  sharedChatIds: Set<String> = [],
   now: Date = Date()
 ) -> WorkRootSessionPresentation {
   let committedIds = Set(sessions.map(\.id))
@@ -519,10 +524,18 @@ func buildWorkRootSessionPresentation(
     pullRequests: pullRequests
   )
   let mergedSessions = workListSortedSessions(sessions + draftValues, chatSummaries: chatSummaries)
+  let parentage = WorkSessionParents(
+    sessions: mergedSessions,
+    chatSummaries: chatSummaries,
+    archivedSessionIds: archivedSessionIds,
+    focusedMachineKey: focusedMachineKey,
+    sharedChatIds: sharedChatIds
+  )
   let unfilteredNesting = workIndexNestedSubagents(
     sessions: mergedSessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
+    parentage: parentage,
     now: now,
     visibleParentIds: Set(mergedSessions.map(\.id))
   )
@@ -532,6 +545,7 @@ func buildWorkRootSessionPresentation(
     sessions: mergedSessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
+    parentage: parentage,
     now: now
   )
 
@@ -563,6 +577,15 @@ func buildWorkRootSessionPresentation(
       sessions: displaySessions,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
+      // A filter that leaves out a chat on the way to a Lead leaves the ones
+      // under it in the list.
+      parentage: displaySessions.count == mergedSessions.count ? parentage : WorkSessionParents(
+        sessions: displaySessions,
+        chatSummaries: chatSummaries,
+        archivedSessionIds: archivedSessionIds,
+        focusedMachineKey: focusedMachineKey,
+        sharedChatIds: sharedChatIds
+      ),
       now: now,
       visibleParentIds: displaySessionIds
     )
@@ -656,6 +679,7 @@ func buildWorkRootSessionPresentation(
       busySubagentParentIds: busySubagentParentIds,
       seenAtBySessionId: seenAtBySessionId,
       pinnedLaneIds: pinnedLaneIds,
+      parentage: parentage,
       unfilteredNesting: unfilteredNesting,
       unfilteredShells: unfilteredShells,
       shelfLeadIds: shelfLeadIds,
@@ -972,7 +996,6 @@ private func workRootSessionPresentationRenderSignature(
       hasher.combine(summary.spawnKind)
       hasher.combine(summary.orchestrationParentSessionId)
       hasher.combine(summary.reportingTakenOver)
-      hasher.combine(summary.takeoverUnknown)
       hasher.combine(summary.subagentTakeoverPromptShownAt)
     }
   }

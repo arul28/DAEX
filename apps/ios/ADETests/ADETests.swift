@@ -9517,7 +9517,7 @@ final class ADETests: XCTestCase {
 
     let service = SyncService(database: database)
     service.setActiveProjectForTesting(projectId: "project-1", rootPath: "/tmp/project-one")
-    try await service.archiveLane("lane-child")
+    try await service.archiveLane("lane-child", at: service.place(ofLane: "lane-child"))
     XCTAssertEqual(service.pendingOperationCount, 1)
 
     do {

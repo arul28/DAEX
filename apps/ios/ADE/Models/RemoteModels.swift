@@ -2145,10 +2145,9 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var spawnKind: AgentChatSpawnKind? = nil
   /// When the takeover banner was dismissed or Take over was chosen. Absent means not shown yet.
   var subagentTakeoverPromptShownAt: String? = nil
-  /// True only when the person took the chat over. Older peers lack it.
+  /// A peer only: whether the person took it out from its parent. An older
+  /// computer does not say.
   var reportingTakenOver: Bool? = nil
-  /// Restored from a copy that did not say whether the person took it over.
-  var takeoverUnknown: Bool? = nil
   /// Set on a side chat (`/side`): the main chat it was opened from. A side
   /// chat lives inside its main chat and is never listed on its own.
   var sideChatParentSessionId: String? = nil
@@ -2271,7 +2270,6 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.spawnKind == rhs.spawnKind,
       lhs.subagentTakeoverPromptShownAt == rhs.subagentTakeoverPromptShownAt,
       lhs.reportingTakenOver == rhs.reportingTakenOver,
-      lhs.takeoverUnknown == rhs.takeoverUnknown,
       lhs.sideChatParentSessionId == rhs.sideChatParentSessionId,
       lhs.sideChatSessionId == rhs.sideChatSessionId,
       lhs.sideChatTurnsBehind == rhs.sideChatTurnsBehind,
@@ -9197,7 +9195,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   var launchedBySessionId: String? = nil
   var spawnKind: AgentChatSpawnKind? = nil
   /// A peer only: whether the person took it out from its parent. False keeps
-  /// it in its Lead's crew (`workStaysWithSpawner`). Older hosts omit it.
+  /// it in its Lead's crew (`WorkSessionParents.staysWithSpawner`). Older hosts omit it.
   var reportingTakenOver: Bool? = nil
   /// Host-computed count of settled same-lane nested subagents when a compact
   /// `work.listSessions` page omits them (`excludeSettledSubagents: true`).
