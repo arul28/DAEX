@@ -53,6 +53,7 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
 import { webRecentProjects } from "../../webclient/workspace/webWorkspaceModel";
 import { ProjectsCard } from "./ProjectWelcomeProjectsCard";
+import { SamplePrompts, samplePromptsShownFor } from "../home/SamplePrompts";
 import { greetingFor, HomeAction, WelcomeHero, useMachineRows } from "./ProjectWelcomeHome";
 import { BotsCluster } from "../bots/BotsCluster";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
@@ -985,18 +986,25 @@ export function ProjectWelcomePage() {
   const homeProjectCount = homeRows.length + homeList.hiddenRows.length;
   const freeGithubGateRaw = (cloudAccount as { freeGithubGate?: "on" | "open" } | null)?.freeGithubGate;
   const freeGithubGateMode = freeGithubGateRaw === "open" || freeGithubGateRaw === "on" ? freeGithubGateRaw : "unknown";
+  // Half of new accounts see the sample prompts. No account read yet: neither group.
+  const samplePromptGroup = homeMode === "chat" && emptyHome && destinationsHydrated && !accountStatusLoading && accountStatus.userId
+    ? samplePromptsShownFor(accountStatus.userId) ? "shown" as const : "hidden" as const
+    : null;
   const landingSeenReportedRef = useRef<string | null>(null);
   useEffect(() => {
     if (homeMode !== "chat" || !homeHydrated) return;
-    const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}`;
+    // An empty Home waits for the account, so its one event carries the sample group.
+    if (emptyHome && (!destinationsHydrated || accountStatusLoading)) return;
+    const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}:${samplePromptGroup ?? ""}`;
     if (landingSeenReportedRef.current === key) return;
     landingSeenReportedRef.current = key;
     captureHomeLandingSeen({
       hasProjects: homeProjectCount > 0,
       projectCount: homeProjectCount,
       freeGithubGateMode,
+      samplePromptGroup,
     });
-  }, [freeGithubGateMode, homeHydrated, homeMode, homeProjectCount]);
+  }, [accountStatusLoading, destinationsHydrated, emptyHome, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup]);
 
   const clearComposerAfterWorktreeSend = useCallback(() => {
     setComposerDraft("");
@@ -1315,19 +1323,15 @@ export function ProjectWelcomePage() {
         {homeMode === "chat" ? (
           <div className="ade-home-chat-stage" data-first-prompt={firstPrompt || undefined}>
             <div className="ade-home-chat-column">
-              {firstPrompt ? (
-                <h1 className="ade-home-question">What do you want to build?</h1>
-              ) : (
-                <div className="ade-home-chat-brand">
-                  <div className="ade-home-chat-wordmark">
-                    <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
-                  </div>
-                  <h1 className="ade-home-chat-greeting">
-                    {greetingFor(new Date().getHours())}
-                    {firstName ? `, ${firstName}` : ""}.
-                  </h1>
+              <div className="ade-home-chat-brand">
+                <div className="ade-home-chat-wordmark">
+                  <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
                 </div>
-              )}
+                <h1 className="ade-home-chat-greeting">
+                  {greetingFor(new Date().getHours())}
+                  {firstName ? `, ${firstName}` : ""}.
+                </h1>
+              </div>
 
               {rowError ? (
                 <Banner
@@ -1422,6 +1426,8 @@ export function ProjectWelcomePage() {
                   autoFocus
                 />
               </Suspense>
+
+              {firstPrompt && samplePromptGroup === "shown" ? <SamplePrompts disabled={composerSubmitting || composerSendRequested} /> : null}
 
               <div
                 className="ade-home-chat-widgets"

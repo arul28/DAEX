@@ -242,7 +242,7 @@ export function serializeSessionWorkGroup(group: SessionWorkGroup | null | undef
   return JSON.stringify(normalized);
 }
 
-function fnv1aHashHex(input: string): string {
+export function fnv1aHashHex(input: string): string {
   // Two independent 32-bit FNV-1a passes -> 12-char hex (48 bits) deterministic
   // hash of the full normalized name, avoiding collisions on non-Latin text,
   // punctuation differences, or long names sharing a prefix.
