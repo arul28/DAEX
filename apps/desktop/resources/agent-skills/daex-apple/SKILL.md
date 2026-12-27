@@ -29,7 +29,7 @@ A="$DAEX_CLI_PATH"
 - **Always ask:** an App Store release, a purchase, a new sign-in. A new dry-run warning they have not seen: tell them first.
 - **Your own testing** uses `preview`/`test` and never asks this.
 
-For personal steps run `ui handoff apple --reason "…"`; on `human_hold_active` run `ui wait`, then re-observe (never bypass). **Devices & distribution:** `apple devices --physical` & `apple run --on my-iphone` require a trusted phone; `expo preview --phone` posts a mobile card (keep the link out of chat); TestFlight (**daex-asc**) uses `apple release --upload` or `apple release --machine cloud --upload` (default vault team; confirm build/upload if no plan-card pick). Check `cloud status` for live rates/limits (**daex-proof-artifacts** for proof rules).
+For personal steps run `ui handoff apple --reason "…"`; on `human_hold_active` run `ui wait`, then re-observe (never bypass). **Devices & distribution:** `apple devices --physical` & `apple run --on my-iphone` require a trusted phone; `expo preview --phone` posts a mobile card (keep the link out of chat); TestFlight (**daex-asc**) uses `apple release --upload` or `apple release --machine cloud --upload` (default vault team). Check `cloud status` for live rates/limits (**daex-proof-artifacts** for proof rules).
 
 ## Read on demand (`references/`)
 
