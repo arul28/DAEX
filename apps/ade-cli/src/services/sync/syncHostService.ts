@@ -1,3 +1,4 @@
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
 import type { ChatThreadComment } from "../../../../desktop/src/shared/threadComments";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
@@ -8216,6 +8217,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         result,
       });
     } catch (error) {
+      reportBrainFailure("file_request", error);
       respond({
         ok: false,
         action: payload.action,
@@ -8248,6 +8250,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       if (isSyncFileWriteRequest(payload)) args.onRemoteFileWrite?.();
       respond({ ok: true, action: payload.action, result: result as SyncFileResponsePayload["result"] });
     } catch (error) {
+      reportBrainFailure("file_request", error);
       respond({
         ok: false,
         action: payload.action,
@@ -10155,8 +10158,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         try {
           let appliedCount = 0;
           if (filtered.length > 0) {
-            const applyResult = args.db.sync.applyChanges(filtered);
-            appliedCount = applyResult.appliedCount;
+            try {
+              appliedCount = args.db.sync.applyChanges(filtered).appliedCount;
+            } catch (error) {
+              reportBrainFailure("host_apply", error);
+              throw error;
+            }
             peer.lastAppliedAt = nowIso();
             lastBroadcastAt = nowIso();
             args.onStateChanged?.();

@@ -264,7 +264,8 @@ import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../deskt
 import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../../desktop/src/main/services/adeCloud/cloudAccessMemory";
 import { chatStartedMarkerFile, onChatStarted, startChatStartedMarker } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
-import { captureError, captureProblem, flushSentry } from "../../desktop/src/shared/sentry/capture";
+import { reportBrainFailure, startBrainFailureReporting } from "./sentry/brainFailures";
+import { captureError, captureProblem, flushSentry, isSentryActive } from "../../desktop/src/shared/sentry/capture";
 import { canonicalGitOriginUrl } from "../../desktop/src/main/services/github/githubSshAlias";
 import { isMachineScopedAdeAction } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { parseGithubRemoteUrl } from "../../desktop/src/shared/githubRemote";
@@ -36247,9 +36248,12 @@ function removeDeadDevAccountStores(root: string): void {
   }
 }
 
+type ServeStartupReport = { mode: "off" | "capture" | "flush" };
+
 async function runServe(
   rest: string[],
   options: GlobalOptions,
+  startupReport: ServeStartupReport,
 ): Promise<unknown | null> {
   const args = [...rest];
   if (readFlag(args, ["--install-service"])) {
@@ -36325,6 +36329,10 @@ async function runServe(
   // it the explicit profile from this runtime invocation so its default
   // account uses the same isolated home as the embedded chat service.
   process.env.ADE_RUNTIME_PROFILE = runtimeProfile ?? "full";
+  if (!embedded && isSentryActive()) {
+    startBrainFailureReporting();
+    startupReport.mode = "capture";
+  }
   // One decision, two surfaces: the sentence below and the `brain.jsonl`
   // warning after the socket is up. `describeBrainRoleCeiling` returns null
   // exactly when the ceiling is not worth naming, so the warning reads that
@@ -36957,11 +36965,13 @@ async function runServe(
     // The wipe swept but could not record it: DAEX must not run over a home
     // the next start would sweep again. A home it cannot write is unusable anyway.
     if (wipeResume === "unsaved") {
+      if (startupReport.mode === "capture") startupReport.mode = "flush";
       headlessProjectLogger.error("account.machine_wipe_resume_unsaved", {});
       throw new Error(`${BRAND.NAME} could not record that this computer's wipe finished, so it did not start. Check that ${layout.adeDir} can be written, then start ${BRAND.NAME} again.`);
     }
     // A full sweep is still owed: anything DAEX wrote now would be removed by it.
     if (wipeResume === "blocked") {
+      if (startupReport.mode === "capture") startupReport.mode = "flush";
       headlessProjectLogger.error("account.machine_wipe_resume_blocked", {});
       throw new Error(`${BRAND.NAME} is still wiping this computer and could not read part of ${layout.adeDir} (the folder itself, projects.json or provider-logins). Make it readable, or remove the file it cannot read, then start ${BRAND.NAME} again.`);
     }
@@ -42129,6 +42139,7 @@ async function runServe(
         process.stderr.write(`${BRAND.NAME} brain sync host startup loop failed: ${message}\n`);
         // The Error itself keeps its stack in the log file; `errorText` keeps the
         // sentence for the stderr mirror, which writes an Error as `{}`.
+        if (!embedded && isSentryActive()) startupReport.mode = "flush";
         headlessProjectLogger.error("sync.host_startup_loop_failed", {
           error: error instanceof Error ? error : new Error(message),
           errorText: message,
@@ -42858,6 +42869,7 @@ async function runServe(
     // Diagnostics must never stop a brain from serving.
   }
   serveStarted = true;
+  startupReport.mode = "off";
   // The RPC socket is up: any recorded startup failure that was NOT about the
   // sync host is over. Sync-host failures stay recorded until the sync host
   // actually comes up (below), so a brain that binds and then dies on a
@@ -43366,6 +43378,7 @@ async function runServe(
         socketPath: serveSocketPath,
         component: /sync host|mobile sync/i.test(details) ? "sync_host" : "brain_startup",
       });
+      if (code === "socket_owned_by_other" && startupReport.mode === "capture") startupReport.mode = "off";
     }
     throw error;
   } finally {
@@ -53831,8 +53844,9 @@ async function runParsedCli(
         }
       }
       let result: Awaited<ReturnType<typeof runServe>>;
+      const startupReport: ServeStartupReport = { mode: "off" };
       try {
-        result = await runServe(plan.rest, parsed.options);
+        result = await runServe(plan.rest, parsed.options, startupReport);
       } catch (error) {
         const errorCode = (error as { code?: unknown } | null)?.code;
         const isExpectedRefusal =
@@ -53846,6 +53860,12 @@ async function runParsedCli(
           } catch {
             // Preserve original serve startup error.
           }
+        }
+        // The wipe and sync-loop error logs already create issues. Other
+        // startup failures reach main as handled errors before forced exit.
+        if (startupReport.mode === "flush" || (startupReport.mode === "capture" && !isExpectedRefusal && !(error instanceof CliToolError))) {
+          if (startupReport.mode === "capture") reportBrainFailure("serve", error);
+          await withTimeout(flushSentry(2_000), 2_000, "Brain startup report timed out").catch(() => {});
         }
         throw error;
       }
