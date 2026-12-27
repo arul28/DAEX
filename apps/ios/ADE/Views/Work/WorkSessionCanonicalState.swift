@@ -752,10 +752,17 @@ private func workSessionStatusSlot(
   // The turn is over but ADE is still watching the chat's PR and will wake it.
   // Mirrors desktop's `pr_watch` branch; the elapsed counts from the watch.
   if let restingPrWatch {
+    let total = restingPrWatch.count
+    let ships = restingPrWatch.shipCount ?? 0
+    let shipping = ships > 0 && ships <= total
+    let verb = shipping ? "Shipping" : "Watching"
+    let label = shipping && ships < total
+      ? "Ship \(ships) · Watch \(total - ships)"
+      : (total > 1 ? "\(verb) ×\(total)" : verb)
     return (WorkSessionStatusPresentation(
-      label: restingPrWatch.count > 1 ? "Shipping ×\(restingPrWatch.count)" : "Shipping",
+      label: label,
       tone: .blue,
-      glyph: .shipping,
+      glyph: shipping ? .shipping : .monitoring,
       showsElapsed: true,
       prominent: false,
       kind: nil,

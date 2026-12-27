@@ -181,10 +181,10 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
    */
   const activeBySession = (): Map<string, ActiveChatWatch> => {
     const bySession = new Map<string, ActiveChatWatch>();
-    let rows: Array<{ session_id: string; pr_id: string; started_at: string; github_pr_number: number | null }> = [];
+    let rows: Array<{ session_id: string; pr_id: string; mode: string; started_at: string; github_pr_number: number | null }> = [];
     try {
       rows = db.all(
-        `select w.session_id, w.pr_id, w.started_at, p.github_pr_number
+        `select w.session_id, w.pr_id, w.mode, w.started_at, p.github_pr_number
            from pull_request_chat_watches w
            left join pull_requests p on p.id = w.pr_id
           where w.project_id = ? and w.stopped_at is null
@@ -198,13 +198,15 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       const existing = bySession.get(row.session_id);
       // A watch on a PR with no row here (`gh:owner/repo#n`) carries its number in the id.
       const githubPrNumber = row.github_pr_number ?? parseSyntheticGithubPrId(row.pr_id)?.githubPrNumber ?? null;
-      // Replacing even a non-oldest watch invalidates a quiet report.
-      const key = JSON.stringify([row.pr_id, row.started_at]);
+      // Switching mode keeps started_at but changes what the agent is expected to do.
+      const key = JSON.stringify([row.pr_id, row.started_at, row.mode]);
+      const shipCount = row.mode === "ship" ? 1 : 0;
       if (existing) {
         existing.count += 1;
+        existing.shipCount = (existing.shipCount ?? 0) + shipCount;
         existing.fingerprint += key;
       } else {
-        bySession.set(row.session_id, { startedAt: row.started_at, githubPrNumber, count: 1, fingerprint: key });
+        bySession.set(row.session_id, { startedAt: row.started_at, githubPrNumber, count: 1, shipCount, fingerprint: key });
       }
     }
     return bySession;

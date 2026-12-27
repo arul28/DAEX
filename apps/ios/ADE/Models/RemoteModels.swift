@@ -1957,6 +1957,8 @@ struct SessionActivePrWatch: Codable, Equatable, Hashable {
   var startedAt: String
   var githubPrNumber: Int? = nil
   var count: Int
+  /// Older hosts report only the total. Only an explicit ship count enables the rocket.
+  var shipCount: Int? = nil
 }
 
 struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
