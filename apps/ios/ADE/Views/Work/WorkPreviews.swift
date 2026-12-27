@@ -3140,7 +3140,8 @@ struct ADEPreviewScreenHost: View {
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     case .leadPromotion: WorkLeadPromotionPreview()
     case .turnErrorFreeModels: WorkFreeModelErrorPreviewHarness()
-    case .sponsoredWhyFreeModels: WorkSponsoredWhySheet(context: .freeModels)
+    case .sponsoredWhyFreeModels:
+      WorkSponsoredWhySheet(context: .init(kind: .freeModels, chatId: "preview", chatTitle: "Review the latest changes")) { _ in }
     }
   }
 }
@@ -6353,8 +6354,8 @@ struct WorkFreeModelErrorPreviewHarness: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
-        ForEach(cards, id: \.title) { card in
-          WorkTurnErrorBlockView(card: card, onRetry: {}, onSwitchModel: {}, onConnectGitHub: {})
+        ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
+          WorkTurnErrorBlockView(card: card, onRetry: {}, onSwitchModel: {}, onPickProvider: { _ in }, onConnectGitHub: {})
         }
       }
       .padding(16)

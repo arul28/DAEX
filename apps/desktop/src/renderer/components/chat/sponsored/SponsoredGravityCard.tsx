@@ -5,7 +5,11 @@ import type * as GravityUi from "@gravity-ai/ui";
 import { isGravityUrl, type CloudSponsoredFeedback, type CloudSponsoredGravityAd } from "../../../../shared/adeCloud";
 import { captureError } from "../../../../shared/sentry/capture";
 import { openExternalUrl } from "../../../lib/openExternal";
+import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
+import { useOnScreen } from "./sponsoredOnScreen";
+import { evictOldest, firedImpressionIds, sendSponsoredLink, SPONSORED_VIEWABLE_MS, sponsoredViewabilityUrl } from "./sponsoredView";
 import { SponsoredWhyButton, type SponsoredWhyContext } from "./SponsoredWhyModal";
+import { useDocumentVisible } from "./useSponsoredViewer";
 
 /**
  * A sponsored card drawn by Gravity's own renderer (`@gravity-ai/ui`), as
@@ -41,6 +45,7 @@ export type SponsoredGravityPlace = "below_response" | "bottom_page";
 
 type Props = {
   ad: CloudSponsoredGravityAd;
+  adId?: string;
   place: SponsoredGravityPlace;
   brand: string;
   onHide: () => void;
@@ -49,10 +54,13 @@ type Props = {
   feedback?: SponsoredFeedbackTarget;
 };
 
-export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext, feedback }: Props) {
+export function SponsoredGravityCard({ ad, adId, place, brand, onHide, whyContext, feedback }: Props) {
   const ref = useRef<HTMLElement | null>(null);
   const theme = useGravityTheme(ref);
-  const viewedBefore = useMemo(() => Boolean(ad.impUrl && viewedImpressions.has(ad.impUrl)), [ad.impUrl]);
+  const viewedBefore = useMemo(
+    () => Boolean((ad.impUrl && viewedImpressions.has(ad.impUrl)) || (adId && (viewedAdIds.has(adId) || firedImpressionIds.has(adId)))),
+    [ad.impUrl, adId],
+  );
   // The design's links fall back to the landing page only when Gravity sent no tracked link; ADE always has one.
   // A card already seen in this window mounts without its view link, so the renderer doesn't send it again.
   const data = useMemo(() => {
@@ -81,7 +89,7 @@ export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext, fee
     >
       <GravityAdBoundary>
         <Suspense fallback={null}>
-          <GravityAdOnce ad={data} place={place} impUrl={viewedBefore ? undefined : ad.impUrl} />
+          <GravityAdOnce ad={data} adId={adId} place={place} impUrl={ad.impUrl} viewedBefore={viewedBefore} />
         </Suspense>
       </GravityAdBoundary>
       <div className="ade-sponsored-gravity-corner">
@@ -160,31 +168,75 @@ class GravityAdBoundary extends Component<{ children: ReactNode }, { failed: boo
   }
 }
 
-/** View links Gravity's renderer already sent in this window (one per card). */
+/** View links and ad ids Gravity's renderer already sent in this window (one per card). */
 const viewedImpressions = new Set<string>();
+const viewedAdIds = new Set<string>();
+/** Cards that completed a full 1 s of continuous >=50% visibility in a visible document. */
+const gravityViewableIds = new Set<string>();
 const VIEWED_LIMIT = 500;
+
+registerAccountOwnedCache("sponsored: gravity viewed impressions", () => {
+  viewedImpressions.clear();
+  viewedAdIds.clear();
+  gravityViewableIds.clear();
+});
 
 /**
  * Gravity's renderer, noting when it sends the card's view link (once half
- * the drawn card is on screen). The renderer sends it again on every new
- * mount, and a card unmounts whenever its place scrolls away or another card
- * takes the window's one spot, so the next mount leaves the link out. Inside
- * the Suspense boundary: it watches only a card that is drawn.
+ * the drawn card is on screen in a visible window). The renderer sends it again
+ * on every new mount, and a card unmounts whenever its place scrolls away or
+ * another card takes the window's one spot, so the next mount leaves the link
+ * out. Viewability (1 s continuous visibility) is tracked independently so
+ * scrolling away before 1 s and returning later still completes `ev=viewable`
+ * without double-firing the impression beacon.
  */
-function GravityAdOnce({ ad, place, impUrl }: { ad: GravityAdData; place: SponsoredGravityPlace; impUrl: string | undefined }) {
+function GravityAdOnce({
+  ad,
+  adId,
+  place,
+  impUrl,
+  viewedBefore,
+}: {
+  ad: GravityAdData;
+  adId?: string;
+  place: SponsoredGravityPlace;
+  impUrl: string | undefined;
+  viewedBefore: boolean;
+}) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const docVisible = useDocumentVisible();
+  const halfOnScreen = useOnScreen(ref, 0.5, docVisible && Boolean(impUrl));
+  const viewableKey = adId ?? impUrl ?? null;
+
   useEffect(() => {
-    const host = ref.current;
-    if (!host || !impUrl || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting && entry.intersectionRatio >= 0.5)) return;
-      viewedImpressions.add(impUrl);
-      if (viewedImpressions.size > VIEWED_LIMIT) viewedImpressions.delete(viewedImpressions.values().next().value as string);
-      observer.disconnect();
-    }, { threshold: 0.5 });
-    observer.observe(host);
-    return () => observer.disconnect();
-  }, [impUrl]);
+    if (viewedBefore || !docVisible || !halfOnScreen || !impUrl) return;
+    viewedImpressions.add(impUrl);
+    evictOldest(viewedImpressions, VIEWED_LIMIT);
+    if (adId) {
+      viewedAdIds.add(adId);
+      evictOldest(viewedAdIds, VIEWED_LIMIT);
+    }
+  }, [viewedBefore, docVisible, halfOnScreen, adId, impUrl]);
+
+  useEffect(() => {
+    if (!docVisible || !halfOnScreen || !impUrl || !viewableKey) return;
+    if (gravityViewableIds.has(viewableKey)) return;
+    const timer = window.setTimeout(() => {
+      if (viewedBefore) {
+        // Gravity mounted without `impUrl` to avoid double-firing the impression; complete `ev=viewable` directly.
+        sendSponsoredLink(`${viewableKey} viewable`, sponsoredViewabilityUrl(impUrl, "viewable"), () => {
+          gravityViewableIds.add(viewableKey);
+          evictOldest(gravityViewableIds, VIEWED_LIMIT);
+        });
+      } else {
+        // Gravity mounted with `impUrl` and stayed >=50% visible for 1 s, so it fired `ev=viewable` itself.
+        gravityViewableIds.add(viewableKey);
+        evictOldest(gravityViewableIds, VIEWED_LIMIT);
+      }
+    }, SPONSORED_VIEWABLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [docVisible, halfOnScreen, impUrl, viewableKey, viewedBefore]);
+
   return (
     <div ref={ref}>
       <GravityAd placement={place} ad={ad} theme="auto" enableFrames={false} />

@@ -1700,6 +1700,55 @@ struct WorkFileChangeCardView: View, Equatable {
   }
 }
 
+/// A refusal can outlive the account's allowance or consent. Show only choices still offered here.
+private struct WorkFreeModelRecoveryChoices: View {
+  let reset: String
+  let version: String?
+  let onSelect: (String) -> Void
+  @ObservedObject private var account = AccountCloudStore.shared
+
+  private var choices: [WorkAdeFreeModel] {
+    guard let free = account.account?.freeModels, free.granted, workDaexFreeModelsRunNow(free) else { return [] }
+    return workAdeFreeModels.filter {
+      free.lists($0.id) && workDaexFreeModelSkipsBar($0.id, free: free) && workComputerRunsAdeFreeModel($0.id, version: version)
+    }
+  }
+
+  private func instruction(for models: [WorkAdeFreeModel]) -> String {
+    guard !models.isEmpty else { return reset }
+    let makers = Set(models.map(\.maker))
+    let names: String
+    if makers == [.deepseek, .zai] { names = "DeepSeek or GLM" }
+    else if makers == [.deepseek] { names = "DeepSeek" }
+    else if makers == [.zai] { names = "GLM" }
+    else { names = "an unlimited model" }
+    return "\(reset) Keep coding right now with \(names):"
+  }
+
+  var body: some View {
+    let models = choices
+    Text(instruction(for: models))
+      .font(.footnote)
+      .foregroundStyle(ADEColor.textSecondary)
+      .fixedSize(horizontal: false, vertical: true)
+      .padding(.top, 3)
+    ForEach(models, id: \.id) { model in
+      Button {
+        onSelect(model.id)
+      } label: {
+        HStack {
+          Text(model.displayName).font(.footnote.weight(.medium))
+          Spacer(minLength: 4)
+          WorkFreeModelUsage(cost: model.cost, unlimited: true)
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+    }
+  }
+}
+
 /// A failed turn in the thread (desktop `TurnFailureCard`). A plain failure is
 /// one quiet line, no box: the amber glyph and the title make it hard to miss,
 /// Retry and Details are text buttons, and what went wrong waits behind
@@ -1714,6 +1763,9 @@ struct WorkTurnErrorBlockView: View, Equatable {
       && lhs.retryDisabled == rhs.retryDisabled
       && lhs.canRetry == rhs.canRetry
       && lhs.canSwitchModel == rhs.canSwitchModel
+      && lhs.freeModelVersion == rhs.freeModelVersion
+      && lhs.canSelectFreeModel == rhs.canSelectFreeModel
+      && lhs.canPickProvider == rhs.canPickProvider
       && lhs.canSignIn == rhs.canSignIn
   }
 
@@ -1727,11 +1779,17 @@ struct WorkTurnErrorBlockView: View, Equatable {
   var retryDisabled: Bool = false
   var onRetry: (() -> Void)? = nil
   var onSwitchModel: (() -> Void)? = nil
+  var onPickProvider: ((String) -> Void)?
+  var freeModelVersion: String?
+  var onSelectFreeModel: ((String) -> Void)?
+  @State private var showsCloudPlans = false
   var onSignIn: (() -> Void)? = nil
   var onConnectGitHub: (() -> Void)? = nil
 
   let canRetry: Bool
   let canSwitchModel: Bool
+  let canSelectFreeModel: Bool
+  let canPickProvider: Bool
   let canSignIn: Bool
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1746,6 +1804,9 @@ struct WorkTurnErrorBlockView: View, Equatable {
     retryDisabled: Bool = false,
     onRetry: (() -> Void)? = nil,
     onSwitchModel: (() -> Void)? = nil,
+    onPickProvider: ((String) -> Void)? = nil,
+    freeModelVersion: String? = nil,
+    onSelectFreeModel: ((String) -> Void)? = nil,
     onSignIn: (() -> Void)? = nil,
     onConnectGitHub: (() -> Void)? = nil
   ) {
@@ -1756,10 +1817,15 @@ struct WorkTurnErrorBlockView: View, Equatable {
     self.retryDisabled = retryDisabled
     self.onRetry = onRetry
     self.onSwitchModel = onSwitchModel
+    self.onPickProvider = onPickProvider
+    self.freeModelVersion = freeModelVersion
+    self.onSelectFreeModel = onSelectFreeModel
     self.onSignIn = onSignIn
     self.onConnectGitHub = onConnectGitHub
     self.canRetry = onRetry != nil
     self.canSwitchModel = onSwitchModel != nil
+    self.canSelectFreeModel = onSelectFreeModel != nil
+    self.canPickProvider = onPickProvider != nil
     self.canSignIn = onSignIn != nil
   }
 
@@ -1864,12 +1930,17 @@ struct WorkTurnErrorBlockView: View, Equatable {
             .fixedSize(horizontal: false, vertical: true)
           failureCount
         }
-        if let instruction {
+        if card.freeModelRefusal == .modelDayOver, let instruction, canSwitchModel, let onSelectFreeModel {
+          WorkFreeModelRecoveryChoices(reset: instruction, version: freeModelVersion, onSelect: onSelectFreeModel)
+        } else if let instruction {
           Text(instruction)
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 3)
+        }
+        if card.freeModelRefusal == .modelDayOver, let onPickProvider {
+          providerChoices(onPickProvider)
         }
         cardButtons
           .padding(.top, 11)
@@ -1895,7 +1966,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
       if authAction == .connectGitHub {
         ADEProviderMark(assetName: "ProviderGitHub", size: 19)
       } else if let makerKey {
-        WorkProviderBareLogo(provider: makerKey, fallbackSymbol: "sparkles", tint: ADEColor.textSecondary, size: 19)
+        WorkProviderBareLogo(provider: makerKey, fallbackSymbol: providerIcon(makerKey), tint: ADEColor.textSecondary, size: 19)
       } else {
         Image(systemName: card.offersModelSwitch ? "gift.fill" : "person.crop.circle")
           .font(.system(size: 16, weight: .medium))
@@ -1904,11 +1975,30 @@ struct WorkTurnErrorBlockView: View, Equatable {
     }
   }
 
-  /// The mark the held model wears in the picker. Nil when every DAEX Free Model stopped.
+  /// The mark the held model wears in the picker.
   private var makerKey: String? {
     guard card.offersModelSwitch, let label = card.turnModelLabel ?? fallbackModelLabel else { return nil }
-    guard !card.stopsEveryFreeModel else { return nil }
     return workAdeFreeModels.first { $0.displayName == label }?.maker.logoKey
+  }
+
+  private func providerChoices(_ pick: @escaping (String) -> Void) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Divider()
+      Text("Use your own provider")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+      WorkPillWrapLayout(spacing: 12, lineSpacing: 0, wrapsBeforeCutting: true) {
+        ForEach(["Claude", "Codex", "Antigravity", "Copilot"], id: \.self) { name in
+          link(name, identifier: "Work.TurnError.Provider.\(name)") { pick(name.lowercased()) }
+            .accessibilityHint("Choose a \(name) model")
+        }
+        link("+ More", identifier: "Work.TurnError.MoreProviders") {
+          if let url = URL(string: "ade://settings/agents.providers") { DeepLinkRouter.shared.handle(url) }
+        }
+        .accessibilityHint("Manage providers in Settings")
+      }
+    }
+    .padding(.top, 10)
   }
 
   private var cardButtons: some View {
@@ -1923,8 +2013,19 @@ struct WorkTurnErrorBlockView: View, Equatable {
       case nil:
         EmptyView()
       }
+      if card.freeModelRefusal == .planRequired {
+        pill("View plans", identifier: "Work.TurnError.Plans", prominent: true) { showsCloudPlans = true }
+          .sheet(isPresented: $showsCloudPlans) {
+            CloudPaneSheet(syncService: SyncMenuSafePublisher.shared.service)
+          }
+      }
       if card.offersModelSwitch, let onSwitchModel {
-        pill("Switch model", identifier: "Work.TurnError.SwitchModel", prominent: authAction == nil, action: onSwitchModel)
+        pill(
+          card.freeModelRefusal == .modelDayOver ? "Change model" : "Switch model",
+          identifier: "Work.TurnError.SwitchModel",
+          prominent: authAction == nil && card.freeModelRefusal != .planRequired,
+          action: onSwitchModel
+        )
       }
       HStack(spacing: 16) {
         if let onRetry {

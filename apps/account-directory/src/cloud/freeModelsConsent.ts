@@ -8,8 +8,10 @@ import { logCloud, type CloudDb } from "./store";
 // Separate from the Free plan's sponsored-card answer: a paid account agrees
 // here only to cards in the chats that use these models.
 
-/** Where Gravity serves its models (2026-11): the US and Canada. */
-const DEFAULT_INFERENCE_COUNTRIES = ["US", "CA"];
+/** Gravity Inference countries as of 2026-12-27. */
+const DEFAULT_INFERENCE_COUNTRIES = ["US", "CA", "GB", "AU"];
+/** A new cloud chat may use the launching device's stand-in until its first call. */
+export const LAUNCH_CLAIM_MS = 30 * 60_000;
 
 function inferenceCountriesOf(env: GravityEnv): string[] {
   const list = countryCodesOf(env.GRAVITY_INFERENCE_COUNTRIES);

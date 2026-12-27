@@ -11,8 +11,9 @@ import { withBotLinks, type AccountRow, type ComputerRow } from "./store";
  * Timed and routed cards (`gravity.ts` `handleAd`, `phase: "timed" | "routed"`).
  * Account-wide, so the server decides them, each behind its own setting
  * (`gravity_timed_cards`, `gravity_routed_cards`: `off`, `testers`, `all`).
- * At `off` the account state leaves `sponsoredCards` out, the phases are
- * refused, and every other answer is today's.
+ * With both off the account state leaves `sponsoredCards` out. A Free Models
+ * turn can still request timed cards to renew its coverage. It uses the same
+ * server-side slots and limits, with price proofs only under Pricing v3.
  *
  * What the server bounds, and what is only the app's word: a chat id, a turn
  * id, a lane's parent (`madeBy` on a launch) and a computer's activity report
@@ -24,7 +25,7 @@ import { withBotLinks, type AccountRow, type ComputerRow } from "./store";
  *   per chat and one per computer (or phone) every `gravity_timed_minutes`.
  *   Only for a turn whose own card request this server kept (the ask sent
  *   with the turn's message: its mark or its turn row) in the last
- *   `TIMED_TURN_MS`, with no reply's-end proof yet; for only the targets that
+ *   `TIMED_TURN_MS`, before the reply ends; for only the targets that
  *   request named. It buys what a reply's-end request buys: its window, and
  *   the card request's backing of its own targets.
  * - Routed: a chat that made a lane (the launch the server kept names the
@@ -39,9 +40,9 @@ import { withBotLinks, type AccountRow, type ComputerRow } from "./store";
  *   statement with every spacing, so two screens asking at once get one.
  *
  * The keys this server makes (`timed:<ms>`, `routed:<ms>`) are never a client's
- * turn id: while either setting reaches the account, `handleAd` answers no
- * card for a turn id with these prefixes in any letter case (with both off it
- * answers as before them), and every read of the keys matches them
+ * turn id: for Free Models and while either setting reaches the account,
+ * `handleAd` answers no card for a turn id with these prefixes in any
+ * letter case, and every read of the keys matches them
  * case-exactly (`SERVER_KEYS`: SQLite's `like` ignores case), so a client's
  * turn id never counts as one, and one kind is never read as the other. A
  * client's turn id with a prefix of the rows this server writes itself
@@ -162,10 +163,24 @@ const SERVER_KEYS = serverKeySql();
 /** A turn's own card request backs its timed cards this long after it was made. */
 export const TIMED_TURN_MS = 12 * 60 * 60_000;
 
+// A reply without a price proof still ends the turn. '#' is outside client
+// row ids. Copy the claim time so the marker expires with the turn and never
+// extends chat spacing. No ad, proof, target, or meter credit goes with it.
+const endKey = (turnId: string) => `#end:${turnId}`;
+
+export async function markTurnEnded(env: GravityEnv, userId: string, chatId: string, turnId: string): Promise<void> {
+  await env.DB.prepare(`
+    insert into cloud_sponsored_turns (user_id, chat_id, turn_id, created_at)
+    select user_id, chat_id, ?, created_at from cloud_sponsored_turns
+    where user_id = ? and chat_id = ? and turn_id = ?
+    on conflict (user_id, chat_id, turn_id) do nothing
+  `).bind(endKey(turnId), userId, chatId, turnId).run();
+}
+
 /**
  * The running turn `turnId` of this chat, as this server knows it: its own
  * card request (the ask sent with its message: its mark `ask:<turn>`, or its
- * turn row) in the last `TIMED_TURN_MS`, and no reply's-end proof of it yet.
+ * turn row) in the last `TIMED_TURN_MS`, and no reply proof or completion marker yet.
  * The targets that request named (its mark's; none when it left only a turn
  * row: a chat on the person's own machine). Null when there is no such turn
  * (an older app, the iPhone app or an agent's own continuation sends no ask
@@ -175,11 +190,12 @@ export async function timedTurnOf(env: GravityEnv, userId: string, chatId: strin
   const since = now - TIMED_TURN_MS;
   const row = await env.DB.prepare(`
     select
-      exists (select 1 from cloud_ad_proofs where user_id = ?1 and chat_id = ?2 and turn_id = ?3 and kind = 'reply') as ended,
+      exists (select 1 from cloud_ad_proofs where user_id = ?1 and chat_id = ?2 and turn_id = ?3 and kind = 'reply')
+        or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?6) as ended,
       exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?3 and created_at >= ?5) as asked,
       (select json_group_array(json_object('instanceId', instance_id, 'phoneId', phone_id)) from cloud_ad_proofs
         where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and kind = 'reply' and at >= ?5) as marks
-  `).bind(userId, chatId, turnId, `ask:${turnId}`, since).first<{ ended: number; asked: number; marks: string | null }>();
+  `).bind(userId, chatId, turnId, `ask:${turnId}`, since, endKey(turnId)).first<{ ended: number; asked: number; marks: string | null }>();
   if (!row || row.ended) return null;
   let named: ProofTargets[] = [];
   try {
@@ -223,7 +239,7 @@ export type CardSlot = {
 
 /**
  * SQL and binds (timed): the turn is still one `timedTurnOf` finds (its own
- * card request in the last `TIMED_TURN_MS`, no reply's-end proof yet), and
+ * card request in the last `TIMED_TURN_MS`, no proof or completion marker yet), and
  * the chat's minutes count from its send's mark too (`ask:<turn>`, kept when
  * the send's turn row was given back: the day's limit refused that request,
  * or the partner failed).
@@ -236,11 +252,13 @@ const turnSql = (slot: CardSlot, now: number): { sql: string; binds: unknown[] }
   return {
     sql: `
       and not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply')
+      and not exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?)
       and (exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ? and created_at >= ?)
         or exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply' and at >= ?))
       and not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and at > ?)`,
     binds: [
       userId, chatId, turnId,
+      userId, chatId, endKey(turnId),
       userId, chatId, turnId, now - TIMED_TURN_MS,
       userId, chatId, mark, now - TIMED_TURN_MS,
       userId, chatId, mark, now - slot.chatEveryMs,

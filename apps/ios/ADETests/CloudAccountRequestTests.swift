@@ -1,46 +1,8 @@
 import XCTest
 @testable import ADE
 
-/// Account server request bodies the phone must get exactly right, through
-/// the public client calls:
-/// - Pricing v3's proofs (`CloudAdSentRequest`, `CloudSponsoredAdRequest` in
-///   the account server's `contract.ts`). Both apps ignore the answer, so a
-///   body the server can't read fails with nothing on screen and the computer
-///   or the cloud iPhone stays at the full price.
-/// - The first provider sign-in of a cloud start: the code and "Start with …
-///   instead" are account calls by the launch's ids, with no pin, so they
-///   reach the launch whichever machine the phone is bound to. A refused code
-///   must read as refused, never "Code sent".
-/// - The setup steps of a launch that ended: a cancelled one shows no failed step.
-/// - "Delete anyway" on a computer the idle cleanup kept (ADE-223): it must
-///   keep the lane (the server takes its branch from its own row), or the
-///   lane and its chats are lost with the computer.
-/// - The computer's status read and the cloud iPhone's status from an older
-///   server still decode (the new meters, run cost and phone fields are nil),
-///   and one bad field or history entry never drops the whole answer.
-/// - A start at 0 credits: the phone must send it while a Small still runs
-///   free (Pricing v3), and refuse it before any call otherwise, so a refusal
-///   never hides a free Small and a paid size never starts against no credits.
-/// - The cloud iPhone a chat holds: its proof names the live phone from the
-///   chat's own phone status, also when the account read predates the phone,
-///   or the phone stays at the full price with ads on.
-/// - A live cloud iPhone whose computer doesn't answer: the sheet reads it and
-///   stops it by its id on the account server, or it bills with no Stop.
-/// - The computer list: one list that leaves a computer out never forgets it
-///   (the server's list can answer empty for a few seconds); only its own read
-///   answering 404 or deleted does, or the phone drops its pairing and lanes.
-/// - The models of a resting computer: the compact answer and an older server's
-///   whole copy read the same, and the merge with DAEX Cloud's list never hides
-///   a model the person pays for or drops the chat's own. The phone's copy goes
-///   with the account.
-/// - The pull request of a lane whose computer sleeps: the overview lists it
-///   (an older server does not, and still reads), the chat links and the lane's
-///   branch decide which chat shows it, also over another one that used the same
-///   branch name, and GitHub's newer answer is not put back by the saved one.
-/// - GitHub's reads for that pull request: a busy sync asks at each change, and
-///   a read at each would use up the person's GitHub limit.
-/// - A CI card that its computer left "running": it must not run forever, and
-///   the cached row and the card must both see the change, or it never redraws.
+/// Account API contracts through the phone's public client. In particular, silent proof
+/// requests must name the right targets, and older server responses must remain usable.
 final class CloudAccountRequestTests: XCTestCase {
   private struct Case {
     let name: String
@@ -87,7 +49,18 @@ final class CloudAccountRequestTests: XCTestCase {
           "instanceId": NSNull(), "phoneId": "phone-1", "chatId": "chat-2", "turnId": "turn-1", "format": "below_reply",
           "messages": [["role": "user", "content": "fix the build"], ["role": "assistant", "content": "done"]],
         ],
-        absent: []
+        absent: ["displayNow"]
+      ),
+      Case(
+        name: "ad: a visible dock claims the card at send", path: "/cloud/sponsored/ad",
+        answer: #"{"ad":null,"reason":"no_fill"}"#,
+        call: {
+          _ = try await $0.sponsoredAd(
+            instanceId: nil, chatId: "chat-3", turnId: "turn-1", phase: "send", displayNow: true,
+            messages: [Self.turn.messages[0]], device: Self.device, format: .abovePrompt
+          )
+        },
+        expected: ["phase": "send", "format": "above_prompt", "displayNow": true], absent: ["phoneId", "stopped"]
       ),
       Case(
         name: "sign-in: a code for the launch's computer and job, refused",
@@ -861,6 +834,35 @@ extension CloudAccountRequestTests {
     XCTAssertTrue(syncIsOpenBundleUnsupportedError(err("Unsupported action")))
     XCTAssertFalse(syncIsOpenBundleUnsupportedError(err("Chat session 'abc' was not found")))
     XCTAssertFalse(syncIsOpenBundleUnsupportedError(err("Action is not allowed for viewer")))
+  }
+
+  func testFreeModelAllowanceAndPlanFieldsPreserveRunnableCloudDefaults() throws {
+    let json = """
+      {
+        "modelIds": ["opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/glm-5.3-flash"],
+        "available": true, "throttle": "slowed", "throttleReason": "background",
+        "usage": { "leftPercent": 0, "resetsAt": 4102444800000 },
+        "noBarModelIds": ["opencode/ade-free/glm-5.3-flash"],
+        "upgradeModelIds": ["opencode/ade-free/particle-1"]
+      }
+      """
+    let free = try JSONDecoder().decode(CloudFreeModelsState.self, from: Data(json.utf8))
+    let glm = "opencode/ade-free/glm-5.3-flash"
+    let zen = workFreeModelFallbackDefaultId
+    XCTAssertEqual(free.throttleReason, "background")
+    XCTAssertEqual(free.noBarModelIds, [glm])
+    XCTAssertEqual(free.upgradeModelIds, ["opencode/ade-free/particle-1"])
+    XCTAssertFalse(free.offers("opencode/ade-free/particle-1"))
+    XCTAssertEqual(free.listed(onVersion: "1.2.154-beta.13", current: nil).upgradeModelIds, [])
+    XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: free, listedModelIds: free.modelIds + [zen]), glm)
+    XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: free, listedModelIds: ["opencode/ade-free/deepseek-v4.1-flash-1214", zen]), zen)
+
+    let legacy = #"{"available":true,"usage":{"leftPercent":0,"resetsAt":4102444800000}}"#
+    let old = try JSONDecoder().decode(CloudFreeModelsState.self, from: Data(legacy.utf8))
+    XCTAssertNil(old.throttleReason)
+    XCTAssertNil(old.upgradeModelIds)
+    XCTAssertNil(old.noBarModelIds)
+    XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: old, listedModelIds: [glm, zen]), zen)
   }
 
   /// Wire contract: `GET /cloud/account` sends `sponsoredCards.timed` with only `everyMinutes`

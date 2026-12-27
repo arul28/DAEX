@@ -54,13 +54,14 @@ export const CLOUD_SETTINGS = {
    * (`freeModelsBar.ts` `holdAllowance`). The first value is the start (40).
    */
   free_models_fallback_hard_daily_usd: ["40", "20", "50", "80", "100", "200", "500"],
-  /** One account's DAEX Free Models a UTC day, in dollars of model cost: 100% of its daily bar (`freeModelsBar.ts`). The first value is the start (3). */
+  /** One Free account's DAEX Free Models a UTC day, in dollars of model cost: 100% of its daily bar (`freeModelsBar.ts`). The first value is the start (3). */
   free_models_fallback_account_daily_usd: ["3", "1", "2", "5", "10", "20"],
-  /** The percent of a Gravity call's would-be cost that comes off the daily bar. The first value is the start (10). */
-  free_models_gravity_weight_pct: ["10", "0", "5", "20"],
+  /** The daily bar for Plus, Pro and Max accounts, in dollars of model cost. */
+  free_models_paid_account_daily_usd: ["6", "3", "5", "8", "10", "15", "20"],
+  /** The percent of a Gravity call's would-be cost that comes off the daily bar. */
+  free_models_gravity_weight_pct: ["0", "5", "10", "20"],
   /**
-   * The DAEX Free Models only DAEX's own key runs (GPT-6.2 Sol, GPT-6.1
-   * Terra): nobody, the accounts in `cloud_sponsored_testers`, or everyone
+   * The DAEX Free Models only DAEX's own key runs: nobody, the accounts in `cloud_sponsored_testers`, or everyone
    * DAEX Free Models reach. Nothing runs while `free_models_fallback` is off.
    */
   free_models_own_key: ["off", "testers", "all"],
@@ -83,8 +84,8 @@ export const CLOUD_SETTINGS = {
    * Timed cards (`sponsoredCards.ts`): a running turn's card, docked above the
    * prompt box, every `gravity_timed_minutes` while a person is there, only
    * for a turn whose own card request was sent with its message. `testers`
-   * reaches the accounts in `cloud_sponsored_testers`. At `off` every answer
-   * is today's.
+   * reaches the accounts in `cloud_sponsored_testers`. Free Models turns
+   * can renew their card coverage independently of this switch.
    */
   gravity_timed_cards: ["off", "testers", "all"],
   /**

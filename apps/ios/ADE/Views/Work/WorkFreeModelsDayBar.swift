@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// What is left today of the account's DAEX Free Models: one percentage for
-/// every model, and when it is full again, in the person's own time. It is read
+/// metered models, and when it is full again, in the person's own time. It is read
 /// again when it opens and every 10 seconds while it is on screen. The
 /// desktop's `FreeModelsDayBar`.
 struct WorkFreeModelsDayBar: View {
@@ -9,6 +9,7 @@ struct WorkFreeModelsDayBar: View {
 
   let usage: CloudFreeModelsUsage
   let syncService: SyncService
+  var hasNoBarModels = false
   /// Names the bar where it sits among others (the DAEX Cloud card).
   var title: String? = nil
   var color: Color = ADEKit.fill
@@ -17,8 +18,9 @@ struct WorkFreeModelsDayBar: View {
 
   var body: some View {
     let now = usage.at(Date())
+    let available = now.leftPercent == 0 && hasNoBarModels ? "You can still use models marked Unlimited." : nil
     let left = "\(now.leftPercent)% left\(title == nil ? " today" : "")"
-    let resets = "Resets \(workAdeFreeResetTime(now.resets))"
+    let resets = "Resets at \(workAdeFreeResetTime(now.resets))"
     VStack(alignment: .leading, spacing: 6) {
       ViewThatFits(in: .horizontal) {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -41,10 +43,16 @@ struct WorkFreeModelsDayBar: View {
         color: ADEUsagePressure.color(percentLeft: Double(now.leftPercent), fallback: color),
         height: 5
       )
+      if let available {
+        Text(available)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.success)
+          .fixedSize(horizontal: false, vertical: true)
+      }
     }
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(title ?? "\(Brand.name) Free Models")
-    .accessibilityValue("\(left). \(resets)")
+    .accessibilityValue([left, resets, available].compactMap { $0 }.joined(separator: ". "))
     .task(id: scenePhase) {
       guard scenePhase == .active else { return }
       while !Task.isCancelled {

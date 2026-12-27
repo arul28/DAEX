@@ -1,30 +1,84 @@
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
+import { ArrowsLeftRight, Plus } from "@phosphor-icons/react";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloud/binding";
+import {
+  ADE_FREE_DEFAULT_MODEL_IDS,
+  ADE_FREE_MODELS,
+  adeFreeModelById,
+  adeFreeNextReset,
+  adeFreeResetTime,
+  computerRunsAdeFreeModel,
+  type AdeFreeModel,
+} from "../../../shared/adeFreeModels";
+import { BRAND } from "../../../shared/brand";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
+import type { ProviderFamily } from "../../../shared/modelRegistry";
 import type { AgentChatEvent } from "../../../shared/types";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { useCloudAccount } from "../../state/cloudAccountStore";
+import { useRemoteTargetVersion } from "../../state/projectMachines";
+import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
+import type { ModelPickerOpenTarget } from "../shared/ModelPicker/ModelPickerRail";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { classifyFreeModelFailure } from "./freeModelFailure";
-import { TurnFailureCard } from "./TurnFailureCard";
+import { TurnFailureCard, type TurnFailureAction } from "./TurnFailureCard";
 
-const SIGN_IN_PROVIDERS: ReadonlyArray<{
-  id: "claude" | "codex" | "openrouter";
+const OWN_PROVIDERS: ReadonlyArray<{
+  id: "claude" | "codex" | "antigravity" | "copilot";
   label: string;
   logoFamily: string;
+  rail: ProviderFamily;
   desktopEntryId: string;
 }> = [
-  { id: "claude", label: "Claude", logoFamily: "claude", desktopEntryId: "agents.provider.claude" },
-  { id: "codex", label: "Codex", logoFamily: "codex", desktopEntryId: "agents.provider.codex" },
-  { id: "openrouter", label: "OpenRouter", logoFamily: "openrouter", desktopEntryId: "agents.provider.opencode" },
+  { id: "claude", label: "Claude", logoFamily: "claude", rail: "anthropic", desktopEntryId: "agents.provider.claude" },
+  { id: "codex", label: "Codex", logoFamily: "codex", rail: "openai", desktopEntryId: "agents.provider.codex" },
+  { id: "antigravity", label: "Antigravity", logoFamily: "antigravity", rail: "antigravity", desktopEntryId: "agents.providers" },
+  { id: "copilot", label: "Copilot", logoFamily: "github-copilot", rail: "github-copilot", desktopEntryId: "agents.providers" },
 ];
+
+function orderedNoBarModels(noBarModelIds: readonly string[] | undefined): AdeFreeModel[] {
+  if (!noBarModelIds?.length) return [];
+  const allowed = new Set(noBarModelIds);
+  const picked: AdeFreeModel[] = [];
+  const seen = new Set<string>();
+  for (const id of ADE_FREE_DEFAULT_MODEL_IDS) {
+    if (!allowed.has(id)) continue;
+    const model = adeFreeModelById(id);
+    if (model && !seen.has(model.id)) {
+      seen.add(model.id);
+      picked.push(model);
+    }
+  }
+  for (const model of ADE_FREE_MODELS) {
+    if (allowed.has(model.id) && !seen.has(model.id)) {
+      seen.add(model.id);
+      picked.push(model);
+    }
+  }
+  return picked;
+}
+
+function pickAvailableFreePlanModel(offeredIds: readonly string[] | undefined): AdeFreeModel | null {
+  if (!offeredIds?.length) return null;
+  const offered = new Set(offeredIds);
+  for (const id of ADE_FREE_DEFAULT_MODEL_IDS) {
+    if (!offered.has(id)) continue;
+    const model = adeFreeModelById(id);
+    if (model && !model.paidOnly) return model;
+  }
+  for (const model of ADE_FREE_MODELS) {
+    if (!model.paidOnly && offered.has(model.id)) return model;
+  }
+  return null;
+}
 
 /**
  * The card when a free model fails (especially on a person's first turn): what
- * happened in plain words, one click to another free model, and signing in to
- * a provider of their own in the strip under it.
+ * happened in plain words, one click to another free model, and jumping to a
+ * provider or the model picker in the strip under it.
  */
 export function FreeModelFailureRecovery({
   event,
@@ -32,9 +86,13 @@ export function FreeModelFailureRecovery({
   modelLabel,
   mark,
   daexDayUsed = false,
+  planRequired = false,
+  resetAtMs,
   repeatCount = 1,
   disabled,
   onTryAnotherFreeModel,
+  onSelectFreeModel,
+  onOpenModelPicker,
   onRetry,
 }: {
   event: Extract<AgentChatEvent, { type: "error" }>;
@@ -44,27 +102,107 @@ export function FreeModelFailureRecovery({
   mark: ReactNode;
   /** The account's day of DAEX Free Models is used: `presentation` says so, with the time they reset. */
   daexDayUsed?: boolean;
+  /** A Free account attempted to run a paid-plan DAEX Free Model (`free_models_plan_required`). */
+  planRequired?: boolean;
+  /** Optional reset timestamp for `daexDayUsed` copy when `freeModels.usage` isn't loaded yet. */
+  resetAtMs?: number;
   repeatCount?: number;
   disabled: boolean;
   onTryAnotherFreeModel?: () => void;
+  onSelectFreeModel?: (modelId: string) => void;
+  onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
   onRetry?: () => Promise<string | null>;
 }) {
   const scope = useChatRuntimeScope();
-  const info = daexDayUsed
-    ? { headline: presentation.title, summary: presentation.body }
-    : classifyFreeModelFailure(event, modelLabel);
+  const freeModels = useCloudAccount(daexDayUsed || planRequired)?.freeModels ?? null;
+  const pickBinding = scope?.binding ?? scope?.homeBinding ?? null;
+  const remoteTargetId = (daexDayUsed || planRequired) && pickBinding?.kind === "remote" ? pickBinding.targetId : null;
+  const remoteComputerVersion = useRemoteTargetVersion(remoteTargetId);
+  const eligibleModelIds = useMemo(() => {
+    if (!freeModels?.available || freeModels.consent !== "granted") return [];
+    return freeModels.modelIds.filter((id) => computerRunsAdeFreeModel(id, remoteComputerVersion));
+  }, [freeModels?.available, freeModels?.consent, freeModels?.modelIds, remoteComputerVersion]);
+  const noBarModels = useMemo(() => {
+    if (!daexDayUsed || !eligibleModelIds.length || !freeModels?.noBarModelIds?.length) return [];
+    const allowed = new Set(eligibleModelIds);
+    return orderedNoBarModels(freeModels.noBarModelIds.filter((id) => allowed.has(id)));
+  }, [daexDayUsed, eligibleModelIds, freeModels?.noBarModelIds]);
+  const freePlanFallback = useMemo(
+    () => (planRequired ? pickAvailableFreePlanModel(eligibleModelIds) : null),
+    [planRequired, eligibleModelIds],
+  );
 
-  const openProviderSignIn = (provider: (typeof SIGN_IN_PROVIDERS)[number]) => {
+  const info = useMemo(() => {
+    if (planRequired) {
+      return {
+        headline: `Included with ${BRAND.NAME} Plus`,
+        summary: `This free model is included with ${BRAND.NAME} Plus (with 2× the daily allowance). Upgrade to unlock it, or switch to an available ${BRAND.NAME} Free Model right now.`,
+      };
+    }
+    if (daexDayUsed && noBarModels.length > 0) {
+      const resetTime = adeFreeResetTime(freeModels?.usage?.resetsAt ?? adeFreeNextReset(resetAtMs ?? Date.now()));
+      return {
+        headline: "Daily free limit reached",
+        summary: `Resets at ${resetTime}. Keep coding right now with DeepSeek or GLM:`,
+      };
+    }
+    if (daexDayUsed) {
+      return { headline: presentation.title, summary: presentation.body };
+    }
+    return classifyFreeModelFailure(event, modelLabel);
+  }, [planRequired, daexDayUsed, noBarModels.length, freeModels?.usage?.resetsAt, resetAtMs, presentation.title, presentation.body, event, modelLabel]);
+
+  const actions = useMemo<TurnFailureAction[]>(() => {
+    if (planRequired) {
+      const list: TurnFailureAction[] = [{
+        label: "Upgrade to Plus",
+        testId: "free-model-upgrade-plus",
+        disabled,
+        onClick: openCloudPlanSettings,
+      }];
+      if (freePlanFallback && onSelectFreeModel) {
+        list.push({
+          label: `Switch to ${freePlanFallback.displayName}`,
+          icon: <ProviderLogo family={freePlanFallback.maker} size={14} />,
+          testId: `free-model-switch-${freePlanFallback.alias}`,
+          disabled,
+          onClick: () => onSelectFreeModel(freePlanFallback.id),
+        });
+      } else if (onTryAnotherFreeModel) {
+        list.push({
+          label: `Switch to a ${BRAND.NAME} Free Model`,
+          testId: "free-model-try-another",
+          disabled,
+          onClick: onTryAnotherFreeModel,
+        });
+      }
+      return list;
+    }
+    if (daexDayUsed && noBarModels.length > 0 && onSelectFreeModel) {
+      return noBarModels.map((model) => ({
+        label: model.displayName,
+        icon: <ProviderLogo family={model.maker} size={14} />,
+        testId: `free-model-switch-${model.alias}`,
+        disabled,
+        onClick: () => onSelectFreeModel(model.id),
+      }));
+    }
+    return onTryAnotherFreeModel ? [{
+      label: "Try another free model",
+      testId: "free-model-try-another",
+      disabled,
+      onClick: onTryAnotherFreeModel,
+    }] : [];
+  }, [planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, onSelectFreeModel, onTryAnotherFreeModel]);
+
+  const openProvidersSettings = (desktopEntryId = "agents.providers") => {
     const binding = scope?.homeBinding ?? scope?.binding ?? null;
     const machineId = machineIdForBinding(binding);
     if (isWebClientMode()) {
-      // Desktop provider pages (`agents.provider.*`) are `web: "hidden"`. On
-      // Web, route Claude/Codex on a connected computer to `agents.accounts`,
-      // and OpenRouter or DAEX Cloud chats to `integrations.ade-cloud-sign-ins`.
+      // Desktop provider pages (`agents.providers` / `agents.provider.*`) are `web: "hidden"`.
+      // On Web, route connected computers to `agents.accounts`, and cloud-only sessions to `integrations.ade-cloud-sign-ins`.
       const hasOwnMachine = Boolean(machineId && machineId !== ADE_CLOUD_MACHINE_ID);
-      const entryId = provider.id !== "openrouter" && hasOwnMachine
-        ? "agents.accounts"
-        : "integrations.ade-cloud-sign-ins";
+      const entryId = hasOwnMachine ? "agents.accounts" : "integrations.ade-cloud-sign-ins";
       navigateToAppTarget({
         kind: "settings",
         entryId,
@@ -74,9 +212,17 @@ export function FreeModelFailureRecovery({
     }
     navigateToAppTarget({
       kind: "settings",
-      entryId: provider.desktopEntryId,
+      entryId: desktopEntryId,
       machineId,
     });
+  };
+
+  const handleProviderClick = (provider: (typeof OWN_PROVIDERS)[number]) => {
+    if (onOpenModelPicker) {
+      onOpenModelPicker({ kind: "provider", rail: provider.rail });
+      return;
+    }
+    openProvidersSettings(provider.desktopEntryId);
   };
 
   return (
@@ -85,36 +231,58 @@ export function FreeModelFailureRecovery({
       presentation={presentation}
       title={info.headline}
       body={info.summary}
-      detailsIncludeTitle={!daexDayUsed}
+      detailsIncludeTitle={!daexDayUsed && !planRequired}
       mark={mark}
       repeatCount={repeatCount}
       disabled={disabled}
-      actions={onTryAnotherFreeModel ? [{
-        label: "Try another free model",
-        testId: "free-model-try-another",
-        disabled,
-        onClick: onTryAnotherFreeModel,
-      }] : []}
+      actions={actions}
       onRetry={onRetry}
       retryTestId="free-model-retry"
       footer={(
         <>
           <span className="ade-tfc-foot-label">Or use your own</span>
-          {SIGN_IN_PROVIDERS.map((provider) => (
+          {OWN_PROVIDERS.map((provider) => (
             <button
               key={provider.id}
               type="button"
               className="kit-btn kit-btn-ghost"
               data-size="sm"
               data-testid={`free-model-signin-${provider.id}`}
-              title={`Sign in with ${provider.label}`}
-              aria-label={`Sign in with ${provider.label}`}
-              onClick={() => openProviderSignIn(provider)}
+              disabled={Boolean(onOpenModelPicker && disabled)}
+              title={`Choose a ${provider.label} model`}
+              aria-label={`Choose a ${provider.label} model`}
+              onClick={() => handleProviderClick(provider)}
             >
               <ProviderLogo family={provider.logoFamily} size={14} />
               {provider.label}
             </button>
           ))}
+          <button
+            type="button"
+            className="kit-btn kit-btn-ghost"
+            data-size="sm"
+            data-testid="free-model-signin-more"
+            title="More providers in Settings"
+            aria-label="More providers in Settings"
+            onClick={() => openProvidersSettings("agents.providers")}
+          >
+            <Plus size={12} weight="bold" aria-hidden />
+            More
+          </button>
+          {onOpenModelPicker ? (
+            <button
+              type="button"
+              className="kit-btn ml-auto"
+              data-size="sm"
+              data-testid="free-model-change-model"
+              disabled={disabled}
+              title="Open model picker"
+              onClick={() => onOpenModelPicker({ kind: "smart" })}
+            >
+              <ArrowsLeftRight size={12} weight="bold" aria-hidden />
+              Change model
+            </button>
+          ) : null}
         </>
       )}
     />

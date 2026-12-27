@@ -1,7 +1,9 @@
 import { BRAND } from "../../../shared/brand";
 import { memo, type CSSProperties } from "react";
 import { Gift, LockSimple, PauseCircle } from "@phosphor-icons/react";
+import { isCssZoomedBrowserSurface } from "../../lib/webClientMode";
 import { useCloudAccount } from "../../state/cloudAccountStore";
+import { useSponsoredAdBlocker } from "../../state/sponsoredAdBlocker";
 import { askAdeFreeModelsUnlock } from "../shared/ModelPicker/AdeFreeModelsUnlockDialog";
 import "./providerSignInSlot.css";
 
@@ -12,9 +14,9 @@ import "./providerSignInSlot.css";
  * - `locked`: the GitHub rule holds them (a card removed, a check pending):
  *   "Add a card" opens the unlock sheet. The next request is refused with
  *   the same reason (`adeFreeModelsRefusal.ts`); the chat itself is kept.
- * - `throttle` `slowed` / `paused`: a long stretch of work with no ad asked
- *   for. Ads pay for these models; a message sent with the chat on screen
- *   asks for one. Paused reads stronger (the server refuses until then).
+ * - `throttle` `slowed` / `paused` (`no_cards`): a long stretch of work with
+ *   no ad asked for. Ads pay for these models; a message sent with the chat on
+ *   screen asks for one. Paused reads stronger (the server refuses until then).
  * Account level, so no pin: the state is the account's on every machine. The
  * strip is the sign-in strip's tab (`providerSignInSlot.css`), so the box
  * doesn't move when it comes and goes.
@@ -34,21 +36,28 @@ export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote
   active: boolean;
 }) {
   const freeModels = useCloudAccount(active)?.freeModels ?? null;
+  const adBlocker = useSponsoredAdBlocker();
   if (!active || !freeModels) return null;
+  // On Web when the inline ad-blocker recovery card (or its calm confirmation) is active, avoid stacking a redundant no_cards throttle strip.
+  const adBlockerCardActive = (adBlocker.detected || Boolean(adBlocker.recoveredNote)) && isCssZoomedBrowserSurface();
   let note: Note | null = null;
   if (freeModels.locked) {
     note = freeModels.locked.reason === "checking"
       ? { kind: "checking", long: `Checking your GitHub account… ${BRAND.NAME} Free Models unlock once that's done.`, short: "Checking your GitHub account…" }
       : { kind: "locked", long: `${BRAND.NAME} Free Models are locked on this account. Add a card (no charge) to unlock them.`, short: `${BRAND.NAME} Free Models are locked.` };
-  } else if (freeModels.throttle === "paused") {
+  } else if (freeModels.throttle === "paused" && !adBlockerCardActive) {
     note = { kind: "paused", long: `Paused: ${THROTTLE_WHY} Send a message with this chat on screen: the ad it asks for brings them back.`, short: "Paused. Send with this chat on screen to bring them back." };
-  } else if (freeModels.throttle === "slowed") {
+  } else if (freeModels.throttle === "slowed" && freeModels.throttleReason !== "background" && !adBlockerCardActive) {
     note = { kind: "slowed", long: `Slowed: ${THROTTLE_WHY} Keep this chat on screen; after this reply, your next message brings back full speed.`, short: "Slowed. Keep this chat on screen." };
   }
   if (!note) return null;
   // Sky like the free models' badge; amber where the next request is refused.
   const strong = note.kind === "paused" || note.kind === "locked";
-  const Icon = note.kind === "locked" || note.kind === "checking" ? LockSimple : note.kind === "paused" ? PauseCircle : Gift;
+  const Icon = note.kind === "locked" || note.kind === "checking"
+    ? LockSimple
+    : note.kind === "paused"
+      ? PauseCircle
+      : Gift;
   return (
     <div
       className="ade-psi-strip"

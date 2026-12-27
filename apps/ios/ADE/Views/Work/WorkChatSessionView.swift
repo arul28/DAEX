@@ -1732,7 +1732,12 @@ struct WorkChatSessionView: View, Equatable {
   /// The composer's draft, held without watching it (typing must not redraw
   /// this screen); the model picker's actions control watches it itself.
   @State var composerDraftRef = WorkComposerDraftRef()
-  @State var modelPickerPresented = false
+  struct ModelPickerRequest: Identifiable {
+    let id = UUID()
+    var provider: String?
+    var preferNonFreeDefault = false
+  }
+  @State var modelPickerRequest: ModelPickerRequest?
   @State var accountSignInSheetPresented = false
   /// Mirrors `AccountService.shared.isSignedIn` via a deduplicated publisher so
   /// error cards drop their `Sign in` button immediately when sign-in completes
@@ -3118,7 +3123,7 @@ struct WorkChatSessionView: View, Equatable {
       || chatSummaryContext.sideChatModelFixed
       || (isPersonalChat && (!personalModelCatalogAvailable || !personalSessionUpdatesAvailable))
       ? nil
-      : { modelPickerPresented = true }
+      : { modelPickerRequest = ModelPickerRequest() }
   }
 
   var olderHistoryHeaderRowVisible: Bool {
@@ -5135,7 +5140,7 @@ struct WorkChatSessionView: View, Equatable {
           sentTurn: sponsoredSentTurn,
           finishedTurn: sponsoredSlotTurn,
           freeModels: sponsoredChatFreeModels,
-          dockAvailable: sponsoredDockAvailable
+          dockAvailable: sponsoredDockAvailable && pendingInputs.isEmpty
         ))
         .onReceive(sponsoredSlot.$placed) { placed in
           let key = placed?.key
@@ -5308,12 +5313,14 @@ struct WorkChatSessionView: View, Equatable {
         .onReceive(AccountService.shared.$phase.map { $0 == .signedIn }.removeDuplicates()) { signedIn in
           isAccountSignedIn = signedIn
         }
-        .sheet(isPresented: $modelPickerPresented) {
+        .sheet(item: $modelPickerRequest) { request in
           let currentModelId = chatSummaryContext.currentModelId
           let pickerMachine = modelPickerMachine
           WorkModelPickerSheet(
             currentModelId: currentModelId,
             currentProvider: chatSummaryContext.provider,
+            initialProvider: request.provider,
+            preferNonFreeDefault: request.preferNonFreeDefault,
             // The chat's own agent and effort: a model picked here but not
             // yet taken by the chat does not change them.
             messageActions: composerDraftRef.state.map { draft in

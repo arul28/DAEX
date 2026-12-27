@@ -71,6 +71,8 @@ export type StoredTurn = {
   prefetchTargets?: PrefetchTargets;
   /** True when the row has not been claimed by any surface yet (`shown_by === ''`). */
   firstShow?: boolean;
+  /** Dismissed on any surface. The request still counts at reply end. */
+  hidden?: boolean;
   /** True when another surface already claimed this prefetched card (`shown_by` belongs to another placement). */
   shownElsewhere?: boolean;
 };
@@ -90,11 +92,12 @@ export type StoredTurn = {
  * surface never writes a proof or meter reset for it).
  */
 export async function readTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, placementId: string, format: CloudSponsoredFormat, now: number): Promise<StoredTurn | null> {
-  const row = await env.DB.prepare("select ad_json, reason, created_at, placement_id, format, shown_by from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?")
-    .bind(userId, chatId, turnId).first<{ ad_json: string | null; reason: string | null; created_at: number; placement_id: string | null; format: string | null; shown_by: string | null }>();
+  const row = await env.DB.prepare("select ad_json, reason, created_at, placement_id, format, shown_by, hidden_at from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?")
+    .bind(userId, chatId, turnId).first<{ ad_json: string | null; reason: string | null; created_at: number; placement_id: string | null; format: string | null; shown_by: string | null; hidden_at: number | null }>();
   if (!row || now - row.created_at > TURN_TTL_MS) return null;
   const claimedAt = row.created_at;
   const noFill: CloudSponsoredAdAnswer = { ad: null, reason: "no_fill" };
+  if (row.hidden_at != null) return { answer: noFill, state: "answer", claimedAt, hidden: true, ...decodePrefetchReason(row.reason) };
   if (!row.ad_json && row.reason === PENDING_TURN) return { answer: noFill, state: "pending", claimedAt };
   if (!row.ad_json && row.reason === PENDING_RETRY) return { answer: noFill, state: "retrying", claimedAt };
   if (!row.ad_json && row.reason === SEND_NO_FILL) return { answer: noFill, state: "send_no_fill", claimedAt };
@@ -152,7 +155,7 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
 export async function markTurnShown(env: GravityEnv, userId: string, chatId: string, turnId: string, placementId: string): Promise<boolean> {
   const marked = await env.DB.prepare(`
     update cloud_sponsored_turns set shown_by = ?
-    where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null
+    where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and hidden_at is null
       and (shown_by = '' or shown_by = ? or (shown_by is null and placement_id = ?))
   `).bind(placementId, userId, chatId, turnId, placementId, placementId).run();
   return (marked.meta?.changes ?? 0) === 1;
@@ -260,7 +263,7 @@ export async function restoreSendNoFill(env: GravityEnv, userId: string, chatId:
 export async function releaseIncompatiblePrefetch(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number): Promise<boolean> {
   const deleted = await env.DB.prepare(`
     delete from cloud_sponsored_turns
-    where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and shown_by = '' and ${IS_PREFETCHED_SQL}
+    where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and shown_by = '' and hidden_at is null and ${IS_PREFETCHED_SQL}
   `).bind(userId, chatId, turnId, claimedAt).run();
   return (deleted.meta?.changes ?? 0) === 1;
 }

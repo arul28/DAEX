@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo } from "react";
 import { FREE_MODEL_BADGE_LABELS, type FreeModelBadge as FreeModelBadgeKind } from "../../../../shared/freeModels";
-import { FreeModelBadge } from "./FreeModelBadge";
-import { adeFreeModelById } from "../../../../shared/adeFreeModels";
+import { FreeModelBadge, FreeModelUsageGauge, NoBarFreeModelBadge } from "./FreeModelBadge";
+import { ADE_FREE_MODEL_MAKER_LABELS, adeFreeModelById } from "../../../../shared/adeFreeModels";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import { Brain, Check, ImageSquare, Lightning, LockSimple, SignIn, Star } from "@phosphor-icons/react";
 import {
@@ -17,6 +17,7 @@ import { ModelRowLogo } from "../ProviderLogos";
 import {
   capitalizeWord,
   copilotContextTierLabel,
+  formatTokenCount,
   toggledCopilotContextTier,
   isLocalModel,
   modelDetailLine,
@@ -62,6 +63,12 @@ export type ModelListRowProps = {
    * column of the same width and its capability and speed columns line up.
    */
   reservesSignInSlot?: boolean;
+  /**
+   * Whether any row in the visible list renders a speed/mode chip, so rows
+   * without one reserve its column for alignment. When omitted, defaults to
+   * whether the surface passed a speed/mode handler.
+   */
+  reservesSpeedSlot?: boolean;
   onSelect: (modelId: string) => void;
   onToggleFavorite: (modelId: string) => void;
   /** The row's position in its list, handed back to `onFocus`. */
@@ -126,6 +133,10 @@ export type ModelListRowProps = {
    * assistive tech, and a press still goes to `onSelect`, which says why.
    */
   lockedDimmed?: boolean;
+  /** DAEX Free Model in `noBarModelIds`: shows the `Unlimited` badge and stays active at 0%. */
+  adeFreeNoBar?: boolean;
+  /** Metered DAEX Free Model when the daily bar is 0% (e.g. `"Resets 7:00 PM"`): dimmed and non-selectable. */
+  adeFreeExhaustedLine?: string | null;
 };
 
 export const ModelListRow = memo(function ModelListRow({
@@ -136,6 +147,7 @@ export const ModelListRow = memo(function ModelListRow({
   isAvailable,
   needsSignIn = false,
   reservesSignInSlot = false,
+  reservesSpeedSlot: reservesSpeedSlotProp,
   onSelect,
   onToggleFavorite,
   index = 0,
@@ -158,6 +170,8 @@ export const ModelListRow = memo(function ModelListRow({
   freeBadge = null,
   lockedLine = null,
   lockedDimmed = false,
+  adeFreeNoBar = false,
+  adeFreeExhaustedLine = null,
 }: ModelListRowProps) {
   const onSignIn = useMemo(
     () => (onSignInForModel ? () => onSignInForModel(model) : undefined),
@@ -168,9 +182,16 @@ export const ModelListRow = memo(function ModelListRow({
   const showCopilotContextChip = Boolean(onCopilotContextTierChange)
     && model.family === "github-copilot"
     && model.supportedContextTiers?.includes("long_context") === true;
-  const details = modelDetailLine(model, { omitProvider: omitProviderInDetail, omitContext: showCopilotContextChip });
+  const adeFree = adeFreeModelById(model.id);
+  const meteredExhausted = Boolean(adeFreeExhaustedLine) && !adeFreeNoBar;
+  const details = modelDetailLine(model, {
+    omitProvider: omitProviderInDetail,
+    omitContext: showCopilotContextChip,
+    omitFreeUsageRate: adeFreeNoBar,
+  });
+  const adeFreeContext = adeFree && !showCopilotContextChip ? formatTokenCount(model.contextWindow) : null;
   const localBadge = isLocalModel(model);
-  const newBadge = adeFreeModelById(model.id)?.isNew === true;
+  const newBadge = adeFree?.isNew === true;
   const maxModeBadge = model.cursorMaxModeOnly === true;
   // An older version of a model the provider has replaced (ADE-300).
   const newerVersion = useMemo(() => newerVersionOf(model.id), [model.id]);
@@ -203,18 +224,19 @@ export const ModelListRow = memo(function ModelListRow({
   const seesImages = Boolean(model.capabilities?.vision);
   // The surface offers a speed control, so every row reserves its slot: the
   // capability column then lines up whether or not this model has the chip.
-  const reservesSpeedSlot = serviceTierMode
+  const reservesSpeedSlot = reservesSpeedSlotProp ?? (serviceTierMode
     ? Boolean(onServiceTierChange)
-    : Boolean(onFastModeChange) || Boolean(onCopilotContextTierChange);
+    : Boolean(onFastModeChange) || Boolean(onCopilotContextTierChange));
   const showSignInButton = (!isAvailable || needsSignIn) && Boolean(onSignIn);
 
   const handleSelect = useCallback(() => {
+    if (meteredExhausted) return;
     if (!isAvailable) {
       onSignIn?.();
       return;
     }
     onSelect(model.id);
-  }, [isAvailable, model.id, onSelect, onSignIn]);
+  }, [isAvailable, meteredExhausted, model.id, onSelect, onSignIn]);
 
   const handleToggleFavorite = useCallback(
     (event: React.MouseEvent | React.KeyboardEvent) => {
@@ -352,10 +374,10 @@ export const ModelListRow = memo(function ModelListRow({
           role="option"
           tabIndex={isFocused ? 0 : -1}
           id={`model-picker-row-${encodeURIComponent(model.id)}`}
-          aria-disabled={!isAvailable || (Boolean(lockedLine) && lockedDimmed) || undefined}
+          aria-disabled={!isAvailable || meteredExhausted || (Boolean(lockedLine) && lockedDimmed) || undefined}
           aria-selected={isActive}
           aria-current={isFocused ? "true" : undefined}
-          aria-label={`${model.displayName}${sub ? `, ${sub}` : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
+          aria-label={`${model.displayName}${sub ? `, ${sub}` : ""}${adeFreeNoBar ? ", unlimited" : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || meteredExhausted || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${meteredExhausted && adeFreeExhaustedLine ? `. ${adeFreeExhaustedLine}` : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
             // This label replaces the descendants' accessible names, so the
             // badge beside the chip is otherwise invisible to a screen reader —
             // and "the server gave you a different tier" is exactly the kind of
@@ -383,8 +405,10 @@ export const ModelListRow = memo(function ModelListRow({
             "outline-none focus-visible:bg-fg/[0.05]",
             isActive
               ? "bg-fg/[0.065] text-fg"
-              : "text-fg/85 hover:bg-fg/[0.04] hover:text-fg",
-            (!isAvailable || (lockedLine && lockedDimmed)) && "opacity-55",
+              : meteredExhausted
+                ? "cursor-not-allowed text-fg/75"
+                : "text-fg/85 hover:bg-fg/[0.04] hover:text-fg",
+            (!isAvailable || meteredExhausted || (lockedLine && lockedDimmed)) && "opacity-55",
           )}
         >
           <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
@@ -400,7 +424,7 @@ export const ModelListRow = memo(function ModelListRow({
           </span>
 
           <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-center gap-1.5">
+            <span className="flex min-w-0 items-center gap-1">
               <span className="truncate text-[13px] font-medium leading-snug tracking-tight">
                 {model.displayName}
               </span>
@@ -437,7 +461,8 @@ export const ModelListRow = memo(function ModelListRow({
                   New
                 </span>
               ) : null}
-              {freeBadge ? <FreeModelBadge badge={freeBadge} /> : null}
+              {adeFreeNoBar ? <NoBarFreeModelBadge /> : null}
+              {freeBadge && !(adeFreeNoBar && freeBadge === "ad-supported") ? <FreeModelBadge badge={freeBadge} /> : null}
               {lockedLine ? (
                 <LockSimple size={11} weight="bold" className="shrink-0 text-muted-fg/70" aria-hidden data-model-picker-locked="true" />
               ) : null}
@@ -462,6 +487,26 @@ export const ModelListRow = memo(function ModelListRow({
             {lockedLine ? (
               <span className="block truncate text-[11px] font-normal leading-snug text-fg/65" title={lockedLine}>
                 {lockedLine}
+              </span>
+            ) : meteredExhausted && adeFreeExhaustedLine ? (
+              <span
+                className="block truncate text-[11px] font-normal leading-snug text-muted-fg/75"
+                data-ade-free-exhausted="true"
+                title={adeFreeExhaustedLine}
+              >
+                {adeFreeExhaustedLine}
+              </span>
+            ) : adeFree && !adeFreeNoBar ? (
+              <span className="flex min-w-0 items-center gap-1 text-[11px] font-normal leading-snug text-muted-fg/65">
+                <span className="shrink-0">{ADE_FREE_MODEL_MAKER_LABELS[adeFree.maker]}</span>
+                <span aria-hidden className="shrink-0">·</span>
+                <FreeModelUsageGauge cost={adeFree.cost} className="shrink-0" />
+                {adeFreeContext ? (
+                  <>
+                    <span aria-hidden className="shrink-0">·</span>
+                    <span className="truncate">{adeFreeContext} context</span>
+                  </>
+                ) : null}
               </span>
             ) : details ? (
               <span
@@ -618,7 +663,7 @@ export const ModelListRow = memo(function ModelListRow({
             onClick={handleToggleFavorite}
             onKeyDown={handleFavoriteKeyDown}
             className={cn(
-              "-mr-1 inline-flex h-6 w-5 shrink-0 items-center justify-center rounded transition-opacity duration-150",
+              "-ml-1 -mr-1 inline-flex h-6 w-4 shrink-0 items-center justify-center rounded transition-opacity duration-150",
               isFavorite ? "opacity-100" : "opacity-0 focus-visible:opacity-100 group-hover:opacity-60 hover:!opacity-100",
             )}
           >

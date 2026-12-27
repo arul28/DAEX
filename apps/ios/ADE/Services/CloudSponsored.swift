@@ -92,7 +92,7 @@ struct CloudSponsoredState: Decodable, Equatable {
   }
 
   /// What Gravity gets, as the question, the notice and Settings say it.
-  static let sends = "To pick them, \(Brand.name) sends Gravity, our ad partner, your last message and the reply (or the agent's search), your IP address, your device type and a hashed copy of your account email. Sponsored cards are for people 18 or older."
+  static let sends = "To pick them, \(Brand.name) sends our ad partner your last message and the reply (or the agent's search), your IP address, your device type and a hashed copy of your account email. Sponsored cards are for people 18 or older."
   /// The second confirm before a yes (`confirmYes`).
   static let turnOnConfirm = "\(sends) You can turn them off any time in Settings › \(Brand.cloudName)."
   /// Why cards are off when a browser's Global Privacy Control turned them off (`gpcOff`).
@@ -106,7 +106,7 @@ struct CloudSponsoredState: Decodable, Equatable {
 }
 
 /// ADE Free Models for the account (`CloudFreeModelsState`,
-/// `CloudPhoneAccount.freeModels`): Gravity's hosted models, paid for by the
+/// `CloudPhoneAccount.freeModels`): models paid for by the
 /// sponsored cards in the chats that use them, on any plan and any machine. The
 /// account server decides; the phone shows the answer. Absent from the account
 /// while the server's switch or key is off: nothing of them shows.
@@ -127,13 +127,20 @@ struct CloudFreeModelsState: Decodable, Equatable {
   /// The Free plan's GitHub rule holds them (`CloudFreeModelsLock`): the rows
   /// stay listed, shown locked, and none is picked. Nil: unlocked.
   let locked: CloudFreeModelsLock?
-  /// Used a long time with no card asked for in their chats
-  /// (`CloudFreeModelsThrottle`): `slowed`, then `paused`. Nil: running normally, or a value this app doesn't know.
+  /// Slowed in the background or slowed/paused without card requests.
   let throttle: String?
   /// What is left of the day's allowance. Nil from a server that doesn't send it.
   let usage: CloudFreeModelsUsage?
+  let noBarModelIds: [String]?
+  let upgradeModelIds: [String]?
+  let throttleReason: String?
 
-  init(modelIds: [String], available: Bool, reason: String? = nil, consent: String? = nil, format: CloudSponsoredFormat = .belowReply, test: Bool = false, locked: CloudFreeModelsLock? = nil, throttle: String? = nil, usage: CloudFreeModelsUsage? = nil) {
+  init(
+    modelIds: [String], available: Bool, reason: String? = nil, consent: String? = nil,
+    format: CloudSponsoredFormat = .belowReply, test: Bool = false, locked: CloudFreeModelsLock? = nil,
+    throttle: String? = nil, usage: CloudFreeModelsUsage? = nil, noBarModelIds: [String]? = nil,
+    upgradeModelIds: [String]? = nil, throttleReason: String? = nil
+  ) {
     self.modelIds = modelIds
     self.available = available
     self.reason = reason
@@ -143,9 +150,12 @@ struct CloudFreeModelsState: Decodable, Equatable {
     self.locked = locked
     self.throttle = throttle
     self.usage = usage
+    self.noBarModelIds = noBarModelIds
+    self.upgradeModelIds = upgradeModelIds
+    self.throttleReason = throttleReason
   }
 
-  private enum CodingKeys: String, CodingKey { case modelIds, available, reason, consent, format, test, locked, throttle, usage }
+  private enum CodingKeys: String, CodingKey { case modelIds, available, reason, consent, format, test, locked, throttle, usage, noBarModelIds, upgradeModelIds, throttleReason }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -160,6 +170,9 @@ struct CloudFreeModelsState: Decodable, Equatable {
     let throttleRaw = c.lenient(String.self, forKey: .throttle)
     throttle = throttleRaw == Self.slowed || throttleRaw == Self.paused ? throttleRaw : nil
     usage = c.lenient(CloudFreeModelsUsage.self, forKey: .usage)
+    noBarModelIds = c.lenient([String].self, forKey: .noBarModelIds)
+    upgradeModelIds = c.lenient([String].self, forKey: .upgradeModelIds)
+    throttleReason = c.lenient(String.self, forKey: .throttleReason)
   }
 
   /// The day's allowance to draw in the DAEX Cloud card: only for an account
@@ -195,22 +208,26 @@ struct CloudFreeModelsState: Decodable, Equatable {
 
   /// The same state with only the models a picker lists for a computer on this
   /// DAEX version and a chat on `current`. Without `usage`, which moves often
-  /// and changes no row.
+  /// and does not change catalog membership.
   func listed(onVersion version: String?, current: String?) -> CloudFreeModelsState {
-    CloudFreeModelsState(
-      modelIds: workListedAdeFreeModelIds(modelIds, version: version, current: current),
-      available: available, reason: reason, consent: consent, format: format, test: test, locked: locked, throttle: throttle
+    let listedIds = workListedAdeFreeModelIds(modelIds, version: version, current: current)
+    return CloudFreeModelsState(
+      modelIds: listedIds,
+      available: available, reason: reason, consent: consent, format: format, test: test, locked: locked, throttle: throttle,
+      noBarModelIds: noBarModelIds?.filter { listedIds.contains($0) },
+      upgradeModelIds: upgradeModelIds.map { workListedAdeFreeModelIds($0, version: version, current: nil) },
+      throttleReason: throttleReason
     )
   }
 
   /// What the one-time sheet says, as the server's terms say it
   /// (`CLOUD_FREE_MODELS_TERMS_VERSION`).
   static let sheetTitle = "Use \(Brand.name) Free Models?"
-  static let sheetLead = "Free on any plan, because ads pay for them."
-  static let sheetAds = "An ad after each reply"
-  static let sheetGravity = "Partially powered by our partner, Gravity. Gravity may collect chat info to improve its ads."
+  static let sheetLead = "Ads pay for these models. Some are included with Plus, Pro and Max."
+  static let sheetAds = "An ad can appear while you wait or after the reply"
+  static let sheetPartner = "Our ad partner may collect chat information to improve its ads."
   /// The "Why this ad" sheet's privacy line, not on the one-time sheet.
-  static let whyReceives = "Chats are shared with our ad partner, Gravity: your messages, the replies, what the agent reads, your IP address and a hashed email. Gravity can keep and use these for its business, including ads. Other model providers may run some chats."
+  static let whyReceives = "\(Brand.name) shares your messages, replies, what the agent reads, your IP address and a hashed email with our ad partner. Our partner can keep and use these for its business, including ads. Other model providers may run some chats."
   static let sheetPrivate = "Best for work that isn't private"
   /// The iPhone's own line, outside the terms: Gravity takes no call without the
   /// hashed email, and Apple lets this app send it only with tracking allowed.
@@ -225,7 +242,7 @@ struct CloudFreeModelsState: Decodable, Equatable {
 }
 
 /// What is left today of an account's DAEX Free Models (`CloudFreeModelsUsage`):
-/// one percentage for every model, and when it is full again.
+/// one percentage for metered models, and when it is full again.
 struct CloudFreeModelsUsage: Decodable, Equatable {
   /// 0 to 100.
   let leftPercent: Int
@@ -336,8 +353,8 @@ enum CloudSponsoredFormat: String, Equatable {
   /// Where it shows, as the one-time question says it.
   var placeSentence: String {
     switch self {
-    case .belowReply: return "one sponsored card under a finished reply"
-    case .abovePrompt: return "one sponsored card above the prompt box after a finished reply"
+    case .belowReply: return "one sponsored card above the prompt box or under a finished reply"
+    case .abovePrompt: return "one sponsored card above the prompt box"
     case .inline: return "one sponsored line at the end of a finished reply"
     }
   }
@@ -636,7 +653,7 @@ extension CloudServerClient {
       try c.encode(messageId, forKey: .messageId)
     }
   }
-  private struct AdBody: Encodable {
+  private struct CloudSponsoredAdRequest: Encodable {
     /// The chat's ADE Cloud computer; null for an ADE Free Models chat on any other machine.
     let instanceId: String?
     /// Pricing v3: the cloud iPhone this chat holds (`cloudHeldPhoneId`); left out when none.
@@ -644,6 +661,7 @@ extension CloudServerClient {
     let chatId: String
     let turnId: String
     let phase: String?
+    let displayNow: Bool?
     let stopped: Bool?
     /// When the turn began (ms): a cloud iPhone that ended before it backs no card. Sent with or without a held
     /// phone, since the server may find the chat's ended phone itself.
@@ -656,7 +674,7 @@ extension CloudServerClient {
     /// Gravity's renderer the card is drawn with: the answer carries Gravity's own ad.
     let renderer: String
 
-    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, phase, stopped, turnStartedAt, messages, device, format, surface, renderer }
+    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, phase, displayNow, stopped, turnStartedAt, messages, device, format, surface, renderer }
 
     /// `instanceId` is sent as an explicit null, not left out.
     func encode(to encoder: Encoder) throws {
@@ -666,6 +684,7 @@ extension CloudServerClient {
       try c.encode(chatId, forKey: .chatId)
       try c.encode(turnId, forKey: .turnId)
       try c.encodeIfPresent(phase, forKey: .phase)
+      try c.encodeIfPresent(displayNow, forKey: .displayNow)
       try c.encodeIfPresent(stopped, forKey: .stopped)
       try c.encodeIfPresent(turnStartedAt, forKey: .turnStartedAt)
       try c.encode(messages, forKey: .messages)
@@ -710,18 +729,20 @@ extension CloudServerClient {
     chatId: String,
     turnId: String,
     phase: String? = nil,
+    displayNow: Bool? = nil,
     stopped: Bool = false,
     turnStartedAt: Date? = nil,
     messages: [CloudSponsoredMessage],
     device: CloudSponsoredDevice,
     format: CloudSponsoredFormat
   ) async throws -> CloudSponsoredAdAnswer {
-    let body = try JSONEncoder().encode(AdBody(
+    let body = try JSONEncoder().encode(CloudSponsoredAdRequest(
       instanceId: instanceId,
       phoneId: phoneId,
       chatId: chatId,
       turnId: turnId,
       phase: phase,
+      displayNow: phase == "send" && format == .abovePrompt ? displayNow : nil,
       stopped: stopped ? true : nil,
       turnStartedAt: turnStartedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) },
       messages: messages,
@@ -937,6 +958,10 @@ final class CloudSponsoredStore: ObservableObject {
   private var notCloudRetryCounts: [String: Int] = [:]
   /// Turns whose `phase: "send"` request already ran (or is in flight).
   private var sentAsks: Set<String> = []
+  /// Remember a terminal timed answer across dock task restarts and chat navigation.
+  var stoppedTimedTurnByChat: [String: String] = [:]
+  /// Send won the dock claim. X removes the card but reply-end still owes its proof.
+  private(set) var displayedAtSend: Set<String> = []
   @Published private(set) var sendInFlight: Set<String> = []
   private var sendTasks: [String: Task<Void, Never>] = [:]
   /// Background `phase: "prefetch"` tasks deduplicated per turnKey (warms D1 only; never paints before `markTurnShown`).
@@ -1037,7 +1062,7 @@ final class CloudSponsoredStore: ObservableObject {
 
   /// The confirmed (`markTurnShown`) card for `turnKey` in `format`, or nil until this device claims it.
   func displayAd(for turnKey: String, format: CloudSponsoredFormat) -> CloudSponsoredAd? {
-    guard let confirmed = ads[turnKey], shows(turnKey: turnKey, in: format) else { return nil }
+    guard !hiddenTurns.contains(turnKey), let confirmed = ads[turnKey], shows(turnKey: turnKey, in: format) else { return nil }
     return confirmed
   }
 
@@ -1047,17 +1072,18 @@ final class CloudSponsoredStore: ObservableObject {
   }
 
   /// Fires `phase: "send"` once per turn as soon as a turn starts, warming D1 in parallel with the model.
-  /// Never paints before the visible reply-end ask wins `markTurnShown`.
+  /// A visible dock can claim the turn at Send. Leave `answers` empty until reply-end records its proof.
   func sendTurnAdIfNeeded(
     instanceId: String?,
     sessionId: String,
     turnId: String,
     messages: [CloudSponsoredMessage],
     format: CloudSponsoredFormat,
+    dockVisible: @escaping @MainActor () -> Bool = { false },
     pausedRecovery: Bool = false
   ) {
     let key = Self.turnKey(chatId: sessionId, turnId: turnId)
-    guard !messages.isEmpty, sentAsks.insert(key).inserted else { return }
+    guard !messages.isEmpty, !hiddenTurns.contains(key), !hasConfirmedTurn(key), sentAsks.insert(key).inserted else { return }
     // Keep warm-up format separate from `askedFormats` so a stopped `.inline` turn with no reply row can fall back to `.belowReply`.
     let resolvedFormat = askedFormats[key] ?? format
     sendInFlight.insert(key)
@@ -1070,19 +1096,33 @@ final class CloudSponsoredStore: ObservableObject {
         }
       }
       guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient(), resets == resetCount else { return }
-      let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      if pausedRecovery {
+        // The first Send can arrive before the chat's first model call. Register its viewer first.
+        await noteFreeModelsSeen(chatId: sessionId)
+        await seenInFlight["free:\(sessionId)"]?.value
+      }
       guard resets == resetCount else { return }
+      let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      guard resets == resetCount, !hiddenTurns.contains(key) else { return }
+      let displayNow = resolvedFormat != .inline && dockVisible()
+        && appActive && placeFree(forChat: sessionId) && noticeTurns[key] == nil
       do {
-        _ = try await client.sponsoredAd(
+        let answer = try await client.sponsoredAd(
           instanceId: instanceId,
           phoneId: phoneId,
           chatId: sessionId,
           turnId: turnId,
           phase: "send",
+          displayNow: displayNow ? true : nil,
           messages: messages,
           device: .current,
-          format: resolvedFormat
+          format: displayNow ? .abovePrompt : resolvedFormat
         )
+        if displayNow, resets == resetCount, !hiddenTurns.contains(key), let ad = answer.shownAd {
+          displayedAtSend.insert(key)
+          noteAsked(turnKey: key, format: .abovePrompt)
+          ads[key] = ad
+        }
       } catch {
         cloudSponsoredLog.notice("sponsored send ask failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
         return
@@ -1152,16 +1192,21 @@ final class CloudSponsoredStore: ObservableObject {
         let oldest = answerOrder.removeFirst()
         answers[oldest] = nil
         askedFormats[oldest] = nil
+        displayedAtSend.remove(oldest)
+        ads[oldest] = nil
       }
     }
     let resets = resetCount
     let answer = await task.value
     // Another account signed in while this ask ran: its card is not theirs.
     guard resets == resetCount else { return .unavailable }
-    if let ad = answer.shownAd {
-      if ads[turnKey] != ad { ads[turnKey] = ad }
-    } else if let reason = answer.reason, reason != "unavailable" && reason != "not_cloud" {
-      ads[turnKey] = nil
+    // A Send card already owns this placement. Reply-end only supplies its proof.
+    if !hiddenTurns.contains(turnKey), !displayedAtSend.contains(turnKey) {
+      if let ad = answer.shownAd {
+        if ads[turnKey] != ad { ads[turnKey] = ad }
+      } else if let reason = answer.reason, reason != "unavailable" && reason != "not_cloud" {
+        ads[turnKey] = nil
+      }
     }
     // A failed ask (Gravity down, offline) is not the turn's answer: the
     // server freed the turn, so the next look asks again.
@@ -1198,6 +1243,7 @@ final class CloudSponsoredStore: ObservableObject {
     let key = Self.turnKey(chatId: chatId, turnId: turnId)
     guard !hiddenTurns.contains(key) else { return }
     hiddenTurns.insert(key)
+    ads[key] = nil
     // The card goes at once; the report is retried a few times (the server counts a reply once).
     Task {
       for delay in [0, 5, 30] as [UInt64] {
@@ -1464,6 +1510,8 @@ final class CloudSponsoredStore: ObservableObject {
     notCloudRetryCounts = [:]
     for task in sendTasks.values { task.cancel() }
     sentAsks = []
+    stoppedTimedTurnByChat = [:]
+    displayedAtSend = []
     sendInFlight = []
     sendTasks = [:]
     prefetchInFlight = []

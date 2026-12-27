@@ -40,11 +40,14 @@ export function isFreeModelFailureEvent(
   turnModelId?: string | null,
   freeModelsRefusal?: AdeFreeModelsRefusal | null,
 ): boolean {
-  if (freeModelsRefusal && freeModelsRefusal !== "used_up") return false;
+  const recoverableDayOrPlan = freeModelsRefusal === "used_up"
+    || freeModelsRefusal === "metered_day_used"
+    || freeModelsRefusal === "plan_required";
+  if (freeModelsRefusal && !recoverableDayOrPlan) return false;
   const errorInfo = typeof event.errorInfo === "object" ? event.errorInfo : undefined;
   if (errorInfo?.code === "disk_full") return false;
   if (isFreeModelErrorDetail(event.detail)) return true;
-  if (freeModelsRefusal === "used_up") return true;
+  if (recoverableDayOrPlan) return true;
   const errorCategory = errorInfo?.category;
   if (errorCategory === "budget" || errorCategory === "auth") return false;
   return isFreeModelId(turnModelId);

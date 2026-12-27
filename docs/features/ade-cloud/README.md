@@ -1129,13 +1129,30 @@ is owed, sends Gravity that chat's last message and reply.
 
 - Formats (`gravity_format`: `below_reply`, `above_prompt`, `inline`, or `split`
   for an A/B test); placements `ade-<surface>-<format>`; at most one card per
-  turn, claimed on the server before asking Gravity.
-- **When it is asked** (`gravity.ts` `handleAd`): desktop, web, and iPhone ask when the
-  turn's message appears (`phase: "send"`, under the turn's id as its first
-  message carries it; a message sent during the turn shares it), in parallel
-  with the model, while the window and the chat's pane are visible, wherever
-  the chat is scrolled and whatever card holds the window's one place. The
-  server asks Gravity then and keeps the answer in D1 (`cloud_sponsored_turns`).
+  turn. The server claims the request before asking Gravity.
+- **Display at Send.** Desktop, web and iPhone ask in parallel with the model
+  (`phase: "send"`, `handleAd` in `gravity.ts`). The first message supplies the
+  turn ID. A message sent during that turn shares the ID. When the chat is
+  visible, the card slot is free and the placement is not inline, the client
+  sends `displayNow: true` with `format: "above_prompt"`. The server stores the
+  answer in `cloud_sponsored_turns` and atomically claims `shown_by` with
+  `markTurnShown` before returning a card to that placement. The client docks it
+  above the composer while the turn runs. Other placements cannot show it.
+  X dismisses it for that turn. The reply-end request still writes the
+  idempotent Pricing v3 proof under the same turn ID, even after dismissal.
+  It neither creates a second impression nor brings a dismissed card back.
+  Inline placements, occupied slots and older clients can still warm the
+  answer at Send without claiming a display.
+- **Blocked requests on DAEX Web.** After a sponsored request (or repeated
+  non-aborted impression beacons) fails at the network layer,
+  `sponsoredAdBlocker.ts` confirms with a fresh reachability probe that the
+  browser is online and the account API answers before marking ads blocked.
+  Offline use, API outages and normal `no_fill` responses do not trigger it.
+  The in-place card asks the person to allow ads for daex.dev. **I turned it
+  off — Continue** sends a zero-side-effect `turnId: "probe:adblock"` check to
+  `/cloud/sponsored/ad` (plus account refresh / paused-turn recovery) without
+  reloading the chat, and shows a hint if still blocked.
+- **Prefetch and reply-end.**
   Quiet background pre-fetch (`phase: "prefetch"`, including `turnId: "latest"`
   for unread cloud chats noticed before opening) warms finished or unread cloud
   turns in D1 (and preloads Gravity's renderer on desktop/web) without painting
@@ -1178,7 +1195,7 @@ is owed, sends Gravity that chat's last message and reply.
   Neither is a new proof, and both have their own daily count (`ad_retry` 60,
   `fm_ad_retry` 200 in Free Models chats); with that count used up, or Gravity
   down, the send's no card is the turn's. A card once kept is never replaced,
-  and shows once, on whichever surface's reply's-end ask reaches it first
+  and shows on the first surface to claim it at Send or reply-end
   (`markTurnShown`, one statement on the row's `shown_by`). A request still out
   when the reply's end asks is waited for, once per ask and from its start:
   every ask is answered within 8 s (the apps wait 10 s), and makes a request of
@@ -1191,17 +1208,9 @@ is owed, sends Gravity that chat's last message and reply.
 - **Timed and routed cards** (`sponsoredCards.ts`, each behind its own setting:
   `gravity_timed_cards`, `gravity_routed_cards`, `off`/`testers`/`all`, default
   `off`, both held under the deploy switch `GRAVITY_CARDS`, where unset is
-  `off`). With both off every answer and every row is as before them: the
-  account read leaves `sponsoredCards` out (and reads no tester row for it),
-  both phases answer `off`, a turn id starting `timed:` or `routed:` is
-  answered as any other, `/seen` writes what it wrote before, the reply's
-  ask, its proof and the ask at the send are unchanged, and the owner's report
-  counts the old kinds as before. The few answers that changed for every
-  setting are fixes: a turn id under a row prefix (below), and the refusal
-  sentence for a lane a chat's agent starts. Only an app that sends the
-  Pricing v3 header, on an account Pricing v3 reaches, gets either: elsewhere
-  a timed ask answers `off`, writes nothing, and the account read names no
-  timed rule.
+  `off`). General timed and routed cards require Pricing v3. DAEX Free
+  Models can renew card coverage during a running turn independently of
+  Pricing v3 and the general timed rollout.
   - Timed (`phase: "timed"`): while a turn runs, one card docked above the
     prompt box, for that turn only. The ask names the running turn's id, and
     the server takes it only when that turn's own request is on record for
@@ -1243,7 +1252,7 @@ is owed, sends Gravity that chat's last message and reply.
     app waits for its own ask at the turn's send to be answered before its
     first timed ask, and counts the minutes from the turn's own
     start, not from when the window opened. A turn no ask at its send was made for (the window
-    hidden then, the iPhone app, an older app, an agent's own continuation)
+    hidden then, an older app, an agent's own continuation)
     gets no timed card: an honest limit.
   - Routed (`phase: "routed"`): a chat whose agent started a lane on DAEX Cloud
     shows a card for that lane's computer. The link is the launch the server
@@ -1413,7 +1422,7 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
   leaves a mark, `ask:<turn>`, that backs its computer's messages and moves no
   window, for a brand-new chat no computer saved yet too (the account's own
   computer it names); an ask that reads the turn's kept answer leaves no mark.
-  Desktop and web send it under the id the turn's reply ends with: the one
+  Desktop, web and iPhone send it under the ID the turn ends with, the one
   its first message carries, or for Codex, whose message carries none, the
   one its app server names when it starts the turn, `sentTurn`; every chat
   provider sends it on every turn; a CLI session sends none and holds the
@@ -1691,15 +1700,40 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
 
 ### DAEX Free Models (any plan, behind a switch)
 
-Gravity's hosted models (`apps/account-directory/src/cloud/freeModels.ts`;
-consent and country rules in `freeModelsConsent.ts`; migration `0071`), paid
-for by the ads in the chats that use them. Any plan, any machine
-(the person's own computer, their other machines, DAEX Cloud), chat only,
-through OpenCode's provider `ade-free` (`opencode/ade-free/<alias>`,
-`apps/desktop/src/shared/adeFreeModels.ts`). The account server holds
-Gravity's inference key (`GRAVITY_INFERENCE_KEY`, a Worker secret) and is
-the only caller of `inference.trygravity.ai`.
+Sponsored cards fund these models on the person's own computer, other
+machines and DAEX Cloud. They run only in chats through OpenCode's `ade-free`
+provider (`opencode/ade-free/<alias>`). The account server
+(`apps/account-directory/src/cloud/freeModels.ts`, migration `0071`) keeps
+the inference keys and handles consent and country checks
+(`freeModelsConsent.ts`).
 
+- **Catalog and plans.** The shared `ADE_FREE_MODELS` table in
+  `apps/desktop/src/shared/adeFreeModels.ts` has ten entries. All plans include
+  the first seven. Plus, Pro and Max include all ten.
+
+  | Plans | Models | Route |
+  | --- | --- | --- |
+  | Free, Plus, Pro, Max | GLM 5.3 Flash, DeepSeek V4.1 Flash 1214, DeepSeek V4.1 Flash 1017 | Gravity Inference with eligible fallback |
+  | Free, Plus, Pro, Max | Muse Ember 1.1, MiniMax M3.1 Flash, GPT-6 Luna, Claude Haiku 5.5 | DAEX's own key |
+  | Plus, Pro, Max | Particle-1, GPT-6.1 Terra, GPT-6.2 Sol | DAEX's own key |
+
+  Both DeepSeek releases remain selectable. The original alias
+  `deepseek-v4.1-flash` still means 1017. The account's `modelIds` contains
+  eligible models. A Free account receives the listed `paidOnly` IDs separately
+  in `upgradeModelIds`, so newer pickers can show Plus benefits and older
+  clients never offer an unusable model. The server refuses a Free account's
+  direct call to a paid-only model with 403 `free_models_plan_required`.
+  The `free_models_own_key` setting controls availability of the models that
+  require DAEX's key.
+- **Context and pricing.** Claude Haiku 5.5 has an 80K context window and
+  16K maximum output. The server returns `context_length_exceeded` above
+  80,000 estimated input tokens (20K headroom below the 100K 5× pricing tier),
+  before reserving funds or contacting the provider, while keeping the
+  worst-case fleet hold reservation unclipped against the conservative byte
+  upper bound. The other nine advertise 128K context and 32K output.
+  MiniMax M3.1 Flash has a price ceiling of $0.16 per million input tokens
+  and $0.65 per million output tokens. It covers peak hours (01:00–15:00 UTC).
+  OpenRouter's `:floor` routing can take cheaper off-peak rates.
 - **Switch:** the instant `gravity_inference` setting (`off` | `testers` |
   `all`, starts `off`), held under the deploy variable `GRAVITY_INFERENCE`
   (unset or `off`: a hard off), and off without both `GRAVITY_INFERENCE_KEY`
@@ -1736,19 +1770,26 @@ the only caller of `inference.trygravity.ai`.
   OpenAI-compatible
   `GET /cloud/free-models/v1/models` and `POST /cloud/free-models/v1/chat/completions`
   with the chat in `X-ADE-Chat-Id`.
-- **Each call** is checked in order: the switch, the GitHub lock, the yes, the chat id, a
-  viewer record no older than 10 minutes (or a call in the last 5 minutes
-  with a record no older than an hour: a turn that runs on; a person's DAEX
-  Cloud launch on one of these models leaves a stand-in record,
-  `launch:<launchId>`, that the first unreported chat of the account takes
-  over once within 10 minutes; an automation's or agent's launch leaves
-  none), the viewer's
-  country (`GRAVITY_INFERENCE_COUNTRIES`, default `US,CA`; or any other
-  `GRAVITY_COUNTRIES` ad country - `GB,AU` - while DAEX's own-key fallback is
-  on and consent is to terms version 2+, routing directly to OpenRouter and
-  never calling Gravity Inference), the hashed email
+- **Viewer and background slowdown.** Each call requires the switch, an
+  unlocked account, consent, a chat ID and a viewer with an IP address. A
+  viewer report is fresh for 15 minutes. From then through three hours
+  after the last report, a running turn whose last call was within ten
+  minutes continues at two calls per minute. Excess calls receive 429
+  `free_models_not_watched` with `Retry-After` until the next minute.
+  The account reports `throttle: "slowed"` and `throttleReason: "background"`.
+  Opening the chat refreshes the viewer. An unwatched chat, a gap over ten
+  minutes during that grace period or a viewer older than three hours gets
+  a hard 403 `free_models_not_watched`. A person's DAEX Cloud launch leaves
+  a stand-in viewer (`launch:<launchId>`) that a new chat can claim once
+  within 30 minutes. Automated and agent launches leave none.
+- **Countries and call limits.** As of 2026-12-27 the default
+  `GRAVITY_INFERENCE_COUNTRIES` is `US,CA,GB,AU`. Gravity directly hosts
+  GLM and both DeepSeek releases in the US, Canada, the UK and Australia.
+  A deployment that narrows this list can serve other `GRAVITY_COUNTRIES`
+  ad countries on DAEX's key alone with fallback enabled and consent v2+.
+  The server checks the viewer's country, the hashed email
   (an iPhone viewer without tracking allowed has none), the no-cards meter
-  (below), 50 a minute per account (429 `free_models_limit` with
+  (below), 100 calls a minute per account (429 `free_models_limit` with
   `retry-after`, the seconds to the next minute, which OpenCode waits out; the
   desktop's retry row shows the server's sentence and the wait), the size and
   the model; for a call only DAEX's own key can take, the account's run of
@@ -1789,7 +1830,7 @@ the only caller of `inference.trygravity.ai`.
   order is the client's (card first, then the sheet).
 - **No ads, no free tokens** (`freeModelsMeter.ts`, migration `0072`
   `cloud_free_model_meters`, one row per account, never per chat): model
-  calls and input tokens since the account's last card request in a chat
+  calls and uncached input tokens since the account's last card request in a chat
   these models served, with the turn's text, really made for the person: it
   went to Gravity (whatever Gravity answers, or if Gravity fails: the
   partner's failure is never the person's), or the day's limit alone refused
@@ -1807,9 +1848,9 @@ the only caller of `inference.trygravity.ai`.
   no card, or the reply's end reading the kept answer of a request that went
   before the chat was one of these. A request that goes starts it over before
   Gravity is asked. A takeover of a dead first claim that the day's limits
-  refused keeps no answer, so a later read starts nothing. A current desktop or web app asks
-  when the turn's message is sent, so the meter starts over at the turn's
-  start, the iPhone at the reply's end. While the account is slowed or
+  refused keeps no answer, so a later read starts nothing. Desktop, web and
+  iPhone ask at Send, so the meter can reset at the start of the turn.
+  While the account is slowed or
   paused, any chat these models served counts as one, however long ago within
   the week a served chat is kept, so
   the ask sent with a paused chat's next message lifts the pause even when it
@@ -1817,28 +1858,27 @@ the only caller of `inference.trygravity.ai`.
   served that a person's app reported open with them in the last day
   (`cloud_free_model_viewers`, written by `/cloud/free-models/seen` under
   their yes, before a new chat's first message): a brand-new chat's first
-  message on a paused account recovers. At
-  200 calls or 16M input tokens the account is `slowed`: 2 calls a minute
-  across every one of these chats (`free_models_slowed` bucket), the rest
-  answered 429 `free_models_no_cards` with `retry-after` (the next minute),
-  which OpenCode waits out, so the turn goes on slowly. A message sent during
-  the turn shares its id and asks for no new ad, so a slowed turn stays slow
-  until it ends; the next turn's message brings back full speed (the notice
-  says so). At 400 calls or 32M it
-  is `paused`: 403 `free_models_no_cards` until the next card request, or a day with no call going through (`METER_QUIET_RESET_MS`: a paused chat can
-  age out of the day its ads count in, so a pause never holds for good).
-  The lines allow two of the longest replies (100-200 OpenCode steps each,
-  50-100K input tokens a step) with no ad between them; a person in the app
-  asks for an ad with every turn. DAEX's own money has its own, lower lines:
-  $0.50 on DAEX's key with no card request slows the account, $1.00 pauses it
-  (`own_key_micros`, the settled cost of each call), and both hold Terra and
-  Sol like every other model. A card request covers the key's calls that start in
-  the half hour after it (`card_at`, `CARD_COVERS_MS`), whenever their cost comes:
-  one long reply can cost more than a dollar, and it did ask for its ad. The account state's `freeModels.throttle`
-  says `slowed` or `paused`. The daily report counts accounts slowed and
-  paused (`fm_slowed`, `fm_paused`, once a stretch).
-- **No ad to show, no own-key model** (`no_fill_streak`, `noAdsHere`). Terra
-  and Sol, and every model for a UK or Australian viewer, cost DAEX money on
+  message on a paused account recovers.
+- **Meter thresholds.** The meter subtracts cached input tokens from each
+  prompt, so replaying cached context does not consume the input limit.
+  A card request covers calls on DAEX's key that start in the next 45 minutes
+  (`CARD_COVERS_MS`). The meter counts uncovered spend as each call settles.
+  The first applicable threshold in each row triggers the stated action.
+
+  | Card history | Slow | Pause |
+  | --- | --- | --- |
+  | No card request yet (`card_at == null`) | 15 calls or $0.10 | 40 calls or $0.20 |
+  | After a card request | 200 calls, 16M uncached input tokens or $0.50 | 400 calls, 32M uncached input tokens or $1 |
+
+  The account reports `throttleReason: "no_cards"` and `throttle` of
+  `slowed` or `paused`. These limits take priority over the background
+  slowdown. Both share the two-calls-per-minute bucket (`free_models_slowed`).
+  Excess calls while slowed receive 429 `free_models_no_cards` with
+  `Retry-After`. A pause returns 403 `free_models_no_cards` until a qualifying
+  card request or 24 hours of inactivity (`METER_QUIET_RESET_MS`). The daily
+  report counts `fm_slowed` and `fm_paused` once per stretch.
+- **No ad to show, no own-key model** (`no_fill_streak`, `noAdsHere`). The
+  seven models that use only DAEX's key cost DAEX money on
   every call, so they need ads that really come. Each card request Gravity
   answered with no ad counts one, a turn's own and a long turn's timed ones,
   but not the server's own for a call no app asked a card for (`askFreeModelCoverage`):
@@ -1886,19 +1926,23 @@ the only caller of `inference.trygravity.ai`.
   (`free_models_cover`, 6 an account) and day (`fm_cover_request`, 200 an
   account), and count `fm_cover_answered`, `fm_cover_fill` and
   `fm_cover_failed`.
-- **The daily bar** (`freeModelsBar.ts`, migration `0123`): one allowance per
-  account and UTC day, the same on every plan and for every model. 100% is
-  `free_models_fallback_account_daily_usd` (default $3) of model cost. A call on
-  DAEX's own key takes its real cost; a call on Gravity takes
-  `free_models_gravity_weight_pct` (default 10) percent of what its tokens would
-  have cost at `GRAVITY_PRICES` (an answer stopped before its usage, by its
-  request's size). At 0% every model stops until midnight UTC (a
-  403, "You've used today's DAEX Free Models"), and the chat's card says when
-  they reset and offers an OpenCode Zen free model or a provider's sign-in. The
-  account state carries `usage` (`leftPercent`, `resetsAt`); money never leaves
-  the server. Shown on the picker's Free page and as a second bar
-  in the DAEX Cloud card (Usage panel, Settings, iPhone), never in a chat;
-  `daex cloud hours` prints it.
+- **The daily bar** (`freeModelsBar.ts`, migration `0123`) resets at midnight
+  UTC. The defaults are $3/day on Free (`free_models_fallback_account_daily_usd`)
+  and $6/day on Plus, Pro and Max (`free_models_paid_account_daily_usd`).
+  Restricted Free accounts have a $0.50 bar. DAEX's key draws actual cost.
+  Gravity draws `free_models_gravity_weight_pct` of estimated token cost
+  (`GRAVITY_PRICES`), default **0%**. The account returns `usage.leftPercent`
+  and `usage.resetsAt`, never the dollar amounts. The picker, DAEX Cloud
+  usage card and `daex cloud hours` show the allowance.
+  At zero weight, `noBarModelIds` lists the hosted models while the
+  account has room under the 2,900-call daily hosted cap. In all four
+  countries those calls can still run at **0% left**. An empty bar prevents
+  paid fallback even on an outage or a previously selected fallback route.
+  Metered calls return 403 `free_models_limit`. The recovery card can offer
+  both DeepSeek releases and GLM when still available. A new DAEX Cloud chat
+  with no sign-ins prefers DeepSeek 1214, then GLM, then DeepSeek 1017.
+  At 0% it considers only listed IDs in `noBarModelIds` before trying
+  OpenCode Zen. An absent list grants no exemption.
   A call on DAEX's key first holds an estimate in `cloud_free_model_holds` (its
   text at 3 bytes a token, 1,600 tokens an image, at most 8,000 tokens of
   answer, at the price ceiling; beside another running call of the account,
@@ -1916,21 +1960,8 @@ the only caller of `inference.trygravity.ai`.
   `ade_free_models_bar` (PostHog) and `fm_bar:<step>` count accounts past 50%,
   80% and 100%; `fm_cost:<alias>` keeps each model's micros. The owner's daily
   report has both.
-- **Models** (`ADE_FREE_MODELS`, the picker's order, cheapest first): GLM 5.3
-  Flash, DeepSeek V4.1 Flash 1214 and 1017 (alias `deepseek-v4.1-flash`, from
-  before 1214), which Gravity hosts; Muse Ember 1.1, GPT-6.1 Terra and GPT-6.2
-  Sol, which only DAEX's own key runs. A model with no host is listed to
-  nobody: Muse waits for a paid listing on OpenRouter, and then needs only its
-  row in `FALLBACK_MODELS`, no release. Terra and Sol reach the accounts
-  `free_models_own_key` names. The picker leaves 1017 out where 1214 runs
-  (`listedAdeFreeModelIds`), except in a chat already on it. A new chat nobody
-  picked a model for starts on the first of `ADE_FREE_DEFAULT_MODEL_IDS` its
-  computer runs, never on the cheapest. Picking Terra or Sol is the person's own
-  choice of a model whose row names OpenAI, so it needs no newer yes; a yes to
-  terms that name only Gravity still never moves a GLM or DeepSeek call to
-  DAEX's key. The server's own move from a sign-in step
-  (`SWITCH_FREE_MODEL` in `launches.ts`) goes to 1017: the chat's cloud
-  computer may run a DAEX from before 1214.
+  An automatic switch from a sign-in step (`SWITCH_FREE_MODEL` in
+  `launches.ts`) uses 1017 for compatibility with older computers.
 - **A computer or an app from before a model** (`afterRelease` in
   `adeFreeModels.ts`): the web app and this server deploy on merge, computers
   get the model with the next release. Every app and computer names the models
@@ -1945,7 +1976,7 @@ the only caller of `inference.trygravity.ai`.
   default costs more. Each is an OpenCode variant that sends
   `reasoning_effort`, which Gravity takes (checked live on 2026-12-15) and the
   paid fallback passes on. A level Gravity doesn't know fails there (502).
-- **Attachments**: all three models read images and PDFs through Gravity
+- **Attachments**: all three hosted models read images and PDFs through Gravity
   (checked live on 2026-12-10, 1214 on 2026-12-15). Audio fails on GLM and 1017 in every format (502, or
   ignored). GLM 5.3 Flash reads video (`video_url`), DeepSeek V4.1 Flash does
   not (502); DAEX passes no video file part to OpenCode, and these models list no
@@ -1955,16 +1986,16 @@ the only caller of `inference.trygravity.ai`.
   each as a short note (`fitAttachments`); text alone past it is
   `free_models_too_large`. The server reads up to 16 MiB, the desktop relay's
   limit.
-- **DAEX's own key** (`freeModelsFallback.ts`, migration `0090`). For Terra and
-  Sol it is the only upstream: Gravity, its minute and its card cover are not
+- **DAEX's own key** (`freeModelsFallback.ts`, migration `0090`). For the seven models
+  listed above that require this key, it is the only upstream: Gravity, its minute and its card cover are not
   asked, images go as images (PDFs as notes), up to 8 MiB is sent, and its
   refusals are the person's answer. For the models Gravity hosts it is the paid
   fallback: a call
   that passed every rule above and that Gravity then couldn't answer
   (Gravity's retry-safe `provider_rate_limited`, the 550 a minute for every
   account, a call still uncovered after the server's card request, Gravity
-  unreachable or not starting a stream within 60 s, a Gravity 5xx, a limit of
-  Gravity's own (any other 429), DAEX's key or account refused there (401,
+  unreachable or not starting a stream within 190 s, a Gravity 5xx, a shared
+  capacity limit, DAEX's key or account refused there (401,
   402, 403, 423) or a model Gravity dropped; `gravityFailed` in
   `freeModels.ts`. Never a 424, where the model answered, the person's
   country, or a request that is itself wrong) goes
@@ -2047,9 +2078,8 @@ the only caller of `inference.trygravity.ai`.
   first, and only a new refusal of Gravity's capacity starts a new stretch. A
   refused key or no credit reaches Sentry
   (`cloud.free_models.fallback_refused`), emails the owner once a day, and
-  skips the fallback for 15 minutes, in which Terra and Sol are listed to
-  nobody; that call, like the ones after it, gets
-  the answer it gets without the fallback. The owner is
+  skips the fallback for 15 minutes, hiding models that require that key.
+  That call and subsequent calls get the answer available without fallback. The owner is
   emailed once a day when every account together passed
   `free_models_fallback_daily_usd` (default $20), which stops nobody, and
   once when the hard cap stopped a call. This spend is part of the month's
@@ -2075,16 +2105,25 @@ the only caller of `inference.trygravity.ai`.
   helps: an upstream busy for seconds, a slowed account, the minute's limits, a
   limit that running calls hold until they end, and a turn whose own ad request
   is still out. Every other refusal is a 4xx OpenCode doesn't retry (Gravity failing is 424). A context too long is OpenAI's
-  `context_length_exceeded`, which OpenCode compacts on. A refused key or a
-  suspended account reaches Sentry (`cloud.free_models.gravity_refused`)
-  and reads as unavailable; Gravity's words pass only for a request it found
-  wrong.
+  `context_length_exceeded`, which OpenCode compacts on.
+- **Gravity per-user and policy responses.** None of these triggers an
+  OpenRouter fallback, a global Gravity pause or a shared outage alert.
+  - 429 `user_slowed` applies to one user. DAEX returns 429 `free_models_limit`
+    with the upstream `Retry-After` bounded to 1–600 seconds (60 seconds
+    if missing or invalid).
+  - 403 `gravity_user_suspended` pauses that user's access. DAEX returns
+    403 `free_models_locked` and directs them to support.
+  - 400 `gravity_content_policy` declines this request. DAEX returns
+    400 `free_models_unavailable` without retrying.
+- **Stream startup.** `GRAVITY_STREAM_START_MS` allows 190 seconds for the
+  first stream data, covering three minutes of slow-start throttling plus
+  ten seconds for transit. This timer applies only to stream startup.
 - **Gravity down:** three failures in a row (a 5xx, no answer, or a stream
   that never starts) pause Gravity for a minute: calls that may use DAEX's own
   key go there first, so other chats don't wait on it. A call that key can't
   take still tries Gravity. Any answer from Gravity ends the streak and the
   pause. Each failure is logged, but Sentry hears only of five within five
-  minutes, at most once every 30 minutes (`reportOutage`). Gravity's own 429s
+  minutes, at most once every 30 minutes (`reportOutage`). Gravity's shared capacity 429s
   count toward that alert, not toward the pause. The counts are
   `cloud_settings` rows (`free_models_gravity_*`), since Worker isolates share
   no memory.
@@ -2148,8 +2187,8 @@ sends.
    turn, read the kept answer of a request that went, or was refused by the
    account's day of requests, a day's requests' worth of such refusals. An ask
    that asks nothing proves nothing, checked before any kept answer is read.
-   A kept answer never makes new backing: read at the send it marks and
-   repairs nothing; read at the reply's end its proof backs from the turn's
+   A kept answer never makes new backing. A Send display claim can set
+   `shown_by` but writes no billing proof. The reply-end proof backs from the turn's
    own request time and only the targets that request named, its window from
    now.
 2. **A card request backs only its own target.** A reply's proof on a
@@ -2245,7 +2284,7 @@ What the server bounds, and what only the app bounds:
 | The Free Models meter: reset only on a card request really made, once per turn and once per timed slot | |
 | A kept answer backs only from its turn's own request, and only the targets that request named | |
 | Proofs from the account's own cloud computers' networks never count; a DAEX Free Models card request from there never goes and starts no meter over, with Pricing v3 on or off | |
-| DAEX Free Models' money: each account's daily bar (`free_models_fallback_account_daily_usd`, default $3), $0.50 of it on DAEX's own key for an unverified Free account (neither a GitHub account at least 30 days old nor a card), and every account's day there together (`free_models_fallback_hard_daily_usd`, default $40), the call's estimate held against all three in one statement before it goes; the percentage apps show | Which chat a model call is for (`X-ADE-Chat-Id`), which decides how long a chat stays on the fallback |
+| DAEX Free Models' money: each account's daily bar ($3 Free or $6 paid by default), $0.50 of it on DAEX's own key for an unverified Free account (neither a GitHub account at least 30 days old nor a card), and every account's day there together (`free_models_fallback_hard_daily_usd`, default $40), the call's estimate held against all three in one statement before it goes; the percentage apps show | Which chat a model call is for (`X-ADE-Chat-Id`), which decides how long a chat stays on the fallback |
 | Rate buckets on every sponsored path | |
 | Timed cards: only in a turn with a send request on record (12 hours, before its reply's end; one send ask, or one the limit refused, opens it for up to one card per spacing), only for the targets it named; one per chat and one per computer or phone every `gravity_timed_minutes` (setting, default 15), the first counted from the turn's send; the account's gap; `gravity_card_daily` a UTC day (setting, default 60) | That the person used the window lately (`gravity_active_minutes`, a presence report) |
 | Routed cards: only for a lane in the server's launch record, never the parent's computer, the lane's computer still the account's, not deleted and awake at the proof's write, which comes before the partner is asked; one window, no backing, no cleared opening; the gap (`gravity_card_gap_minutes`, setting, default 5; 1 minute after no card); `gravity_routed_daily` a UTC day (setting, default 96) | Which chat made the lane (`madeBy.chatSessionId`), that the lane's own chat was saved by the lane's own computer, and that the parent chat sent is the one on screen |
@@ -2273,7 +2312,7 @@ lane's window and at most one covered message, no more. So the bound stays
 choice raises what one request buys.
 
 The honest cases that can be refused, each with its designed answer in a
-later change: an app with no send ask (the iPhone today) on a computer with no
+later change: an app with no send ask on a computer with no
 card request in the last 4 hours keeps the price with ads through 3
 window-opening messages (about 1 h 40 min of steering every 20 minutes) and
 then waits for the reply's end; and more than 6 computers or wakes in a day,
@@ -2281,7 +2320,7 @@ or a 4th wake of one computer, with no reply looked at on them. At 0 credits
 on Free those wakes and creates are refused, with a sentence that says which
 pool is used and when it frees. With the card switches on, these are still
 refused or get less: a turn with no ask at its send (the window hidden then,
-the iPhone app, an older app, an agent's own continuation) or past 12 hours
+an older app, an agent's own continuation) or past 12 hours
 gets no timed card; a lane whose own chat its computer hasn't saved yet (its
 first turn) gets no routed card until it has; a coordinator whose lanes need
 more than 96 routed requests in a UTC day; lanes started within the same few
@@ -2352,11 +2391,10 @@ and cloud device build starts), 15 hosted project creation requests and 1,500
 model calls per hour, all its unverified accounts together.
 
 On DAEX Free Models an unverified Free account may use $0.50 a UTC day of
-DAEX's own key (Terra, Sol, and every model for a UK or Australian viewer), ads
-or not: a call goes while what it usually costs still fits (the most it can,
-beside another running call). One long answer can so end past it: held at the
-most each could cost, the day would be a single Sol call. Past it, or on a
-network past its limit, a call answers 403 `free_models_connect_github`;
+DAEX's own key (including Muse, MiniMax, Luna and Haiku), regardless of ads.
+The server reserves a typical answer's cost or the maximum output if another
+call is running. One long answer can exceed the estimate. Past the daily or
+network limit, a call returns 403 `free_models_connect_github`.
 DeepSeek and GLM at Gravity go on, and the refusal's row in the chat offers
 **Connect GitHub** and **Switch model** (connecting a ≥30-day GitHub account,
 adding a card with no charge in Settings › DAEX Cloud, or a paid plan gives the
