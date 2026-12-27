@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BOTS_SCOPE_PROJECT_ID } from "../../../shared/botScreen";
+import { checkoutDigest } from "../../../shared/expectedCheckout";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { MACHINE_SCOPE_PROJECT_ID } from "../../../shared/machineScope";
 import type { RemoteRuntimeTarget } from "../../../shared/types/remoteRuntime";
@@ -26,14 +27,14 @@ afterEach(async () => {
 
 // Only the dial and the peer are simulated. Exercise the real error envelope,
 // connection lifetime, cache and policy through the service's public reads.
-async function peer(initial = [old], expectedRepositoryCheck = true) {
+async function peer(initial = [old], expectedCheckoutCheck = true) {
   let saved: RemoteRuntimeTarget = {
     id: "test", name: "test", hostname: "host.example.test", sshUser: "test", port: 22, sshKeyPath: null,
     lastSeenArch: null, runtimeBinaryVersion: null, lastConnectedAt: 1, accountOwnerUserId: "owner",
   };
   const registry = { get: () => saved, list: () => [saved] } as unknown as RemoteTargetRegistry;
   const sent: string[] = [];
-  const expectedRepositories: (string | undefined)[] = [];
+  const expectedCheckouts: (string | undefined)[] = [];
   const list = vi.fn((): object => ({ result: [fresh] }));
   if (initial.length) list.mockReturnValueOnce({ result: initial });
   const action = vi.fn((id: string): object => id === old.projectId
@@ -44,16 +45,16 @@ async function peer(initial = [old], expectedRepositoryCheck = true) {
     close() {},
     write(line) {
       const { id, method, params } = JSON.parse(line);
-      if (method === "ade/actions/call") expectedRepositories.push(params.expectedRepository);
+      if (method === "ade/actions/call") expectedCheckouts.push(params.expectedCheckout);
       const reply = method === "projects.list" ? list() : action(params.projectId);
       sent.push(method === "projects.list" ? method : params.projectId);
       void Promise.resolve(reply).then((value) => receive(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, ...value }) + "\n")));
     },
   });
+  const capabilities = { projects: true, machineProjects: {}, machineScope: true, expectedRepositoryCheck: true, expectedCheckoutCheck };
   vi.spyOn(bootstrap, "bootstrapRemoteRuntime").mockResolvedValue({
     client, ssh: { once() {}, end() {} } as never,
-    result: { target: saved, arch: "linux-x64", version: "1.0.0", projects: [],
-      capabilities: { projects: true, machineProjects: {}, machineScope: true, expectedRepositoryCheck } },
+    result: { target: saved, arch: "linux-x64", version: "1.0.0", projects: [], capabilities },
   });
   const pool = new RemoteConnectionPool(registry, "1.0.0", {} as never);
   pools.push(pool);
@@ -66,7 +67,7 @@ async function peer(initial = [old], expectedRepositoryCheck = true) {
     action.mockImplementation((id) => id === checkout.projectId
       ? { result: { ok: true, result: id } } : { error: { code: -32603, message: `Unknown projectId: ${id}` } });
   };
-  return { read, sent, list, action, expectedRepositories, moveTo, change: (patch: Partial<RemoteRuntimeTarget>) => { saved = { ...saved, ...patch }; } };
+  return { read, sent, list, action, expectedCheckouts, moveTo, change: (patch: Partial<RemoteRuntimeTarget>) => { saved = { ...saved, ...patch }; } };
 }
 
 describe("remote project list reads", () => {
@@ -92,7 +93,7 @@ describe("remote project list reads", () => {
     expect(older.sent).toEqual(["projects.list", old.projectId]);
     const current = await peer();
     await current.read();
-    expect(current.expectedRepositories).toEqual([undefined, "repo:example.test/team/repo"]);
+    expect(current.expectedCheckouts).toEqual([undefined, checkoutDigest(fresh.projectId, fresh.rootPath, fresh.gitOriginUrl)]);
   });
 
   it("discards the result and leaves the old route intact if the checkout changes during the retry", async () => {

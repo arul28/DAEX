@@ -609,8 +609,8 @@ export type RemoteRuntimeProjectIconUpload = {
 };
 
 export type RemoteRuntimeCapabilities = {
-  /** The host verifies expectedRepository before project dispatch. */
-  expectedRepositoryCheck?: boolean;
+  /** The host verifies the exact checkout of a repaired list read. */
+  expectedCheckoutCheck?: boolean;
   projects: boolean;
   machineProjects: Partial<Record<RemoteRuntimeMachineProjectCapability, boolean>>;
   /** `chat.sendMessage` recognizes a repeat of a `clientSendId`. Absent on an older brain. */

@@ -143,8 +143,8 @@ import {
   getSshHostKeyTrustForTarget,
   trustSshHostKeyForTarget,
 } from "./sshTransport";
-import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
-import { decodeRemoteRuntimeHandoffStoragePreflightResult, isHostedRepositoryOrigin } from "../../../shared/crossMachineHandoff";
+import { checkoutDigest, isCheckoutListRead } from "../../../shared/expectedCheckout";
+import { decodeRemoteRuntimeHandoffStoragePreflightResult, isHostedRepositoryOrigin, normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { folderMayBeThere } from "../../../shared/projectFolderState";
 import {
   describeHostWentAway,
@@ -208,7 +208,7 @@ function sameRepository(before: RemoteRuntimeProjectRecord, after: RemoteRuntime
 }
 
 function isProjectListRead({ domain, action }: RemoteRuntimeActionRequest): boolean {
-  return ((action === "list" && (domain === "lane" || domain === "session")) || (domain === "pr" && action === "listAll"))
+  return isCheckoutListRead(domain, action)
     && adeActionAccess(domain, action) === "read" && isReplaySafeAdeAction(domain, action);
 }
 
@@ -2832,8 +2832,7 @@ export class RemoteConnectionService {
         || this.pool.projectRefusalLink(target.id, sentProjectId, error) !== link) throw error;
     };
     await checkLink();
-    const expected = accountRepoScopeKey(before.gitOriginUrl);
-    if (!expected || !isHostedRepositoryOrigin(expected.slice("repo:".length))) throw error;
+    if (!isHostedRepositoryOrigin(normalizeGitRemoteIdentity(before.gitOriginUrl))) throw error;
     const discover = () => this.pool.projects(target.id).then(coerceProjects).catch((failure) => {
       // Report discovery separately and keep the original refusal for IPC.
       captureError(failure, { fingerprint: ["remote-runtime", "project-list-refresh"] });
@@ -2859,6 +2858,8 @@ export class RemoteConnectionService {
       const status = this.statusById.get(target.id);
       if (status?.projectSource !== source || !status.projects) throw error;
       const next = replacement(status.projects === cached ? fresh ?? [] : status.projects);
+      if (!next.gitOriginUrl) throw error;
+      const expected = checkoutDigest(next.projectId, next.rootPath, next.gitOriginUrl);
       const result = await this.pool.retryProjectRead(target.id, next.projectId, request, link, expected, error);
       await checkLink();
       // Check the host again before publishing a route that later writes can use.
