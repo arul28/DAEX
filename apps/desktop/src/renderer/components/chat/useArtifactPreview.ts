@@ -156,6 +156,46 @@ const EMPTY_PREVIEW: PreviewState = {
   readThrew: false,
 };
 
+/**
+ * Cache `mediaBaseUrl()` per bridge function identity so remounted proof tiles
+ * compute their loopback stream URL synchronously (0 IPC round trips, 0 blank
+ * frames) while keeping isolated test stubs independent.
+ */
+type MediaBaseUrlFn = () => Promise<string | null>;
+type CachedMediaBaseEntry = { resolved?: string; pending?: Promise<string | null> };
+const mediaBaseByFn = new WeakMap<MediaBaseUrlFn, CachedMediaBaseEntry>();
+
+function peekCachedMediaBaseUrl(): string | null {
+  const fn = window.ade?.computerUse?.mediaBaseUrl;
+  if (typeof fn !== "function") return null;
+  return mediaBaseByFn.get(fn)?.resolved ?? null;
+}
+
+function readCachedMediaBaseUrl(): Promise<string | null> {
+  const fn = window.ade?.computerUse?.mediaBaseUrl;
+  if (typeof fn !== "function") return Promise.resolve(null);
+  let entry = mediaBaseByFn.get(fn);
+  if (!entry) {
+    entry = {};
+    mediaBaseByFn.set(fn, entry);
+  }
+  if (entry.resolved) return Promise.resolve(entry.resolved);
+  if (entry.pending) return entry.pending;
+  const targetEntry = entry;
+  const request = fn()
+    .then((base) => {
+      const normalized = typeof base === "string" && base.length > 0 ? base : null;
+      if (normalized) targetEntry.resolved = normalized;
+      return normalized;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (targetEntry.pending === request) targetEntry.pending = undefined;
+    });
+  targetEntry.pending = request;
+  return request;
+}
+
 /** Waits before another size read of a held picture that found nothing. */
 const HELD_SIZE_RETRY_MS = [2_000, 6_000, 15_000];
 
@@ -251,7 +291,7 @@ export function useArtifactPreview<E extends HTMLElement = HTMLDivElement>(
       if (cancelled || wait === undefined) return;
       retryTimer = setTimeout(() => setHeldSizeTry((n) => n + 1), wait);
     };
-    void window.ade.computerUse.mediaBaseUrl()
+    void readCachedMediaBaseUrl()
       .then((base) => {
         if (!base || cancelled) return null;
         const url = remoteArtifactMediaUrl(base, {
@@ -396,40 +436,51 @@ export function useArtifactPreview<E extends HTMLElement = HTMLDivElement>(
         cancelled = true;
       };
     }
-    void window.ade.computerUse.mediaBaseUrl()
-      .catch(() => null)
-      .then((base) => {
-        if (cancelled) return;
-        let url: string | null = null;
-        let original: string | null = null;
-        if (base && allowLocalArtifactProtocol) {
-          url = localArtifactMediaUrl(base, artifact.uri, scope.rootPath);
-        } else if (base) {
-          const remote = {
-            uri: artifact.uri,
-            targetId: targetId ?? "",
-            projectId: projectId ?? "",
-            remoteProjectRoot: remoteRoot,
-          };
-          original = remoteArtifactMediaUrl(base, remote);
-          // A picture's tile shows the machine's display copy: a fifth of the
-          // bytes on the link. The full-size viewer reads the original.
-          url = video ? original : remoteArtifactMediaUrl(base, { ...remote, display: true });
-        }
-        if (!url) {
-          readDataUrl();
-          return;
-        }
-        setState((s) => ({
-          ...s,
-          preview: url,
-          original: original !== url ? original : null,
-          source: allowLocalArtifactProtocol ? "local-stream" : "remote-stream",
-          loaded: true,
-        }));
-      });
+    const applyMediaBase = (base: string | null): void => {
+      let url: string | null = null;
+      let original: string | null = null;
+      if (base && allowLocalArtifactProtocol) {
+        url = localArtifactMediaUrl(base, artifact.uri, scope.rootPath);
+      } else if (base) {
+        const remote = {
+          uri: artifact.uri,
+          targetId: targetId ?? "",
+          projectId: projectId ?? "",
+          remoteProjectRoot: remoteRoot,
+        };
+        original = remoteArtifactMediaUrl(base, remote);
+        // A picture's tile shows the machine's display copy: a fifth of the
+        // bytes on the link. The full-size viewer reads the original.
+        url = video ? original : remoteArtifactMediaUrl(base, { ...remote, display: true });
+      }
+      if (!url) {
+        readDataUrl();
+        return;
+      }
+      setState((s) => ({
+        ...s,
+        preview: url,
+        original: original !== url ? original : null,
+        source: allowLocalArtifactProtocol ? "local-stream" : "remote-stream",
+        loading: false,
+        loaded: true,
+      }));
+    };
+    const cachedBase = peekCachedMediaBaseUrl();
+    if (cachedBase) {
+      applyMediaBase(cachedBase);
+      return () => {
+        cancelled = true;
+      };
+    }
+    setState((s) => (s.loading ? s : { ...s, loading: true }));
+    void readCachedMediaBaseUrl().then((base) => {
+      if (cancelled) return;
+      applyMediaBase(base);
+    });
     return () => {
       cancelled = true;
+      setState((s) => (s.loading ? { ...s, loading: false } : s));
     };
   }, [
     allowLocalArtifactProtocol,
@@ -462,9 +513,12 @@ export function useArtifactPreview<E extends HTMLElement = HTMLDivElement>(
     setState((s) => ({ ...s, failure: "unplayable" }));
   }, [source]);
 
+  const broken = (isBrokenArtifact(artifact) || !artifact.uri) && (isImageArtifact(artifact) || isVideoArtifact(artifact));
   // "unplayable" is only set on a loaded preview and cleared with it (a new
-  // artifact resets the state).
-  const failed = failure === "unplayable" || (loaded && !preview);
+  // artifact resets the state). Broken/missing media artifacts fail immediately
+  // so inline citations never spin forever waiting for a load that won't start.
+  const failed = failure === "unplayable" || broken || (loaded && !preview);
+  const effectiveLoading = enabled && !holding && !broken && loading;
   const retry = useCallback(() => {
     setStreamRefused(false);
     setState(EMPTY_PREVIEW);
@@ -506,7 +560,7 @@ export function useArtifactPreview<E extends HTMLElement = HTMLDivElement>(
     containerRef,
     preview,
     fullPreview,
-    loading,
+    loading: effectiveLoading,
     failed,
     explanation,
     onMediaError,

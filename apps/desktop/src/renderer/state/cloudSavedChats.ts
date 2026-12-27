@@ -263,11 +263,134 @@ export function savedChatLocation(
 const answeredSavedCopies = new Map<string, SavedChatLocation>();
 const MAX_ANSWERED_SAVED_COPIES = 200;
 
+/**
+ * Bounded per-bridge RAM cache of saved-chat transcript pages (`bridge.read`).
+ * While a DAEX Cloud computer sleeps, its saved parts at a given `(lastSeq, updatedAt)`
+ * are immutable — caching them makes switching away and back or re-scrolling
+ * instant (0 ms) instead of re-fetching HTTPS pages every time. Keyed per bridge
+ * so isolated tests never share cache state, and cleared on account change.
+ */
+const SAVED_CHAT_PAGE_CACHE_MAX_ENTRIES = 64;
+const SAVED_CHAT_PAGE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+type CachedSavedChatPage = { page: CloudSavedChatPage; bytes: number; chatId: string };
+type SavedChatBridgePageCache = {
+  entries: Map<string, CachedSavedChatPage>;
+  inFlight: Map<string, { chatId: string; task: Promise<CloudSavedChatPage | null> }>;
+  generationByChat: Map<string, number>;
+  bytes: number;
+};
+let savedChatPageCachesByBridge = new WeakMap<SavedChatsBridge, SavedChatBridgePageCache>();
+
+function savedChatBridgeCache(bridge: SavedChatsBridge): SavedChatBridgePageCache {
+  let cache = savedChatPageCachesByBridge.get(bridge);
+  if (!cache) {
+    cache = { entries: new Map(), inFlight: new Map(), generationByChat: new Map(), bytes: 0 };
+    savedChatPageCachesByBridge.set(bridge, cache);
+  }
+  return cache;
+}
+
+function estimateSavedChatPageBytes(page: CloudSavedChatPage): number {
+  let chars = 0;
+  for (const part of page.parts) chars += part.text.length;
+  return chars * 2 + 256;
+}
+
+function invalidateSavedChatPageCacheForChat(bridge: SavedChatsBridge, chatId: string): void {
+  const cache = savedChatPageCachesByBridge.get(bridge);
+  if (!cache) return;
+  cache.generationByChat.set(chatId, (cache.generationByChat.get(chatId) ?? 0) + 1);
+  for (const [key, entry] of cache.entries) {
+    if (entry.chatId !== chatId) continue;
+    cache.entries.delete(key);
+    cache.bytes = Math.max(0, cache.bytes - entry.bytes);
+  }
+  for (const [key, pending] of cache.inFlight) {
+    if (pending.chatId === chatId) cache.inFlight.delete(key);
+  }
+}
+
+function isIndexedSavedChatLocation(location: SavedChatLocation): boolean {
+  const indexed = savedChatLocationForSession(location.chatId);
+  return indexed != null && indexed.readMachineKey === location.readMachineKey;
+}
+
+function readCachedSavedChatPage(
+  bridge: SavedChatsBridge,
+  location: SavedChatLocation,
+  before?: number | null,
+): Promise<CloudSavedChatPage | null> {
+  const lastSeq = typeof location.row.lastSeq === "number" ? location.row.lastSeq : 0;
+  const updatedAt = typeof location.row.updatedAt === "number" ? location.row.updatedAt : 0;
+  // Older parts (`before != null`) are immutable by sequence number. The latest
+  // page (`before == null`) is only cacheable when the live sidebar index still
+  // tracks this chat's `(lastSeq, updatedAt)` so newer uploads advance the key;
+  // unindexed `answeredSavedCopies` fallbacks and `0/0` synthetic rows always
+  // revalidate against `bridge.read`.
+  const cacheable = before != null
+    || ((lastSeq > 0 || updatedAt > 0) && isIndexedSavedChatLocation(location));
+  if (!cacheable) {
+    return bridge.read({
+      machineKey: location.readMachineKey,
+      chatId: location.chatId,
+    }).catch(logSavedChatReadFailure);
+  }
+  const cache = savedChatBridgeCache(bridge);
+  const key = `${location.readMachineKey}\0${location.chatId}\0${before ?? "latest"}\0${lastSeq}\0${updatedAt}`;
+  const hit = cache.entries.get(key);
+  if (hit) {
+    cache.entries.delete(key);
+    cache.entries.set(key, hit);
+    return Promise.resolve(hit.page);
+  }
+  const pending = cache.inFlight.get(key);
+  if (pending) return pending.task;
+  const startGeneration = cache.generationByChat.get(location.chatId) ?? 0;
+  const task = bridge.read({
+    machineKey: location.readMachineKey,
+    chatId: location.chatId,
+    ...(before != null ? { before } : {}),
+  })
+    .then((page) => {
+      if (
+        page
+        && page.parts.length > 0
+        && savedChatPageCachesByBridge.get(bridge) === cache
+        && (cache.generationByChat.get(location.chatId) ?? 0) === startGeneration
+      ) {
+        const bytes = estimateSavedChatPageBytes(page);
+        if (bytes <= SAVED_CHAT_PAGE_CACHE_MAX_BYTES) {
+          const prev = cache.entries.get(key);
+          if (prev) {
+            cache.entries.delete(key);
+            cache.bytes = Math.max(0, cache.bytes - prev.bytes);
+          }
+          cache.entries.set(key, { page, bytes, chatId: location.chatId });
+          cache.bytes += bytes;
+          for (const [oldestKey, oldest] of cache.entries) {
+            if (cache.entries.size <= SAVED_CHAT_PAGE_CACHE_MAX_ENTRIES && cache.bytes <= SAVED_CHAT_PAGE_CACHE_MAX_BYTES) break;
+            if (oldestKey === key) break;
+            cache.entries.delete(oldestKey);
+            cache.bytes = Math.max(0, cache.bytes - oldest.bytes);
+          }
+        }
+      }
+      return page;
+    })
+    .catch(logSavedChatReadFailure)
+    .finally(() => {
+      if (cache.inFlight.get(key)?.task === task) cache.inFlight.delete(key);
+    });
+  cache.inFlight.set(key, { chatId: location.chatId, task });
+  return task;
+}
+
 registerAccountOwnedCache("cloud: saved chats locations and picks", () => {
   replaceCloudConnectionTargets([]);
   locations.clear();
   rebuildLocationIndexes();
   answeredSavedCopies.clear();
+  savedChatPageCachesByBridge = new WeakMap();
   queuedChatPicks.clear();
   sentChatPicks.clear();
 });
@@ -1247,7 +1370,7 @@ export function withSavedChatReads(
     },
     getEventHistory: async (args, pin) => {
       const saved = async (location: SavedChatLocation) => {
-        const page = await bridge.read({ machineKey: location.readMachineKey, chatId: location.chatId }).catch(logSavedChatReadFailure);
+        const page = await readCachedSavedChatPage(bridge, location);
         if (!page) return { sessionId: args.sessionId, events: [], truncated: false, sessionFound: true, hasOlderHistory: false, unavailable: true } satisfies AgentChatEventHistorySnapshot;
         const resolvedLocation = page.chat ? { ...location, row: { ...location.row, ...page.chat } } : location;
         noteSavedCopyAnswered(resolvedLocation);
@@ -1282,7 +1405,7 @@ export function withSavedChatReads(
       const part = savedCopyPartOf(args.beforeOffset);
       const unavailable = { sessionId: args.sessionId, events: [], startOffset: args.beforeOffset, hasMore: false, sessionFound: true, unavailable: true } satisfies AgentChatEventHistoryPage;
       const saved = async (location: SavedChatLocation) => {
-        const page = await bridge.read({ machineKey: location.readMachineKey, chatId: location.chatId, ...(part != null ? { before: part } : {}) }).catch(logSavedChatReadFailure);
+        const page = await readCachedSavedChatPage(bridge, location, part);
         if (!page) return unavailable;
         noteSavedCopyAnswered(location);
         return savedChatHistoryPage(page, args.sessionId);
@@ -1316,6 +1439,7 @@ export function withSavedChatReads(
         : readOr(args.sessionId, pin, () => api.getSummary(args, pin), async (gone) => savedOrCachedSummary(gone));
     },
     send: (args, pin) => withMoveSentence(async () => {
+      invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
       const resolveMovedKey = (match: { laneId?: string | null; fromInstanceId?: string | null; machineKey?: string | null }) =>
         reach?.movedMachineKeyFor?.(match) ?? movedCloudLaneLookup?.(match) ?? null;
       const location = locate(args.sessionId, pin);
@@ -1392,6 +1516,7 @@ export function withSavedChatReads(
         }
         const title = args.title?.trim();
         if (title && editAtRest && Object.keys(args).every((key) => key === "sessionId" || key === "title" || key === "manuallyNamed")) {
+          invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
           await editAtRest(location, pin, { title });
           return { ...savedChatSessionAfterPick(location), title };
         }
@@ -1419,10 +1544,17 @@ export function withSavedChatReads(
     },
     // An answer to a card in a saved copy wakes the chat's computer, which
     // kept the card. It goes once: a second answer finds no card.
-    respondToInput: async (args, pin) => forSend(args.sessionId, pin, (callPin) => api.respondToInput(args, callPin), false),
+    respondToInput: async (args, pin) => {
+      invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
+      return forSend(args.sessionId, pin, (callPin) => api.respondToInput(args, callPin), false);
+    },
     // Messaging a subagent on a sleeping cloud computer wakes it before delivery.
-    messageSubagent: async (args, pin) => forSend(args.sessionId, pin, (callPin) => api.messageSubagent(args, callPin), false),
+    messageSubagent: async (args, pin) => {
+      invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
+      return forSend(args.sessionId, pin, (callPin) => api.messageSubagent(args, callPin), false);
+    },
     delete: async (args, pin) => {
+      invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
       const location = locateOrOfflineCloud(args.sessionId, pin);
       if (!location || !editAtRest) return api.delete(args, pin);
       await editAtRest(location, pin, { deleted: true });

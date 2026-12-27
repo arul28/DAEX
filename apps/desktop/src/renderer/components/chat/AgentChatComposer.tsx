@@ -1896,7 +1896,7 @@ function PendingSteerItem({
               content={{
                 label: interruptCopy.label,
                 description: capability.interruptContinues
-                  ? `Stop the current ${capability.agentLabel} turn and continue this thread with this message.`
+                  ? `Stop the current ${capability.agentLabel} turn and continue this chat with this message.`
                   : `Stop ${capability.agentLabel}'s current model step and redirect it to this message now.`,
               }}
             >
@@ -11753,7 +11753,7 @@ function AgentChatComposerImpl({
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
               chatProvider={sessionProvider}
-              onAdd={(answers) => { void onApproval("accept", null, answers); }}
+              onAdd={(answers) => onApproval("accept", null, answers, undefined, askQuestionRequest.itemId)}
               onDecline={() => { void onApproval("decline"); }}
             />
           );

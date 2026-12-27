@@ -230,6 +230,22 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   (`runtime_action.agent.<action>`), an IPC timeout that spanned a sleep, and
   repeated timeouts of one stall after the first.
 
+**Server log lines.** The account server (DAEX Cloud, billing, sign-in) sends
+each structured console line to Sentry Logs as its event name, for example
+`cloud.phone_release_failed.signing`. `safeWorkerLog`
+(`apps/worker-common/src/sentryLogs.ts`) keeps only counts, yes/no values and
+the closed-code fields it lists: never an account, computer or repository, an
+email, or error text. The full line stays in Cloudflare. One line per request
+(`request_completed`) goes to PostHog Logs instead. PostHog says which route
+failed and how often; Sentry says what the server was doing, next to the error,
+since both carry the same trace id.
+
+**When Sentry is full.** The Team plan takes 50,000 errors a month and then drops
+the rest, with no charge. Sentry emails the organization's owners at 80% and at
+100% (Settings › Subscription › Manage Spend Notifications). The account server
+also emails the owner, once a week while it lasts, when Sentry refuses one of its
+own errors for that reason (`cloud/sentryFull.ts`).
+
 **Release-health lines.** A few info lines (for example `app.started`) go to
 Sentry Logs so a release shows that it ran and updated cleanly.
 
@@ -480,6 +496,16 @@ SDK. One event per outcome per installation per UTC day, under the existing
 `outcome: "started"` when the person takes over a simulator, an emulator or the
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
+
+**Direct MCP settings.** After a successful desktop settings write,
+`ade_feature_used` records `mcp_servers` with `account_created` for a new
+connection or `run_on_changed` for an access change and outcome `completed`.
+Reservations, reads and previews generate neither action. One per action
+per hour gives at most 48 per day within the existing feature budget.
+A successful settings write on iPhone records `ade_mobile_feature_used` with
+`mcp_servers` and `completed` once per foreground, within the shared seven
+feature events a day. Neither path sends service, project, computer or
+account details, server configuration or credentials.
 
 **Device picks.** `ade_feature_used` with `feature: "connections"`, `action:
 "device_pick_ios"`, `"device_pick_android"`, `"device_pick_mac"`, or

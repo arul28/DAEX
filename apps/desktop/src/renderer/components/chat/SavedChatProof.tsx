@@ -10,6 +10,11 @@ import { Button } from "../ui/Button";
 import { cn } from "../ui/cn";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatMachineReach, useChatMachineWake } from "./useChatMachineWake";
+import {
+  proofImageDimensionsKey,
+  rememberChatImageDimensions,
+  reservedProofImageStyle,
+} from "./chatImageDimensions";
 
 /**
  * Proof an ADE Cloud computer saved with a chat's copy (`cloudProofSave.ts`,
@@ -185,7 +190,8 @@ function useAccountProof(
  * from the computer. A picture opens full size on a click. Spans only: it
  * sits inside a paragraph.
  */
-export function SavedProofPicture({ proof, label, compact = false, fromHelper = false, onWake }: {
+export function SavedProofPicture({ artifactId, proof, label, compact = false, fromHelper = false, onWake }: {
+  artifactId: string;
   proof: CloudSavedChatProofResult;
   label: string;
   compact?: boolean;
@@ -200,6 +206,8 @@ export function SavedProofPicture({ proof, label, compact = false, fromHelper = 
   const [open, setOpen] = useState(false);
   const video = proof.source === "video";
   const mediaHeight = compact ? "max-h-[300px]" : "max-h-[440px]";
+  const dimsKey = proofImageDimensionsKey(artifactId);
+  const reservedStyle = reservedProofImageStyle(artifactId, compact);
   // An awake computer's picture shown from the account copy needs no note: it is the same picture.
   const note = fromHelper
     ? video ? "A still from the video. The video is on the computer of the chat that made it." : null
@@ -212,7 +220,15 @@ export function SavedProofPicture({ proof, label, compact = false, fromHelper = 
         : reach != null
           ? `Saved copy, shown while ${scope.machineName} rests.`
           : null;
-  const picture = <img src={proof.dataUrl} alt={label} className={cn("m-0 block h-auto max-w-full object-contain", mediaHeight)} />;
+  const picture = (
+    <img
+      src={proof.dataUrl}
+      alt={label}
+      style={reservedStyle}
+      onLoad={(event) => rememberChatImageDimensions(dimsKey, event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)}
+      className={cn("m-0 block h-auto max-w-full object-contain", mediaHeight)}
+    />
+  );
   return (
     <span data-saved-proof="" className="block min-w-0">
       <span className="relative block w-fit max-w-full overflow-hidden rounded-xl border border-fg/[0.07] bg-black/25">

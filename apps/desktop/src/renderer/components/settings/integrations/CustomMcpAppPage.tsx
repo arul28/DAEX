@@ -16,9 +16,7 @@ import {
   type McpSecretField,
 } from "../../../../shared/mcpRegistry";
 import {
-  DEFAULT_PROJECTS_SCOPE,
   DEFAULT_WHERE_SCOPE,
-  normalizeProjectsScope,
   normalizeWhereScope,
   type WhereScope,
 } from "../../../../shared/whereScope";
@@ -30,14 +28,15 @@ import { Button } from "../../ui/Button";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
-import { SettingsToggle } from "../primitives/SettingsControls";
+import { McpAccessEditor } from "../mcp/McpConnectionAccess";
+import { McpAccountSetup } from "../mcp/McpAccountSetup";
 import { McpSecretWarnings } from "../mcp/McpSecretWarnings";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
-import { launchScopeFromContext, missingMcpSecrets, type McpRegistryApi } from "../mcp/useMcpRegistry";
+import { launchScopeFromContext, type McpRegistryApi } from "../mcp/useMcpRegistry";
 import {
   mcpServerStatus,
-  mcpServerStatusView,
+  mcpAccountStatus,
   mcpServerTargetLine,
   mcpStatusWantsSignIn,
   type McpSignInStatus,
@@ -45,9 +44,6 @@ import {
 import type { IntegrationScopesState } from "./useIntegrationScopes";
 import {
   IntegrationAccountHeader,
-  IntegrationScopeRows,
-  notifyScopeUpdated,
-  type IntegrationStatusTone,
 } from "./integrationAppShared";
 import "./integrationPage.css";
 import "./connectApps.css";
@@ -55,8 +51,8 @@ import "../mcp/mcpServers.css";
 
 function expiresLine(expiresAt: string | null, where: WhereScope): string {
   const scopeText = where.mode === "everywhere"
-    ? `Used by your ${BRAND.NAME} agents on every computer you sign in on.`
-    : `Used by your ${BRAND.NAME} agents on the selected computers above.`;
+    ? `Available in allowed ${BRAND.NAME} projects across your computers.`
+    : `Available in allowed ${BRAND.NAME} projects on the selected computers.`;
   if (!expiresAt) return scopeText;
   const ms = Date.parse(expiresAt) - Date.now();
   const days = Math.floor(ms / 86_400_000);
@@ -66,7 +62,7 @@ function expiresLine(expiresAt: string | null, where: WhereScope): string {
 
 function signInAsk(name: string, status: McpSignInStatus, where: WhereScope): string {
   const scopeText = where.mode === "everywhere"
-    ? `Sign in once here and every ${BRAND.NAME} agent can use it.`
+    ? `Your sign-in follows this connection’s ${BRAND.NAME} project and computer settings.`
     : `Sign in once here for the computers selected above.`;
   switch (status.kind) {
     case "sign-in-expired":
@@ -93,7 +89,7 @@ function SecretValueRow({
 }: {
   field: McpSecretField;
   name: string;
-  saved: boolean;
+  saved: boolean | null;
   disabled: boolean;
   onSave: (value: string) => Promise<boolean>;
 }) {
@@ -119,10 +115,10 @@ function SecretValueRow({
   return (
     <ModernRow
       title={<span className="ade-modern-code">{name}</span>}
-      hint={saved
+      hint={saved === null ? "Check this credential in Integrations on your computer." : saved
         ? `Saved encrypted in your ${BRAND.NAME} vault.`
         : `Missing on this computer. ${field === "header" ? "Header" : "Variable"} will be omitted until saved.`}
-      control={editing ? (
+      control={saved === null ? <span className="kit-tag">Not checked</span> : editing ? (
         <div className="ade-mcp-secret">
           <input
             className="kit-input"
@@ -168,12 +164,14 @@ export function CustomMcpAppPage({
   scopes,
   onRemoved,
   onOpenAllMcp,
+  onOpenAccount,
 }: {
   serverName: string;
   registry: McpRegistryApi;
   scopes: IntegrationScopesState;
   onRemoved: () => void;
   onOpenAllMcp: () => void;
+  onOpenAccount: (name: string) => void;
 }) {
   const isWeb = isWebClientMode();
   const server = useMemo(
@@ -186,7 +184,9 @@ export function CustomMcpAppPage({
 
   const [label, setLabel] = useState(server?.label || server?.name || serverName);
   const [busy, setBusy] = useState(false);
-  const [editingDialog, setEditingDialog] = useState(false);
+  const [editingAccess, setEditingAccess] = useState(false);
+  const [editingDialog, setEditingDialog] = useState<McpRegistryServer | null>(null);
+  const [adding, setAdding] = useState(false);
   const { signingIn: signingInName, signIn: signInWithToast } = useMcpSignIn({ signIn: registry.signIn });
 
   useEffect(() => {
@@ -194,7 +194,6 @@ export function CustomMcpAppPage({
   }, [server]);
 
   const where = normalizeWhereScope(server?.where ?? DEFAULT_WHERE_SCOPE);
-  const projects = normalizeProjectsScope(server?.projects ?? DEFAULT_PROJECTS_SCOPE);
 
   const state = useMemo(() => {
     if (!server) return "off-account" as const;
@@ -209,25 +208,8 @@ export function CustomMcpAppPage({
   const signIn = server ? (registry.check?.signIns.get(server.name) ?? null) : null;
   const wantsSignIn = Boolean(status && mcpStatusWantsSignIn(status));
   const commandMissing = Boolean(server && registry.check?.missingCommands.has(server.name));
-  const missingSecrets = useMemo(
-    () => (server && registry.check ? missingMcpSecrets(server, registry.check.heldSecretKeys) : []),
-    [registry.check, server],
-  );
 
-  const statusView = useMemo((): { tone: IntegrationStatusTone; text: string } => {
-    if (!server) return { tone: "neutral", text: "Not found" };
-    if (!server.enabled) return { tone: "warn", text: "Turned off" };
-    if (state === "off-machine") return { tone: "neutral", text: "Off on this computer" };
-    if (state === "off-project") return { tone: "neutral", text: "Off in this project" };
-    if (signingIn) return { tone: "checking", text: "Waiting for sign-in…" };
-    if (isWeb) return { tone: "neutral", text: "On your computers" };
-    if (!status) return { tone: "neutral", text: "On" };
-    const view = mcpServerStatusView(status);
-    return {
-      tone: status.kind === "checking" ? "checking" : view.tone,
-      text: view.detail ? `${view.label}: ${view.detail}` : view.label,
-    };
-  }, [isWeb, server, signingIn, state, status]);
+  const statusView = mcpAccountStatus(state, status, signingIn, isWeb, scopes.currentProject?.name);
 
   if (!server) {
     return (
@@ -237,11 +219,11 @@ export function CustomMcpAppPage({
             ? "Loading…"
             : `No MCP server named "${serverName}" was found in your account.`}
         </div>
-        <div className="ade-app-footer-row">
+        {!isWeb ? <div className="ade-app-footer-row">
           <button type="button" className="ade-app-inline-link" onClick={onOpenAllMcp}>
             All MCP servers &amp; import
           </button>
-        </div>
+        </div> : null}
       </div>
     );
   }
@@ -249,43 +231,15 @@ export function CustomMcpAppPage({
   const ready = !isWeb && registry.phase === "ready";
   const remote = server.transport !== "stdio";
   const target = mcpServerTargetLine(server);
-  const legacyMachineOff = registry.off.machine.includes(server.name);
-  const legacyProjectOff = registry.off.project.includes(server.name);
 
-  const handleClearLegacyOff = async (level: "machine" | "project") => {
-    setBusy(true);
-    try {
-      const err = await registry.setLevel(server.name, level, true);
-      if (err) {
-        showToast({ tone: "error", title: `Couldn't turn on ${server.label || server.name}`, message: err });
-      } else {
-        notifyScopeUpdated();
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const savePatch = async (patch: Partial<McpRegistryServer>, notifyScope = false) => {
+  const savePatch = async (patch: Partial<McpRegistryServer>) => {
     setBusy(true);
     try {
       const next: McpRegistryServer = { ...server, ...patch };
-      const err = await registry.saveServer(next, [], "edit");
+      const err = await registry.saveServer(next, [], "edit", { original: server });
       if (err) {
         showToast({ tone: "error", title: `Couldn't update ${server.label || server.name}`, message: err });
         return;
-      }
-      // Also clear any legacy per-computer / per-project off-list entry when
-      // the user explicitly saves Computers or Projects here (even if the new
-      // picker value matched the already-saved scope).
-      if ("where" in patch && legacyMachineOff) {
-        await registry.setLevel(server.name, "machine", true);
-      }
-      if ("projects" in patch && legacyProjectOff) {
-        await registry.setLevel(server.name, "project", true);
-      }
-      if (notifyScope) {
-        notifyScopeUpdated();
       }
     } finally {
       setBusy(false);
@@ -367,13 +321,17 @@ export function CustomMcpAppPage({
           <p className="ade-mcp-hero-target" title={target}>{target}</p>
         </div>
         <div className="ade-app-hero-actions">
+          {!isWeb && (remote || server.envNames.length > 0) ? (
+            <Button size="md" variant="outline" casing="sentence" disabled={editingAccess || busy || !ready || signingIn}
+              onClick={() => setAdding(true)}>Add another account</Button>
+          ) : null}
           {!isWeb ? (
             <Button
               size="md"
               variant="outline"
               casing="sentence"
-              disabled={busy || !ready}
-              onClick={() => setEditingDialog(true)}
+              disabled={editingAccess || busy || !ready || signingIn}
+              onClick={() => setEditingDialog(server)}
             >
               <PencilSimple size={13} weight="bold" />
               Edit
@@ -384,7 +342,7 @@ export function CustomMcpAppPage({
               size="md"
               variant="danger"
               casing="sentence"
-              disabled={busy || !ready}
+              disabled={editingAccess || busy || signingIn || !ready}
               onClick={() => void handleRemove()}
             >
               <Trash size={13} />
@@ -401,7 +359,7 @@ export function CustomMcpAppPage({
             id: `custom-mcp-web-${server.name}`,
             tone: "neutral",
             title: `Edit ${server.label || server.name} on your computer.`,
-            detail: `Custom MCP connectors store credentials in your computer's ${BRAND.NAME} vault.`,
+            detail: `Custom MCP connectors store credentials in your ${BRAND.NAME} vault.`,
           }}
         />
       ) : null}
@@ -418,39 +376,7 @@ export function CustomMcpAppPage({
             report: false,
             actions: [
               { label: "Retry", onClick: () => void registry.recheck(server.name) },
-              ...(!isWeb ? [{ label: "Edit", onClick: () => setEditingDialog(true), disabled: !ready }] : []),
-            ],
-          }}
-        />
-      ) : null}
-
-      {!isWeb && server.enabled && legacyMachineOff ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: `mcp-legacy-machine-off-${server.name}`,
-            tone: "warning",
-            title: "Turned off on this computer",
-            detail: `This server was switched off on this computer in an earlier version of ${BRAND.NAME}. Turn it back on to follow the Computers setting below.`,
-            report: false,
-            actions: [
-              { label: "Turn on here", onClick: () => void handleClearLegacyOff("machine"), disabled: busy || !ready },
-            ],
-          }}
-        />
-      ) : null}
-
-      {!isWeb && server.enabled && !legacyMachineOff && legacyProjectOff ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: `mcp-legacy-project-off-${server.name}`,
-            tone: "warning",
-            title: "Turned off in this project",
-            detail: `This server was switched off for this project in an earlier version of ${BRAND.NAME}. Turn it back on to follow the Projects setting below.`,
-            report: false,
-            actions: [
-              { label: "Turn on in this project", onClick: () => void handleClearLegacyOff("project"), disabled: busy || !ready },
+              ...(!isWeb ? [{ label: "Edit", onClick: () => setEditingDialog(server), disabled: editingAccess || busy || !ready || signingIn }] : []),
             ],
           }}
         />
@@ -473,7 +399,7 @@ export function CustomMcpAppPage({
         <IntegrationAccountHeader
           label={label}
           placeholder={server.name}
-          disabled={busy || !ready}
+          disabled={editingAccess || busy || signingIn || !ready}
           readOnly={isWeb}
           onChangeLabel={setLabel}
           onCommitLabel={commitLabel}
@@ -482,7 +408,11 @@ export function CustomMcpAppPage({
           statusHint={server.label && server.label !== server.name ? server.name : null}
           actions={(
             <>
-              {!isWeb && server.enabled && state === "on" && wantsSignIn ? (
+              {signingIn ? (
+                <Button size="sm" variant="ghost" casing="sentence" onClick={() => registry.cancelSignIn(server.name)}>
+                  Cancel sign-in
+                </Button>
+              ) : !isWeb && server.enabled && state === "on" && wantsSignIn ? (
                 <Button
                   size="sm"
                   variant="primary"
@@ -490,7 +420,7 @@ export function CustomMcpAppPage({
                   disabled={busy || signingIn || !ready}
                   onClick={() => void signInWithToast(server)}
                 >
-                  {signingIn ? "Waiting for browser…" : status?.kind === "sign-in-expired" ? "Sign in again" : "Sign in"}
+                  {status?.kind === "sign-in-expired" ? "Sign in again" : "Sign in"}
                 </Button>
               ) : null}
               {!isWeb && server.enabled && remote && (status?.kind === "failed" || status?.kind === "connected") ? (
@@ -509,30 +439,7 @@ export function CustomMcpAppPage({
         />
 
         <ModernRows>
-          <ModernRow
-            title="Enabled"
-            hint={server.enabled
-              ? `Available to ${BRAND.NAME} chats and terminals within the scope below.`
-              : "Turned off across all computers in your account."}
-            control={(
-              <SettingsToggle
-                label={`Enable ${server.label || server.name}`}
-                checked={server.enabled}
-                disabled={busy || !ready}
-                onChange={(on) => void savePatch({ enabled: on })}
-              />
-            )}
-          />
-          <IntegrationScopeRows
-            where={where}
-            projects={projects}
-            scopes={scopes}
-            disabled={busy || !ready}
-            hidePersonalChats
-            readOnlyHint={isWeb ? "Set on your computer." : null}
-            onChangeWhere={(nextWhere) => void savePatch({ where: nextWhere }, true)}
-            onChangeProjects={(nextProjects) => void savePatch({ projects: nextProjects }, true)}
-          />
+          <McpAccessEditor key={server.connectionId ?? server.name} server={server} onDraftChange={setEditingAccess} registry={registry} scopes={scopes} disabled={busy || signingIn} readOnly={isWeb} />
           <ModernRow
             title="Permissions"
             hint="Direct MCP connector."
@@ -596,8 +503,8 @@ export function CustomMcpAppPage({
             <ModernRows>
               {secretFields.map(({ field, name }) => {
                 const held = registry.check
-                  ? registry.check.heldSecretKeys.has(mcpSecretVaultKey(server.name, field, name))
-                  : !missingSecrets.some((m) => m.field === field && m.name === name);
+                  ? registry.check.heldSecretKeys.has(mcpSecretVaultKey(server, field, name))
+                  : null;
                 return (
                   <SecretValueRow
                     key={`${field}:${name}`}
@@ -645,23 +552,29 @@ export function CustomMcpAppPage({
         <p className="ade-app-trust-line">
           Custom MCP server in your {BRAND.NAME} account.
         </p>
-        <button type="button" className="ade-app-inline-link" onClick={onOpenAllMcp}>
-          All MCP servers &amp; import
-        </button>
+        {!isWeb ? (
+          <button type="button" className="ade-app-inline-link" onClick={onOpenAllMcp}>
+            All MCP servers &amp; import
+          </button>
+        ) : null}
       </div>
 
+      {adding ? (
+        <McpAccountSetup key={server.connectionId ?? server.name} template={server} registry={registry} scopes={scopes}
+          onClose={() => setAdding(false)} onCreated={onOpenAccount} />
+      ) : null}
       {editingDialog ? (
         <McpServerDialog
-          editing={server}
+          editing={editingDialog}
           existingNames={registry.servers.map((entry) => entry.name)}
           heldSecretKeys={registry.check?.heldSecretKeys ?? null}
           scopes={scopes}
-          onClose={() => setEditingDialog(false)}
+          onClose={() => setEditingDialog(null)}
           onSave={async (nextServer, secrets) => {
-            const err = await registry.saveServer(nextServer, secrets, "edit");
+            const err = await registry.saveServer(nextServer, secrets, "edit", { original: editingDialog });
             if (err) return err;
             showToast({ tone: "success", title: `Saved ${nextServer.label || nextServer.name}`, message: "New chats pick this up automatically." });
-            setEditingDialog(false);
+            setEditingDialog(null);
             return null;
           }}
         />

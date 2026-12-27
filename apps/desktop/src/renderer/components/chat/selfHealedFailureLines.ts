@@ -13,7 +13,7 @@ import type { ChatTranscriptRenderEnvelope, ChatTranscriptRenderEvent } from "./
  * A queued turn that ran into the lost thread fails with the provider's own
  * text, and transcripts saved before this fold carry nothing else to go on.
  */
-const LOST_PROVIDER_THREAD_ERROR = /no conversation found with session id|could not resume the original codex thread/i;
+const LOST_PROVIDER_THREAD_ERROR = /no conversation found with session id|could not resume the original codex (?:chat|thread)/i;
 
 function turnIdOf(event: ChatTranscriptRenderEvent): string | null {
   const value = (event as { turnId?: unknown }).turnId;

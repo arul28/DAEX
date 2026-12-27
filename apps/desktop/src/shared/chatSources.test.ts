@@ -492,7 +492,39 @@ describe("deriveChatSources", () => {
     expect(deriveSettledQueueRecoveryIdsIncremental(events, emptySet).has("rec-1")).toBe(true);
   });
 
-  it("stitches same-messageId fragments across leaked Antigravity child rows without merging across completed parent tool splits", () => {
+  it("stitches same-messageId fragments across async updates and leaked child rows but respects parent tools", () => {
+    // A usage sample must not split an answer or make a later approval transparent.
+    const reply = { type: "text", turnId: "build", messageId: "answer" } as const;
+    const sample: AgentChatEvent = { type: "context_usage", turnId: "build", origin: "live", usage: {
+      categories: [], totalTokens: 100, maxTokens: 1000, percentage: 10,
+    } };
+    const buildRows = collapseChatTranscriptEvents([
+      envelope({ ...reply, text: "**Type" }, 1),
+      envelope(sample, 2),
+      envelope({ ...reply, text: "Script** passed." }, 3),
+      envelope(sample, 4),
+      envelope({ ...reply, text: "\n\nPlease ap" }, 5),
+      envelope({ type: "system_notice", turnId: "build", noticeKind: "info", message: "Background work complete" }, 6),
+      envelope({ ...reply, text: "prove" }, 7),
+      envelope(sample, 8),
+      envelope({ type: "approval_request", turnId: "build", itemId: "apr", kind: "command", description: "Run deploy" }, 9),
+      envelope({ ...reply, text: "All done." }, 10),
+      envelope({ type: "done", turnId: "build", status: "completed" }, 11),
+    ]);
+    expect(buildRows.flatMap(({ event }) => event.type === "text" ? [event.text] : []))
+      .toEqual(["**TypeScript** passed.\n\nPlease approve", "All done."]);
+
+    // A provider flush between the name and its closing Markdown must
+    // produce the same reply as a single delta.
+    const splitBold = collapseChatTranscriptEvents([
+      envelope({ ...reply, text: "**Type" }, 1),
+      envelope({ type: "system_notice", turnId: "build", noticeKind: "info", message: "Background work complete" }, 2),
+      envelope({ ...reply, text: "Script" }, 3),
+      envelope({ ...reply, text: "** passed." }, 4),
+    ]);
+    expect(splitBold.flatMap(({ event }) => event.type === "text" ? [event.text] : []))
+      .toEqual(["**TypeScript** passed."]);
+
     const childToolId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:call_42";
     const swarmRows = collapseChatTranscriptEvents([
       envelope({ type: "user_message", turnId: "t-swarm", text: "/swarm audit" }, 1),
@@ -549,5 +581,92 @@ describe("deriveChatSources", () => {
     ]);
     expect(codeSwarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text))
       .toEqual(["Use `obj.method()` next."]);
+  });
+});
+
+describe("collapseChatTranscriptEvents partial-window steers", () => {
+  it("hides orphan Codex unprocessed steer transitions in partial tail windows until their original accepted message loads", () => {
+    const earlierAccepted = envelope({
+      type: "user_message",
+      turnId: "turn-long",
+      steerId: "steer-early",
+      deliveryState: "accepted",
+      text: "whoops forgot to attach the ad, here it is",
+    }, 10);
+    const tailReply = envelope({
+      type: "text",
+      turnId: "turn-long",
+      messageId: "reply-tail",
+      text: "Finished analyzing all 24 cases.",
+    }, 500);
+    const tailUnprocessed = envelope({
+      type: "user_message",
+      turnId: "turn-long",
+      steerId: "steer-early",
+      deliveryState: "unprocessed",
+      text: "whoops forgot to attach the ad, here it is",
+    }, 501);
+    const tailDone = envelope({
+      type: "done",
+      turnId: "turn-long",
+      status: "completed",
+    }, 502);
+
+    // Partial tail window (`hasOlderHistory: true`): the earlier `accepted`
+    // bubble sits above the window, so the late `unprocessed` transition must
+    // not materialize a ghost bubble at the bottom of the thread.
+    const partialEvents = [tailReply, tailUnprocessed, tailDone];
+    const partialIncremental = collapseChatTranscriptEventsIncrementalWithContext(
+      partialEvents,
+      [],
+      [],
+      null,
+      { hasOlderHistory: true },
+    );
+    expect(partialIncremental.rows.some((row) => row.event.type === "user_message")).toBe(false);
+
+    // Flipping `hasOlderHistory` to false on the same events invalidates the
+    // incremental cache and restores the row.
+    const flippedIncremental = collapseChatTranscriptEventsIncrementalWithContext(
+      partialEvents,
+      partialEvents,
+      partialIncremental.rows,
+      partialIncremental.context,
+      { hasOlderHistory: false },
+    );
+    expect(flippedIncremental.rows.filter((row) => row.event.type === "user_message")).toHaveLength(1);
+
+    // A steer accepted INSIDE the current partial window still updates in place.
+    const inWindowAccepted = envelope({
+      type: "user_message",
+      turnId: "turn-long",
+      steerId: "steer-here",
+      deliveryState: "accepted",
+      text: "check this too",
+    }, 503);
+    const inWindowUnprocessed = envelope({
+      type: "user_message",
+      turnId: "turn-long",
+      steerId: "steer-here",
+      deliveryState: "unprocessed",
+      text: "check this too",
+    }, 504);
+    const inWindowRows = collapseChatTranscriptEvents(
+      [tailReply, inWindowAccepted, inWindowUnprocessed, tailDone],
+      { hasOlderHistory: true },
+    );
+    const inWindowUserRows = inWindowRows.filter((row) => row.event.type === "user_message");
+    expect(inWindowUserRows).toHaveLength(1);
+    expect((inWindowUserRows[0]!.event as Extract<AgentChatEvent, { type: "user_message" }>).deliveryState).toBe("unprocessed");
+
+    // Once older history loads (both `accepted` and `unprocessed` present), the
+    // bubble renders once at its true earlier position with `unprocessed` merged.
+    const fullRows = collapseChatTranscriptEvents([earlierAccepted, tailReply, tailUnprocessed, tailDone], { hasOlderHistory: false });
+    const fullUserIndex = fullRows.findIndex((row) => row.event.type === "user_message");
+    const fullReplyIndex = fullRows.findIndex((row) => row.event.type === "text");
+    expect(fullUserIndex).toBe(0);
+    expect(fullReplyIndex).toBeGreaterThan(fullUserIndex);
+    expect(fullRows.filter((row) => row.event.type === "user_message")).toHaveLength(1);
+    expect((fullRows[fullUserIndex]!.event as Extract<AgentChatEvent, { type: "user_message" }>).deliveryState).toBe("unprocessed");
   });
 });

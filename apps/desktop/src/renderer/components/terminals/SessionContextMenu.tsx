@@ -1558,7 +1558,7 @@ function SessionContextMenuPanel({
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-promote-lead"
-          title="Group spawned threads cleanly under this chat and track multi-agent work from one place."
+          title="Group spawned chats cleanly under this chat and track multi-agent work from one place."
           onClick={() => {
             onPromoteToLead(session, binding);
             onClose();
@@ -1584,7 +1584,7 @@ function SessionContextMenuPanel({
               role="menuitemcheckbox"
               aria-checked={leadBackgroundShown}
               data-testid="session-menu-lead-background"
-              title="Show everything in this thread: the Lead's steps and thoughts, and reports from its threads."
+              title="Show everything in this chat: the Lead's steps and thoughts, and reports from its chats."
               onClick={() => {
                 setLeadBackgroundActivityShown(session.id, !leadBackgroundShown);
                 onClose();
@@ -1614,7 +1614,7 @@ function SessionContextMenuPanel({
                 type="button"
                 className={MENU_ITEM_CLASS}
                 data-testid="session-menu-demote-lead"
-                title="Convert back to a regular Work chat and return its managed threads to Work"
+                title="Convert back to a regular Work chat and return its managed chats to Work"
                 onClick={() => {
                   onDemoteFromLead(session, binding);
                   onClose();

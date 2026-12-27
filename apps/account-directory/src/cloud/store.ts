@@ -26,6 +26,7 @@ import {
 import { CloudProviderError, isTransientProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { deletedAccountKey } from "./deletedAccount";
 import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
+import { LAUNCH_AGENT_STAGE } from "./launchComputerUse";
 import { machineCopiesGoneStatements } from "../accountProjects/store";
 import { usedStatement, wakeSeenStatements } from "./timerIdle";
 
@@ -1103,7 +1104,7 @@ export function moveQueuedMessagesStatement(
 /** A message still waiting on a computer that was deleted before it brought the chat back. */
 const COMPUTER_DELETED_MESSAGE_ERROR = "This computer was deleted before the message was sent. Send it again.";
 /** The same for one the computer had claimed: it may have reached the chat there (a chat a move brought, filed under its old address). */
-const COMPUTER_DELETED_CLAIMED_ERROR = "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there.";
+export const COMPUTER_DELETED_CLAIMED_ERROR = "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there.";
 
 /** A message the old computer took before a move paused it: it may have reached the chat there, so it is never sent again. */
 export const MOVE_CUT_MESSAGE_ERROR = "The move to the new computer started while this message was being sent. Check the chat, and send it again if it isn't there.";
@@ -1534,20 +1535,33 @@ export function deleteLogStatement(
 export const LAUNCH_COMPUTER_DELETED = "This launch's DAEX Cloud computer was deleted before it finished. Retry makes a new one.";
 /** The same ending as rows saved before the rename hold it; compare stored errors with both. */
 export const LEGACY_LAUNCH_COMPUTER_DELETED = "This launch's ADE Cloud computer was deleted before it finished. Retry makes a new one.";
+/** The note of a `cancelled` launch that ended with its computer, with nothing for a person to do: its agent had started, or the person deleted the lane. */
+export const LAUNCH_ENDED_WITH_COMPUTER = "This launch ended when its computer was deleted.";
+
+/** The person deleted the lane or its project. Not a move, a freed lane, a cleanup, or a computer that its provider lost. */
+export const deletedByPerson = (by: Pick<DeleteArgs, "reason"> | undefined): boolean => by?.reason === "user" || by?.reason === "project_delete";
 
 /**
  * A deleted computer's unfinished launch ends too, or the web and phone list it as running for good.
+ * A chat or lane launch is `cancelled`, which every app takes quietly, when its agent had started (a setup step still
+ * in the background fails nothing) or when the person deleted the lane, also one that had failed. Any other one failed.
+ * "Started" is the agent stage's own end: a stored session id comes before the first message goes out.
  * Not a Retry in flight ('retrying'): that launch is getting a new computer.
  */
-export function endLaunchOfComputerStatement(env: CloudDb, instanceId: string, now: number): D1PreparedStatement {
+export function endLaunchOfComputerStatement(env: CloudDb, instanceId: string, now: number, by?: DeleteArgs): D1PreparedStatement {
+  const quiet = `(coalesce(kind, '') not in ('machine', 'bot', 'runner') and (?1 = 1 or exists (
+    select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
+    where json_extract(value, '$.id') = '${LAUNCH_AGENT_STAGE}' and json_extract(value, '$.status') in ('done', 'warning'))))`;
   return env.DB.prepare(`
-    update cloud_launches set state = 'failed', error = ?, updated_at = ?
-    where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running')
-  `).bind(LAUNCH_COMPUTER_DELETED, now, instanceId);
+    update cloud_launches set state = iif(${quiet}, 'cancelled', 'failed'), error = iif(${quiet}, ?2, ?3),
+      approval_url = iif(${quiet}, null, approval_url), sign_in_json = iif(${quiet}, null, sign_in_json), updated_at = ?4
+    where instance_id = ?5 and (state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running')
+      or (state = 'failed' and ?1 = 1 and ${quiet}))
+  `).bind(deletedByPerson(by) ? 1 : 0, LAUNCH_ENDED_WITH_COMPUTER, LAUNCH_COMPUTER_DELETED, now, instanceId);
 }
 
 /** Settles an open stretch and marks the computer deleted, for after the provider's delete. */
-export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: number): D1PreparedStatement[] {
+export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: number, by?: DeleteArgs): D1PreparedStatement[] {
   // Guarded: two deletes of one computer charge its last stretch once. A free
   // window it held (an update's, a launch's sign-in wait) goes into `free_ms`,
   // so the daily reconcile doesn't charge it back.
@@ -1568,7 +1582,7 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
   statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
-  statements.push(endLaunchOfComputerStatement(env, computer.instance_id, now));
+  statements.push(endLaunchOfComputerStatement(env, computer.instance_id, now, by));
   return statements;
 }
 
@@ -1717,7 +1731,7 @@ export function closedComputerStatements(
         and t.instance_id not like 'pending:%' and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "t")} and json_extract(j.facts_json, '$.copyStartedAt') is null)
     `).bind(now, computer.user_id, computer.instance_id),
     ...handOverEditsStatements(env, computer)]),
-    ...markDeletedStatements(env, computer, now),
+    ...markDeletedStatements(env, computer, now, args),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
     // or not: it can be sent again now.

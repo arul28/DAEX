@@ -822,7 +822,7 @@ function TurnDiffSummaryFallback({
           Files changed
         </span>
         <span>This turn: {formatDiffCounts(turnFiles.length, turnAdditions, turnDeletions)}</span>
-        <span>Full thread: {formatDiffCounts(threadFiles.length, threadAdditions, threadDeletions)}</span>
+        <span>Full chat: {formatDiffCounts(threadFiles.length, threadAdditions, threadDeletions)}</span>
       </div>
     </div>
   );
@@ -1848,8 +1848,8 @@ function FoldedMessageRow({
           type="button"
           onClick={sender.open}
           className="ml-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg/35 transition-colors hover:bg-fg/[0.06] hover:text-fg/75 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg/25"
-          aria-label={`Open ${senderName}'s thread`}
-          title="Open thread"
+          aria-label={`Open ${senderName}'s chat`}
+          title="Open chat"
           data-testid="folded-message-open-thread"
         >
           <ArrowSquareOut size={11} weight="regular" aria-hidden />
@@ -3696,7 +3696,12 @@ function renderEvent(
                 return body.text ? <UserTypedText text={body.text} onOpenWorkspacePath={options?.onOpenWorkspacePath} /> : null;
               case "text":
                 return body.markdown ? (
-                  <MarkdownBlock markdown={body.text} tone="bubble" onOpenWorkspacePath={options?.onOpenWorkspacePath} />
+                  <MarkdownBlock
+                    markdown={body.text}
+                    tone="bubble"
+                    sceneScopeKey={envelope.sceneScopeKey ?? `user:${options?.sessionId ?? ""}:${envelope.key}`}
+                    onOpenWorkspacePath={options?.onOpenWorkspacePath}
+                  />
                 ) : (
                   <ChipText className="whitespace-pre-wrap break-words text-[length:var(--chat-font-size)] leading-[1.7] text-white" text={body.text} attachments={event.attachments} />
                 );
@@ -4245,7 +4250,7 @@ function renderEvent(
     return (
       <div className="inline-flex max-w-[var(--chat-content-width,52rem)] items-center gap-2 rounded-lg border border-amber-300/16 bg-amber-500/[0.055] px-2.5 py-1.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] text-amber-100/78">
         <Warning size={12} weight="duotone" className="shrink-0 text-amber-200/75" />
-        <span className="shrink-0 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-amber-200/55">Thread</span>
+        <span className="shrink-0 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-amber-200/55">Chat</span>
         <span className="min-w-0 truncate">Deleted upstream. Next message starts fresh.</span>
       </div>
     );
@@ -5108,7 +5113,7 @@ function renderEvent(
       >
         {isPlanApproval && bodyText.trim().length > 0 ? (
           <div className="mb-1 ml-6 mt-1 max-h-[320px] overflow-auto rounded-lg border border-fg/[0.06] bg-black/15 px-3 py-2 ade-chat-well">
-            <MarkdownBlock markdown={bodyText} onOpenWorkspacePath={options?.onOpenWorkspacePath} />
+            <MarkdownBlock markdown={bodyText} sceneScopeKey={`plan:${options?.sessionId ?? ""}:${event.itemId}`} onOpenWorkspacePath={options?.onOpenWorkspacePath} />
           </div>
         ) : null}
       </AgentCardReceipt>
@@ -7021,7 +7026,7 @@ type TranscriptCollapseCache = {
 // The event array is the immutable revision. Cap retained source bytes too:
 // one backfilled transcript alone can exceed the ordinary view-cache budget.
 const MAX_TRANSCRIPT_COLLAPSE_CACHE_ENTRIES = 16;
-const MAX_TRANSCRIPT_COLLAPSE_SOURCE_BYTES = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_COLLAPSE_SOURCE_BYTES = 32 * 1024 * 1024;
 const transcriptCollapseCacheBySessionId = new Map<string, TranscriptCollapseCache>();
 
 export function resetTranscriptCollapseCacheForTests(): void {
@@ -7029,7 +7034,7 @@ export function resetTranscriptCollapseCacheForTests(): void {
 }
 
 registerAccountOwnedCache("chat: collapsed transcripts", () => transcriptCollapseCacheBySessionId.clear());
-registerChatCacheCompactor(() => trimTranscriptCache(2 * 1024 * 1024));
+registerChatCacheCompactor(() => trimTranscriptCache(16 * 1024 * 1024));
 
 function trimTranscriptCache(limit: number): void {
   let bytes = 0;
@@ -8007,6 +8012,7 @@ function AgentChatMessageListMain({
       cached.events,
       cached.rows,
       cached.context,
+      { hasOlderHistory },
     );
     const nextCache: TranscriptCollapseCache = {
       events: transcript, rows: nextRows, context,
@@ -8015,7 +8021,7 @@ function AgentChatMessageListMain({
     collapseCacheState.cache = nextCache;
     writeTranscriptCollapseCache(resolvedTranscriptCollapseCacheKey, nextCache);
     return bubbles.length ? [...nextRows, ...collapseChatTranscriptEvents(bubbles)] : nextRows;
-  }, [collapseCacheState, events, resolvedTranscriptCollapseCacheKey]);
+  }, [collapseCacheState, events, hasOlderHistory, resolvedTranscriptCollapseCacheKey]);
   // Until the layout changes, the live heights are safe to share. After
   // a resize the reader still needs them for anchoring, but a reopened pane
   // must only receive rows actually measured under the new layout.
@@ -9401,6 +9407,46 @@ function AgentChatMessageListMain({
       }
     }
   }
+  // Decided on the unfolded row count or character volume, latched sticky per
+  // mounted session key: a fold closing (or opening) or transient edit must
+  // never flip the list between the plain and virtualized render paths, which
+  // would remount every row and drop its measured height.
+  const reachesVirtualizationThreshold = useMemo(() => {
+    if (presentedRows.length >= VIRTUALIZATION_THRESHOLD) return true;
+    let totalChars = 0;
+    for (let i = 0; i < presentedRows.length; i += 1) {
+      const ev = presentedRows[i].event;
+      if (ev.type === "text" || ev.type === "user_message" || ev.type === "reasoning") {
+        totalChars += ev.text.length;
+      } else if ("entries" in ev && Array.isArray(ev.entries)) {
+        totalChars += ev.entries.length * 160;
+      } else if ("items" in ev && Array.isArray(ev.items)) {
+        totalChars += ev.items.length * 160;
+      }
+      if (totalChars >= VIRTUALIZATION_CHAR_THRESHOLD) return true;
+    }
+    return false;
+  }, [presentedRows]);
+  const stickyVirtualizedRef = useRef<{ key: string | null; virtualized: boolean }>({
+    key: resolvedScrollMemoryKey ?? null,
+    virtualized: false,
+  });
+  const currentVirtualizeKey = resolvedScrollMemoryKey ?? null;
+  // Crossing the character budget remounts the rows even when every key
+  // stays the same. Anchor the old DOM before the new rows measure themselves.
+  const enteringVirtualization = reachesVirtualizationThreshold
+    && !stickyVirtualizedRef.current.virtualized
+    && stickyVirtualizedRef.current.key === currentVirtualizeKey;
+  if (stickyVirtualizedRef.current.key !== currentVirtualizeKey) {
+    stickyVirtualizedRef.current = {
+      key: currentVirtualizeKey,
+      virtualized: reachesVirtualizationThreshold,
+    };
+  } else if (reachesVirtualizationThreshold) {
+    stickyVirtualizedRef.current.virtualized = true;
+  }
+  const shouldVirtualize = stickyVirtualizedRef.current.virtualized;
+
   // Any other change to the drawn rows while the reader is scrolled up (an older
   // page prepended, a trim, a merge, a regroup) keeps the rows on screen where
   // they are. Read here, before the commit replaces the DOM; applied by the
@@ -9411,7 +9457,7 @@ function AgentChatMessageListMain({
   // narrows the column, every unmeasured row above the reader is estimated
   // taller, and the window drawn at the old scrollTop held rows from many turns
   // earlier.
-  if (groupedRowKeysRef.current !== groupedRowKeys || replacedEstimates) {
+  if (groupedRowKeysRef.current !== groupedRowKeys || replacedEstimates || enteringVirtualization) {
     const container = scrollRef.current;
     if (
       container
@@ -9441,18 +9487,21 @@ function AgentChatMessageListMain({
           const previousIndex = previousKeys.indexOf(row.key);
           const nextIndex = previousIndex >= 0 ? groupedRowKeys.indexOf(row.key) : -1;
           if (nextIndex < 0) continue;
-          const previousOffset = computeRowStartOffsets(
+          // Plain rows have never been measured. A reply may have grown far
+          // beyond its first estimate, so mount its row before restoring the
+          // reader's actual position inside it.
+          const modelTop = enteringVirtualization ? row.top : computeRowStartOffsets(
             previousIndex + 1,
             (index) => previousHeightForKey(previousKeys[index]),
             timelineRowGapPx,
-          )[previousIndex]!;
+          )[previousIndex]! - container.scrollTop;
           const nextOffset = computeRowStartOffsets(
             nextIndex + 1,
             (index) => heightForKey(groupedRowKeys[index]),
             timelineRowGapPx,
           )[nextIndex]!;
-          model = { key: row.key, modelTop: previousOffset - container.scrollTop };
-          windowScrollTop = Math.max(0, container.scrollTop + nextOffset - previousOffset);
+          model = { key: row.key, modelTop };
+          windowScrollTop = enteringVirtualization ? nextOffset : Math.max(0, nextOffset - modelTop);
           break;
         }
         pendingListAnchorRef.current = { rows: visible, model, windowScrollTop };
@@ -9950,40 +9999,6 @@ function AgentChatMessageListMain({
     olderHistoryError,
   ]);
 
-  // Decided on the unfolded row count or character volume, latched sticky per
-  // mounted session key: a fold closing (or opening) or transient edit must
-  // never flip the list between the plain and virtualized render paths, which
-  // would remount every row and drop its measured height.
-  const reachesVirtualizationThreshold = useMemo(() => {
-    if (presentedRows.length >= VIRTUALIZATION_THRESHOLD) return true;
-    let totalChars = 0;
-    for (let i = 0; i < presentedRows.length; i += 1) {
-      const ev = presentedRows[i].event;
-      if (ev.type === "text" || ev.type === "user_message" || ev.type === "reasoning") {
-        totalChars += ev.text.length;
-      } else if ("entries" in ev && Array.isArray(ev.entries)) {
-        totalChars += ev.entries.length * 160;
-      } else if ("items" in ev && Array.isArray(ev.items)) {
-        totalChars += ev.items.length * 160;
-      }
-      if (totalChars >= VIRTUALIZATION_CHAR_THRESHOLD) return true;
-    }
-    return false;
-  }, [presentedRows]);
-  const stickyVirtualizedRef = useRef<{ key: string | null; virtualized: boolean }>({
-    key: resolvedScrollMemoryKey ?? null,
-    virtualized: false,
-  });
-  const currentVirtualizeKey = resolvedScrollMemoryKey ?? null;
-  if (stickyVirtualizedRef.current.key !== currentVirtualizeKey) {
-    stickyVirtualizedRef.current = {
-      key: currentVirtualizeKey,
-      virtualized: reachesVirtualizationThreshold,
-    };
-  } else if (reachesVirtualizationThreshold) {
-    stickyVirtualizedRef.current.virtualized = true;
-  }
-  const shouldVirtualize = stickyVirtualizedRef.current.virtualized;
   // A chat opening at its end paints only the rows on screen. The rest of
   // the overscan mounts in the commit after that paint. Rows
   // above the view are parsed, drawn and measured for a scroll that has not
@@ -10712,7 +10727,7 @@ function AgentChatMessageListMain({
     }
     rebaseReaderAnchor(el);
     // `estimateWidthStep`: new estimates move the rows above the reader too.
-  }, [groupedRowKeys, estimateWidthStep, measuredRowStartOffsets, pinScrollToBottomNow, rebaseReaderAnchor, writeListScrollTop]);
+  }, [groupedRowKeys, estimateWidthStep, shouldVirtualize, measuredRowStartOffsets, pinScrollToBottomNow, rebaseReaderAnchor, writeListScrollTop]);
 
   // Apply a pending fold anchor: move scrollTop by exactly how far the anchor
   // row moved, so the fold change reads as happening below/inside the reader's

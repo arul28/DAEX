@@ -354,7 +354,7 @@ cross-project message or mutation routing.
 
 In a Claude chat, run another Claude model (Opus, Sonnet, Haiku) with the
 native `Agent` tool and its `model` override. It is a subagent in the same
-thread. Use a DAEX subagent chat for a model from another provider.
+chat. Use a DAEX subagent chat for a model from another provider.
 
 A raw background CLI (`codex exec` in a shell) is not tracked by DAEX. Prefer
 a DAEX subagent chat. If you must, close its stdin (`</dev/null`), capture the
@@ -611,6 +611,14 @@ user approves it in every permission mode. Never ask for a key in chat.
 - Never guess an address. For a server you do not know, say so and ask for its
   link, or offer to search for it. Raise the card only with a real URL or
   command.
+
+The first account starts on all projects and all computers including DAEX
+Cloud. The person can change access on the card. If the account is off here,
+respect that choice. To request a separate account when the person asks,
+use `daex mcp servers add sentry --another "Personal" --reason "…"` with
+the actual server and account label. They can choose which accounts this
+project uses in Settings › Your projects. If more than one tool has the same
+import name, let them choose the source in Settings › Integrations.
 
 When the user named the server, raise the card at once. When it was your own
 idea, ask in words first. A server the user adds reaches this chat only after

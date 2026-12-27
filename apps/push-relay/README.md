@@ -97,7 +97,9 @@ None of these routes returns a secret value.
 | DELETE | `/attention/account/machines/:machineKey` | Remove a machine from the account: purge and tombstone its items, drop its presence link, its seeded installs and its legacy registrations, and revoke it. The account directory calls it when the person removes a machine. |
 | POST | `/attention/account/machines/:machineKey/pairing` | Clear that revocation when the person pairs the machine again (directory provenance too). |
 | GET | `/attention/account/settings?since=<iso>&scope=<key>` | Read settings changed after a cursor. `scope` is `all` or `repo:<normalized-repo>`. |
+| GET | `/attention/account/settings?mcp=1` | Read only the MCP registry, project rules and off lists, including tombstones. The response advertises `conditionalMcpWrites: true` and supports the usual cursor. |
 | PUT | `/attention/account/settings` | Upsert a batch of settings. |
+| PUT | `/attention/account/settings/mcp` | Native clients only. Write the registry, a project rule or both in one statement. Supply `expected` revisions for the registry and all rows used in the decision, including the rows being written. An absent row has a null revision. A stale revision returns `409` and writes nothing. |
 | DELETE | `/attention/account/settings/:scope/:key[?writtenAt=&sentAt=]` | Remove one setting. Idempotent. |
 | GET | `/attention/account/vault?since=<iso>&scope=<key>` | Read vault items changed after a cursor, opened. |
 | GET | `/attention/account/vault/item?scope=&kind=&key=` | Read one item, opened. `item: null` when there is no row. For the account directory's binding; never a browser. |

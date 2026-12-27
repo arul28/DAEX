@@ -1378,7 +1378,7 @@ function SessionCardInner({
         </span>
       ),
       onActivate: openParentChat,
-      activateLabel: "Open parent thread",
+      activateLabel: "Open parent chat",
       testId: "session-hover-parent-thread",
     });
   }

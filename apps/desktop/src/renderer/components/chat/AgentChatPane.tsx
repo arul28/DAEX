@@ -847,6 +847,7 @@ import {
   publishRecentChatHistoryEvents,
   readChatHistoryWithRemoteOpenBundle,
   registerPendingChatHistoryRead,
+  savedChatHistoryConnectionMark,
 } from "./remoteChatOpenBundle";
 import {
   buildOptimisticChatLaunchSnapshot,
@@ -1846,9 +1847,30 @@ const MAX_SELECTED_CHAT_SESSION_EVENTS = 20_000;
 // Budgeting below the pane's own resident cap only guaranteed that real chats
 // were never cached at all (every switch paid a full transcript re-read).
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_PER_SESSION = MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES;
-const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 24 * 1024 * 1024;
-const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 12 * 1024 * 1024;
-const IDLE_VIEW_CACHE_RECLAIM_DELAY_MS = 20_000;
+const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 64 * 1024 * 1024;
+const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 32 * 1024 * 1024;
+const IDLE_VIEW_CACHE_RECLAIM_DELAY_MS = 60_000;
+
+/**
+ * Stable freshness token for a remote or resting DAEX Cloud chat. Live
+ * connections use their transport `connectedAt` stamp; sleeping saved-copy
+ * chats encode `(readMachineKey, lastSeq, updatedAt)` so switching away and
+ * back doesn't re-fetch an unchanged resting copy, while waking or a newer
+ * saved upload immediately changes the mark.
+ */
+function chatHistoryConnectionMark(
+  pin: OpenProjectBinding | null | undefined,
+  sessionId: string,
+): string {
+  if (pin?.kind !== "remote") return "";
+  const liveMark = remoteConnectionMarkNow(pin.targetId);
+  if (liveMark) return liveMark;
+  const saved = savedChatLocation(pin, sessionId, machineOnline);
+  if (!saved) return "";
+  const lastSeq = typeof saved.row.lastSeq === "number" ? saved.row.lastSeq : 0;
+  const updatedAt = typeof saved.row.updatedAt === "number" ? saved.row.updatedAt : 0;
+  return savedChatHistoryConnectionMark(saved.readMachineKey, lastSeq, updatedAt);
+}
 /**
  * The base wait before the active-turn loop re-reads a transcript when NOTHING
  * is arriving; quiet reads back off from it (caps below). The live
@@ -2361,15 +2383,15 @@ function getExecutionModeOptions(model: ModelDescriptor | null | undefined): Exe
       {
         value: "focused",
         label: "Focused",
-        summary: "Single thread",
-        helper: "Keep the turn in one thread unless the task clearly benefits from delegation.",
+        summary: "One agent",
+        helper: "Keep the turn with one agent unless the task clearly benefits from delegation.",
         accent: "#38BDF8",
       },
       {
         value: "parallel",
         label: "Parallel",
         summary: "Parallel delegates",
-        helper: "Tell Codex to split independent work into parallel delegates and reconcile the result in one thread.",
+        helper: "Tell Codex to split independent work into parallel delegates and reconcile the result in one chat.",
         accent: "#10B981",
       },
     ];
@@ -2379,7 +2401,7 @@ function getExecutionModeOptions(model: ModelDescriptor | null | undefined): Exe
       {
         value: "focused",
         label: "Focused",
-        summary: "Single thread",
+        summary: "One agent",
         helper: "Keep the turn in one Droid session unless the task clearly benefits from delegation.",
         accent: "#A1A1AA",
       },
@@ -12293,7 +12315,7 @@ function AgentChatPaneContent({
       ? options.pin ?? null
       : chatRuntimePinRef.current;
     const historyRouteKey = historyPin?.key ?? activeProjectBindingKeyRef.current;
-    const connectionMark = historyPin?.kind === "remote" ? remoteConnectionMarkNow(historyPin.targetId) : "";
+    const connectionMark = chatHistoryConnectionMark(historyPin, sessionId);
     const account = historyPin?.kind === "remote" ? accountReadStamp() : null;
     const stillCurrent = () => !account || isAccountReadCurrent(account);
     // Dedupe concurrent non-forced history reads (and deferred mount reconcile
@@ -14043,12 +14065,12 @@ function AgentChatPaneContent({
         || cachedMeta?.diskSource === "prefetch"
         || hasClippedLeadingAssistantMessage(heldForFreshCheck, { allowStreamingUnclosedTail: true });
       const remaining = () => remoteHistoryFreshMs(
-        pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
+        pin.key, readableSessionId, chatHistoryConnectionMark(pin, readableSessionId), eventsBySessionRef.current[readableSessionId] ?? [],
       );
       const freshMs = cacheNeedsImmediateReconcile ? 0 : remaining();
       if (freshMs > 0) {
         historyReadDueRef.current = false;
-        markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${remoteConnectionMarkNow(pin.targetId)}`);
+        markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${chatHistoryConnectionMark(pin, readableSessionId)}`);
         // A silent pump gap leaves the tail unchanged. If the chat stays
         // open until expiry and no newer read landed, reconcile it once.
         const timer = window.setTimeout(() => {
@@ -16554,7 +16576,7 @@ function AgentChatPaneContent({
       } catch (sendError) {
         if (!isTurnAlreadyActiveError(sendError)) throw sendError;
         rejectAuthRetry(sessionId);
-        return "A turn is already active in this thread. Wait for it to finish before retrying.";
+        return "A turn is already active in this chat. Wait for it to finish before retrying.";
       }
       if (!options?.afterSignIn) void refreshAvailableModels({ force: true }).catch(() => {});
       void refreshSessions().catch(() => {});
@@ -24452,7 +24474,7 @@ function AgentChatPaneContent({
   const handleListRetryProviderFailure = useCallback(
     async (failedTurnId: string | null) => {
       if (!selectedSessionId) return "This chat is no longer selected.";
-      if (turnActive) return "A turn is already active in this thread. Wait for it to finish before retrying.";
+      if (turnActive) return "A turn is already active in this chat. Wait for it to finish before retrying.";
       // Retry runs on the model the composer shows now. A pick after the
       // failure (Gemini refused, Grok chosen) is still deferred to the next
       // send, so it is written first, as a send would; a limited chat's
@@ -26987,7 +27009,7 @@ function AgentChatPaneContent({
       return "Forking into another or new lane replays the kept transcript onto a fresh chat in that lane's worktree. Oldest turns drop only if it exceeds the model's context.";
     }
     if (handoffForkReplaysTranscript) {
-      return `${handoffSourceProviderLabel} threads can't be resumed twice, so every model starts a new chat with the full transcript replayed. Oldest turns drop only if it exceeds the model's context.`;
+      return `${handoffSourceProviderLabel} chats can't be resumed twice, so every model starts a new chat with the full transcript replayed. Oldest turns drop only if it exceeds the model's context.`;
     }
     return `Same-family models use ${handoffSourceProviderLabel}'s native fork; any other model replays the full transcript. Oldest turns drop only if it exceeds the model's context.`;
   }, [handoffForkReplaysTranscript, handoffSourceProviderLabel, handoffTargetsDifferentLane]);
@@ -28708,7 +28730,7 @@ function AgentChatPaneContent({
   // the team board it came from, a subagent's or the board itself to this
   // chat, and a spawned chat to the chat that started it.
   const headerBack = ((): { label: string; title: string; onBack: (() => void) | null; reporting?: boolean } | null => {
-    const toMainThread = { label: "Back to main thread", title: "Back to this chat's main thread" };
+    const toMainThread = { label: "Back to main chat", title: "Back to the main chat" };
     if (subagentView?.teamMember && teamBoard.open) {
       return { label: "Back to team board", title: "Back to this chat's team board", onBack: () => setSubagentView(null) };
     }
@@ -28995,7 +29017,7 @@ function AgentChatPaneContent({
     ? continuityRecovery.supersededBySessionId
       ? "This chat continues in a new chat. Send from there."
       : isScoutContinuity
-        ? `This ${BRAND.BOT_NOUN} couldn't reconnect. Choose Try again or Start fresh thread in the card above.`
+        ? `This ${BRAND.BOT_NOUN} couldn't reconnect. Choose Try again or Start fresh chat in the card above.`
         : "This chat couldn't reconnect. Choose Try again or Start a new chat in the card above."
     : null;
   const continuityRecoveryChip = ctoRecoversOnSend ? (

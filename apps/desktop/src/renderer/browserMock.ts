@@ -6527,12 +6527,12 @@ let MOCK_DELETED_CHATS: Array<{
   // These two went with the deleted "Thread Sharing Links" lane.
   {
     id: "deleted-chat-tsl-links",
-    title: "Share a thread as a link",
+    title: "Share a chat as a link",
     provider: "claude",
     sourceProvider: "claude",
     modelId: DEFAULT_BROWSER_MOCK_CLAUDE_MODEL,
     laneId: "lane-tsl",
-    laneName: "Thread Sharing Links",
+    laneName: "Chat Sharing Links",
     laneColor: "#a78bfa",
     laneExists: false,
     createdAt: mockDeletedChatHoursAgo(6),
@@ -6547,7 +6547,7 @@ let MOCK_DELETED_CHATS: Array<{
     sourceProvider: "codex",
     modelId: DEFAULT_BROWSER_MOCK_CODEX_MODEL,
     laneId: "lane-tsl",
-    laneName: "Thread Sharing Links",
+    laneName: "Chat Sharing Links",
     laneColor: "#a78bfa",
     laneExists: false,
     createdAt: mockDeletedChatHoursAgo(5),
@@ -9367,8 +9367,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       const signedIn = new Map<string, string>(
         showcase ? [["HIGGSFIELD", new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString()]] : [],
       );
-      const secretKey = (ref: { server: string; field: string; name: string }) =>
-        mcpSecretVaultKey(ref.server, ref.field === "header" ? "header" : "env", ref.name);
+      const owners = new Map<string, { name: string; connectionId?: string }>();
+      const secretKey = (ref: { server: string; connectionId?: string; field: string; name: string }) => {
+        const owner = { name: ref.server, connectionId: ref.connectionId };
+        owners.set(ref.server, owner);
+        return mcpSecretVaultKey(owner, ref.field === "header" ? "header" : "env", ref.name);
+      };
       const found = showcase
         ? [
             { name: "context7", transport: "stdio" as const, command: "npx", args: ["-y", "@upstash/context7-mcp@latest"], envNames: [], headerNames: [], providers: ["claude" as const, "antigravity" as const] },
@@ -9440,8 +9444,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               if (showcase && name === "ProductHunt" && !signedIn.has(name)) {
                 return { server: name, state: "connected" as const, transport: "http" as const, toolCount: 34, signInOffered: true, toolsNeedingSignIn: 25, turnedAway: false, checkedAt: new Date().toISOString() };
               }
+              const headerPrefix = `${mcpSecretVaultKeyPrefix(owners.get(name) ?? name)}header/`;
               return signedIn.has(name) || [...held].some((key) =>
-                key.startsWith(`${mcpSecretVaultKeyPrefix(name)}header/`) && isMcpAuthHeaderName(key.slice(`${mcpSecretVaultKeyPrefix(name)}header/`.length)))
+                key.startsWith(headerPrefix) && isMcpAuthHeaderName(key.slice(headerPrefix.length)))
                 ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: name === "InternalDocs" ? 18 : 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
                 : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() };
             }),
@@ -9466,13 +9471,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           return { ok: true as const, value: null };
         },
         syncWhere: async () => ({ ok: true as const, value: null }),
-        pruneSecrets: async (args: { server: string; keep: { envNames: string[]; headerNames: string[] } | null }) => {
+        pruneSecrets: async (args: { server: string; connectionId?: string; keep: { envNames: string[]; headerNames: string[] } | null }) => {
           const keep = new Set([
-            ...(args.keep?.envNames ?? []).map((name) => secretKey({ server: args.server, field: "env", name })),
-            ...(args.keep?.headerNames ?? []).map((name) => secretKey({ server: args.server, field: "header", name })),
+            ...(args.keep?.envNames ?? []).map((name) => secretKey({ server: args.server, connectionId: args.connectionId, field: "env", name })),
+            ...(args.keep?.headerNames ?? []).map((name) => secretKey({ server: args.server, connectionId: args.connectionId, field: "header", name })),
           ]);
           for (const key of [...held]) {
-            if (key.startsWith(mcpSecretVaultKeyPrefix(args.server)) && !keep.has(key)) held.delete(key);
+            if (key.startsWith(mcpSecretVaultKeyPrefix({ name: args.server, connectionId: args.connectionId })) && !keep.has(key)) held.delete(key);
           }
           return { ok: true as const, value: null };
         },
@@ -11060,16 +11065,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           : [
               {
                 id: "auto-session-review",
-                name: "PR follow-up thread",
+                name: "PR follow-up chat",
                 description:
-                  "When a pull request changes, send a focused follow-up prompt to an automation-owned chat thread.",
+                  "When a pull request changes, send a focused follow-up prompt to an automation-owned chat.",
                 enabled: true,
                 mode: "review",
                 triggers: [{ type: "git.pr_updated", branch: "main" }],
                 trigger: { type: "git.pr_updated", branch: "main" },
                 execution: {
                   kind: "agent-session",
-                  session: { title: "PR follow-up thread" },
+                  session: { title: "PR follow-up chat" },
                 },
                 executor: { mode: "automation-bot" },
                 modelConfig: {
@@ -11278,7 +11283,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           provider: "claude",
           model: "Claude Sonnet 5",
           modelId: "anthropic/claude-sonnet-5",
-          title: "PR follow-up thread",
+          title: "PR follow-up chat",
           surface: "automation",
           automationId: "auto-session-review",
           automationRunId: "run-1",
@@ -11288,7 +11293,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           lastActivityAt: now,
           lastOutputPreview:
             "Summarized the latest PR update and suggested next review points.",
-          summary: "Automation-owned chat thread for PR follow-up work.",
+          summary: "Automation-owned chat for PR follow-up work.",
         },
         actions: [],
         ingressEvent: {
@@ -11460,7 +11465,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       listDeleted: async () => {
         const iso = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
         return [
-          { id: "1794120000000-lane-tsl", laneId: "lane-tsl", laneName: "Thread Sharing Links", branchName: "ade/thread-sharing-links", commit: "c0ffee1", baseCommit: "decade1", uncommitted: true, kind: "deleted" as const, deletedAt: iso(0.01), expiresAt: iso(-29.99) },
+          { id: "1794120000000-lane-tsl", laneId: "lane-tsl", laneName: "Chat Sharing Links", branchName: "ade/thread-sharing-links", commit: "c0ffee1", baseCommit: "decade1", uncommitted: true, kind: "deleted" as const, deletedAt: iso(0.01), expiresAt: iso(-29.99) },
           { id: "1794000000000-lane-docs", laneId: "lane-docs", laneName: "docs refresh", branchName: "ade/docs-refresh-91aa", commit: "c0ffee2", baseCommit: "decade2", uncommitted: true, kind: "freed" as const, deletedAt: iso(9), expiresAt: iso(-21) },
         ];
       },
