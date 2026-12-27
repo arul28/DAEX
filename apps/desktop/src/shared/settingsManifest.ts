@@ -2350,7 +2350,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "stats",
     anchor: "ade-usage",
     scope: "account",
-    web: "machine",
+    // The web reads every computer's usage through the account.
+    web: "account",
     group: "Usage",
   },
   // ── ADE MCP: the account's one MCP server ────────────────────────────

@@ -56,6 +56,8 @@ export function isSettingAvailable(entry: SettingEntry): boolean {
   // These choices save in the browser, but the page is about a computer's
   // simulators: with no computer it could only show errors.
   if (entry.tab === "simulators" && !hasWebMachineBinding()) return false;
+  // The spend cap is one repository's: with no project open there is none to cap.
+  if (entry.id === "agents.budget" && !hasWebMachineBinding()) return false;
   // A machine-scoped setting writes to the machine the active project tab is
   // bound to. With no tab open there is no such machine, so the control would
   // be a write with nowhere to land — the same reason `hidden` exists.

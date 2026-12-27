@@ -611,7 +611,7 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   // whichever machine the project tab is bound to.
   passwords: [{ entryIds: "tab", render: () => <SettingsColumn wide><PasswordsSection /></SettingsColumn>, machine: "local", title: "Passwords & Secrets" }],
   stats: [
-    { entryIds: ["stats.usage"], render: () => <AdeUsageSection />, title: "Usage" },
+    { entryIds: ["stats.usage"], noWebScope: true, render: () => <AdeUsageSection />, title: "Usage" },
     // The spend cap follows the account per repository (every computer, the
     // web and the phone); a folder with no GitHub repository keeps its
     // computer's cap.

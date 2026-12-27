@@ -24,7 +24,7 @@ export function UsageFirstTime({ account }: { account: CloudAccountState | null 
     <SettingsLead
       fact={hasCredits ? `You have ${words.num(credits.leftMilli)} ${words.noun} to use` : "Nothing used yet"}
       sub={hasCredits
-        ? `${cloudSmallHoursSentence(cloudCatalogOf(account), words)} Credits are for bigger computers. Your usage shows here after your first task.`
+        ? `${cloudSmallHoursSentence(cloudCatalogOf(account), words)} Bigger computers use credits.`
         : "Your usage shows here after your first task."}
       action={<button type="button" className="ade-modern-btn" data-tone="primary" onClick={goHome}>Start your first task</button>}
     />
