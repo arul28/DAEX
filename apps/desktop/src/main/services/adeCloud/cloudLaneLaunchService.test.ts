@@ -220,6 +220,21 @@ describe("a message that still waited when the app closed, on a computer that ke
     }
     expect(seen).toEqual(sent);
   });
+
+  it.each([
+    ["a first send goes to the chat", [], ["a"], []],
+    ["one that went out before with no answer does not", ["a"], [], [["a", LAUNCH_MESSAGE_UNSURE_SENTENCE]]],
+  ])("the launch expires there just before the send: %s", async (_label, tried, sent, left) => {
+    let reads = 0;
+    const setup = withMessages("a");
+    const { service, callChatAction } = handedOffLaunch(async () => (++reads === 1 ? { ...HANDED_OFF_RECORD.snapshot, phase: "completed", agentStarted: true } : null), {
+      ...setup, record: { ...setup.record, triedMessageIds: tried }, creator: done(),
+      answers: { queueLaunchMessage: async () => { throw new Error(`Launch not found: ${LAUNCH_ID}`); }, sendMessage: async () => ({ ok: true }), getChatEventHistory: async () => ({ events: [] }) },
+    });
+    await vi.waitFor(() => expect(sentTo(callChatAction, "queueLaunchMessage")).toEqual(["a"]));
+    await vi.waitFor(async () => expect(await queued(service)).toEqual(left));
+    expect(sentTo(callChatAction, "sendMessage")).toEqual(sent);
+  });
 });
 
 describe("a cloud lane launch that this app saved as failed", () => {

@@ -786,7 +786,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
           publish(record);
           return;
         }
-        if (record.triedMessageIds?.includes(next.id)) {
+        const wentBefore = record.triedMessageIds?.includes(next.id) === true;
+        if (wentBefore) {
           const there = await chatHasMessage(record, next.id);
           if (!isCurrent(record, attempt)) return;
           if (there) {
@@ -817,8 +818,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
           publish(record);
         } catch (error) {
           const dropped = !record.droppedByBrain && isLaunchNotFound(error);
-          // The computer said that it did not take it, so it can go again.
-          if (dropped || error instanceof MessageNotTaken) record.triedMessageIds = record.triedMessageIds?.filter((id) => id !== next.id);
+          // The computer said that it did not take it, so it can go again. That says nothing about an earlier time with no answer.
+          if (!wentBefore && (dropped || error instanceof MessageNotTaken)) record.triedMessageIds = record.triedMessageIds?.filter((id) => id !== next.id);
           if (!isCurrent(record, attempt)) return;
           if (dropped) {
             await brainDropped(record);
