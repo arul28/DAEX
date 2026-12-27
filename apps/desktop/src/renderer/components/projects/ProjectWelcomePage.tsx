@@ -987,14 +987,14 @@ export function ProjectWelcomePage() {
   const freeGithubGateRaw = (cloudAccount as { freeGithubGate?: "on" | "open" } | null)?.freeGithubGate;
   const freeGithubGateMode = freeGithubGateRaw === "open" || freeGithubGateRaw === "on" ? freeGithubGateRaw : "unknown";
   // Half of new accounts see the sample prompts. No account read yet: neither group.
-  const samplePromptGroup = firstPrompt && destinationsHydrated && accountStatus.userId
+  const samplePromptGroup = homeMode === "chat" && emptyHome && destinationsHydrated && !accountStatusLoading && accountStatus.userId
     ? samplePromptsShownFor(accountStatus.userId) ? "shown" as const : "hidden" as const
     : null;
   const landingSeenReportedRef = useRef<string | null>(null);
   useEffect(() => {
     if (homeMode !== "chat" || !homeHydrated) return;
     // An empty Home waits for the account, so its one event carries the sample group.
-    if (firstPrompt && !destinationsHydrated) return;
+    if (emptyHome && (!destinationsHydrated || accountStatusLoading)) return;
     const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}:${samplePromptGroup ?? ""}`;
     if (landingSeenReportedRef.current === key) return;
     landingSeenReportedRef.current = key;
@@ -1004,7 +1004,7 @@ export function ProjectWelcomePage() {
       freeGithubGateMode,
       samplePromptGroup,
     });
-  }, [destinationsHydrated, firstPrompt, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup]);
+  }, [accountStatusLoading, destinationsHydrated, emptyHome, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup]);
 
   const clearComposerAfterWorktreeSend = useCallback(() => {
     setComposerDraft("");
@@ -1427,7 +1427,7 @@ export function ProjectWelcomePage() {
                 />
               </Suspense>
 
-              {samplePromptGroup === "shown" ? <SamplePrompts disabled={composerSubmitting || composerSendRequested} /> : null}
+              {firstPrompt && samplePromptGroup === "shown" ? <SamplePrompts disabled={composerSubmitting || composerSendRequested} /> : null}
 
               <div
                 className="ade-home-chat-widgets"

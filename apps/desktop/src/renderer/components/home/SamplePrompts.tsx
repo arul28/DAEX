@@ -46,15 +46,33 @@ export function samplePromptsShownFor(userId: string): boolean {
 /** Puts a sample in the prompt box, under anything the person typed themselves, ready to edit or send. */
 function fillPromptBox(sample: Sample): void {
   const { draft, setDraft } = useHomeComposerDraftStore.getState();
-  const own = SAMPLES.some((entry) => entry.prompt === draft) ? "" : draft.trim();
+  const trimmed = draft.trim();
+  let own = trimmed;
+  for (const entry of SAMPLES) {
+    if (trimmed === entry.prompt) {
+      own = "";
+      break;
+    }
+    const suffix = `\n\n${entry.prompt}`;
+    if (trimmed.endsWith(suffix)) {
+      own = trimmed.slice(0, -suffix.length).trim();
+      break;
+    }
+  }
   setDraft(own ? `${own}\n\n${sample.prompt}` : sample.prompt);
   captureHomeSamplePrompt(sample.id);
   requestAnimationFrame(() => {
-    const box = document.querySelector<HTMLElement>(".ade-home-composer [data-chat-composer-text]");
+    const box = document.querySelector<HTMLElement>(".ade-home-composer [data-chat-composer-text], .ade-home-first-draft");
     box?.focus();
     // The caret goes after the sample, where the person adds their own words.
-    if (box instanceof HTMLTextAreaElement) box.setSelectionRange(box.value.length, box.value.length);
-    else if (box) window.getSelection()?.selectAllChildren(box), window.getSelection()?.collapseToEnd();
+    if (box instanceof HTMLTextAreaElement) {
+      box.setSelectionRange(box.value.length, box.value.length);
+      box.scrollTop = box.scrollHeight;
+    } else if (box) {
+      const selection = window.getSelection();
+      selection?.selectAllChildren(box);
+      selection?.collapseToEnd();
+    }
   });
 }
 
