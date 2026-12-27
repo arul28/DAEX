@@ -625,7 +625,8 @@ stepped transforms only and stop while the window is behind others.
   itself. A page whose feature depends on the account (`available`) is unknown
   until the account answers, which is not the same as not there: it is not
   shown, and a window that opens meanwhile holds its chance for the next
-  version (`heldStore`), never for a second window in this one. An answer
+  version (`heldStore`), never for a second window in this one. It stays held
+  while another account that lacks the feature uses this computer or phone. An answer
   belongs to one account and goes with it. Only a showing with
   pages spends the unasked budget, when it opens; the release notes alone do
   not. While it waits for a quiet moment it holds the budget in memory

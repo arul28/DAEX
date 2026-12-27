@@ -363,12 +363,18 @@ enum WhatsNewSeen {
   /// A window opened: every page this version has got its chance, but for one
   /// not known yet to be there for this account, now or when the window's pages
   /// were picked (`undecidedAtPick`): an answer between the two is in neither.
+  /// A held page stays held until a window could show it: another account here
+  /// that does not have it does not use up its chance.
   @MainActor static func markOpened(undecidedAtPick: [String] = [], _ defaults: UserDefaults = .standard) {
     let heldBefore = held(defaults), seen = defaults.stringArray(forKey: seenKey) ?? []
-    let undecided = WhatsNewPage.all.filter { page in
-      (page.isOffered == nil || undecidedAtPick.contains(page.id)) && !seen.contains(page.id) && (hasChance(page.id, defaults) || heldBefore.contains(page.id))
+    let stillHeld = WhatsNewPage.all.filter { page in
+      guard !seen.contains(page.id) else { return false }
+      let hadChance = hasChance(page.id, defaults)
+      let undecided = page.isOffered == nil || undecidedAtPick.contains(page.id)
+      if heldBefore.contains(page.id) { return undecided || !hadChance || page.isOffered != true }
+      return hadChance && undecided
     }
-    defaults.set(undecided.map(\.id), forKey: heldKey)
+    defaults.set(stillHeld.map(\.id), forKey: heldKey)
     defaults.set(runningVersion, forKey: heldVersionKey)
     defaults.set(WhatsNewPage.all.map(\.id), forKey: offeredKey)
   }

@@ -403,16 +403,23 @@ export function markAnnouncementSeen(page: AnnouncementPageDef, now = Date.now()
 /**
  * Called when a window opens: every page that has arrived so far had its
  * chance, but for one not known yet to be there for this account, which is
- * held for the next update. One that opened by itself with pages also spends
+ * held for the next update. A held page stays held until a window could show
+ * it: another account here that does not have it, or is newer than it, does
+ * not use up its chance. One that opened by itself with pages also spends
  * the day's unasked budget.
  */
 export function markShowing({ unasked }: { unasked: boolean }, now = Date.now()): void {
   const held = heldStore.get().ids;
-  const undecided = pagesWithChance(
-    seenStore.get(), now, accountCreatedAt, readFirstAvailableAnnouncements(), announcementsLastShownStore.get(), held,
-  ).filter((page) => availableHere(page) === null);
-  if (held.length > 0 || undecided.length > 0) {
-    heldStore.set({ version: announcementsRunningVersion(), ids: undecided.map((page) => page.id) });
+  const withChance = (createdAt: number | null, heldIds: readonly string[]) => pagesWithChance(
+    seenStore.get(), now, createdAt, readFirstAvailableAnnouncements(), announcementsLastShownStore.get(), heldIds,
+  );
+  const inThisWindow = withChance(accountCreatedAt, heldFromEarlierVersion());
+  const stillHeld = withChance(null, held).filter((page) => {
+    if (!held.includes(page.id)) return inThisWindow.includes(page) && availableHere(page) === null;
+    return !(inThisWindow.includes(page) && availableHere(page) === true);
+  });
+  if (held.length > 0 || stillHeld.length > 0) {
+    heldStore.set({ version: announcementsRunningVersion(), ids: stillHeld.map((page) => page.id) });
   }
   announcementsLastShownStore.set(now);
   if (unasked) markUnaskedShown(now);
