@@ -933,14 +933,19 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         throw new Error(CLOUD_BACKUP_SAVE_STOPPED_SENTENCE);
       }
       // Which lane it is, for a delete that finds nothing else saved of it. The project's main folder is none.
-      const branch = await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 15_000, env: READ_ENV });
-      const branchRef = branch.exitCode === 0 && branch.stdout.startsWith("refs/heads/") ? withoutLineEnd(branch.stdout).slice("refs/heads/".length) : null;
+      const branch = lane.isProjectFolder ? null : await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 15_000, env: READ_ENV });
+      const branchRef = branch?.exitCode === 0 && !branch.timedOut && !branch.stdoutTruncated && branch.stdout.startsWith("refs/heads/")
+        ? withoutLineEnd(branch.stdout).slice("refs/heads/".length) : null;
       const ignoredOf = lane.isProjectFolder ? undefined : { laneId: lane.laneId, laneName: lane.laneName, branchRef };
       const pack = await packIgnoredFiles(lane.isProjectFolder ? await git(lane.worktreePath, ["rev-parse", "--show-toplevel"]) : lane.worktreePath, [lane.projectKey, ignoredOf]);
       const stored = await ownOf(laneId);
       if (!pack) {
         if (stored || restoredHere.has(laneId)) await drop(laneId);
         return;
+      }
+      // Without a branch the restore would refuse these files. Keep the computer and any earlier copy.
+      if (ignoredOf && !ignoredOf.branchRef) {
+        throw new LaneBackupRefused(`Switch this lane to its branch to save the files Git ignores. ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`, "failed");
       }
       report.fingerprint = pack.fingerprint;
       if (stored?.fingerprint === pack.fingerprint) {
@@ -1393,9 +1398,9 @@ async function readPartsPatiently(api: CloudApiClient, backup: CloudLaneBackup):
  * The files that git ignored in the lane, and in the main folder of its old
  * computer, put back. The main folder's go to the main folder of a cloud
  * computer; on the person's own machine that folder is theirs, so they go to
- * the lane, where the lane's own file wins. An entry with a file that couldn't
- * go back stays stored, and counts in the answer. There both entries stay while
- * one file of either isn't back: the file in the way can be the other one's.
+ * the lane, where the lane's own file wins. Local moves leave both copies
+ * for /moved, after all chats arrive. Only the server knows whether another
+ * lane still needs the main folder's files.
  */
 async function restoreIgnoredOf(
   args: Parameters<typeof restoreUnownedBranches>[0],
@@ -1414,7 +1419,7 @@ async function restoreIgnoredOf(
     const ofMain = held.find((entry) => entry.laneId === mainId);
     const uncertain = { files: 0, failed: true };
     // A main-folder copy has no lane owner. A path-only key can't identify a project on another computer.
-    if (held.some((entry) => !entry.ignoredOf && (!expectedProject || !entry.projectKey
+    if (held.some((entry) => !entry.ignoredOf && (!expectedProject || (!ofMain && !entry.projectKey)
       || (entry.projectKey === expectedProject && entry.laneId !== mainId)))) return uncertain;
     if (!ofLane && !ofMain) return result;
 
@@ -1439,8 +1444,6 @@ async function restoreIgnoredOf(
       if (left > 0 || !args.instanceId) continue;
       await api.markLaneBackupRestored(backup.machineKey, backup.laneId, args.instanceId, backup.fingerprint);
     }
-    // By its own name: the server lets go of a copy of ignored files only for an app that says it has that very one.
-    if (!args.instanceId && result.files === 0) for (const backup of [ofLane, ofMain]) if (backup) await api.forgetLaneBackup(backup.machineKey, backup.laneId);
   } catch (error) {
     logger.warn("cloud.ignored_files_restore_failed", { laneId, error: errorText(error).slice(0, 200) });
     result.failed = true;
@@ -1478,13 +1481,11 @@ export async function restoreUnownedBranches(args: {
   try {
     // A lane with nothing off GitHub has no backup that names its old computer; this computer's own record does when the
     // lane was kept without one, and its saved chats and CLIs do, each once no computer has that key.
-    const [laneCopies, stagedCopies, ignoredCopies, history] = await Promise.all([
+    const stagedId = stagedVersionId(laneId);
+    const projectKey = normalizeGitRemoteIdentity(readGitOriginUrl(cwd));
+    const [laneCopies, stagedCopies, history] = await Promise.all([
       api.laneBackups(laneId),
-      api.laneBackups(stagedVersionId(laneId)),
-      api.laneBackups(ignoredCopyId(laneId), null, true).catch(() => {
-        result.failed = true;
-        return [];
-      }),
+      api.laneBackups(stagedId),
       Promise.all([api.savedChats({ laneId, notMachineKey: args.machineKey, limit: 100 }), api.savedSessions({ laneId, notMachineKey: args.machineKey }), api.listComputers()]).then(([chats, clis, computers]) => {
         const live = new Set(computers.map((computer) => computer.metadata[CLOUD_MACHINE_KEY_METADATA]?.trim().toLowerCase()));
         const destinations = computers.filter((computer) => computer.id === args.instanceId);
@@ -1506,7 +1507,7 @@ export async function restoreUnownedBranches(args: {
     const metadata = history?.keptOn;
     const sourceKey = args.instanceId ? metadata?.[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] : args.formerMachineKey;
     const destinationKey = metadata?.[CLOUD_MACHINE_KEY_METADATA];
-    if (!result.failed && sourceKey && history && !history.live.has(sourceKey.toLowerCase()) && sourceKey.toLowerCase() !== args.machineKey.toLowerCase()
+    if (sourceKey && history && !history.live.has(sourceKey.toLowerCase()) && sourceKey.toLowerCase() !== args.machineKey.toLowerCase()
       && (!destinationKey || destinationKey.toLowerCase() === args.machineKey.toLowerCase())) {
       const ignored = await restoreIgnoredOf(args, {
         key: sourceKey,
@@ -1515,21 +1516,28 @@ export async function restoreUnownedBranches(args: {
       });
       result.files += ignored.files;
       result.failed ||= ignored.failed;
-    } else if (sourceKey || ignoredCopies.some((copy) => copy.laneId === ignoredCopyId(laneId) && copy.machineKey !== args.machineKey)) {
+    } else if (sourceKey) {
       result.failed = true;
-    } else if (!args.instanceId && !result.failed) {
-      // A local move must not forget the kept record when only a main-folder copy can be found.
-      const mainId = mainFolderIgnoredCopyId(normalizeGitRemoteIdentity(readGitOriginUrl(cwd)), cwd);
-      result.failed = await api.laneBackups(mainId, null, true)
-        .then((copies) => copies.some((copy) => copy.laneId === mainId && copy.machineKey !== args.machineKey), () => true);
+    } else if (history) {
+      // With no former key, warn about possible work left behind, never take it. Live machines keep their own copies.
+      const leftBehind = async (id: string): Promise<boolean> => {
+        const copies = await api.laneBackups(id, null, true).catch(() => null);
+        return !copies || copies.some((copy) => copy.laneId === id && copy.machineKey !== args.machineKey
+          && !history.live.has(copy.machineKey.toLowerCase()));
+      };
+      result.failed = await leftBehind(ignoredCopyId(laneId))
+        || (!args.instanceId && await leftBehind(mainFolderIgnoredCopyId(projectKey, cwd)));
     }
-    const former = [...laneCopies, ...stagedCopies, ...ignoredCopies].filter((entry) => [laneId, stagedVersionId(laneId), ignoredCopyId(laneId)].includes(entry.laneId) && entry.machineKey !== args.machineKey).sort((a, b) => b.savedAt - a.savedAt)[0];
+    // Only Git copies can identify an earlier Git source. Its project never substitutes for the checkout's.
+    const former = [...laneCopies, ...stagedCopies]
+      .filter((entry) => (entry.laneId === laneId || entry.laneId === stagedId)
+        && entry.machineKey !== args.machineKey && (!entry.projectKey || entry.projectKey === projectKey))
+      .sort((a, b) => b.savedAt - a.savedAt)[0];
     const oldKeys = new Set([
       args.formerMachineKey,
       former?.machineKey,
       ...(history?.keys ?? []),
     ].filter((key): key is string => Boolean(key) && key !== args.machineKey));
-    const projectKeys = new Set([normalizeGitRemoteIdentity(readGitOriginUrl(cwd)) || null, former?.projectKey ?? null].filter(Boolean));
     for (const oldKey of oldKeys) {
       // The lane's own staged version is known by its id, also when its save couldn't read the project's address. That
       // of another lane waits for that lane: a computer that took it would let go of the copy the lane still needs.
@@ -1537,7 +1545,9 @@ export async function restoreUnownedBranches(args: {
       const isStash = (entry: CloudLaneBackup): boolean => entry.laneId.startsWith(STASH_ID_PREFIX);
       // Its own, and those of an older computer that it brought back and never saved again itself.
       const copies = (await api.laneBackups(null, oldKey)).filter((entry) => (entry.machineKey === oldKey || entry.restoredByMachineKey === oldKey)
-        && (entry.laneId === stagedVersionId(laneId) || (entry.laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) && projectKeys.has(entry.projectKey))))
+        && (entry.laneId === stagedId
+          ? !entry.projectKey || entry.projectKey === projectKey
+          : entry.laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) && !!projectKey && entry.projectKey === projectKey))
         // Kept commits last: the branch that has them may be back by then. Stashes in their old order.
         .sort((a, b) => Number(isKept(a)) - Number(isKept(b)) || Number(isStash(a)) - Number(isStash(b)) || (isStash(a) ? a.savedAt - b.savedAt : 0));
       const settle = async (backup: CloudLaneBackup): Promise<void> => {
@@ -1555,7 +1565,7 @@ export async function restoreUnownedBranches(args: {
             await settle(backup);
             continue;
           }
-          const isPerson = !isKept(backup) && backup.laneId !== stagedVersionId(laneId);
+          const isPerson = !isKept(backup) && backup.laneId !== stagedId;
           let branch: string | null = null;
           let isHere = isKept(backup) && await isOnLocalBranch(cwd, backup.headSha);
           // A name DAEX gave, or one it couldn't read, gets a number while a branch with other commits has it. A person's own branch keeps its name or stays stored.
