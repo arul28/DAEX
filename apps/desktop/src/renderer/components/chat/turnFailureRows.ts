@@ -33,7 +33,8 @@ function recoveryKind(event: ErrorEvent): "auth" | ProviderFailureRecovery["kind
 
 function failureSignature(event: ErrorEvent): string {
   const category = typeof event.errorInfo === "string" ? event.errorInfo : event.errorInfo?.category ?? "";
-  return `${category}\u0000${event.message.trim()}`;
+  const routineId = typeof event.errorInfo === "object" ? event.errorInfo?.scheduledRoutineId : undefined;
+  return `${category}\u0000${routineId ?? ""}\u0000${event.message.trim()}`;
 }
 
 function rowTurnId(event: GroupedRow["event"]): string | null {

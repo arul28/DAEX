@@ -27,6 +27,8 @@ const SIGN_IN_PROVIDERS: ReadonlyArray<{
  * a provider of their own in the strip under it.
  */
 export function FreeModelFailureRecovery({
+  onChangeModel,
+  onRunRoutine,
   event,
   presentation,
   modelLabel,
@@ -37,6 +39,8 @@ export function FreeModelFailureRecovery({
   onTryAnotherFreeModel,
   onRetry,
 }: {
+  onChangeModel?: () => void;
+  onRunRoutine?: (scheduleId: string) => Promise<string | null>;
   event: Extract<AgentChatEvent, { type: "error" }>;
   presentation: ChatErrorPresentation;
   modelLabel?: string | null;
@@ -49,6 +53,7 @@ export function FreeModelFailureRecovery({
   onTryAnotherFreeModel?: () => void;
   onRetry?: () => Promise<string | null>;
 }) {
+  const routineId = typeof event.errorInfo === "object" ? event.errorInfo?.scheduledRoutineId : undefined;
   const scope = useChatRuntimeScope();
   const info = daexDayUsed
     ? { headline: presentation.title, summary: presentation.body }
@@ -97,6 +102,14 @@ export function FreeModelFailureRecovery({
       }] : []}
       onRetry={onRetry}
       retryTestId="free-model-retry"
+      // The free shortcut can pick a model that cannot run unattended.
+      // A routine uses Run now, never a replay of the last chat message.
+      {...(routineId ? {
+        body: "To try sooner, change the model and choose Run now. Otherwise, the routine retries automatically.",
+        actions: onChangeModel ? [{ label: "Change model", disabled, onClick: onChangeModel }] : [],
+        retryLabel: "Run now",
+        onRetry: onRunRoutine ? () => onRunRoutine(routineId) : undefined,
+      } : {})}
       footer={(
         <>
           <span className="ade-tfc-foot-label">Or use your own</span>

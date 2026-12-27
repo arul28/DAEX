@@ -5339,6 +5339,8 @@ type OpenCodeActiveTurn = {
   zenFallbackTriggered?: boolean;
   /** True while the rate-limit cap is stopping the OpenCode execution before settling the turn. */
   zenFreeRateLimitCapping?: boolean;
+  /** The routine that owns retries if this turn exhausts Zen before doing any work. */
+  scheduledRoutineId?: string;
   /** Resolves when the turn has been settled (done emitted). */
   settled: Promise<void>;
   settle: () => void;
@@ -33506,7 +33508,7 @@ export function createAgentChatService(args: {
   const armUsageLimitAutoResume = (
     managed: ManagedChatSession,
     turnId?: string | null,
-    options?: { allowAccountHandoff?: boolean },
+    options?: { allowAccountHandoff?: boolean; skipAutoResume?: boolean },
   ): void => {
     if (usageLimitHandedOffTargets.has(managed.session.id)) return;
     if (pendingUsageLimitMoves.has(managed.session.id) || usageLimitMoveInFlight.has(managed.session.id)) return;
@@ -33548,6 +33550,10 @@ export function createAgentChatService(args: {
       return;
     }
     if (turnId && compactOnlyTurns.has(turnId)) return;
+    if (options?.skipAutoResume) {
+      releaseFreeModelLimitHold(managed);
+      return;
+    }
     publishUsageLimitResumeArm(managed, turnId, alternateAccount);
   };
 
@@ -33854,6 +33860,8 @@ export function createAgentChatService(args: {
   type CommitChatEventOptions = {
     liveEvent?: AgentChatEvent;
     optimisticTurnStart?: boolean;
+    /** Final Zen refusal before any work. Only a recurring wake uses it. */
+    zenLimit?: { resetAt: number | null };
     /** A `done` that is already in the transcript: only its side effects are due (`endTurnWithoutDrive`). */
     alreadyWritten?: boolean;
     /** With it: whether the child's report stays quiet, decided when the turn ended and not when the drive answered. */
@@ -34333,7 +34341,12 @@ export function createAgentChatService(args: {
       // `armUsageLimitAutoResume` already branches on the opt-out and reads the
       // same reset instant and provider detail; duplicating the else here is
       // how the two copies drift.
-      armUsageLimitAutoResume(managed, decoratedEvent.turnId ?? null);
+      armUsageLimitAutoResume(
+        managed,
+        decoratedEvent.turnId ?? null,
+        typeof decoratedEvent.errorInfo === "object" && decoratedEvent.errorInfo?.scheduledRoutineId
+          ? { skipAutoResume: true } : undefined,
+      );
       maybeEmitCodexResetCreditNotice(managed, decoratedEvent.turnId ?? null);
     }
     const liveEvent = options.liveEvent ?? decoratedEvent;
@@ -36337,6 +36350,7 @@ export function createAgentChatService(args: {
           scheduledWorkScheduler.recordTurnFinished(
             normalizedEvent.turnId,
             scheduledTurnOutcome(managed, normalizedEvent),
+            options.zenLimit,
           ),
         );
       }
@@ -52894,6 +52908,7 @@ export function createAgentChatService(args: {
       laneDirectiveKey?: string | null;
       triedZenModelIds?: Set<string>;
       zenFallbackRetry?: ((nextDescriptor: ModelDescriptor, reason: OpenCodeZenFallbackReason) => void) | null;
+      scheduledRoutineId?: string;
     },
   ): OpenCodeActiveTurn => {
     const turnId = args.turnId ?? randomUUID();
@@ -52919,6 +52934,7 @@ export function createAgentChatService(args: {
       admittedAt: args.origin === "opencode" ? Date.now() : null,
       ...(args.triedZenModelIds ? { triedZenModelIds: args.triedZenModelIds } : {}),
       ...(args.zenFallbackRetry ? { zenFallbackRetry: args.zenFallbackRetry } : {}),
+      ...(args.scheduledRoutineId ? { scheduledRoutineId: args.scheduledRoutineId } : {}),
       settled,
       settle,
     };
@@ -53195,13 +53211,28 @@ export function createAgentChatService(args: {
           runtime.modelDescriptor.displayName,
           isZenFree,
         );
-    if (failure) holdQueueIfUsageLimitFailure(managed, failure);
+    // The sibling retries above are one turn. Count only the final limit,
+    // and never infer that nothing ran just because token usage is absent.
+    const emptyZenLimit = Boolean(
+      failure
+      && isZenFree
+      && failure.errorInfo.category === "rate_limit"
+      && !turn.mapper.finalText()
+      && !turn.mapper.hasToolWork()
+      && !doneUsage?.usage.outputTokens,
+    );
+    // A recurring cron owns its own Zen cooldown and retry cadence; arming
+    // usage-limit auto-resume on top would double-deliver at reset and turn
+    // a manual model pick into an unrequested "Continue where you stopped".
+    const scheduledRoutineId = emptyZenLimit ? turn.scheduledRoutineId : undefined;
+    if (failure && (!scheduledRoutineId || chatFallbackChains.applies(managed))) {
+      holdQueueIfUsageLimitFailure(managed, failure);
+    }
     // A typed limit that says when it lifts arms auto-continue at that time
     // (`usageLimitResetAtMs`); the error below is what arms it.
     const openCodeLimit = failure ? openCodeUsageLimit(outcome.error ?? turn.mapper.lastStepError()) : null;
-    runtime.usageLimitResetAt = openCodeLimit?.retryAfterMs
-      ? new Date(Date.now() + openCodeLimit.retryAfterMs).toISOString()
-      : null;
+    const resetAt = openCodeLimit?.retryAfterMs ? Date.now() + openCodeLimit.retryAfterMs : null;
+    runtime.usageLimitResetAt = resetAt == null ? null : new Date(resetAt).toISOString();
     // Read before the cancel below consumes it.
     const queueKeptByStop = outcome.status === "interrupted" && runtime.preserveQueuedSteersOnInterrupt === true;
     cancelOpenCodeInboxRows(managed, runtime, outcome.status === "interrupted" ? "interrupted" : "failed");
@@ -53218,7 +53249,11 @@ export function createAgentChatService(args: {
       });
     } else if (failure) {
       const { message, detail, errorInfo } = failure;
-      emitChatEvent(managed, { type: "error", message, ...(detail ? { detail } : {}), turnId, errorInfo });
+      const errorDetail = detail ?? (scheduledRoutineId ? OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL : undefined);
+      emitChatEvent(managed, {
+        type: "error", message, ...(errorDetail ? { detail: errorDetail } : {}), turnId,
+        errorInfo: scheduledRoutineId ? { ...errorInfo, scheduledRoutineId } : errorInfo,
+      });
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
       emitChatEvent(managed, {
         type: "done",
@@ -53228,7 +53263,7 @@ export function createAgentChatService(args: {
         ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
         ...(doneUsage ? { usage: doneUsage.usage } : {}),
         ...doneCost,
-      });
+      }, scheduledRoutineId ? { zenLimit: { resetAt } } : {});
     }
     persistChatState(managed);
     turn.settle();
@@ -54380,6 +54415,7 @@ export function createAgentChatService(args: {
         requestedModel: { providerID: model.providerID, modelID: model.id },
         laneDirectiveKey: args.laneDirectiveKey ?? null,
         triedZenModelIds,
+        scheduledRoutineId: args.metadata?.scheduledWake?.kind === "cron" ? args.metadata.scheduledWake.scheduleId : undefined,
         zenFallbackRetry: canZenRetry
           ? (nextDescriptor, reason) => {
               pendingZenRetry = { nextDescriptor, reason };
@@ -114857,6 +114893,10 @@ export function createAgentChatService(args: {
         changed: run.ok ? run.outputHash !== schedule.checkHash : null,
       });
       return run;
+    },
+    onRoutineDelayed: (sessionId, message) => {
+      const managed = managedSessions.get(sessionId);
+      if (managed) emitChatEvent(managed, { type: "system_notice", noticeKind: "rate_limit", severity: "info", message });
     },
     onDeliveryHung: (sessionId, heldMs) => {
       logger.warn("agent_chat.scheduled_work_delivery_hung", { sessionId, heldMs });
