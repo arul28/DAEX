@@ -44,6 +44,8 @@ export type CloudLaneLaunchRecord = {
   via?: "server";
   /** The DAEX account it was started on: another account's server knows nothing of it. Older records lack it. */
   accountUserId?: string;
+  /** The server answered a start or a read of this launch, so from then on it is only read. A start sent again after its record expired would run the prompt again. */
+  onServer?: boolean;
   /** The next start asks the server to begin a launch whose computer failed again (a Retry). */
   retryOnServer?: boolean;
   /** Files from this computer already sent to the server launcher: local path to the file there. */

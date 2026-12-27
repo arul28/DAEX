@@ -353,8 +353,8 @@ final class AccountCloudLaunchStore: ObservableObject {
     activeReadAt = Date()
     let generation = accountGeneration
     guard let client = await sync.cloudServerClient() else { return }
-    // Each known launch's state before the read: a Retry or a poll that moves it meanwhile is newer than this list.
-    let statesBefore = Dictionary(entries.map { ($0.launchId, $0.record?.state) }, uniquingKeysWith: { first, _ in first })
+    // Each known launch before the read: a Retry or a poll that moves it meanwhile is newer than this list.
+    let before = Dictionary(entries.map { ($0.launchId, $0.record) }, uniquingKeysWith: { first, _ in first })
     let list: [CloudLaunchRecord]
     do {
       list = try await client.activeLaunches()
@@ -368,10 +368,11 @@ final class AccountCloudLaunchStore: ObservableObject {
     guard generation == accountGeneration else { return }
     for summary in list {
       if let index = entries.firstIndex(where: { $0.launchId == summary.launchId }) {
-        // A launch this phone knows: another device may have retried it. The
-        // full record (with its request) stays while the state is the same.
-        if entries[index].record?.state != summary.state,
-           statesBefore[summary.launchId].map({ $0 == entries[index].record?.state }) ?? true {
+        // A launch this phone knows: another device may have retried it, and its new computer can be in the same state
+        // by now. The full record (with its request) stays while neither changed.
+        let known = entries[index].record
+        let moved = known?.state != summary.state || (summary.instanceId != nil && known?.instanceId != summary.instanceId)
+        if moved, before[summary.launchId].map({ $0 == known }) ?? true {
           Self.take(summary, into: &entries[index])
         }
         continue
@@ -400,7 +401,7 @@ final class AccountCloudLaunchStore: ObservableObject {
         let record = try await client.launch(entry.launchId)
         guard generation == accountGeneration else { return }
         // A Retry or a cancel during the read is newer than its answer.
-        patch(entry.launchId) { if $0.record == entry.record { $0.record = record } }
+        patch(entry.launchId) { if $0.record == entry.record { Self.take(record, into: &$0) } }
       } catch CloudServerClient.Failure.noAccess {
         // The server has it no more: an old failure goes, without a word.
         guard generation == accountGeneration else { return }
@@ -709,9 +710,6 @@ final class AccountCloudLaunchStore: ObservableObject {
         connectWhenReady(using: sync)
         poll(using: sync)
         return nil
-      case .computer:
-        patch(launchId) { $0.record = server }
-        return await goOnOnComputer(launchId, action: "chat.retryLaunch", using: sync) { $0.record?.state != "failed" }
       case .server:
         fields["retry"] = .bool(true)
       }
@@ -923,6 +921,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// Reads one launch again now (after a sign-in step).
   func refresh(_ launchId: String, using sync: SyncService) async {
     let generation = accountGeneration
+    let before = entries.first(where: { $0.launchId == launchId })?.record
     guard let client = await sync.cloudServerClient() else { return }
     let record: CloudLaunchRecord
     do {
@@ -932,7 +931,8 @@ final class AccountCloudLaunchStore: ObservableObject {
       return
     }
     guard generation == accountGeneration else { return }
-    patch(launchId) { Self.take(record, into: &$0) }
+    // A Retry or another read that came first is newer than this answer.
+    patch(launchId) { if $0.record == before { Self.take(record, into: &$0) } }
     connectWhenReady(using: sync)
     poll(using: sync)
   }
@@ -1067,31 +1067,19 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// computer (the tap may wake it) and has it start the agent without the
   /// setup. Returns why not, or nil once the launch runs again.
   func startAnyway(_ launchId: String, using sync: SyncService) async -> String? {
-    guard entries.first(where: { $0.launchId == launchId })?.canStartAnyway == true else { return nil }
-    return await goOnOnComputer(launchId, action: "chat.startLaunchNow", using: sync) { !$0.canStartAnyway }
-  }
-
-  /// Connects a failed launch's computer (the tap may wake it) and sends it `action`. Returns why not, or nil once
-  /// the server shows that the launch `movedOn`.
-  private func goOnOnComputer(
-    _ launchId: String,
-    action: String,
-    using sync: SyncService,
-    movedOn: (Entry) -> Bool
-  ) async -> String? {
-    guard let entry = entries.first(where: { $0.launchId == launchId }), let instanceId = entry.record?.instanceId else { return nil }
+    guard let entry = entries.first(where: { $0.launchId == launchId }), entry.canStartAnyway,
+          let instanceId = entry.record?.instanceId else { return nil }
     let generation = accountGeneration
     switch await connectComputer(launchId, wake: true, using: sync) {
     case .ready: break
     case .cancelled: return nil
-    // A Retry asks the server first, so the next one knows what became of that computer.
-    case .computerGone where action != "chat.retryLaunch": return "This chat's computer was deleted. Retry starts the chat again."
+    case .computerGone: return "This chat's computer was deleted. Retry starts the chat again."
     case .pairingFailed(let reason): return "Couldn't connect this phone to the chat's computer. \(reason)"
-    case .computerGone, .accountUnread, .answersAsAnother, .notAnswering, .notListed, .otherProject:
+    case .accountUnread, .answersAsAnother, .notAnswering, .notListed, .otherProject:
       return "The chat's computer isn't answering. Try again in a moment."
     }
     do {
-      try await sync.sendCloudLaunchAction(action, launchId: launchId, instanceId: instanceId, origin: entry.origin ?? entry.record?.projectOrigin)
+      try await sync.startCloudLaunchNow(launchId: launchId, instanceId: instanceId, origin: entry.origin ?? entry.record?.projectOrigin)
     } catch {
       return SyncUserFacingError.message(for: error)
     }
@@ -1100,7 +1088,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       guard generation == accountGeneration, !Task.isCancelled else { return nil }
       await refresh(launchId, using: sync)
       // Running, or stopped at a later step: the card says which.
-      guard let now = entries.first(where: { $0.launchId == launchId }), !movedOn(now) else { return nil }
+      guard entries.first(where: { $0.launchId == launchId })?.canStartAnyway == true else { return nil }
       try? await Task.sleep(for: .seconds(2))
     }
     return "The computer took the start, but \(Brand.cloudName) doesn't show it yet."
@@ -1158,6 +1146,8 @@ final class AccountCloudLaunchStore: ObservableObject {
             record = try await client.launch(entry.launchId)
           } catch {
             if Task.isCancelled || self.pollGeneration != generation { break }
+            // A Retry or another read that came first is newer than this answer.
+            guard self.entries.first(where: { $0.launchId == entry.launchId })?.record == entry.record else { continue }
             // A start whose answer was lost, and the server has no launch under
             // its id: it never got the start. The error and Retry (same id) now.
             if case .noAccess? = error as? CloudServerClient.Failure, let lost = entry.answerLost {
@@ -1174,6 +1164,7 @@ final class AccountCloudLaunchStore: ObservableObject {
           }
           // A reset while this read was out: the loop is cancelled, and its answer is the last account's.
           if Task.isCancelled || self.pollGeneration != generation { break }
+          guard self.entries.first(where: { $0.launchId == entry.launchId })?.record == entry.record else { continue }
           if record != entry.record || entry.answerLost != nil {
             changed = true
             self.patch(entry.launchId) { Self.take(record, into: &$0) }
@@ -1190,7 +1181,13 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// A launch read from the server. Following a lost answer, a launch back in
   /// `draft` (a start with files the server refused with a 5xx) ends with the
   /// kept error and Retry; any other state goes on as a normal start.
-  private static func take(_ record: CloudLaunchRecord, into entry: inout Entry) {
+  /// On another computer than before (a Retry on another device), nothing of the earlier one's failure stays.
+  static func take(_ record: CloudLaunchRecord, into entry: inout Entry) {
+    if let earlier = entry.record?.instanceId, earlier != record.instanceId {
+      entry.startError = nil
+      entry.startGitHubAction = nil
+    }
+    entry.expired = false
     entry.record = record
     guard let lost = entry.answerLost else { return }
     entry.answerLost = nil

@@ -26,7 +26,6 @@ import {
   adoptBrainLaunchSnapshot,
   CLOUD_LAUNCH_BRAIN_STAGE_IDS,
   cloudLaunchAgentBegan,
-  cloudLaunchAgentStarted,
   cloudLaunchComputerGone,
   cloudLaunchComputerWords,
   cloudLaunchFailureSentence,
@@ -53,7 +52,7 @@ import {
   SERVER_LAUNCH_POLL_MS,
   SERVER_LAUNCH_SLOW_POLL_MS,
   setChatLaunchStage,
-  showCloudLaunchComputerGone,
+  showCloudLaunchEndFacts,
   showCloudLaunchRecord,
   setupSizePastCard,
   setupSizeReadDue,
@@ -393,6 +392,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     snapshot.phase = "failed";
     snapshot.error = sentence;
     snapshot.endedAt = endedAt;
+    delete snapshot.cloud.checking;
     if (error instanceof LaunchFailure) {
       if (error.refusal) snapshot.cloud.refusal = error.refusal;
       if (error.fix) snapshot.cloud.fix = error.fix;
@@ -471,7 +471,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     const verdict = cloudLaunchVerdict(server, snapshot.cloud.instanceId);
     if (verdict !== "lane_deleted" && verdict !== "cancelled" && verdict !== "failed") return false;
     record.server = server;
-    showCloudLaunchComputerGone(snapshot.cloud, server);
+    showCloudLaunchEndFacts(snapshot.cloud, server);
     delete snapshot.cloud.checking;
     if (verdict === "lane_deleted" || (snapshot.agentStarted && cloudLaunchComputerGone(server))) endLaneDeleted(record, server);
     else if (verdict === "cancelled") close(record, { endNote: server.endNote, kept: Boolean(server.keptComputerId) });
@@ -653,7 +653,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       changed = true;
     }
     // A Retry began again, and its new computer can still be missing here.
-    if (state.instanceId && server.instanceId !== state.instanceId && (server.instanceId || state.handedOff || state.binding || record.targetId || record.bindPass)) {
+    if (state.instanceId && server.instanceId !== state.instanceId
+      && (server.instanceId || state.handedOff || state.binding || record.targetId || record.bindPass || state.computerGone || state.retryRefused)) {
       leaveComputer(record);
       changed = true;
     }
@@ -679,8 +680,9 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
         fail(record, failure, failedAt(record, server));
         return true;
       }
-      // Its agent began: the computer's own launch is the one to hold, so Retry reaches the computer.
+      // Its agent began: the computer's own launch is the one to hold, because its chat is there. It has no Retry.
       const { attempt } = record;
+      changed = showCloudLaunchEndFacts(state, server) || changed;
       if (changed) publish(record);
       void bind(record).then(() => {
         if (isCurrent(record, attempt) && record.snapshot.phase === "running" && !record.snapshot.cloud.handedOff) fail(record, failure, failedAt(record, server));
@@ -694,6 +696,10 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     // A provider sign-in waits on a person: the time to find the launch starts again after it.
     if (!onComputer) {
       record.clonedAt = null;
+      if (state.checking) {
+        delete state.checking;
+        publish(record);
+      }
       return moved;
     }
     if (record.launch?.kind === "chat" && server.sessionId && server.state !== "joined") record.chatReadyAt ??= Date.now();
@@ -701,16 +707,27 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     if (!isCloudLaunchCloned(server)) return true;
     record.clonedAt ??= Date.now();
     if (Date.now() - record.clonedAt > SERVER_LAUNCH_BIND_WAIT_MS && server.state !== "joined") {
-      noteFailure(
-        "bind_timeout",
-        new Error(
-          `Cloud launch bind timed out waiting on ${record.lastBindBlocker ?? (state.binding ? "brain.get" : record.targetId ? "projectOn" : state.machineKey ? "connect" : "machineKey")}`,
-        ),
-      );
-      noteChatOpened(record, "timed_out");
-      if (server.sessionId || server.state === "done") complete(record);
-      // One it only found can be on a computer this tab isn't connected to: the server's record goes on being the card.
-      else if (record.launch) fail(record, new LaunchFailure(`The new computer started the lane, but ${BRAND.NAME} can't find it there. Retry to look again.`));
+      if (!state.checking) {
+        noteFailure(
+          "bind_timeout",
+          new Error(
+            `Cloud launch bind timed out waiting on ${record.lastBindBlocker ?? (state.binding ? "brain.get" : record.targetId ? "projectOn" : state.machineKey ? "connect" : "machineKey")}`,
+          ),
+        );
+        noteChatOpened(record, "timed_out");
+      }
+      // A message that waits here needs that computer, so the launch stays open for it.
+      if ((server.sessionId || server.state === "done") && !record.waiting.length) {
+        complete(record);
+        return true;
+      }
+      // A computer that doesn't answer is no failed launch: the usual poll goes on, and only the server's answer ends it.
+      // One this app only found can be on a computer it isn't connected to: the server's record goes on being the card.
+      if (record.launch && !state.checking) {
+        state.checking = true;
+        publish(record);
+      }
+      return moved;
     }
     return true;
   };
@@ -758,7 +775,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       record.lastBindBlocker = "connect";
       const targetId = await deps.connect(state.machineKey, pressed
         ? { background: false, forceWakeCheck: true }
-        : { background: !record.launch || record.elsewhere });
+        // Long after the start it only looks: each try would wake a computer that sleeps, and keep it awake.
+        : { background: !record.launch || record.elsewhere || state.checking === true });
       if (!isCurrent(record, attempt) || !targetId) return;
       record.targetId = targetId;
     }
@@ -854,10 +872,12 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
   const readMovedSize = async (record: HeldLaunch, brain: ChatLaunchSnapshot): Promise<void> => {
     const to = setupSizePastCard(record.snapshot.cloud, brain);
     if (to == null || !setupSizeReadDue(to, record.sizeRead, Date.now())) return;
+    const { attempt } = record;
     record.sizeRead = { to, at: Date.now() };
     try {
       const server = await cloud().launchStatus(record.snapshot.launchId);
-      if (held.get(record.snapshot.launchId) !== record || !takeCloudLaunchSize(record.snapshot, server)) return;
+      // The launch moved to another computer during the read: that one's size comes with it.
+      if (!isCurrent(record, attempt) || server.instanceId !== record.snapshot.cloud.instanceId || !takeCloudLaunchSize(record.snapshot, server)) return;
       showSize(record);
       publish(record);
     } catch (error) {
@@ -951,7 +971,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     }
     if (server && endAsServerSays(record, server)) return true;
     if (server) record.server = server;
-    if (server && cloudLaunchAgentStarted(server)) {
+    // Its setup can still run after the agent started, and a message can still wait here: then this app goes on looking.
+    if (server?.state === "done" && !record.waiting.length) {
       complete(record);
       return true;
     }
@@ -1163,16 +1184,27 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     if (server.instanceId === state.instanceId) {
       if (server.state === "failed") {
         known.server = server;
-        if (showCloudLaunchComputerGone(state, server)) endAsServerSays(known, server);
+        if (showCloudLaunchEndFacts(state, server)) endAsServerSays(known, server);
         return;
       }
       if (endAsServerSays(known, server)) return;
       if (state.handedOff) {
         // It goes on where this card already follows it: that computer says how far it is.
-        if (await readBrain(known) === "unread" && server.state === "done") {
-          known.server = server;
+        const { attempt } = known;
+        if (await readBrain(known) !== "unread" || !isCurrent(known, attempt)) return;
+        known.server = server;
+        if (server.state === "done" && !known.waiting.length) {
           complete(known);
+          return;
         }
+        // It doesn't answer, and the server says that the launch goes on: so it does here, and the poll follows it.
+        for (const stage of snapshot.stages) if (stage.status === "failed") setChatLaunchStage(snapshot, stage.id, "pending", nowIso());
+        snapshot.phase = "running";
+        snapshot.error = null;
+        snapshot.endedAt = null;
+        delete state.retryRefused;
+        state.checking = true;
+        publish(known);
         return;
       }
     }
@@ -1180,12 +1212,15 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     // With a message still waiting here, its computer is followed first, and gets it.
     if (server.state === "done" && !cloudLaunchComputerGone(server) && !known.waiting.length) {
       known.server = server;
-      // What still waits on the earlier computer stops, and the card no longer leads to one that another replaced.
+      // What still waits on the earlier computer stops, and the card names the one that replaced it.
       known.attempt = {};
       if (server.instanceId !== state.instanceId) {
-        state.handedOff = false;
-        state.binding = null;
+        void dropConnection(state);
+        leaveComputer(known);
+        state.instanceId = server.instanceId;
+        state.machineKey = null;
       }
+      delete state.retryRefused;
       complete(known);
       return;
     }
@@ -1195,13 +1230,16 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
 
   /** One launch as the server has it now: held when it is new here. */
   const lookAt = async (launchId: string, startEpoch: number): Promise<void> => {
+    const known = held.get(launchId);
+    const attempt = known?.attempt;
     const server = await statusOf(launchId);
     if (epoch !== startEpoch) return;
-    const known = held.get(launchId);
     if (!known) {
       if (server && isUnfinished(server)) await holdFound(server);
       return;
     }
+    // A Retry here during the read is newer than its answer.
+    if (!isCurrent(known, attempt!)) return;
     if (known.snapshot.phase === "failed" && !known.starting) await moveOn(known, server);
   };
 
@@ -1259,6 +1297,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     delete snapshot.cloud.refusal;
     delete snapshot.cloud.fix;
     delete snapshot.cloud.endNote;
+    delete snapshot.cloud.checking;
+    delete snapshot.cloud.retryRefused;
   };
 
   const heldFor = (pin: OpenProjectBinding | null): ChatLaunchSnapshot[] => [...held.values()].filter((record) => matches(record, pin)).map(served);

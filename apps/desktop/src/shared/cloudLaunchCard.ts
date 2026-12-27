@@ -151,7 +151,8 @@ export function markCloudLaunchCancelled(snapshot: ChatLaunchSnapshot, nowIso: s
 
 /**
  * The lane is gone with its computer, but the launch did not fail (`lane_deleted`). A step that still ran is skipped, and
- * nothing leads to that computer any more. When the agent did not surely start, the card says what to do about the prompt.
+ * nothing leads to that computer any more. For a chat the card always says what to do about the prompt: an answer from
+ * there can be lost, also when its agent had started.
  */
 export function markCloudLaunchLaneDeleted(snapshot: CloudChatLaunchSnapshot, server: CloudLaunchRecord, nowIso: string): void {
   const chat = snapshot.kind !== "lane";
@@ -170,7 +171,7 @@ export function markCloudLaunchLaneDeleted(snapshot: CloudChatLaunchSnapshot, se
   snapshot.queuedMessages = [];
   snapshot.cloud.computerGone = true;
   snapshot.cloud.retryRefused = false;
-  snapshot.cloud.endNote = !chat || started ? null : [LAUNCH_CHECK_THE_CHAT, server.endNote?.trim()].filter(Boolean).join(" ");
+  snapshot.cloud.endNote = !chat ? null : [LAUNCH_CHECK_THE_CHAT, server.endNote?.trim()].filter(Boolean).join(" ");
 }
 
 /** The server says that the launch is done, and its computer can't be read (or keeps no launch any more): every row is done. */
@@ -258,8 +259,8 @@ export function isCloudLaunchCloned(server: CloudLaunchRecord): boolean {
 const agentStatus = (server: CloudLaunchRecord) => server.stages.find((stage) => stage.id === "agent")?.status ?? "pending";
 
 /**
- * The agent's step started: the server's Retry leaves such a launch as it is (`agentStartedIn` in launches.ts),
- * so its computer has the Retry. `skipped` never ran: the launch was stopped on the computer.
+ * The agent's step started, so it may have taken the prompt: no Retry, also on a computer that is there. The server's
+ * Retry leaves such a launch as it is (`agentStartedIn` in launches.ts). `skipped` never ran: the launch was stopped there.
  */
 export function cloudLaunchAgentBegan(server: CloudLaunchRecord): boolean {
   return !["pending", "skipped"].includes(agentStatus(server));
@@ -302,31 +303,32 @@ export function cloudLaunchVerdict(server: CloudLaunchRecord | null | undefined,
 
 /**
  * Where the Retry of a failed launch goes, by the server's answer to it: every app reads the launch first.
- * - `follow`: it ended or moved on meanwhile, so the card takes that answer and nothing starts.
- * - `refused`: its agent may have taken the prompt on a computer that is gone. No prompt runs twice.
- * - `computer`: its computer is there and has the Retry.
- * - `server`: the server makes a new computer.
+ * - `follow`: it goes on (another device was first), or it ended: the card takes that answer, and nothing starts.
+ * - `refused`: its agent may have taken the prompt, or the server has no such launch any more. No prompt runs twice.
+ * - `computer`: it failed before its agent, and its computer is there and has the Retry.
+ * - `server`: the server makes a new computer, or starts what it only has as a draft.
  */
 export function cloudLaunchRetryRoute(server: CloudLaunchRecord | null, cloud: Pick<ChatLaunchCloudState, "instanceId" | "handedOff">): "follow" | "refused" | "computer" | "server" {
   const verdict = cloudLaunchVerdict(server, cloud.instanceId);
   if (verdict === "unknown") return "refused";
-  if (verdict !== "goes_on" && verdict !== "failed") return "follow";
-  const began = server != null && cloudLaunchAgentBegan(server);
-  if (server && cloudLaunchComputerGone(server)) return began ? "refused" : "server";
-  if (server && !server.instanceId) return "server";
-  return cloud.handedOff || began ? "computer" : "server";
+  if (!server || server.state === "draft") return "server";
+  if (verdict !== "failed") return "follow";
+  if (cloudLaunchAgentBegan(server)) return "refused";
+  return cloud.handedOff && server.instanceId && !cloudLaunchComputerGone(server) ? "computer" : "server";
 }
 
-/** The facts of a computer that is gone, on the card. True when they changed it. */
-export function showCloudLaunchComputerGone(cloud: ChatLaunchCloudState, server: CloudLaunchRecord): boolean {
-  if (!cloudLaunchComputerGone(server)) return false;
-  const next = {
-    computerGone: true,
-    computerDeletedBy: server.computerDeletedBy ?? "other" as const,
-    retryRefused: server.state === "failed" && cloudLaunchAgentBegan(server),
-  };
-  if (cloud.computerGone === true && cloud.computerDeletedBy === next.computerDeletedBy && (cloud.retryRefused ?? false) === next.retryRefused) return false;
-  Object.assign(cloud, next);
+/** What an ended launch closes on the card: the way to a computer that is gone, and the Retry once its agent began. True when it changed the card. */
+export function showCloudLaunchEndFacts(cloud: ChatLaunchCloudState, server: CloudLaunchRecord): boolean {
+  const gone = cloudLaunchComputerGone(server);
+  const retryRefused = server.state === "failed" && cloudLaunchAgentBegan(server);
+  const by = server.computerDeletedBy ?? "other";
+  if ((cloud.computerGone ?? false) === gone && (!gone || cloud.computerDeletedBy === by) && (cloud.retryRefused ?? false) === retryRefused) return false;
+  cloud.retryRefused = retryRefused;
+  if (gone) Object.assign(cloud, { computerGone: true, computerDeletedBy: by });
+  else {
+    delete cloud.computerGone;
+    delete cloud.computerDeletedBy;
+  }
   return true;
 }
 
@@ -577,6 +579,9 @@ export function adoptBrainLaunchSnapshot(
   const lead = next.lead !== undefined ? next.lead : local.lead;
   // Nor whose chat this is. The parent goes with its kind, so both come from one side.
   const lineage = next.orchestrationParentSessionId !== undefined ? next : local;
+  const agent = next.stages.find((stage) => stage.id === "agent")?.status ?? "pending";
+  // The computer's own word, as the server's (`cloudLaunchAgentBegan`): no Retry once the agent may have the prompt.
+  const retryRefused = next.phase === "failed" && agent !== "pending" && agent !== "skipped";
   return {
     ...next,
     ...(lineage.orchestrationParentSessionId !== undefined
@@ -589,6 +594,6 @@ export function adoptBrainLaunchSnapshot(
     chatSettings: next.chatSettings ?? local.chatSettings ?? null,
     sequence: Math.max(local.sequence, options.sequenceBase + brain.sequence),
     queuedMessages: [...next.queuedMessages, ...options.stillHere],
-    cloud: { ...local.cloud, handedOff: true, checking: false },
+    cloud: { ...local.cloud, handedOff: true, checking: false, retryRefused },
   };
 }

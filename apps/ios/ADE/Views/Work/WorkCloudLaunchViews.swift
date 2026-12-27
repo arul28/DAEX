@@ -831,8 +831,8 @@ struct WorkCloudLaunchSetupCard: View {
     // The server's note after a wait in the sign-in step ("Nothing was charged for the wait.").
     let endNote = record?.endNote.map { " \($0)" } ?? ""
     if entry.laneDeleted {
-      // Nobody can say that nothing went out: the computer went before it could tell.
-      return record?.agentStarted != true && !entry.isLane ? cloudLaunchCheckTheChat + endNote : nil
+      // Nobody can say what went out, also when the agent had started: an answer from there can be lost.
+      return entry.isLane ? nil : cloudLaunchCheckTheChat + endNote
     }
     if entry.cancelled {
       // Its computer's delete waits; the server tries again by itself.

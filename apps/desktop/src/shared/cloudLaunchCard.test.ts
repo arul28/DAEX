@@ -53,7 +53,8 @@ describe("what the server's answer about a launch means", () => {
   const deleted = { computerDeleted: true, computerDeletedBy: "person" } as const;
   it.each<[string, CloudLaunchRecord | null, string, string]>([
     ["a launch it no longer has", null, "unknown", "refused"],
-    ["a launch that still runs", said("running", "running"), "goes_on", "computer"],
+    ["a launch that another device resumed on the same computer", said("running", "running"), "goes_on", "follow"],
+    ["one that is done there by now", said("done", "done"), "goes_on", "follow"],
     ["another computer: retried elsewhere", said("done", "done", { instanceId: "box-2", ...lost }), "elsewhere", "follow"],
     ["the lane deleted after the agent started", said("cancelled", "done", deleted), "lane_deleted", "follow"],
     ["the lane deleted before the agent started", said("cancelled", "pending", deleted), "lane_deleted", "follow"],
@@ -61,7 +62,8 @@ describe("what the server's answer about a launch means", () => {
     ["an older server's cancel", said("cancelled", "pending"), "cancelled", "follow"],
     ["a computer lost before the agent", said("failed", "pending", lost), "failed", "server"],
     ["a computer lost while the agent started", said("failed", "failed", lost), "failed", "refused"],
-    ["a failure on a computer that is there", said("failed", "failed"), "failed", "computer"],
+    ["a failure before the agent, on a computer that is there", said("failed", "pending"), "failed", "computer"],
+    ["a failure after the agent began, on a computer that is there", said("failed", "failed"), "failed", "refused"],
   ])("%s", (_label, server, verdict, route) => {
     expect([cloudLaunchVerdict(server, "box-1"), cloudLaunchRetryRoute(server, box)]).toEqual([verdict, route]);
   });

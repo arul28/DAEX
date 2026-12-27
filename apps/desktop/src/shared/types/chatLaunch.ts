@@ -199,9 +199,10 @@ export type ChatLaunchCloudState = {
    * again. `completed` or `cancelled`: the lane was deleted, and nothing
    * failed. `failed`: nobody deleted it, its agent had not started, and Retry
    * makes a new computer (`CloudLaunchRecord.computerDeleted`), unless
-   * `retryRefused`: its agent had begun, and the server runs no prompt twice.
+   * `retryRefused`.
    */
   computerGone?: boolean;
+  /** A failed launch whose agent had begun, on a computer that is gone or still there: no prompt runs twice, so no Retry. */
   retryRefused?: boolean;
   /** With `computerGone`: who deleted it (`CloudLaunchRecord.computerDeletedBy`). */
   computerDeletedBy?: "person" | "other";

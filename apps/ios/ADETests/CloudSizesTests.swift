@@ -447,11 +447,23 @@ final class CloudSizesTests: XCTestCase {
       (try record("cancelled", gone: "person"), .follow, "its lane was deleted before the agent"),
       (try record("running", instance: "box-2"), .follow, "retried on another device"),
       (try record("failed", instance: "box-2"), .follow, "retried on another device, and failed there"),
-      (try record("failed", agent: "failed"), .computer, "its computer has the Retry"),
+      (try record("failed", agent: "failed"), .refused, "its agent began, on a computer that is there"),
+      (try record("running", agent: "running"), .follow, "another device resumed it on the same computer"),
+      (try record("done", agent: "done"), .follow, "it is done there by now"),
       (try record("failed"), .server, "failed before the agent"),
     ]
     for (server, route, why) in cases { XCTAssertEqual(cloudLaunchRetryRoute(held: held, server: server), route, why) }
     XCTAssertEqual(cloudLaunchRetryRoute(held: try record("draft", instance: nil), server: nil), .server)
     XCTAssertFalse(try record("cancelled", gone: "person", ended: false).laneDeleted, "a plain Cancel deletes its computer too")
+    XCTAssertTrue(try record("failed", agent: "failed").retryRefused, "no Retry on a computer that is there either")
+
+    // The Retry of another device failed the same way, on its own computer: nothing of the first failure stays.
+    var entry = AccountCloudLaunches.Entry(launchId: "l1", origin: nil, prompt: "", provider: nil, modelId: nil, record: try record("failed", gone: "other"), kind: "chat", laneId: nil, laneName: nil)
+    entry.startError = "The first computer was lost."
+    entry.expired = true
+    AccountCloudLaunches.take(try record("failed", instance: "box-2"), into: &entry)
+    XCTAssertEqual(entry.record?.instanceId, "box-2")
+    XCTAssertNil(entry.startError)
+    XCTAssertFalse(entry.expired || entry.record?.computerGone == true)
   }
 }

@@ -2184,11 +2184,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const remoteChild = (childSessionId: string): Readonly<RemoteChildRecord> | null =>
     remoteChildren.find((entry) => entry.childSessionId === childSessionId) ?? null;
 
-  /** The DAEX Cloud children of chats here that still owe a report, and whose agent runs (or ran). */
-  const workingCloudChildren = (): Array<Readonly<RemoteChildRecord>> => {
-    const at = now();
-    return remoteChildren.filter((child) => child.cloud && child.working && !child.provisioning && at - child.usedAt < REMOTE_CHILD_WORKING_MS);
-  };
+  /**
+   * The DAEX Cloud children of chats here that still owe a report, and whose agent runs (or ran). Also a day and more
+   * after their last report, when a parent no longer counts them as active: their computer can go at any time, and the
+   * parent still waits. A record stays longer (`REMOTE_CHILD_UNUSED_MS`) than the server keeps the launch.
+   */
+  const workingCloudChildren = (): Array<Readonly<RemoteChildRecord>> =>
+    remoteChildren.filter((child) => child.cloud && child.working && !child.provisioning);
 
   /** Marks a DAEX Cloud child as no longer provisioning (started or cancelled). */
   const markRemoteChildStarted = (childSessionId: string): void => {

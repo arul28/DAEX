@@ -257,8 +257,8 @@ struct CloudLaunchRecord: Decodable, Equatable {
   var laneDeleted: Bool { computerGone && (state != "failed" || agentStarted) }
   /// Desktop `cloudLaunchAgentStarted`: the agent took its first message.
   var agentStarted: Bool { state == "done" || stages.contains { $0.id == "agent" && ($0.status == "done" || $0.status == "warning") } }
-  /// Its computer is gone and its agent had begun: the server runs no prompt twice, so no Retry works.
-  var retryRefused: Bool { state == "failed" && computerGone && agentBegan }
+  /// Its agent had begun, on a computer that is gone or still there: no prompt runs twice, so it has no Retry.
+  var retryRefused: Bool { state == "failed" && agentBegan }
   /// Desktop `cloudLaunchAgentBegan`: the prompt may have reached the agent.
   var agentBegan: Bool { stages.contains { $0.id == "agent" && $0.status != "pending" && $0.status != "skipped" } }
   /// The computer runs it: a chat launch's chat, a lane launch's lane.
@@ -275,13 +275,11 @@ struct CloudLaunchRecord: Decodable, Equatable {
 /// Where the Retry of a failed launch goes, by the server's answer to it (desktop `cloudLaunchRetryRoute`). Every app
 /// reads the launch first: only the server knows if the prompt went out, and if another device was first.
 enum CloudLaunchRetryRoute: Equatable {
-  /// It ended or moved on meanwhile: the card takes that answer, and nothing starts.
+  /// It goes on (another device was first), or it ended: the card takes that answer, and nothing starts.
   case follow
-  /// Its agent may have taken the prompt on a computer that is gone, or the server has no such launch any more.
+  /// Its agent may have taken the prompt, or the server has no such launch any more.
   case refused
-  /// Its computer is there and has the Retry.
-  case computer
-  /// The server makes a new computer.
+  /// The server makes a new computer, or starts what it only has as a draft.
   case server
 }
 
@@ -292,8 +290,7 @@ func cloudLaunchRetryRoute(held: CloudLaunchRecord, server: CloudLaunchRecord?) 
   if server.state == "draft" { return .server }
   if server.laneDeleted || server.state != "failed" { return .follow }
   if let before = held.instanceId, let now = server.instanceId, before != now { return .follow }
-  if server.computerGone { return server.agentBegan ? .refused : .server }
-  return server.agentBegan && server.instanceId != nil ? .computer : .server
+  return server.agentBegan ? .refused : .server
 }
 
 /// For all that a launch had to send when it ended with its computer (`LAUNCH_CHECK_THE_CHAT` on the desktop). It never

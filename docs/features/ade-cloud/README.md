@@ -2918,18 +2918,26 @@ and cloud automations send it with no computer. Routes:
   begun, so no prompt runs twice. The record's `computerDeleted` marks all of
   these; `computerDeletedBy` says who deleted the lane's last computer. Rows saved as failed before this rule read by it too (`recordOf`).
   Only an answer of the server ends a launch in the apps (`cloudLaunchVerdict` in
-  `cloudLaunchCard.ts`). No answer, or a computer that a list does not name,
-  leaves it as it is, with the title "Checking the lane…". An answer about another
-  computer means that a Retry elsewhere moved it: the app follows that one. Each
-  launch that an app saved as failed is read once at start. A Retry asks the
-  server first, on every client (`cloudLaunchRetryRoute`, on the iPhone in
-  `CloudLaunchContract.swift`): it has none when the agent stage had begun, when
-  the lane was deleted, or when the server does not know the launch. A quiet end
-  has the title "This lane was deleted" and leaves the lists. A queued message
-  of a launch that ended with its computer always says to check the chat. A
-  parent agent hears once about a child that had not reported
-  (`cloudLaunchParents.ts`): its lane was deleted, or its computer is gone. A
-  failed launch says "failed" in its row and never "needs you".
+  `cloudLaunchCard.ts`). No answer, a computer that a list does not name, or a
+  computer that nobody finds for ten minutes leaves it as it is, with the title
+  "Checking the lane…"; the app goes on reading the server and wakes no computer.
+  A computer that misses a read ends a launch only when the server says `done` and
+  no message waits in the app. An answer about another computer means that a
+  Retry elsewhere moved it: the app follows that one, and an answer of the
+  earlier computer that comes later changes nothing (each try has its own
+  token). Each launch that an app saved as failed is read once at start; one that
+  the server still runs goes on, and is only read, so its prompt never goes out
+  again. A Retry asks the server first, on every client
+  (`cloudLaunchRetryRoute`, on the iPhone in `CloudLaunchContract.swift`): it has
+  none when the agent stage had begun, also on a computer that is there, when the
+  lane was deleted, or when the server does not know the launch. When the launch
+  goes on already, the app follows it and sends nothing. A quiet end has the
+  title "This lane was deleted" and leaves the lists. A chat launch that ended
+  with its computer always says to check the chat, also when its agent had
+  started; a plain cancel does not. A parent agent hears once about a child that
+  had not reported (`cloudLaunchParents.ts`), however long ago its last word was:
+  its lane was deleted, or its computer is gone. A failed launch says "failed" in
+  its row and never "needs you".
 - **Deleted Lead/Scout parent cleanup:** Deleting a Scout or project CTO — including a
   single Scout/CTO chat via `deleteSession`, except for cross-machine moved-away copies
   (`shouldCancelProvisioningOnOwnDelete`) — calls `cancelProvisioningForDeletedParents`

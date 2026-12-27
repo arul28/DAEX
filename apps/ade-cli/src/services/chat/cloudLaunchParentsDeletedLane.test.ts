@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { createCloudLaunchParents } from "./cloudLaunchParents";
+import { createCrossScopeChats } from "./crossScopeChats";
 
 /** What a parent hears of a cloud chat it started, once that chat's computer is gone. It never waits for good, and never hears it twice. */
 const harness = (working: boolean, launchStatus?: () => Promise<unknown>) => {
@@ -32,6 +36,9 @@ it.each([
   ["not started, its lane deleted by a person", { phase: "cancelled", agentStarted: false, working: true, cloud: { computerGone: true, computerDeletedBy: "person" } }, [DELETED]],
   ["at work, its computer lost", { phase: "completed", agentStarted: true, working: true, cloud: { computerGone: true, computerDeletedBy: "other" } }, [LOST]],
   ["its computer lost while the agent started", { phase: "failed", agentStarted: false, working: true, cloud: { computerGone: true, computerDeletedBy: "other", retryRefused: true } }, [LOST]],
+  ["its agent began and failed, and its computer is there", { phase: "failed", agentStarted: false, working: true, cloud: { retryRefused: true }, error: "No model." }, [
+    { status: "failed", says: expect.stringContaining("Check the chat before you send its prompt again."), quietly: false },
+  ]],
   ["its agent runs on", { phase: "completed", agentStarted: true, working: true, cloud: {} }, []],
   ["an old failure, published again at the start of the app", { phase: "failed", agentStarted: false, working: false, cloud: { computerGone: true, computerDeletedBy: "other" } }, []],
 ])("a launch that ended: %s", (_label, { working, ...launch }, heard) => {
@@ -56,5 +63,45 @@ it("a computer lost long after its launch ended wakes the parent once, and one t
     expect(status).toHaveBeenCalledTimes(2);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("wakes the parent of a chat that said nothing for days, after a restart too, and only once", async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-lost-child-"));
+  let at = Date.parse("2026-12-20T00:00:00.000Z");
+  const wakes: unknown[] = [];
+  const agentChatService = {
+    permissionLevelOf: () => "auto-edit",
+    deliverExternalChildCompletion: async (wake: { wakeText?: string }) => { wakes.push(wake.wakeText); return "delivered"; },
+  };
+  const runtime = { agentChatService, sessionService: { get: () => ({}) } } as never;
+  const start = () => {
+    const chats = createCrossScopeChats({
+      projectRegistry: { list: () => [{ projectId: "here", rootPath: "/projects/here" }] },
+      scopeRegistry: { get: async () => ({ runtime }), getIfBooted: () => Promise.resolve({ runtime }), isOpenBlocked: () => false },
+      personalChatScope: null,
+      stateDir,
+      now: () => at,
+    });
+    const launchStatus = async () => ({ laneName: "Fix it", updatedAt: 1, computerDeletedBy: "other" }) as never;
+    return { chats, parents: createCloudLaunchParents({ chats, thisMachine: async () => null, launchStatus }) };
+  };
+  try {
+    start().chats.recordRemoteChild({
+      parentChatSessionId: "lead-1", parentScope: { kind: "project", projectRoot: "/projects/here" }, childSessionId: "launch-1",
+      machineKey: "key-cloud", machineName: "Fix it", cloud: true, wakeToken: "token",
+    });
+    at += 3 * 24 * 60 * 60_000;
+    const { chats, parents } = start();
+    // The parent no longer counts it as active, but still waits for it.
+    expect(chats.countActiveRemoteChildren("lead-1")).toBe(0);
+    await parents.checkLostComputers();
+    await vi.waitFor(() => expect(wakes).toEqual([LOST.says]));
+    await parents.checkLostComputers();
+    await start().parents.checkLostComputers();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(wakes).toEqual([LOST.says]);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });

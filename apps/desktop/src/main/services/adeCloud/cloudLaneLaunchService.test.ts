@@ -65,7 +65,7 @@ const GONE = { computerDeleted: true, computerDeletedBy: "other" as const };
 
 /** DAEX Cloud's answer about the launch. `null`: it doesn't answer. `"unknown"`: it has no such launch any more. */
 function serverSays(says: Partial<CloudLaunchRecord> | "unknown" | null, agent = "pending") {
-  const server = {
+  let server = {
     launchId: LAUNCH_ID, state: "running", kind: "chat", sizeId: "medium", projectOrigin: "github.com/arul28/ade", laneId: null, laneName: null,
     instanceId: INSTANCE_ID, request: null, approval: null, sessionId: agent === "pending" ? null : LAUNCH_ID, error: null, createdAt: 1, updatedAt: 1, expiresAt: 0,
     stages: [{ id: "agent", label: "Start the agent", status: agent }],
@@ -82,7 +82,9 @@ function serverSays(says: Partial<CloudLaunchRecord> | "unknown" | null, agent =
     if (says === null) return new Response("{}", { status: 503 });
     return says === "unknown" ? new Response("{}", { status: 404 }) : new Response(JSON.stringify(server), { status: 200 });
   };
-  return { creator: { directoryBaseUrl: () => "https://account.test", getAccountToken: async () => "token", fetch }, starts, start };
+  /** From now on the server says this. */
+  const now = (next: Partial<CloudLaunchRecord>) => { server = { ...server, ...next, updatedAt: server.updatedAt + 1 } as typeof server; };
+  return { creator: { directoryBaseUrl: () => "https://account.test", getAccountToken: async () => "token", fetch }, starts, start, now };
 }
 
 describe("a cloud lane launch whose computer does not answer", () => {
@@ -109,6 +111,28 @@ describe("a cloud lane launch whose computer does not answer", () => {
     await vi.waitFor(async () => expect((await service.get({ launchId: LAUNCH_ID }))?.cloud?.instanceId).toBe("another-one"));
     expect(new Set(phases)).toEqual(new Set(["running"]));
     expect(server.starts.every((start) => start.retry !== true)).toBe(true);
+  });
+
+  it.each([
+    ["no launch", (answer: (value: unknown) => void) => answer(null)],
+    ["an error", (_answer: unknown, reject: (error: Error) => void) => reject(new Error("closed"))],
+    ["an older state", (answer: (value: unknown) => void) => answer({ ...HANDED_OFF_RECORD.snapshot, phase: "failed", sequence: 1_000_000 })],
+  ])("takes nothing from the computer before a Retry once the new one is followed: %s", async (_label, answerLate) => {
+    let answer: (value: unknown) => void = () => undefined;
+    let reject: (error: Error) => void = () => undefined;
+    const lateRead = new Promise((resolve, fail) => { answer = resolve; reject = fail; });
+    let reads = 0;
+    const events: ChatLaunchEvent[] = [];
+    const { service } = handedOffLaunch(async () => (++reads === 1 ? await lateRead : await unreachable()), {
+      creator: serverSays({ state: "making", instanceId: "another-one" }).creator, emit: (event) => events.push(event),
+    });
+    const first = service.get({ launchId: LAUNCH_ID });
+    await service.get({ launchId: LAUNCH_ID });
+    await vi.waitFor(async () => expect((await service.get({ launchId: LAUNCH_ID }))?.cloud?.instanceId).toBe("another-one"));
+    answerLate(answer, reject);
+    await first;
+    expect(await service.get({ launchId: LAUNCH_ID })).toMatchObject({ phase: "running", cloud: { instanceId: "another-one", handedOff: false } });
+    expect(events.map((event) => event.type)).not.toContain("launch-removed");
   });
 
   it("stays ended when a read already out comes back, and Delete closes it without the computer", async () => {
@@ -147,13 +171,51 @@ describe("a cloud lane launch that this app saved as failed", () => {
   // Each of these could run the prompt a second time.
   it.each([
     ["the agent had begun", { state: "failed", error: AGENT_BEGAN, ...GONE }, "failed", AGENT_BEGAN],
+    ["the agent had begun, on a computer that is there", { state: "failed", error: "No model." }, "failed", "No model."],
     ["the launch expired on the server, which would start it from the beginning", "unknown", "pending", CLOUD_LAUNCH_UNKNOWN_SENTENCE],
     ["the server doesn't answer", null, "pending", "can't reach"],
   ] as const)("Retry says why, and starts nothing: %s", async (_label, says, agent, why) => {
     const server = serverSays(says as Partial<CloudLaunchRecord> | "unknown" | null, agent);
-    const { service } = handedOffLaunch(unreachable, { creator: server.creator, saved });
+    const { service, callChatAction } = handedOffLaunch(unreachable, { creator: server.creator, saved });
     await expect(service.retry({ launchId: LAUNCH_ID })).rejects.toThrow(why);
     expect(server.starts).toEqual([]);
+    expect(callChatAction).not.toHaveBeenCalled();
+    if (says !== null) expect((await service.get({ launchId: LAUNCH_ID }))?.cloud?.retryRefused).toBe(true);
+  });
+
+  it.each([
+    ["runs", { state: "running" }, "running", "running"],
+    ["is done", { state: "done" }, "done", "completed"],
+  ] as const)("Retry of a launch that another device resumed on the same computer sends nothing, and follows it: it %s", async (_label, says, agent, phase) => {
+    const server = serverSays(says, agent);
+    const { service, callChatAction } = handedOffLaunch(unreachable, { creator: server.creator, saved });
+    expect(await service.retry({ launchId: LAUNCH_ID })).toMatchObject({ phase, error: null });
+    expect(server.starts).toEqual([]);
+    expect(callChatAction.mock.calls.map(([, action]) => action)).not.toContain("retryLaunch");
+  });
+
+  // The start's answer was lost, or its computer was not found in time: the app closed with a failure on the card.
+  it.each([INSTANCE_ID, null])("picks up a launch that failed only here before the hand-off (computer %s), and never sends its prompt again", async (instanceId) => {
+    vi.useFakeTimers();
+    try {
+      const server = serverSays({}, "running");
+      const { service } = handedOffLaunch(unreachable, {
+        creator: server.creator, resumes: true,
+        saved: { ...saved, cloud: { ...HANDED_OFF_RECORD.snapshot.cloud, handedOff: false, binding: null, machineKey: null, instanceId } as never },
+      });
+      const card = async () => await service.get({ launchId: LAUNCH_ID });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await card()).toMatchObject({ phase: "running", error: null, startedAt: HANDED_OFF_RECORD.snapshot.startedAt, cloud: { instanceId: INSTANCE_ID } });
+      // Its computer can't be found for a long time: that is no failure, and the server still ends it.
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(await card()).toMatchObject({ phase: "running", cloud: { checking: true } });
+      server.now({ state: "failed", error: "Lost.", ...GONE, stages: [{ id: "agent", label: "", status: "pending" }] as never });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await card()).toMatchObject({ phase: "failed", error: "Lost.", cloud: { computerGone: true, retryRefused: false } });
+      expect(server.starts).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("Retry after somebody deleted the lane on purpose starts nothing, and the failure goes", async () => {

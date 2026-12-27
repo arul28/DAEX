@@ -6,6 +6,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { CLOUD_LAUNCH_UNKNOWN_SENTENCE } from "../../../../desktop/src/shared/cloudLaunchCard";
 import { isPermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
 import { foreignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
 import type {
@@ -389,9 +390,11 @@ export function createCloudLaunchParents(deps: {
       const reportKey = `${childId}\0${childTurnId}`;
       if (reported.has(reportKey)) return;
       const title = launch.title || launch.laneName;
+      const { computerGone, retryRefused, computerDeletedBy } = launch.cloud ?? {};
       // Its computer is gone and its agent may have worked, or a person deleted the lane: not a start that failed.
-      if (launch.cloud?.retryRefused || (launch.cloud?.computerGone && !failed)) {
-        const saved = reportGone(childId, title, childTurnId, launch.cloud.computerDeletedBy ?? null, stoppedByParent);
+      // The same for a launch that the server no longer has.
+      if (computerGone ? retryRefused || !failed : retryRefused && launch.error === CLOUD_LAUNCH_UNKNOWN_SENTENCE) {
+        const saved = reportGone(childId, title, childTurnId, computerDeletedBy ?? null, stoppedByParent);
         if (saved) reported.add(reportKey);
         return;
       }
@@ -402,7 +405,9 @@ export function createCloudLaunchParents(deps: {
       const spawnKind = child.peer ? "peer" as const : "subagent" as const;
       const status = failed ? "failed" as const : "stopped" as const;
       const why = launch.error?.trim() || (failed ? "The launch failed." : "The launch was cancelled.");
-      const summary = `It never started on ${BRAND.CLOUD_NAME}: ${why}`;
+      // Its agent began on a computer that is still there: it may have the prompt, so the parent looks first.
+      const began = failed && retryRefused === true;
+      const summary = `It ${began ? "stopped" : "never started"} on ${BRAND.CLOUD_NAME}: ${why}`;
       const saved = chats.reportForRemoteChild({
         childSessionId: childId,
         childTitle: title,
@@ -410,7 +415,7 @@ export function createCloudLaunchParents(deps: {
         spawnKind,
         resultStatus: status,
         summary,
-        wakeText: `The chat "${title}" you started did not start on ${BRAND.CLOUD_NAME}. ${why}\n(See its steps with: daex chat launch-status ${childId} --machine cloud)`,
+        wakeText: `The chat "${title}" you started ${began ? "stopped" : "did not start"} on ${BRAND.CLOUD_NAME}. ${why}${began ? " Check the chat before you send its prompt again." : ""}\n(See its steps with: daex chat launch-status ${childId} --machine cloud)`,
         spawnCompletion: { childSessionId: childId, childTitle: title, spawnKind, status, childTurnId, summary },
         // The parent cancelled it itself: its card closes, and nothing wakes the parent.
         ...(stoppedByParent ? { routeQuietly: true } : {}),

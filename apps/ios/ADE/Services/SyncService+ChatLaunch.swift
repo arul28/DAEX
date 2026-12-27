@@ -373,11 +373,11 @@ extension SyncService {
     try await sendChatLaunchAction("chat.startLaunchNow", launchId: launchId)
   }
 
-  /// `chat.startLaunchNow` or `chat.retryLaunch` for a cloud launch the phone knows only from the
+  /// `chat.startLaunchNow` for a cloud launch the phone knows only from the
   /// account server: sent to the launch's own computer, in its copy of the
   /// project. The computer is connected already (`connectLaunchedCloudComputer`);
   /// its project list may land a moment later.
-  func sendCloudLaunchAction(_ action: String, launchId: String, instanceId: String, origin: String?) async throws {
+  func startCloudLaunchNow(launchId: String, instanceId: String, origin: String?) async throws {
     guard let accountKey = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else {
       throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) doesn't list this chat's computer right now. Try again in a moment."])
     }
@@ -415,15 +415,14 @@ extension SyncService {
       }
     }
     let response = try await performCommandRequest(
-      action: action,
+      action: "chat.startLaunchNow",
       args: ["launchId": launchId],
       disconnectOnTimeout: false,
       targetProjectId: target?.projectId,
       targetProjectRootPath: target?.rootPath
     )
     guard response is [String: Any] else {
-      let next = action == "chat.retryLaunch" ? "Check the chat, and send the prompt in a new chat if it isn't there." : "Retry starts the chat again."
-      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "The computer no longer has this start. \(next)"])
+      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "The computer no longer has this start. Retry starts the chat again."])
     }
   }
 

@@ -193,7 +193,9 @@ export function createCloudLaneComputerStages(
     if (!setupSizeReadDue(to, sizeReads.get(launchId), Date.now())) return false;
     sizeReads.set(launchId, { to, at: Date.now() });
     try {
-      return await adoptServerSize(record, await launcher().launchStatus(launchId));
+      const server = await launcher().launchStatus(launchId);
+      // The launch moved to another computer during the read: that one's size comes with it.
+      return server.instanceId === record.snapshot.cloud.instanceId && await adoptServerSize(record, server);
     } catch (error) {
       logger.info("cloud_lane_launch.size_refresh_failed", { launchId, error: getErrorMessage(error) });
       return false;
@@ -258,12 +260,41 @@ export function createCloudLaneComputerStages(
     return request;
   };
 
-  /** Starts (or, the same id again, reads) the launch on the server, asking again while a create is in flight. */
+  /** "Checking the lane…" on the card: nobody can say yet how the launch goes on. */
+  const setChecking = (record: CloudLaneLaunchRecord, checking: boolean): void => {
+    if ((record.snapshot.cloud.checking ?? false) === checking) return;
+    record.snapshot.cloud.checking = checking;
+    publish(record, { persist: false });
+  };
+
+  /** Reads a launch that the server has until it answers. No answer ends nothing, however long it takes. */
+  const readUntilAnswered = async (
+    record: CloudLaneLaunchRecord,
+    signal: AbortSignal,
+    onToken?: (token: string | null) => void,
+  ): Promise<CloudLaunchRecord> => {
+    const since = Date.now();
+    for (;;) {
+      const server = await readOnServer(record, onToken).catch((error: unknown) => {
+        logger.info("cloud_lane_launch.server_read_failed", { launchId: record.snapshot.launchId, error: getErrorMessage(error) });
+        return undefined;
+      });
+      assertActive(record, signal);
+      if (server === null) throw new LaunchEndedOnServer(null);
+      setChecking(record, !server);
+      if (server) return server;
+      await sleep(Date.now() - since > 60_000 ? SERVER_LAUNCH_SLOW_POLL_MS : SERVER_LAUNCH_POLL_MS);
+      assertActive(record, signal);
+    }
+  };
+
+  /** Starts the launch on the server, asking again while a create is in flight. One that the server has is only read, unless the person pressed Retry. */
   const startOnServer = async (
     record: CloudLaneLaunchRecord,
     signal: AbortSignal,
     onToken?: (token: string | null) => void,
   ): Promise<CloudLaunchRecord> => {
+    if ((record.onServer || record.snapshot.cloud.instanceId) && record.retryOnServer !== true) return await readUntilAnswered(record, signal, onToken);
     const api = launcher(onToken);
     if (!(await deps.creator.getAccountToken())) throw new LaunchStepError(`Sign in to ${BRAND.NAME} on this computer first. The new computer joins your account.`);
     const files = await uploadFiles(record, api);
@@ -274,12 +305,11 @@ export function createCloudLaneComputerStages(
     for (;;) {
       try {
         // The same id starts a launch that the server no longer has from the beginning, and its prompt may have run.
-        if (record.snapshot.cloud.instanceId && await readOnServer(record) === null) throw new LaunchEndedOnServer(null);
+        if ((record.onServer || record.snapshot.cloud.instanceId) && await readOnServer(record) === null) throw new LaunchEndedOnServer(null);
         const answer = await api.startLaunch(body);
-        if (record.retryOnServer) {
-          record.retryOnServer = false;
-          persist(record);
-        }
+        record.onServer = true;
+        record.retryOnServer = false;
+        persist(record);
         return answer;
       } catch (error) {
         assertActive(record, signal);
@@ -302,11 +332,11 @@ export function createCloudLaneComputerStages(
   };
 
   /** The launch as the server has it now, or null when it has none. Throws when it doesn't answer, or can't know: another account. */
-  const readOnServer = async (record: CloudLaneLaunchRecord): Promise<CloudLaunchRecord | null> => {
+  const readOnServer = async (record: CloudLaneLaunchRecord, onToken?: (token: string | null) => void): Promise<CloudLaunchRecord | null> => {
     const account = deps.creator.getAccountUserId?.() ?? null;
     if (record.accountUserId && account && account !== record.accountUserId) throw new Error("This launch is on another account.");
     try {
-      return await launcher().launchStatus(record.snapshot.launchId);
+      return await launcher(onToken).launchStatus(record.snapshot.launchId);
     } catch (error) {
       if (error instanceof CloudApiError && error.status === 404) return null;
       throw error;
@@ -344,7 +374,8 @@ export function createCloudLaneComputerStages(
       machineKey,
       holder: record,
       pairMachine: deps.pairMachine,
-      connect: deps.connect,
+      // Long after the start it only looks: each try would wake a computer that sleeps, and keep it awake.
+      connect: (targetId) => (record.snapshot.cloud.checking ? deps.connect(targetId, { background: true }) : deps.connect(targetId)),
       assertActive: () => assertActive(record, signal),
       sleep,
       logger,
@@ -360,8 +391,6 @@ export function createCloudLaneComputerStages(
    */
   type BindPass = {
     abort: AbortController;
-    /** The clone was done when the pass began, so its failure is the launch's (pairing then never ran beside the clone). */
-    afterClone: boolean;
     outcome: { snapshot: ChatLaunchSnapshot | null } | { error: unknown } | null;
     done: Promise<void>;
     wake: Promise<void>;
@@ -375,7 +404,6 @@ export function createCloudLaneComputerStages(
     let wakeUp: () => void = () => undefined;
     const pass: BindPass = {
       abort,
-      afterClone: isCloudLaunchCloned(current()),
       outcome: null,
       done: Promise.resolve(),
       wake: new Promise<void>((resolve) => { wakeUp = resolve; }),
@@ -439,16 +467,15 @@ export function createCloudLaneComputerStages(
         showServerRecord(record, current(), desktopApproval);
       },
     });
-    /** A finished pass: its snapshot, else null for another pass. A failure past the clone ends the launch, as it always did. */
+    /** A finished pass: its snapshot, else null for another pass. A computer that doesn't answer ends nothing: only the server's answer does. */
     const takeBindPass = (): ChatLaunchSnapshot | null => {
       const pass = bind;
       if (!pass?.outcome) return null;
       bind = null;
       if ("snapshot" in pass.outcome) return pass.outcome.snapshot;
       const error = pass.outcome.error;
-      if (pass.afterClone || error instanceof LaunchCancelled || error instanceof CloudCreateCancelled) throw error;
-      // Its time ran beside the clone, which the computer still did: the next pass tries again.
-      logger.info("cloud_lane_launch.bind_during_clone_failed", { launchId, error: getErrorMessage(error) });
+      if (error instanceof LaunchCancelled || error instanceof CloudCreateCancelled) throw error;
+      logger.info("cloud_lane_launch.bind_failed", { launchId, error: getErrorMessage(error) });
       return null;
     };
     try {
@@ -485,8 +512,7 @@ export function createCloudLaneComputerStages(
         if (cloudLaunchComputerGone(server)) throw new LaunchEndedOnServer(server);
         if (server.state === "failed" && record.snapshot.cloud.instanceId && cloudLaunchAgentBegan(server)) {
           // The computer's own launch failed after its agent began: that launch
-          // is the one to hold, so Retry reaches the computer's retry instead
-          // of a server that leaves a started launch as it is.
+          // is the one to hold, because its chat is there. It has no Retry.
           if (bind) await bind.done;
           let snapshot: ChatLaunchSnapshot | null = null;
           try {
@@ -497,20 +523,26 @@ export function createCloudLaneComputerStages(
           bind = null;
           assertActive(record, signal);
           if (snapshot) return snapshot;
+          throw new LaunchEndedOnServer(server);
         }
         if (server.state === "cancelled") throw new LaunchCancelledOnServer(server.endNote ?? null, server.keptComputerId ?? null);
         if (server.state === "failed") throw serverFailure(server, endedOnSignIn);
         // A provider sign-in waits on a person: the time to find the launch starts again after it.
-        if (server.state === "waiting_for_sign_in") clonedAt = null;
+        if (server.state === "waiting_for_sign_in") {
+          clonedAt = null;
+          setChecking(record, false);
+        }
         const signedIn = server.state === "joined" || server.state === "running" || server.state === "done";
         if (signedIn && record.snapshot.cloud.instanceId) {
           if (isCloudLaunchCloned(server)) clonedAt ??= Date.now();
           const snapshot = takeBindPass();
           if (snapshot) return snapshot;
           bind ??= startBindPass(record, current, signal);
-          // Signed in, yet no project or launch shows up there: say so instead of waiting forever.
+          // Signed in, yet no project or launch shows up there: the card says that it checks, and only the server ends the launch.
           if (clonedAt != null && Date.now() - clonedAt > SERVER_LAUNCH_BIND_WAIT_MS && server.state !== "joined") {
-            throw new LaunchStepError(`The new computer started the lane, but ${BRAND.NAME} can't find it there. Retry to look again.`);
+            // Done, and no message waits here for that computer: nothing is left to look for.
+            if (server.state === "done" && record.pendingMessageIds.length === 0) throw new LaunchEndedOnServer(server);
+            setChecking(record, true);
           }
         }
         const pause = sleep(Date.now() - lastProgress > 60_000 ? SERVER_LAUNCH_SLOW_POLL_MS : SERVER_LAUNCH_POLL_MS);
