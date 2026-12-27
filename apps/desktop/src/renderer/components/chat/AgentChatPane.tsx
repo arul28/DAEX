@@ -249,6 +249,7 @@ const CopilotShellAuthCard = lazy(() =>
 import { registerDraftModelSetter } from "./draftModelSeam";
 import { useClaudeModsPrompt } from "./useClaudeModsPrompt";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { isUnsupportedRemoteCommandError } from "../../webclient/adapter/infra/commandCaller";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
 import { formatThreadReviewBlock, threadReviewBatchSignature, threadReviewCountLabel, userMessageTextWithReview, type ChatThreadComment } from "../../../shared/threadComments";
 import {
@@ -5353,6 +5354,16 @@ const ADE_CLOUD_REPEAT_SEND_MS = 5_000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function isUnsupportedWebChatUpdate(error: unknown): boolean {
+  return isWebClientMode() && isUnsupportedRemoteCommandError(error) && error.action === "chat.updateSession";
+}
+
+function reportChatSettingError(error: unknown, fallback: string): string {
+  if (!isUnsupportedWebChatUpdate(error)) return plainErrorText(error, fallback);
+  captureError(error, { handled: true, level: "error" });
+  return `That chat setting wasn't saved. Reconnect or update ${BRAND.NAME} on that computer and try again.`;
 }
 
 function isTurnAlreadyActiveError(error: unknown): boolean {
@@ -24710,7 +24721,6 @@ function AgentChatPaneContent({
       ? pendingNativeControlUpdateRef.current.promise
       : null;
     const updateId = ++nativeControlUpdateCounterRef.current;
-
     const updatePromise = (async () => {
       if (previousUpdate) {
         // Prior mutation already surfaced any error; wait for it to settle so the
@@ -24743,7 +24753,7 @@ function AgentChatPaneContent({
         void refreshSessions().catch(() => {});
       } catch (err) {
         void refreshSessions().catch(() => {});
-        setError(plainErrorText(err, `${BRAND.NAME} couldn't change that chat setting.`));
+        setError(reportChatSettingError(err, `${BRAND.NAME} couldn't change that chat setting.`));
         throw err;
       } finally {
         const pending = pendingNativeControlUpdateRef.current;
@@ -24762,7 +24772,13 @@ function AgentChatPaneContent({
       promise: updatePromise,
     };
 
-    await updatePromise;
+    // Send awaits the original rejection and keeps the draft. The picker
+    // already reported the refusal, so don't reject its fire-and-forget call too.
+    try {
+      await updatePromise;
+    } catch (error) {
+      if (!isUnsupportedWebChatUpdate(error)) throw error;
+    }
   }, [
     draftLaunchConfigScopeKey,
     isPersistentIdentitySurface,
@@ -24842,7 +24858,7 @@ function AgentChatPaneContent({
         patchSessionSummary(targetSessionId, { reasoningEffort: previousReasoningEffort });
       }
       void refreshSessions().catch(() => {});
-      setError(plainErrorText(err, `${BRAND.NAME} couldn't change the reasoning effort.`));
+      setError(reportChatSettingError(err, `${BRAND.NAME} couldn't change the reasoning effort.`));
     });
   }, [
     draftLaunchConfigScopeKey,
@@ -24891,7 +24907,7 @@ function AgentChatPaneContent({
           patchSessionSummary(targetSessionId, { codexDaybreak: current.confirmed });
           if (selectedSessionIdRef.current === targetSessionId) setCodexDaybreak(current.confirmed);
         }
-        setError(plainErrorText(err, `${BRAND.NAME} couldn't change that setting.`));
+        setError(reportChatSettingError(err, `${BRAND.NAME} couldn't change that setting.`));
       });
     updates.set(targetSessionId, { latest: updateId, chain, confirmed: entry.confirmed });
   }, [patchSessionSummary, selectedSessionCodexDaybreak, selectedSessionId]);
@@ -24950,7 +24966,7 @@ function AgentChatPaneContent({
         patchSessionSummary(targetSessionId, { fastMode: previousFastMode, fastTier: previousFastTier });
       }
       void refreshSessions().catch(() => {});
-      setError(plainErrorText(err, `${BRAND.NAME} couldn't change fast mode.`));
+      setError(reportChatSettingError(err, `${BRAND.NAME} couldn't change fast mode.`));
       throw err;
     }).finally(() => {
       const pending = pendingFastModeUpdateRef.current;
@@ -24997,7 +25013,7 @@ function AgentChatPaneContent({
       });
       void refreshSessions().catch(() => {});
     }).catch((err) => {
-      setError(plainErrorText(err, `${BRAND.NAME} couldn't change the speed tier.`));
+      setError(reportChatSettingError(err, `${BRAND.NAME} couldn't change the speed tier.`));
       void refreshSessions().catch(() => {});
     });
   }, [
