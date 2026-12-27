@@ -183,6 +183,12 @@ it("distinguishes incomplete reports from stops and admits recurring save failur
   const { items } = await request(async (harness) => {
     seedComputer(harness, { machine_key: "private-machine" });
     const url = new URL("https://directory.test/cloud/backups/report");
+    const scope = Sentry.getCurrentScope();
+    scope.setUser({ id: "ambient-user" });
+    scope.setTag("origin", "ambient-tag");
+    scope.setExtra("detail", "ambient-extra");
+    scope.addBreadcrumb({ message: "ambient-data" });
+    scope.addAttachment({ filename: "ambient-file", data: '"ambient-bytes"' });
     const start = Date.now() + 2 * HOUR;
     const clock = vi.spyOn(Date, "now").mockReturnValue(start);
     const report = async (lanes: unknown[], interrupted?: boolean) => {
@@ -196,19 +202,25 @@ it("distinguishes incomplete reports from stops and admits recurring save failur
       await report([stop], true);
       await report([]); // Older client, no known cause.
       await report([stop, { laneId: "lane-missing", state: "saved", fingerprint: "d".repeat(64) }], true);
-      for (const [type, hour] of [["default", 0], ["mac", 0], ["mac", 0], ["mac", 1]] as const) {
+      for (const [type, hour] of [["default", 0], ["mac", 0], ["mac", 0], ["mac", 1], ["mac", 2]] as const) {
         clock.mockReturnValue(start + hour * HOUR);
         harness.exec("update cloud_computers set type = ?", type);
         await report([stop, { laneId: "lane-failed", state: "failed", failurePhase: "read" }], true);
       }
+      Sentry.captureMessage("fixture.control");
     } finally {
       clock.mockRestore();
     }
   }, () => Response.json({}));
-  const events = items.filter(item => item.type === "event").map(item => item.body);
+  const sent = items.filter(item => item.type === "event").map(item => item.body);
+  expect(sent.find(e => e.message === "fixture.control")?.tags.origin).toBe("ambient-tag");
+  expect(items.filter(item => item.type === "attachment").map(item => item.body)).toEqual(["ambient-bytes"]);
+  const events = sent.filter(e => e.message !== "fixture.control");
+  expect(JSON.stringify(events)).not.toContain("ambient-");
+  for (const e of events) expect(e).toMatchObject({ message: "cloud.backup_save_failed", fingerprint: ["cloud.backup_save_failed"] });
   expect(events.map(({ tags }) => [tags.component, tags.failure_code, tags.failure_step]).sort()).toEqual([
     ["linux", "backup_missing", "verify"], ["linux", "lane_failed", "read"], ["linux", "report_incomplete", "report"],
-    ["mac", "lane_failed", "read"], ["mac", "lane_failed", "read"],
+    ["mac", "lane_failed", "read"], ["mac", "lane_failed", "read"], ["mac", "lane_failed", "read"],
   ]);
 });
 

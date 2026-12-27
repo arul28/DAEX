@@ -181,9 +181,18 @@ export function captureCloudWork(
         try {
           const title = `${event}: ${platform} ${code} (${step})`;
           lastBackupTitle = lastBackupTitle === title ? `${title} (repeat)` : title;
-          Sentry.captureMessage(lastBackupTitle, {
-            level: "warning", fingerprint: [event],
-            tags: { area: "cloud", component: platform, failure_code: code, failure_step: step },
+          const tags = { area: "cloud", component: platform, failure_code: code, failure_step: step };
+          Sentry.withScope(scope => {
+            scope.addEventProcessor(({ event_id, timestamp, platform, release, dist, environment }, hint) => {
+              // Attachments travel beside the event. Leave the caller's scope intact for other captures.
+              hint.attachments = [];
+              return {
+                event_id, timestamp, platform, release, dist, environment,
+                message: event, level: "warning", fingerprint: [event],
+                tags: { worker: "ade-account-directory", ...tags },
+              };
+            });
+            Sentry.captureMessage(lastBackupTitle, { level: "warning", fingerprint: [event], tags });
           });
         } catch {
           // A broken SDK must not prevent the existing PostHog report or the other phases.
