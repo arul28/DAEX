@@ -2561,6 +2561,7 @@ import {
 } from "../../../shared/chatErrorPresentation";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { classifyProviderAccountRefusal } from "../../../shared/providerAccountRefusal";
+import { captureProblem } from "../../../shared/sentry/capture";
 import { resolveCursorCloudCreateCloudExtras } from "./cursorCloudCreateOptions";
 import type {
   DroidSdkAskUserRequest,
@@ -14937,6 +14938,11 @@ export type ChatAccountUsage = {
   /** Notes live turn activity so on-demand quota pollers (e.g. Antigravity) stay fresh while active. */
   noteProviderTurnActivity?: (provider: string) => void;
 };
+
+// The SDK's missing-conversation result is narrower than a turn's stale-session
+// signals. An ambiguous "invalid session" can still be a provider failure.
+const CLAUDE_MISSING_CONVERSATION = /^(?:Claude Code returned an error result:\s*)?No conversation found(?: with session ID\b|[.!]?$)/i;
+let reportedMissingClaudeWarmup = false;
 
 /** Claude could not resume the thread id it was given. */
 function isClaudeStaleSessionError(err: unknown): boolean {
@@ -66429,6 +66435,7 @@ export function createAgentChatService(args: {
 
     const warmupTask = (async () => {
       let assignedSessionId: string | null = null;
+      let startingResume = false;
       const clearAssignedSessionId = () => {
         if (assignedSessionId && runtime.sdkSessionId === assignedSessionId) {
           runtime.sdkSessionId = null;
@@ -66510,7 +66517,10 @@ export function createAgentChatService(args: {
           clearAssignedSessionId();
           return;
         }
-        const warm = await (claudeSdkIfLoaded() ?? await claudeSdkLoad).startup({ options });
+        const sdk = claudeSdkIfLoaded() ?? await claudeSdkLoad;
+        startingResume = Boolean(options.resume);
+        const warm = await sdk.startup({ options });
+        startingResume = false;
         if (warmupStopped()) {
           clearAssignedSessionId();
           try { warm.close(); } catch { /* ignore */ }
@@ -66538,7 +66548,14 @@ export function createAgentChatService(args: {
         if (warmupStopped()) return; // expected — teardown killed the warm query
         const errorMessage = error instanceof Error ? error.message : String(error);
         const isUsageLimit = isClaudeSessionQuotaText(errorMessage) || isClaudeBillingRefusalText(errorMessage);
-        if (!isUsageLimit && isClaudeRuntimeAuthError(error)) {
+        const warmupVersionRejection = detectClaudeVersionRejectionInError(error);
+        const isAuthFailure = !isUsageLimit && isClaudeRuntimeAuthError(error);
+        // Only the SDK rejecting a resumed conversation (including a fork source).
+        // Keep the pointer for the next turn's existing continuity recovery.
+        const missingConversation = startingResume && !isAuthFailure && !isUsageLimit && !warmupVersionRejection
+          && CLAUDE_MISSING_CONVERSATION.test(errorMessage.trim())
+          && !classifyProviderAccountRefusal(errorMessage);
+        if (isAuthFailure) {
           // Never turn an unreadable/locked Keychain during prewarm into a confirmed sign-out.
           const keychainUnreadable = (
             await probeClaudeKeychainLogin(
@@ -66563,10 +66580,19 @@ export function createAgentChatService(args: {
               message: CLAUDE_RUNTIME_AUTH_ERROR,
             });
           }
+        } else if (missingConversation) {
+          // Keep the once-per-process warning budget separate from provider health.
+          if (!managed.closed && !managed.deleted && !reportedMissingClaudeWarmup) {
+            reportedMissingClaudeWarmup = true;
+            captureProblem("Claude warmup could not resume a missing conversation", {
+              level: "warning",
+              tags: { provider: "claude", scope: "session", phase: "prewarm", reason: "session-missing" },
+              fingerprint: ["chat", "claude", "prewarm", "session-missing"],
+            });
+          }
         } else {
           reportChatProviderFailure(managed, "claude", errorMessage);
         }
-        const warmupVersionRejection = detectClaudeVersionRejectionInError(error);
         if (warmupVersionRejection) {
           // A refused pre-warm ran nothing; warm the session once more on the new build.
           void handleClaudeChatVersionRejection(managed, runtime, warmupVersionRejection, {
@@ -66578,10 +66604,9 @@ export function createAgentChatService(args: {
               },
           });
         }
-        logger.warn("agent_chat.claude_prewarm_failed", {
-          sessionId: managed.session.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        logger.warn("agent_chat.claude_prewarm_failed", missingConversation
+          ? { scope: "session", reason: "session-missing" }
+          : { sessionId: managed.session.id, error: errorMessage });
         try { runtime.warmQuery?.close(); } catch { /* ignore */ }
         runtime.warmQuery = null;
         if (!runtime.query) runtime.appliedPermissionMode = null;

@@ -122,12 +122,6 @@ vi.mock("../ai/tools/systemPrompt", () => ({
   composeSystemPrompt: vi.fn(() => "system prompt"),
 }));
 vi.mock("../ai/claudeModelUtils", () => ({ resolveClaudeCliModel: vi.fn((model: string) => model) }));
-vi.mock("../ai/providerRuntimeHealth", () => ({
-  getProviderRuntimeHealth: vi.fn(() => null),
-  reportProviderRuntimeAuthFailure: vi.fn(),
-  reportProviderRuntimeFailure: vi.fn(),
-  reportProviderRuntimeReady: vi.fn(),
-}));
 vi.mock("../ai/claudeRuntimeProbe", () => ({
   CLAUDE_RUNTIME_AUTH_ERROR: "Claude authentication failed",
   isClaudeRuntimeAuthError: vi.fn(() => false),
@@ -148,6 +142,8 @@ vi.mock("../../../shared/chatTranscript", async (importOriginal) => ({
 }));
 
 import * as claudeAgentSdk from "@anthropic-ai/claude-agent-sdk";
+import * as sentry from "../../../shared/sentry/capture";
+import { getProviderRuntimeHealth, resetProviderRuntimeHealth } from "../ai/providerRuntimeHealth";
 import { registerComposioAppsWarm } from "../composio/composioAppsCache";
 import { createAgentChatService } from "./agentChatService";
 import type { ClaudeSubprocessReaper } from "./claudeSubprocessReaper";
@@ -325,12 +321,57 @@ beforeEach(() => {
 
 afterEach(async () => {
   await Promise.all(activeServices.splice(0).map((service) => service.disposeAll()));
+  resetProviderRuntimeHealth("claude");
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
 describe("Claude query lifecycle", () => {
+  it("keeps a missing warmup conversation local to the chat and resumes the same thread on send", async () => {
+    const { service, session, logger } = await createDrivenSession([]);
+    await resetReasoningEffort(service, session.id);
+    const health = getProviderRuntimeHealth("claude");
+    expect(health?.state).toBe("ready");
+    const capture = vi.spyOn(sentry, "captureProblem");
+    const startup = vi.mocked(claudeAgentSdk.startup).mockClear();
+    const query = vi.mocked(claudeAgentSdk.query).mockClear();
+    const warm = async (message: string) => {
+      logger.info.mockClear();
+      startup.mockRejectedValueOnce(new Error(message));
+      await service.warmupModel({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5" });
+      await vi.waitFor(() => expect(logger.info).toHaveBeenCalledWith("agent_chat.claude_prewarm_settled", expect.anything()));
+    };
+
+    const missing = "No conversation found with session ID: sdk-query-lifecycle /private/fixture sample-prompt";
+    await warm("Claude Code returned an error result: " + missing);
+    await warm(missing);
+    expect(startup.mock.calls.map(([call]) => call?.options?.resume)).toEqual(["sdk-query-lifecycle", "sdk-query-lifecycle"]);
+    expect(query).not.toHaveBeenCalled();
+    expect(getProviderRuntimeHealth("claude")).toBe(health);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture.mock.calls[0]?.[1]).toMatchObject({
+      level: "warning",
+      tags: { provider: "claude", scope: "session" },
+      fingerprint: ["chat", "claude", "prewarm", "session-missing"],
+    });
+    const warnings = logger.warn.mock.calls.filter(([event]) => event === "agent_chat.claude_prewarm_failed");
+    expect(warnings).toHaveLength(2);
+    const reported = JSON.stringify([capture.mock.calls, warnings]);
+    for (const value of [session.id, "sdk-query-lifecycle", "/private/fixture", "sample-prompt"]) {
+      expect(reported).not.toContain(value);
+    }
+
+    await warm("failed to spawn Claude");
+    expect(getProviderRuntimeHealth("claude")?.state).toBe("runtime-failed");
+    expect(capture).toHaveBeenCalledTimes(2);
+    expect(capture.mock.calls[1]?.[1]?.fingerprint).toEqual(["provider", "claude", "runtime-failed", "spawn-failed"]);
+    expect(startup).toHaveBeenCalledTimes(3);
+    expect(query).not.toHaveBeenCalled();
+    await service.runSessionTurn({ sessionId: session.id, text: "Continue." });
+    expect(query.mock.calls.map(([call]) => call.options?.resume)).toEqual(["sdk-query-lifecycle"]);
+  });
+
   it("reaps the session subprocesses when a reasoning change resets the query", async () => {
     const { service, reaper, session } = await createDrivenSession([]);
 
