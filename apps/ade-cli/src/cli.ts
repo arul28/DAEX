@@ -39303,6 +39303,7 @@ async function runServe(
         });
       }
       sweepGithubHeader(root);
+      runtime.agentChatService?.passOnWaitingChildCards?.();
     },
     // A project removed during a repair's teardown: that teardown already
     // handed its emulators off, and nothing will re-adopt them.

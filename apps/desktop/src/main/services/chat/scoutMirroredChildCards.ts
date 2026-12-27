@@ -60,3 +60,55 @@ export function buildMirroredChildPendingRequest(
     },
   };
 }
+
+/** The same card one chat further up: a new id, still the words and the name of the chat that asks. */
+export function passOnMirroredRequest(viaSessionId: string, request: PendingInputRequest): PendingInputRequest {
+  const id = mirroredChildCardItemId(viaSessionId, request.itemId ?? request.requestId);
+  return { ...request, requestId: id, itemId: id };
+}
+
+/** True for a card a chat passes on for one below it, not one of its own. */
+export function isPassedOnCard(childItemId: string): boolean {
+  return parseMirroredChildCardItemId(childItemId) !== null;
+}
+
+/** A chat's link to the one that started it. `stays`: nobody took it out (`staysWithSpawner`). */
+export type ChildCardLink = { parentId: string; subagent: boolean; stays: boolean };
+
+/**
+ * Where a child's card shows: in `toId` here, or (`away`) with a parent this
+ * service does not have, reached through the last chat of `path`. `path` starts
+ * with the chat that asks (or that brought the card here). `fromPeer` (away
+ * only): that last chat reports to nobody, so a scout there does not show it.
+ */
+export type ChildCardRoute = { toId: string; away: boolean; path: readonly string[]; fromPeer?: true };
+
+/**
+ * The nearest Lead above a chat, by the crew Work shows under it (`crewOf`): a
+ * subagent or a peer nobody took out, at any depth. The chats between show no
+ * copy. A scout has only the cards of its own subagents.
+ */
+export function routeChildCard(
+  childId: string,
+  link: ChildCardLink | null,
+  deps: {
+    linkOf(sessionId: string): ChildCardLink | null;
+    placeOf(sessionId: string): "lead" | "scout" | "between" | "away" | "none";
+  },
+  passedOn = false,
+): ChildCardRoute | null {
+  const path = [childId];
+  for (let at = link; at?.stays && !path.includes(at.parentId); at = deps.linkOf(at.parentId)) {
+    const place = deps.placeOf(at.parentId);
+    if (place === "none" || (place === "scout" && (passedOn || path.length > 1 || !at.subagent))) return null;
+    if (place === "away") return { toId: at.parentId, away: true, path, ...(at.subagent ? {} : { fromPeer: true as const }) };
+    if (place !== "between") return { toId: at.parentId, away: false, path };
+    path.push(at.parentId);
+  }
+  return null;
+}
+
+export function sameChildCardRoute(a: ChildCardRoute, b: ChildCardRoute): boolean {
+  // Between two chats here the way does not matter; one elsewhere knows the card by the chat that sent it.
+  return a.toId === b.toId && a.away === b.away && (!a.away || a.path.at(-1) === b.path.at(-1));
+}

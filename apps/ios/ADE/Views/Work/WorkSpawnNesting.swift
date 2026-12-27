@@ -1077,6 +1077,14 @@ func workChildChatInfoStatus(_ phase: CanonicalSessionPhase) -> WorkSubagentSnap
   }
 }
 
+/// What a chat that needs the person asks, in its agent's own words. Mirrors
+/// the desktop's `askWordsOf`.
+func workChildAskWords(_ child: TerminalSessionSummary) -> String {
+  let words = (child.attentionMessage ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+  if !words.isEmpty { return words }
+  return child.signInNeeded == nil ? "Open to answer" : "Sign in needed"
+}
+
 /// Chat Info's subagent list with the parent's child chats folded in.
 ///
 /// The parent's transcript names each child it spawned. Two gaps remain, and
@@ -1117,6 +1125,7 @@ func workChatInfoSubagentsWithChildChats(
     }
     let childPhase = phase(child)
     next.needsInput = childPhase == .needsYou
+    next.childAsk = next.needsInput ? workChildAskWords(child) : nil
     next.childStatusNote = child.statusNote
     next.childWaitsLine = waitsLine(child)
     // The row says what the child chat's card and Work row say. A row the
@@ -1155,6 +1164,7 @@ func workChatInfoSubagentsWithChildChats(
       updatedAt: child.lastActivityAt,
       spawnKind: .subagent,
       needsInput: childPhase == .needsYou,
+      childAsk: childPhase == .needsYou ? workChildAskWords(child) : nil,
       childStatusNote: child.statusNote,
       childWaitsLine: waitsLine(child)
     ))

@@ -5925,6 +5925,7 @@ struct WorkSessionDestinationContent: View {
       }
       var next = snapshot
       next.needsInput = true
+      next.hasOpenCard = true
       return next
     }
   }
