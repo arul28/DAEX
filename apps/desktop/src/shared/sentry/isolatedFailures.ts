@@ -30,6 +30,8 @@ export const ISOLATED_FAILURES = {
     peer_apply: hostFailures,
     cloud_save: ["chat_payload", "session_payload", "capsule_payload", "pre_stop"],
     cloud_restore: ["capsule_corrupt", "kept_lane", "kept_chat", "kept_cleanup"],
+    cloud_memory_guard: ["chat_process_killed"],
+    cloud_idle_sleep: ["signed_out", "no_access", "unreadable", "provider", "still_running", "preparation"],
     account_publish: ["snapshot_failed", "machine_key_unavailable", "session_unreadable", "directory_unavailable"],
     lane_share_move: ["pack", "land"],
     provider_registry: ["malformed"],

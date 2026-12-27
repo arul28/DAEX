@@ -19,6 +19,8 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import type { MachinePower } from "../../../../desktop/src/shared/types/power";
+import * as sentry from "../../../../desktop/src/shared/sentry/capture";
+import { startCloudMemoryGuard, tellChatsOfCloudMemoryKill } from "./cloudMemoryGuard";
 import { parseDarwinPsOutput, readDarwinPtyForeground } from "../../../../desktop/src/main/services/pty/procForeground";
 import {
   createMachinePowerMonitor,
@@ -1485,8 +1487,63 @@ describe("cloud idle sleep freeze", () => {
     fs.rmSync(home, { recursive: true, force: true });
   });
 
+  it("reports only repeated kills matched to their own chats, keeping commands out of warnings", () => {
+    const enabled = vi.spyOn(sentry, "isSentryActive").mockReturnValue(false);
+    const report = vi.spyOn(sentry, "captureProblem").mockImplementation(() => {});
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), kill: vi.fn() });
+    spawnMock.mockReturnValueOnce(child);
+    vi.spyOn(fs, "readFileSync").mockReturnValueOnce("MemTotal: 4194304 kB");
+    const logger = { warn: vi.fn() };
+    const notices = vi.fn(() => ({ told: 1, notAChat: false }));
+    const guard = startCloudMemoryGuard({ platform: "linux", logger, onKill: (kill, confirm) => {
+      tellChatsOfCloudMemoryKill([{ agentChatService: { reportCloudMemoryKill: notices } }], kill, logger, confirm);
+    } });
+    const killed = (owner: string) => child.stdout.emit("data", Buffer.from(`killed 8192 ${owner} 42 1048576 private-command\n`));
+    try {
+      killed("private-owner");
+      enabled.mockReturnValue(true);
+      killed("-");
+      killed("private-owner");
+      vi.advanceTimersByTime(11 * minute);
+      killed("private-owner");
+      expect(report).not.toHaveBeenCalled();
+      for (let i = 0; i < 2; i++) killed("private-owner");
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(notices).toHaveBeenCalledTimes(6);
+      expect(logger.warn).toHaveBeenCalledTimes(6);
+      expect(JSON.stringify([logger.warn.mock.calls, report.mock.calls])).not.toContain("private-");
+    } finally { guard?.dispose(); }
+  });
+
+  it("requires three idle failures after a busy refusal or use, ignoring a wake drain", async () => {
+    vi.spyOn(sentry, "isSentryActive").mockReturnValue(true);
+    const report = vi.spyOn(sentry, "captureProblem").mockImplementation(() => {});
+    let attempts = 0;
+    const draining = vi.fn(() => false);
+    const computer = idleComputer({ draining, ask: async () => {
+      throw Object.assign(new Error("private-message"), { code: ++attempts === 3 ? "computer_busy" : "no_access" });
+    } });
+    const reach = async (count: number) => {
+      for (let i = 0; i < 30 && attempts < count; i++) {
+        await computer.keepAwake.tick();
+        computer.sleepFor(minute);
+      }
+      expect(attempts).toBe(count);
+    };
+    try {
+      await reach(5);
+      await computer.keepAwake.noteUse();
+      await reach(7);
+      expect(report).not.toHaveBeenCalled();
+      draining.mockReturnValueOnce(true);
+      await reach(8);
+      expect(report).toHaveBeenCalledWith("DAEX operation failed", expect.objectContaining({ fingerprint: ["brain", "cloud_idle_sleep", "no_access"] }));
+    } finally { computer.keepAwake.dispose(); }
+  });
+
   /** A computer idle since its start; `ask` answers its idle-sleep ask. */
   function idleComputer(options: {
+    draining?: () => boolean;
     instanceId?: string;
     ask?: (signal?: AbortSignal) => Promise<void>;
     busyAtLastLook?: boolean;
@@ -1506,7 +1563,7 @@ describe("cloud idle sleep freeze", () => {
       now: () => clock,
       readBusy: async () => {
         looks += 1;
-        // The tick's own read, then the last look after the save.
+        if (options.draining?.()) return { busy: true, reasons: ["chat_messages"] };
         const lastLook = events.includes("save");
         if (lastLook) events.push(`look frozen=${holds()}`);
         if (lastLook) options.duringLastLook?.(keepAwake);

@@ -102297,8 +102297,8 @@ export function createAgentChatService(args: {
       if (row) {
         try {
           managed = ensureManagedSession(kill.sessionId);
-        } catch (error) {
-          logger.warn("agent_chat.cloud_memory_kill_load_failed", { sessionId: kill.sessionId, error: getErrorMessage(error) });
+        } catch {
+          logger.warn("agent_chat.cloud_memory_kill_load_failed", { operation: "notify_chat", phase: "load_owner", outcome: "failed" });
         }
       }
       targets = managed ? [managed] : [];

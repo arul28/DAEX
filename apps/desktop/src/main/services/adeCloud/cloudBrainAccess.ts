@@ -96,6 +96,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
     credentials,
     client,
     server,
+    readAccess: () => readCloudAccess(credentials),
     /**
      * Wakes the cloud box behind an account machine a call names. False for
      * any other machine, or with no access to ADE Cloud; throws when out of hours.

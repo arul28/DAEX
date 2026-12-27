@@ -37362,11 +37362,11 @@ async function runServe(
   const cloudMemoryGuardModule = isAdeCloudComputer() ? await import("./services/power/cloudMemoryGuard") : null;
   const cloudMemoryGuard = cloudMemoryGuardModule?.startCloudMemoryGuard({
     logger: headlessProjectLogger,
-    onKill: (kill) => {
+    onKill: (kill, confirmOwner) => {
       void (async () => {
-        cloudMemoryGuardModule.tellChatsOfCloudMemoryKill(await bootedRuntimes(), kill, headlessProjectLogger);
-      })().catch((error: unknown) => {
-        headlessProjectLogger.warn("cloud.memory_guard_tell_failed", { error: error instanceof Error ? error.message : String(error) });
+        cloudMemoryGuardModule.tellChatsOfCloudMemoryKill(await bootedRuntimes(), kill, headlessProjectLogger, confirmOwner);
+      })().catch(() => {
+        headlessProjectLogger.warn("cloud.memory_guard_tell_failed", { phase: "notify_runtimes", outcome: "failed" });
       });
     },
   }) ?? null;
@@ -37999,9 +37999,10 @@ async function runServe(
         adeHome: layout.adeDir,
         readBusy: readCloudBusy,
         requestIdleSleep: async (instanceId, extras) => {
-          const client = await (await getCloudBrainAccess()).client();
-          if (!client) throw new Error(`no ${BRAND.CLOUD_NAME} access`);
-          await client.requestIdleSleep(instanceId, { backupReportId: extras?.backupReportId ?? null, signal: extras?.signal });
+          // Same single access check as client(), retaining its bounded reason.
+          const access = await (await getCloudBrainAccess()).readAccess();
+          if (access.state !== "ready") throw Object.assign(new Error(`no ${BRAND.CLOUD_NAME} access`), { code: access.state });
+          await access.provider.requestIdleSleep(instanceId, { backupReportId: extras?.backupReportId ?? null, signal: extras?.signal });
         },
         // Past the freeze's limit after the server's yes: the sleep failed only when the
         // server reads this computer running again. A Mac reads "stopped" from the 200 on,
