@@ -914,10 +914,15 @@ function TopSessionsCard({
 
 const NO_PROJECT_REASON = "Open a project first";
 
+/** Whether a scope reads through the open project. In the browser, "This computer" is the project's. */
+function scopeNeedsProject(scope: AdeUsageScope): boolean {
+  return scope === "project" || (scope === "machine" && isWebClientMode());
+}
+
 /**
- * Whose usage the page shows. The settings segmented control, with one option
- * that can be out of reach: "This project" stays visible, dimmed, with the
- * reason, while no project is open.
+ * Whose usage the page shows. The settings segmented control, with options
+ * that can be out of reach: one that needs a project stays visible, dimmed,
+ * with the reason, while none is open.
  */
 function ScopeControl({
   value,
@@ -942,7 +947,7 @@ function ScopeControl({
     >
       {options.map((option) => {
         const active = option.value === value;
-        const blocked = option.value === "project" && !projectOpen;
+        const blocked = !projectOpen && scopeNeedsProject(option.value);
         return (
           <button
             key={option.value}
@@ -994,10 +999,10 @@ export function AdeUsageSection() {
   const theme = useAppStore((state) => state.theme);
   const [preset, setPreset] = React.useState<AdeUsageRangePreset>(() => readPreset());
   const [savedScope, setSavedScope] = React.useState<AdeUsageScope>(() => readScope());
-  // With no project open there is no "This project" to read, so a saved choice
-  // of it shows the account instead. The saved choice itself stays.
+  // With no project open, a saved choice that needs one shows the account
+  // instead. The saved choice itself stays.
   const projectOpen = useActiveProjectRoot() !== null;
-  const scope: AdeUsageScope = savedScope === "project" && !projectOpen ? "account" : savedScope;
+  const scope: AdeUsageScope = !projectOpen && scopeNeedsProject(savedScope) ? "account" : savedScope;
   const navigate = useNavigate();
   const [cacheScope, setCacheScope] = React.useState<string | null>(null);
   const [stats, setStats] = React.useState<AdeUsageStats | null>(null);
@@ -1277,7 +1282,7 @@ export function AdeUsageSection() {
   // A new account: no project, and nothing used on any day. On the web with no
   // computer at all the read has nobody to answer it, which is the same thing.
   const account = useCloudAccount(!projectOpen);
-  const noComputers = isWebClientMode() && account != null && cloudAccountComputers(account).total === 0;
+  const noComputers = isWebClientMode() && cloudAccountComputers(account)?.total === 0;
   const firstTime = !projectOpen && scope === "account" && (noComputers ? !stats || isEmpty : isEmpty && preset === "all");
 
   // Both PR figures come from GitHub, so they are read from the labeled
