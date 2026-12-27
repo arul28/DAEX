@@ -103,6 +103,7 @@ describe("createCloudRunnerReleaser", () => {
     ];
     const actions: CloudMachineActionArgs[] = [];
     const machines: CloudRunnerReleaseMachines = {
+      runnerChatsArchived: async () => {},
       moveRunnerChat: async () => ({ ok: true, moved: 0 }),
       list: vi.fn(async () => makeOkList(boxes)),
       run: vi.fn(async (args): Promise<CloudMachineActionResult> => {
@@ -172,6 +173,7 @@ describe("createCloudRunnerReleaser", () => {
     const refusedMoves = new Set<string>();
 
     const makeMachines = (): CloudRunnerReleaseMachines => ({
+      runnerChatsArchived: async () => {},
       moveRunnerChat: async ({ fromChatId, toChatId }) => {
         // The server refuses a move onto the same id.
         if (!online || refusedMoves.has(fromChatId) || fromChatId === toChatId) throw new Error("not now");
@@ -305,6 +307,7 @@ describe("createCloudRunnerReleaser", () => {
     const deleted: string[] = [];
     const moves: Array<[string, string]> = [];
     const machines: CloudRunnerReleaseMachines = {
+      runnerChatsArchived: async () => {},
       moveRunnerChat: async ({ fromChatId, toChatId }) => {
         moves.push([fromChatId, toChatId]);
         return { ok: true, moved: 1 };

@@ -17,7 +17,7 @@ import { formatMeasuredBytes } from "../storage/storageView";
 import { originUrlForBinding } from "../../lanes/laneMachines";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
 import { ImportAppsRow } from "../ImportAppsSection";
-import { isSettingAvailable, settingsEntryById } from "../settingsManifest";
+import { SETTINGS_PROJECT_PARAM, isSettingAvailable, settingsEntryById } from "../settingsManifest";
 import { ModernRow, ModernRows, ModernSection, SettingsLead, SettingsMore, SettingsSubPageHeader } from "../primitives";
 import { readCopySize, requestRemoveCopy, retryProjectList, useProjectEntries, type ProjectEntry } from "./projectEntries";
 import { useProjectMcpSettings } from "../mcp/mcpProjectSettings";
@@ -384,7 +384,7 @@ export function ProjectsSettingsPage() {
   const location = useLocation();
   const settings = useProjectMcpSettings();
   const { index } = settings;
-  const selected = new URLSearchParams(location.search).get("projectDetails");
+  const selected = new URLSearchParams(location.search).get(SETTINGS_PROJECT_PARAM);
   const { state: listState, entries, sources, detail } = useProjectEntries(selected);
   const summaries = useMemo(() => {
     if (!entries || !index || detail) return null;
@@ -392,8 +392,8 @@ export function ProjectsSettingsPage() {
   }, [detail, entries, index]);
   const selectProject = (id: string | null) => {
     const search = new URLSearchParams(location.search);
-    if (id) search.set("projectDetails", id);
-    else search.delete("projectDetails");
+    if (id) search.set(SETTINGS_PROJECT_PARAM, id);
+    else search.delete(SETTINGS_PROJECT_PARAM);
     navigate({ pathname: location.pathname, search: `?${search.toString()}` }, { replace: !id });
   };
 

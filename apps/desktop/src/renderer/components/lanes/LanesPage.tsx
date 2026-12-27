@@ -95,6 +95,7 @@ import { useLanesPageMachines } from "./useLanesPageMachines";
 import { laneCompareBase, laneRebaseLine, useLaneRebaseNeeds, type LaneRebaseLine, type LaneRebaseScanMachine } from "./laneRebaseNeeds";
 import { confirmForeignLaneDeleted, requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
+import { archiveLane } from "../cloudLane/archiveLane";
 import { deleteCloudLaneWithCheck, useCloudLaneDelete } from "../cloudLane/deleteCloudLane";
 import { RestingCloudLaneDetail } from "./RestingCloudLaneDetail";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
@@ -1462,7 +1463,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
           continue;
         }
         try {
-          await window.ade.lanes.archive({ laneId: target.laneId }, target.pin);
+          await archiveLane(target.laneId, target.pin);
           if (target.machineId && target.pin) touchedMachineIds.add(target.machineId);
         } catch (err) {
           errors.push(`${lane.name}: ${machineErrorText(err)}`);
@@ -2259,12 +2260,14 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     if (foreignManageKey && !foreignManageRow && !laneActionBusy) setForeignManageKey(null);
   }, [foreignManageKey, foreignManageRow, laneActionBusy]);
 
+  const isRestingCloudLane = useCallback((row: MachineLane): boolean => !row.online && restingMachineIds.has(row.machineId)
+    && row.pin != null && cloud.isCloudLane(row.pin, row.lane.id), [cloud, restingMachineIds]);
+
   const openForeignManage = useCallback((row: MachineLane, initialTab: ManageLaneTab | null = null) => {
     if (row.lane.laneType === "primary") return;
     // A sleeping ADE Cloud lane is managed from the account: its size, free
     // and delete need no wake. It opens on its Computer tab.
-    const restingCloudLane = !row.online && restingMachineIds.has(row.machineId)
-      && row.pin != null && cloud.isCloudLane(row.pin, row.lane.id);
+    const restingCloudLane = isRestingCloudLane(row);
     if (machineBlockedReason(row) && !restingCloudLane) return;
     // Its row may be hidden by the Computer filter; the dialog comes first.
     revealLanesUnderMachineFilter([foreignLaneKey(row.machineId, row.lane.id)]);
@@ -2273,7 +2276,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     setDeleteForce(false);
     setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
     setForeignManageKey(row.key);
-  }, [cloud, restingMachineIds, revealLanesUnderMachineFilter]);
+  }, [isRestingCloudLane, revealLanesUnderMachineFilter]);
   openForeignManageRef.current = openForeignManage;
 
   /**
@@ -2289,7 +2292,8 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     const key = foreignManageKey;
     const row = key ? foreignRowByKeyRef.current.get(key) ?? null : null;
     if (!row || row.lane.laneType === "primary") return false;
-    const reason = machineBlockedReason(row);
+    // The account archives a sleeping cloud lane, with no wake.
+    const reason = kind === "archive" && isRestingCloudLane(row) ? null : machineBlockedReason(row);
     if (reason || !row.pin) {
       setLaneActionError({ message: reason ?? `${row.machineName} is unavailable`, kind: "status" });
       return false;
@@ -2315,12 +2319,12 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
       // That machine has no change feed here; ask the shared union to re-read it.
       requestCrossMachineLanesForMachine(row.machineId);
     }
-  }, [clearForeignSelection, foreignManageKey, foreignRowByKeyRef]);
+  }, [clearForeignSelection, foreignManageKey, foreignRowByKeyRef, isRestingCloudLane]);
 
   const archiveForeignLane = useCallback(() => runForeignLaneAction(
     "archive",
     "Archiving lane...",
-    (row) => window.ade.lanes.archive({ laneId: row.lane.id }, row.pin),
+    (row) => archiveLane(row.lane.id, row.pin),
   ), [runForeignLaneAction]);
 
   const deleteForeignLane = useCallback((options?: CloudLaneDeleteOptions) => {
@@ -2328,9 +2332,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     const row = key ? foreignRowByKeyRef.current.get(key) ?? null : null;
     if (!row || row.lane.laneType === "primary") return;
     // A sleeping ADE Cloud lane is deleted from the account, with no wake.
-    const restingCloudLane = !row.online && restingMachineIds.has(row.machineId)
-      && row.pin != null && cloud.isCloudLane(row.pin, row.lane.id);
-    const reason = restingCloudLane ? null : machineBlockedReason(row);
+    const reason = isRestingCloudLane(row) ? null : machineBlockedReason(row);
     if (reason || !row.pin) {
       setLaneActionError({ message: reason ?? `${row.machineName} is unavailable`, kind: "status" });
       return;
@@ -2409,8 +2411,8 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     deleteSelection,
     foreignManageKey,
     foreignRowByKeyRef,
+    isRestingCloudLane,
     requestCrossMachineLanesForMachine,
-    restingMachineIds,
     setDeleteProgressByLaneId,
   ]);
 
@@ -2839,7 +2841,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
           initialTab={manageInitialTab}
           runtimePin={foreignManageRow.pin}
           cloudLaneIds={cloud.isCloudLane(foreignManageRow.pin, foreignManageRow.lane.id) ? new Set([foreignManageRow.lane.id]) : null}
-          resting={!foreignManageRow.online && restingMachineIds.has(foreignManageRow.machineId) && cloud.isCloudLane(foreignManageRow.pin, foreignManageRow.lane.id)}
+          resting={isRestingCloudLane(foreignManageRow)}
         />
       ) : null}
 

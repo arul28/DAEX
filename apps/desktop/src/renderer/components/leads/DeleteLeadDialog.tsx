@@ -11,6 +11,7 @@ import { useAppStore, useRootAppStore } from "../../state/appStore";
 import { cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
 import { showToast } from "../app/toast/toastStore";
 import { withChatPin } from "../chat/chatMachinePin";
+import { archiveLane } from "../cloudLane/archiveLane";
 import { cloudLanePendingPower, holdCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
 import { borrowedLead } from "../cloudLane/borrowedLead";
 import { borrowedRunnersWarningForLead, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
@@ -247,7 +248,7 @@ export function DeleteLeadDialog({
         return;
       case "archive_lane":
         await releaseThreads(row);
-        await withChatPin(row.binding, (pin) => window.ade.lanes.archive({ laneId: row.laneId }, pin));
+        await withChatPin(row.binding, (pin) => archiveLane(row.laneId, pin));
         return;
       case "delete_lane":
         await withChatPin(row.binding, (pin) => window.ade.lanes.delete({ laneId: row.laneId, deleteBranch: false }, pin));

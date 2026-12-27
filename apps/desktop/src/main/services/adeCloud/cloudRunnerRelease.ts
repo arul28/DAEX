@@ -7,9 +7,11 @@
  *   was the decision). Durable across restarts and offline periods via a small
  *   per-account JSON file in the brain's home, and stays active until a clean
  *   list read after the last possible in-flight launch finishes sees no runner.
- * - Archive: puts awake/starting borrowed computers to sleep (best-effort;
- *   idle auto-sleep is the backstop).
- * - Reopen / unarchive: cancels any waiting delete and clears `isChatEnded`.
+ * - Archive: puts awake/starting borrowed computers to sleep, which saves
+ *   their work (best-effort; idle auto-sleep is the backstop), and tells the
+ *   server, which deletes the ones with nothing to lose (`laneArchive.ts`).
+ * - Reopen / unarchive: cancels any waiting delete, clears `isChatEnded` and
+ *   takes the archive back.
  * - A chat that goes on under a new id takes what it borrowed along
  *   (`chatMoved`): a waiting move is in the same file, before any delete.
  * - Signed out: nothing is asked; what waits is for the account that was
@@ -47,6 +49,7 @@ export type CloudRunnerReleaseMachines = {
   list(): Promise<CloudMachinesResult>;
   run(args: CloudMachineActionArgs): Promise<CloudMachineActionResult>;
   moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse>;
+  runnerChatsArchived(chatIds: readonly string[], archived: boolean): Promise<void>;
 };
 
 type CloudRunnerReleaseDeps = {
@@ -474,9 +477,8 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
   const sleepRunnersForArchivedChats = async (sessionIds: ReadonlySet<string>, accountId: string): Promise<void> => {
     const read = await readAccountMachines(accountId, await openAccount(accountId));
     if (read.state !== "ok") return;
-    const awake = read.boxes.filter(
-      (box) => box.runnerChatId && sessionIds.has(box.runnerChatId) && (box.state === "running" || box.state === "starting"),
-    );
+    const borrowed = read.boxes.filter((box) => box.runnerChatId && sessionIds.has(box.runnerChatId));
+    const awake = borrowed.filter((box) => box.state === "running" || box.state === "starting");
     for (const { instanceId, runnerChatId: sessionId } of awake) {
       if (isGone(accountId)) return;
       try {
@@ -486,6 +488,16 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       } catch (error) {
         logger.warn?.("cloud.runner_archive_sleep_failed", { sessionId, instanceId, error: getErrorMessage(error) });
       }
+    }
+    if (borrowed.length) await tellArchived(read.machines, [...new Set(borrowed.flatMap((box) => box.runnerChatId ?? []))], true);
+  };
+
+  /** Best-effort: untold, a borrowed computer stays asleep until the idle cleanup, or goes with nothing to lose. */
+  const tellArchived = async (machines: CloudRunnerReleaseMachines, chatIds: string[], archived: boolean): Promise<void> => {
+    try {
+      await machines.runnerChatsArchived(chatIds, archived);
+    } catch (error) {
+      logger.warn?.("cloud.runner_archive_tell_failed", { archived, error: getErrorMessage(error) });
     }
   };
 
@@ -574,6 +586,15 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
         persistToDisk();
         scheduleNextFlush();
       }
+      const accountId = disposed ? null : currentAccountId();
+      if (!accountId) return;
+      // After an archive that still runs, so the last word is that the chat is back.
+      const job = Promise.all([...activeArchives]).then(async () => {
+        const opened = await openAccount(accountId);
+        if (opened.state === "ok") await tellArchived(opened.machines, [trimmed], false);
+      });
+      activeArchives.add(job);
+      void job.finally(() => activeArchives.delete(job));
     },
 
     /**

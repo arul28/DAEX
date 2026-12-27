@@ -797,8 +797,8 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       // the same chip the composer and the sent bubble use.
       const deeplink = typeof href === "string" ? parseDeeplink(href) : null;
       if (deeplink?.ok && typeof href === "string") {
-        // A setting or page this build does not know stays the agent's words,
-        // not a chip that points nowhere.
+        // A place this build does not know stays the agent's words, not a chip
+        // that points nowhere.
         if (!isKnownDeeplinkTarget(deeplink.target)) return <span>{children}</span>;
         return <TranscriptChip chip={chipFromDeeplinkTarget(href, deeplink.target)} />;
       }

@@ -8,6 +8,7 @@
  * only listed, since no push carries one: the caller saves or names them.
  */
 
+import path from "node:path";
 import type { AdeRuntime } from "../../bootstrap";
 import { classifyGitPushFailure } from "../../../../desktop/src/main/services/git/gitPushFailure";
 import { readUnownedBranches, stagedVersionId, unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
@@ -16,6 +17,7 @@ import { hasLocalBranch } from "../../../../desktop/src/main/services/git/branch
 import { readStagedVersionCommit, stagedBranchName } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
 import { localBranchNamesOfLaneRef } from "../../../../desktop/src/shared/laneBaseResolution";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import type { CloudWorkKind } from "../../../../desktop/src/shared/cloudLaneLife";
 import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import { readStashes } from "../cloudChats/cloudLaneBackup";
 import { SAVED_STASHES_LINE_ID } from "../../../../account-directory/src/cloud/contract";
@@ -47,6 +49,12 @@ const FETCH_STEP_TIMEOUT_MS = 60_000;
  * `+N more`).
  */
 export type CloudPushWorkLane = {
+  /** What this line is, so that a delete names it as that and not as "the lane". An older DAEX leaves it out. */
+  kind?: CloudWorkKind;
+  /** The project it is in, when the computer has more than one. */
+  projectName?: string;
+  /** How many files `dirty` means, when it is files. */
+  files?: number;
   laneId: string;
   laneName: string;
   branchRef: string;
@@ -191,6 +199,7 @@ export async function pushCloudComputerWork(args: {
   for (const load of args.projects) {
     try {
       const runtime = await load();
+      const inProject = args.projects.length > 1 ? { projectName: path.basename(runtime.projectRoot) } : {};
       runtime.laneService.invalidateListCache();
       // "Everything is on GitHub" has to be true now, so each lane is read
       // uncached, against the remotes (the list's `ahead` counts past the base,
@@ -219,7 +228,7 @@ export async function pushCloudComputerWork(args: {
       }
       for (const lane of lanes) {
         const primary = lane.laneType === "primary";
-        const entry: CloudPushWorkLane = { laneId: lane.id, laneName: lane.name, branchRef: lane.branchRef, primary, dirty: false, ahead: 0, state: "clean" };
+        const entry: CloudPushWorkLane = { kind: primary ? "main" : "lane", ...inProject, laneId: lane.id, laneName: lane.name, branchRef: lane.branchRef, primary, dirty: false, ahead: 0, state: "clean" };
         tally.lanes.push(entry);
         if (fetchFailed) {
           entry.state = "failed";
@@ -227,7 +236,7 @@ export async function pushCloudComputerWork(args: {
           tally.failed += 1;
           continue;
         }
-        let unsaved: { dirty: boolean; unpushedCommits: number; setAside: boolean };
+        let unsaved: Awaited<ReturnType<typeof runtime.laneService.readUnsavedWork>>;
         try {
           unsaved = await runtime.laneService.readUnsavedWork(lane.id);
         } catch (error) {
@@ -239,9 +248,18 @@ export async function pushCloudComputerWork(args: {
         const { dirty, unpushedCommits: ahead, setAside } = unsaved;
         entry.dirty = dirty || setAside;
         entry.ahead = ahead;
+        if (unsaved.changedFiles) entry.files = unsaved.changedFiles;
         if (setAside) entry.setAside = true;
         const pushable = dirty || ahead > 0;
-        if (!pushable && !setAside) continue;
+        if (!pushable && !setAside) {
+          // Nothing found to push, and GitHub didn't say that it has the lane's commits: not "clean".
+          if (unsaved.unchecked) {
+            entry.state = "failed";
+            entry.reason = "github_unreachable";
+            tally.failed += 1;
+          }
+          continue;
+        }
         let staged: string | null = null;
         try {
           if (dirty) staged = await readStagedVersionCommit({ worktreePath: lane.worktreePath });
@@ -254,7 +272,13 @@ export async function pushCloudComputerWork(args: {
         if (primary || args.check || !pushable) {
           entry.state = "unpushed";
           if (primary) tally.skipped += 1;
-          if (staged) tally.lanes.push({ laneId: stagedVersionId(lane.id), laneName: `${lane.name} (staged version)`, branchRef: stagedBranchOf(lane), primary: false, dirty: false, ahead: 1, state: "unpushed" });
+          // Its commits may be on GitHub, which didn't say: that is not "work GitHub doesn't have".
+          if (unsaved.unchecked) {
+            entry.state = "failed";
+            entry.reason = "github_unreachable";
+            tally.failed += 1;
+          }
+          if (staged) tally.lanes.push({ kind: "staged", ...inProject, laneId: stagedVersionId(lane.id), laneName: `${lane.name} (staged version)`, branchRef: stagedBranchOf(lane), primary: false, dirty: false, ahead: 1, state: "unpushed" });
           continue;
         }
         const failure = await pushLane(runtime, lane, dirty, staged, message);
@@ -271,8 +295,12 @@ export async function pushCloudComputerWork(args: {
       }
       // After the pushes, so a branch one of them sent is not named. A read that fails counts as a project that couldn't be read.
       const branches = fetchFailed ? [] : await readUnownedBranches({ cwd: runtime.projectRoot, laneRefs: lanes.map((lane) => lane.branchRef) });
-      for (const { name, tip, ahead } of branches) {
-        tally.lanes.push({ laneId: unownedBranchId(runtime.projectRoot, name, tip), laneName: name, branchRef: name, primary: false, dirty: false, ahead, state: "unpushed" });
+      for (const { name, tip, ahead, unchecked } of branches) {
+        if (unchecked) tally.failed += 1;
+        tally.lanes.push({
+          kind: "branch", ...inProject, laneId: unownedBranchId(runtime.projectRoot, name, tip), laneName: name, branchRef: name, primary: false, dirty: false, ahead,
+          ...(unchecked ? { state: "failed", reason: "github_unreachable" } : { state: "unpushed" }),
+        });
       }
       tally.stashes.push(...(await readStashes(runtime.projectRoot)).map(({ tip }) => tip));
     } catch (error) {
@@ -297,7 +325,7 @@ export function withStashLine(tally: CloudPushWorkResult): CloudPushWorkResult {
   const count = tally.stashes.length;
   if (count === 0) return tally;
   const laneId = tally.stashes.join() === savedStashes ? SAVED_STASHES_LINE_ID : "stashes";
-  return { ...tally, lanes: [...tally.lanes, { laneId, laneName: `${count} ${count === 1 ? "stash" : "stashes"}, only on this computer`, branchRef: "", primary: false, dirty: true, ahead: 0, state: "unpushed" }] };
+  return { ...tally, lanes: [...tally.lanes, { kind: "stash", laneId, laneName: `${count} ${count === 1 ? "stash" : "stashes"}, only on this computer`, branchRef: "", primary: false, dirty: true, ahead: 0, state: "unpushed" }] };
 }
 
 /** `ade cloud push-work` answers within 150 s in all (`buildCloudPushWorkPlan`). */
@@ -306,16 +334,17 @@ const PUSH_WITH_SAVE_MS = 130_000;
 /**
  * The end of a push: a free deletes the computer after it, so its stashes are saved now, and the saved copy of one that
  * the person took out goes. One that can never be stored stops nothing (`cloudLaneBackup.ts`); with a stash here, a save
- * that didn't go through counts as failed, so the computer stays.
+ * that didn't go through counts as failed, so the computer stays. The same goes for the files that git ignores: the push
+ * carries none, and the saved copy has them only when that save says so (`ignoredFilesLeft`).
  */
 export async function saveStashesAfterPush(
   tally: CloudPushWorkResult,
   startedAt: number,
-  save: ((budgetMs: number, backupsOnly: boolean) => Promise<{ backups: { state: string } | null }>) | null,
+  save: ((budgetMs: number, backupsOnly: boolean) => Promise<{ backups: { state: string; ignoredFilesLeft?: boolean } | null }>) | null,
   logger?: Logger,
 ): Promise<CloudPushWorkResult> {
   if (tally.failed > 0) return tally;
-  const leftMs = Math.max(5_000, Math.min(tally.stashes.length ? 60_000 : 20_000, startedAt + PUSH_WITH_SAVE_MS - Date.now()));
+  const leftMs = Math.max(5_000, Math.min(60_000, startedAt + PUSH_WITH_SAVE_MS - Date.now()));
   let timer: NodeJS.Timeout | undefined;
   const saved = await Promise.race([
     save?.(leftMs, true).catch(() => null) ?? null,
@@ -325,9 +354,12 @@ export async function saveStashesAfterPush(
     savedStashes = tally.stashes.join();
     return tally;
   }
-  if (tally.stashes.length === 0) return tally;
-  logger?.warn("cloud.push_work_stashes_unsaved", { stashes: tally.stashes.length });
-  return { ...tally, failed: 1 };
+  // With no save, nothing says whether the ignored files are in a copy.
+  const ignoredLeft = save != null && saved?.backups?.ignoredFilesLeft !== false;
+  if (tally.stashes.length === 0 && !ignoredLeft) return tally;
+  logger?.warn("cloud.push_work_copies_unsaved", { stashes: tally.stashes.length, ignoredLeft });
+  if (!ignoredLeft) return { ...tally, failed: 1 };
+  return { ...tally, failed: 1, lanes: [...tally.lanes, { kind: "lane", laneId: "ignored-files", laneName: "files that Git ignores", branchRef: "", primary: false, dirty: true, ahead: 0, state: "failed" }] };
 }
 
 /**
