@@ -1,0 +1,30 @@
+/* A settings page with nothing in it yet (`SettingsEmptyPage`). */
+.ade-empty-page {
+  container: emptypage / inline-size;
+  overflow: hidden;
+  border: 1px solid var(--kit-panel-edge);
+  border-radius: calc(var(--radius-lg) + 4px);
+  background: color-mix(in srgb, var(--color-card) 88%, transparent);
+}
+.ade-empty-page-sky { display: grid; height: 216px; border-radius: 0; background-size: cover; }
+.ade-empty-page-sky::after { box-shadow: inset 0 -1px 0 rgb(255 255 255 / 10%); }
+.ade-empty-page-body { display: flex; flex-direction: column; align-items: center; padding: 28px 24px 30px; text-align: center; }
+.ade-empty-page-body h2 { margin: 0; font-size: 22px; line-height: 1.25; font-weight: 650; letter-spacing: -0.02em; color: var(--color-fg); text-wrap: balance; }
+.ade-empty-page-body p { max-width: 52ch; margin: 8px 0 0; font-size: 14px; line-height: 1.5; color: var(--kit-text-2); text-wrap: pretty; }
+.ade-empty-page-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 18px; }
+.ade-empty-page-actions .ade-modern-btn { height: 34px; padding: 0 14px; font-size: 13px; }
+
+.ade-empty-page-points { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--kit-panel-edge); }
+.ade-empty-page-points li { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 18px 20px 20px; font-size: 12.5px; line-height: 1.45; color: var(--kit-text-3); }
+.ade-empty-page-points li + li { border-left: 1px solid var(--kit-panel-edge); }
+.ade-empty-page-points b { font-size: 13.5px; font-weight: 600; color: var(--color-fg); }
+.ade-empty-page-icon { display: grid; margin-bottom: 7px; color: var(--color-accent); }
+@container emptypage (max-width: 560px) {
+  .ade-empty-page-points { grid-template-columns: minmax(0, 1fr); }
+  .ade-empty-page-points li + li { border-left: 0; border-top: 1px solid var(--kit-panel-edge); }
+}
+
+/* Settings › Usage, small: the page's own numbers and chart, with no numbers yet. */
+.ade-usage-preview { align-self: end; display: block; width: min(520px, 86%); height: auto; filter: drop-shadow(0 14px 22px rgb(12 8 50 / 45%)); }
+.ade-empty-page-plug { transform: scale(1.35); }
+.ade-empty-page .ade-pc-thing { animation: none; }

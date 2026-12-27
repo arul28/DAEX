@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowLeft, HardDrives } from "@phosphor-icons/react";
+import { ArrowLeft } from "@phosphor-icons/react";
 import { RemoteSettingsBanner } from "../settings/RemoteContextBadge";
 import { ADE_CLOUD_PLACE_ID, PROVIDER_COMPUTER_PARAM, ProvidersPlaceProvider, openProviderOn, SettingsMachineScopeProvider, type ProvidersPlace } from "../settings/SettingsMachineScope";
 import { useSettingsMachinePage } from "../settings/SettingsMachinesNav";
@@ -9,7 +9,6 @@ import { settingsProviderLabel } from "../settings/providers/providerLabels";
 import { BRAND } from "../../../shared/brand";
 import { MachinePicker, reachableMachines } from "../settings/ProvidersMachinePicker";
 import { useProjectMachines, type ProjectMachine } from "../../state/projectMachines";
-import { Banner } from "../ui/notice";
 import { SettingsHeaderSlotContext, SettingsPageHeaderContext, type SettingsPageHeaderOverride } from "../settings/primitives/SettingsHeaderActions";
 import { SettingsSidebar, TAB_TONES } from "../settings/SettingsSidebar";
 import { SettingsSky } from "../settings/art/SettingsSky";
@@ -17,7 +16,6 @@ import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { chatSettingsMachineId } from "../chat/chatDeeplinks";
 import {
-  SETTINGS_ENTRIES,
   availableSettingsTabs,
   resolveSettingsHash,
   resolveSettingsLink,
@@ -102,31 +100,6 @@ const TABS_WITH_CAPTION: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
   "deleted",
 ]);
 
-/** Whether anything on this tab needs a machine to write to. */
-function tabHasMachineSettings(tab: SettingsTabId): boolean {
-  return SETTINGS_ENTRIES.some((entry) => entry.tab === tab && entry.web === "machine");
-}
-
-/**
- * What sits where the machine-scoped sections would be when the hosted client
- * has no project tab open. Saying nothing would read as "this tab is just
- * short" — the sections are absent for a reason the user can act on.
- */
-function WebNoMachineNotice() {
-  return (
-    <Banner
-      layout="inline"
-      style={{ marginBottom: 20 }}
-      model={{
-        id: "settings-web-no-machine",
-        tone: "neutral",
-        icon: <HardDrives size={13} weight="regular" />,
-        title: "Connect to a project to edit machine settings.",
-      }}
-    />
-  );
-}
-
 /** The params of one provider's page (`ProviderPageLink`, and the Custom providers link). */
 const PROVIDER_PAGE_PARAMS = ["provider", "harnesses", "from", "add", "account", "back", PROVIDER_COMPUTER_PARAM] as const;
 
@@ -156,7 +129,7 @@ export function SettingsPage({
   // nav, search and the palette all consult, and it has no store of its own —
   // it reads this binding through the resolver, refreshed here because this is
   // the surface that re-renders when the binding changes.
-  const { bound: machineBound, githubRepo, repoReading, resolver } = useWebProject(active);
+  const { bound: machineBound, githubRepo, accountProviders, repoReading, resolver } = useWebProject(active);
   const activeRouteKey = useAppStore((state) => projectRouteKey(state.projectBinding?.key, state.project?.rootPath));
   // Installed during render ONLY while this SettingsPage is active, so a
   // parked project's SettingsPage never overwrites the front tab's resolver.
@@ -169,7 +142,6 @@ export function SettingsPage({
     setWebProjectResolver(resolver);
     return () => clearWebProjectResolver(resolver);
   }, [active, resolver]);
-  const webMachineSectionsHidden = isWebClientMode() && !machineBound;
   const standaloneResolverRef = useRef<() => boolean>(() => true);
   if (standalone && active) setStandaloneSettingsResolver(standaloneResolverRef.current);
   useEffect(() => {
@@ -191,12 +163,12 @@ export function SettingsPage({
     () => {
       const all = availableSettingsTabs();
       // With no project open its pages have nothing to show.
-      return standalone ? all.filter((tab) => STANDALONE_TAB_IDS.has(tab.id) && !isProjectSettingsTab(tab.id)) : all;
+      return standalone ? all.filter((tab) => (STANDALONE_TAB_IDS.has(tab.id) || (tab.id === "agents" && accountProviders)) && !isProjectSettingsTab(tab.id)) : all;
     },
     // `machineBound`, `githubRepo` and `cloudEnabled` are read by the manifest's resolvers,
     // not here: the list has to be recomputed when they change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [machineBound, githubRepo, standalone, cloudEnabled],
+    [machineBound, githubRepo, accountProviders, standalone, cloudEnabled],
   );
   const linkMachineId = searchParams.has(SETTINGS_LINK_PARAM) ? searchParams.get(PROVIDER_COMPUTER_PARAM) ?? machineParam : null;
   let linkMachine: SettingsLinkMachine = "here";
@@ -437,8 +409,11 @@ export function SettingsPage({
       // meant, and on a short page nothing scrolls at all, so the result looks
       // like it did nothing. The highlight answers both, and it stays long
       // enough to be found after the scroll.
-      card.classList.add("ade-settings-flash");
-      flashTimer = setTimeout(() => card.classList.remove("ade-settings-flash"), SETTINGS_FLASH_MS);
+      // A link to a whole page has nothing to pick out: a ring around all of it only looks broken.
+      if (!card.hasAttribute("data-settings-whole-page")) {
+        card.classList.add("ade-settings-flash");
+        flashTimer = setTimeout(() => card.classList.remove("ade-settings-flash"), SETTINGS_FLASH_MS);
+      }
       // A link to one lane's row (`?lane=`) scrolls to the row instead (the DAEX Cloud page).
       if (!linksLaneRow) stopSettling = keepCardInViewWhileSettling(card, contentRef.current);
     };
@@ -666,7 +641,6 @@ export function SettingsPage({
         {isWebClientMode() || namesOwnMachine || isAccountOnlyTab(section) || isMostlyAccountTab(section)
           ? null
           : <RemoteSettingsBanner />}
-        {webMachineSectionsHidden && tabHasMachineSettings(section) ? <WebNoMachineNotice /> : null}
 
         <div className="ade-settings-page--column" data-measure={NARROW_TABS.has(section) ? "narrow" : undefined}>
         {/* The top page's banner is its title; screen readers still get one.
@@ -705,12 +679,12 @@ export function SettingsPage({
               ) : standalone && onClose ? (
                 <button
                   type="button"
-                  aria-label="Back to new project"
+                  aria-label="Back to Home"
                   onClick={onClose}
-                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, height: 28, padding: section === "general" ? "0 8px 0 4px" : 0, width: section === "general" ? "auto" : 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6, fontSize: 13, fontWeight: 500 }}
+                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, height: 28, padding: "0 8px 0 4px", marginRight: 6, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6, fontSize: 13, fontWeight: 500 }}
                 >
                   <ArrowLeft size={16} weight="bold" />
-                  {section === "general" ? <span>Back</span> : null}
+                  <span>Back to Home</span>
                 </button>
               ) : null}
               {headerOverride?.icon ? <span className="ade-settings-page-title-icon">{headerOverride.icon}</span> : null}

@@ -34,7 +34,7 @@ import { colorsInUse, getLaneAccent, laneColorName } from "./laneColorPalette";
 import { laneEmojiForDisplay } from "../../../shared/laneEmoji";
 import { LaneEmojiPicker } from "./LaneEmojiPicker";
 import { isImeComposing } from "../../lib/imeComposition";
-import { sentenceCase } from "../../lib/format";
+import { ipcErrorMessage, sentenceCase } from "../../lib/format";
 import { formatBytes } from "../../../shared/formatting";
 import { CloudLaneComputerPanel } from "../cloudLane/CloudLaneComputerPanel";
 import { BRAND } from "../../../shared/brand";
@@ -94,7 +94,7 @@ function ManageLaneRenameControls({
       await window.ade.lanes.updateAppearance(args, requireLanePin(runtimePin));
       await onRenamed?.();
     } catch (error) {
-      setRenameError(error instanceof Error ? error.message : "Failed to update lane emoji");
+      setRenameError(ipcErrorMessage(error) || "Couldn't change the lane's emoji. Try again.");
     } finally {
       setRenameBusy(false);
     }
@@ -115,7 +115,7 @@ function ManageLaneRenameControls({
       onDraftChange(null);
       await onRenamed?.();
     } catch (error) {
-      setRenameError(error instanceof Error ? error.message : "Failed to rename lane");
+      setRenameError(ipcErrorMessage(error) || "Couldn't rename the lane. Try again.");
     } finally {
       setRenameBusy(false);
     }

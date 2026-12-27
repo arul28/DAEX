@@ -53,11 +53,24 @@ export function isSettingAvailable(entry: SettingEntry): boolean {
     return entry.webOnly !== true;
   }
   if (entry.web === "hidden") return false;
+  if (webCardNeedsProject(entry) && !hasWebMachineBinding()) return false;
+  if (entry.id === "agents.accounts" && webProjectResolver?.().accountProviders) return true;
   // A machine-scoped setting writes to the machine the active project tab is
   // bound to. With no tab open there is no such machine, so the control would
   // be a write with nowhere to land — the same reason `hidden` exists.
   if (entry.webNeedsGithubRepo && !webProjectResolver?.().githubRepo) return false;
   return entry.web !== "machine" || hasWebMachineBinding();
+}
+
+/**
+ * Cards that save to the account or the browser, but only show on the web with
+ * a project open: the spend cap is one repository's, the simulators are a
+ * computer's, and GitHub with no project is one card about the account.
+ */
+const WEB_PROJECT_CARDS: ReadonlySet<string> = new Set(["agents.budget", "integrations.github-mode", "integrations.github-issues-top-bar"]);
+
+function webCardNeedsProject(entry: SettingEntry): boolean {
+  return entry.tab === "simulators" || WEB_PROJECT_CARDS.has(entry.id);
 }
 
 /**
@@ -133,8 +146,12 @@ export function sectionWebScope(entryIds: readonly string[]): SettingWebScope | 
  */
 let webProjectResolver: (() => WebProject) | null = null;
 
-/** The hosted client's open project: whether one is bound, and whether it has a GitHub repository. */
-export type WebProject = { bound: boolean; githubRepo: boolean };
+/**
+ * The hosted client's open project: whether one is bound, and whether it has a
+ * GitHub repository. `accountProviders`: Providers answers from the account
+ * (`useAccountProvidersInSettings`), so it needs no project.
+ */
+export type WebProject = { bound: boolean; githubRepo: boolean; accountProviders: boolean };
 
 export function setWebProjectResolver(resolve: (() => WebProject) | null): void {
   webProjectResolver = resolve;
@@ -210,7 +227,7 @@ export function settingUnavailableReason(entry: SettingEntry): string | null {
   return "Open a project to change this.";
 }
 
-/** The web app has no computer to write to. The page's own banner says it too. */
+/** The web app has no computer to write to. */
 export const CONNECT_A_PROJECT_REASON = "Connect to a project to change this.";
 
 /**
