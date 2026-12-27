@@ -89,6 +89,8 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// both; an unknown kind decodes as `.legacyUntyped`, which never nests.
   var spawnKind: AgentChatSpawnKind? = nil
   var orchestrationParentSessionId: String? = nil
+  /// `TerminalSessionSummary.reportingTakenOver`. Older hosts omit it.
+  var reportingTakenOver: Bool? = nil
   var title: String?
   var provider: String?
   var model: String?
@@ -162,6 +164,8 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// carries (`CloudSavedChatRow.settings`), for its stand-in summary while
   /// its computer rests. Hosts never send it.
   var savedSettings: [String: RemoteJSONValue]? = nil
+  /// Client-only: a saved Lead's whole status line (`TerminalSessionSummary.savedLeadLine`).
+  var savedLeadLine: String? = nil
   /// Stable chat creation timestamp (`TerminalSessionSummary.startedAt`), so
   /// Created-mode sort order does not mutate on every message. Optional for
   /// older hosts that omit it.
@@ -253,6 +257,7 @@ extension RemoteRosterChat {
     merged.toolType = nonEmptyRosterValue(toolType) ?? local.toolType
     merged.chatSessionId = nonEmptyRosterValue(chatSessionId) ?? local.chatSessionId
     merged.identityKey = nonEmptyRosterValue(identityKey) ?? local.identityKey
+    merged.reportingTakenOver = reportingTakenOver ?? local.reportingTakenOver
     merged.startedAt = nonEmptyRosterValue(startedAt) ?? nonEmptyRosterValue(local.startedAt)
     merged.launchedBySessionId = nonEmptyRosterValue(launchedBySessionId) ?? nonEmptyRosterValue(local.launchedBySessionId)
     // The roster is authoritative here: every host that sends this field omits
@@ -1156,8 +1161,12 @@ extension RemoteRosterChat {
   /// attention (`needsAttention`), not a working tally. A snoozed running
   /// chat is idle on every other Activity surface.
   var countsTowardRunning: Bool {
-    status == .running
-      && !isSessionSnoozed(SessionSnoozeState(snoozedUntil: snoozedUntil, snoozedAt: snoozedAt))
+    status == .running && !isSessionSnoozed(snoozeState)
+  }
+
+  /// The row's snooze. A Lead is never snoozed, whatever an older host sends.
+  var snoozeState: SessionSnoozeState {
+    lead == nil ? SessionSnoozeState(snoozedUntil: snoozedUntil, snoozedAt: snoozedAt) : SessionSnoozeState()
   }
 
   /// Snooze is a visibility overlay and does not bump `lastActivityAt`, so the
@@ -1346,6 +1355,8 @@ extension RemoteRosterChat {
     )
     session.spawnKind = spawnKind
     session.orchestrationParentSessionId = orchestrationParentSessionId
+    session.reportingTakenOver = reportingTakenOver
+    session.savedLeadLine = savedLeadLine
     session.launchedBySessionId = nonEmptyRosterValue(launchedBySessionId)
     session.workGroup = workGroup
     session.lead = lead

@@ -764,6 +764,8 @@ struct MakeScoutFromChatSheet: View {
   /// The chat's machine: its fleet key, nil for the focused one.
   let machineKey: String?
   let machineName: String
+  /// Where a Lead was when its menu opened: the command goes there or nowhere.
+  var place: SyncPlace? = nil
   /// The new scout's id, after the chat's pin (if any) moved to it.
   let onMade: (String) -> Void
   #if DEBUG
@@ -779,11 +781,12 @@ struct MakeScoutFromChatSheet: View {
   @State private var errorText: String?
   @State private var scrollPosition = ScrollPosition()
 
-  init(store: BotsStore, sessionId: String, chatTitle: String?, machineKey: String?, machineName: String, onMade: @escaping (String) -> Void) {
+  init(store: BotsStore, sessionId: String, chatTitle: String?, machineKey: String?, machineName: String, place: SyncPlace? = nil, onMade: @escaping (String) -> Void) {
     self.store = store
     self.sessionId = sessionId
     self.machineKey = machineKey
     self.machineName = machineName
+    self.place = place
     self.onMade = onMade
     _name = State(initialValue: BotRegistry.normalizeName(chatTitle) ?? "")
   }
@@ -900,7 +903,7 @@ struct MakeScoutFromChatSheet: View {
     // The chat's pin, named before the chat goes.
     let pinId = syncService.chatPinId(fleetKey: machineKey, sessionId: sessionId)
     do {
-      let made = try await syncService.botAdoptChat(sessionId: sessionId, name: cleanName, look: look, machineKey: machineKey)
+      let made = try await syncService.botAdoptChat(sessionId: sessionId, name: cleanName, look: look, machineKey: machineKey, at: place)
       ADEHaptics.success()
       // The registry first: a pin for a scout not listed yet would be dropped.
       await store.reload()

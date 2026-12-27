@@ -332,6 +332,7 @@ struct WorkRowCapabilities {
   let tag: Bool
   let autoHandoff: Bool
   let workGroups: Bool
+  let fallbackChain: Bool
   let crossMachineHandoff: Bool
   let crossMachineCancel: Bool
   let crossMachineRetry: Bool
@@ -352,6 +353,7 @@ struct WorkRowCapabilities {
     tag = live && sync.canInvokeChatRemoteAction("chat.updateSession", sessionId: sessionId)
     autoHandoff = live && sync.autoHandoffRulesAvailable(sessionId: sessionId)
     workGroups = !live || sync.supportsChatRemoteAction("session.setWorkGroup", sessionId: sessionId)
+    fallbackChain = live && sync.canInvokeChatRemoteAction("chat.setFallbackChain", sessionId: sessionId)
     crossMachineHandoff = sync.crossMachineHandoffAvailable(sessionId: sessionId)
     crossMachineCancel = sync.crossMachineHandoffActionAvailable("chat.cancelCrossMachineHandoff", sessionId: sessionId)
     crossMachineRetry = sync.crossMachineHandoffActionAvailable("chat.retryCrossMachineHandoff", sessionId: sessionId)

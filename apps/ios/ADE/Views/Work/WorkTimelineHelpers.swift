@@ -6747,7 +6747,7 @@ func workTurnRecoveryReceiptTitle(action: String, state: String, providerName: S
   case "resume_turn": return "Resumed"
   case "wait": return "Kept waiting"
   case "nudge", "steer": return "Nudge sent"
-  case "retry_same_runtime", "interrupt_retry_same_thread": return "Retried in this thread"
+  case "retry_same_runtime", "interrupt_retry_same_thread": return "Retried in this chat"
   default: return "Restarted \(providerName)"
   }
 }
@@ -6852,6 +6852,7 @@ func workTurnId(for event: WorkChatEvent) -> String? {
 private let workLostProviderThreadErrorFragments = [
   "no conversation found with session id",
   "could not resume the original codex thread",
+  "could not resume the original codex chat",
 ]
 
 /// How long "Reconnecting…" may show before an attempt that never reported back
