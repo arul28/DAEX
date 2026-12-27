@@ -10,7 +10,7 @@ import { BRAND } from "../../../shared/brand";
 import { MachinePicker, reachableMachines } from "../settings/ProvidersMachinePicker";
 import { useProjectMachines, type ProjectMachine } from "../../state/projectMachines";
 import { Banner } from "../ui/notice";
-import { SettingsHeaderSlotContext } from "../settings/primitives/SettingsHeaderActions";
+import { SettingsHeaderSlotContext, SettingsPageHeaderContext, type SettingsPageHeaderOverride } from "../settings/primitives/SettingsHeaderActions";
 import { SettingsSidebar, TAB_TONES } from "../settings/SettingsSidebar";
 import { SettingsSky } from "../settings/art/SettingsSky";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
@@ -42,13 +42,14 @@ import {
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAppStore } from "../../state/appStore";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
-import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
+import { COLORS } from "../lanes/laneDesignTokens";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "./projectSidebar/ProjectSidebarSlot";
 import { lastSettingsRoute, projectRouteKey, rememberSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import {
   STANDALONE_TAB_IDS,
   TabContent,
   decodeSettingsHash,
+  openIntegrationFromUrl,
   providerIdFromHash,
   settingsTabPickerKind,
 } from "../settings/settingsTabContent";
@@ -86,6 +87,17 @@ const NARROW_TABS: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
   "apple",
   "android",
   "advanced",
+]);
+
+/**
+ * Tabs whose manifest description adds something the title and rows do not.
+ * Every other tab lets its title and rows speak for themselves.
+ */
+const TABS_WITH_CAPTION: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
+  "integrations",
+  "ade-mcp",
+  "passwords",
+  "deleted",
 ]);
 
 /** Whether anything on this tab needs a machine to write to. */
@@ -254,6 +266,7 @@ export function SettingsPage({
     : selectedMachine;
   const contentRef = useRef<HTMLDivElement | null>(null);
   const [headerSlot, setHeaderSlot] = useState<HTMLElement | null>(null);
+  const [headerOverride, setHeaderOverride] = useState<SettingsPageHeaderOverride | null>(null);
 
   // Opening bare `/settings` restores the last Settings page + sub-page the
   // person visited, unless a deeplink or caller asked for a specific target.
@@ -524,13 +537,21 @@ export function SettingsPage({
   // than floating below it.
   // One machine's page on Machines is a sub-view too: Back returns to the list.
   const machineDetailOpen = section === "machines" && machineNamed;
+  const openProjectDetail = section === "projects" && Boolean(searchParams.get(SETTINGS_PROJECT_PARAM));
+  const openIntegration = section === "integrations" ? openIntegrationFromUrl(searchParams, location.hash) : null;
   const subViewOpen = Boolean(openProvider)
     || activeTab.parent != null
     || searchParams.get("harnesses") === "1"
     || machineDetailOpen
+    || openProjectDetail
+    || openIntegration != null
     || providersPlace === "computer"
     || providersPlace === "ade-cloud";
   const closeSubView = () => {
+    if (headerOverride?.onBack) {
+      headerOverride.onBack();
+      return;
+    }
     if (activeTab.parent && !openProvider) {
       navigateToTab(activeTab.parent);
       return;
@@ -538,6 +559,11 @@ export function SettingsPage({
     const next = new URLSearchParams(searchParams);
     for (const name of PROVIDER_PAGE_PARAMS) next.delete(name);
     if (section === "machines") next.delete("machine");
+    if (openProjectDetail) next.delete(SETTINGS_PROJECT_PARAM);
+    if (openIntegration != null) {
+      next.delete("integration");
+      next.delete("mcpServer");
+    }
     const from = searchParams.get("from");
     const picked = searchParams.get(PROVIDER_COMPUTER_PARAM);
     if (providersPlace === "ade-cloud" && openProvider) {
@@ -601,6 +627,10 @@ export function SettingsPage({
     />
   );
   const pageTitle = activeTab.label;
+  const dynamicSubtitle = headerOverride?.subtitle || null;
+  const dynamicSubtitleNode = headerOverride?.subtitleNode ?? null;
+  const pageSubtitle = dynamicSubtitle
+    ?? (!subViewOpen && TABS_WITH_CAPTION.has(section) ? activeTab.description : null);
 
   return (
     <div style={{ display: "flex", height: "100%", overflow: "hidden" }}>
@@ -661,9 +691,18 @@ export function SettingsPage({
             }}
           >
             <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, rowGap: 6, minWidth: 0, maxWidth: "100%" }}>
-              {/* Standalone Settings has no project to return to but the
-                  new-project screen, so it carries its own Back. */}
-              {standalone && onClose ? (
+              {/* One back arrow: inside a sub-page it returns to the parent;
+                  only from a top-level standalone page does it leave Settings. */}
+              {subViewOpen ? (
+                <button
+                  type="button"
+                  aria-label={headerOverride?.backLabel ?? "Back"}
+                  onClick={closeSubView}
+                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6 }}
+                >
+                  <ArrowLeft size={18} weight="bold" />
+                </button>
+              ) : standalone && onClose ? (
                 <button
                   type="button"
                   aria-label="Back to new project"
@@ -674,22 +713,15 @@ export function SettingsPage({
                   {section === "general" ? <span>Back</span> : null}
                 </button>
               ) : null}
-              {subViewOpen ? (
-                <button
-                  type="button"
-                  aria-label="Back"
-                  onClick={closeSubView}
-                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6 }}
-                >
-                  <ArrowLeft size={18} weight="bold" />
-                </button>
-              ) : null}
+              {headerOverride?.icon ? <span className="ade-settings-page-title-icon">{headerOverride.icon}</span> : null}
               <h1
                 className={section === "general" ? "sr-only" : "ade-settings-page-title"}
                 // A page with no sidebar row of its own has the row's menu here.
                 onContextMenu={activeTab.parent ? (event) => pageMenu.open(event, activeTab) : undefined}
               >
-                {machineDetailOpen && pageMachine
+                {headerOverride?.title ? (
+                  <span data-ph-mask="">{headerOverride.title}</span>
+                ) : machineDetailOpen && pageMachine
                   ? <span data-ph-mask="">{machinesValue.machineNames.get(pageMachine.machineId) ?? pageMachine.machineName}</span>
                   : providersPlace === "computer" && pageMachine
                   ? (
@@ -698,9 +730,13 @@ export function SettingsPage({
                       <span data-ph-mask="">{pageMachine.isThisMachine ? "this computer" : machinesValue.machineNames.get(pageMachine.machineId) ?? pageMachine.machineName}</span>
                     </>
                   )
-                  : providersPlace === "ade-cloud" ? `${activeTab.label} on ${BRAND.CLOUD_NAME}`
-                    : titlePicker ? `${pageTitle} on` : pageTitle}
+                  : providersPlace === "ade-cloud"
+                    ? `${(openProvider ? settingsProviderLabel(openProvider) : null) ?? activeTab.label} on ${BRAND.CLOUD_NAME}`
+                    : section === "agents" && openProvider
+                      ? (settingsProviderLabel(openProvider) ?? pageTitle)
+                      : titlePicker ? `${pageTitle} on` : pageTitle}
               </h1>
+              {headerOverride?.badge ? <span className="kit-tag" style={{ marginLeft: 6 }}>{headerOverride.badge}</span> : null}
               {titlePicker ? (
                 <span style={{ marginLeft: 4, minWidth: 0, maxWidth: "100%" }} data-ph-mask="">
                   <MachinePicker
@@ -718,15 +754,26 @@ export function SettingsPage({
             {/* A page's own controls (a scope switch, a check button) sit here. */}
             <div ref={setHeaderSlot} className="ade-settings-page-actions" />
           </div>
-          {/* No scope badge. The sidebar already files each page under where
-              it saves; the description is the page's one hint. */}
-          {activeTab.description ? (
-            <p style={{ margin: "2px 0 0", fontFamily: SANS_FONT, fontSize: 12, color: COLORS.textMuted, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-              {activeTab.description}
+          {dynamicSubtitleNode ? (
+            <div
+              className="ade-settings-page-subtitle"
+              title={dynamicSubtitle ?? undefined}
+              data-ph-mask=""
+            >
+              {dynamicSubtitleNode}
+            </div>
+          ) : pageSubtitle ? (
+            <p
+              className="ade-settings-page-subtitle"
+              title={pageSubtitle}
+              data-ph-mask={dynamicSubtitle ? "" : undefined}
+            >
+              {pageSubtitle}
             </p>
           ) : null}
         </header>
 
+        <SettingsPageHeaderContext.Provider value={setHeaderOverride}>
         <SettingsHeaderSlotContext.Provider value={headerSlot}>
         <SettingsMachinesContext.Provider value={machinesValue}>
         <div style={{ display: "flex", flexDirection: "column", gap: 32 }}>
@@ -750,6 +797,7 @@ export function SettingsPage({
         </div>
         </SettingsMachinesContext.Provider>
         </SettingsHeaderSlotContext.Provider>
+        </SettingsPageHeaderContext.Provider>
         </div>
       </div>
     </div>

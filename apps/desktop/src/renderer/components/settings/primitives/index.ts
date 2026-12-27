@@ -47,6 +47,6 @@ export {
 
 export { ModernPage, ModernRow, ModernRows, ModernSection } from "./SettingsModern";
 export { SettingsLead, SettingsMore, SettingsMoreRow } from "./SettingsLead";
-export { SettingsHeaderActions } from "./SettingsHeaderActions";
+export { SettingsHeaderActions, SettingsSubPageHeader } from "./SettingsHeaderActions";
 export { roveButtons } from "./roveButtons";
 

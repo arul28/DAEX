@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
-import { CaretRight, Plugs } from "@phosphor-icons/react";
+import { CaretRight, Cloud, Plugs } from "@phosphor-icons/react";
 import { captureProblem } from "../../../../shared/sentry/capture";
 import { MCP_EDIT_CONFLICT } from "../../../../shared/mcpRegistration";
 import { compareTextInsensitive } from "../../../../shared/formatting";
 import { Banner } from "../../ui/notice";
 import { BRAND } from "../../../../shared/brand";
 import { accountDeviceSettingKey } from "../../../../shared/accountSettingsScope";
-import { mcpCatalogueEntry } from "../../../../shared/mcpCatalogue";
+import { matchMcpCatalogue, mcpCatalogueEntry } from "../../../../shared/mcpCatalogue";
 import {
   mcpAccessRow, mcpProjectAccountId, mcpProjectAllowsConnection, mcpServiceKey, selectMcpAccounts, type McpProjectAccess,
 } from "../../../../shared/mcpProjectAccess";
@@ -19,10 +19,12 @@ import {
 } from "../../../../shared/whereScope";
 import { cachedAccountMachinesNow, fetchAccountMachines, onAccountMachinesRead } from "../../../lib/account";
 import { plainErrorText } from "../../../lib/plainError";
+import { rendererHostPlatform } from "../../../lib/platform";
 import { useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { cloudRunnerMachineKeys, isCloudAccountMachine } from "../integrations/useIntegrationScopes";
 import type { RepositoryCopySources } from "../../../state/useRepositoryCopies";
 import { showToast } from "../../app/toast/toastStore";
+import { MachineAvatar, machineFormFactor, machinePlatform } from "../../remoteTargets/MachineIdentity";
 import { ModernRows, ModernSection } from "../primitives";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
 import type { McpSettingsIndex, useProjectMcpSettings } from "../mcp/mcpProjectSettings";
@@ -74,7 +76,7 @@ function usePreviewOptions(entry: ProjectEntry, sources: RepositoryCopySources) 
       }
       choices.set(key, {
         key, name: machine.customName?.trim() || machine.name || choices.get(key)?.name || "Computer",
-        deviceId: machine.deviceId, isThisMachine: key === local,
+        deviceId: machine.deviceId, platform: machinePlatform(machine.platform, machine.name), isThisMachine: key === local,
       });
     }
     const cloud: WhereMachineOption = { key: DAEX_CLOUD_WHERE_KEY, name: BRAND.CLOUD_NAME, platform: "cloud" };
@@ -161,34 +163,68 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
   const writable = Boolean(mcpAccessRow(entry.project.repoKey)) && !webMode;
   const locked = !writable || saving || Boolean(settings.error);
   const count = index.servers.filter(allowed).length;
+  const total = index.servers.length;
+  const previewCount = total === 1 && count === 1
+    ? "1 connection"
+    : `${count} of ${total} ${total === 1 ? "connection" : "connections"}`;
+  const integrationsLink = (
+    <button type="button" className="ade-modern-btn" data-variant="link" onClick={() => navigate("/settings?tab=integrations")}>
+      Integrations
+    </button>
+  );
+  const isCloudPreview = machine.key === DAEX_CLOUD_WHERE_KEY;
+  const previewPlatform = machinePlatform(
+    machine.isThisMachine ? rendererHostPlatform() : null,
+    machine.platform,
+    machine.name,
+  );
   return (
     <ModernSection group="Connections" anchor="projects-connections" title="Connections"
-      hint={`Choose which MCP accounts agents can use in ${entry.name}. Computer settings control where credentials sync.`}
-      actions={<button type="button" className="ade-modern-btn" onClick={() => navigate("/settings?tab=integrations")}>Integrations</button>}>
-      <ModernRows>
-        <div className="ade-project-mcp-control">
-          <div>
+      hint={groups.length > 0
+        ? <>Choose which MCP accounts agents can use in <span data-ph-mask="">{entry.name}</span>. Manage accounts in {integrationsLink}.</>
+        : <>Choose which MCP accounts agents can use in <span data-ph-mask="">{entry.name}</span>.</>}>
+      <div className="ade-project-mcp-policy">
+        <div className="ade-project-mcp-policy-cell">
+          <div className="ade-project-mcp-policy-head">
             <strong>Project access</strong>
-            <p>{access.mode === "only"
-              ? "Shared connections stay off unless you select them. Connections added specifically to this project are included."
-              : "Include new shared connections automatically. Your choices below take priority."}</p>
+            <select className="kit-input" aria-label="Project access" disabled={locked} value={access.mode}
+              onChange={(e) => change({ ...access, mode: e.target.value === "all" ? "all" : "only" })}>
+              <option value="all">Use account defaults</option>
+              <option value="only">Only selected connections</option>
+            </select>
           </div>
-          <select className="kit-input" aria-label="Project access" disabled={locked} value={access.mode}
-            onChange={(e) => change({ ...access, mode: e.target.value === "all" ? "all" : "only" })}>
-            <option value="all">Use account defaults</option>
-            <option value="only">Only selected connections</option>
-          </select>
+          <p>{access.mode === "only"
+            ? "Shared connections stay off unless you select them. Connections added specifically to this project are included."
+            : "Include new shared connections automatically. Your choices below take priority."}</p>
         </div>
-        <div className="ade-project-mcp-control">
-          <div>
+        <div className="ade-project-mcp-policy-cell">
+          <div className="ade-project-mcp-policy-head">
             <strong>Preview on</strong>
-            <p role="status">{count} of {index.servers.length} connections allowed by these settings. Sign-ins and installed commands aren’t checked.</p>
+            <span className="ade-project-mcp-preview-picker" data-ph-mask="">
+              {isCloudPreview ? (
+                <span className="ade-projects-cloud-glyph" data-size="xs" aria-hidden>
+                  <Cloud size={12} weight="duotone" />
+                </span>
+              ) : (
+                <MachineAvatar
+                  colorKey={machine.key}
+                  name={machine.name}
+                  platform={previewPlatform}
+                  formFactor={machineFormFactor({ name: machine.name })}
+                  size={22}
+                />
+              )}
+              <select className="kit-input" aria-label="Preview on" value={machine.key} onChange={(e) => setPreview(e.target.value)}>
+                {machines.map((m) => <option key={m.key} value={m.key}>{m.name}{m.isThisMachine && m.name !== "This computer" ? " (this computer)" : ""}</option>)}
+              </select>
+            </span>
           </div>
-          <select className="kit-input" aria-label="Preview on" value={machine.key} onChange={(e) => setPreview(e.target.value)}>
-            {machines.map((m) => <option key={m.key} value={m.key}>{m.name}{m.isThisMachine && m.name !== "This computer" ? " (this computer)" : ""}</option>)}
-          </select>
+          <p role="status" className="ade-project-mcp-preview-status">
+            <span className="ade-project-status-dot" data-state={count > 0 ? "ok" : "off"} aria-hidden />
+            <span>{previewCount} allowed by these settings. Sign-ins and installed commands aren’t checked.</span>
+          </p>
         </div>
-      </ModernRows>
+      </div>
       {readError ?? (!writable ? (
         <p className="ade-project-mcp-note">{webMode ? "Edit project access on your computer." : "Publish this project before choosing connections."}</p>
       ) : null)}
@@ -199,23 +235,34 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
             const picked = accounts.filter((s) => mcpProjectAllowsConnection(s, keys, access));
             const active = accounts.filter(allowed);
             const missing = explicit?.filter((id) => !accounts.some((s) => mcpProjectAccountId(s) === id)) ?? [];
-            const brand = vendor ? mcpCatalogueBrand(vendor) : null;
+            const resolvedVendor = vendor ?? accounts.map((account) => matchMcpCatalogue(account)).find(Boolean) ?? null;
+            const brand = resolvedVendor ? mcpCatalogueBrand(resolvedVendor) : null;
             const choose = (ids: string[] | null) => change(selectMcpAccounts(access, service, ids));
             const selected = explicit ?? picked.map(mcpProjectAccountId);
-            const names = active.map((s) => s.label || s.name).join(", ");
-            const summary = names === name ? `Allowed on ${machine.name}` : names
+            const activeNames = active.map((s) => (s.label || s.name).trim()).filter(Boolean);
+            const names = activeNames.join(", ");
+            const sameAsService = activeNames.length === 1 && activeNames[0]!.toLowerCase() === name.trim().toLowerCase();
+            const summary = sameAsService ? `Allowed on ${machine.name}` : names
               || (missing.length ? "Account unavailable" : picked.length ? `Unavailable on ${machine.name}` : "Off here");
+            const isActive = active.length > 0;
             return (
               <details key={service} className="ade-project-mcp-service">
                 <summary>
-                  <span className="ade-project-mcp-icon" style={brand ? { ...brand.banner, color: brand.logo.face } : undefined} aria-hidden>
-                    {brand ? brand.logo.mark(17) : <Plugs size={16} />}
+                  <span
+                    className="ade-project-mcp-icon"
+                    data-brand={brand ? "catalogue" : "custom"}
+                    data-ph-mask={brand ? undefined : ""}
+                    style={brand ? { ...brand.banner, color: brand.logo.face } : undefined}
+                    aria-hidden
+                  >
+                    {brand ? brand.logo.mark(18) : <Plugs size={16} weight="duotone" />}
                   </span>
                   <span className="ade-project-mcp-label" data-ph-mask=""><strong>{name}</strong>
                     <span className="ade-project-mcp-detail" data-ph-mask="">{summary}</span>
                   </span>
-                  <span className="ade-project-mcp-state" data-on={Boolean(active.length)}>
-                    {explicit ? explicit.length ? "Selected" : "Off here" : "Project rule"}
+                  <span className="ade-project-mcp-state" data-on={isActive}>
+                    <span className="ade-project-status-dot" data-state={isActive ? "ok" : "off"} aria-hidden />
+                    <span>{explicit ? explicit.length ? "Selected" : "Off here" : "Project rule"}</span>
                   </span>
                   <CaretRight size={12} aria-hidden />
                 </summary>
@@ -257,7 +304,11 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
             );
           })}
         </ModernRows>
-      ) : <p className="ade-project-mcp-note">No MCP connections yet. Add one in Integrations.</p>}
+      ) : (
+        <p className="ade-project-mcp-note">
+          No MCP connections yet. Add one in {integrationsLink}.
+        </p>
+      )}
       {draft ? (
         <div className="ade-project-mcp-actions">
           {problem

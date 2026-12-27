@@ -9,7 +9,7 @@ import { CaretRight, CircleNotch, LinkBreak } from "@phosphor-icons/react";
 import { confirmDialog } from "../../ui/dialog";
 import { captureError } from "../../../../shared/sentry/capture";
 import { SolidLogo } from "../providers/ProviderHero";
-import { SettingsToggle } from "../primitives";
+import { SettingsSubPageHeader, SettingsToggle } from "../primitives";
 import { SharedSettingsButton } from "../where/SharedSettingsButton";
 import { integrationBrand, integrationThemeVars, type IntegrationHeroBrand, type IntegrationId } from "./integrationBrand";
 import "./integrationStyles";
@@ -134,13 +134,13 @@ export function IntegrationHero({
       data-settings-anchor={anchor}
       data-settings-group={group}
     >
+      <SettingsSubPageHeader title={brand.label} backLabel="Back to Integrations" />
       <div className="ade-ig-hero-banner" data-light={brand.lightBanner ? "true" : undefined} style={brand.banner}>
         {art ?? (picture ? <img className="ade-ig-hero-art" src={picture} alt="" draggable={false} /> : null)}
         <div className="ade-ig-hero-shade" />
         <div className="ade-ig-hero-row">
-          <SolidLogo spec={brand.logo} straight floor />
+          <SolidLogo spec={{ ...brand.logo, size: Math.min(brand.logo.size ?? 84, 58) }} straight floor />
           <div className="ade-ig-hero-id">
-            <h1 className="ade-ig-hero-name">{brand.label}</h1>
             <p className="ade-ig-hero-tagline">{brand.tagline}</p>
             <div className="ade-ig-hero-chips">
               <span className="ade-ig-chip" data-tone={status.tone} role="status">
