@@ -413,9 +413,9 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   the saved `cloudDefaultOs` (synced account setting) applies only to a
   person's own picks on desktop and web. Agents, DAEX MCP, automations and
   `daex` without `--os mac` start Linux, and an agent's Mac start needs the
-  person's yes or a saved always-allow rule for Macs (below). A kept Mac lane continues on a Mac. Settings' Mac pieces are
-  their own components (`CloudMacRowNote`, `CloudMacExplainer`,
-  `CloudMacSizeCard`, `CloudMacRateRow`), each fact in one of them.
+  person's yes or a saved always-allow rule for Macs (below). A kept Mac lane continues on a Mac.
+  Settings shows the Mac's stop and drive rules when browsing Mac in
+  Available computers. `CloudMacRowNote` explains a specific Mac's state.
 - **Known limit.** The phone doesn't read the synced `cloudDefaultOs`: its
   pick starts on Linux each time, until that setting reaches iOS.
 
@@ -433,9 +433,15 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   the plan, disk, 80/95% and out-of-credits banners, computers due for deletion,
   every lane (city or list) with What uses the disk / Change size / Grow disk /
   Keep the lane and free its computer / Delete, plans and billing (Stripe portal), sizes,
-  invites, sign-ins, the always-allowed list, Free up space, saved lane work. Disk and
-  "work not on GitHub" come from each computer's idle report, so the dashboard
-  wakes nothing.
+  invites, sign-ins, the always-allowed list, Free up space, saved lane work.
+  The overview shows credits, computer count and the total allocated to Linux
+  disks, including sleeping computers, with the shared limit on Free.
+  Available computers lists configurations and prices for the selected family.
+  Compare all configurations shows the full rate table. Browsing leaves the
+  default alone until Set as default is pressed. What uses the disk shows
+  the computer's allocation and size limit separately from the files measured
+  at idle. Clearing caches frees space within that allocation. The dashboard
+  reads the last disk and "work not on GitHub" reports without waking computers.
 - **Web**: the same page; with no computer online it reads `GET /cloud/account`
   and `GET /cloud/instances` with the browser's token
   (`webclient/adapter/cloud.ts`). Billing goes straight to the server.
@@ -726,9 +732,12 @@ Medium-hour; the person sees credits.
 - **How apps show sizes** (`shared/cloudTiers.ts`): two kinds, **Standard**
   (container, `default`) and **Full** (`vm`: Docker, the Android emulator, a
   Windows VM), each a row of steps from least to most memory
-  (`cloudSizeKinds`). `CloudSizeStepper.tsx` draws them everywhere a size is
-  picked: the kind, with the rate it starts from, then ◀ ▶ (or the arrow keys)
-  through its steps, with each step's kind, CPU, memory, disk and rate. Everything comes from `catalog.sizes`, so a
+  (`cloudSizeKinds`). Settings > DAEX Cloud shows the kinds as illustrated
+  cards, including Mac when offered. Picking a kind shows its sizes together
+  with CPU, memory, disk and rate. The default changes only on confirmation.
+  The prompt box, new lane and resize dialogs use `CloudSizeStepper.tsx`.
+  The left and right arrows preview one size at a time, with the same controls
+  on the keyboard. Everything comes from `catalog.sizes`, so a
   size appears when the server lists it and nothing in an app names one. A
   server from before `id` and `offered` lists its four rows, which give the same
   two kinds with two steps each.
@@ -745,7 +754,7 @@ Medium-hour; the person sees credits.
     and the website's `pricingView.test.ts` test all eight.
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
   `tier_limit`); no extra disk is sold. **On Free**, all of the account's
-  computers together hold up to 60 GB, asleep or not (`FREE_PLAN_DISK_GB`): a
+  Linux computers together hold up to 60 GB, asleep or not (`FREE_PLAN_DISK_GB`): a
   create, a copy or a disk grow past it is refused (`disk_limit`, `plan_disk`),
   inside the same write that takes the disk. A launch's head start (the
   repository's setup disk, a snapshot) shrinks to the room left instead.

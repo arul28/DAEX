@@ -2332,10 +2332,24 @@ export function accountDiskSql(userIdSql: string, options: { except?: boolean; b
     + `${options.billable ? ` and dc.instance_id not like '${PENDING_PREFIX}%'` : ""}${options.except ? " and dc.instance_id <> ?" : ""})`;
 }
 
-/** The disk `computers` (one account's, not deleted) count toward the plan; as `accountDiskSql`. */
-export function countedDiskGb(computers: Pick<ComputerRow, "instance_id" | "disk_gb" | "moving_from" | "type">[]): number {
+/** One account's live disks, matching accountDiskSql. The plan reserves
+ * the larger end of a move until the old computer can no longer come back. */
+export function countedDiskGb(
+  computers: Pick<ComputerRow, "instance_id" | "disk_gb" | "moving_from" | "type">[],
+  options: { eitherEnd?: boolean } = {},
+): number {
   const moving = new Set(computers.map((computer) => computer.moving_from).filter((id) => id != null));
-  return computers.reduce((sum, computer) => (moving.has(computer.instance_id) || computer.type === "mac" ? sum : sum + computer.disk_gb), 0);
+  const sources = new Map<string, number>();
+  if (options.eitherEnd && moving.size) {
+    for (const computer of computers) {
+      if (computer.type !== "mac" && moving.has(computer.instance_id)) sources.set(computer.instance_id, computer.disk_gb);
+    }
+  }
+  return computers.reduce((sum, computer) => {
+    if (moving.has(computer.instance_id) || computer.type === "mac") return sum;
+    const reserved = computer.moving_from ? sources.get(computer.moving_from) : undefined;
+    return sum + Math.max(computer.disk_gb, reserved ?? 0);
+  }, 0);
 }
 
 /**

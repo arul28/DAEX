@@ -4,7 +4,7 @@ import type { DashMac } from "./cloudDashboardModel";
 /**
  * The line under a Mac row in the DAEX Cloud table: the server's sentence for
  * where the Mac is (nothing while it runs) and its drive as the last stop
- * saved it. What a stop keeps is said once, in `CloudMacExplainer`.
+ * saved it. What a stop keeps is said once, when browsing the Mac in Available computers.
  * Reads only the row it is given; no load of its own.
  */
 export function CloudMacRowNote({ mac, now }: { mac: DashMac; now: number }) {

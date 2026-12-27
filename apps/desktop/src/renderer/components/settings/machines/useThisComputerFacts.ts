@@ -25,6 +25,7 @@ export function useThisComputerFacts(): {
   useEffect(() => {
     let cancelled = false;
     setInfoError(false);
+    setPressure(null);
     setPressureError(false);
     const ade = window.ade;
     void Promise.resolve()
@@ -50,6 +51,8 @@ export function useThisComputerFacts(): {
             captureError(error, { fingerprint: ["machine-facts", "pressure"], handled: true });
           }
         });
+    } else {
+      setPressureError(true);
     }
     return () => {
       cancelled = true;

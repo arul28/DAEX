@@ -31,3 +31,45 @@
 .ade-sp-all:hover { background: var(--kit-hover); color: var(--color-fg); }
 .ade-sp-all:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
 @media (prefers-reduced-motion: reduce) { .ade-sp-sheet { transition: none; } }
+
+.ade-sp-nav { display: flex; align-items: center; justify-content: space-between; }
+.ade-sp-computers { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); }
+.ade-sp-computers button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--kit-rule);
+  border-radius: 12px;
+  color: var(--color-fg);
+  background: var(--kit-hover);
+  text-align: left;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.ade-sp-computers button:disabled { opacity: .6; cursor: default; }
+.ade-sp-computers button:not(:disabled):hover, .ade-sp-computers button[aria-pressed="true"] {
+  background: linear-gradient(120deg, #8467f73d, #8e65e914);
+  border-color: var(--adec-400);
+}
+.ade-sp-computers button > svg { margin-left: auto; flex: none; color: var(--adec-400); }
+.ade-sp-computers small { display: block; color: var(--kit-text-2); margin-top: 3px; font-size: 12px; }
+.ade-sp-local {
+  padding: 20px;
+  border-radius: 14px;
+  border: 1px solid var(--kit-rule);
+  font-size: 13px;
+  color: var(--kit-text-2);
+  background: var(--kit-hover);
+}
+.ade-sp .ade-lead[data-beside="true"] .ade-lead-words { flex-basis: auto; width: 100%; }
+.ade-sp-gauge { margin: 16px 0 2px; max-width: 540px; }
+.ade-sp-gauge p { margin: 8px 0 0; color: var(--kit-text-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.ade-sp-track { width: 100%; height: 10px; background: color-mix(in srgb, var(--color-fg) 12%, transparent); border-radius: 6px; }
+.ade-sp-track i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #7459d8, #ae9aff); }
+.ade-sp-gauge[data-low] .ade-sp-track i { background: linear-gradient(90deg, #8366de, #c584ec 65%, #f08795); }
+.ade-sp-low, .ade-sp-gauge b { color: color-mix(in srgb, #ec627d 70%, var(--color-fg)); margin-right: 10px; }
+.ade-sp-low { align-self: start; cursor: pointer; font-size: 13px; }
+.ade-sp-local h3 { color: var(--color-fg); font-size: 15px; margin: 0 0 6px; }
+.ade-sp-local p { margin: 0 0 12px; }

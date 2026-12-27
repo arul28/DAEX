@@ -14,7 +14,7 @@ import {
 } from "../../../shared/types/recovery";
 import { useAppStore } from "../../state/appStore";
 import { isWindowsPlatform } from "../../lib/platform";
-import { settingsRouteFor } from "../settings/settingsManifest";
+import { localDiskRoute } from "../settings/storage/localDisk";
 import { confirmDialog } from "../ui/dialog";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { showToast } from "./toast/toastStore";
@@ -271,6 +271,7 @@ function recoveryStatusLabel(state: {
 
 export function ProjectRecoveryScreen() {
   const navigate = useNavigate();
+  const hasProject = useAppStore((s) => Boolean(s.project?.rootPath));
   const projectTransitionError = useAppStore((s) => s.projectTransitionError);
   const clearProjectTransitionError = useAppStore((s) => s.clearProjectTransitionError);
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
@@ -783,14 +784,15 @@ export function ProjectRecoveryScreen() {
                           // while it is set this screen keeps rendering and the
                           // route change alone would never reveal Settings.
                           clearProjectTransitionError();
-                          navigate(settingsRouteFor("storage.usage"));
+                          if (!hasProject) useAppStore.getState().setStandaloneSettingsOpen(true);
+                          navigate(localDiskRoute(hasProject));
                         }}
                         className={ERROR_SECONDARY_BUTTON}
                       >
-                        See what uses space
+                        {hasProject ? "See what uses space" : "Check free space"}
                       </button>
                     )}
-                    hint={`Opens ${BRAND.NAME}'s storage settings.`}
+                    hint={hasProject ? "Opens disk space on this computer." : "Shows this computer’s available space in Settings."}
                   />
                 ) : null}
                 {restartAvailable ? (

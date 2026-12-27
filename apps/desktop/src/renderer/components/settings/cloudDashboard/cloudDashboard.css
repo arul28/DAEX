@@ -204,13 +204,19 @@
 }
 .adecd-parts li {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(60px, 1fr) 64px 92px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 7px;
+  border-radius: 6px;
   align-items: center;
   gap: 10px;
   min-height: 26px;
   font-size: 12px;
 }
-.adecd-parts li > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adecd-parts li[data-selected] { background: var(--kit-hover); }
+.adecd-parts li > span:first-child { overflow-wrap: anywhere; }
+.adecd-parts .kit-meter { grid-row: 2; grid-column: 1 / -1; }
+.adecd-parts .kit-num { grid-row: 1; grid-column: 2; }
+.adecd-parts .kit-tag { margin-left: 6px; }
 .adecd-parts .kit-num { text-align: right; font-size: 11.5px; }
 .adecd-parts .kit-meter > span { background: var(--adec-400); }
 
@@ -318,11 +324,7 @@
 .adecd-limits-row .kit-num { flex: none; font-size: 11px; color: var(--kit-text-2); }
 .adecd-error { margin: 8px 0 0; font-size: 12px; color: var(--kit-crit); }
 
-@container adecd (max-width: 620px) {
-  .adecd-parts li { grid-template-columns: minmax(0, 1fr) 64px; }
-  .adecd-parts li > .kit-meter,
-  .adecd-parts li > :last-child { display: none; }
-}
+
 
 @media (prefers-reduced-motion: reduce) {
   .adecd-blk, .adecd-w, .adecd-bloom, .adecd-shade, .adecd-ru, .adecd-ant, .adecd-glow, .adecd-selring { transition: none !important; }
@@ -445,8 +447,22 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
   container: adecdhero / inline-size;
   padding: 18px 22px 22px;
 }
-/* The moon sits in the open sky of the top row, beside Compare plans, so the three parts never cover it. */
-.adecd-hero .adecd-sky-moon { top: 16px; right: 168px; width: 30px; height: 30px; }
+.adecd-wallpaper {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 76%;
+  pointer-events: none;
+}
+.adecd-hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, #08092470, #180f3120 75%);
+}
 .adecd-hero-head {
   position: relative;
   display: flex;
@@ -478,7 +494,7 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-hero-parts {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
   gap: 12px;
   margin-top: 18px;
 }
@@ -490,8 +506,8 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
   padding: 14px 16px 15px;
   border: 1px solid var(--adecd-glass-edge);
   border-radius: 14px;
-  background: rgba(14, 10, 40, 0.42);
-  backdrop-filter: blur(10px);
+  background: rgba(10, 9, 34, 0.57);
+  backdrop-filter: blur(3px);
 }
 .adecd-label { font-size: 11.5px; color: var(--adecd-fg-2); }
 .adecd-hours-num { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; margin: 0 0 4px; }
@@ -590,17 +606,27 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-windows i[data-state="asleep"] { background: rgba(167, 139, 250, 0.55); }
 .adecd-windows i[data-state="awake"] { background: var(--adec-lamp); box-shadow: 0 0 6px rgba(255, 210, 122, 0.7); }
 
-/* The lit windows sit at the number row's right end, as art (aria-hidden). */
-.adecd-hours-num .adecd-windows { margin-left: auto; align-self: center; }
-@container adecdhero (max-width: 480px) {
-  .adecd-hours-num .adecd-windows { display: none; }
+.adecd-capacity { justify-content: center; gap: 16px; }
+.adecd-capacity .adecu-count {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 4px 0 0;
+}
+.adecd-capacity .adecu-count b { font-size: 25px; line-height: 1.2; font-weight: 550; font-variant-numeric: tabular-nums; }
+.adecu-disk { border-top: 1px solid var(--adecd-glass-edge); padding-top: 14px; }
+.adecu-disk .kit-meter { display: block; width: 100%; height: 7px; margin: 10px 0; background: #ffffff24; }
+.adecu-disk .kit-meter:not([data-level]) > span { background: #cebaff; }
+.adecu-disk .adecd-lead { margin: 6px 0 0; color: var(--adecd-fg-2); font-size: 12px; }
+@container adecdhero (max-width: 620px) {
+  .adecd-hero-parts { grid-template-columns: minmax(0, 1fr); }
 }
 /* What happens at zero: a line among the notes, its label a touch brighter. */
 .adecd-hero-when .adecd-linkish { white-space: nowrap; }
 @container adecdhero (max-width: 460px) {
   .adecd-hero { padding: 16px 14px 18px; }
-  .adecd-hero .adecd-sky-moon { right: 16px; width: 22px; height: 22px; }
-  .adecd-hero-parts { grid-template-columns: minmax(0, 1fr); }
   .adecd-hours-num b { font-size: 38px; line-height: 42px; }
 }
 
@@ -608,15 +634,22 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 
 /* Look inside: what uses a lane's disk, in place of the table. */
 .adecd-inside { display: flex; flex-direction: column; }
-.adecd-inside-top { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--kit-rule); }
-.adecd-inside-top b { font-weight: 600; font-size: 12.5px; }
+.adecd-inside .adecd-disk-size { margin: 14px 14px 0; }
+.adecd-disk-size strong { font-weight: 600; color: var(--color-fg); }
+.adecd-inside-top { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--kit-rule); }
+.adecd-inside-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; padding: 14px 14px 0; }
+.adecd-inside-head h2 { margin: 0; min-width: 0; font-size: 23px; font-weight: 600; overflow-wrap: anywhere; }
+.adecd-inside-head h2 span { display: inline-block; margin-right: 10px; color: var(--kit-text-2); font-size: 14px; font-weight: 500; vertical-align: middle; }
+.adecd-inside-head .kit-btn { min-height: 32px; font-size: 13px; gap: 8px; }
+.adecd-inside-top strong { font-weight: 600; font-size: 13px; }
+#cloud-lanes { scroll-margin-block-start: 12px; }
 /* The Dusk machine card's hero, framed above the city. */
 .adecd-inside > .adecm-embed { margin: 12px 14px 0; }
 .adecd-inside-top .adecd-hint { color: var(--kit-text-3); }
 .adecd-inside-top .kit-btn { gap: 5px; }
 .adecd-inside-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; padding: 14px; align-items: center; }
 .adecd-inside-city { border-radius: 12px; }
-.adecd-parts-total { color: var(--kit-text-3); font-size: 11px; padding-top: 6px; border-top: 1px solid var(--kit-rule); }
+.adecd-parts li.adecd-parts-total { display: block; color: var(--kit-text-2); font-size: 11px; padding-top: 6px; border-top: 1px solid var(--kit-rule); }
 @container adecd (max-width: 620px) {
   .adecd-inside-body { grid-template-columns: 1fr; }
 }
@@ -842,23 +875,6 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
   color: var(--kit-text-3);
 }
 .adecd-row-note[data-tone="warn"] { color: color-mix(in srgb, var(--kit-crit) 80%, var(--kit-text-2)); }
-.adecd-mac-explainer {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  margin: 6px 16px 14px;
-  padding: 10px 12px;
-  border: 1px solid var(--kit-rule);
-  border-radius: var(--radius-md, 8px);
-  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--kit-text-2);
-}
-.adecd-mac-explainer svg { flex: none; margin-top: 2px; color: var(--color-fg); opacity: 0.8; }
-.adecd-mac-explainer p { margin: 0; flex: 1; min-width: 0; }
-.adecd-mac-explainer .kit-btn { flex: none; align-self: center; }
-.adecd-mac-explainer b { color: var(--color-fg); font-weight: 600; }
 
 /* The invite window (InviteFriendsDialogHost): the card's body, one column, no card padding of its own. */
 .adecd-invite-dialog .adecd-invite-body { grid-template-columns: 1fr; padding: 0; }

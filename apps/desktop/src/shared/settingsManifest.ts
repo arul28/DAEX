@@ -641,6 +641,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Your computers",
   },
   {
+    id: "machines.disk",
+    label: "Free disk space on this computer",
+    keywords: ["available storage", "local drive", "free space"],
+    tab: "machines",
+    onMachinePage: true,
+    anchor: "machine-disk",
+    scope: "machine",
+    web: "hidden",
+    group: "This computer",
+  },
+  {
     id: "machines.memory",
     label: "Memory",
     keywords: ["ram", "memory", "slow", "busy", "cpu", "what uses memory", "swap", "mac slow", "computer slow", "slow computer"],

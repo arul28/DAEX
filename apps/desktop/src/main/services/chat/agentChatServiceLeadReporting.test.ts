@@ -853,8 +853,12 @@ describe("DAEX Lead milestone reporting provenance", () => {
     await service.messageSession({ sessionId: cAlert.id, kind: "queue", text: "Later queued note" });
     holdAlertTurn.resolve();
     await alertTurn;
-    await vi.waitFor(() => expect(wakesAt(leadA.id, cAlert.id).some((e) => e.metadata.spawnCompletion.alertParent === true)).toBe(true), { timeout: 5_000 });
-    expect(wakesAt(leadA.id, cAlert.id)[0].metadata.spawnCompletion.summary).toContain("Migration blocked");
+    // The queued turn can report first. Check the reason on the alert itself.
+    await vi.waitFor(() => {
+      const alert = wakesAt(leadA.id, cAlert.id).find((e) => e.metadata.spawnCompletion.alertParent === true);
+      expect(alert).toBeDefined();
+      expect(alert?.metadata.spawnCompletion.summary).toContain("Migration blocked");
+    }, { timeout: 5_000 });
 
     const cQuiet = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "C-quiet-q", orchestrationParentSessionId: leadA.id, spawnKind: "subagent" });
     activePrWatches.set(cQuiet.id, { count: 1, githubPrNumber: 8002, startedAt: "2026-12-27T03:00:00.000Z", fingerprint: "pr-8002", watches: [{ watchId: "w-8002", prId: "pr-8002", githubPrNumber: 8002, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T03:00:00.000Z" }] });

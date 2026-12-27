@@ -8,6 +8,8 @@ export type DiskPressureSnapshot = {
   freeBytes: number;
   totalBytes: number;
   freeFraction: number;
+  /** Folder whose drive supplied the byte counts and free fraction. */
+  limitingRoot?: string;
   perRoot: Array<{ root: string; freeBytes: number; totalBytes: number }>;
   sampledAt: string;
 };

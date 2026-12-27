@@ -26,10 +26,9 @@ function computersLine(account: CloudAccountState): string {
 /**
  * "Free up space": the cloud lanes biggest first, then the longest unused,
  * each with what its computer last said about its work (Safe to delete:
- * pull request merged, nothing unpushed). The person picks per lane; ADE
- * deletes nothing they did not pick, and a delete asks in the one delete
- * window (`openLaneDelete`). No plan limits disk: the sheet frees
- * computers (each counts toward the plan's computers) and the disk on them.
+ * pull request merged, nothing unpushed). The person picks per lane.
+ * Deletion asks for confirmation in `openLaneDelete`. Freeing a computer
+ * also releases its disk allocation.
  */
 export function CloudFreeUpSpace({
   account,

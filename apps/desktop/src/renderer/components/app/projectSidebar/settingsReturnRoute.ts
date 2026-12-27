@@ -47,6 +47,8 @@ export function normalizeRememberedSettingsRoute(route: string): string | null {
   try {
     const url = new URL(route, "http://settings.invalid");
     for (const key of ONE_SHOT_SETTINGS_PARAMS) url.searchParams.delete(key);
+    // A disk warning targets this desktop for one visit. Ordinary visits use the saved copy.
+    if (url.searchParams.get("tab") === "storage") url.searchParams.delete("machine");
     const search = url.searchParams.toString();
     const hash = url.hash;
     if (!search && !hash) return null;

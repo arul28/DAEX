@@ -206,6 +206,9 @@ describe("a move's copy", () => {
     seedLarge(10);
     expect((await start()).status).toBe(201);
     await drive("join");
+    const allocation = async () => ((await (await harness.send(OWNER, "GET", "/cloud/account")).json()) as { disk: { usedGb: number } }).disk.usedGb;
+    // The 20 GB target can still be cancelled. The old 48 GB stays reserved.
+    expect(await allocation()).toBe(48);
     clock += 10 * MINUTE;
     await harness.tick();
     await signIn();
@@ -214,6 +217,7 @@ describe("a move's copy", () => {
     shell.copy = "0";
     await drive("end");
     expect(await record()).toMatchObject({ state: "done", sourceDeleted: true });
+    expect(await allocation()).toBe(20);
 
     const charged = (id: string) => (harness.row("select coalesce(sum(metered_ms), 0) as ms from cloud_computer_days where instance_id = ?", id).ms as number);
     const oldGoneAt = computer(harness).deleted_at as number;

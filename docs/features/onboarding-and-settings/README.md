@@ -838,8 +838,13 @@ the account holds stays, on a DAEX Cloud pin (`useAccountProjectPage`):
   ([linear-integration](../linear-integration/README.md#connect-and-disconnect));
   GitHub shows this computer's own sign-in over the machine route. With copies
   online it uses this computer's copy first, not a saved pick.
-- **Disk space** and, on DAEX Web, Lanes & pull requests show only the notice. The
-  web's Linear and Jira pages show the status and dim the changes.
+- **Disk space** on desktop offers this computer and other reachable copies.
+  A disk warning opens **Whole computer** on the computer that measured the
+  pressure. Only picking a copy changes the saved preference. Without a copy
+  here, the local page shows free space and read-only sizes of other available
+  local projects. On the web, Disk space shows the notice.
+- On DAEX Web, Lanes & pull requests shows only the notice. The web's Linear
+  and Jira pages show the status and dim the changes.
 
 ### Settings with no project
 
