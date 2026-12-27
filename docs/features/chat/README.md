@@ -179,7 +179,10 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   `open-bot-avatar` geometry prompt (`leadAvatarGenerator.ts`, `HELPER_PROMPT_OPENINGS.leadAvatar`);
   **Customize Lead…** offers Finish (`Fluffy` / `Flat` / `Glass`), Color, searchable 45-shape
   catalog, and a spacious custom prompt / "Match from chat" generator; **Delete Lead**
-  presents local/remote lane and DAEX Cloud computer cleanup controls; **Save as Scout**
+  lists the Lead's lanes, all ticked, in [the one delete window](../lanes/README.md#one-delete-window). The main checkout
+  and the Lead's own lane stay, a lane something else uses is named and not ticked, and a lane that isn't ticked keeps
+  its chats as normal ones. A ticked lane that sleeps says that chats missing from the list go too, and one that
+  couldn't be read says only that some may be missing (`unseenChats`); neither shows once its chats are kept; **Save as Scout**
   graduates a Lead via `adoptChatAsBot` while re-parenting live children.
 - **At rest on DAEX Cloud:** The saved row of a cloud chat carries the role
   (`CloudChatRowInput.lead`, sealed; `redactedSessionLead` takes secrets out and leaves out

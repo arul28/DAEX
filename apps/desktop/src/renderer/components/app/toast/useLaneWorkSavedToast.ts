@@ -1,13 +1,10 @@
 import { useEffect } from "react";
 import { DELETED_LANE_KEEP_DAYS } from "../../../../shared/laneCleanup";
-import { stripElectronErrorWrapper } from "../../../../shared/codedError";
-import { machineIdForBinding } from "../../../../shared/machineIdentity";
 import type { LaneDeleteEvent, OpenProjectBinding } from "../../../../shared/types";
-import { extractError } from "../../../lib/format";
 import { isWebClientMode } from "../../../lib/webClientMode";
-import { navigateToAppTarget } from "../../../lib/openExternal";
 import { useTabCopyPin } from "../../../state/repositoryScope";
-import { restoreDeletedLane } from "./restoreDeletedLane";
+import { isLaneDeleteHere } from "./laneDeletesHere";
+import { openDeletedLanesAction, restoreSavedLaneAction } from "./savedLaneActions";
 import { READABLE_TOAST_DURATION_MS, showToast } from "./toastStore";
 import { BRAND } from "../../../../shared/brand";
 
@@ -37,46 +34,22 @@ export function useLaneWorkSavedToast(): void {
     return subscribe((event) => {
       const { savedWork: saved, overallStatus } = event.progress;
       const finished = overallStatus === "completed" || overallStatus === "completed_with_warnings";
-      if (!finished || !saved || announced.has(saved.id)) return;
+      if (!finished || !saved || announced.has(saved.id) || isLaneDeleteHere(event.progress.laneId)) return;
       announced.add(saved.id);
       const binding = deleteEventBinding(event, subscribedPin);
       const toastId = `lane-work-saved:${saved.id}`;
-      const openRecentlyDeleted = () => navigateToAppTarget({
-        kind: "settings",
-        entryId: "storage.recentlyDeleted",
-        ...(binding?.kind === "remote" ? { machineId: machineIdForBinding(binding) } : {}),
-      });
-      const replayMask = { title: true, message: true };
-      const restore = () => {
-        showToast({ id: toastId, tone: "info", title: `Restoring ${saved.laneName}…`, durationMs: 0, replayMask });
-        // ADE Web has no route to a local pin; its own machine is the default.
-        const restorePin = isWebClientMode() && binding?.kind === "local" ? subscribedPin : binding;
-        if (!restorePin) return;
-        // No chat list here: the machine reopens the lane's chats itself.
-        void restoreDeletedLane(saved, restorePin)
-          .then((toast) => showToast({ id: toastId, ...toast }))
-          .catch((reason: unknown) => {
-            showToast({
-              id: toastId,
-              tone: "error",
-              title: `Couldn't restore ${saved.laneName}`,
-              message: stripElectronErrorWrapper(extractError(reason)),
-              replayMask,
-              actions: [{ label: "Recently deleted", onClick: openRecentlyDeleted }],
-            });
-          });
-      };
+      // DAEX Web has no route to a local pin; its own machine is the default.
+      const restorePin = isWebClientMode() && binding?.kind === "local" ? subscribedPin : binding;
       showToast({
         id: toastId,
         tone: "info",
         title: saved.uncommitted ? `Kept ${saved.laneName}'s uncommitted work` : `Kept ${saved.laneName}'s unpushed commits`,
         message: `${BRAND.NAME} keeps it for ${DELETED_LANE_KEEP_DAYS} days.`,
         durationMs: READABLE_TOAST_DURATION_MS,
-        replayMask,
+        replayMask: { title: true, message: true },
         actions: [
-          // Stays open: Restore replaces this toast with its progress.
-          { label: "Restore lane", onClick: restore, keepOpen: true },
-          { label: "Recently deleted", onClick: openRecentlyDeleted },
+          ...(restorePin ? [restoreSavedLaneAction(saved, restorePin, toastId)] : []),
+          openDeletedLanesAction(binding),
         ],
       });
     }, subscribedPin);

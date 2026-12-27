@@ -596,6 +596,15 @@ describe("createSyncRemoteCommandService", () => {
       );
       expect(cleanupLaneEnvironment).toHaveBeenCalledWith(lane, envInitConfig);
       expect(release).toHaveBeenCalledWith("lane-1");
+
+      const checked = { checkedLaneId: "lane-1", keepChats: true, deleteRemoteBranch: true };
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", checked))).rejects.toThrow(/confirmed branch/);
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", { ...checked, expectedBranchRef: "feature/a" }));
+      expect(laneService.delete).toHaveBeenCalledTimes(2);
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({ laneId: "lane-1", expectedBranchRef: "feature/a", keepChats: true, deleteRemoteBranch: true }),
+        { teardownEnv: expect.any(Function) },
+      );
     });
   });
 

@@ -1,6 +1,5 @@
 import type { ArchiveActionResult, ArchiveItemRef, ArchivedItem } from "../../../shared/types/archive";
 import type { DeletedLaneSnapshot } from "../../../shared/types";
-import { BRAND } from "../../../shared/brand";
 import { ipcErrorMessage } from "../../lib/format";
 import { adeCloudLaneComputersNow } from "../../state/adeCloudLaneIndex";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
@@ -8,7 +7,7 @@ import { requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
 import { unarchiveCloudLane } from "../cloudLane/archiveLane";
 import { forgetCloudLaneWithoutComputer, listDeletedCloudLanes } from "../cloudLane/cloudLaneActions";
 import { noteKeptLaneDeleted } from "../cloudLane/cloudLanesWithoutComputer";
-import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
+import type { LaneDeleteTarget } from "../lanes/laneDelete/laneDeletePlan";
 
 /**
  * The DAEX Cloud lanes of Settings › Deleted & Archived, in the shapes a
@@ -68,17 +67,25 @@ export function restoreArchivedCloudLanes(refs: readonly ArchiveItemRef[]): Prom
   return onEachLane(refs, unarchiveCloudLane);
 }
 
-/** Work that isn't on GitHub stays 30 days in Recently deleted. One that still has a computer asks about its work first. */
-export async function deleteArchivedCloudLanes(refs: readonly ArchiveItemRef[]): Promise<ArchiveActionResult> {
-  const result = await onEachLane(refs, async (laneId) => {
-    const computer = adeCloudLaneComputersNow().find((entry) => entry.laneId === laneId);
-    if (!computer) {
-      await forgetCloudLaneWithoutComputer(laneId);
-      noteKeptLaneDeleted(laneId);
-    } else if (!await deleteCloudLaneWithCheck({ instanceId: computer.instanceId, laneName: computer.laneName, askFirst: false })) {
-      throw new Error(`${BRAND.NAME} kept ${computer.laneName}.`);
-    }
-  });
-  requestCloudSavedChatsRead();
-  return result;
+/** An archived cloud lane, to delete in the shared window: with its computer while it has one, else what is left of it. */
+export function archivedCloudLaneTarget(item: ArchivedItem, key: string, origin: string | null): LaneDeleteTarget {
+  const computer = adeCloudLaneComputersNow().find((entry) => entry.laneId === item.id);
+  return {
+    key,
+    laneId: item.id,
+    laneName: item.title,
+    branchRef: item.branchRef ?? null,
+    origin,
+    place: computer ? { kind: "cloud", instanceId: computer.instanceId, hasLane: true } : {
+      kind: "gone",
+      kept: true,
+      remove: async () => {
+        await forgetCloudLaneWithoutComputer(item.id);
+        noteKeptLaneDeleted(item.id);
+        requestCloudSavedChatsRead();
+        return { stays: null };
+      },
+    },
+    usedBy: null,
+  };
 }
