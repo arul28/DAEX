@@ -107,10 +107,9 @@ import { isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportClo
  * A call goes only when all hold, in this order:
  * - the switch: the `gravity_inference` setting held under `GRAVITY_INFERENCE`,
  *   both keys set, and `all` reaching non-testers only while ads are live;
- * - the Free plan's GitHub rule (`freePlanGithub.ts` `freeModelsHoldOf`): a
- *   Free account with no card on file needs a GitHub account 30 days old, not
- *   used by another ADE account. Locked otherwise (`free_models_locked`); a
- *   card saved with no charge, or a paid plan, unlocks them;
+ * - a Free account can use the models with smaller limits while admission is
+ *   open. A hold (`freeModelsHoldOf`) locks them until it clears or the
+ *   account adds a card or moves to a paid plan;
  * - the account's yes to the ADE Free Models sheet, for the current terms;
  * - someone has the chat open in ADE (`POST /seen` from their device): a
  *   record no older than 10 minutes, or a turn still running (a call in the
@@ -126,11 +125,11 @@ import { isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportClo
  * - the account's minute;
  * - for a call that only DAEX's own key can take: ads (`noAdsHere`: Gravity had
  *   none for ten of this account's card requests in a row, `free_models_no_ads`
- *   until a real one), and the network's limits for accounts with neither GitHub nor a card
+ *   until a real one), and the network's limits for unverified accounts
  *   (`unverifiedLimit`, `free_models_connect_github`). Gravity's models go on;
  * - the account's daily bar (`freeModelsBar.ts`), one for every model: a
  *   refusal once it is used up. DAEX's own key has two smaller limits: an
- *   account with neither GitHub nor a card (`free_models_connect_github`), and
+ *   unverified account (`free_models_connect_github`), and
  *   every account's day together;
  * - for a call that goes to Gravity, ADE's minute there (a 429) and
  *   the account's day there, under Gravity's own limit for one person. Past
@@ -458,7 +457,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   if (!account) return refuse("free_models_locked");
   plan = planIdOf(account);
   comp = isCompAccount(account);
-  if (account.free_github_hold === "no_github" && settings.free_github_gate === "open") {
+  if (settings.free_github_gate === "open" && (account.free_github_hold === "no_github" || account.free_github_hold === "github_too_new")) {
     await settleForFreeModels(env, account, { now, waitUntil });
   }
   if (freeModelsHoldOf(account) || (await isUnverifiedFreeAccount(env, account) &&
@@ -567,7 +566,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   if (barEmpty(await readFreeModelsBar(env, userId, settings, now))) return refuse("free_models_limit", DAY_USED_MESSAGE);
 
   // Whether DAEX's own key may take this call (`freeModelsFallback.ts`). One that Gravity can serve stays there for an account the meter slowed or that gets no ads, on a network past
-  // its limit without GitHub, and under a yes to terms that name only Gravity.
+  // its limit for unverified accounts, and under a yes to terms that name only Gravity.
   const staysOnGravity = !fallbackOnly && (throttle != null || noAdsHere(meter) || networkFull || !yesNamesOtherProviders(consent));
   const mayUseOwnKey = async (): Promise<boolean> => !staysOnGravity && await ownKeyAnswers();
   // Which upstream the call tries first, decided once. DAEX's key first, while it can take calls: at `only`, every

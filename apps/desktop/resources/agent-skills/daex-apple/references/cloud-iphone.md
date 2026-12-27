@@ -115,11 +115,10 @@ Expo Go. See **daex-expo** for setup and cleanup.
 - For a phone with an ability (the table above): Kind A when it can, else
   Kind B. `daex apple launch --needs a,b` (or `start`) picks one ahead. A need no one phone does (`tests` with `perf`) is
   refused: do them on separate phones.
-- **Free plan** includes ordinary SwiftUI builds, XCTest with a test target,
-  and Expo Go with Fast Refresh on Kind A. Native Expo compilation and
-  signed release require a paid plan. A command that needs Kind B is refused
-  (402) with what a paid plan does and what to try instead (below). Don't retry
-  it.
+- **Free plan** includes SwiftUI builds, XCTest and Expo Go on Kind A, plus
+  no-Mac install links and TestFlight releases (shared monthly build limit, no
+  credits). Building custom-native Expo apps on the cloud iPhone and other
+  Kind B abilities need a paid plan (402 with what to try instead; don't retry).
 - **Paid plans:** Kind B is there within a monthly allowance; past it a Kind
   B start answers "busy for this account right now".
 - **A running phone never changes.** A command it can't do is refused with
@@ -219,11 +218,11 @@ and `daex apple status --text`).
 6. **Metal shaders & prebuilt `.app`s.** Projects with `.metal` shaders may
    automatically route to a build host with the Metal Toolchain; `test` does not
    move — build on a Mac and send `daex apple install --app <path>`.
-7. **Cloud TestFlight release (paid plan, no Mac):**
-   `daex apple release --upload --machine cloud` archives an Xcode or Expo app, signs
-   with the default team’s account-vault App Store Connect key (`daex integrations connect appstore`,
-   Admin role), and uploads to TestFlight without starting a phone. Flags:
-   `--build-number <n>`, `--team-id <Developer-team-ID>`, `--bundle-id <id>`, `--path`,
-   `--scheme`, `--configuration`, `--xcode`, `--clean`. For another ASC team,
-   run `daex apple release --upload --machine "<Mac>" --team <issuer>`. Never change
-   `daex cloud phone-provider` (testers only).
+7. **Cloud TestFlight release (Free & paid, no Mac, no credits):**
+   `daex apple release --upload --machine cloud` builds an Xcode or Expo app
+   (usually under 30 min; monthly build limit shared with install links — wait,
+   use a Mac, or Pro/Max at the limit), signs with the default vault ASC key
+   (enabled for DAEX Cloud, else `appstore_off_in_cloud`), and uploads with no
+   phone started. Flags: `--build-number`, `--team-id`, `--bundle-id`, `--path`,
+   `--scheme`, `--configuration`, `--xcode`, `--clean`. Other team: `--machine
+   "<Mac>" --team <issuer>`. Never change `daex cloud phone-provider`.

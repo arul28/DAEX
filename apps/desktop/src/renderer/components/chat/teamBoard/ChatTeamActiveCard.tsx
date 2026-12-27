@@ -1,5 +1,6 @@
 import { CaretRight, UsersThree } from "@phosphor-icons/react";
 import type { TeamBoardSnapshot } from "../../../../shared/types/teamBoard";
+import { awayRunningWorkLabel, useChatActionsAvailabilityContext } from "../chatActionsCloudState";
 import { groupTeamMembers, memberColorFn, teamBoardTitle, teamProviderLabel } from "./teamBoardModel";
 
 /**
@@ -7,7 +8,9 @@ import { groupTeamMembers, memberColorFn, teamBoardTitle, teamProviderLabel } fr
  * workflows): its name, who is working, and the way into the full board.
  */
 export function ChatTeamActiveCard({ board, onOpen }: { board: TeamBoardSnapshot | null; onOpen: () => void }) {
+  const availability = useChatActionsAvailabilityContext();
   if (!board) return null;
+  const awayLabel = awayRunningWorkLabel(availability.reachState);
   const workers = board.members.filter((member) => !member.lead);
   // The same counts as the board's header and Members tab: every member, the lead included.
   const groups = groupTeamMembers(board.members);
@@ -42,7 +45,9 @@ export function ChatTeamActiveCard({ board, onOpen }: { board: TeamBoardSnapshot
             <CaretRight aria-hidden size={11} className="shrink-0 text-fg/30 group-hover:text-fg/60" />
           </span>
           <span className="text-[11.5px] tabular-nums text-fg/50">
-            {groups.working.length} working, {groups.waiting.length} standing by
+            {awayLabel && groups.working.length > 0
+              ? `${groups.working.length} ${awayLabel}, ${groups.waiting.length} standing by`
+              : `${groups.working.length} working, ${groups.waiting.length} standing by`}
             {groups.retired.length ? `, ${groups.retired.length} retired` : ""}
           </span>
           {newest ? (

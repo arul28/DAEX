@@ -380,7 +380,7 @@ struct GitHubIssueDetailScreen: View {
       if let message = errorMessage,
          isGitHubAuthErrorMessage(message),
          GitHubAccountConnection.shared.state.isConnected {
-        Text("\(message)\n\nIf this computer uses GitHub CLI only, run gh auth login on that computer and retry.")
+        Text("\(message)\n\nIf your computer uses GitHub CLI only, run gh auth login on it and retry.")
       } else {
         Text(errorMessage ?? "")
       }

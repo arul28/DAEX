@@ -151,11 +151,9 @@ const dayLabel = (ms: number): string => new Date(ms).toLocaleDateString("en-US"
 /**
  * The Free plan's cloud computer, said truthfully (Pricing v3, `plans.ts`,
  * `freePlanGithub.ts`): it runs on the plan's monthly credits, or on ads where
- * DAEX shows them. Nobody has to connect GitHub first since #3653, while the
- * owner's `free_github_gate` is `open`.
+ * DAEX shows them. These letters can also go out while admission is closed.
  */
-const CREDITS_NOTE = "No GitHub account needed to\u00A0start.";
-const FREE_PLAN_NOTE = `On the Free plan it runs on your monthly credits, or with ads in the countries where DAEX shows them. ${CREDITS_NOTE}`;
+const FREE_PLAN_NOTE = "On the Free plan it runs on your monthly credits, or with ads in the countries where DAEX shows them.";
 
 // ---------------------------------------------------------------------------
 // winback: one email, to the owner's list of accounts that went quiet.
@@ -178,8 +176,7 @@ const WINBACK_UTM = "winback_2026_12";
  * `plans.ts`): a Small Linux computer costs no credits while it shows
  * sponsored cards (`GRAVITY_COUNTRIES`: US, Canada, UK, Australia); the
  * DAEX Cloud iPhone (`CLOUD_PHONE_ACCESS` all) and the cloud Mac
- * (`mac_computers` all) run by the minute on the monthly credits, with no GitHub
- * account needed (`CREDITS_NOTE`). Free keeps
+ * (`mac_computers` all) run by the minute on the monthly credits. Free keeps
  * at most 2 cloud computers (`computerLimit`). Recheck this copy when any of
  * those change.
  */
@@ -188,7 +185,7 @@ const WINBACK_OFFER: EmailRow[] = [
   { title: "iPhone Simulator", detail: "Free minutes every month" },
   { title: "Macs with Xcode", detail: "By the minute, on free credits" },
 ];
-const WINBACK_OFFER_NOTE = `Free plan: up to 2 cloud computers. Sponsored cards run in the US, Canada, the UK and Australia; elsewhere Linux uses monthly credits. ${CREDITS_NOTE}`;
+const WINBACK_OFFER_NOTE = "The Free plan includes up to 2 cloud computers. Sponsored cards run in the US, Canada, the UK and Australia. Elsewhere Linux uses monthly credits.";
 
 const winback: LifecycleCampaign = {
   id: "winback",
@@ -927,7 +924,7 @@ const noGithubUnlocked: LifecycleCampaign = {
   async prepare({ db, userId, firstName, githubLinked, createsPaused }) {
     if (createsPaused) return { kind: "wait", reason: "creates_paused" };
     if (!(await githubGateOpen(db))) return { kind: "wait", reason: "github_gate_closed" };
-    // Clerk's verified GitHub sign-in: the wall wasn't theirs, or a new GitHub account still waits its 30 days.
+    // This letter is for people who never connected GitHub.
     if (githubLinked) return { kind: "skip", reason: "github_linked" };
     const stopped = await db.prepare(`select 1 from cloud_accounts acct where acct.user_id = ? and ${STOPPED_BY_GITHUB_SQL}`).bind(userId).first();
     return stopped ? { kind: "send", content: noGithubUnlockedLetter(firstName) } : { kind: "skip", reason: "came_back" };

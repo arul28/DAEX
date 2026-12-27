@@ -114,8 +114,8 @@ export function cloudFreeGithubHoldDetail(hold: CloudFreeGithubHoldFacts, purpos
     return purpose === "credits"
       ? NO_GITHUB_DETAIL
       : hold.canUnlockWithCard
-        ? "One click on GitHub, or add a card (no charge)."
-        : "One click on GitHub picks the repositories it can use.";
+        ? "Connect a GitHub account at least 30 days old or add a card (no charge)."
+        : "Connect a GitHub account at least 30 days old.";
   }
   if (hold.sentence) {
     // A sentence that opens with the title ("Checking your GitHub account… …") says the rest only.
@@ -191,7 +191,7 @@ export type CloudFreeUnlockOutcome = "unlocked" | "opened" | "failed";
  * caller (the unlock sheet waits for the card in place).
  */
 export function useCloudFreeUnlock({ purpose, toast = true, onUnlocked }: {
-  purpose: CloudFreeGithubHoldPurpose;
+  purpose: CloudFreeGithubHoldPurpose | "limit";
   toast?: boolean;
   onUnlocked?: () => void;
 }): { busy: boolean; addCard: () => Promise<CloudFreeUnlockOutcome> } {
@@ -207,13 +207,13 @@ export function useCloudFreeUnlock({ purpose, toast = true, onUnlocked }: {
     try {
       const result = await open();
       if (result?.unlocked) {
-        if (toast) showToast({ tone: "success", title: `${what} are on`, message: "The card already on file counts. You weren't charged." });
+        if (toast) showToast({ tone: "success", title: purpose === "limit" ? "Daily limit raised" : `${what} are on`, message: "The card already on file counts. You weren't charged." });
         refreshCloudAccount();
         onUnlocked?.();
         return "unlocked";
       }
       if (result?.opened) {
-        if (toast) showToast({ title: "Save a card in your browser", message: `You won't be charged. ${what} start once it's saved.` });
+        if (toast) showToast({ title: "Save a card in your browser", message: purpose === "limit" ? "You won’t be charged." : `You won't be charged. ${what} start once it's saved.` });
         return "opened";
       }
       return "failed";
@@ -223,7 +223,7 @@ export function useCloudFreeUnlock({ purpose, toast = true, onUnlocked }: {
     } finally {
       setBusy(false);
     }
-  }, [onUnlocked, toast, what]);
+  }, [onUnlocked, purpose, toast, what]);
   return { busy, addCard };
 }
 

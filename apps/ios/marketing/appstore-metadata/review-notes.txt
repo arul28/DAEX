@@ -6,7 +6,7 @@ Sign in:
 
 What you can try with this account (no computer of your own needed):
 - The project "Hello-World" (a public GitHub repository) is already on the account. Open it, tap New chat, type a message and send it. DAEX Cloud starts a computer for it and shows each setup step. Setup stops at "Sign in to Claude", because running the agent needs the user's own Claude or Codex account.
-- Settings > DAEX Cloud: plan, hours and computers. Open a computer to change its size, sleep or wake it, or delete its lane. The free plan's hours show "on hold" (they need a GitHub account); this account has 50 earned hours, which the computers use.
+- Settings > DAEX Cloud: plan, credits and computers. Open a computer to change its size, sleep or wake it, or delete its lane.
 - Settings > Account: account details, and Delete account (deletes the account and its data).
 - Add project > From GitHub: a public repository can be added by its address (for example octocat/Hello-World) without a GitHub sign-in.
 

@@ -2479,8 +2479,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
      * DAEX Cloud's build runners, signed with the account's App Store Connect
      * key (the server reads it from the account's vault; it never reaches
      * this machine) and sent to App Store Connect, where TestFlight shows it
-     * once Apple has processed it. Paid plans only (the server says so to
-     * Free). `buildNumber`: CFBundleVersion, else the server picks a higher
+     * once Apple has processed it. On every plan, within the monthly build
+     * limit. `buildNumber`: CFBundleVersion, else the server picks a higher
      * one (the UTC minute); `team`, `bundleId`: the Apple team to sign with
      * and a check of the app's bundle id. Always a fresh build.
      */

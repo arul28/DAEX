@@ -102,7 +102,7 @@ describe("phoneRevylUnsignedIpa contract", () => {
         body: { source_key: `org/build-sources/${APP_ID}/src.tar.gz`, prebuilt: true },
       },
       1_700_000_000_000,
-      { refusal: async () => null, onEnded: async () => undefined },
+      { timeoutSeconds: 180, onEnded: async () => undefined },
     );
     expect(prebuiltRes.status).toBe(400);
 
@@ -116,7 +116,7 @@ describe("phoneRevylUnsignedIpa contract", () => {
         body: { source_key: `org/build-sources/${APP_ID}/src.tar.gz`, expo: true },
       },
       1_700_000_000_000,
-      { refusal: async () => null, onEnded: async () => undefined },
+      { timeoutSeconds: 180, onEnded: async () => undefined },
     );
     expect(refusedRes.status).toBe(422);
     expect(builds()).toHaveLength(0);
@@ -145,7 +145,7 @@ describe("phoneRevylUnsignedIpa contract", () => {
         body: { source_key: `org/build-sources/${APP_ID}/src.tar.gz`, expo: false },
       },
       1_700_000_000_000,
-      { allowance: async () => ({ refusal: null, maxSeconds: 180 }), onEnded: async () => undefined },
+      { timeoutSeconds: 180, onEnded: async () => undefined },
     );
     expect(okRes.status).toBe(200);
     expect(await okRes.json()).toEqual({ build_job_id: JOB_ID });

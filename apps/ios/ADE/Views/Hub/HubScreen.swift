@@ -1228,9 +1228,10 @@ struct HubRootView: View, Equatable {
       .repoOriginUrl
     let identity = gitHubIdentityByCard[project.id]
       ?? workRepoIdentity(owner: project.repoOwner, name: project.repoName)
+      ?? hostedRepoIdentity(originUrl: ownerOrigin)
       ?? workRepoIdentity(originUrl: ownerOrigin)
     if let identity,
-       let matched = AccountProjectStore.shared.liveProjects.first(where: { accountProjectGitHubIdentities($0).contains(identity) }) {
+       let matched = AccountProjectStore.shared.liveProjects.first(where: { accountProjectIdentities($0).contains(identity) }) {
       syncService.openAccountProjectScope(matched.id)
       return
     }

@@ -89,6 +89,7 @@ import type { SkillShelfHandle } from "../../../../desktop/src/main/services/cto
 import type { CtoProjectTarget, CtoRemoteActionCall } from "../../../../desktop/src/main/services/ai/tools/ctoCrossMachine";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { pickCtoCheckout, pickLiveCheckout, type RegisteredCheckoutRank } from "../../../../desktop/src/shared/crossMachineHandoff";
+import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
 import { stripHostOnlyChatMetadata } from "../../../../desktop/src/shared/chatAutoResume";
 import { stripHostAuthoredMessageProvenance } from "../../../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../../desktop/src/shared/types/macDesktop";
@@ -967,7 +968,11 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           requestedBy: caller.userClient ? "person" : "agent",
         });
       case "cancelScheduledWork":
-        return await chat.cancelScheduledWork({ sessionId, scheduleId: requiredArg(args, "scheduleId", name) });
+        return await chat.cancelScheduledWork({
+          sessionId,
+          scheduleId: requiredArg(args, "scheduleId", name),
+          ifUnchanged: readScheduledWorkIdentity(args.ifUnchanged),
+        });
       case "setScheduledWorkPaused":
         return await chat.setScheduledWorkPaused({ sessionId, paused: args.paused === true });
       case "createScheduledWork": {
