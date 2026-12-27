@@ -155,16 +155,19 @@ function createPreloadableRoute<TProps extends object>(
 ) {
   let resolved: React.ComponentType<TProps> | null = null;
   let loadPromise: Promise<{ default: React.ComponentType<TProps> }> | null = null;
-  const load = () => {
+  const load = (background = false) => {
     if (!loadPromise) {
-      loadPromise = loadModule().then((module) => {
+      // Share the reporting promise too, so an open during warmup can't
+      // start recovery before the failed download has been reported.
+      const request = background ? warmRouteChunk(loadModule) : loadModule();
+      loadPromise = request.then((module) => {
         resolved = module.default;
         return module;
       });
     }
     return loadPromise;
   };
-  const LazyComponent = React.lazy(load);
+  const LazyComponent = React.lazy(() => load());
   const Component = (props: TProps) => {
     const Resolved = resolved;
     const routeProps = props as object;
@@ -172,13 +175,12 @@ function createPreloadableRoute<TProps extends object>(
       ? React.createElement(Resolved as React.ComponentType<object>, routeProps)
       : React.createElement(LazyComponent as unknown as React.ComponentType<object>, routeProps);
   };
-  // Leave a foreground import alone if it already started.
-  return { Component, preload: () => loadPromise ?? warmRouteChunk(load) };
+  return { Component, preload: () => load(true) };
 }
 
 // "What's new" (its pages and the bundled release notes) loads after the first
 // paint settles, or at once when something asks for it (`whatsNewEvents`).
-const AnnouncementsHost = React.lazy(() =>
+const { Component: AnnouncementsHost, preload: preloadAnnouncementsHost } = createPreloadableRoute<Record<string, never>>(() =>
   import("../announcements/AnnouncementsHost").then((m) => ({ default: m.AnnouncementsHost }))
 );
 
@@ -196,15 +198,26 @@ function AnnouncementsHostLoader() {
       requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
       cancelIdleCallback?: (handle: number) => void;
     };
+    let cancelled = false;
+    const mount = () => {
+      if (!cancelled) setLoad(true);
+    };
+    const onIdle = () => {
+      // A failed idle download stays unmounted. An explicit request can
+      // still mount the host and invoke the normal chunk recovery path.
+      if (isWebClientMode()) void preloadAnnouncementsHost().then(mount, () => undefined);
+      else mount();
+    };
     let cancelScheduled: () => void;
     if (typeof idleWindow.requestIdleCallback === "function") {
-      const handle = idleWindow.requestIdleCallback(() => setLoad(true), { timeout: 3_000 });
+      const handle = idleWindow.requestIdleCallback(onIdle, { timeout: 3_000 });
       cancelScheduled = () => idleWindow.cancelIdleCallback?.(handle);
     } else {
-      const handle = window.setTimeout(() => setLoad(true), 1_500);
+      const handle = window.setTimeout(onIdle, 1_500);
       cancelScheduled = () => window.clearTimeout(handle);
     }
     return () => {
+      cancelled = true;
       unsubscribe();
       cancelScheduled();
     };
