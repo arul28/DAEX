@@ -249,10 +249,10 @@ function mockCloudLaunches() {
     version: "preview",
     providers: CLOUD_REMOTE_SIGN_IN.map((row) => ({ provider: row.provider, label: row.label, remoteSignIn: row.remoteSignIn, defaultModelId: null, models: [] })),
   };
-  const key = (id: "cursor" | "openrouter", label: string, providers: string[], keyName: string): CloudAccountSignIns["signIns"][number] =>
+  const key = (id: "cursor" | "openrouter" | "qwen", label: string, providers: string[], keyName: string): CloudAccountSignIns["signIns"][number] =>
     ({ id, label, providers, method: "key", keyName, keyUrl: null, saved: false, savedAt: null });
   const signIns: CloudAccountSignIns = {
-    signIns: [key("cursor", "Cursor", ["cursor"], "Cursor API key"), key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key")],
+    signIns: [key("cursor", "Cursor", ["cursor"], "Cursor API key"), key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"), key("qwen", "Qwen Code", ["qwen"], "DashScope API key")],
     claudePasses: 0,
     unknown: false,
   };

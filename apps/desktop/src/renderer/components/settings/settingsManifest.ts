@@ -149,7 +149,7 @@ let webProjectResolver: (() => WebProject) | null = null;
 /**
  * The hosted client's open project: whether one is bound, and whether it has a
  * GitHub repository. `accountProviders`: Providers answers from the account
- * (no computer of the person's own is on), so it needs no project.
+ * (`useAccountProvidersInSettings`), so it needs no project.
  */
 export type WebProject = { bound: boolean; githubRepo: boolean; accountProviders: boolean };
 

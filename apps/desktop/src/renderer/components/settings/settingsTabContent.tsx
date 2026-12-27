@@ -4,8 +4,6 @@ import { UsersThree } from "@phosphor-icons/react";
 import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
-import { accountCloudLaunchesAvailable } from "../../state/accountCloudLaunches";
-import { useOwnWebComputers } from "../../state/ownComputers";
 import { SettingsManagerPage } from "./primitives/SettingsManagerPage";
 import { SettingsSection } from "./primitives/SettingsRows";
 import { isSettingsProviderId } from "./providers/providerLabels";
@@ -85,7 +83,7 @@ import {
 } from "./settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { decodeSettingsHash } from "./settingsHash";
-import { useAccountProvidersInSettings } from "./useAccountProviders";
+import { useAccountProvidersInSettings, useOwnComputerOnline } from "./useAccountProviders";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import "./integrations/integrationStyles";
 
@@ -126,11 +124,17 @@ export function providerIdFromHash(hash: string): string | null {
  * no machine whose Providers page could hold them.
  */
 function AdeCloudSettingsPage() {
-  const accountProviders = useAccountProvidersInSettings();
+  const ownOnline = useOwnComputerOnline();
+  const accountProviders = useAccountProvidersInSettings() && !ownOnline;
   return (
     <SettingsColumn wide>
       <CloudSection />
-      {accountProviders ? <div className="mt-8"><AccountCloudProvidersPanel /></div> : null}
+      {accountProviders ? (
+        <div className="mt-8">
+          <h2 className="m-0 mb-1 text-[15px] font-semibold">Providers on {ADE_CLOUD_NAME}</h2>
+          <AccountCloudProvidersPanel />
+        </div>
+      ) : null}
       {accountProviders ? (
         <div className="mt-8 adecd-pair">
           <WebSignInSharingCard />
