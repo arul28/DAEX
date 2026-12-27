@@ -9,9 +9,9 @@ permissions:
   contents: read
 jobs:
   measure:
-    if: github.repository == 'arul28/DAEX' && github.event_name == 'push' && github.ref == 'refs/heads/daex/verify-release-paths-f2586c09' && github.run_attempt == 1 && github.event.before == '0c34d376058b3a87af4d5458c6e2934b3e1f5114'
+    if: github.repository == 'arul28/DAEX' && github.event_name == 'push' && github.ref == 'refs/heads/daex/verify-release-paths-f2586c09' && github.run_attempt == 1 && github.event.before == 'f535028faed3e15ebfabc0c60afec30f01a331dc'
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,13 +78,20 @@ jobs:
            window.contentView=view
            window.orderFrontRegardless()
            defer {view.stopLoading();window.orderOut(nil);window.close()}
+           let start=Date()
            view.load(URLRequest(url:url))
            let check="document.readyState === 'complete' && document.documentElement.classList.contains('dx-js') && document.fonts.status === 'loaded' && (document.getElementById('root')?.innerText || '').trim().length > 80"
+           let destination = (url.path == "/download" ? "/desktop" : url.path)
+           let active = check + " && location.pathname === '" + destination + "' && !!document.querySelector('h1,main h2') && !document.body.innerText.includes('finish loading')"
            var ok=false
-           for _ in 0..<95 {
+           var first:Double?=nil
+           for _ in 0..<135 {
             try await Task.sleep(nanoseconds:100_000_000)
-            if let flag=try? await view.evaluateJavaScript(check) as? Bool, flag {ok=true;break}
+            if first == nil, let flag=try? await view.evaluateJavaScript(check) as? Bool, flag { first=Date().timeIntervalSince(start) }
+            if let ready=try? await view.evaluateJavaScript(active) as? Bool, ready {ok=true;break}
            }
+           let completed=Date().timeIntervalSince(start)
+           print("TIMING \(dest.lastPathComponent) shellMs=\(Int((first ?? -1)*1000)) destinationMs=\(Int(completed*1000)) ready=\(ok)")
            try await Task.sleep(nanoseconds:1_100_000_000)
            let js=try String(contentsOfFile:"inspect.js",encoding:.utf8)
            let answer=try await view.evaluateJavaScript(js)
@@ -99,11 +106,14 @@ jobs:
            print(ProcessInfo.processInfo.operatingSystemVersionString)
            print("WebKit", Bundle(for: WKWebView.self).object(forInfoDictionaryKey:"CFBundleVersion") ?? "system")
            var failures=0
-           for route in ["/","/pricing","/ios","/upstream","/download"] {
+           for item in ["download","home","pricing","ios","upstream","download2","download3","download4"] {
+            let route = item.hasPrefix("download") ? "/download" : (item == "home" ? "/" : "/"+item)
             for (w,h) in [(390,844),(1440,900)] {
-             for (idx,port) in [18201,18202].enumerated() {
+             let order = (item == "download" || item == "download3") ? [1,0] : [0,1]
+             for idx in order {
+              let port=18201+idx
               let url=URL(string:"http://127.0.0.1:\(port)\(route)")!
-              let key=route == "/" ? "home" : String(route.dropFirst())
+              let key=item
               do {try await sample(url:url,width:w,height:h,dest:base.appendingPathComponent("\(key)-\(w)-\(idx).json"))}
               catch {print("Render failed",error); failures += 1}
              }
@@ -124,19 +134,20 @@ jobs:
           const {readFileSync}=require("node:fs");
           const {isDeepStrictEqual:eq}=require('node:util');
           let failures=0,compared=0,moved=0,styleDiff=0,changedGradients=0,sharedErrors=0;
-          for(const route of ['home','pricing','ios','upstream','download']){
+          for(const route of ['home','pricing','ios','upstream','download','download2','download3','download4']){
            for(const width of [390,1440]){
             const key=route+'-'+width
             let a,b
             try{[a,b]=[0,1].map(i=>JSON.parse(readFileSync(key+'-'+i+'.json','utf8')))}catch{console.log("Missing pair",key);failures++;continue}
             const assert=(pass,reason,context)=>{if(!pass){console.log('CHECK',key,reason,JSON.stringify(context)?.slice(0,340));failures++}}
             assert(a.ready&&b.ready&&a.textSize>80&&b.textSize>80,'client and fonts ready',[a.ready,b.ready,a.textSize,b.textSize])
-            assert(a.path===b.path && a.path===({home:'/',download:'/desktop'}[route]||'/'+route),'route final path',[a.path,b.path])
+            assert(a.path===b.path && a.path===({home:'/',download:'/desktop',download2:'/desktop',download3:'/desktop',download4:'/desktop'}[route]||'/'+route),'route final path',[a.path,b.path])
             assert(a.view===b.view&&a.view===width,'viewport',[a.view,b.view])
             assert(b.width<=a.width+1,'new overflow',[a.width,b.width])
             assert(!b.errors.length,'script errors',[a.errors,b.errors])
             assert(eq(b.broken,a.broken),'broken images',[a.broken,b.broken])
             assert(a.boxes.length>0&&a.boxes.length===b.boxes.length,'heading and landmark counts',[a.boxes.length,b.boxes.length])
+            if(a.broken.length||b.broken.length)console.log('Unavailable',key,a.broken,b.broken)
             let delta=0,styles=0,renamed=0
             for(const [i,p] of a.boxes.entries()){
              const q=b.boxes[i];if(!q)continue
@@ -149,6 +160,7 @@ jobs:
             }
             const ag=Object.keys(a.grad),bg=Object.keys(b.grad),gradientDelta=bg.filter(g=>!ag.includes(g)).length+ag.filter(g=>!bg.includes(g)).length;
             if(gradientDelta){changedGradients+=gradientDelta;console.log('Only baseline gradient',key,ag.find(k=>!bg.includes(k))?.slice(0,185));console.log('Only candidate gradient',key,bg.find(k=>!ag.includes(k))?.slice(0,185))}
+            assert(delta<=1 && styles===0 && renamed===0 && gradientDelta===0,'changed layout or style',[delta,styles,renamed,gradientDelta]);
             console.log('RESULT',key,JSON.stringify({boxes:a.boxes.length,delta,styles,renamed,body:[a.width,b.width],gradients:[ag.length,bg.length,gradientDelta],images:[a.logos,b.logos],broken:[a.broken.length,b.broken.length],scriptErrors:[a.errors.length,b.errors.length],links:[a.links.length,b.links.length],linkDelta:!eq(a.links,b.links),rounded:[a.shapes,b.shapes]}))
            }
           }
@@ -166,7 +178,7 @@ jobs:
            const boxes=headings.map(e=>{const cs=getComputedStyle(e);return {tag:e.localName,name:/^h\d$/.test(e.localName)?text(e):e.localName,b:pixels(e),style:[cs.fontSize,cs.fontWeight,cs.lineHeight,cs.color,cs.textAlign,cs.display,cs.justifyContent,cs.alignItems]}});
            const bodyWidth=document.documentElement.scrollWidth;
            const logos=[...document.querySelectorAll('img')].filter(looks);
-           const broken=logos.filter(e=>e.complete && !e.naturalWidth).map(e=>e.alt.slice(0,38));
+           const broken=logos.filter(e=>e.complete && !e.naturalWidth).map(e=>{const u=new URL(e.currentSrc||e.src,location.href);return (u.hostname==='127.0.0.1'?'local':u.hostname)+u.pathname.substring(0,84)});
            const grad={};let shapes=0
            for(const e of document.querySelectorAll('#root *')){
               if(e.closest('svg'))continue;
@@ -216,4 +228,4 @@ jobs:
           ./compare-app || rc=$?
           node compare.cjs
           exit "$rc"
-        timeout-minutes: 6
+        timeout-minutes: 11
