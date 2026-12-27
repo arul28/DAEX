@@ -838,6 +838,31 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(cards).toHaveLength(0);
     });
 
+    it("a Sleep from another action bundle cancels the earlier Wake approval for that computer only", async () => {
+      const env = setup({ level: "ask", answer: "yes", boxState: "asleep" });
+      const asked = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<void>();
+      const approvals = env.deps.approvals!;
+      const pending = buildCloudAgentActionsBundle({
+        ...env.deps,
+        approvals: {
+          ...approvals,
+          requestChatInput: async (card) => {
+            asked.resolve();
+            await answer.promise;
+            return approvals.requestChatInput(card);
+          },
+        },
+      });
+      const wake = pending.actions.wake({ machine: "lane box", approval: agent });
+      await asked.promise;
+      await env.actions.sleep({ machine: "inst_1", approval: person });
+      answer.resolve();
+      await expect(wake).rejects.toMatchObject({ adeExpected: "user" });
+      await env.actions.wake({ machine: "mk_1", approval: person });
+      expect(env.ran).toEqual(["sleep", "wake"]);
+    });
+
     it("cloud.wake checks approval, always-allow rules, Mac rules, and skips cards when already running", async () => {
       // Normal chat waking a sleeping Linux box asks on a card, saves always-allow, and skips the next wake.
       const normal = setup({ level: "ask", answer: "always_all", boxState: "asleep" });

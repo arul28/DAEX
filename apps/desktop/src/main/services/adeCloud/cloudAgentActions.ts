@@ -112,6 +112,7 @@ import { buildSponsoredPickCard } from "../../../shared/sponsoredPick";
 import { buildCloudAccountStatus, type CloudAccountStatus } from "./cloudAccountStatus";
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import type { createCloudMachines } from "./cloudMachines";
+import { cancelPendingWakes, withPendingWake } from "./cloudPendingWakes";
 import { CLOUD_PHONE_MODELS, cloudPhoneDeviceOf, isCloudPhoneProviderChoice, type CloudPhoneDevice, type CloudPhoneProviderChoiceAnswer, CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
 import type { CloudAlwaysAllowStore } from "./cloudAlwaysAllow";
 import type { CloudExternalApprovalRequester } from "./cloudExternalApprovalBroker";
@@ -963,8 +964,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     externalLaunchStarters.set(key, starter);
   };
 
-  const runAction = async (box: CloudMachine, action: Parameters<typeof deps.machines.run>[0]): Promise<CloudMachineActionResult> => {
-    const result = await deps.machines.run(action);
+  const wakeScope = () => deps.accountScope?.() ?? deps.machines;
+  const runAction = async (box: CloudMachine, action: Parameters<typeof deps.machines.run>[0], beforeWake?: () => void): Promise<CloudMachineActionResult> => {
+    if (action.action === "sleep" || action.action === "delete") cancelPendingWakes(wakeScope(), box.instanceId);
+    const result = await deps.machines.run(action, beforeWake);
     if (!result.ok) throw new Error(result.message);
     return result;
   };
@@ -1134,11 +1137,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
      * always-allow rules first. A computer already running or starting
      * skips the card (plan mode is still declined).
      */
-    async wake(rawArgs?: unknown) {
+    wake: (rawArgs?: unknown) => withPendingWake(wakeScope(), async (check) => {
       const args = record(rawArgs);
       const { box, all } = await resolveMachine(text(args, "machine"));
       const approval = readApproval(args);
       await outsideAgentCheck(approval, all.account);
+      const beforeWake = () => check(box.instanceId);
+      beforeWake();
       const name = box.name ?? box.instanceId;
       if (box.state === "running" || box.state === "starting") {
         if (approval.by === "agent" && !approval.viaAdeMcp && approval.chatSessionId && deps.approvals) {
@@ -1201,8 +1206,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       // An outside agent's wake says so, and the server refuses it on the free plan.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
-      return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
-    },
+      beforeWake();
+      return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) }, beforeWake);
+    }),
 
     /**
      * `daex cloud sign-in <machine>`: a computer that lost its DAEX sign-in

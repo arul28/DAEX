@@ -30,6 +30,7 @@ import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer } from ".
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CLOUD_ACCESS_REFUSED, CloudProviderError, type CloudProvider, type CloudInstance } from "./cloudProvider";
 import { deleteCloudInstanceConfirmed, lookUpCloudInstance } from "./cloudPendingCreates";
+import { cancelPendingWakes, withPendingWake } from "./cloudPendingWakes";
 import { wakeThroughTransition } from "./cloudInstanceOps";
 import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../shared/wokenMachine";
 import { getErrorMessage } from "../shared/utils";
@@ -481,6 +482,19 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   }
 
   async function run(args: CloudMachineActionArgs, beforeWake?: () => void): Promise<CloudMachineActionResult> {
+    const scope = deps.accountId?.() ?? deps;
+    const id = typeof args?.instanceId === "string" ? args.instanceId.trim() : "";
+    if (args?.action === "wake" && id) {
+      return withPendingWake(scope, (check) => runAction(args, () => {
+        check(id);
+        beforeWake?.();
+      }));
+    }
+    if (id && (args.action === "sleep" || args.action === "delete")) cancelPendingWakes(scope, id);
+    return runAction(args);
+  }
+
+  async function runAction(args: CloudMachineActionArgs, beforeWake?: () => void): Promise<CloudMachineActionResult> {
     inFlightList = null;
     inFlightInstances = null;
     const client = await deps.client();
