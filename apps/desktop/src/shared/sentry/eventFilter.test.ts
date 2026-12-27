@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
+import { captureProblem, connectSentry, type SentryApi } from "./capture";
 import { ISOLATED_FAILURES } from "./isolatedFailures";
-import { enableSentryDiagnostics, recordLogTailLine, registerSentryDiagnosticAttachment, type DiagnosticHint } from "./diagnostics";
+import {
+  enableSentryDiagnostics, recordLogTailLine, registerSentryDiagnosticAttachment,
+  registerSentryDiagnosticContext, type DiagnosticHint,
+} from "./diagnostics";
 import {
   createSentryEventHooks,
   setSentryEventMirror,
@@ -280,6 +284,95 @@ describe("createSentryEventHooks", () => {
   });
 
   // Keep diagnostics tests last: they turn diagnostics on for the rest of this process.
+  it("isolates only the handled critical memory warning before gathering any diagnostics", async () => {
+    enableSentryDiagnostics();
+    recordLogTailLine("ambient-log");
+    let lookups = 0;
+    let contexts = 0;
+    let mirrors = 0;
+    setSentryUserResolver(() => { lookups++; return "ambient-user"; });
+    setSentryMachineIdResolver(() => { lookups++; return "0123456789abcdef"; });
+    setSentryEventMirror(() => { mirrors++; });
+    const unregister = registerSentryDiagnosticContext("machine", () => {
+      contexts++;
+      return { name: "ambient-diagnostics" };
+    });
+    const sent: string[] = [];
+    const client = new BrowserClient({
+      dsn: "https://public@example.invalid/1", integrations: [], stackParser: defaultStackParser,
+      release: "ade@1.2.155", dist: "linux-x64", environment: "production",
+      beforeSend: createSentryEventHooks({ perFingerprintPerHour: 16, totalPerHour: 60 }).beforeSend,
+      transport: () => ({
+        send: async (envelope) => { sent.push(JSON.stringify(envelope)); return { statusCode: 200 }; },
+        flush: async () => true,
+      }),
+    });
+    let scope = new Scope();
+    connectSentry({
+      withScope: (fn) => {
+        scope = new Scope();
+        scope.setClient(client);
+        scope.setUser({ id: "ambient-id" });
+        scope.setTags({ machine_id: "ambient-machine", "pressure.other": "ambient-tag" });
+        scope.setContext("host", { name: "ambient-host" });
+        scope.setExtra("path", "/ambient-folder/file");
+        scope.addBreadcrumb({ message: "ambient-crumb" });
+        scope.addAttachment({ filename: "ambient.txt", data: "ambient-attachment" });
+        fn(scope);
+      },
+      captureException: (error, hint) => scope.captureException(error, hint),
+      addBreadcrumb: () => {}, logger: { warn: () => {}, error: () => {} },
+    });
+    const title = "Repeated critical memory pressure";
+    const fp = (os: string) => ["machine", "resource_pressure", os];
+    try {
+      const expected = [];
+      for (const os of ["darwin", "linux", "win32"]) {
+        for (const signal of ["os", "available", "swap"]) {
+          for (const ram of ["le_8", "9_16", "17_32", "33_64", "gt_64"]) {
+            const tags = { "pressure.signal": signal, "pressure.ram_gb": ram };
+            captureProblem(title, { level: "warning", fingerprint: fp(os), tags });
+            expected.push({ fingerprint: fp(os), tags });
+          }
+        }
+      }
+      await client.flush();
+      expect([lookups, contexts, mirrors]).toEqual([0, 0, 0]);
+      expect(sent).toHaveLength(expected.length);
+      for (const [i, raw] of sent.entries()) {
+        expect(raw).not.toMatch(/ambient|attachment|breadcrumbs|contexts|stacktrace|debug_meta|user"|machine_id|0123456789abcdef/);
+        const [header, items] = JSON.parse(raw);
+        expect(items).toHaveLength(1);
+        expect(items[0][1]).toMatchObject({
+          event_id: header.event_id, level: "warning", release: "ade@1.2.155", dist: "linux-x64", environment: "production",
+          fingerprint: expected[i]!.fingerprint,
+          exception: { values: [{ type: "AdeProblem", value: title, mechanism: { type: "ade", handled: true } }] },
+        });
+        expect(items[0][1].tags).toEqual(expected[i]!.tags);
+      }
+
+      const tags = { "pressure.signal": "os", "pressure.ram_gb": "33_64" };
+      captureProblem(title, { level: "warning", fingerprint: fp("linux"), tags, handled: false });
+      captureProblem(title, { level: "warning", fingerprint: fp("darwin"), tags: { ...tags, "pressure.signal": "other" } });
+      captureProblem(title, { level: "warning", fingerprint: fp("win32"), tags: { ...tags, "pressure.ram_gb": "other" } });
+      captureProblem(title, { level: "warning", fingerprint: [...fp("linux"), "other"], tags });
+      await client.flush();
+      expect(sent).toHaveLength(expected.length + 4);
+      expect([lookups, contexts, mirrors]).toEqual([8, 4, 4]);
+      for (const raw of sent.slice(expected.length)) {
+        expect(raw).toContain("ambient-user");
+        expect(raw).toContain("0123456789abcdef");
+        expect(raw).toContain("ambient-diagnostics");
+        expect(raw).toContain("ambient.txt");
+        expect(raw).toContain("ade-log-tail");
+      }
+    } finally {
+      unregister();
+      connectSentry(null as unknown as SentryApi);
+      await client.close();
+    }
+  });
+
   it("delivers each admitted fixed problem without ambient SDK scope or attachments, preserving ordinary diagnostics", async () => {
     enableSentryDiagnostics();
     recordLogTailLine("ambient-log");

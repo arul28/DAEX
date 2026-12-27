@@ -109,6 +109,31 @@ type FailureEvent = SentryMirrorEvent & {
   platform?: string;
 };
 
+// The brain monitor's existing warning has no marker. Match the complete
+// captureProblem call so a crash or a different machine report stays ordinary.
+function isolatedPressureWarning(event: FailureEvent): (FailureEvent & ScrubbableEvent) | null {
+  const fp = event.fingerprint;
+  if (event.level !== "warning" || fp?.length !== 3 || fp[0] !== "machine" || fp[1] !== "resource_pressure") return null;
+  const os = fp[2];
+  if (os !== "darwin" && os !== "linux" && os !== "win32") return null;
+  const values = event.exception?.values;
+  const problem = values?.length === 1 ? values[0] : undefined;
+  if (problem?.type !== "AdeProblem" || problem.value !== "Repeated critical memory pressure"
+    || problem.mechanism?.type !== "ade" || problem.mechanism.handled !== true) return null;
+  const signal = event.tags?.["pressure.signal"];
+  const ram = event.tags?.["pressure.ram_gb"];
+  if (signal !== "os" && signal !== "available" && signal !== "swap") return null;
+  if (typeof ram !== "string" || !["le_8", "9_16", "17_32", "33_64", "gt_64"].includes(ram)) return null;
+
+  const { event_id, timestamp, release, dist, environment, platform } = event;
+  return {
+    event_id, timestamp, release, dist, environment, platform, level: "warning",
+    fingerprint: ["machine", "resource_pressure", os],
+    tags: { "pressure.signal": signal, "pressure.ram_gb": ram },
+    exception: { values: [{ type: "AdeProblem", value: problem.value, mechanism: { type: "ade", handled: true } }] },
+  };
+}
+
 /**
  * Rebuild from the exact captureProblem contract, never from an ambient scope.
  * Renderer events cross IPC and pass this check again in main, so the marker
@@ -117,6 +142,7 @@ type FailureEvent = SentryMirrorEvent & {
 export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & ScrubbableEvent) | null {
   const source = event.tags;
   const marker = source?.daex_isolated;
+  if (marker === undefined) return isolatedPressureWarning(event);
   if (!source || typeof marker !== "string" || !Object.hasOwn(ISOLATED_FAILURES, marker)) return null;
   const key = marker as keyof typeof ISOLATED_FAILURES;
   const area = areas[key];
