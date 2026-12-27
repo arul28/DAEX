@@ -55,7 +55,7 @@ const decodePrefetchReason = (reason: string | null): { prefetched: boolean; pre
   };
 };
 
-const IS_PREFETCHED_SQL = `(reason = '${PREFETCHED_AD}' or substr(reason, 1, ${PREFETCHED_PREFIX.length}) = '${PREFETCHED_PREFIX}')`;
+export const IS_PREFETCHED_SQL = `(coalesce(reason, '') = '${PREFETCHED_AD}' or substr(coalesce(reason, ''), 1, ${PREFETCHED_PREFIX.length}) = '${PREFETCHED_PREFIX}')`;
 
 /** Reserved turn id used when a client pre-warms a finished chat before opening its transcript (`phase: "prefetch", turnId: "latest"`). */
 export const PREFETCH_LATEST_TURN_ID = "prefetch:latest";
@@ -108,9 +108,14 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   const noFill: CloudSponsoredAdAnswer = { ad: null, reason: "no_fill" };
   const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
   const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
-  const deferredMeta = row.reason === SEND_DEFERRED_TARGETS ? { deferredSendTargets: true as const } : {};
+  const isDeferredSend = row.reason === SEND_DEFERRED_TARGETS;
+  const deferredMeta = isDeferredSend ? { deferredSendTargets: true as const } : {};
   if (row.hidden_at != null) {
-    const shownElsewhere = Boolean(prefetched && row.shown_by && row.shown_by !== placementId);
+    // Hidden prefetched rows authorize proof only for the placement that actually claimed display ownership (`shown_by === placementId`),
+    // never for an unshown prefetch (`shown_by === ''`) or another placement. Deferred-target Free Models Send rows stay owner-scoped too.
+    const nonOwnerPrefetch = prefetched && row.shown_by !== placementId;
+    const nonOwnerDeferred = isDeferredSend && (row.shown_by ? row.shown_by !== placementId : row.placement_id !== placementId);
+    const shownElsewhere = nonOwnerPrefetch || nonOwnerDeferred;
     return { answer: noFill, state: "answer", claimedAt, hidden: true, ...prefetchMeta, ...deferredMeta, ...(shownElsewhere ? { shownElsewhere: true as const } : {}) };
   }
   if (!row.ad_json && row.reason === PENDING_TURN) return { answer: noFill, state: "pending", claimedAt };
@@ -120,9 +125,10 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   if (!row.ad_json) {
     return { answer: here ? { ad: null, reason: (row.reason || "no_fill") as CloudSponsoredNoAdReason } : noFill, state: "answer", claimedAt };
   }
-  // Shown on another surface: seen once already (preserve prefetch classification so non-owners skip proof/meter effects).
+  // Shown on another surface: seen once already (preserve prefetch & deferred-Send ownership so non-owners skip proof/meter effects).
   if (row.shown_by && row.shown_by !== placementId) {
-    return { answer: noFill, state: "answer", claimedAt, ...prefetchMeta, ...(prefetched ? { shownElsewhere: true as const } : {}) };
+    const shownElsewhere = prefetched || isDeferredSend;
+    return { answer: noFill, state: "answer", claimedAt, ...prefetchMeta, ...deferredMeta, ...(shownElsewhere ? { shownElsewhere: true as const } : {}) };
   }
   const rowFormat = (row.format ?? "below_reply") as CloudSponsoredFormat;
   const sameFormat = rowFormat === format;
@@ -132,14 +138,15 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   const elsewhere = !here;
   const unshown = row.shown_by === "";
   const claimedHere = row.shown_by === placementId;
-  if (elsewhere && row.shown_by == null) return { answer: noFill, state: "answer", claimedAt };
+  const nonOwnerDeferredElsewhere = isDeferredSend && elsewhere ? { ...deferredMeta, shownElsewhere: true as const } : {};
+  if (elsewhere && row.shown_by == null) return { answer: noFill, state: "answer", claimedAt, ...nonOwnerDeferredElsewhere };
   if (!sameFormat) {
     if (cardCompatible || inlineToBelowReply) {
-      if (!unshown && !claimedHere && elsewhere) return { answer: noFill, state: "answer", claimedAt };
+      if (!unshown && !claimedHere && elsewhere) return { answer: noFill, state: "answer", claimedAt, ...nonOwnerDeferredElsewhere };
     } else if (prefetched && unshown) {
       return { answer: noFill, state: "replace_prefetch", claimedAt };
     } else if (elsewhere) {
-      return { answer: noFill, state: "answer", claimedAt };
+      return { answer: noFill, state: "answer", claimedAt, ...nonOwnerDeferredElsewhere };
     }
   }
   let ad: CloudSponsoredAd;

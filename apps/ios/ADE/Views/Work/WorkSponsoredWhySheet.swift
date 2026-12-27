@@ -95,114 +95,229 @@ struct WorkSponsoredWhySheet: View {
   let context: WorkSponsoredWhyContext
   let onNavigate: (URL) -> Void
   @Environment(\.dismiss) private var dismiss
+  @State private var contentHeight: CGFloat = 390
+
+  private var headerSymbol: String {
+    switch context.kind {
+    case .freeModels: return "sparkles"
+    case .phone: return "iphone"
+    case .timed: return "clock"
+    case .routed: return "arrow.branch"
+    case .cloud: return "cloud"
+    }
+  }
+
+  private var headerTint: ADESettingsTint {
+    switch context.kind {
+    case .freeModels: return .green
+    case .phone: return .blue
+    case .timed: return .accent
+    case .routed: return .violet
+    case .cloud: return .violet
+    }
+  }
+
+  private var headerTitle: String {
+    switch context.kind {
+    case .freeModels: return "\(Brand.name) Free Models"
+    case .phone: return "\(Brand.cloudName) iPhone"
+    case .timed: return "Active \(Brand.cloudName) turn"
+    case .routed: return "\(Brand.cloudName) lane"
+    case .cloud: return "\(Brand.cloudName) computer"
+    }
+  }
 
   private var explanation: String {
     switch context.kind {
-    case .freeModels: return "This chat uses ad-supported \(Brand.name) Free Models."
-    case .phone: return "This chat uses a \(Brand.cloudName) iPhone with ads enabled."
-    case .timed: return "Ads appear periodically while this chat runs on \(Brand.cloudName)."
+    case .freeModels: return "Ads cover the cost of running \(Brand.name) Free Models in this chat."
+    case .phone: return "This chat uses a \(Brand.cloudName) iPhone with ads turned on."
+    case .timed: return "Ads refresh periodically while a long turn runs on \(Brand.cloudName)."
     case .routed: return "A lane started from this chat uses ad-supported \(Brand.cloudName) pricing."
-    case .cloud: return "This chat runs on a \(Brand.cloudName) computer with ads enabled."
+    case .cloud: return "This chat runs on a \(Brand.cloudName) computer with ads turned on."
     }
   }
 
   private var optOut: String {
     context.kind == .freeModels
-      ? "Turn off Free Models in Settings to stop these ads."
-      : "Turn off ads in Settings under \(Brand.cloudName)."
+      ? "Turn off Free Models to stop these ads."
+      : "Turn off ads in \(Brand.cloudName) settings."
+  }
+
+  private var fittedDetent: PresentationDetent {
+    .height(max(350, min(contentHeight + 76, 560)))
   }
 
   var body: some View {
     NavigationStack {
       ScrollView {
-        VStack(alignment: .leading, spacing: 16) {
-          Text(explanation)
-            .font(.subheadline)
-            .foregroundStyle(ADEColor.textPrimary)
-          if let url = context.sourceURL {
-            Button {
-              onNavigate(url)
-              dismiss()
-            } label: {
-              sourceCard(linked: true)
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("Open source chat")
-          } else {
-            sourceCard(linked: false)
-          }
-          Text(optOut)
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-          // Inline cards override openURL to handle their own ad links.
-          Button {
-            if let url = URL(string: "https://daex.dev/privacy#sponsored") { UIApplication.shared.open(url) }
-          } label: {
-            Label("Privacy", systemImage: "arrow.up.right")
-              .font(.footnote.weight(.medium))
-              .foregroundStyle(ADEColor.accentText)
-          }
-          .accessibilityAddTraits(.isLink)
+        VStack(alignment: .leading, spacing: 18) {
+          headerCard
+          sourceSection
+          controlsSection
         }
-        .padding(18)
-      }
-      .safeAreaInset(edge: .bottom) {
-        WorkSponsoredCTA(title: "Manage ads in Settings", primary: true, fill: true) {
-          if let url = URL(string: "ade://settings/integrations.ade-cloud") {
-            onNavigate(url)
-            dismiss()
-          }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 22)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+          if height > 0 { contentHeight = height }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
       }
+      .scrollBounceBehavior(.basedOnSize)
+      .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle("Why am I seeing this?")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
           Button("Done") { dismiss() }
+            .fontWeight(.semibold)
         }
       }
     }
-    .presentationDetents([.medium, .large])
+    .presentationDetents([fittedDetent, .large])
     .presentationDragIndicator(.visible)
   }
 
-  private func sourceCard(linked: Bool) -> some View {
+  private var headerCard: some View {
+    HStack(alignment: .top, spacing: 12) {
+      ADESettingsIconTile(symbol: headerSymbol, tint: headerTint, size: 38, solid: true)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(headerTitle)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Text(explanation)
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineSpacing(1.5)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 0)
+    }
+    .adeKitCard(padding: 14)
+    .accessibilityElement(children: .combine)
+  }
+
+  private var sourceSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ADEEyebrow("Shown for")
+        .padding(.horizontal, 4)
+      ADESettingsRows {
+        if let url = context.sourceURL {
+          Button {
+            ADEHaptics.light()
+            onNavigate(url)
+            dismiss()
+          } label: {
+            sourceRow(linked: true)
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+          .accessibilityHint("Open source chat")
+        } else {
+          sourceRow(linked: false)
+        }
+      }
+    }
+  }
+
+  private func sourceRow(linked: Bool) -> some View {
     let routed = context.kind == .routed
     let title = context.chatTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return HStack(spacing: 12) {
-      Image(systemName: routed ? "cloud" : "bubble.left")
-        .foregroundStyle(ADEColor.accentText)
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 3) {
-        Text(routed ? "Source lane" : "Source chat")
-          .font(.caption)
-          .foregroundStyle(ADEColor.textSecondary)
+      ADESettingsIconTile(symbol: routed ? "cloud" : "bubble.left", tint: .accent, size: 32)
+      VStack(alignment: .leading, spacing: 2) {
         Text(title.isEmpty ? (routed ? "\(Brand.cloudName) lane" : "This chat") : title)
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
-      }
-      Spacer(minLength: 4)
-      if linked {
-        Image(systemName: "chevron.right")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.textMuted)
-          .accessibilityHidden(true)
-      } else if context.isCurrentChat {
-        Text("This chat")
-          .font(.caption2.weight(.medium))
+        Text(routed ? "Source lane" : "Source chat")
+          .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 3)
-          .background(ADEColor.textPrimary.opacity(0.06), in: Capsule())
+      }
+      Spacer(minLength: 6)
+      if linked {
+        HStack(spacing: 3) {
+          Text("Open")
+            .font(.caption.weight(.semibold))
+          Image(systemName: "chevron.right")
+            .font(.system(size: 10.5, weight: .semibold))
+        }
+        .foregroundStyle(ADEColor.accentText)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(ADEColor.accent.opacity(0.12), in: Capsule(style: .continuous))
+        .accessibilityHidden(true)
+      } else if context.isCurrentChat {
+        ADEKitTag(text: "This chat", tone: .neutral, keepsCase: true)
       }
     }
-    .padding(12)
-    .background(ADEColor.raisedBackground, in: RoundedRectangle(cornerRadius: 12))
-    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(ADEKit.edge, lineWidth: 0.75))
+    .padding(.horizontal, 14)
+    .padding(.vertical, 12)
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
+  }
+
+  private var controlsSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ADEEyebrow("Controls")
+        .padding(.horizontal, 4)
+      ADESettingsRows {
+        Button {
+          ADEHaptics.light()
+          if let url = URL(string: "ade://settings/integrations.ade-cloud") {
+            onNavigate(url)
+            dismiss()
+          }
+        } label: {
+          HStack(spacing: 12) {
+            ADESettingsIconTile(symbol: "slider.horizontal.3", tint: .slate, size: 30)
+            VStack(alignment: .leading, spacing: 2) {
+              Text("Manage ads in Settings")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text(optOut)
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .lineLimit(2)
+            }
+            Spacer(minLength: 6)
+            ADESettingsChevron()
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 11)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+
+        // Inline cards override openURL to handle their own ad links.
+        Button {
+          ADEHaptics.light()
+          if let url = URL(string: "https://daex.dev/privacy#sponsored") {
+            UIApplication.shared.open(url)
+          }
+        } label: {
+          HStack(spacing: 12) {
+            ADESettingsIconTile(symbol: "hand.raised", tint: .blue, size: 30)
+            VStack(alignment: .leading, spacing: 2) {
+              Text("How ad privacy works")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text("See what \(Brand.name) shares with ad partners.")
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .lineLimit(2)
+            }
+            Spacer(minLength: 6)
+            Image(systemName: "arrow.up.right")
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundStyle(ADEColor.textMuted)
+              .accessibilityHidden(true)
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 11)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+        .accessibilityAddTraits(.isLink)
+      }
+    }
   }
 }

@@ -143,14 +143,25 @@ function deltaText(choice: unknown, encoder: TextEncoder): number {
   return total;
 }
 
+/** Minimum interval between in-flight stream activity heartbeats (bounds DB writes on long streams). */
+const STREAM_ACTIVITY_INTERVAL_MS = 15 * 60_000;
+
 /**
  * An upstream's stream, passed through untouched while `lines` reads it:
  * `ended` runs once however the stream ends (done, broken, or stopped by the
  * person), with what `lines` found, so the call is always charged.
+ * `onActivity` (optional) fires at most once per `STREAM_ACTIVITY_INTERVAL_MS`
+ * while chunks keep flowing, stopping automatically when the stream ends.
  */
-export function watchedStream<Read>(source: ReadableStream<Uint8Array>, lines: { push(chunk: Uint8Array): void; end(): Read }, ended: (read: Read) => Promise<unknown>): ReadableStream<Uint8Array> {
+export function watchedStream<Read>(
+  source: ReadableStream<Uint8Array>,
+  lines: { push(chunk: Uint8Array): void; end(): Read },
+  ended: (read: Read) => Promise<unknown>,
+  onActivity?: () => void,
+): ReadableStream<Uint8Array> {
   const reader = source.getReader();
   let over = false;
+  let lastActivityAt = Date.now();
   const finish = async () => {
     if (over) return;
     over = true;
@@ -170,6 +181,13 @@ export function watchedStream<Read>(source: ReadableStream<Uint8Array>, lines: {
         await finish();
         controller.close();
         return;
+      }
+      if (onActivity) {
+        const now = Date.now();
+        if (now - lastActivityAt >= STREAM_ACTIVITY_INTERVAL_MS) {
+          lastActivityAt = now;
+          onActivity();
+        }
       }
       lines.push(next.value);
       controller.enqueue(next.value);

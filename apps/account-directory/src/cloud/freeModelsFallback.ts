@@ -455,6 +455,8 @@ export type FallbackCall = {
   recordTokens: (usage: Record<string, unknown>) => Promise<void>;
   /** Work after the answer (give-backs, the settle, owner alerts): `waitUntil`, or awaited with none. */
   keep: (work: Promise<unknown>) => Promise<unknown>;
+  /** Refreshes chat-scoped liveness while a long stream stays open. */
+  onActivity?: () => void;
 };
 
 /**
@@ -568,7 +570,7 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     if (usage) await call.recordTokens(usage);
   })());
   const { headers, streams } = relayHeaders(answer);
-  if (streams) return { kind: "answer", response: new Response(watchedStream(answer.body!, fallbackAnswerReader(), (read) => ended(read.usage, read.textBytes)), { status: answer.status, headers }) };
+  if (streams) return { kind: "answer", response: new Response(watchedStream(answer.body!, fallbackAnswerReader(), (read) => ended(read.usage, read.textBytes), call.onActivity), { status: answer.status, headers }) };
   let text: string;
   try {
     text = await answer.text();

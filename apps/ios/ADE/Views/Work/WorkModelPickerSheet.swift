@@ -2094,9 +2094,9 @@ struct ModelPickerContentPane: View {
         WorkFreeModelsDayBar(usage: usage, syncService: syncService, hasNoBarModels: models.contains {
           workDaexFreeModelSkipsBar($0.id, free: freeModels)
         })
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
+        .adeKitCard(padding: 12)
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
       }
       // Keep each row a direct lazy child, even for a full-catalog search.
       ADEDividedLazyRows(items: models, id: \.id) { model in
@@ -2126,43 +2126,56 @@ struct ModelPickerContentPane: View {
           lockLine: freeModelsLockLine(model),
           lockDimmed: freeModelsLockDimmed,
           skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
-          barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0
+          barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
+          suppressAdSupportedBadge: cheapestFirst
         )
       }
       .adeKitCard(padding: nil)
       .padding(12)
       if !plusModels.isEmpty {
-        Text("Included with Plus · 2× daily allowance")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 16)
-          .accessibilityAddTraits(.isHeader)
+        HStack(alignment: .center, spacing: 8) {
+          ADEEyebrow("Included with Plus")
+          Spacer(minLength: 4)
+          ADEKitTag(text: "2× daily limit", tone: .accent, keepsCase: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
         ADEDividedLazyRows(items: plusModels, id: \.id) { model in
-          Button(action: onShowPlans) {
+          Button {
+            ADEHaptics.light()
+            onShowPlans()
+          } label: {
             HStack(spacing: 9) {
               let logo = model.maker.logoKey
               WorkProviderBareLogo(provider: logo, fallbackSymbol: providerIcon(logo), tint: providerTint(logo), size: 20)
               VStack(alignment: .leading, spacing: 3) {
-                Text(model.displayName).font(.subheadline.weight(.medium))
+                Text(model.displayName)
+                  .font(.system(size: 14.5, weight: .medium))
+                  .foregroundStyle(ADEColor.textPrimary)
+                  .lineLimit(1)
                 HStack(spacing: 6) {
                   Text(model.maker.label)
-                    .font(.caption2.weight(.medium)).foregroundStyle(ADEColor.textSecondary)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(ADEColor.textSecondary)
                   WorkFreeModelUsage(cost: model.cost, unlimited: workDaexFreeModelSkipsBar(model.id, free: freeModels))
                 }
               }
               Spacer(minLength: 4)
               ADEKitTag(text: "Plus", tone: .accent, keepsCase: true)
+              ADESettingsChevron()
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
             .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEKitRowButtonStyle())
           .accessibilityHint("View \(Brand.cloudName) plans")
         }
         .adeKitCard(padding: nil)
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 16)
       }
     }
     .scrollIndicators(.hidden)
@@ -2539,6 +2552,9 @@ struct ModelPickerListRow: View {
   var lockDimmed = false
   var skipsBar = false
   var barEmpty = false
+  /// True on the dedicated DAEX Free Models tab where the whole list is ad-supported,
+  /// preventing repetitive per-row `Ads` / `Ad-supported` pills from truncating model names.
+  var suppressAdSupportedBadge = false
 
   private var meteredOut: Bool { barEmpty && adeFree != nil && !skipsBar && lockLine == nil }
   @State private var rememberedLinearEffort: String? = nil
@@ -2669,7 +2685,8 @@ struct ModelPickerListRow: View {
   private var headerRow: some View {
     let compact = style == .compact
     let logo = rowLogoProvider
-    let badge = workFreeModelEntry(modelId: model.id)?.badge
+    let rawBadge = workFreeModelEntry(modelId: model.id)?.badge
+    let badge = suppressAdSupportedBadge && rawBadge == .adSupported ? nil : rawBadge
     let newer = workModelNewerVersionName(model.id)
     let caption = modelCaption
     HStack(spacing: compact ? 8 : 9) {

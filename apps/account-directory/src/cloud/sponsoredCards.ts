@@ -84,6 +84,17 @@ const cardsHardOff = (env: GravityEnv): boolean => {
 };
 
 /**
+ * Whether the deployment-level `GRAVITY_CARDS` ceiling allows timed cards for `userId`
+ * (independent of the instant D1 `gravity_timed_cards` rollout switch): unset or `off`
+ * is always a hard stop, `testers` allows testers only, and `all` allows every account.
+ */
+export async function cardsAllowedByDeploy(env: GravityEnv, userId: string): Promise<boolean> {
+  const ceiling = env.GRAVITY_CARDS?.trim().toLowerCase();
+  if (!ceiling || ceiling === "off" || !isCloudSettingValue("gravity_timed_cards", ceiling)) return false;
+  return ceiling === "all" || (ceiling === "testers" && await isTester(env, userId));
+}
+
+/**
  * The two settings and their numbers for one account. One tester read at most, none while both are `off`.
  * Each setting is held under `GRAVITY_CARDS` (unset or `off`: a hard off).
  */

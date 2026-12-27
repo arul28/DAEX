@@ -1727,25 +1727,61 @@ private struct WorkFreeModelRecoveryChoices: View {
 
   var body: some View {
     let models = choices
-    VStack(alignment: .leading, spacing: 0) {
+    VStack(alignment: .leading, spacing: 8) {
       Text(instruction(for: models))
         .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.top, 3)
-      ForEach(models, id: \.id) { model in
-        Button {
-          onSelect(model.id)
-        } label: {
-          HStack {
-            Text(model.displayName).font(.footnote.weight(.medium))
-            Spacer(minLength: 4)
-            WorkFreeModelUsage(cost: model.cost, unlimited: true)
+      if !models.isEmpty {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+          ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
+            if index > 0 {
+              Rectangle()
+                .fill(ADEKit.rule)
+                .frame(height: 0.75)
+                .padding(.leading, 46)
+                .accessibilityHidden(true)
+            }
+            Button {
+              ADEHaptics.light()
+              onSelect(model.id)
+            } label: {
+              let logo = model.maker.logoKey
+              HStack(spacing: 10) {
+                WorkProviderBareLogo(
+                  provider: logo,
+                  fallbackSymbol: providerIcon(logo),
+                  tint: providerTint(logo),
+                  size: 16
+                )
+                .frame(width: 28, height: 28)
+                .background(ADEKit.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(ADEKit.edge, lineWidth: 0.5))
+                Text(model.displayName)
+                  .font(.subheadline.weight(.medium))
+                  .foregroundStyle(ADEColor.textPrimary)
+                  .lineLimit(1)
+                  .minimumScaleFactor(0.9)
+                Spacer(minLength: 4)
+                WorkFreeModelUsage(cost: model.cost, unlimited: true)
+                Image(systemName: "chevron.right")
+                  .font(.system(size: 10.5, weight: .semibold))
+                  .foregroundStyle(ADEColor.textMuted)
+                  .accessibilityHidden(true)
+              }
+              .padding(.horizontal, 10)
+              .padding(.vertical, 8)
+              .frame(minHeight: 44)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(ADEKitRowButtonStyle())
           }
-          .frame(minHeight: 44)
-          .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .background(ADEColor.pageBackground.opacity(0.72), in: shape)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(ADEKit.edge, lineWidth: 0.75))
       }
     }
     .task {
@@ -1926,34 +1962,58 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private var actionCard: some View {
-    HStack(alignment: .top, spacing: 12) {
-      if !dynamicTypeSize.isAccessibilitySize { markWell }
-      VStack(alignment: .leading, spacing: 0) {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Text(displayTitle)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .fixedSize(horizontal: false, vertical: true)
-          failureCount
+    let usesWideBody = card.freeModelRefusal == .modelDayOver
+    return VStack(alignment: .leading, spacing: 0) {
+      HStack(alignment: .top, spacing: 12) {
+        if !dynamicTypeSize.isAccessibilitySize { markWell }
+        VStack(alignment: .leading, spacing: 0) {
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(displayTitle)
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(ADEColor.textPrimary)
+              .fixedSize(horizontal: false, vertical: true)
+            failureCount
+          }
+          if !usesWideBody {
+            if let instruction {
+              Text(instruction)
+                .font(.footnote)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 3)
+            }
+            cardButtons
+              .padding(.top, 11)
+            if authAction == .connectGitHub {
+              WorkTurnErrorGitHubFeedbackRow()
+                .padding(.top, 8)
+            }
+            if isDetailsOpen, !details.isEmpty {
+              VStack(alignment: .leading, spacing: 6) {
+                metaLine
+                detailsText
+              }
+              .padding(.top, 10)
+            }
+          } else if let instruction, !(canSwitchModel && onSelectFreeModel != nil) {
+            Text(instruction)
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(.top, 3)
+          }
         }
-        if card.freeModelRefusal == .modelDayOver, let instruction, canSwitchModel, let onSelectFreeModel {
+      }
+      if usesWideBody {
+        if let instruction, canSwitchModel, let onSelectFreeModel {
           WorkFreeModelRecoveryChoices(reset: instruction, version: freeModelVersion, onSelect: onSelectFreeModel)
-        } else if let instruction {
-          Text(instruction)
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, 3)
+            .padding(.top, 6)
         }
-        if card.freeModelRefusal == .modelDayOver, let onPickProvider {
+        if let onPickProvider {
           providerChoices(onPickProvider)
         }
         cardButtons
-          .padding(.top, 11)
-        if authAction == .connectGitHub {
-          WorkTurnErrorGitHubFeedbackRow()
-            .padding(.top, 8)
-        }
+          .padding(.top, 12)
         if isDetailsOpen, !details.isEmpty {
           VStack(alignment: .leading, spacing: 6) {
             metaLine
@@ -1988,23 +2048,60 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private func providerChoices(_ pick: @escaping (String) -> Void) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      Divider()
-      Text("Use your own provider")
-        .font(.caption.weight(.medium))
-        .foregroundStyle(ADEColor.textSecondary)
-      WorkPillWrapLayout(spacing: 12, lineSpacing: 0, wrapsBeforeCutting: true) {
-        ForEach(["Claude", "Codex", "Antigravity", "Copilot"], id: \.self) { name in
-          link(name, identifier: "Work.TurnError.Provider.\(name)") { pick(name.lowercased()) }
-            .accessibilityHint("Choose a \(name) model")
+    let providers: [(name: String, key: String)] = [
+      ("Claude", "claude"),
+      ("Codex", "codex"),
+      ("Antigravity", "antigravity"),
+      ("Copilot", "copilot"),
+    ]
+    return VStack(alignment: .leading, spacing: 8) {
+      ADEEyebrow("Use your own provider")
+      WorkPillWrapLayout(spacing: 7, lineSpacing: 7, wrapsBeforeCutting: true) {
+        ForEach(providers, id: \.key) { item in
+          Button {
+            ADEHaptics.light()
+            pick(item.key)
+          } label: {
+            HStack(spacing: 6) {
+              WorkProviderBareLogo(
+                provider: item.key,
+                fallbackSymbol: providerIcon(item.key),
+                tint: providerTint(item.key),
+                size: 14
+              )
+              Text(item.name)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ADEColor.textPrimary)
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
+            .adeKitPill()
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("Work.TurnError.Provider.\(item.name)")
+          .accessibilityHint("Choose a \(item.name) model")
         }
-        link("+ More", identifier: "Work.TurnError.MoreProviders") {
+        Button {
+          ADEHaptics.light()
           if let url = URL(string: "ade://settings/agents.providers") { DeepLinkRouter.shared.handle(url) }
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "plus")
+              .font(.system(size: 11, weight: .semibold))
+            Text("More")
+              .font(.footnote.weight(.medium))
+          }
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.horizontal, 10)
+          .frame(minHeight: 34)
+          .adeKitPill()
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("Work.TurnError.MoreProviders")
         .accessibilityHint("Manage providers in Settings")
       }
     }
-    .padding(.top, 10)
+    .padding(.top, 12)
   }
 
   private var cardButtons: some View {

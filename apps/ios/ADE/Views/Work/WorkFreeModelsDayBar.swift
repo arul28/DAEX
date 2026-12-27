@@ -18,19 +18,27 @@ struct WorkFreeModelsDayBar: View {
 
   var body: some View {
     let now = usage.at(Date())
-    let available = now.leftPercent == 0 && hasNoBarModels ? "You can still use models marked Unlimited." : nil
+    let available = now.leftPercent == 0 && hasNoBarModels ? "DeepSeek & GLM are still Unlimited" : nil
     let left = "\(now.leftPercent)% left\(title == nil ? " today" : "")"
     let resets = "Resets at \(workAdeFreeResetTime(now.resets))"
-    VStack(alignment: .leading, spacing: 6) {
+    VStack(alignment: .leading, spacing: 8) {
       ViewThatFits(in: .horizontal) {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-          if let title { titleText(title) }
+          if let title {
+            titleText(title)
+          } else {
+            ADEEyebrow("Daily allowance · Ad-supported")
+          }
           leftText(left)
           Spacer(minLength: 8)
           resetText(resets)
         }
-        VStack(alignment: .leading, spacing: 2) {
-          if let title { titleText(title) }
+        VStack(alignment: .leading, spacing: 3) {
+          if let title {
+            titleText(title)
+          } else {
+            ADEEyebrow("Daily allowance · Ad-supported")
+          }
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             leftText(left)
             Spacer(minLength: 8)
@@ -41,13 +49,19 @@ struct WorkFreeModelsDayBar: View {
       ADEKitMeter(
         fraction: Double(now.leftPercent) / 100,
         color: ADEUsagePressure.color(percentLeft: Double(now.leftPercent), fallback: color),
-        height: 5
+        height: 6
       )
       if let available {
-        Text(available)
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.success)
-          .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 5) {
+          Image(systemName: "checkmark.circle.fill")
+            .font(.system(size: 11.5, weight: .semibold))
+            .accessibilityHidden(true)
+          Text(available)
+            .font(.caption.weight(.semibold))
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(ADEColor.success)
+        .padding(.top, 1)
       }
     }
     .accessibilityElement(children: .ignore)

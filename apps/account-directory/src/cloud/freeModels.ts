@@ -657,6 +657,11 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       meterCallStatement(env, userId, now),
     ]);
   };
+  /** Refreshes this chat's `last_at` while a long stream stays open so chat-scoped timed cards remain eligible. */
+  const touchChat = (): void => {
+    void keep(env.DB.prepare("update cloud_free_model_chats set last_at = max(last_at, ?) where user_id = ? and chat_id = ?")
+      .bind(Date.now(), userId, chatId).run().catch(() => undefined));
+  };
   /** Why DAEX's key had no room for this call. */
   const ownKey: { full: HoldRefusal | null } = { full: null };
   const viaFallback = async (gravity: FallbackCall["gravity"], count: () => Promise<void>): Promise<Response | null> => {
@@ -665,6 +670,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       env, userId, chatId, body, model, settings, now, signal: request.signal, gravity, count, keep,
       sessionId: await ownKeySessionId(userId, chatId),
       recordTokens: (usage) => recordUsage(env, userId, chatId, null, usage, Date.now()),
+      onActivity: touchChat,
     });
     if (!result) return null;
     // Gravity may still take the call; a model with no other upstream says why.
@@ -803,7 +809,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     // An answer stopped before its usage still takes its request off the bar, by the request's size.
     const watched = watchedStream(upstream.body!, usageReader(), (found) => (found
       ? record(found.usage, found.model)
-      : charge({ prompt_tokens: estimatedInputTokens(JSON.stringify(outgoing).length, outgoing.messages) })));
+      : charge({ prompt_tokens: estimatedInputTokens(JSON.stringify(outgoing).length, outgoing.messages) })), touchChat);
     return new Response(watched, { status: upstream.status, headers });
   }
   const relayed = relayPlain(await upstream.text(), upstream.status, headers);

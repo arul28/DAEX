@@ -365,12 +365,23 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
     gravity = openRouterStream;
     await (await chat()).text();
     db.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-geo-1", instance_id: instanceId, r2_key: "chat", updated_at: NOW });
+    // Another placement reading a deferred Send row before the owner confirms must not write a targetless proof.
+    expect(await (await askAd("first", { instanceId, device: { type: "mobile", os: "ios" } })).json()).toEqual({ ad: null, reason: "no_fill" });
+    expect(db.rows("select turn_id from cloud_ad_proofs where turn_id = 'first'")).toEqual([]);
     for (const options of [send, { instanceId }, { instanceId }]) {
       expect(await (await askAd("first", options)).json()).toEqual({ ad: null, reason: "no_fill" });
     }
     expect(adCalls).toHaveLength(1);
     expect(db.rows("select instance_id from cloud_ad_proofs where turn_id = 'first'")).toEqual([{ instance_id: instanceId }]);
     expect(db.row("select fm_proof_at from cloud_ad_targets where target = ?", instanceId).fm_proof_at).toBe(NOW);
+
+    // An unshown prefetched row cannot be hidden or mint Pricing v3 proof without claiming display ownership.
+    expect(await (await askAd("prefetched-turn", { instanceId, phase: "prefetch" })).json()).toMatchObject({ ad: { brand: "Neon" } });
+    const hideUnshown = await sendAsPerson("POST", CLOUD_PATHS.sponsoredHide, { chatId: "chat-geo-1", turnId: "prefetched-turn" });
+    expect(await hideUnshown.json()).toMatchObject({ counted: false });
+    db.exec("update cloud_sponsored_turns set hidden_at = ? where turn_id = 'prefetched-turn'", NOW);
+    expect(await (await askAd("prefetched-turn", { instanceId })).json()).toEqual({ ad: null, reason: "no_fill" });
+    expect(db.rows("select turn_id from cloud_ad_proofs where turn_id = 'prefetched-turn'")).toEqual([]);
 
     // A real Send mark that names a different machine must never be treated as missing.
     await askAd("second", send);
@@ -385,16 +396,43 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
     watch();
     env.PRICING_V3 = "all";
     setSetting("pricing_v3", "off");
-    gravity = openRouterStream;
-    await (await chat()).text();
-    const ask = async (phase?: string) => (await askAd("running", { phase })).json();
+    const encoder = new TextEncoder();
+    let emitChunk!: (chunk: string) => void;
+    let finishStream!: () => void;
+    gravity = () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`data: {"id":"g-1","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n`));
+        emitChunk = (chunk) => controller.enqueue(encoder.encode(chunk));
+        finishStream = () => controller.close();
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    const streamRes = await chat();
+    const reader = streamRes.body!.getReader();
+    await reader.read();
+    const ask = async (phase?: string, turnId = "running") => (await askAd(turnId, { phase })).json();
     expect(await ask("send")).toMatchObject({ ad: { brand: "Neon" } });
+    // Deployment-level `GRAVITY_CARDS` hard stop still blocks Free Models timed cards when unset or off.
     vi.mocked(Date.now).mockReturnValue(NOW + 20 * 60_000);
+    expect(await ask("timed")).toEqual({ ad: null, reason: "off" });
+    env.GRAVITY_CARDS = "all";
     expect(await ask("timed")).toMatchObject({ ad: { brand: "Neon" } });
+    // Long hosted stream past 45 min refreshes this chat's `last_at` while chunks arrive.
+    vi.mocked(Date.now).mockReturnValue(NOW + 50 * 60_000);
+    emitChunk(`data: {"id":"g-1","choices":[{"index":0,"delta":{"content":" more"}}]}\n\n`);
+    await reader.read();
+    expect(await ask("timed")).toMatchObject({ ad: { brand: "Neon" } });
+    emitChunk(`data: {"id":"g-1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20}}\n\ndata: [DONE]\n\n`);
+    finishStream();
+    while (!(await reader.read()).done) { /* drain stream */ }
     expect(await ask()).toMatchObject({ ad: { brand: "Neon" } });
-    vi.mocked(Date.now).mockReturnValue(NOW + 40 * 60_000);
+    vi.mocked(Date.now).mockReturnValue(NOW + 70 * 60_000);
     expect(await ask("timed")).toEqual({ ad: null, reason: "no_turn" });
-    expect(adCalls).toHaveLength(2);
+    // Another chat's open own-key hold must not keep an abandoned chat eligible past 45 min.
+    expect(await ask("send", "abandoned")).toMatchObject({ ad: { brand: "Neon" } });
+    db.insert("cloud_free_model_holds", { id: "hold-other-chat", user_id: OWNER, day: today, micros: 1000, created_at: NOW + 70 * 60_000, stopped_at: null });
+    vi.mocked(Date.now).mockReturnValue(NOW + 125 * 60_000);
+    expect(await ask("timed", "abandoned")).toEqual({ ad: null, reason: "no_turn" });
+    expect(adCalls).toHaveLength(4);
     expect(db.rows("select turn_id from cloud_ad_proofs where turn_id not like 'fmr:%'")).toEqual([]);
   });
 

@@ -29,7 +29,7 @@ import {
 } from "./contract";
 import { readClerkUser } from "./email";
 import { FAVICON_TIMEOUT_MS, adOfGravity, gravityConsentFor, gravityUserTags, inlineFavicon, modelUsageOf, pickOfIndex, type GravityUserTags } from "./gravityAd";
-import { PREFETCH_LATEST_TURN_ID, STALE_CLAIM_MS, TURN_TTL_MS, claimPrefetchedLatest, claimRetry, claimTurn, markTurnShown, readLatestUnshownTurn, readTurn, releaseIncompatiblePrefetch, releaseTurn, restoreSendNoFill, saveTurn, type PrefetchTargets, type StoredTurn } from "./sponsoredTurns";
+import { IS_PREFETCHED_SQL, PREFETCH_LATEST_TURN_ID, STALE_CLAIM_MS, TURN_TTL_MS, claimPrefetchedLatest, claimRetry, claimTurn, markTurnShown, readLatestUnshownTurn, readTurn, releaseIncompatiblePrefetch, releaseTurn, restoreSendNoFill, saveTurn, type PrefetchTargets, type StoredTurn } from "./sponsoredTurns";
 import { CARD_RETRY_MS, handleRoutedAd, handleSidebarAd, twice, writeCardProof, type BackgroundCardDeps } from "./gravityCards";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString, tooManyRequests } from "./http";
 import { utcDay } from "./plans";
@@ -57,7 +57,7 @@ import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOT
 import { handleSent, handleStarted } from "./adProof";
 import { borrowedComputerAdPlace } from "./runnerComputers";
 import { sendOwnerAlert } from "./blocks";
-import { cardRulesOf, claimCardSlot, isServerCardKey, markTurnEnded, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
+import { cardRulesOf, cardsAllowedByDeploy, claimCardSlot, isServerCardKey, markTurnEnded, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
 import { LAUNCH_CLAIM_MS, freeYesHolds, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat, yesNamesOtherProviders } from "./freeModelsConsent";
 import {
   loadAccount,
@@ -1163,9 +1163,10 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   ]);
   // Pricing v3 (`adPrice.ts`): every plan, the notice first, a chat that holds the cloud iPhone, and the request is a proof.
   const [v3, switchesRead] = await Promise.all([v3For(env, userId, settings), early(gravitySwitches(env, settings))]);
-  // Free Models turns can renew their card coverage independently of Pricing v3 and the general timed rollout.
+  // Free Models turns can renew their card coverage independently of Pricing v3 and the instant
+  // `gravity_timed_cards` rollout, while still honoring the deployment-level `GRAVITY_CARDS` stop.
   // They still need a server-recorded turn and the usual slot, network, consent and daily checks below.
-  if (timed && !free && (!cardRules?.timed || !knowsPricingV3(request) || !v3)) return none("off");
+  if (timed && (!(await cardsAllowedByDeploy(env, userId)) || (!free && (!cardRules?.timed || !knowsPricingV3(request) || !v3)))) return none("off");
   if (free && isServerCardKey(turnId)) return none("no_fill");
   // An app that doesn't send `X-ADE-Pricing: 3` (an older build): on Free its old ads question counts as the notice.
   const legacy = !knowsPricingV3(request);
@@ -1322,19 +1323,17 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // plus a live Cloud iPhone linked to this chat mid-turn (`cloud_phone_chats`).
     const turn = await timedTurnOf(env, userId, chatId, turnId, now);
     if (!turn) return none("no_turn");
-    // With Pricing v3 off, verify the Free Models chat is actually still active (recent
-    // inference start/finish or Send row within the 45-minute card cover window, or a live
-    // in-flight own-key hold within 3 hours) so a completed turn whose reply-end call dropped
-    // cannot claim timed cards for 12 hours while long-running streams stay eligible.
+    // With Pricing v3 off, verify THIS specific Free Models chat is actually still active
+    // (recent inference start/heartbeat/finish or Send row within the 45-minute card cover window;
+    // long-running streams refresh `cloud_free_model_chats.last_at` every 15 minutes while open)
+    // so a completed or abandoned turn cannot keep claiming timed cards indefinitely.
     if (free && !v3) {
       const freshCutoff = now - 45 * 60_000;
-      const liveHoldCutoff = now - 3 * 60 * 60_000;
       const activeChat = await env.DB.prepare(`
         select
           exists (select 1 from cloud_free_model_chats where user_id = ?1 and chat_id = ?2 and last_at >= ?3)
-          or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and created_at >= ?3)
-          or exists (select 1 from cloud_free_model_holds where user_id = ?1 and stopped_at is null and created_at >= ?5) as active
-      `).bind(userId, chatId, freshCutoff, turnId, liveHoldCutoff).first<{ active: number }>();
+          or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and created_at >= ?3) as active
+      `).bind(userId, chatId, freshCutoff, turnId).first<{ active: number }>();
       if (!activeChat?.active) return none("no_turn");
     }
     const baseNamed = namedByTurn(targets, turn.named);
@@ -2056,7 +2055,8 @@ async function handleHide(request: Request, env: GravityEnv, userId: string, now
   const turnId = shortString(body.turnId, 160);
   if (!chatId || !ROW_ID.test(chatId) || !turnId || !ROW_ID.test(turnId)) return badRequest("Name the chat and its reply.");
   // The counts and the reply's mark in one transaction: a hide is counted exactly when it is marked.
-  const unhidden = "user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and hidden_at is null and created_at >= ?";
+  // Never hide an unshown prefetched row (`shown_by = ''`): no surface ever displayed it.
+  const unhidden = `user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and hidden_at is null and created_at >= ? and not (${IS_PREFETCHED_SQL} and coalesce(shown_by, '') = '')`;
   const since = now - TURN_TTL_MS;
   const countHide = (who: string) => env.DB.prepare(`
     insert into cloud_sponsored_days (day, user_id, kind, count)
