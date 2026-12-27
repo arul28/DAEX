@@ -20,7 +20,7 @@
 
 import { CLOUD_DELETED_LANE_KEEP_MS, CLOUD_PATHS, type CloudDeletedLane } from "./contract";
 import { fail, json } from "./http";
-import { deleteBackupsOfDeletedLane, workOfDeletedLanes } from "./laneBackups";
+import { deleteBackupsOfDeletedLane, sharedMainCopiesForRestore, workOfDeletedLanes } from "./laneBackups";
 import { NO_COMPUTER_SQL, type CloudLaneFacts } from "./lanesWithoutComputer";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
@@ -104,21 +104,21 @@ export async function deleteLaneWithoutComputerStatements(
  * Removes the lane's delete at `deletedAt` for good: the claim, the copies, then the row, so a removal that fails part way
  * is found again (`pruneDeletedLanes`). False when that delete is not there any more: the lane was restored, or deleted again.
  */
-async function removeDeletedLane(env: CloudEnv, userId: string, laneId: string, deletedAt: number): Promise<boolean> {
+async function removeDeletedLane(env: CloudEnv, userId: string, laneId: string, deletedAt: number, now = Date.now()): Promise<boolean> {
   const claimed = await env.DB.prepare("update cloud_deleted_lanes set removing_at = coalesce(removing_at, ?) where user_id = ? and lane_id = ? and deleted_at = ?")
-    .bind(Date.now(), userId, laneId, deletedAt).run();
+    .bind(now, userId, laneId, deletedAt).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return false;
-  await deleteBackupsOfDeletedLane(env, userId, laneId, deletedAt);
+  await deleteBackupsOfDeletedLane(env, userId, laneId, deletedAt, now);
   await env.DB.prepare("delete from cloud_deleted_lanes where user_id = ? and lane_id = ? and deleted_at = ? and removing_at is not null").bind(userId, laneId, deletedAt).run();
   return true;
 }
 
 /** The account needs space for a lane that is still there: the lane deleted first goes for good. False when none is left. */
-export async function dropOldestDeletedLane(env: CloudEnv, userId: string): Promise<boolean> {
+export async function dropOldestDeletedLane(env: CloudEnv, userId: string, now = Date.now()): Promise<boolean> {
   const oldest = await env.DB.prepare("select lane_id, deleted_at from cloud_deleted_lanes where user_id = ? order by deleted_at, lane_id limit 1").bind(userId).first<DeletedRow>();
   if (!oldest) return false;
   // Restored since the read: the caller asks again, and gets the next one.
-  if (await removeDeletedLane(env, userId, oldest.lane_id, oldest.deleted_at)) logCloud("cloud.deleted_lane_dropped", { userId, reason: "account_full" });
+  if (await removeDeletedLane(env, userId, oldest.lane_id, oldest.deleted_at, now)) logCloud("cloud.deleted_lane_dropped", { userId, reason: "account_full" });
   return true;
 }
 
@@ -130,7 +130,7 @@ export async function pruneDeletedLanes(env: CloudEnv, now: number): Promise<num
   ]);
   const rows = [...past?.results ?? [], ...stopped?.results ?? []];
   for (const row of rows) {
-    await removeDeletedLane(env, row.user_id, row.lane_id, row.deleted_at).catch((error: unknown) =>
+    await removeDeletedLane(env, row.user_id, row.lane_id, row.deleted_at, now).catch((error: unknown) =>
       reportCloudFailure("cloud.deleted_lane_prune_failed", { message: error instanceof Error ? error.message : "unknown" }));
   }
   if (rows.length) logCloud("cloud.deleted_lanes_pruned", { count: rows.length });
@@ -160,7 +160,8 @@ async function list(env: CloudEnv, userId: string, now: number): Promise<Respons
 async function restore(env: CloudEnv, userId: string, laneId: string, now: number): Promise<Response> {
   const undoable = "select 1 from cloud_deleted_lanes u where u.user_id = ? and u.lane_id = ? and u.deleted_at > ? and u.removing_at is null";
   const its = [userId, laneId, now - CLOUD_DELETED_LANE_KEEP_MS];
-  const [listed, , taken] = await env.DB.batch([
+  const sharedMain = await sharedMainCopiesForRestore(env, userId, laneId, now);
+  const results = await env.DB.batch([
     env.DB.prepare(`
       insert into cloud_lanes_without_computer
         (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at)
@@ -171,8 +172,17 @@ async function restore(env: CloudEnv, userId: string, laneId: string, now: numbe
     `).bind(now, userId, laneId, ...its),
     // Readable again only with the lane back in the list, or with a computer that has it.
     env.DB.prepare(`update cloud_lane_backups set deleted_lane_id = null where user_id = ? and deleted_lane_id = ? and exists (${undoable})`).bind(userId, laneId, ...its),
+    // A shared main-folder copy currently held by another non-removing deleted sibling returns to live for this restored lane.
+    ...(sharedMain.length ? [env.DB.prepare(`
+      update cloud_lane_backups set deleted_lane_id = null
+      where user_id = ? and (machine_key || '/' || lane_id) in (select value from json_each(?))
+        and deleted_lane_id is not null and exists (${undoable})
+        and not exists (select 1 from cloud_deleted_lanes h where h.user_id = cloud_lane_backups.user_id and h.lane_id = cloud_lane_backups.deleted_lane_id and h.removing_at is not null)
+    `).bind(userId, JSON.stringify(sharedMain), ...its)] : []),
     env.DB.prepare(`delete from cloud_deleted_lanes where user_id = ? and lane_id = ? and exists (${undoable})`).bind(userId, laneId, ...its),
   ]);
+  const listed = results[0];
+  const taken = results[results.length - 1];
   if ((taken?.meta?.changes ?? 0) !== 1) {
     const back = await env.DB.prepare(`
       select 1 from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2
@@ -198,7 +208,7 @@ export async function routeDeletedLanes(request: Request, path: string, env: Clo
   if (action === "restore" && request.method === "POST") return restore(env, userId, laneId, now);
   if (action || request.method !== "DELETE") return notFound();
   const row = await env.DB.prepare("select deleted_at from cloud_deleted_lanes where user_id = ? and lane_id = ?").bind(userId, laneId).first<DeletedRow>();
-  if (!row || !await removeDeletedLane(env, userId, laneId, row.deleted_at)) return notFound();
+  if (!row || !await removeDeletedLane(env, userId, laneId, row.deleted_at, now)) return notFound();
   logCloud("cloud.deleted_lane_removed", { userId });
   return json({ ok: true });
 }
