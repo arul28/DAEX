@@ -7,16 +7,18 @@ description: "Expo/React Native: create Expo or SwiftUI app offline in milliseco
 
 DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
-Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
-folder first. `daex expo plan` is an alias. Keep the returned machine, lane
-and path on the chosen steps. The choice is the person's: never pick for
-them. **TestFlight always needs `plan ship --ask` and their Send for each
-upload.** Another way they agreed to or saved, such as an install link, runs
-again with no card or question (**daex-apple**, "How the person gets a
-build"; to change it: `--change --ask`). On exit 3 nothing ran: do what the
-command prints. Offer to walk the person through setup one step at a time (no
-jargon: "virtual iPhone", "install link"). See **daex-apple** for waiting,
-simulator controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
+**Did the person already agree to a way to get builds?** Use it again with no
+plan, card or question. An install link: `daex apple share --dry-run`, then
+`daex apple share` (**daex-apple**, "How the person gets a build"). Only
+TestFlight always needs `plan ship --ask` and their Send for each upload.
+
+Else first run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from
+the app folder (`daex expo plan` is an alias) and keep the machine, lane and
+path it returns. The choice is the person's: never pick for them. A saved
+choice runs without a card (to change it: `--change --ask`). On exit 3 nothing
+ran: do what the command prints. Explain setup one step at a time (no jargon:
+"virtual iPhone", "install link"). See **daex-apple** for waiting, simulator
+controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
 
 For "send it to a friend", the install link (AppDrop) works for anyone with an
 iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
@@ -28,15 +30,14 @@ For simulator goals use `daex apple do "<goal>"` (see daex-apple/references/guid
 ## Make a new app
 
 When the person asks for an Expo app (or a SwiftUI app), write the bundled
-starter. It needs no network, asks no questions and takes a few milliseconds:
+starter. It needs no network and asks no questions:
 
 ```bash
 "$DAEX_CLI_PATH" expo init my-app --name "My App" --text        # Expo SDK app, TypeScript
 "$DAEX_CLI_PATH" apple scaffold --template swiftui MyApp --text  # SwiftUI Xcode project
 ```
 
-- Do not run `npx create-expo-app`. It prompts, downloads a template, and
-  fails on Node 18.
+- Do not run `npx create-expo-app`: it prompts and downloads a template.
 - The starter sets `ios.bundleIdentifier` (`com.example.<name>`;
   `--bundle-id-prefix` changes the prefix). Existing files stay as they are.
 - New Project in the DAEX app stays an empty folder. Make the app from chat.
@@ -70,8 +71,7 @@ One call does all of this:
 5. It starts Expo Go on the project's `exp://` link (iOS asks nothing).
 
 The call returns in a few seconds, before the JS bundle is loaded. Wait for
-the app's own text: `daex apple wait-for-element --text "<text>" --timeout-ms 20000`
-(the first bundle of a run takes about 5 seconds).
+the app's own text: `daex apple wait-for-element --text "<text>" --timeout-ms 20000`.
 
 **Do not run it again after an edit.** Save the file: Fast Refresh shows the
 change in one or two seconds. Then check the new text with `daex apple
@@ -102,8 +102,7 @@ Expo Go on a real iPhone opens a relayed app only when this computer's Expo CLI
 and Expo Go are signed in to the same Expo account; the plan's step says
 to run `npx expo login --browser` first when the CLI isn't. If the phone shows an
 error after a pick, fix that error (sign-in, packages, a restart) and run the
-same steps again. Never plan with `--ask` again for it: that re-asks a choice
-the person already made.
+same steps again. Never plan with `--ask` again for it.
 While a preview runs, the person can publish the link themselves: **Open on
 this iPhone** in DAEX Mobile or **Send to my iPhone** in the desktop iOS tool.
 You never get that link. On a Mac, leave a plain preview running instead of
@@ -113,8 +112,7 @@ adding `--phone` when the person only might want it on their phone.
 
 Run `"$DAEX_CLI_PATH" expo plan preview --ask --text` (alias for `daex apple
 plan preview --ask --text`) before choosing a peer Mac or the DAEX Cloud
-iPhone — it handles Mac ranking, offline fallbacks, and spend consent
-automatically.
+iPhone. It handles Mac ranking and spend consent.
 
 - **DAEX Cloud iPhone:** `daex expo preview --machine cloud --text` runs Expo Go
   and Fast Refresh over a tunnel on both kinds of phone. Install dependencies
