@@ -1,4 +1,4 @@
-import { ArrowUpRight, DeviceMobile, GameController, UsersThree, type Icon } from "@phosphor-icons/react";
+import { ArrowUp, DeviceMobile, GameController, Sparkle, UsersThree, type Icon } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import type { HomeSamplePrompt } from "../../../shared/types/productAnalytics";
 import { fnv1aHashHex } from "../../../shared/workGroups";
@@ -32,7 +32,7 @@ Then open it in your ${BRAND.NAME} browser, press a few keys to check it moves, 
     icon: UsersThree,
     title: "Launch a site with a crew",
     detail: "One agent writes, one builds, one checks the page",
-    prompt: `Build a one-page website for a small coffee shop called Night Owl, with a crew. Start three agents: one writes the words, one builds the page in a single index.html, and one opens it in a browser and checks it on desktop and phone sizes. Keep each task small, with system fonts and no downloads.
+    prompt: `Build a small one-page website for a coffee shop called Night Owl, with a crew of three agents. Start two at the same time: one writes the words (under 120 words), and one builds the page in a single index.html, under 150 lines, with system fonts, no images and no downloads. Then the third puts the words in, opens the page in a browser and checks it on desktop and phone sizes. Keep every task short.
 
 When it's done, show me one screenshot of the finished page in this chat and say in one line what each agent did.`,
   },
@@ -62,13 +62,13 @@ function fillPromptBox(sample: Sample): void {
 export function SamplePrompts({ disabled }: { disabled: boolean }) {
   return (
     <section className="ade-samples" aria-labelledby="ade-samples-label">
-      <h2 id="ade-samples-label">Try a sample prompt to get started</h2>
+      <h2 id="ade-samples-label"><Sparkle size={14} weight="fill" aria-hidden /> Try a sample prompt to get started</h2>
       <div className="ade-samples-row">
         {SAMPLES.map((sample) => (
-          <button key={sample.id} type="button" className="ade-sample" disabled={disabled} onClick={() => fillPromptBox(sample)}>
+          <button key={sample.id} type="button" className="ade-sample" data-sample={sample.id} disabled={disabled} onClick={() => fillPromptBox(sample)}>
             <span className="ade-sample-top">
-              <sample.icon size={17} aria-hidden />
-              <ArrowUpRight size={13} className="ade-sample-go" aria-hidden />
+              <span className="ade-sample-icon"><sample.icon size={18} weight="duotone" aria-hidden /></span>
+              <span className="ade-sample-use">Use prompt <ArrowUp size={11} weight="bold" aria-hidden /></span>
             </span>
             <strong>{sample.title}</strong>
             <span>{sample.detail}</span>

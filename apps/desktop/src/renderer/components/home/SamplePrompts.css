@@ -1,34 +1,52 @@
-/* Home's sample prompts, as wide as the prompt box above them. */
-.ade-samples { width: 100%; max-width: 656px; container-type: inline-size; }
+/* Home's sample prompts, as wide as the prompt box above them. Each has its own hue. */
+.ade-samples { --tint-l: .77; width: 100%; max-width: 656px; container-type: inline-size; }
+[data-theme="light"] .ade-samples { --tint-l: .5; }
 .ade-samples h2 {
-  margin: 0 0 8px;
-  font: 500 12.5px/1.4 var(--font-sans);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0 0 9px;
+  font: 550 13px/1.4 var(--font-sans);
   color: var(--color-fg);
-  text-align: center;
   text-shadow: 0 0 10px var(--color-bg), 0 0 3px var(--color-bg);
 }
+.ade-samples h2 svg { color: var(--sky-gold); }
 .ade-samples-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .ade-sample {
+  --tint: oklch(var(--tint-l) .13 var(--tint-h));
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 12px 14px 13px;
-  border: 1px solid color-mix(in srgb, var(--color-fg) 11%, transparent);
+  padding: 11px 13px 13px;
+  border: 1px solid color-mix(in oklab, var(--tint) 36%, transparent);
   border-radius: 14px;
-  background: color-mix(in srgb, var(--color-popup-bg) var(--home-glass, 88%), var(--color-bg));
+  background:
+    linear-gradient(155deg, color-mix(in oklab, var(--tint) 24%, transparent), color-mix(in oklab, var(--tint) 5%, transparent) 72%),
+    color-mix(in srgb, var(--color-popup-bg) var(--home-glass, 88%), var(--color-bg));
   color: var(--kit-text-2);
   font: 400 12px/1.4 var(--font-sans);
   text-align: left;
   cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color 140ms ease;
 }
-.ade-sample-top { display: flex; justify-content: space-between; margin-bottom: 5px; color: var(--color-accent); }
-.ade-sample-go { color: var(--kit-text-3); opacity: 0; transition: opacity 140ms ease; }
+.ade-sample[data-sample="iphone_app"] { --tint-h: 245; }
+.ade-sample[data-sample="game"] { --tint-h: 330; }
+.ade-sample[data-sample="crew"] { --tint-h: 65; }
+.ade-sample-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; color: var(--tint); }
+.ade-sample-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--tint) 20%, transparent);
+}
+.ade-sample-use { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 550; }
 .ade-sample strong { font-size: 13px; font-weight: 550; color: var(--color-fg); }
 .ade-sample:disabled { opacity: .55; cursor: default; }
-.ade-sample:enabled:hover { border-color: color-mix(in srgb, var(--color-accent) 48%, transparent); }
-.ade-sample:enabled:is(:hover, :focus-visible) .ade-sample-go { opacity: 1; }
-.ade-sample:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.ade-sample:enabled:hover { border-color: var(--tint); }
+.ade-sample:focus-visible { outline: 2px solid var(--tint); outline-offset: 2px; }
 @container (max-width: 520px) {
   .ade-samples-row { grid-template-columns: 1fr; }
 }
