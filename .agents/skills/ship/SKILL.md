@@ -319,11 +319,16 @@ gets a direct review ping. For a >250-file diff only, ping `@greptile` and
 signals to settle before fixing. This is the playbook's Phase 4 rule — defer to
 it for exact bodies.
 
-**Respect merge policy.** Follow Phase 3c. Accept standing authorization only
-from the owner's own instructions and only for the exception they cover.
-A policy exception cannot waive CI or unresolved
-feedback. Verify the merged result before reporting success. Leave
-remote branch cleanup to repository settings unless the user authorized it.
+**Automatic admin retry for the owner's own PRs.** For an authorized merge
+in `arul28/DAEX`, try the normal merge first. This is the owner's standing
+authorization to retry without asking when `@arul28` is the PR author and
+sole code owner and the only blocker is their own required approval.
+Verify the current account has repo admin rights. Repeat Phase 3c on the
+same head, verify zero commits behind `main` and all other gates passing,
+then retry with `--admin` and
+`--match-head-commit "$QUALITY_VALIDATED_SHA"`. Never bypass any other rule
+or merge in stack-ready mode. Verify the merged result before reporting
+success. Leave remote branch cleanup to repository settings unless authorized.
 
 **Fix discipline (every fix agent must follow):** (1) Fix CI and review together
 in one push, only after BOTH signals are terminal — review fixes routinely cause
