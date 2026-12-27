@@ -26,6 +26,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import type { AgentChatSpawnKind } from "../../../../desktop/src/shared/types/chat";
 import type { SessionActivePrWatch } from "../../../../desktop/src/shared/prWatch";
 import type { SessionToolUse } from "../../../../desktop/src/shared/sessionToolUse";
+import { spawnTakeoverMark } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
   isTrackedAgentCliToolType,
   type TerminalRuntimeState,
@@ -125,6 +126,7 @@ export type RosterLiveSession = {
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
   launchedBySessionId?: string | null;
+  reportingTakenOver?: boolean;
   /** Inline chatLogV2 freshness so the roster skips per-row `getChatLogState` calls. */
   chatLogState?: AgentChatLogState | null;
   /** True when the live service already resolved every sidecar field for this row. */
@@ -869,6 +871,7 @@ type Sidecar = {
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
   launchedBySessionId?: string | null;
+  reportingTakenOver?: boolean;
 };
 
 function rosterSpawnKind(value: unknown): AgentChatSpawnKind | null {
@@ -1098,6 +1101,12 @@ function parseChatSidecar(filePath: string): Sidecar | null {
       spawnKind: rosterSpawnKind(parsed.spawnKind),
       orchestrationParentSessionId: rosterParentId(parsed.orchestrationParentSessionId),
       launchedBySessionId: rosterParentId(parsed.launchedBySessionId),
+      ...spawnTakeoverMark({
+        spawnKind: rosterSpawnKind(parsed.spawnKind),
+        reportingTakenOver: typeof parsed.reportingTakenOver === "boolean" ? parsed.reportingTakenOver : null,
+        subagentTakeoverPromptShownAt: trimmedNonEmptyString(parsed.subagentTakeoverPromptShownAt),
+        takeoverUnknown: parsed.takeoverUnknown === true,
+      }),
     };
   } catch {
     return null;
@@ -1575,6 +1584,10 @@ async function buildRosterProject(
       ?? sidecar?.launchedBySessionId
       ?? cliLineage?.launchedBySessionId
       ?? null;
+    // A tracked CLI peer has no takeover of its own (`sessionService`).
+    const reportingTakenOver = spawnKind === "peer"
+      ? live?.reportingTakenOver ?? sidecar?.reportingTakenOver ?? (cliLineage ? false : undefined)
+      : undefined;
     const startedAt = trimmedNonEmptyString(row.started_at) ?? trimmedNonEmptyString(live?.startedAt) ?? null;
     const awaitingOwnWorkAt = status === "idle"
       ? trimmedNonEmptyString(live?.awaitingOwnWorkAt)
@@ -1591,6 +1604,7 @@ async function buildRosterProject(
       ...(spawnKind ? { spawnKind } : {}),
       ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
       ...(launchedBySessionId ? { launchedBySessionId } : {}),
+      ...(reportingTakenOver === undefined ? {} : { reportingTakenOver }),
       title: row.title,
       provider: live?.provider ?? sidecar?.provider ?? null,
       model: live?.model ?? sidecar?.model ?? null,

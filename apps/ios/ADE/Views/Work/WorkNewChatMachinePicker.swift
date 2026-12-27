@@ -81,7 +81,7 @@ func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) ->
   var options: [WorkNewChatMachineOption] = []
   // An account project with no computer's copy: the focused computer does
   // not hold it, so it is no option.
-  // No computer known or connected: no phantom "This machine" to pick.
+  // No computer known or connected: no phantom "This computer" to pick.
   if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
      syncService.focusedMachineKey != nil || syncService.presentedLink.showsLive {
     options.append(WorkNewChatMachineOption(
@@ -380,7 +380,7 @@ struct WorkNewChatMachineDropdown: View {
         .foregroundStyle(selected.isLive ? ADEColor.textSecondary : ADEColor.textMuted)
       Text(selected.name)
         .font(.system(size: textSize, weight: .semibold))
-        // As wide as the name, up to 140: the pill hugs "This machine"
+        // As wide as the name, up to 140: the pill hugs "This computer"
         // instead of stretching, so the lane pill sits right beside it.
         .frame(maxWidth: 140 * scale, alignment: .leading)
         .fixedSize(horizontal: true, vertical: false)

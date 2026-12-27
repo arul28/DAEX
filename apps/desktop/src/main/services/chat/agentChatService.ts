@@ -98190,6 +98190,7 @@ export function createAgentChatService(args: {
       spawnKind?: AgentChatSpawnKind | null;
       orchestrationParentSessionId?: string | null;
       launchedBySessionId?: string | null;
+      reportingTakenOver?: boolean;
       chatLogState?: AgentChatLogState | null;
       sidecarResolved: true;
     }> = [];
@@ -98289,6 +98290,7 @@ export function createAgentChatService(args: {
         ...(lineage.spawnKind ? { spawnKind: lineage.spawnKind } : {}),
         ...(lineage.orchestrationParentSessionId ? { orchestrationParentSessionId: lineage.orchestrationParentSessionId } : {}),
         ...(lineage.launchedBySessionId ? { launchedBySessionId: lineage.launchedBySessionId } : {}),
+        ...spawnTakeoverMark(lineage),
         chatLogState,
         sidecarResolved: true,
       });

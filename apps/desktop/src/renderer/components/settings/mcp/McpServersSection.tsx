@@ -32,6 +32,7 @@ import { Dialog } from "../../ui/dialog";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { Banner } from "../../ui/notice";
 import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/SettingsModern";
+import { SettingsSubPageHeader } from "../primitives/SettingsHeaderActions";
 import { SolidLogo } from "../providers/ProviderHero";
 import { IntegrationScopeRows } from "../integrations/integrationAppShared";
 import type { IntegrationsPageId } from "../integrations/IntegrationsHome";
@@ -231,6 +232,23 @@ export function McpServersSection({
 
   return (
     <>
+      <SettingsSubPageHeader
+        title="MCP servers"
+        subtitle={`Saved to your ${BRAND.NAME} account. Select any server to manage computers, projects, and credentials.`}
+        backLabel="Back to Integrations"
+        actions={(
+          <button
+            type="button"
+            className="ade-modern-btn"
+            data-tone="primary"
+            disabled={!ready}
+            onClick={() => setAdding(true)}
+            data-mcp-add=""
+          >
+            <Plus size={12} weight="bold" /> Add
+          </button>
+        )}
+      />
       <ModernPage>
         {registry.phase === "unavailable" ? (
           <Banner
@@ -249,39 +267,25 @@ export function McpServersSection({
           />
         ) : null}
 
-        <ModernSection
-          group="In your account"
-          anchor="mcp-servers"
-          title="MCP servers"
-          hint={`Saved to your ${BRAND.NAME} account. Select any server to manage computers, projects, and credentials.`}
-          actions={(
-            <span className="ade-mcp-head-actions">
-              {registry.servers.length > 0 || registry.found.length > 0 || needle ? (
-                <label className="ade-ix-search">
-                  <MagnifyingGlass size={13} />
-                  <input
-                    type="search"
-                    value={query}
-                    placeholder="Search servers"
-                    aria-label="Search MCP servers"
-                    data-mcp-search=""
-                    onChange={(event) => setQuery(event.target.value)}
-                  />
-                </label>
-              ) : null}
-              <button
-                type="button"
-                className="ade-modern-btn"
-                data-tone="primary"
-                disabled={!ready}
-                onClick={() => setAdding(true)}
-                data-mcp-add=""
-              >
-                <Plus size={12} weight="bold" /> Add
-              </button>
-            </span>
-          )}
+        <section
+          id="mcp-servers"
+          data-settings-anchor="mcp-servers"
+          data-settings-group="In your account"
+          className="ade-ap-section"
         >
+          {registry.servers.length > 0 || registry.found.length > 0 || needle ? (
+            <label className="ade-ix-search">
+              <MagnifyingGlass size={13} />
+              <input
+                type="search"
+                value={query}
+                placeholder="Search servers"
+                aria-label="Search MCP servers"
+                data-mcp-search=""
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </label>
+          ) : null}
           {registry.servers.length > 0 && filteredServers.length === 0 ? (
             <div className="ade-mcp-empty" data-mcp-search-empty="">No server matches &ldquo;{query.trim()}&rdquo;.</div>
           ) : registry.servers.length === 0 ? (
@@ -309,7 +313,7 @@ export function McpServersSection({
             </div>
           )}
           <McpPager total={filteredServers.length} page={serversShown.page} pages={serversShown.pages} onPage={setServerPage} label="Servers in your account" />
-        </ModernSection>
+        </section>
 
         <ModernSection
           group="Found on this computer"
