@@ -861,6 +861,8 @@ export type ExternalChildPendingInputEvent =
       childItemId: string;
       /** The child's turn that asks. `request.turnId` is null: the parent's turns never end this card. */
       childTurnId?: string;
+      /** The child reports to nobody: a Lead shows its card, a scout does not. */
+      fromPeer?: true;
       eventKind: "command" | "tool_call" | "file_change";
       requestKind?: PendingInputKind;
       description: string;
@@ -929,7 +931,10 @@ export type ExternalParentRouter = {
     childProjectRoot: string;
     childItemId: string;
     request: PendingInputRequest;
+    fromPeer?: boolean;
   }>;
+  /** The parents that have such cards open: a chat above one of them may be the Lead that shows them. */
+  externalChildCardParentIds?(): string[];
   /**
    * Notifies a parent scout living in another local scope that a child subagent
    * was spawned for it, so any in-flight `askBot` holds until the child finishes.
