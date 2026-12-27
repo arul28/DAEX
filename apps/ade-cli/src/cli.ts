@@ -14378,6 +14378,10 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
     const explicitChat = readValue(args, ["--chat", "--chat-session", "--chat-session-id"]);
     const command = readValue(args, ["--command", "-c"]);
     const ptyId = readValue(args, ["--pty", "--pty-id"]);
+    // Consume watch options before looking for a positional terminal id.
+    const match = readValue(args, ["--match", "--grep"]);
+    const lifetime = readValue(args, ["--lifetime", "--for"]);
+    const laneId = readValue(args, ["--lane", "--lane-id"]);
     const terminalId = readValue(args, ["--terminal", "--terminal-id"]) ?? firstStandalonePositional(args);
     if (remote != null) {
       if (command?.trim()) {
@@ -14401,11 +14405,11 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
       // From an agent's own shell the agent armed it.
       armedBy: explicitChat ? "user" : "agent",
     };
-    maybePut(input, "match", readValue(args, ["--match", "--grep"]) ?? undefined);
-    maybePut(input, "lifetime", readValue(args, ["--lifetime", "--for"]) ?? undefined);
+    maybePut(input, "match", match ?? undefined);
+    maybePut(input, "lifetime", lifetime ?? undefined);
     maybePut(input, "command", command ?? undefined);
     if (command?.trim()) Object.assign(input, callerProviderHomeEnv(remote != null));
-    maybePut(input, "laneId", readValue(args, ["--lane", "--lane-id"]) ?? undefined);
+    maybePut(input, "laneId", laneId ?? undefined);
     maybePut(input, "ptyId", ptyId ?? undefined);
     maybePut(input, "terminalId", terminalId ?? undefined);
     return {
