@@ -172,11 +172,12 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   `gh:` to local PR row adoption), or (b) the turn answered a strictly `remarks`-only PR
   watch wake (not stopped) while that exact watch in the same repository remains active.
   Later direct parent follow-ups, parent steers (including delivered id-less Codex steers),
-  mixed turns, human messages (including optimistic Codex openings), fired one-shot wakeups
-  or terminal watches, unknown turn-start snapshots, and PR watch stops/transitions
+  mixed turns, human messages (including optimistic Codex openings), terminal watches,
+  unknown turn-start snapshots, and PR watch stops/transitions
   (`exhausted`, `checks_passed`, `checks_failed`, `conflicting`, mixed changes, unknown
   `changeKinds`, `merged`, `closed`, `unreadable`, `no_checks`, `merge_queue_removed`) wake
-  the Lead even if the turn arms a new watch or timer. Explicit `--quiet-report` and
+  the Lead even if the turn arms a new watch or timer. A pure fired one-shot wakeup wakes
+  the Lead unless it arms a new continuation. Explicit `--quiet-report` and
   `--alert-parent` keep their overrides (unrelated queued messages do not clear an active
   alert or quiet mark; a human steer still clears `--quiet-report`). A nested Lead that
   explicitly ends a child-completion-only coordination turn with `daex chat no-reply` (with

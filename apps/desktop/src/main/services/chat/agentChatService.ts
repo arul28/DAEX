@@ -31903,11 +31903,19 @@ export function createAgentChatService(args: {
       reason: RESTART_RESUME_REASON,
     };
     const sessionId = managed.session.id;
+    // A person already stopped or drove this chat in this brain: do not arm
+    // another restart continuation when loading it (e.g. during Stop).
+    if (updateResumeUserCancels.has(sessionId)) {
+      if (restartContinue) releaseRestartHeldStopAtStartup(managed);
+      return;
+    }
     let resumeWillRun = false;
     managed.restartContinueArming = true;
     void (async () => {
       await scheduledWorkReady;
       if (!scheduledWorkScheduler) return;
+      const cancelsBefore = updateResumeUserCancels.get(sessionId) ?? 0;
+      if (cancelsBefore > 0) return;
       const row = sessionService.get(sessionId);
       // Settled chats resume too: settle stops nothing, and the resumed turn
       // takes the chat out of settled.
@@ -31951,6 +31959,11 @@ export function createAgentChatService(args: {
           source: UPDATE_RESUME_SCHEDULED_WORK_SOURCE,
           restartResumeStreak,
         });
+        // A Stop or user message arrived while the row was being written: drop it.
+        if ((updateResumeUserCancels.get(sessionId) ?? 0) !== cancelsBefore) {
+          await scheduledWorkScheduler.cancel(armed.id).catch(() => {});
+          return;
+        }
         // Armed while scheduled work is paused, the row waits for the person.
         resumeWillRun = armed.status !== "paused";
         logger.info("agent_chat.restart_resume_armed", {
@@ -95567,8 +95580,10 @@ export function createAgentChatService(args: {
       // Never throws; the sweep is a local scheduler write.
       if (internalOptions.cancelAutoResume) {
         await autoResume.cancelForSession(args.sessionId, "stopped");
-        // So is a continue a restart armed for a managed child that waits for its start.
-        if (stopped && isManagedSubagent(stopped.session)) await cancelPendingUpdateResume(args.sessionId);
+        // So is a continue a restart armed for a managed child that waits for its start
+        // — even before the chat has been loaded into this process since restart.
+        const stoppedSession = stopped?.session ?? readPersistedState(args.sessionId);
+        if (stoppedSession && isManagedSubagent(stoppedSession)) await cancelPendingUpdateResume(args.sessionId);
         // A chain's armed retry went with the resume: it is not spent.
         chatFallbackChains.forgetFailureRetry(args.sessionId);
       }

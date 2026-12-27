@@ -511,5 +511,42 @@ describe("a restart that cuts off a managed subagent", () => {
       expect(run.wakes(second.events)).toBe(1);
       expect(childTurns(run, second.events)).toBe(0);
     });
+
+    it("stopping an unloaded managed child cancels any pending restart continue and prevents load from arming another", async () => {
+      // Case 1: unloaded detached child where loading during Stop would arm a new continue.
+      const run1 = await cutOff({ children: 1, lead: true });
+      const child1 = run1.children[0]!;
+      await run1.stop(run1.before);
+      run1.host.continues = true;
+      run1.provider.turn = "finish";
+      const second1 = await run1.start(false, false);
+      await second1.service.interrupt({ sessionId: child1 });
+      await settle(240_000);
+      expect(run1.continueRow(child1)).toBeUndefined();
+      expect(childTurns(run1, second1.events)).toBe(0);
+      expect(run1.reports(second1.events)).toEqual(["0:stopped"]);
+
+      // Case 2: unloaded child already has a saved pending update_restart row from an earlier restart.
+      const run2 = await cutOff({ children: 4, lead: true });
+      await run2.stop(run2.before);
+      run2.host.continues = true;
+      const first2 = await run2.start(true, false);
+      await settle(1_000);
+      const waiting = run2.children.find((id) => run2.continueRow(id)?.status === "scheduled")!;
+      expect(waiting).toBeTruthy();
+      await run2.stop(first2);
+      // Second brain: waiting child is unloaded while its saved update_restart row is pending;
+      // Stop cancels that row and prevents load from re-arming, so unpausing never starts a turn.
+      run2.host.paused = true;
+      run2.provider.turn = "finish";
+      const second2 = await run2.start(false, false);
+      await second2.service.interrupt({ sessionId: waiting });
+      run2.host.paused = false;
+      await second2.service.refreshScheduledWork();
+      await settle(240_000);
+      expect(run2.continueRow(waiting)?.status).toBe("cancelled");
+      expect(second2.events.some((e) => e.sessionId === waiting && e.event.type === "status" && e.event.turnStatus === "started")).toBe(false);
+      expect(run2.reports(second2.events)).toContain(`${run2.children.indexOf(waiting)}:stopped`);
+    });
   });
 });
