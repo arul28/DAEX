@@ -9401,6 +9401,46 @@ function AgentChatMessageListMain({
       }
     }
   }
+  // Decided on the unfolded row count or character volume, latched sticky per
+  // mounted session key: a fold closing (or opening) or transient edit must
+  // never flip the list between the plain and virtualized render paths, which
+  // would remount every row and drop its measured height.
+  const reachesVirtualizationThreshold = useMemo(() => {
+    if (presentedRows.length >= VIRTUALIZATION_THRESHOLD) return true;
+    let totalChars = 0;
+    for (let i = 0; i < presentedRows.length; i += 1) {
+      const ev = presentedRows[i].event;
+      if (ev.type === "text" || ev.type === "user_message" || ev.type === "reasoning") {
+        totalChars += ev.text.length;
+      } else if ("entries" in ev && Array.isArray(ev.entries)) {
+        totalChars += ev.entries.length * 160;
+      } else if ("items" in ev && Array.isArray(ev.items)) {
+        totalChars += ev.items.length * 160;
+      }
+      if (totalChars >= VIRTUALIZATION_CHAR_THRESHOLD) return true;
+    }
+    return false;
+  }, [presentedRows]);
+  const stickyVirtualizedRef = useRef<{ key: string | null; virtualized: boolean }>({
+    key: resolvedScrollMemoryKey ?? null,
+    virtualized: false,
+  });
+  const currentVirtualizeKey = resolvedScrollMemoryKey ?? null;
+  // Crossing the character budget remounts the rows even when every key
+  // stays the same. Anchor the old DOM before the new rows measure themselves.
+  const enteringVirtualization = reachesVirtualizationThreshold
+    && !stickyVirtualizedRef.current.virtualized
+    && stickyVirtualizedRef.current.key === currentVirtualizeKey;
+  if (stickyVirtualizedRef.current.key !== currentVirtualizeKey) {
+    stickyVirtualizedRef.current = {
+      key: currentVirtualizeKey,
+      virtualized: reachesVirtualizationThreshold,
+    };
+  } else if (reachesVirtualizationThreshold) {
+    stickyVirtualizedRef.current.virtualized = true;
+  }
+  const shouldVirtualize = stickyVirtualizedRef.current.virtualized;
+
   // Any other change to the drawn rows while the reader is scrolled up (an older
   // page prepended, a trim, a merge, a regroup) keeps the rows on screen where
   // they are. Read here, before the commit replaces the DOM; applied by the
@@ -9411,7 +9451,7 @@ function AgentChatMessageListMain({
   // narrows the column, every unmeasured row above the reader is estimated
   // taller, and the window drawn at the old scrollTop held rows from many turns
   // earlier.
-  if (groupedRowKeysRef.current !== groupedRowKeys || replacedEstimates) {
+  if (groupedRowKeysRef.current !== groupedRowKeys || replacedEstimates || enteringVirtualization) {
     const container = scrollRef.current;
     if (
       container
@@ -9441,18 +9481,21 @@ function AgentChatMessageListMain({
           const previousIndex = previousKeys.indexOf(row.key);
           const nextIndex = previousIndex >= 0 ? groupedRowKeys.indexOf(row.key) : -1;
           if (nextIndex < 0) continue;
-          const previousOffset = computeRowStartOffsets(
+          // Plain rows have never been measured. A reply may have grown far
+          // beyond its first estimate, so mount its row before restoring the
+          // reader's actual position inside it.
+          const modelTop = enteringVirtualization ? row.top : computeRowStartOffsets(
             previousIndex + 1,
             (index) => previousHeightForKey(previousKeys[index]),
             timelineRowGapPx,
-          )[previousIndex]!;
+          )[previousIndex]! - container.scrollTop;
           const nextOffset = computeRowStartOffsets(
             nextIndex + 1,
             (index) => heightForKey(groupedRowKeys[index]),
             timelineRowGapPx,
           )[nextIndex]!;
-          model = { key: row.key, modelTop: previousOffset - container.scrollTop };
-          windowScrollTop = Math.max(0, container.scrollTop + nextOffset - previousOffset);
+          model = { key: row.key, modelTop };
+          windowScrollTop = enteringVirtualization ? nextOffset : Math.max(0, nextOffset - modelTop);
           break;
         }
         pendingListAnchorRef.current = { rows: visible, model, windowScrollTop };
@@ -9950,40 +9993,6 @@ function AgentChatMessageListMain({
     olderHistoryError,
   ]);
 
-  // Decided on the unfolded row count or character volume, latched sticky per
-  // mounted session key: a fold closing (or opening) or transient edit must
-  // never flip the list between the plain and virtualized render paths, which
-  // would remount every row and drop its measured height.
-  const reachesVirtualizationThreshold = useMemo(() => {
-    if (presentedRows.length >= VIRTUALIZATION_THRESHOLD) return true;
-    let totalChars = 0;
-    for (let i = 0; i < presentedRows.length; i += 1) {
-      const ev = presentedRows[i].event;
-      if (ev.type === "text" || ev.type === "user_message" || ev.type === "reasoning") {
-        totalChars += ev.text.length;
-      } else if ("entries" in ev && Array.isArray(ev.entries)) {
-        totalChars += ev.entries.length * 160;
-      } else if ("items" in ev && Array.isArray(ev.items)) {
-        totalChars += ev.items.length * 160;
-      }
-      if (totalChars >= VIRTUALIZATION_CHAR_THRESHOLD) return true;
-    }
-    return false;
-  }, [presentedRows]);
-  const stickyVirtualizedRef = useRef<{ key: string | null; virtualized: boolean }>({
-    key: resolvedScrollMemoryKey ?? null,
-    virtualized: false,
-  });
-  const currentVirtualizeKey = resolvedScrollMemoryKey ?? null;
-  if (stickyVirtualizedRef.current.key !== currentVirtualizeKey) {
-    stickyVirtualizedRef.current = {
-      key: currentVirtualizeKey,
-      virtualized: reachesVirtualizationThreshold,
-    };
-  } else if (reachesVirtualizationThreshold) {
-    stickyVirtualizedRef.current.virtualized = true;
-  }
-  const shouldVirtualize = stickyVirtualizedRef.current.virtualized;
   // A chat opening at its end paints only the rows on screen. The rest of
   // the overscan mounts in the commit after that paint. Rows
   // above the view are parsed, drawn and measured for a scroll that has not
@@ -10712,7 +10721,7 @@ function AgentChatMessageListMain({
     }
     rebaseReaderAnchor(el);
     // `estimateWidthStep`: new estimates move the rows above the reader too.
-  }, [groupedRowKeys, estimateWidthStep, measuredRowStartOffsets, pinScrollToBottomNow, rebaseReaderAnchor, writeListScrollTop]);
+  }, [groupedRowKeys, estimateWidthStep, shouldVirtualize, measuredRowStartOffsets, pinScrollToBottomNow, rebaseReaderAnchor, writeListScrollTop]);
 
   // Apply a pending fold anchor: move scrollTop by exactly how far the anchor
   // row moved, so the fold change reads as happening below/inside the reader's
