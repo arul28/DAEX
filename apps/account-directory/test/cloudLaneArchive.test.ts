@@ -9,7 +9,7 @@ import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackup
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
 import { CloudProviderError, type CloudEvent, type CloudProvider } from "../src/cloud/provider";
 import { deleteComputerAsAsked } from "../src/cloud/routes";
-import type { CloudEnv, ComputerRow } from "../src/cloud/store";
+import { goneFromProviderStatements, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -45,8 +45,13 @@ const rest = async (reportId: string) => {
 };
 const tick = (at = NOW) => runLaneArchives(env, provider, at);
 const kept = async () => (await listLanesWithoutComputer(env, "user-1")).map((lane) => [lane.laneId, lane.archivedAt]);
-const archive = async (laneId: string, archived: boolean) =>
-  (await routeLaneArchive(new Request("https://directory.test/", { method: "POST", body: JSON.stringify({ archived }) }), `/cloud/lanes/archived/${laneId}`, env, provider, "user-1", NOW)).status;
+/** Why the last archive left the computer there. */
+let stays: string | undefined;
+const archive = async (laneId: string, archived: boolean) => {
+  const response = await routeLaneArchive(new Request("https://directory.test/", { method: "POST", body: JSON.stringify({ archived }) }), `/cloud/lanes/archived/${laneId}`, env, provider, "user-1", NOW);
+  stays = ((await response.json()) as { computerStays?: string }).computerStays;
+  return response.status;
+};
 
 beforeEach(() => {
   const d1 = sqliteD1();
@@ -112,6 +117,7 @@ it("archives a sleeping lane at once, and its computer goes only when its last s
     await report(REPORT, null, told);
     await rest(REPORT);
     expect(await archive("lane-1", true), why).toBe(200);
+    expect(stays, why).toMatch(/^(DAEX couldn't save|The last save doesn't|Something else still)/);
     exec("update cloud_lane_archives set next_at = 0");
     await tick();
     expect(deleted, why).toEqual([]);
@@ -119,7 +125,7 @@ it("archives a sleeping lane at once, and its computer goes only when its last s
   await report(NEXT_REPORT, null);
   await rest(NEXT_REPORT);
   expect(await archive("lane-1", true)).toBe(200);
-  expect(deleted).toEqual(["abcde12345"]);
+  expect([deleted, stays]).toEqual([["abcde12345"], undefined]);
   expect((await kept()).map(([laneId, at]) => [laneId, at != null])).toEqual([["lane-1", true]]);
 });
 
@@ -247,10 +253,13 @@ it("deletes a sleeping lane only from the very rest its save was found with", as
   beforeClaim(() => exec("update cloud_computers set backup_rest_at = null"));
   expect((await deleteLane({ status: "sleeping" })).code).toBe("work_not_saved");
   await rest(REPORT);
-  // Its own save is good, but the provider started it since, can't say, or its history doesn't reach back to that rest.
-  for (const read of [async () => [], async () => [{ type: "instance.woke", at: NOW / 1000 + 60 }, { type: "instance.slept", at: NOW / 1000 + 120 }], GONE]) {
+  // Its own save is good, but the provider started it since, can't say, or its history doesn't show that very rest. The
+  // person's app always learns that it isn't sure, also after a look at the saved copy, so they can delete it anyway.
+  const slept = (minutes: number) => ({ type: "instance.slept", at: NOW / 1000 + minutes * 60 });
+  for (const read of [async () => [], async () => [{ type: "instance.woke", at: NOW / 1000 + 60 }, slept(2)], async () => [slept(30)], GONE]) {
     events = read;
     expect((await deleteLane({ status: "sleeping" })).code).toBe("work_not_saved");
+    expect((await deleteLane({ status: "sleeping" }, { onlyIfRestedAt: NOW })).code).toBe("work_not_saved");
   }
   events = async () => [{ type: "instance.woke", at: NOW / 1000 - 600 }, { type: "instance.slept", at: NOW / 1000 + 30 }];
   expect((await deleteLane({ status: "stopping" })).code).toBe("work_not_saved");
@@ -297,16 +306,16 @@ it("finishes a delete whose request was cut off in its save, once and with the s
     const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
     return await deleteComputerAsAsked(env, computer, { ...provider, exec: async (_id: string, command: string) => await save(command) } as unknown as CloudProvider, body, { now: Date.now(), waitUntil: undefined });
   };
-  const cutOff = async () => {
+  const cutOff = async (body: Record<string, unknown> = { keepLane: { branchRef: "fix-login" } }) => {
     await new Promise<void>((saving) => void askedFor(() => {
       saving();
       return new Promise(() => undefined);
-    }, { keepLane: { branchRef: "fix-login" } }));
+    }, body));
   };
-  const later = (ignoredSaved: boolean) => runDeleteAsks(env, { ...provider, exec: async (_id: string, command: string) => {
+  const later = (ignoredSaved: boolean, minutes = 11) => runDeleteAsks(env, { ...provider, exec: async (_id: string, command: string) => {
     if (command.includes("save-for-rest")) await report(REPORT, null, { ignoredSaved });
     return { exitCode: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, backups: { reportId: REPORT } } }), stderr: "" };
-  } } as unknown as CloudProvider, Date.now() + 11 * 60_000);
+  } } as unknown as CloudProvider, Date.now() + minutes * 60_000);
   const left = async () => await env.DB.prepare("select (select count(*) from cloud_delete_asks) as asks, (select count(*) from cloud_computers where idle_deleting_at is not null and deleted_at is null) as claims").first();
 
   await cutOff();
@@ -318,8 +327,14 @@ it("finishes a delete whose request was cut off in its save, once and with the s
 
   // "Without a copy" was for that request only: cut off, it never deletes later. A claim too old to go on from ends the same way.
   const emails: string[] = [];
+  const keys = new Set<string | null>();
+  let mailDown = true;
   vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
-    if (String(url).includes("resend")) emails.push((JSON.parse(String(init?.body)) as { subject: string }).subject);
+    if (String(url).includes("resend")) {
+      keys.add(new Headers(init?.headers).get("idempotency-key"));
+      if (mailDown) return Response.json({ name: "internal_server_error" }, { status: 500 });
+      emails.push((JSON.parse(String(init?.body)) as { subject: string }).subject);
+    }
     return Response.json({ id: "user-1", email_addresses: [{ id: "e", email_address: "person@daex.dev" }], primary_email_address_id: "e" });
   });
   Object.assign(env, { RESEND_API_KEY: "key", CLERK_SECRET_KEY: "key" });
@@ -328,6 +343,11 @@ it("finishes a delete whose request was cut off in its save, once and with the s
     return new Promise(() => undefined);
   } } }, { withoutCopy: true }));
   expect(await later(true)).toBe(0);
+  // The mail service was down: only the email is tried again, the delete never, and it is one and the same email.
+  expect([emails, await left()]).toEqual([[], { asks: 1, claims: 0 }]);
+  mailDown = false;
+  expect(await later(true, 30)).toBe(0);
+  expect([emails.length, keys.size, [...keys][0] != null, await left()]).toEqual([1, 1, true, { asks: 0, claims: 0 }]);
   await cutOff();
   exec("update cloud_computers set idle_deleting_at = 1");
   exec("update cloud_delete_asks set asked_at = 1");
@@ -335,9 +355,25 @@ it("finishes a delete whose request was cut off in its save, once and with the s
   vi.unstubAllGlobals();
   expect([deleted, emails, await left()]).toEqual([[], ["Fix login was not deleted", "Fix login was not deleted"], { asks: 0, claims: 0 }]);
 
+  // A server's or an app's own delete has its own next try: the tick neither does it nor writes about it.
+  await cutOff({ reason: "create_failed" });
+  expect(await left()).toEqual({ asks: 0, claims: 1 });
+  exec("update cloud_computers set idle_deleting_at = null");
+
   await cutOff();
   expect(await later(true)).toBe(1);
   expect([deleted, await kept(), await left()]).toEqual([["abcde12345"], [["lane-1", undefined]], { asks: 0, claims: 0 }]);
+});
+
+it("closes a delete that died after the provider did it with all that was left to do", async () => {
+  await new Promise<void>((deleting) => void deleteLane({ box: { deleteInstance: () => {
+    deleting();
+    return new Promise(() => undefined);
+  } } }));
+  const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
+  await env.DB.batch(goneFromProviderStatements(env, computer, NOW + 60_000));
+  const { json } = (await env.DB.prepare("select mac_delete_after_save_json as json from cloud_computers where deleted_at is not null and mac_delete_after_save_at is not null").first<{ json: string }>())!;
+  expect(JSON.parse(json)).toMatchObject({ reason: "user", after: { personDeletedLane: true, laneId: "lane-1", machineKey: "key-a" } });
 });
 
 it("a delete the provider never answered holds the computer, gone for the person, until the provider confirms", async () => {
@@ -345,6 +381,7 @@ it("a delete the provider never answered holds the computer, gone for the person
   expect((await deleteLane({ box: { deleteInstance: noAnswer, stopInstance: noAnswer } as Partial<CloudProvider> }, {}, [])).code).toBe("deleted");
   const row = async () => (await env.DB.prepare("select idle_deleting_at, mac_delete_after_save_at is not null as owed, deleted_at is not null as gone from cloud_computers").first())!;
   expect(await row()).toEqual({ idle_deleting_at: NOW, owed: 1, gone: 0 });
+  expect(await env.DB.prepare("select 1 from cloud_delete_asks").first(), "nobody hears that it stays").toBeNull();
   await failUnjoinedLaunches(env, { provider: { ...provider, getInstance: async () => { throw new CloudProviderError("not_found", "Gone.", 404); } } as CloudProvider, now: NOW + 60_000 });
   expect(await row()).toMatchObject({ gone: 1 });
 });

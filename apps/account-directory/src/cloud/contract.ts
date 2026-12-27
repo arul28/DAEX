@@ -127,15 +127,16 @@ import type { CloudPlanId } from "./billingPaths";
  * sends it only then, because an older server ignores it.
  * `{ onlyIfRestedAt }` (the `backups.restedAt` a work check read the lane's
  * work from): the same guard for any delete, and the rest must still be that
- * one; else 409 `work_changed` (or the codes above), and nothing is deleted.
+ * one; else 409 `work_changed` (or the codes above), and nothing is deleted. A person's delete (`reason: "user"`) whose
+ * save isn't sure answers `work_not_saved` in place of the two `backup_` codes, so `withoutCopy` is always a way out.
  * Every delete of a computer that DAEX ran on saves its work first, whatever the client sends (a person's lane, for the
  * 30-day undo, `CloudDeletedLane`): 409 `work_not_saved` with the reason when not all of it could be saved, and nothing
  * is deleted. `{ saveFirst: true }`: the client then asks the person itself. `{ withoutCopy: true }`, with or without
  * `keepLane`: the person said to delete it without a new copy. `reason: "moved"` skips the save only when the server
  * sees the computer that took its place, and this one's DAEX is still paused from before the copy; else 409 `work_changed`.
  * An answer of the provider that says nothing (a time-out) is a delete for the client: the server finishes it. An older server ignores `saveFirst` and `withoutCopy` and saves nothing.
- * A client that leaves before the answer cancels nothing: the server finishes the delete within some minutes, or keeps
- * the computer when its work can't be saved. A second delete meanwhile is a 409 `computer_deleting`.
+ * A client that leaves before the answer cancels nothing: the server finishes a person's delete within some minutes, or
+ * keeps the computer when its work can't be saved, and emails that it stays. A second delete meanwhile is a 409 `computer_deleting`.
  * `POST /cloud/instances` with `{ moveFromInstanceId }` gives the new computer
  * that computer's disk (a move). A move never counts against the computer
  * limit (its computer replaces the old one).
@@ -3356,6 +3357,12 @@ export type CloudBackupReportAnswer = { state: CloudBackupReportState };
  * each save, does the same there, and says each is done (`POST { instanceId, laneId, archived }`).
  */
 export type CloudLaneArchiveAsks = { asks: Array<{ laneId: string; archived: boolean }> };
+/**
+ * The answer to an archive or unarchive of a lane with nothing awake (`POST /cloud/lanes/archived/:lane`).
+ * `computerStays`: the lane is archived, and its computer is still there, asleep; why, in one sentence for the person.
+ * Left out when it went, and by an older server.
+ */
+export type CloudLaneArchived = { ok: true; computerStays?: string };
 /** `current`: every lane is clean or has its backup on the server. */
 export type CloudBackupReportState = "current" | "failed";
 export type CloudBackupSaveSummary = {

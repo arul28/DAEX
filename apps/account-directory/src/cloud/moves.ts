@@ -1038,7 +1038,7 @@ async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, sourc
  * provider still names the Scout on it, which would link it again
  * (`botFactsStatement`) once the other one is gone.
  */
-const unlinkBotStatement = (env: CloudEnv, instanceId: string, now: number): D1PreparedStatement =>
+export const unlinkBotStatement = (env: CloudEnv, instanceId: string, now: number): D1PreparedStatement =>
   env.DB.prepare("update cloud_bot_computers set unlinked_at = ? where instance_id = ? and unlinked_at is null").bind(now, instanceId);
 
 /** What clients changed during the move: its chats are the new computer's now. `stays`: the old computer goes on too. */

@@ -6996,7 +6996,8 @@ describe("ADE Cloud without a computer", () => {
 
   it.each([
     { name: "that never joined cancels the launch and deletes its computer", used: false, agent: false, status: 200, launch: "cancelled", alive: 0 },
-    { name: "on a computer the person used cancels the launch and keeps the computer", used: true, agent: false, status: 200, launch: "cancelled", alive: 1 },
+    { name: "on a computer the person used cancels the launch and keeps the computer", used: "use", agent: false, status: 200, launch: "cancelled", alive: 1 },
+    { name: "after a command there, before DAEX joined, keeps the computer", used: "exec", agent: false, status: 200, launch: "cancelled", alive: 1 },
     { name: "whose agent started is refused: the message is on its way", used: false, agent: true, status: 409, launch: "running", alive: 1 },
   ])("a cancel of the message that started a continue launch $name", async ({ used, agent, status, launch, alive }) => {
     harness.env.CLERK_SECRET_KEY = "sk_test";
@@ -7010,8 +7011,8 @@ describe("ADE Cloud without a computer", () => {
     const { wake } = (await sent.json()) as { wake: { launchId: string } };
     const { instance_id: instanceId } = harness.row("select instance_id from cloud_launches where launch_id = ?", wake.launchId) as { instance_id: string };
     if (used) {
-      harness.exec("update cloud_launches set state = 'running' where launch_id = ?", wake.launchId);
-      expect((await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/use`, {})).status).toBe(200);
+      if (used === "use") harness.exec("update cloud_launches set state = 'running' where launch_id = ?", wake.launchId);
+      expect((await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/${used}`, { command: "touch notes" })).status).toBe(200);
     }
     if (agent) {
       harness.exec("update cloud_launches set state = 'running', stages_json = ? where launch_id = ?", JSON.stringify([{ id: "agent", status: "running", detail: null, error: null }]), wake.launchId);

@@ -30,7 +30,7 @@ import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { matchTrustedWebClientOrigin, trustedHttpsOrigin } from "../trustedOrigin";
 import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, startServerLaunch, SWITCH_FREE_MODEL, type LaunchRouteDeps } from "./launches";
-import { noteLaunchComputerUse } from "./launchComputerUse";
+import { COMMAND_NOTED_STATES, noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { botMoveRefusal, handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
@@ -2766,9 +2766,9 @@ async function handOverEditsOfLeftComputer(env: CloudEnv, computer: ComputerRow)
 function refusedDelete({ code, reason, unsaved }: DeleteRefusal, { savedOnly, checked, user, asks }: { savedOnly: boolean; checked: boolean; user: boolean; asks: boolean }): Response {
   if (code === "computer_deleting") return fail(code, "This lane is being deleted.", 409);
   const why = reason === CLOUD_SAVE_FILES_LEFT_SENTENCE ? IGNORED_FILES_LEFT_OUT_MESSAGE : reason;
-  if (!savedOnly) return unsaved ? laneNotSaved(why, asks) : fail(code, reason, 409);
-  // The person's delete of the lane, after a look at the saved copy: the files that copy lacks would go with it.
-  if (code === BACKUP_INCOMPLETE_CODE && user) return laneNotSaved(why, asks);
+  // A person can always say to delete it without a copy, also after a look at the saved one: DAEX may never get surer.
+  if (unsaved && (user || !savedOnly)) return laneNotSaved(why, asks);
+  if (!savedOnly) return fail(code, reason, 409);
   return fail(code === BACKUP_INCOMPLETE_CODE || (code === WORK_CHANGED_CODE && !checked) ? BACKUP_NOT_CURRENT_CODE : code, reason, 409);
 }
 
@@ -2835,6 +2835,9 @@ export async function deleteComputerAsAsked(
     const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, reason === "user", { provider, now, waitUntil });
     if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user");
   };
+  // Only a person's own delete is the minute tick's to finish, and to email about. The others have their own next try
+  // (a server job, an app's clean-up), or leave the computer in the person's list.
+  const persons = origin == null && (reason === "user" || reason === "freed");
   // The person was told what they lose, and said to delete this computer anyway. A move from the saved copy never says it.
   const withoutCopy = (body.withoutCopy === true && (!onlyIfSaved || restedAt != null)) || deletesHeld;
   const gone = await deleteThroughGate(env, provider, computer, { who, reason }, {
@@ -2851,7 +2854,9 @@ export async function deleteComputerAsAsked(
       restedAt,
       // An app's own size change that ended. One that names no such computer is a delete like any other: its work is saved first.
       replaced: reason === "moved" && !onlyIfSaved && await tookItsPlace(env, computer) != null,
-      ...(released ? { stands: released } : { note: { who, withoutCopy, body: { who, reason, keepChats: body.keepChats, keepLane, onlyIfRestedAt: restedAt } } }),
+      ...(released ? { stands: released } : persons || withoutCopy
+        ? { note: { who, withoutCopy, body: persons ? { who, reason, keepChats: body.keepChats, keepLane, onlyIfRestedAt: restedAt, ...(keepLane ? {} : { after }) } : null } }
+        : {}),
     },
     keepLane: keepLane ? { reason: "freed", branch: shortText(keepLane.branchRef, 300), required: true } : null,
     after,
@@ -2896,6 +2901,9 @@ async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow
   const macRefusal = isMacRow(computer) ? macExecRefusal(computer) : null;
   if (macRefusal) return fail("try_again", macRefusal, 409);
   const onlyIfRunning = body.onlyIfRunning === true;
+  // It can write files, on a computer whose DAEX never joined too: its launch may not take it away as unused. What the
+  // apps read from one that joined (`onlyIfRunning`) is no use.
+  if (!onlyIfRunning || computer.machine_key == null) await noteLaunchComputerUse(env, computer.instance_id, now, COMMAND_NOTED_STATES);
   if (onlyIfRunning) {
     // Check live provider status so a box that just slept is never woken by a read-only/cleanup exec.
     let live: { status: string };

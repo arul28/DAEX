@@ -9,6 +9,7 @@
  * (`deleteOwedComputers`) tries every tick until the provider lets it go.
  */
 
+import { forgetAskStatement } from "./deleteAskRows";
 import { passOwedDelete, type DeletePass } from "./deleteGate";
 import { isMacRow, macStoppedForDelete, type MacDeleteAfterSave } from "./macProvider";
 import { isRestingStatus } from "./plans";
@@ -45,6 +46,7 @@ export async function oweDelete(env: CloudEnv, provider: CloudProvider, pass: De
       where instance_id = ? and user_id = ? and deleted_at is null
     `).bind(now, JSON.stringify(owed), computer.instance_id, computer.user_id),
     endLaunchOfComputerStatement(env, computer.instance_id, now),
+    forgetAskStatement(env, computer.instance_id),
   ]);
   logCloud("cloud.delete_owed", { instanceId: computer.instance_id, reason: why.reason, code });
   // One the provider deleted already has nothing to stop: the next tick closes its row.

@@ -24,8 +24,9 @@
 
 import { isCloudBlocked } from "./blocks";
 import { fail, json, readJson, UNREADABLE_REQUEST_MESSAGE } from "./http";
-import { CLOUD_PATHS, type CloudLaneArchiveAsks } from "./contract";
+import { CLOUD_PATHS, type CloudLaneArchiveAsks, type CloudLaneArchived } from "./contract";
 import { NO_LANE_CODE, deleteThroughGate } from "./deleteGate";
+import { lastSave } from "./deleteSave";
 import { cleanupBusy } from "./jobs";
 import { laneArchiveStatement } from "./lanesWithoutComputer";
 import { SAVED_RUNNER_OWNERS_SQL } from "./runnerComputers";
@@ -64,26 +65,32 @@ const FREEABLE = `
     and not exists (select 1 from cloud_wakes w where w.instance_id = c.instance_id)
     and not exists (select 1 from cloud_chat_messages m where m.instance_id = c.instance_id and m.state in ('queued', 'sending', 'waiting_for_sign_in'))`;
 
-/** Frees one archived computer now, or says why it stays (a code for the log). Never wakes it. */
-async function freeArchivedComputer(env: CloudEnv, provider: CloudProvider, instanceId: string): Promise<"freed" | "not_resting" | "busy" | "blocked" | "failed"> {
+const IN_USE_SENTENCE = "Something else still needs its computer, so it stays asleep for now.";
+
+/** Frees one archived computer now, or says why it stays (a code for the log, and a sentence for the person). Never wakes it. */
+async function freeArchivedComputer(env: CloudEnv, provider: CloudProvider, instanceId: string): Promise<{ why: "freed" | "not_resting" | "busy" | "blocked" | "failed"; stays: string | null }> {
+  const stays = (why: "not_resting" | "busy" | "blocked" | "failed", sentence = IN_USE_SENTENCE) => ({ why, stays: sentence });
   const freeable = () => env.DB.prepare(`${FREEABLE} and c.instance_id = ?`).bind(instanceId).first<ComputerRow>();
   const computer = await freeable();
-  if (!computer) return "not_resting";
-  if (await isCloudBlocked(env, computer.user_id)) return "blocked";
-  if (await cleanupBusy(env, instanceId)) return "busy";
+  if (!computer) {
+    const saved = await lastSave(env, instanceId, { chats: true, restingOnly: true });
+    return stays("not_resting", saved.ok ? undefined : saved.reason);
+  }
+  if (await isCloudBlocked(env, computer.user_id)) return stays("blocked");
+  if (await cleanupBusy(env, instanceId)) return stays("busy");
   try {
     const borrowed = await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ?").bind(instanceId).first() != null;
     // `stands`: what else an archive asks (no other lane in use there, no message or wake that waits), read again under the claim.
     // Without a name the lane could not be listed, and would be lost: it needs one.
     const gone = await deleteThroughGate(env, provider, computer, { who: "archive", reason: borrowed ? "chat_archived" : "lane_archived" },
       { ask: { at: Date.now(), waits: true, save: "rest", stands: async () => await freeable() != null }, keepLane: borrowed ? null : { reason: "freed", required: true } });
-    if (!gone.ok) return gone.code === "computer_busy" || gone.code === "computer_deleting" ? "busy" : gone.code === NO_LANE_CODE ? "failed" : "not_resting";
+    if (!gone.ok) return stays(gone.code === "computer_busy" || gone.code === "computer_deleting" ? "busy" : gone.code === NO_LANE_CODE ? "failed" : "not_resting", gone.unsaved ? gone.reason : undefined);
     logCloud("cloud.lane_archive_freed", { userId: computer.user_id, instanceId });
-    return "freed";
+    return { why: "freed", stays: null };
   } catch (error) {
     // A Mac whose drive still saves refuses for now: the next try gets it.
     reportCloudFailure("cloud.lane_archive_free_failed", { instanceId, code: error instanceof CloudProviderError ? error.code : "unknown" });
-    return "failed";
+    return stays("failed");
   }
 }
 
@@ -97,9 +104,9 @@ export async function runLaneArchives(env: CloudEnv, provider: CloudProvider, no
     // Written first, so overlapping ticks try it once.
     const taken = await env.DB.prepare("update cloud_lane_archives set next_at = ? where instance_id = ? and next_at <= ?").bind(now + RETRY_MS, instanceId, now).run();
     if ((taken.meta?.changes ?? 0) !== 1) continue;
-    const outcome = await freeArchivedComputer(env, provider, instanceId);
-    if (outcome === "freed") freed += 1;
-    else logCloud("cloud.lane_archive_waits", { instanceId, why: outcome });
+    const { why } = await freeArchivedComputer(env, provider, instanceId);
+    if (why === "freed") freed += 1;
+    else logCloud("cloud.lane_archive_waits", { instanceId, why });
   }
   return freed;
 }
@@ -168,7 +175,7 @@ export async function routeLaneArchiveAsks(request: Request, env: CloudEnv, user
  * `POST /cloud/lanes/archived/:lane { archived }`: archives or unarchives a
  * lane with nothing awake. The lane is archived at once. Its computer goes now
  * when it rests with everything saved; else it stays asleep with the work, and
- * the minute cron tries again while that save is good. A lane whose computer is
+ * the minute cron tries again while that save is good, and the answer says why (`computerStays`). A lane whose computer is
  * awake is archived there (`lanes.archive`): 409 `computer_awake`.
  */
 export async function routeLaneArchive(request: Request, path: string, env: CloudEnv, provider: CloudProvider | null, userId: string, now: number): Promise<Response> {
@@ -206,6 +213,6 @@ export async function routeLaneArchive(request: Request, path: string, env: Clou
   // For the save it rests with: anyone who uses the computer after this makes another, and then it never goes for this archive.
   await laneArchiveStatement(env, computer, { reportId: computer.backup_report_id ?? "", archivedAt: now, asked: true, nextAt: now + RETRY_MS }).run();
   await alsoBorrowed();
-  if (provider) await freeArchivedComputer(env, provider, computer.instance_id);
-  return json({ ok: true });
+  const stays = provider ? (await freeArchivedComputer(env, provider, computer.instance_id)).stays : IN_USE_SENTENCE;
+  return json({ ok: true, ...(stays ? { computerStays: stays } : {}) } satisfies CloudLaneArchived);
 }

@@ -25,6 +25,8 @@ export const LAUNCH_AGENT_STAGE = "agent";
 
 /** The launch states whose computer's use is noted (`noteLaunchComputerUse`): its brain runs, and a sweep or a Retry could still delete it. */
 const USE_NOTED_STATES = ["joined", "waiting_for_sign_in", "running", "failed"] as const;
+/** A command runs with no brain there: it counts from the start of the launch to after its cancel. */
+export const COMMAND_NOTED_STATES = [...USE_NOTED_STATES, "making", "joining", "needs_approval", "cancelled", "retrying"] as const;
 
 /**
  * The brain's `/use`, or an activity report naming work (a terminal, a chat

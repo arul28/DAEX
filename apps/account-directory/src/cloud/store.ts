@@ -1720,10 +1720,15 @@ export function closedComputerStatements(
     ...handOverEditsStatements(env, computer)]),
     ...markDeletedStatements(env, computer, now),
     // What is left to do once it is gone (`computerDeleteAfter.ts`), in the write that makes it gone: a request cut off
-    // right after it leaves the rest to the sweep. One whose delete was owed has it on its mark already.
+    // right after it leaves the rest to the sweep. One whose delete was owed has it on its mark already. One the
+    // provider lost while a person's delete held it: that delete did it and died, and its ask says what is left.
     ...(args.after ? [env.DB.prepare(`
       update cloud_computers set mac_delete_after_save_at = ?1, mac_delete_after_save_json = ?2 where instance_id = ?3 and deleted_at = ?1 and mac_delete_after_save_at is null
-    `).bind(now, JSON.stringify({ reason: args.reason, after: args.after }), computer.instance_id)] : []),
+    `).bind(now, JSON.stringify({ reason: args.reason, after: args.after }), computer.instance_id)] : args.reason === "gone_from_provider" ? [env.DB.prepare(`
+      update cloud_computers set mac_delete_after_save_at = ?1, mac_delete_after_save_json = a.body_json from cloud_delete_asks a
+      where cloud_computers.instance_id = ?2 and cloud_computers.deleted_at = ?1 and cloud_computers.mac_delete_after_save_at is null
+        and a.instance_id = ?2 and a.asked_at = cloud_computers.idle_deleting_at and json_extract(a.body_json, '$.after') is not null
+    `).bind(now, computer.instance_id)] : []),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
     // or not: it can be sent again now.

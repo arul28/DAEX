@@ -42,7 +42,7 @@ export function fakeNetwork() {
   const MOVE_COUNTS: Record<string, string> = { [MOVE_SERVED_COMMAND]: '{"entries":3,"code":0,"errors":[]}', [MOVE_STILL_HELD_COMMAND]: '{"entries":3,"code":0}', [MOVE_RECEIVED_COMMAND]: "3" };
   type Shell = (id: string, command: string) => { exit_code: number; stdout: string } | null;
   /** `brain`: what the DAEX on a computer does when a test's own shell doesn't say (`buildCloudHarness`). */
-  const hooks: { exec: Shell | null; brain: Shell | null } = { exec: null, brain: null };
+  const hooks: { exec: Shell | null; brain: Shell | null; restedAt: (id: string) => number | null } = { exec: null, brain: null, restedAt: () => null };
 
   const instanceJson = (instance: FakeInstance) => ({ ...instance, resources: instance.resources ?? { cpu: 2, memory: 4, disk: 4 } });
   const reply = (body: unknown, status = 200) => new Response(body === null ? null : JSON.stringify(body), { status });
@@ -106,7 +106,7 @@ export function fakeNetwork() {
       instances.set(made.id, made);
       return reply(instanceJson(made), 201);
     }
-    if (method === "GET" && action === "events") return reply({ events: [{ type: "instance.slept", at: Math.ceil(Date.now() / 60_000) * 60 }] });
+    if (method === "GET" && action === "events") return reply({ events: [{ type: "instance.slept", at: Math.ceil((hooks.restedAt(id) ?? Date.now()) / 60_000) * 60 }] });
     if (!instance) return missing();
     if (method === "GET" && !action) return reply(instanceJson(instance));
     if (method === "DELETE") {
@@ -184,6 +184,8 @@ export function buildCloudHarness(options: {
     savedAll(data, id);
     return { exit_code: 0, stdout: JSON.stringify({ result: { ok: true, backups: { reportId, state: "current" } } }) };
   };
+  // The provider's history shows the sleep that a computer rests from.
+  net.hooks.restedAt = (id) => (data.rows("select backup_rest_at as at from cloud_computers where instance_id = ?", id)[0]?.at as number | null | undefined) ?? null;
   return {
     ...data,
     env,

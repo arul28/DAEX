@@ -23,7 +23,8 @@
  * scout computer is asked about at most every `CHECK_EVERY_MS`
  * (`release_checked_at`), at most `CHECKS_PER_TICK` a tick in one relay call,
  * and at most `RELEASES_PER_TICK` deletes a tick, each asked about once more
- * right before it. A deleted computer is never
+ * right before it. One that never joined and may hold work is no Scout's any
+ * more after one try: the person is told, and deletes it in their list. A deleted computer is never
  * read again, so a repeat does nothing. Logged with the delete reason
  * `bot_deleted`.
  */
@@ -31,7 +32,10 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 import type { RelayEnv } from "./accountVault";
 import type { CloudWaitUntil } from "./analytics";
 import { purgeDeletedComputerSavedData } from "./computerDeleteAfter";
+import { CLOUD_WORK_NOT_SAVED_CODE } from "./contract";
+import { tellItStaysStatement } from "./deleteAskRows";
 import { computersInJobs, unclaimComputerDelete } from "./jobs";
+import { unlinkBotStatement } from "./moves";
 import { isRestingStatus } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import { deleteComputerAsAsked } from "./routes";
@@ -232,6 +236,8 @@ async function release(env: RelayEnv, provider: CloudProvider, candidate: Candid
     }
     const code = await response.json().then((answer) => (answer as { error?: { code?: unknown } }).error?.code).catch(() => null);
     logCloud("cloud.bot_computer_free_waits", { ...meta, code: typeof code === "string" ? code : null });
+    // DAEX can't look at one that never joined, now or later. The person hears it once, and it is theirs to delete.
+    if (claimedUnjoined && code === CLOUD_WORK_NOT_SAVED_CODE) await env.DB.batch([unlinkBotStatement(env, computer.instance_id, now), tellItStaysStatement(env, computer, now)]);
   } catch (error) {
     if (error instanceof ComputerCloseError) deleted = true;
     reportCloudFailure("cloud.bot_computer_free_failed", { ...meta, code: error instanceof CloudProviderError ? error.code : "unknown" });

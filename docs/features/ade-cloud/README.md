@@ -994,15 +994,18 @@ for the current branch tips.
   freeze, never another's. When the provider doesn't answer, the computer may be
   gone: it stays claimed, stopped and free (`owedDeletes.ts`) until the provider
   confirms. `check-repo-invariants.mjs` refuses a delete outside the gate.
-- **A delete ends without its caller.** Cloudflare ends a request's work 30
+- **A person's delete ends without its caller.** Cloudflare ends a request's work 30
   seconds after its caller left, and a save can take minutes. So the claim
   writes down what was asked (`cloud_delete_asks`), and 10 minutes later the
   minute cron takes the claim over and does the same delete through the same
   gate, once, with a new save (`cloud/deleteAsks.ts`). It never uses a "Delete
   without a copy": cut off, that delete ends. A delete that ends with the
-  computer still there gives everything back, and the person gets an email that
-  the lane was not deleted. What runs after a delete (the undo's copies, the
-  saved chats) is written in the batch that closes the row. The same table and
+  computer still there gives everything back, and the person gets one email that
+  the lane was not deleted: its row stays until the mail service took it, five
+  tries at most. A server job's or an app's own delete has no row there. What runs
+  after a delete (the undo's copies, the saved chats) is written in the batch that
+  closes the row, also when the minute cron finds the computer gone because the
+  delete's request died right after the provider did it. The same table and
   tick delete the computer a deleted chat had borrowed, while that chat is still
   deleted; that one is tried again every 15 minutes while it can't be saved.
 - **Restore**: a lane launch applies the newest backup (`applyHandoffGitBundle`)
@@ -1031,7 +1034,7 @@ for the current branch tips.
   deleted Scout's. The server makes the last save itself (the gate above), also
   for an older app. 409 `work_not_saved` or
   `work_changed` deletes nothing; `withoutCopy` ("Delete without a copy") is the
-  person's way past it. Restore makes it a lane without a computer again, until
+  person's way past it, also for a sleeping lane whose save DAEX can't be sure of. Restore makes it a lane without a computer again, until
   the 30 days end. A removal claims its lane first (`removing_at`), so a restore
   and a cleanup never both win, and a delete cleans up only what it kept itself
   (`deleted_at`): a lane restored while its delete still runs keeps its copies.
@@ -1049,7 +1052,7 @@ for the current branch tips.
   `/cloud/lanes/archived/:lane`, with no wake: its computer asks what changed
   when it next wakes, before any message goes on (`cloudLaneArchiveAsks.ts`). If
   a save fails or doesn't fit, the lane is archived and its computer stays
-  asleep with the work.
+  asleep with the work: the answer says why (`computerStays`).
 - Sealed with the account key (encryption at rest, not end to end). Git LFS and
   submodule changes can't travel (that lane fails its backup and the computer is
   kept). A main folder with no commit yet is read against `FIRST_COMMIT`: with no
@@ -2962,7 +2965,8 @@ and cloud automations send it with no computer. Routes:
   computer before it makes a new one. The exception is a computer the person
   used before the chat started (`launchComputerUse.ts`): a terminal or work
   named by its brain (`/use`, the activity report), another chat's copy or ad
-  proof on it, an outside agent's message, or an automation run. The server
+  proof on it, an outside agent's message, an automation run, or a command that an
+  app ran there (`/exec`), also before it joined. The server
   keeps such a computer, and a Retry makes the new one beside it, within the
   computer limit. The launch record's `computerInUse` says so (on the active
   list too). A cancel keeps such a computer as well: the launch ends, and the

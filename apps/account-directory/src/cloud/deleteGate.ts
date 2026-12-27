@@ -42,6 +42,8 @@
  * with the claim (`cloud_delete_asks`). When its request died, the minute tick
  * does it once more if it saves the work first, and else ends it
  * (`deleteAsks.ts`): `answered` counts for the request the person made only.
+ * One the provider did before the request died is closed with what was asked
+ * (`closedComputerStatements`), so its undo is there.
  */
 import { ComputerCloseError, deleteComputer, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow, type DeleteArgs } from "./store";
 import { CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_BACKUP_NOT_SAVED_SENTENCE, type CloudInstance, type CloudLaneWithoutComputer } from "./contract";
@@ -166,13 +168,16 @@ async function readEvents(provider: Pick<CloudProvider, "instanceEvents">, compu
   }
 }
 
+/** So long after its mark a rest's own sleep shows: the save before it, and the minute it is billed on. A later sleep is another one. */
+const REST_SHOWN_WITHIN_MS = 5 * 60_000;
+
 /**
  * Whether the provider's history shows the sleep of the rest at `restedAt` and no start since, by itself or for a request
  * DAEX never saw. Without that sleep the history doesn't reach back to the rest. Its times are on the minute after the change.
  */
 const sleptSince = (events: CloudEvent[], restedAt: number): boolean => {
   const since = events.filter((event) => event.at * 1000 >= restedAt);
-  return since.length > 0 && since.every((event) => event.type === "instance.slept" || event.type === "instance.stopped");
+  return since.some((event) => event.at * 1000 - restedAt < REST_SHOWN_WITHIN_MS) && since.every((event) => event.type === "instance.slept" || event.type === "instance.stopped");
 };
 
 /** Why a computer that couldn't be saved stays. One that never joined the account has nothing on it that could save. */
