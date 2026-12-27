@@ -36,6 +36,8 @@ type LoggerForCliLaunch = {
 export type AgentChatCliLaunchDeps = {
   laneService: LaneServiceForCliLaunch;
   ptyService: PtyServiceForCliLaunch;
+  /** Canonical project root for MCP scoping (falls back to the primary lane's worktree). */
+  projectRoot?: string | null;
   /** False when this runtime has no RPC endpoint that accepts activity reports. */
   sessionActivityReportingEnabled?: boolean;
   logger?: LoggerForCliLaunch | null;
@@ -203,6 +205,8 @@ export async function launchAgentChatCli(
     userMcp: await resolveTrackedCliUserMcp({
       provider,
       cwd: worktreePath,
+      projectRoot: deps.projectRoot,
+      primaryRoot: () => deps.laneService.getPrimaryLane?.()?.worktreePath,
       instance,
       presetEnv: presetPlan?.env ?? null,
     }),

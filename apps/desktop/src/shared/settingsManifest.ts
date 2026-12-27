@@ -213,7 +213,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: "passwords", label: "Passwords & Secrets", description: "Agents use these but never see them. They follow your account.", group: "agents" },
   { id: "browser", label: "Browser", description: `Where links open, and how agents use the ${BRAND.NAME} browser.`, group: "agents" },
 
-  { id: "projects", label: "Your projects", description: "Every project on your account, and its copy on each computer.", group: "projects" },
+  { id: "projects", label: "Your projects", description: "Manage each project’s connections and copies on your computers.", group: "projects" },
   { id: "location", label: "This project", description: "Its name, where it lives, and anything that needs fixing there.", group: "projects", parent: "projects" },
   { id: "lanes-git", label: "Lanes & pull requests", description: "How new lanes start, what goes on a pull request, and your lanes.", group: "projects" },
   { id: "sharing", label: "Sharing", description: "Who can open your lanes, and lanes shared with you.", group: "projects" },
@@ -378,6 +378,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     keywords: ["projects", "repositories", "repos", "copies", "computers", "folders", "where", "disk", "size", "space", "remove", "main copy", "last used", "project list", "remove project"],
     tab: "projects",
     anchor: "projects-list",
+    scope: "account",
+    web: "account",
+    group: "Projects",
+  },
+
+  {
+    id: "projects.connections",
+    label: "Project connections",
+    keywords: ["MCP", "accounts", "exceptions", "access", "project defaults", "only selected", "project connections", "computers", "credentials"],
+    tab: "projects",
+    anchor: "projects-connections",
     scope: "account",
     web: "account",
     group: "Projects",

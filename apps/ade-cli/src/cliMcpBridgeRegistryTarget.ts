@@ -14,9 +14,11 @@ import {
   MCP_SECRET_VAULT_KIND,
   isValidMcpRegistryName,
   mcpRegistryToCallerServers,
-  type McpLaunchScope,
 } from "../../desktop/src/shared/mcpRegistry";
-import { readCachedMcpRegistry } from "../../desktop/src/main/services/mcp/mcpRegistryCache";
+import { ACCOUNT_SETTINGS_OWNER_FILE } from "../../desktop/src/main/services/account/accountSettingsCacheFile";
+import { readScopedMcpRegistry } from "../../desktop/src/main/services/mcp/mcpRegistryScope";
+import { isBotId } from "../../desktop/src/shared/types/bots";
+import { mcpConnectionId } from "../../desktop/src/shared/mcpProjectAccess";
 import { mainCheckoutOf, readGitOriginUrl } from "../../desktop/src/main/services/projects/recentProjectSummary";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
@@ -41,6 +43,9 @@ export type ResolvedMcpBridgeTarget = {
   transport: "http" | "sse";
   url: URL;
   headers: Record<string, string>;
+  /** Do not let a running bridge silently switch to a recreated account. */
+  connectionId?: string;
+  accountUserId?: string | null;
 };
 
 export type McpBridgeTargetResolver = {
@@ -51,11 +56,12 @@ export type McpBridgeTargetResolver = {
   resolve: (forceRefresh?: boolean) => ResolvedMcpBridgeTarget;
 };
 
-function statMtimeMs(filePath: string): number {
+function fileRevision(filePath: string): string {
   try {
-    return fs.statSync(filePath).mtimeMs;
+    const stat = fs.statSync(filePath);
+    return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   } catch {
-    return -1;
+    return "";
   }
 }
 
@@ -104,6 +110,7 @@ export function resolveRegistryBridgeServer(args: {
   projectRoot?: string | null;
   cwd?: string;
   isPersonalChat?: boolean;
+  scoutBotId?: string | null;
   readSecret: (vaultKey: string) => string | null;
   now?: number;
 }): ResolvedMcpBridgeTarget {
@@ -114,10 +121,14 @@ export function resolveRegistryBridgeServer(args: {
   const effectivePersonalChat = args.cwd !== undefined
     ? verifyBridgePersonalChat(args.isPersonalChat === true, args.cwd, args.adeHome)
     : args.isPersonalChat === true;
-  const context = readCachedMcpRegistry(args.adeHome, args.projectRoot?.trim() || null);
-  const cached = context.cached;
-  if (!cached) {
-    throw new Error(`No cached MCP registry found on this machine for "${name}".`);
+  const { cached, launchScope, off, accountUserId } = readScopedMcpRegistry({
+    adeHome: args.adeHome,
+    projectRoot: effectivePersonalChat ? null : args.projectRoot?.trim() || null,
+    scoutBotId: args.scoutBotId,
+    isPersonalChat: effectivePersonalChat,
+  });
+  if (!cached || !off) {
+    throw new BridgePolicyError(`No cached MCP registry found on this machine for "${name}".`);
   }
   const server = cached.servers.find((entry) => entry.name === name);
   if (!server) {
@@ -126,19 +137,7 @@ export function resolveRegistryBridgeServer(args: {
   if (server.transport !== "http" && server.transport !== "sse") {
     throw new BridgePolicyError(`MCP registry server "${name}" is not a remote HTTP/SSE server.`);
   }
-  const scope: McpLaunchScope = {
-    machineKey: context.machineKey ?? null,
-    isCloud: context.isCloud === true,
-    projectKeys: effectivePersonalChat ? [] : (context.projectKeys ?? []),
-    isPersonalChat: effectivePersonalChat,
-  };
-  const resolved = mcpRegistryToCallerServers(
-    [server],
-    cached.off,
-    args.readSecret,
-    args.now ?? Date.now(),
-    scope,
-  );
+  const resolved = mcpRegistryToCallerServers([server], off, args.readSecret, args.now ?? Date.now(), launchScope);
   const withheld = resolved.withheld.find((entry) => entry.server === name);
   if (withheld) {
     throw new BridgePolicyError(
@@ -147,12 +146,16 @@ export function resolveRegistryBridgeServer(args: {
         : `MCP server "${name}" needs sign-in in Settings > Integrations.`,
     );
   }
+  if (resolved.missing.length && !resolved.servers?.[name]) {
+    throw new BridgePolicyError(`Missing credentials for MCP server "${name}". Review its connection in Settings > Integrations.`);
+  }
   const config = resolved.servers?.[name];
   if (!config || config.type === "stdio") {
     throw new BridgePolicyError(`MCP registry server "${name}" is disabled for this computer or project.`);
   }
   const url = parseRemoteMcpBridgeUrl(config.url);
   return {
+    connectionId: mcpConnectionId(server), accountUserId,
     transport: config.type,
     url,
     headers: sanitizeHeaders(config.headers ?? {}),
@@ -164,6 +167,7 @@ export function createRegistryTargetResolver(args: {
   adeHome?: string;
   projectRoot?: string | null;
   isPersonalChat?: boolean;
+  scoutBotId?: string | null;
   cwd?: string;
   logWarning?: (detail: string) => void;
   /** Optional secret reader for tests (when omitted, reads the machine's encrypted local vault). */
@@ -186,7 +190,14 @@ export function createRegistryTargetResolver(args: {
     ? null
     : verifyBridgeProjectRoot(requestedProjectRoot, cwd);
 
+  // In-process requests are bound to a session. Environment hints, which
+  // may come from provider configs, only apply inside the hosted Scout root.
+  const hint = process.env.DAEX_MCP_BRIDGE_SCOUT_BOT_ID?.trim();
+  const botsRoot = path.join(adeHome, "bots", "state");
+  const scoutBotId = args.scoutBotId !== undefined ? args.scoutBotId
+    : isBotId(hint) && (pathsEqual(cwd, botsRoot) || isPathInside(cwd, botsRoot)) ? hint : null;
   const settingsPath = path.join(adeHome, "account-settings.json");
+  const projectsPath = path.join(adeHome, "account-projects.json");
   const vaultPath = path.join(adeHome, "account-vault.json.enc");
 
   const vaultStore = args.readSecret
@@ -195,46 +206,39 @@ export function createRegistryTargetResolver(args: {
   const secretReader = args.readSecret
     ?? ((vaultKey: string) => vaultStore!.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, vaultKey));
 
-  let lastSettingsMtime = statMtimeMs(settingsPath);
-  let lastVaultMtime = statMtimeMs(vaultPath);
-  let cachedTarget = resolveRegistryBridgeServer({
-    serverName: args.serverName,
-    adeHome,
-    projectRoot,
-    isPersonalChat,
-    readSecret: secretReader,
+  const readTarget = () => resolveRegistryBridgeServer({
+    serverName: args.serverName, adeHome, projectRoot, isPersonalChat, scoutBotId, readSecret: secretReader,
   });
+  // The desktop publishes the new owner before the settings or vault files
+  // necessarily change. A running bridge must stop using the old account then.
+  const ownerPath = path.join(adeHome, ACCOUNT_SETTINGS_OWNER_FILE);
+  const settingsRevision = () => [settingsPath, projectsPath, ownerPath].map(fileRevision).join("/");
+  let lastSettings = settingsRevision();
+  let lastVault = fileRevision(vaultPath);
+  let cachedTarget = readTarget();
 
   return {
     remote: true,
     registryBacked: true,
     resolve(forceRefresh = false): ResolvedMcpBridgeTarget {
-      const nextSettingsMtime = statMtimeMs(settingsPath);
-      const nextVaultMtime = statMtimeMs(vaultPath);
-      const filesChanged = nextSettingsMtime !== lastSettingsMtime || nextVaultMtime !== lastVaultMtime;
-      if (!forceRefresh && !filesChanged) {
-        return cachedTarget;
-      }
-      if (vaultStore && (forceRefresh || nextVaultMtime !== lastVaultMtime)) {
-        vaultStore.reloadFromDisk();
-      }
+      const nextSettings = settingsRevision();
+      const nextVault = fileRevision(vaultPath);
+      if (!forceRefresh && nextSettings === lastSettings && nextVault === lastVault) return cachedTarget;
+      if (vaultStore && (forceRefresh || nextVault !== lastVault)) vaultStore.reloadFromDisk();
       try {
-        const next = resolveRegistryBridgeServer({
-          serverName: args.serverName,
-          adeHome,
-          projectRoot,
-          isPersonalChat,
-          readSecret: secretReader,
-        });
-        lastSettingsMtime = nextSettingsMtime;
-        lastVaultMtime = nextVaultMtime;
+        const next = readTarget();
+        if (next.accountUserId !== cachedTarget.accountUserId || next.connectionId !== cachedTarget.connectionId) {
+          throw new BridgePolicyError(`The account for MCP server "${args.serverName}" changed. Refresh this chat.`);
+        }
+        lastSettings = nextSettings;
+        lastVault = nextVault;
         cachedTarget = next;
         return next;
       } catch (error) {
         // Policy refusals (disabled, excluded, deleted, sign-in expired/withheld)
         // must take effect immediately and never fall back to a stale token.
-        if (error instanceof BridgePolicyError) throw error;
-        // Transient mid-write read/parse error on cache files: log and keep the last good target.
+        if (error instanceof BridgePolicyError || nextSettings !== lastSettings) throw error;
+        // A transient error may reuse the last target only while the same account and settings still apply.
         const detail = error instanceof Error ? error.message : String(error);
         args.logWarning?.(`transient registry reload failure for "${args.serverName}": ${detail}`);
         return cachedTarget;

@@ -1,14 +1,10 @@
-/*
- * Settings › Your projects: account projects accordion with flush nested copy
- * rows. Kit tokens only.
- */
-
+/* Project list, access preview and on-demand storage details. */
 .ade-projects-lead { scroll-margin-top: 16px; }
 .ade-projects-lead .ade-lead-text { flex-wrap: wrap; row-gap: 10px; }
 .ade-projects-lead .ade-lead-action,
 .ade-projects-lead .ade-lead-action > .ade-modern-btn { max-width: 100%; min-width: 0; }
 
-.ade-projects-page { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ade-projects-page { container-type: inline-size; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 
 .ade-projects-search { position: relative; display: flex; align-items: center; min-width: 0; }
 .ade-projects-search-icon { position: absolute; left: 10px; color: var(--kit-text-3); pointer-events: none; }
@@ -68,7 +64,87 @@
   white-space: nowrap;
 }
 .ade-projects-caret { flex: none; color: var(--kit-text-3); transition: transform 140ms ease; }
-.ade-projects-row[data-open="true"] .ade-projects-caret { transform: rotate(180deg); }
+.ade-projects-row-head[aria-expanded="true"] .ade-projects-caret,
+.ade-project-mcp-service[open] > summary > svg { transform: rotate(90deg); }
+.ade-projects-row-summary {
+  display: grid;
+  gap: 2px;
+  min-width: 120px;
+  text-align: right;
+  font-size: 12.5px;
+}
+.ade-projects-detail-heading { display: inline-flex; align-items: center; gap: 10px; overflow-wrap: anywhere; }
+.ade-project-mcp-icon {
+  position: relative;
+  overflow: hidden;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  height: 31px;
+  width: 31px;
+  border-radius: 9px;
+  color: var(--color-fg);
+  background-color: color-mix(in srgb, var(--color-fg) 6%, transparent);
+}
+.ade-project-mcp-icon img { border-radius: 5px; }
+.ade-project-mcp-control, .ade-project-mcp-service > summary, .ade-project-mcp-option, .ade-project-mcp-options-head, .ade-project-mcp-actions {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 10px;
+  padding: 12px 14px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.ade-project-mcp-control, .ade-project-mcp-option, .ade-project-mcp-options-head, .ade-project-mcp-actions { flex-wrap: wrap; }
+.ade-project-mcp-control > div, .ade-project-mcp-actions > span { flex: 1 1 220px; min-width: 0; }
+.ade-project-mcp-control > select { min-width: 0; width: auto; max-width: min(100%, 250px); }
+.ade-project-mcp-control strong, .ade-project-mcp-service strong { font-weight: 550; }
+.ade-project-mcp-service > summary { cursor: pointer; list-style: none; }
+.ade-project-mcp-service > summary::-webkit-details-marker { display: none; }
+.ade-project-mcp-service > summary:hover { background: var(--kit-hover); }
+.ade-project-mcp-service > summary:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.ade-project-mcp-service > summary > svg { flex: none; color: var(--kit-text-3); }
+.ade-project-mcp-control + .ade-project-mcp-control, .ade-project-mcp-service + .ade-project-mcp-service, .ade-project-mcp-options {
+  border-top: 1px solid var(--kit-rule);
+}
+.ade-project-mcp-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ade-project-mcp-state { flex: none; color: var(--kit-text-3); font-size: 12px; }
+.ade-project-mcp-state[data-on="true"] { color: var(--kit-text-2); }
+.ade-project-mcp-detail, .ade-project-mcp-note, .ade-project-mcp-control p {
+  display: block;
+  font-size: 12px;
+  color: var(--kit-text-2, var(--color-muted-fg));
+  line-height: 1.45;
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+.ade-project-mcp-note { padding: 4px 0; }
+.ade-project-mcp-options {
+  padding: 6px 14px 10px;
+  background: color-mix(in srgb, var(--color-fg) 2%, transparent);
+}
+.ade-project-mcp-options-head, .ade-project-mcp-option { padding: 7px 0; gap: 6px; }
+.ade-project-mcp-option > label { flex: 1 1 180px; display: flex; align-items: center; gap: 9px; min-width: 0; overflow-wrap: anywhere; }
+.ade-project-mcp-option input { flex: none; margin: 0; accent-color: var(--color-accent); }
+.ade-project-mcp-actions {
+  position: sticky;
+  bottom: 10px;
+  border-radius: var(--radius-lg);
+  background: var(--color-bg);
+  border: 1px solid var(--kit-rule);
+  box-shadow: 0 4px 20px rgb(0 0 0 / 10%);
+  z-index: 1;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 510px) {
+  .ade-projects-row-count { display: none; }
+  .ade-projects-row-summary { min-width: 0; }
+}
+@container (max-width: 350px) {
+  .ade-projects-row-head { gap: 6px; padding-inline: 10px; }
+  .ade-projects-row-head .ade-project-mcp-icon { display: none; }
+}
 
 .ade-projects-copies {
   border-top: 1px solid var(--kit-rule);

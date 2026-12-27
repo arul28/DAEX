@@ -8,6 +8,268 @@ import XCTest
 /// hides a project that a machine still shows.
 final class AccountProjectsJoinTests: XCTestCase {
 
+  #if DEBUG
+  @MainActor
+  func testMcpProjectAccountSurvivesStaleEditsAndRemovalWithoutSubstitution() async throws {
+    let storeProject = project("a", name: "storefront")
+    let other = project("b", name: "marketing")
+    let work = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "sentry", "url": "https://mcp.sentry.dev/mcp", "transport": "http",
+      "connectionId": "id-work", "enabled": true,
+    ]))
+    let personal = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "sentry-personal", "url": "https://mcp.sentry.dev/mcp", "transport": "http",
+      "connectionId": "id-personal", "enabled": true, "headerNames": ["Authorization"],
+      "projects": ["mode": "only", "projects": [storeProject.repoKey]],
+    ]))
+    let client = PreviewMcpRegistryClient(servers: [work], vaultKeys: [])
+    let store = McpRegistryStore(client: client)
+    let before = try await store.projectSettings(for: storeProject)
+    let error = await store.saveServer(
+      personal, secrets: [McpSecretDraft(field: .header, name: "Authorization", value: "personal-example")],
+      editing: nil, replacingIn: storeProject, confirmedAccounts: [work], reviewedProject: before
+    )
+    XCTAssertNil(error)
+    XCTAssertTrue(store.hasSavedAuthHeader(for: personal))
+    let keys = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keys, ["mcp/_id-personal/header/Authorization"])
+    let conflict = await store.saveProjectAccess(.defaultAccess, for: storeProject, original: before)
+    XCTAssertNotNil(conflict)
+
+    let saved = try await store.projectSettings(for: storeProject)
+    XCTAssertTrue(saved.access.allowsConnection(personal, projectKeys: storeProject.mcpScopeKeys))
+    XCTAssertFalse(saved.access.allowsConnection(work, projectKeys: storeProject.mcpScopeKeys))
+    let unaffected = try await store.projectSettings(for: other)
+    XCTAssertTrue(unaffected.access.allowsConnection(work, projectKeys: other.mcpScopeKeys))
+    XCTAssertFalse(unaffected.access.allowsConnection(personal, projectKeys: other.mcpScopeKeys))
+
+    // Another computer removes and recreates the account with its old tool name.
+    var replacement = personal
+    replacement.connectionId = "id-replacement"
+    XCTAssertFalse(store.hasSavedAuthHeader(for: replacement))
+    let current = try await client.readSettings(fence: client.currentAccountFence())
+    try await client.writeSettings(servers: [work, replacement], pin: nil,
+                                   expected: current.comparedRows(), fence: client.currentAccountFence())
+    let after = try await store.projectSettings(for: storeProject)
+    XCTAssertFalse(after.access.allowsConnection(work, projectKeys: storeProject.mcpScopeKeys))
+    XCTAssertFalse(after.access.allowsConnection(replacement, projectKeys: storeProject.mcpScopeKeys))
+
+    // Old editors cannot update the sign-in that took over the same name.
+    var paused = personal
+    paused.enabled = false
+    let stale = await store.saveServer(paused, secrets: [], editing: personal)
+    XCTAssertNotNil(stale)
+    XCTAssertEqual(store.server(named: personal.name), replacement)
+    client.accountFence = "next-account"
+    let switched = await store.removeServer(work)
+    XCTAssertFalse(switched)
+    let unchanged = try await client.readSettings(fence: client.currentAccountFence())
+    XCTAssertEqual(unchanged.servers, [work, replacement])
+    XCTAssertEqual(unchanged.project(storeProject).access, after.access)
+  }
+  @MainActor
+  func testMcpDestinationChangeRetriesOnlyTheOldAccountsSignInCleanup() async throws {
+    let original = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "errors", "url": "https://old.example/mcp", "transport": "http",
+      "connectionId": "original", "enabled": true,
+    ]))
+    let token = McpRegistryServerItem.oauthTokenKey(server: original.vaultSlot)
+    let marker = McpRegistryServerItem.oauthRequiredKey(server: original.vaultSlot)
+    let unrelated = McpRegistryServerItem.oauthTokenKey(server: "another")
+    let client = PreviewMcpRegistryClient(servers: [original], vaultKeys: [token, marker, unrelated])
+    let store = McpRegistryStore(client: client)
+    var moved = original
+    moved.url = "https://new.example/mcp"
+    client.failNextVaultDelete = true
+    let error = await store.saveServer(moved, secrets: [], editing: original)
+    XCTAssertNil(error)
+    XCTAssertEqual(store.retryCredentialsFor?.url, moved.url)
+    await store.retryCredentialUpdate()
+    let keys = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keys, [unrelated])
+    XCTAssertNil(store.retryCredentialsFor)
+  }
+
+  @MainActor
+  func testMcpDestinationAndSecretEditStagesNewSlotAndPreservesProjectAssociation() async throws {
+    let storeProject = project("a", name: "storefront")
+    let legacy = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "errors", "url": "https://old.example/mcp", "transport": "http",
+      "headerNames": ["Authorization", "X-Team"], "enabled": true,
+      "where": ["mode": "only", "machines": ["mac_studio", "macbook_pro"]],
+    ]))
+    let oldAuthKey = McpRegistryServerItem.vaultSecretKey(server: legacy.vaultSlot, field: .header, name: "Authorization")
+    let oldTeamKey = McpRegistryServerItem.vaultSecretKey(server: legacy.vaultSlot, field: .header, name: "X-Team")
+    let oldOAuthKey = McpRegistryServerItem.oauthTokenKey(server: legacy.vaultSlot)
+    let accessRow = try XCTUnwrap(storeProject.mcpAccessRow)
+    let client = PreviewMcpRegistryClient(
+      servers: [legacy],
+      vaultKeys: [oldOAuthKey],
+      projectAccess: [accessRow: McpProjectAccess(mode: .only, selections: [legacy.serviceKey: [legacy.projectSelectionId]])],
+      vaultValues: [oldAuthKey: "old-auth", oldTeamKey: "old-team"]
+    )
+    let store = McpRegistryStore(client: client)
+
+    // Mixing saved + new fields on a destination change is rejected without touching the vault.
+    var moved = legacy
+    moved.url = "https://new.example/mcp"
+    moved.whereScope = IntegrationWhereScope(whereMode: .only, machines: ["macbook_pro", "windows_pc"])
+    let mixedErr = await store.saveServer(
+      moved,
+      secrets: [McpSecretDraft(field: .header, name: "Authorization", value: "new-auth")],
+      editing: legacy
+    )
+    XCTAssertNotNil(mixedErr)
+    XCTAssertEqual(client.storedVaultValues, [oldAuthKey: "old-auth", oldTeamKey: "old-team"])
+
+    // A refused commit narrows the old slot to the intersection, cleans only the new slot, and leaves old values intact.
+    client.changeRevisionBeforeWrite = true
+    let refusedErr = await store.saveServer(
+      moved,
+      secrets: [
+        McpSecretDraft(field: .header, name: "Authorization", value: "new-auth"),
+        McpSecretDraft(field: .header, name: "X-Team", value: "new-team"),
+      ],
+      editing: legacy
+    )
+    XCTAssertNotNil(refusedErr)
+    let keysAfterRefusal = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keysAfterRefusal, [oldAuthKey, oldTeamKey, oldOAuthKey])
+    XCTAssertEqual(client.storedVaultValues, [oldAuthKey: "old-auth", oldTeamKey: "old-team"])
+    XCTAssertEqual(client.storedVaultWhere[oldAuthKey], IntegrationWhereScope(whereMode: .only, machines: ["macbook_pro"]))
+
+    // Accepted edit stages under a fresh UUID slot, preserves legacy projectAccountId, cleans old slot & widens new without deleting new OAuth.
+    client.failNextVaultDelete = true
+    let acceptedErr = await store.saveServer(
+      moved,
+      secrets: [
+        McpSecretDraft(field: .header, name: "Authorization", value: "new-auth"),
+        McpSecretDraft(field: .header, name: "X-Team", value: "new-team"),
+      ],
+      editing: legacy
+    )
+    XCTAssertNil(acceptedErr)
+    let updated = try XCTUnwrap(store.server(named: legacy.name))
+    XCTAssertNotNil(updated.connectionId)
+    XCTAssertNotEqual(updated.vaultSlot, legacy.vaultSlot)
+    XCTAssertEqual(updated.projectAccountId, "legacy:errors")
+    XCTAssertEqual(updated.projectSelectionId, "legacy:errors")
+    XCTAssertEqual(McpRegistryServerItem(json: updated.json), updated)
+    var spoofedJson = updated.json
+    spoofedJson["projectAccountId"] = "legacy:other"
+    XCTAssertNil(McpRegistryServerItem(json: spoofedJson)?.projectAccountId)
+
+    let snapshot = try await store.projectSettings(for: storeProject)
+    XCTAssertTrue(snapshot.access.allowsConnection(updated, projectKeys: storeProject.mcpScopeKeys))
+
+    let newAuthKey = McpRegistryServerItem.vaultSecretKey(server: updated.vaultSlot, field: .header, name: "Authorization")
+    let newTeamKey = McpRegistryServerItem.vaultSecretKey(server: updated.vaultSlot, field: .header, name: "X-Team")
+    let newOAuthKey = McpRegistryServerItem.oauthTokenKey(server: updated.vaultSlot)
+    XCTAssertEqual(client.storedVaultWhere[newAuthKey], IntegrationWhereScope(whereMode: .only, machines: ["macbook_pro"]))
+
+    // Desktop signs into the new slot before retry; retry cleans old slot and preserves + widens new OAuth.
+    client.seedVaultKey(newOAuthKey, value: "new-oauth")
+    await store.retryCredentialUpdate()
+    XCTAssertNil(store.retryCredentialsFor)
+    let finalKeys = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(finalKeys, [newAuthKey, newTeamKey, newOAuthKey])
+    XCTAssertEqual(client.storedVaultValues[newAuthKey], "new-auth")
+    XCTAssertEqual(client.storedVaultValues[newTeamKey], "new-team")
+    XCTAssertEqual(client.storedVaultWhere[newAuthKey], moved.whereScope)
+    XCTAssertEqual(client.storedVaultWhere[newOAuthKey], moved.whereScope)
+
+    // Stale edit with pre-rotation snapshot is rejected; new/duplicate server strips projectAccountId.
+    var staleDraft = legacy
+    staleDraft.enabled = false
+    let staleError = await store.saveServer(staleDraft, secrets: [], editing: legacy)
+    XCTAssertNotNil(staleError)
+
+    var duplicate = updated
+    duplicate.name = "errors-copy"
+    duplicate.label = "Copy"
+    duplicate.connectionId = nil
+    let dupErr = await store.saveServer(duplicate, secrets: [], editing: nil, confirmedAccounts: [updated])
+    XCTAssertNil(dupErr)
+    let createdDup = try XCTUnwrap(store.server(named: "errors-copy"))
+    XCTAssertNil(createdDup.projectAccountId)
+    XCTAssertFalse(snapshot.access.allowsConnection(createdDup, projectKeys: storeProject.mcpScopeKeys))
+  }
+
+  @MainActor
+  func testMcpEditSameDestRefusalServiceKeySwitchAndTransportReconciliation() async throws {
+    let custom = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "custom", "url": "https://custom.example/mcp", "transport": "http",
+      "connectionId": "cid-1", "headerNames": ["Authorization"], "enabled": true,
+    ]))
+    let oldAuthKey = McpRegistryServerItem.vaultSecretKey(server: custom.vaultSlot, field: .header, name: "Authorization")
+    let client = PreviewMcpRegistryClient(servers: [custom], vaultKeys: [], vaultValues: [oldAuthKey: "orig-secret"])
+    let store = McpRegistryStore(client: client)
+
+    // Same-destination replacement must never overwrite the existing slot before commit succeeds.
+    client.changeRevisionBeforeWrite = true
+    let refusedReplace = await store.saveServer(
+      custom,
+      secrets: [McpSecretDraft(field: .header, name: "Authorization", value: "replaced-secret")],
+      editing: custom
+    )
+    XCTAssertNotNil(refusedReplace)
+    XCTAssertEqual(client.storedVaultValues[oldAuthKey], "orig-secret")
+
+    // In-place destination change that alters serviceKey (custom -> Sentry vendor) is rejected.
+    var switchedService = custom
+    switchedService.url = "https://mcp.sentry.dev/mcp"
+    let serviceErr = await store.saveServer(switchedService, secrets: [], editing: custom)
+    XCTAssertNotNil(serviceErr)
+    XCTAssertEqual(store.server(named: custom.name)?.url, custom.url)
+
+    // A pinned catalogue label must not hide a change to a different service.
+    var sentry = switchedService
+    sentry.catalogueId = "sentry"
+    let vendor = McpRegistryStore(client: PreviewMcpRegistryClient(servers: [sentry], vaultKeys: []))
+    var notion = sentry
+    notion.url = "https://mcp.notion.com/mcp"
+    let wrongVendor = await vendor.saveServer(notion, secrets: [], editing: sentry)
+    XCTAssertNotNil(wrongVendor)
+    XCTAssertEqual(vendor.server(named: sentry.name), sentry)
+
+    // Transport failure before commit cleans only the newly staged slot and keeps old slot intact.
+    var asStdio = custom
+    asStdio.transport = .stdio
+    asStdio.url = nil
+    asStdio.command = "npx"
+    asStdio.args = ["-y", "@example/custom-mcp"]
+    asStdio.headerNames = []
+    asStdio.envNames = ["API_KEY"]
+    client.nextWriteError = .transport
+    let lostBeforeCommit = await store.saveServer(
+      asStdio,
+      secrets: [McpSecretDraft(field: .env, name: "API_KEY", value: "stdio-secret")],
+      editing: custom
+    )
+    XCTAssertNotNil(lostBeforeCommit)
+    let keysAfterLoss = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keysAfterLoss, [oldAuthKey])
+    XCTAssertEqual(client.storedVaultValues[oldAuthKey], "orig-secret")
+
+    // Transport failure after commit reconciles via re-read, keeps new slot, and cleans up old slot.
+    client.dropNextWriteResponse = true
+    let reconciled = await store.saveServer(
+      asStdio,
+      secrets: [McpSecretDraft(field: .env, name: "API_KEY", value: "stdio-secret")],
+      editing: custom
+    )
+    XCTAssertNil(reconciled)
+    let saved = try XCTUnwrap(store.server(named: custom.name))
+    XCTAssertEqual(saved.transport, .stdio)
+    XCTAssertEqual(saved.projectAccountId, "cid-1")
+    XCTAssertNotEqual(saved.connectionId, "cid-1")
+    let newEnvKey = McpRegistryServerItem.vaultSecretKey(server: saved.vaultSlot, field: .env, name: "API_KEY")
+    let keysAfterReconcile = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keysAfterReconcile, [newEnvKey])
+    XCTAssertEqual(client.storedVaultValues[newEnvKey], "stdio-secret")
+  }
+  #endif
+
   // MARK: - List answers
 
   func testListAnswersReplaceOnResetAndMergeDeltas() {

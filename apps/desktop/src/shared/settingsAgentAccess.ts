@@ -102,6 +102,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "chat.jev-zen-credit",
   ],
   "agent-reach": [
+    "projects.connections",
     "ade-mcp.server",
     "ade-mcp.connect",
     "ade-mcp.computers",
