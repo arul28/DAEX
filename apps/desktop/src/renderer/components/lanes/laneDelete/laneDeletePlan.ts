@@ -95,13 +95,9 @@ const UNKNOWN_WORK: Omit<LaneDeleteWork, "readAt"> = {
   running: 0,
 };
 
-type LocalDeleteRisk = Awaited<ReturnType<typeof window.ade.lanes.getDeleteRisk>> & {
-  canBindBranch?: boolean;
-};
-
 async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding | null): Promise<Omit<LaneDeleteWork, "readAt">> {
   if (!pin) return { ...UNKNOWN_WORK, message: "Its computer isn't connected." };
-  const risk: LocalDeleteRisk = await window.ade.lanes.getDeleteRisk({ laneId: target.laneId }, pin);
+  const risk = await window.ade.lanes.getDeleteRisk({ laneId: target.laneId }, pin);
   const ahead = risk.unpushedCommitCount || (risk.hasUnpushedCommits ? 1 : 0);
   return {
     lines: risk.dirty || ahead ? [{

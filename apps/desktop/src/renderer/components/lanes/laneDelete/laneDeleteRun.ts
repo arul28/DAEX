@@ -102,7 +102,7 @@ function whatStayed(result: DeleteLaneResult, branch: string): string[] {
 async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: OpenProjectBinding | null): Promise<LaneDeleteOutcome> {
   const { target, choices } = pick;
   if (!pin) return { pick, deleted: false, stays: ["Its computer isn't connected."] };
-  const canBind = "canBindBranch" in pick.work && pick.work.canBindBranch === true;
+  const canBind = pick.work.canBindBranch === true;
   if ((choices.keepChats && pick.work.canKeepChats !== true) || (choices.githubBranch && (!canBind || !target.branchRef))) {
     return { pick, deleted: false, stays: ["This computer couldn't confirm those choices. Open Delete again."] };
   }
