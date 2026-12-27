@@ -861,8 +861,19 @@ function allRows<T>(db: DatabaseSyncType, sql: string, params: Array<SqlValue | 
   }
 }
 
+const HAS_TABLE_SQL = "select 1 as present from sqlite_master where type = 'table' and name = ? limit 1";
+const SQLITE_SCHEMA = 17;
+
 function rawHasTable(db: DatabaseSyncType, tableName: string): boolean {
-  return Boolean(getRow(db, "select 1 as present from sqlite_master where type = 'table' and name = ? limit 1", [tableName]));
+  try {
+    return Boolean(getRow(db, HAS_TABLE_SQL, [tableName]));
+  } catch (error) {
+    // A peer's DDL can outlast SQLite's automatic recompile during open.
+    // Reprepare only this catalog read once. A failed probe must still throw.
+    if ((error as { errcode?: unknown })?.errcode !== SQLITE_SCHEMA) throw error;
+    statementCaches.get(db)?.delete(HAS_TABLE_SQL);
+    return Boolean(getRow(db, HAS_TABLE_SQL, [tableName]));
+  }
 }
 
 // One cached statement for every table, instead of a `pragma table_info('<table>')`
