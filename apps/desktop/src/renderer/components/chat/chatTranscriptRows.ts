@@ -3895,7 +3895,7 @@ export function appendCollapsedChatTranscriptEvent(
       && steerId
       && existingIndex == null
       && isQueuedSteer(event)
-      && (event.deliveryState === "unprocessed" || event.deliveryState === "processed")
+      && (event.deliveryState === "unprocessed" || event.deliveryState === "unconfirmed" || event.deliveryState === "processed")
     ) {
       return;
     }

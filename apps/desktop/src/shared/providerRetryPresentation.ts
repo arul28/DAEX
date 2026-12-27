@@ -108,6 +108,7 @@ export function isSameTurnProviderRetrySteer(event: AgentChatEvent): boolean {
     case "inline":
     case "accepted":
     case "processed":
+    case "unconfirmed":
     case "unprocessed":
       return true;
     case "delivered":

@@ -4411,6 +4411,8 @@ type CodexRuntime = {
   stallReconcileInFlight: Set<string>;
   mcpStartupNoticeKeys: Set<string>;
   acceptedSteersByTurnId: Map<string, Map<string, AcceptedCodexSteer>>;
+  /** A started/completed pair can acknowledge at most one steer. */
+  matchedUserItems: Set<string>;
   /**
    * The message that opened the current turn, until Codex shows it read it
    * (any item of the turn: its `userMessage` item comes first). A Stop that
@@ -4500,6 +4502,7 @@ type AcceptedCodexSteer = {
   metadata?: AgentChatEventMetadata | null | undefined;
   turnId: string;
   acceptedAt: string;
+  ended?: "unprocessed" | "unconfirmed";
 };
 
 type CodexOpeningPrompt = Pick<
@@ -33852,6 +33855,8 @@ export function createAgentChatService(args: {
   };
 
   type CommitChatEventOptions = {
+    /** A receipt for an ended turn must not wake a new turn or clear its note. */
+    historicalReceipt?: boolean;
     liveEvent?: AgentChatEvent;
     optimisticTurnStart?: boolean;
     /** A `done` that is already in the transcript: only its side effects are due (`endTurnWithoutDrive`). */
@@ -34038,7 +34043,7 @@ export function createAgentChatService(args: {
       managed.leadWakeTurn = newLeadWakeTurn();
     }
     const leadWake = managed.leadWakeTurn;
-    if (leadWake) decoratedEvent = stepLeadWakeTurn(leadWake, decoratedEvent, managed.session.provider);
+    if (leadWake && !options.historicalReceipt) decoratedEvent = stepLeadWakeTurn(leadWake, decoratedEvent, managed.session.provider);
     // A child's raw report in a Lead's thread is crew traffic: clients keep it
     // in the Managing pane and out of the conversation.
     if (
@@ -34107,7 +34112,7 @@ export function createAgentChatService(args: {
         };
       }
     }
-    if (managed.session.identityKey === "cto") {
+    if (!options.historicalReceipt && managed.session.identityKey === "cto") {
       managed.ctoTurn ??= newCtoQuietTurnState();
       const wasSilentWake = Boolean(managed.ctoTurn.silentWake);
       // A wake's own turn can report `started` before `startCtoQuietTurn` runs
@@ -34194,12 +34199,13 @@ export function createAgentChatService(args: {
     }
     if (
       decoratedEvent.type === "user_message"
+      && !options.historicalReceipt
       && decoratedEvent.deliveryState !== "queued"
       && isPersonTypedMessage(decoratedEvent.metadata)
     ) {
       noteRealHumanMessage(managed.session.id);
     }
-    if (decoratedEvent.type === "user_message" && isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
+    if (!options.historicalReceipt && decoratedEvent.type === "user_message" && isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
       if (managed.ctoReactionActionPending) {
         clearTimeout(managed.ctoReactionActionPending.timer);
         managed.ctoReactionActionPending = null;
@@ -34219,7 +34225,7 @@ export function createAgentChatService(args: {
         }
         : undefined);
     }
-    if (decoratedEvent.type === "user_message") {
+    if (!options.historicalReceipt && decoratedEvent.type === "user_message") {
       // The turn's `trigger`: a person's message (a steer too: the person now
       // waits on the turn), or one DAEX sent (a restart resume, a wake).
       managed.turnTrigger = turnTriggerOf(decoratedEvent.metadata, isPersonAuthoredUserMessage(decoratedEvent.metadata));
@@ -34350,7 +34356,7 @@ export function createAgentChatService(args: {
       }
     }
     // A steer that went nowhere is not activity: the chat did nothing new.
-    if (!(liveEvent.type === "user_message" && isDroppedSteerDeliveryState(liveEvent.deliveryState))) {
+    if (!options.historicalReceipt && !(liveEvent.type === "user_message" && isDroppedSteerDeliveryState(liveEvent.deliveryState))) {
       const activityIso = nowIso();
       // A rename or a notice from DAEX is not work: an imported chat keeps its
       // own date until someone writes in it.
@@ -34369,7 +34375,7 @@ export function createAgentChatService(args: {
     }
     trackSubagentEvent(managed, liveEvent);
     if (liveEvent.type === "subagent_result") settleEndedSubagentCardsSoon(managed);
-    appendRecentConversationEntry(managed, liveEvent);
+    if (!options.historicalReceipt) appendRecentConversationEntry(managed, liveEvent);
 
     // The row's preview is the reply's own words. A tool's output (a command's
     // JSON, live pass 17: a lone `}`) is never one.
@@ -34450,7 +34456,7 @@ export function createAgentChatService(args: {
     const savedNow = progressSaves.beforeCommit(managed, storedEvent, managed.eventSequence);
     const timestamp = nowIso();
     const sequence = ++managed.eventSequence;
-    if (storedEvent.type === "user_message") {
+    if (!options.historicalReceipt && storedEvent.type === "user_message") {
       managed.lastUserMessageSequence = sequence;
       if (isPersonAuthoredUserMessage(storedEvent.metadata)) managed.lastPersonMessageSequence = sequence;
       // Only the person's own words answer their device card: not a guest's, an
@@ -35638,7 +35644,7 @@ export function createAgentChatService(args: {
       }
       turnEnds.beginDone(managed.session.id, event.turnId);
     }
-    if (event.type === "user_message") {
+    if (event.type === "user_message" && !options.historicalReceipt) {
       delete managed.quietReport;
       delete managed.alertParent;
     }
@@ -35733,6 +35739,13 @@ export function createAgentChatService(args: {
       && (event.deliveryState === "failed" || event.deliveryState === "unprocessed")
     ) {
       clientSends.noteSteerFailed(managed.session.id, event.steerId);
+    }
+    // A receipt can be the first row if the RPC lost the race to turn end.
+    // Keep its client id and delivery ledger, but do not start work, clear
+    // attention or change the status of a newer turn.
+    if (options.historicalReceipt) {
+      commitChatEvent(managed, event, options);
+      return;
     }
     // A reaction and a file rewind name the message by id; a Codex send writes
     // the person's message before its turn has one, and Droid, OpenCode and
@@ -41061,7 +41074,7 @@ export function createAgentChatService(args: {
       settleOpenCards(managed, { reason: "teardown", runtime, codexPlanApprovals: "preserve-cards" });
       runtime.codexAgentIndexByTurn.clear();
       if (shouldMarkInterrupted && options?.deadCodexRuntime) {
-        markAcceptedCodexSteersUnprocessed(managed, runtime, interruptedTurnId);
+        if (interruptedTurnId) finishCodexSteers(managed, runtime, interruptedTurnId, false, false);
         // An older turn the dead process never finished still ends here: its
         // exit event, if it comes, is suppressed. ADE did not stop it while
         // closing, so no "closing" notice.
@@ -41086,7 +41099,7 @@ export function createAgentChatService(args: {
           persistChatState(managed);
         }
       } else if (shouldMarkInterrupted) {
-        markAcceptedCodexSteersUnprocessed(managed, runtime, interruptedTurnId);
+        if (interruptedTurnId) finishCodexSteers(managed, runtime, interruptedTurnId, false, false);
         emitChatEvent(managed, {
           type: "system_notice",
           noticeKind: "info",
@@ -55735,7 +55748,7 @@ export function createAgentChatService(args: {
     clearCodexNoFirstEventWatchdog(managed);
     // Output of the turn goes out before its per-command state clears.
     flushBufferedCommandOutput(managed);
-    markAcceptedCodexSteersUnprocessed(managed, runtime, interruptedTurnId);
+    finishCodexSteers(managed, runtime, interruptedTurnId, false);
     // Codex never answered the Stop, so whether it read the message is unknown.
     runtime.openingPrompt = null;
     rememberInterruptedCodexTurn(runtime, interruptedTurnId);
@@ -57762,9 +57775,9 @@ export function createAgentChatService(args: {
   const emitAcceptedCodexSteerState = (
     managed: ManagedChatSession,
     steer: AcceptedCodexSteer,
-    deliveryState: "accepted" | "processed" | "unprocessed",
+    deliveryState: "accepted" | "processed" | "unprocessed" | "unconfirmed",
   ): void => {
-    emitChatEvent(managed, {
+    const event: AgentChatEvent = {
       type: "user_message",
       text: steer.text,
       ...(steer.displayText !== steer.text ? { displayText: steer.displayText } : {}),
@@ -57773,44 +57786,85 @@ export function createAgentChatService(args: {
       ...(steer.metadata ? { metadata: steer.metadata } : {}),
       steerId: steer.steerId,
       deliveryState,
-      processed: deliveryState === "processed",
+      ...(deliveryState === "unconfirmed" ? {} : { processed: deliveryState === "processed" }),
       turnId: steer.turnId,
-    });
+    };
+    emitChatEvent(managed, event, { historicalReceipt: steer.ended != null });
+  };
+
+  // Register before the RPC. Codex may emit the item, or even finish the
+  // turn, before replying. Both direct and compaction-held steers use the
+  // same identity and the full text input (including attachment labels).
+  const sendCodexSteer = async (
+    managed: ManagedChatSession, runtime: CodexRuntime, threadId: string, turnId: string,
+    input: unknown[], row: Omit<AcceptedCodexSteer, "turnId" | "acceptedAt">,
+  ): Promise<void> => {
+    const { steerId } = row;
+    const accepted = runtime.acceptedSteersByTurnId.get(turnId) ?? new Map<string, AcceptedCodexSteer>();
+    const steer: AcceptedCodexSteer = {
+      ...row, turnId, acceptedAt: "", providerText: codexUserMessageItemText({ content: input }) || row.providerText,
+    };
+    accepted.set(steerId, steer);
+    runtime.acceptedSteersByTurnId.set(turnId, accepted);
+    evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
+    try {
+      await runtime.request("turn/steer", { threadId, expectedTurnId: turnId, input, clientUserMessageId: steerId });
+    } catch (error) {
+      if (!accepted.has(steerId)) return; // The item already proved delivery.
+      if (!isCodexRequestTimeout(error) && !isCodexRequestTimeoutError(error)
+        && !getErrorMessage(error).includes("Pending request: turn/steer.")) {
+        accepted.delete(steerId);
+        if (!accepted.size) runtime.acceptedSteersByTurnId.delete(turnId);
+        throw error;
+      }
+      // No RPC answer is not a refusal. Requeuing here risks a second run.
+      steer.ended = "unconfirmed";
+    }
+    if (!accepted.has(steerId)) return;
+    steer.acceptedAt = nowIso();
+    if (!steer.ended && isTerminalCodexTurn(runtime, turnId, managed)) steer.ended = "unconfirmed";
+    emitAcceptedCodexSteerState(managed, steer, steer.ended ?? "accepted");
   };
 
   const markAcceptedCodexSteerProcessed = (
     managed: ManagedChatSession,
     runtime: CodexRuntime,
     turnId: string | null | undefined,
-    providerText: string,
+    item: Record<string, unknown>,
+    fromHistory = false,
   ): boolean => {
     const normalizedTurnId = turnId?.trim();
     if (!normalizedTurnId) return false;
+    const itemKey = item.id != null ? normalizedTurnId + ":" + String(item.id) : null;
+    if (itemKey && runtime.matchedUserItems.has(itemKey)) return true;
     const accepted = runtime.acceptedSteersByTurnId.get(normalizedTurnId);
     if (!accepted?.size) return false;
-    const normalizedProviderText = providerText.trim();
-    if (!normalizedProviderText) return false;
-    const candidates = Array.from(accepted.values());
-    const sentText = (candidate: AcceptedCodexSteer): string => (candidate.providerText ?? candidate.text).trim();
-    const exactMatches = candidates.filter(
-      (candidate) => sentText(candidate) === normalizedProviderText,
-    );
-    const matches = exactMatches.length
-      ? exactMatches
-      : candidates.filter((candidate) => {
-          const candidateText = sentText(candidate);
-          if (!candidateText.length) return false;
-          if (normalizedProviderText.endsWith(`\n${candidateText}`)) return true;
-          // A CTO mid-task steer rebuilt after a restart has lost its wrapper
-          // text; the wrapper quotes the person's words between blank lines.
-          return candidate.metadata?.ctoMidTask === true
-            && normalizedProviderText.includes(`\n\n${candidate.text.trim()}\n\n`);
-        });
-    if (matches.length !== 1) return false;
-    const [matched] = matches;
+    // A foreign id must never fall through to a same-text steer. Only live
+    // items may use text: a snapshot can include an identical opening prompt.
+    const clientId = stringOrNull(item.clientId ?? item.clientUserMessageId)?.trim();
+    let matched = clientId ? accepted.get(clientId) : undefined;
+    if (!clientId && !fromHistory) {
+      const text = codexUserMessageItemText(item);
+      if (!text) return false;
+      const candidates = Array.from(accepted.values());
+      const exact = candidates.filter((row) => (row.providerText ?? row.text).trim() === text);
+      const matches = exact.length ? exact : candidates.filter((candidate) => {
+        const sent = (candidate.providerText ?? candidate.text).trim();
+        return (sent && text.endsWith("\n" + sent))
+          || (candidate.metadata?.ctoMidTask === true && text.includes("\n\n" + candidate.text.trim() + "\n\n"));
+      });
+      if (matches.length === 1) matched = matches[0];
+    }
+    if (!matched) return false;
+    if (itemKey) rememberBoundedId(runtime.matchedUserItems, itemKey);
     accepted.delete(matched.steerId);
     if (accepted.size === 0) runtime.acceptedSteersByTurnId.delete(normalizedTurnId);
-    emitAcceptedCodexSteerState(managed, matched, "processed");
+    if (!managed.unprocessedMessageResolutionReceipts.has(matched.steerId)) {
+      // The transcript may have only its tail loaded. It needs an initial
+      // bubble before an in-place receipt, even when the item beat the RPC.
+      if (!matched.acceptedAt) emitAcceptedCodexSteerState(managed, matched, "accepted");
+      emitAcceptedCodexSteerState(managed, matched, "processed");
+    }
     return true;
   };
 
@@ -57866,19 +57920,49 @@ export function createAgentChatService(args: {
     });
   };
 
-  const markAcceptedCodexSteersUnprocessed = (
-    managed: ManagedChatSession,
-    runtime: CodexRuntime,
-    turnId: string | null | undefined,
+  const reconcileCodexSteerItems = (
+    managed: ManagedChatSession, runtime: CodexRuntime, turnId: string, items: unknown,
   ): void => {
-    const normalizedTurnId = turnId?.trim();
-    if (!normalizedTurnId) return;
-    const accepted = runtime.acceptedSteersByTurnId.get(normalizedTurnId);
-    if (!accepted?.size) return;
-    runtime.acceptedSteersByTurnId.delete(normalizedTurnId);
-    for (const steer of accepted.values()) {
-      emitAcceptedCodexSteerState(managed, steer, "unprocessed");
+    if (!Array.isArray(items) || !runtime.acceptedSteersByTurnId.has(turnId)) return;
+    for (const entry of items) {
+      const item = asRecord(entry);
+      if (item?.type === "userMessage") markAcceptedCodexSteerProcessed(managed, runtime, turnId, item, true);
     }
+  };
+
+  // One bounded read for missing receipts, never a replay. Only an item of
+  // this turn with this client id can upgrade a stored delivery state.
+  const readCodexSteerReceipts = async (managed: ManagedChatSession, runtime: CodexRuntime): Promise<void> => {
+    const threadId = managed.session.threadId;
+    if (!threadId || !runtime.acceptedSteersByTurnId.size) return;
+    const response = await runtime.request<{ data?: unknown }>("thread/turns/list", {
+      threadId, itemsView: "full", limit: 5,
+    }, { timeoutMs: CODEX_STALL_RECONCILE_TIMEOUT_MS }).catch(() => null);
+    if (!Array.isArray(response?.data) || managed.deleted || managed.closed
+      || managed.runtime !== runtime || managed.session.threadId !== threadId) return;
+    for (const entry of response.data) {
+      const turn = asRecord(entry);
+      if (!turn || typeof turn.id !== "string") continue;
+      reconcileCodexSteerItems(managed, runtime, turn.id, turn.items);
+      if (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted") {
+        finishCodexSteers(managed, runtime, turn.id, turn.status === "interrupted", false);
+      }
+    }
+  };
+
+  const finishCodexSteers = (
+    managed: ManagedChatSession, runtime: CodexRuntime, turnId: string, interrupted: boolean, readBack = true,
+  ): void => {
+    const accepted = runtime.acceptedSteersByTurnId.get(turnId);
+    if (!accepted?.size) return;
+    // Keep these bounded by turn, so a late userMessage can still correct
+    // the original bubble without reviving the turn.
+    for (const steer of accepted.values()) {
+      if (steer.ended) continue;
+      steer.ended = interrupted ? "unprocessed" : "unconfirmed";
+      if (steer.acceptedAt) emitAcceptedCodexSteerState(managed, steer, steer.ended);
+    }
+    if (readBack) void readCodexSteerReceipts(managed, runtime);
   };
 
   const hydrateAcceptedCodexSteers = async (
@@ -57893,14 +57977,14 @@ export function createAgentChatService(args: {
       steer: AcceptedCodexSteer;
       state: string;
     }>();
-    const terminalTurnIds = new Set<string>();
+    const terminalTurnIds = new Map<string, boolean>();
     const resolvedSteerIds = new Set<string>();
     const noticedSteerIds = new Set<string>();
 
     for (const envelope of history.envelopes) {
       const event = envelope.event;
       if (event.type === "done" && event.turnId) {
-        terminalTurnIds.add(event.turnId);
+        terminalTurnIds.set(event.turnId, event.status === "interrupted");
         continue;
       }
       if (event.type === "user_message_resolution") {
@@ -57954,10 +58038,21 @@ export function createAgentChatService(args: {
         }
         continue;
       }
-      if (state !== "accepted" || resolvedSteerIds.has(steer.steerId)) continue;
-      if (terminalTurnIds.has(steer.turnId)) {
-        emitAcceptedCodexSteerState(managed, steer, "unprocessed");
+      if (resolvedSteerIds.has(steer.steerId) || managed.unprocessedMessageResolutionReceipts.has(steer.steerId)
+        || steer.steerId === steer.turnId) continue;
+      if (state === "unconfirmed" || state === "unprocessed") {
+        steer.ended = state;
+        // Earlier versions wrote "unprocessed" even on a normal end with
+        // no receipt. Do not offer one-click replay of such a saved message.
+        if (state === "unprocessed" && terminalTurnIds.get(steer.turnId) === false) {
+          steer.ended = "unconfirmed";
+          emitAcceptedCodexSteerState(managed, steer, steer.ended);
+        }
+      } else if (state !== "accepted") {
         continue;
+      } else if (terminalTurnIds.has(steer.turnId) || isTerminalCodexTurn(runtime, steer.turnId, managed)) {
+        steer.ended = terminalTurnIds.get(steer.turnId) ? "unprocessed" : "unconfirmed";
+        emitAcceptedCodexSteerState(managed, steer, steer.ended);
       }
       const acceptedForTurn = runtime.acceptedSteersByTurnId.get(steer.turnId)
         ?? new Map<string, AcceptedCodexSteer>();
@@ -57965,6 +58060,7 @@ export function createAgentChatService(args: {
       runtime.acceptedSteersByTurnId.set(steer.turnId, acceptedForTurn);
     }
     evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
+    void readCodexSteerReceipts(managed, runtime);
   };
 
   const emitCodexCompactionEvent = (
@@ -58073,7 +58169,7 @@ export function createAgentChatService(args: {
     turnId: string | undefined,
   ): boolean => {
     if (!runtime.queuedSteerRowsBySteerId.size) return false;
-    const clientId = stringOrNull(item.clientId)?.trim() ?? "";
+    const clientId = stringOrNull(item.clientId ?? item.clientUserMessageId)?.trim() ?? "";
     let steerId = clientId && runtime.queuedSteerRowsBySteerId.has(clientId) ? clientId : null;
     if (!steerId && !clientId) {
       const text = codexUserMessageItemText(item).trim();
@@ -58608,7 +58704,7 @@ export function createAgentChatService(args: {
     noteCodexOpeningPromptRead(runtime, explicitTurnId ?? trackedTurnId ?? runtime.activeTurnId);
     if (
       isInterruptedCodexTurn(runtime, explicitTurnId ?? trackedTurnId)
-      && itemType !== "contextCompaction"
+      && itemType !== "contextCompaction" && itemType !== "userMessage"
     ) {
       return;
     }
@@ -58632,13 +58728,9 @@ export function createAgentChatService(args: {
     }
 
     if (itemType === "userMessage") {
-      if (settleCodexQueuedSteerFromItem(managed, runtime, item, turnId)) return;
-      markAcceptedCodexSteerProcessed(
-        managed,
-        runtime,
-        turnId,
-        codexUserMessageItemText(item),
-      );
+      if (!markAcceptedCodexSteerProcessed(managed, runtime, turnId, item)) {
+        settleCodexQueuedSteerFromItem(managed, runtime, item, turnId);
+      }
       return;
     }
 
@@ -59947,7 +60039,8 @@ export function createAgentChatService(args: {
     fallbackTurnId: string,
   ): Promise<void> {
     const turnId = stringOrNull(turn.id) ?? fallbackTurnId;
-    markAcceptedCodexSteersUnprocessed(managed, runtime, turnId);
+    reconcileCodexSteerItems(managed, runtime, turnId, turn.items);
+    finishCodexSteers(managed, runtime, turnId, mapCodexTurnStatus(turn.status) === "interrupted", false);
     // Read back from the thread, not seen live: whether the message reached
     // it is unknown here, so nothing is taken back.
     runtime.openingPrompt = null;
@@ -60432,6 +60525,11 @@ export function createAgentChatService(args: {
       method === "turn/completed"
       || method === "turn/aborted"
       || method === "codex/event/turn_aborted";
+    if ((isTerminalTurn || isIgnoredTurn) && turnIdFromParams
+      && (method === "item/started" || method === "item/completed" || method === "codex/event/item_started" || method === "codex/event/item_completed")) {
+      const item = asRecord(params.item) ?? params;
+      if (item.type === "userMessage") markAcceptedCodexSteerProcessed(managed, runtime, turnIdFromParams, item);
+    }
     if (isIgnoredTurn) {
       if (isTerminalTurnNotification && turnIdFromParams) {
         runtime.ignoredTurnIds.delete(turnIdFromParams);
@@ -60579,7 +60677,8 @@ export function createAgentChatService(args: {
         return;
       }
       const turnId = resolvedTurnId ?? randomUUID();
-      markAcceptedCodexSteersUnprocessed(managed, runtime, turnId);
+      reconcileCodexSteerItems(managed, runtime, turnId, asRecord(params.turn)?.items);
+      finishCodexSteers(managed, runtime, turnId, mapCodexTurnStatus(turn?.status) === "interrupted");
       if (mapCodexTurnStatus(turn?.status) === "interrupted") {
         restoreUnreadCodexOpeningPrompt(managed, runtime, resolvedTurnId);
       } else {
@@ -60863,7 +60962,7 @@ export function createAgentChatService(args: {
       }
       const turnId = resolvedAbortTurnId ?? randomUUID();
       flushBufferedCommandOutput(managed);
-      markAcceptedCodexSteersUnprocessed(managed, runtime, turnId);
+      finishCodexSteers(managed, runtime, turnId, true);
       restoreUnreadCodexOpeningPrompt(managed, runtime, resolvedAbortTurnId);
       rememberInterruptedCodexTurn(runtime, turnId);
       rememberTerminalCodexTurn(runtime, turnId, managed);
@@ -61982,6 +62081,7 @@ export function createAgentChatService(args: {
       stallReconcileInFlight: new Set<string>(),
       mcpStartupNoticeKeys: new Set<string>(),
       acceptedSteersByTurnId: new Map<string, Map<string, AcceptedCodexSteer>>(),
+      matchedUserItems: new Set(),
       openingPrompt: null,
       acceptedSteersHydrationReady: Promise.resolve(),
       turnDiagnosticStateByTurnId: new Map(),
@@ -91506,7 +91606,7 @@ export function createAgentChatService(args: {
           steerId,
           displayText: preparedSteer.visibleText,
           ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
-          ...(preparedSteer.submittedText !== preparedSteer.visibleText ? { providerText: preparedSteer.submittedText } : {}),
+          providerText: codexUserMessageItemText({ content: input }),
           attachments: preparedSteer.attachments,
           contextAttachments: preparedSteer.contextAttachments,
           ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
@@ -91548,13 +91648,15 @@ export function createAgentChatService(args: {
         }
         return { steerId, queued: true };
       }
-      const steerActiveTurn = async (expectedTurnId: string): Promise<void> => {
-        await runtime.request("turn/steer", {
-          threadId: managed.session.threadId,
-          expectedTurnId,
-          input,
-        });
-      };
+      const threadId = managed.session.threadId;
+      const steerActiveTurn = (expectedTurnId: string) => sendCodexSteer(managed, runtime, threadId, expectedTurnId, input, {
+        steerId,
+        displayText: preparedSteer.visibleText,
+        ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
+        attachments: preparedSteer.attachments,
+        contextAttachments: preparedSteer.contextAttachments,
+        ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
+      });
       try {
         await steerActiveTurn(deliveredTurnId);
       } catch (error) {
@@ -91574,23 +91676,6 @@ export function createAgentChatService(args: {
         await steerActiveTurn(deliveredTurnId);
       }
       if (midTask.wrapped) grantCtoMidTaskReply(managed);
-      const acceptedSteer: AcceptedCodexSteer = {
-        steerId,
-        turnId: deliveredTurnId,
-        displayText: preparedSteer.visibleText,
-        ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
-        ...(preparedSteer.submittedText !== preparedSteer.visibleText ? { providerText: preparedSteer.submittedText } : {}),
-        attachments: preparedSteer.attachments,
-        contextAttachments: preparedSteer.contextAttachments,
-        ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
-        acceptedAt: nowIso(),
-      };
-      const acceptedForTurn = runtime.acceptedSteersByTurnId.get(deliveredTurnId)
-        ?? new Map<string, AcceptedCodexSteer>();
-      acceptedForTurn.set(steerId, acceptedSteer);
-      runtime.acceptedSteersByTurnId.set(deliveredTurnId, acceptedForTurn);
-      evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
-      emitAcceptedCodexSteerState(managed, acceptedSteer, "accepted");
       return { steerId, queued: false };
     }
 
@@ -92219,6 +92304,7 @@ export function createAgentChatService(args: {
     const latestStateBySteerId = new Map<string, AgentChatUserMessageDeliveryState | undefined>();
     const steerStateRank = (state: AgentChatUserMessageDeliveryState | undefined): number => {
       if (state === undefined) return 0;
+      if (state === "processed") return 3; // A late receipt supersedes an earlier missing one.
       return isSettledSteerDeliveryState(state) ? 2 : 1;
     };
     const recordSteerStates = (envelopes: readonly AgentChatEventEnvelope[]): void => {
@@ -93296,12 +93382,7 @@ export function createAgentChatService(args: {
     if (deleted?.deleted === false) return null;
     runtime.queuedSubmissionBySteerId.delete(steerId);
     let deliveredTurnId = turnId;
-    const steer = (expectedTurnId: string) => runtime.request("turn/steer", {
-      threadId,
-      expectedTurnId,
-      input,
-      clientUserMessageId: steerId,
-    });
+    const steer = (expectedTurnId: string) => sendCodexSteer(managed, runtime, threadId, expectedTurnId, input, row);
     try {
       if (isInterruptedCodexTurn(runtime, turnId)) throw new Error("The turn was stopped before this message was sent.");
       try {
@@ -93321,12 +93402,6 @@ export function createAgentChatService(args: {
     }
     runtime.queuedSteerRowsBySteerId.delete(steerId);
     claimSteerSettlement(managed, steerId);
-    const accepted: AcceptedCodexSteer = { ...row, turnId: deliveredTurnId, acceptedAt: nowIso() };
-    const acceptedForTurn = runtime.acceptedSteersByTurnId.get(deliveredTurnId) ?? new Map<string, AcceptedCodexSteer>();
-    acceptedForTurn.set(steerId, accepted);
-    runtime.acceptedSteersByTurnId.set(deliveredTurnId, acceptedForTurn);
-    evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
-    emitAcceptedCodexSteerState(managed, accepted, "accepted");
     persistChatState(managed);
     return deliveredTurnId;
   };
@@ -96513,7 +96588,23 @@ export function createAgentChatService(args: {
         };
       }
 
-      if (!original || original.deliveryState !== "unprocessed") {
+      // A receipt can arrive while the action reads disk, or be missing
+      // from disk altogether. Check the server before replay of an interrupted
+      // steer and prefer a newer settlement already in the live ring.
+      if (args.action === "run_next" && original?.deliveryState === "unprocessed"
+        && managed.runtime?.kind === "codex" && original.turnId && original.turnId !== steerId) {
+        await managed.runtime.acceptedSteersHydrationReady;
+        if (managed.runtime?.kind === "codex" && managed.runtime.acceptedSteersByTurnId.get(original.turnId)?.has(steerId)) {
+          await readCodexSteerReceipts(managed, managed.runtime);
+        }
+      }
+      const latest = eventHistoryBySession.get(sessionId)?.findLast(({ event }) =>
+        event.type === "user_message" && event.steerId === steerId)?.event;
+      if (latest?.type === "user_message" && (latest.deliveryState === "processed" || latest.deliveryState === "unconfirmed")) {
+        original = latest;
+      }
+      if (!original || (original.deliveryState !== "unprocessed"
+        && !(original.deliveryState === "unconfirmed" && args.action === "dismiss"))) {
         throw new Error("This follow-up is no longer waiting to be resolved.");
       }
 

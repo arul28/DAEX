@@ -242,6 +242,7 @@ export function isSettledSteerDeliveryState(
     case "inline":
     case "delivered":
     case "processed":
+    case "unconfirmed":
     case "unprocessed":
     case "failed":
     case undefined:
@@ -265,6 +266,7 @@ export function isDroppedSteerDeliveryState(
     case "failed":
     case "unprocessed":
       return true;
+    case "unconfirmed":
     case "queued":
     case "accepted":
     case "inline":
@@ -292,6 +294,7 @@ function steerLeftQueueDeliveryState(
     case "inline":
     case "delivered":
     case "processed":
+    case "unconfirmed":
     case "unprocessed":
       return true;
     case "queued":
@@ -364,6 +367,7 @@ function steerStayedInLiveTurn(
     case "accepted":
     case "inline":
     case "processed":
+    case "unconfirmed":
     case "unprocessed":
     case "failed":
       return true;
@@ -441,14 +445,13 @@ export function userMessageOpensOwnTurn(
 }
 
 /**
- * True when a steer settled on a row the model read: settled, and not
- * dropped. An `accepted` row alone never counts — the live turn may still
+ * True when a steer settled on a row the model read: settled with positive evidence. An `accepted` row alone never counts — the live turn may still
  * refuse it.
  */
 export function steerReachedModel(
   state: AgentChatUserMessageDeliveryState | undefined,
 ): boolean {
-  return isSettledSteerDeliveryState(state) && !isDroppedSteerDeliveryState(state);
+  return state !== "unconfirmed" && isSettledSteerDeliveryState(state) && !isDroppedSteerDeliveryState(state);
 }
 
 export type UserMessageChatEvent = Extract<AgentChatEvent, { type: "user_message" }>;

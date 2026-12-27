@@ -1356,14 +1356,14 @@ function UnprocessedMessageAction({
     <>
       <UserMessageStatusLine status={status} />
       <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5">
-        <button
+        {event.deliveryState !== "unconfirmed" && <button
           type="button"
           disabled={running || !onRun}
           className="rounded-md border border-amber-200/22 bg-amber-300/[0.1] px-2.5 py-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] font-semibold text-amber-50/88 transition-colors hover:border-amber-100/35 hover:bg-amber-300/[0.16] disabled:pointer-events-none disabled:opacity-55"
           onClick={() => void run()}
         >
           {running ? "Working…" : "Run next"}
-        </button>
+        </button>}
         {onEdit ? (
           <button
             type="button"
@@ -8130,7 +8130,12 @@ function AgentChatMessageListMain({
     },
     [collapseCacheState, hidesLeadBackground, leadTurnLive, rows, surfaceProfile, tailGrowthInfo],
   );
-  const allGroupedRows = allGroupedStage.rows;
+  // "Show every step" bypasses leadTranscriptRows, but the Lead still
+  // has one live compaction indicator. Keep the raw grouping cache intact.
+  const allGroupedRows = useMemo(() => leadSurface && leadBackgroundShown
+    ? allGroupedStage.rows.filter(({ event }) =>
+        !((event.type === "context_compact" || event.type === "codex_context_compaction") && event.state === "started"))
+    : allGroupedStage.rows, [allGroupedStage.rows, leadBackgroundShown, leadSurface]);
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather
   // than rescanning the summaries once per rendered row.
   const checkpointDiffTurnIds = useMemo(

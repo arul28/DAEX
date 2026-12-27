@@ -1962,7 +1962,8 @@ export type AgentChatWorkflowProgress = {
  *
  * - `queued`: staged, or put back on the queue.
  * - Codex: `accepted` = the server took it into the live turn, then
- *   `processed` (the model read it) or `unprocessed` (the turn ended first).
+ *   `processed` (the model read it) or `unprocessed` (interrupted before receipt).
+ *   `unconfirmed` means the turn ended without a read receipt. Never auto-replay it.
  * - Cursor local, OpenCode, Pi: `accepted` = offered to the running turn
  *   ("Steering…"), then `inline` (the turn took it), `queued` (refused and
  *   staged), `delivered` (sent as its own turn), or `failed` (went nowhere).
@@ -1976,6 +1977,7 @@ export type AgentChatUserMessageDeliveryState =
   | "accepted"
   | "processed"
   | "unprocessed"
+  | "unconfirmed"
   | "delivered"
   | "inline"
   | "failed";

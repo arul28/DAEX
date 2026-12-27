@@ -67,6 +67,14 @@ export function describeUserMessageStatus(event: UserMessageEvent): UserMessageS
         ? { kind: "steer_failed", label: "Steer failed", tone: "error", icon: "steer" }
         : { kind: "send_failed", label: "Couldn't send", tone: "error", icon: "warning" };
     }
+    case "unconfirmed":
+      return {
+        kind: "steer_unprocessed",
+        label: "Read status unknown",
+        tone: "muted",
+        icon: "steer",
+        title: "Codex did not confirm reading this message. Check the reply before sending it again.",
+      };
     case "unprocessed":
       return isSteer
         ? {

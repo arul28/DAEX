@@ -18,12 +18,13 @@ export type LeadWorkingInfo = {
   subagentLabels: readonly string[];
   /** The titles of the Lead's child chats at work. */
   threadTitles: readonly string[];
-  /** The status line of the crew's only member, when that is a child chat. */
-  onlyThreadNote: string | null;
+  /** The latest reported activity of a child chat at work. */
+  crewProgress: string | null;
   /** The first child chat that waits for the person, and how many others do. */
   waitingThread: { title: string; others: number; onOpen: () => void } | null;
   /** The Lead's own turn runs. */
   leadAtWork: boolean;
+  compacting: boolean;
   /** What a Lead waits for while neither it nor its crew works. */
   waitsFor: string | null;
   onOpenManaging: () => void;
@@ -97,25 +98,30 @@ function workingLine({
   statusNote,
   subagentLabels,
   threadTitles,
-  onlyThreadNote,
+  crewProgress,
   leadAtWork,
   waitsFor,
-}: Pick<LeadWorkingInfo, "statusNote" | "subagentLabels" | "threadTitles" | "onlyThreadNote" | "leadAtWork" | "waitsFor"> & {
+}: Pick<LeadWorkingInfo, "statusNote" | "subagentLabels" | "threadTitles" | "crewProgress" | "leadAtWork" | "waitsFor"> & {
   toolEntries: readonly ChatWorkLogEntry[];
   activity: string | null;
 }): string {
   if (!leadAtWork && subagentLabels.length + threadTitles.length === 0) {
     return waitsFor ?? "Waiting for your next message";
   }
-  const step = liveStep(toolEntries);
+  const step = leadAtWork ? liveStep(toolEntries) : null;
   if (step && !VAGUE_STEPS.has(step)) return step;
   const said = activity?.trim();
+  const detail = said && !VAGUE_ACTIVITY.test(said) ? said.replace(/(?:…|\.{3})$/, "") : null;
+  if (leadAtWork && detail && !VAGUE_STEPS.has(detail)) return detail;
   // Its own line tells of its own turn: while only the crew works, it is from before.
+  const crew = usableNote(crewProgress);
+  const count = subagentLabels.length + threadTitles.length;
   return (leadAtWork ? usableNote(statusNote) : null)
-    ?? usableNote(onlyThreadNote)
+    ?? (crew && count > 1 ? count + " working · " + crew : crew)
     ?? crewLine(subagentLabels, threadTitles)
     ?? step
-    ?? (said && !VAGUE_ACTIVITY.test(said) ? said : "Thinking").replace(/(?:…|\.{3})$/, "");
+    ?? detail
+    ?? "Thinking";
 }
 
 /** Quick tool calls would swap the line several times a second; each one stays at least this long. */
@@ -163,9 +169,12 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   /** The live turn's generic label ("Editing file App.tsx"), for when no tool call has plain words. */
   activity: string | null;
 }) {
-  const line = useSteadyLine(waitingThread ? crewLabel(waitingThread.title) : workingLine(work), waitingThread != null);
   const crewAtWork = work.subagentLabels.length + work.threadTitles.length;
-  const atWork = work.leadAtWork || crewAtWork > 0;
+  const atWork = work.compacting || work.leadAtWork || crewAtWork > 0;
+  const line = useSteadyLine(
+    waitingThread ? crewLabel(waitingThread.title) : work.compacting ? "Compacting" : workingLine(work),
+    waitingThread != null || work.compacting || !atWork,
+  );
   const others = waitingThread?.others ?? 0;
   const ask = others > 0 ? `and ${others} more need you` : "needs you";
   const title = waitingThread

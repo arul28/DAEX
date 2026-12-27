@@ -783,58 +783,32 @@ describe("createAgentChatService", () => {
       )).toBe(false);
     });
 
-    it("restores accepted Codex follow-ups from durable history after a runtime restart", async () => {
+    it("restores accepted Codex follow-ups and reconciles only the matching receipt after restart", async () => {
       installRealTranscriptParser();
       const first = createService();
-      const session = await first.service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.5",
-      });
-      const transcriptPath = first.sessionService.get(session.id)?.transcriptPath;
-      expect(transcriptPath).toBeTruthy();
+      const { id: sessionId } = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+      await first.service.sendMessage({ sessionId, text: "Open" }, { awaitDispatch: true });
       first.service.forceDisposeAll();
-      fs.mkdirSync(path.dirname(String(transcriptPath)), { recursive: true });
-      fs.writeFileSync(String(transcriptPath), [
-        JSON.stringify({
-          sessionId: session.id,
-          timestamp: "2026-07-25T05:20:00.000Z",
-          sequence: 1,
-          event: {
-            type: "user_message",
-            text: "Persist this follow-up.",
-            displayText: "Persist this follow-up.",
-            steerId: "steer-restart-1",
-            turnId: "turn-old",
-            deliveryState: "accepted",
-            processed: false,
-          },
-        }),
-        JSON.stringify({
-          sessionId: session.id,
-          timestamp: "2026-07-25T05:21:00.000Z",
-          sequence: 2,
-          event: {
-            type: "done",
-            status: "interrupted",
-            turnId: "turn-old",
-          },
-        }),
-      ].join("\n") + "\n", "utf8");
-
+      const turnId = "turn-1";
+      const timestamp = "2026-07-25T05:20:00.000Z";
+      const row = (steerId: string, sequence: number): AgentChatEventEnvelope => ({
+        sessionId, timestamp, sequence,
+        event: { type: "user_message", text: "Persist this follow-up.", steerId, turnId, deliveryState: "accepted", processed: false },
+      });
+      writeTestTranscriptEnvelopes(sessionId, [
+        row("unread", 1), row("read", 2),
+        { sessionId, timestamp, sequence: 3, event: { type: "done", status: "interrupted", turnId } },
+      ]);
+      mockState.codexResponseOverrides.set("thread/turns/list", {
+        data: [{ id: turnId, status: "interrupted", items: [{ id: "item", type: "userMessage", clientId: "read" }] }],
+      });
       const events: AgentChatEventEnvelope[] = [];
-      const second = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      await second.service.resumeSession({ sessionId: session.id });
-
-      await vi.waitFor(() => {
-        expect(events.some((entry) =>
-          entry.event.type === "user_message"
-          && entry.event.steerId === "steer-restart-1"
-          && entry.event.deliveryState === "unprocessed"
-        )).toBe(true);
-      });
+      const second = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      await second.service.resumeSession({ sessionId });
+      const latest = (id: string) => events.findLast(({ event }) => event.type === "user_message" && event.steerId === id)?.event;
+      await vi.waitFor(() => expect(latest("read")).toMatchObject({ deliveryState: "processed" }));
+      expect(latest("unread")).toMatchObject({ deliveryState: "unprocessed" });
+      await expect(second.service.resolveUnprocessedMessage({ sessionId, steerId: "read", action: "run_next" })).rejects.toThrow(/no longer/);
     });
 
     // A Cursor / OpenCode / Pi row reads `accepted` only while this process
