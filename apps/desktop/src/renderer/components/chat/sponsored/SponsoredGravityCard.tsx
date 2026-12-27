@@ -56,7 +56,7 @@ type Props = {
 
 export function SponsoredGravityCard({ ad, adId, place, brand, onHide, whyContext, feedback }: Props) {
   const ref = useRef<HTMLElement | null>(null);
-  const theme = useGravityTheme(ref);
+  const theme = useGravityTheme(ref, place);
   const viewedBefore = useMemo(
     () => Boolean((ad.impUrl && viewedImpressions.has(ad.impUrl)) || (adId && (viewedAdIds.has(adId) || firedImpressionIds.has(adId)))),
     [ad.impUrl, adId],
@@ -266,30 +266,38 @@ const TOKENS: ReadonlyArray<[string, string]> = [
   ["--ring", "var(--adec-400)"],
 ];
 
-function useGravityTheme(ref: React.RefObject<HTMLElement | null>): React.CSSProperties | undefined {
+/** Docked cards (`bottom_page`) float over scrolled transcript text, so `--background` and `--card` must be 100% opaque. */
+const DOCKED_TOKEN_OVERRIDES = new Map<string, string>([
+  ["--background", "var(--chat-canvas-bg, var(--color-bg, #0f0f11))"],
+  ["--card", "color-mix(in srgb, var(--color-fg) 3%, var(--chat-canvas-bg, var(--color-bg, #0f0f11)))"],
+]);
+
+function useGravityTheme(ref: React.RefObject<HTMLElement | null>, place: SponsoredGravityPlace): React.CSSProperties | undefined {
   const [theme, setTheme] = useState<React.CSSProperties>();
   useLayoutEffect(() => {
     const host = ref.current;
     if (!host) return;
-    const read = () => setTheme(readTheme(host));
+    const read = () => setTheme(readTheme(host, place));
     read();
     const observer = new MutationObserver(read);
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class", "style"] });
     if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: ["data-theme", "class"] });
     return () => observer.disconnect();
-  }, [ref]);
+  }, [ref, place]);
   return theme;
 }
 
 let canvas: CanvasRenderingContext2D | null | undefined;
 
-function readTheme(host: HTMLElement): React.CSSProperties {
+function readTheme(host: HTMLElement, place: SponsoredGravityPlace): React.CSSProperties {
   const probe = document.createElement("span");
   probe.style.display = "none";
   host.appendChild(probe);
   const vars: Record<string, string> = { "--radius": "var(--radius-lg, 12px)" };
+  const overrides = place === "bottom_page" ? DOCKED_TOKEN_OVERRIDES : null;
   try {
-    for (const [name, value] of TOKENS) {
+    for (const [name, fallback] of TOKENS) {
+      const value = overrides?.get(name) ?? fallback;
       probe.style.color = "";
       probe.style.color = value;
       const triplet = hslTriplet(getComputedStyle(probe).color);

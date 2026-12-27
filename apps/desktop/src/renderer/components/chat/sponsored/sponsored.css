@@ -174,15 +174,24 @@
 .ade-sponsored--consent .ade-sponsored-actions { margin-top: 14px; }
 
 /* Above the prompt box: the composer's width, ultra-clean docked sponsored card.
-   Subtle surface separation, crisp Sponsored micro-label pill, balanced padding,
-   and clean ? / X buttons in both dark and light mode. */
+   100% opaque plate over the chat canvas because the composer dock floats over
+   the scrolling transcript (`ChatSurfaceShell` `overlayFooter`). */
+[data-chat-composer-overlay] [data-chat-composer-dock] > [data-sponsored-dock-outlet] {
+  pointer-events: none;
+}
+[data-sponsored-dock-outlet] > * {
+  pointer-events: auto;
+}
+[data-sponsored-dock-outlet]:not(:empty) {
+  padding-bottom: 5px;
+}
 .ade-sponsored--dock {
   gap: 5px;
   margin: 0;
   padding: 9px 11px 10px 12px;
   border: 1px solid color-mix(in srgb, var(--kit-rule) 92%, transparent);
   border-radius: var(--radius-lg, 12px);
-  background: color-mix(in srgb, var(--color-fg) 2.5%, var(--chat-panel-bg-strong, var(--color-bg, transparent)));
+  background: color-mix(in srgb, var(--color-fg) 3%, var(--chat-canvas-bg, var(--color-bg, #0f0f11)));
   box-shadow: 0 1px 2px color-mix(in srgb, #000 8%, transparent);
 }
 .ade-sponsored--dock .ade-sponsored-head {
@@ -221,6 +230,8 @@
   transition: background-color 120ms ease, color 120ms ease;
 }
 .ade-sponsored-dock-line {
+  display: block;
+  width: 100%;
   min-width: 0;
   padding: 0;
   border: 0;
@@ -228,6 +239,7 @@
   text-align: left;
   font-size: 12.5px;
   line-height: 1.45;
+  white-space: normal;
   overflow-wrap: anywhere;
   cursor: pointer;
 }
@@ -249,7 +261,7 @@
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent);
   border-radius: var(--radius-lg, 12px);
-  background: color-mix(in srgb, var(--color-fg) 2.5%, var(--chat-panel-bg-strong, var(--color-bg, transparent)));
+  background: color-mix(in srgb, var(--color-fg) 3%, var(--chat-canvas-bg, var(--color-bg, #0f0f11)));
 }
 .ade-sponsored--adblock::before {
   content: "";
@@ -315,7 +327,7 @@
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent);
   border-radius: var(--radius-lg, 12px);
-  background: color-mix(in srgb, var(--color-fg) 2.5%, var(--chat-panel-bg-strong, var(--color-bg, transparent)));
+  background: color-mix(in srgb, var(--color-fg) 3%, var(--chat-canvas-bg, var(--color-bg, #0f0f11)));
 }
 .ade-sponsored--adblock-ok::before {
   content: "";
@@ -349,7 +361,12 @@
 /* A card for a lane this chat made: one quiet line above it names the lane it keeps at the ad price. */
 .ade-sponsored-routed { display: flex; flex-direction: column; gap: 3px; width: 100%; }
 .ade-sponsored-routed-label {
+  align-self: flex-start;
+  max-width: 100%;
   margin: 0 0 0 2px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--chat-canvas-bg, var(--color-bg, #0f0f11));
   font-size: 11px;
   color: var(--kit-text-3);
   overflow: hidden;
@@ -390,6 +407,17 @@
   width: 100%;
   margin-top: 4px;
   font-size: 12.5px;
+}
+/* Docked Gravity-rendered card floats over the scrolling transcript inside
+   `[data-chat-composer-overlay]`: opaque canvas plate + top clearance so the
+   `-8px` corner controls never clip against the footer's `overflow-hidden`. */
+.ade-sponsored-gravity--bottom_page {
+  margin-top: 8px;
+  border-radius: var(--radius-lg, 12px);
+  background: var(--chat-canvas-bg, var(--color-bg, #0f0f11));
+}
+.ade-sponsored-gravity--bottom_page .ade-sponsored-gravity-corner {
+  right: 6px;
 }
 .ade-sponsored-gravity [data-gravity-ad] a { cursor: pointer; }
 /* The card's corner (as on the iPhone), clear of Gravity's "Sponsored" label: thumbs up and down, `?`, and hide.
