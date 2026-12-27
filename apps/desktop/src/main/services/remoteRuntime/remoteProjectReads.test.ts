@@ -53,7 +53,7 @@ async function peer(initial = [old], expectedRepositoryCheck = true) {
   vi.spyOn(bootstrap, "bootstrapRemoteRuntime").mockResolvedValue({
     client, ssh: { once() {}, end() {} } as never,
     result: { target: saved, arch: "linux-x64", version: "1.0.0", projects: [],
-      capabilities: { projects: true, machineProjects: {}, expectedRepositoryCheck } },
+      capabilities: { projects: true, machineProjects: {}, machineScope: true, expectedRepositoryCheck } },
   });
   const pool = new RemoteConnectionPool(registry, "1.0.0", {} as never);
   pools.push(pool);
