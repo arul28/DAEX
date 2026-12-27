@@ -31,10 +31,10 @@ Then open it in your ${BRAND.NAME} browser, press a few keys to check it moves, 
     id: "crew",
     icon: UsersThree,
     title: "Launch a site with a crew",
-    detail: "One agent writes, one builds, one checks the page",
-    prompt: `Build a small one-page website for a coffee shop called Night Owl, with a crew of three agents. Start two at the same time: one writes the words (under 120 words), and one builds the page in a single index.html, under 150 lines, with system fonts, no images and no downloads. Then the third puts the words in, opens the page in a browser and checks it on desktop and phone sizes. Keep every task short.
+    detail: "One agent writes, one builds, one shows you the page",
+    prompt: `Build a small one-page website for a coffee shop called Night Owl, with a crew of three agents. Start two at the same time: one writes the words (under 80 words), and one builds the page in a single index.html, under 90 lines, with system fonts, no images and no downloads. Then the third puts the words in, opens the page in a browser once, and takes a screenshot. Each agent does its one job and stops: no extra polish, no second pass.
 
-When it's done, show me one screenshot of the finished page in this chat and say in one line what each agent did.`,
+Show me that screenshot in this chat and say in one line what each agent did. End with one idea for what to add next.`,
   },
 ];
 
