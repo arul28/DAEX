@@ -341,7 +341,7 @@ export function buildCodingAgentSystemPrompt(args: {
           "## Workflow Tools",
           "You have workflow tools for managing development lifecycle:",
           ...(hasCreateLane
-            ? ["- **createLane**: Create a lane (git worktree + branch) when the user asks for one or the work is unrelated to the current lane."]
+            ? ["- **createLane**: Create a lane (git worktree + branch) when the user asks for one, or a part of the work needs its own branch or PR."]
             : []),
           ...(hasCreatePr
             ? ["- **createPrFromLane**: Open a GitHub pull request from a lane once its changes are committed and pushed. Open it as a draft only when the user asks or the work is unfinished."]
