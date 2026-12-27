@@ -396,7 +396,8 @@ export function IntegrationsHome({
     const map = new Map<string, McpRegistryServer[]>();
     for (const server of servers) {
       const entry = matchMcpCatalogue(server);
-      const key = entry?.id ?? server.name;
+      if (!entry || entry.native) continue;
+      const key = entry.id;
       const list = map.get(key) ?? [];
       list.push(server);
       map.set(key, list);
@@ -417,6 +418,7 @@ export function IntegrationsHome({
     navigate({ pathname: location.pathname, search: `?${params.toString()}`, hash: "" }, { replace: true });
   }, [linkedEntry, location.pathname, location.search, navigate]);
 
+  const searching = needle.length > 0;
   const allRows = useMemo<UnifiedRow[]>(() => buildUnifiedIntegrationRows({
     integrations,
     summaries,
@@ -424,7 +426,7 @@ export function IntegrationsHome({
     macApps,
     composioBySlug,
     remoteCatalog: composio.remoteCatalog,
-    needle,
+    searching,
     vendorServersByEntry,
     isWeb,
     servers,
@@ -437,7 +439,7 @@ export function IntegrationsHome({
     macApps,
     composioBySlug,
     composio.remoteCatalog,
-    needle,
+    searching,
     vendorServersByEntry,
     isWeb,
     servers,
@@ -639,10 +641,15 @@ export function IntegrationsHome({
                     className="ade-modern-btn"
                     data-tone="primary"
                     data-testid={`${row.testId ?? row.key}-sign-in`}
-                    disabled={signingIn != null || registry.phase !== "ready"}
-                    onClick={() => { if (row.signIn) void signInFromGrid(row.signIn); }}
+                    aria-label={`${signingIn === row.signIn.name ? "Cancel sign-in for" : "Sign in to"} ${row.signIn.label || row.signIn.name}`}
+                    disabled={(signingIn != null && signingIn !== row.signIn.name) || registry.phase !== "ready"}
+                    onClick={() => {
+                      if (!row.signIn) return;
+                      if (signingIn === row.signIn.name) registry.cancelSignIn(row.signIn.name);
+                      else void signInFromGrid(row.signIn);
+                    }}
                   >
-                    {signingIn === row.signIn.name ? "Waiting for browser…" : "Sign in"}
+                    {signingIn === row.signIn.name ? "Cancel sign-in" : "Sign in"}
                   </button>
                 ) : null}
                 </div>
@@ -690,13 +697,14 @@ export function IntegrationsHome({
 
       {addingOwn ? (
         <McpServerDialog
+          index={registry.index}
           editing={null}
           existingNames={servers.map((server) => server.name)}
           heldSecretKeys={registry.check?.heldSecretKeys ?? null}
           scopes={scopes}
           onClose={() => setAddingOwn(false)}
-          onSave={async (server, secrets) => {
-            const error = await registry.saveServer(server, secrets, "create");
+          onSave={async (server, secrets, choice) => {
+            const error = await registry.saveServer(server, secrets, "create", { choice });
             if (error) return error;
             showToast({ tone: "success", title: `Added ${server.name}`, message: "New chats get it within the scope you chose." });
             setAddingOwn(false);

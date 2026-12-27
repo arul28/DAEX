@@ -196,6 +196,13 @@ type PinnedRuntimeEventPumpState = {
 
 type PinnedRuntimeEventsDeps = {
   ipcRenderer: IpcRendererLike;
+  /** Optional local-runtime invoke wrapper that retries transient local-switch refusals. */
+  invokeLocalRuntime?: <T>(
+    channel: string,
+    rootPath: string | null | undefined,
+    payload: unknown,
+    options?: { isCancelled?: () => boolean },
+  ) => Promise<T>;
   /** Unwraps a `{ type, event }` runtime payload; shared with the active pump. */
   toWrappedEvent: <T>(payload: unknown, type: string) => T | null;
   /**
@@ -311,27 +318,44 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
     sendRuntimeEventRelease(binding, category);
   };
 
+  // Release a subscription that a cancelled pinned pump may have re-created via
+  // a late/retried poll, without disturbing another live pinned or active pump.
+  const releaseCancelledPinnedSubscription = (
+    pin: OpenProjectBinding,
+    category?: RemoteRuntimeEventCategory,
+  ): void => {
+    if (pinnedSubscriptionRefs.has(subscriptionRefKey(pin, category))) return;
+    if (!category && deps.activePumpKeepsSubscription(pin)) return;
+    sendRuntimeEventRelease(pin, category);
+  };
+
   // Every pinned pump reaches its runtime the same way: the channel and argument
   // shape follow from the binding kind alone, never from what is being polled.
   const invokePinnedRuntimeStreamEvents = (
     pin: OpenProjectBinding,
     request: RemoteRuntimeStreamEventsRequest,
     forceResync = false,
-  ): Promise<RemoteRuntimeStreamEventsResult> =>
-    ipcRenderer.invoke(
-      pin.kind === "remote"
-        ? IPC.remoteRuntimeStreamEvents
-        : IPC.localRuntimeStreamEvents,
-      pin.kind === "remote"
-        ? {
-            id: pin.targetId,
-            projectId: pin.projectId,
-            projectRootPath: pin.rootPath || null,
-            request,
-            ...(forceResync ? { forceResync: true } : {}),
-          }
-        : { rootPath: pin.rootPath, request },
-    ) as Promise<RemoteRuntimeStreamEventsResult>;
+    isCancelled?: () => boolean,
+  ): Promise<RemoteRuntimeStreamEventsResult> => {
+    if (pin.kind === "remote") {
+      return ipcRenderer.invoke(IPC.remoteRuntimeStreamEvents, {
+        id: pin.targetId,
+        projectId: pin.projectId,
+        projectRootPath: pin.rootPath || null,
+        request,
+        ...(forceResync ? { forceResync: true } : {}),
+      }) as Promise<RemoteRuntimeStreamEventsResult>;
+    }
+    const payload = { rootPath: pin.rootPath, request };
+    return deps.invokeLocalRuntime
+      ? deps.invokeLocalRuntime<RemoteRuntimeStreamEventsResult>(
+          IPC.localRuntimeStreamEvents,
+          pin.rootPath,
+          payload,
+          isCancelled ? { isCancelled } : undefined,
+        )
+      : (ipcRenderer.invoke(IPC.localRuntimeStreamEvents, payload) as Promise<RemoteRuntimeStreamEventsResult>);
+  };
 
   // One generic pump per (copy, replay mode). Each used to be per
   // listener: a Work page with a chat on another machine ran about 25 pumps on
@@ -415,8 +439,11 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
         limit: 200,
         ...(state.replaySuppressed && state.cursor === 0 ? { replay: false } : {}),
       } satisfies RemoteRuntimeStreamEventsRequest;
-      const batch = await invokePinnedRuntimeStreamEvents(pin, request, state.catchUpInProgress);
-      if (state.cancelled) return;
+      const batch = await invokePinnedRuntimeStreamEvents(pin, request, state.catchUpInProgress, () => state.cancelled);
+      if (state.cancelled) {
+        releaseCancelledPinnedSubscription(pin);
+        return;
+      }
       const recovered = state.consecutiveFailures > 0 || state.resyncOnNextPoll;
       state.consecutiveFailures = 0;
       state.resyncOnNextPoll = false;
@@ -781,8 +808,16 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
           : {}),
       } satisfies RemoteRuntimeStreamEventsRequest;
       const pin = state.pin;
-      const batch = await invokePinnedRuntimeStreamEvents(pin, request, state.catchUpInProgress);
-      if (state.cancelled || pinnedPtyEventStates.get(pin.key) !== state) return;
+      const batch = await invokePinnedRuntimeStreamEvents(
+        pin,
+        request,
+        state.catchUpInProgress,
+        () => state.cancelled || pinnedPtyEventStates.get(pin.key) !== state,
+      );
+      if (state.cancelled || pinnedPtyEventStates.get(pin.key) !== state) {
+        releaseCancelledPinnedSubscription(pin, "pty");
+        return;
+      }
       state.consecutiveFailures = 0;
       if (state.epochGeneration !== pollEpochGeneration) {
         // A push notification rewound the cursor while this poll was in flight.

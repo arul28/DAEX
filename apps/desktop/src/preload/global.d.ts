@@ -3897,6 +3897,8 @@ declare global {
         getOwnerSnapshot: (
           args: ComputerUseOwnerSnapshotArgs,
           pin: OpenProjectBinding,
+          /** `fresh`: skip the short read cache, for a check before a change. */
+          options?: { fresh?: boolean },
         ) => Promise<ComputerUseOwnerSnapshot>;
         deleteArtifacts: (
           args: ComputerUseArtifactDeleteArgs,
@@ -6133,18 +6135,18 @@ declare global {
         setSecret: (args: McpRegistrySecretRef & { value: string; where?: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         removeSecret: (args: McpRegistrySecretRef) => Promise<McpRegistryResult<null>>;
         /** Propagates `where` onto every vaulted credential for `server`. */
-        syncWhere?: (args: { server: string; where: WhereScope | null }) => Promise<McpRegistryResult<null>>;
+        syncWhere?: (args: { server: string; connectionId?: string; where: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         /** Drops the vault items `server` no longer names; all of them when `keep` is null. */
-        pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }) => Promise<McpRegistryResult<null>>;
+        pruneSecrets: (args: { server: string; connectionId?: string; keep: McpRegistryServer | null }) => Promise<McpRegistryResult<null>>;
         scan: (args: { projectRoot: string | null }) => Promise<McpRegistryScan>;
-        import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }) => Promise<McpRegistryImportResult>;
+        import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string }) => Promise<McpRegistryImportResult>;
         /**
          * Browser sign-in, run on this computer; the token goes to the account
          * vault. Resolves when the browser comes back, or on cancel / timeout.
          */
         signIn: (args: { server: McpRegistryServer }) => Promise<McpRegistrySignInResult>;
         cancelSignIn: (args: { server: string }) => Promise<boolean>;
-        signOut: (args: { server: string }) => Promise<McpRegistryResult<null>>;
+        signOut: (args: { server: string; connectionId?: string }) => Promise<McpRegistryResult<null>>;
         /**
          * Registry servers a chat's running agent did not start with, read on
          * the chat's machine: `pin`, else the tab's runtime.

@@ -2995,6 +2995,13 @@ async function localizeRemoteLanePreviewInfo(
   };
 }
 
+const invokeLocalRuntime = <T>(
+  channel: string,
+  rootPath: string | null | undefined,
+  payload: unknown,
+  options?: { isCancelled?: () => boolean; signal?: AbortSignal },
+): Promise<T> => windowBindingChanges.invokeLocalRuntime<T>(channel, rootPath, payload, options);
+
 async function callLocalProjectActionIfBound<T>(
   domain: string,
   action: string,
@@ -3009,10 +3016,14 @@ async function callLocalProjectActionIfBound<T>(
   checkBeforeBind();
   if (!binding) return { handled: false };
   const checkAfterInvoke = captureProjectBinding(guardBinding);
-  const response = (await ipcRenderer.invoke(IPC.localRuntimeCallAction, {
-    rootPath: binding.rootPath,
-    request: { domain, action, ...request },
-  })) as RemoteRuntimeActionResult;
+  const response = await invokeLocalRuntime<RemoteRuntimeActionResult>(
+    IPC.localRuntimeCallAction,
+    binding.rootPath,
+    {
+      rootPath: binding.rootPath,
+      request: { domain, action, ...request },
+    },
+  );
   checkAfterInvoke();
   return { handled: true, result: response.result as T };
 }
@@ -3029,10 +3040,14 @@ async function callLocalProjectActionStrictIfBound<T>(
   checkBeforeBind();
   if (!binding) return { handled: false };
   const checkAfterInvoke = captureProjectBinding();
-  const response = (await ipcRenderer.invoke(IPC.localRuntimeCallAction, {
-    rootPath: binding.rootPath,
-    request: { domain, action, ...request },
-  })) as RemoteRuntimeActionResult;
+  const response = await invokeLocalRuntime<RemoteRuntimeActionResult>(
+    IPC.localRuntimeCallAction,
+    binding.rootPath,
+    {
+      rootPath: binding.rootPath,
+      request: { domain, action, ...request },
+    },
+  );
   checkAfterInvoke();
   return { handled: true, result: response.result as T };
 }
@@ -3318,10 +3333,14 @@ async function callPinnedRuntimeAction<T>(
     });
     return response.result as T;
   }
-  const response = (await ipcRenderer.invoke(IPC.localRuntimeCallAction, {
-    rootPath: pin.rootPath,
-    request: { domain, action, ...request },
-  })) as RemoteRuntimeActionResult;
+  const response = await invokeLocalRuntime<RemoteRuntimeActionResult>(
+    IPC.localRuntimeCallAction,
+    pin.rootPath,
+    {
+      rootPath: pin.rootPath,
+      request: { domain, action, ...request },
+    },
+  );
   return response.result as T;
 }
 
@@ -3415,11 +3434,11 @@ async function callPinnedRuntimeSync<T>(
       params,
     });
   }
-  return (await ipcRenderer.invoke(IPC.localRuntimeCallSync, {
+  return invokeLocalRuntime<T>(IPC.localRuntimeCallSync, pin.rootPath, {
     rootPath: pin.rootPath,
     method,
     params,
-  })) as T;
+  });
 }
 
 /**
@@ -4147,11 +4166,11 @@ async function callLocalProjectSyncIfBound<T>(
   checkBeforeBind();
   if (!binding) return { handled: false };
   const checkAfterInvoke = captureProjectBinding();
-  const result = (await ipcRenderer.invoke(IPC.localRuntimeCallSync, {
+  const result = await invokeLocalRuntime<T>(IPC.localRuntimeCallSync, binding.rootPath, {
     rootPath: binding.rootPath,
     method,
     params,
-  })) as T;
+  });
   checkAfterInvoke();
   return { handled: true, result };
 }
@@ -4675,6 +4694,7 @@ function repollActiveRemoteRuntimeEventsNow(): void {
 // subsystem; the active-binding pump below stays here and shares its helpers.
 const pinnedRuntimeEvents = createPinnedRuntimeEvents({
   ipcRenderer,
+  invokeLocalRuntime,
   toWrappedEvent,
   syncPtyDataSubscriptions: (settleBindingKey) => syncPtyDataSubscriptions(settleBindingKey),
   isPtyDataFilteringConfigured: () => ptyDataSubscriptionsConfigured,
@@ -4695,6 +4715,7 @@ const startPinnedRuntimeEventPump =
 // list then instead of waiting for the window to become visible again.
 const activeRuntimeEventResyncListeners = new Set<() => void>();
 let remoteRuntimeEventPollFailed = false;
+let activeRuntimeEventPollAbort: AbortController | null = null;
 
 function notifyActiveRuntimeEventResync(): void {
   for (const listener of [...activeRuntimeEventResyncListeners]) {
@@ -4714,6 +4735,8 @@ function subscribeActiveRuntimeEventResync(listener: () => void): () => void {
 }
 
 function clearPendingRemoteRuntimeEventPoll(): void {
+  activeRuntimeEventPollAbort?.abort();
+  activeRuntimeEventPollAbort = null;
   if (!remoteRuntimeEventTimer) return;
   clearTimeout(remoteRuntimeEventTimer);
   remoteRuntimeEventTimer = null;
@@ -4857,6 +4880,7 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
   let nextDelayMs: number | null = null;
   let pollingBindingKey: string | null = null;
   let pollingGeneration = projectBindingGeneration;
+  let pollAbort: AbortController | null = null;
   try {
     const binding = await getProjectRuntimeBinding();
     if (!binding) {
@@ -4913,23 +4937,39 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
     } satisfies RemoteRuntimeStreamEventsRequest;
     const suppressingInitialRemoteReplay =
       binding.kind === "remote" && request.replay === false;
-    const batch =
-      binding.kind === "remote"
-        ? ((await ipcRenderer.invoke(IPC.remoteRuntimeStreamEvents, {
-            id: binding.targetId,
-            projectId: binding.projectId,
-            request,
-            ...(remoteRuntimeEventCatchUpInProgress ? { forceResync: true } : {}),
-          })) as RemoteRuntimeStreamEventsResult)
-        : ((await ipcRenderer.invoke(IPC.localRuntimeStreamEvents, {
-            rootPath: binding.rootPath,
-            request,
-          })) as RemoteRuntimeStreamEventsResult);
-
-    if (
+    const isStaleActivePoll = (): boolean =>
       currentProjectBinding?.key !== pollingBindingKey ||
-      projectBindingGeneration !== pollingGeneration
-    ) {
+      projectBindingGeneration !== pollingGeneration;
+    let batch: RemoteRuntimeStreamEventsResult;
+    if (binding.kind === "remote") {
+      batch = (await ipcRenderer.invoke(IPC.remoteRuntimeStreamEvents, {
+        id: binding.targetId,
+        projectId: binding.projectId,
+        request,
+        ...(remoteRuntimeEventCatchUpInProgress ? { forceResync: true } : {}),
+      })) as RemoteRuntimeStreamEventsResult;
+    } else {
+      pollAbort = new AbortController();
+      activeRuntimeEventPollAbort = pollAbort;
+      if (isStaleActivePoll()) pollAbort.abort();
+      batch = await invokeLocalRuntime<RemoteRuntimeStreamEventsResult>(
+        IPC.localRuntimeStreamEvents,
+        binding.rootPath,
+        {
+          rootPath: binding.rootPath,
+          request,
+        },
+        {
+          isCancelled: isStaleActivePoll,
+          signal: pollAbort.signal,
+        },
+      );
+    }
+
+    if (isStaleActivePoll()) {
+      if (binding.kind === "local" && currentProjectBinding?.key !== binding.key) {
+        pinnedRuntimeEvents.releaseRuntimeEventSubscriptionIfUnpinned(binding);
+      }
       nextDelayMs = 0;
       return;
     }
@@ -5010,6 +5050,9 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
       nextDelayMs = 2_000;
     }
   } finally {
+    if (pollAbort && activeRuntimeEventPollAbort === pollAbort) {
+      activeRuntimeEventPollAbort = null;
+    }
     remoteRuntimeEventInFlight = false;
     if (remoteRuntimeEventRepollWhenDone) {
       remoteRuntimeEventRepollWhenDone = false;
@@ -7302,17 +7345,20 @@ const adeBridge = {
         // not wait for them (`abandonPendingRemoteChanges`).
         windowBindingChanges.supersedePendingRemoteOpen();
         windowBindingChanges.abandonPendingRemoteChanges();
-        // Binding listeners run synchronously. Guard mutations before
-        // publishing the optimistic target, through success or rollback.
-        rememberProjectBinding(nextBinding);
-        return windowBindingChanges.queue(
+        const trackedSwitch = windowBindingChanges.trackLocalSwitch(normalizedRootPath);
+        // Queue (and synchronously dispatch when idle) BEFORE notifying
+        // binding listeners so IPC.projectSwitchToPath is ahead of any local
+        // runtime reads triggered synchronously by `rememberProjectBinding`.
+        const queued = windowBindingChanges.queue(
           "local",
           (binding) => binding.kind === "local" && binding.rootPath === normalizedRootPath,
           async (isLatest) => {
             try {
               // No clear around the switch: the read caches are per copy, and
               // none keeps an answer read while this change is on its way.
-              const project = await ipcRenderer.invoke(IPC.projectSwitchToPath, { rootPath: normalizedRootPath }) as ProjectInfo;
+              const invokePromise = ipcRenderer.invoke(IPC.projectSwitchToPath, { rootPath: normalizedRootPath }) as Promise<ProjectInfo>;
+              trackedSwitch.markDispatched();
+              const project = await invokePromise;
               // A later press owns the binding now; this answer is only its project.
               if (isLatest()) {
                 rememberProjectBinding(
@@ -7321,15 +7367,22 @@ const adeBridge = {
                     : localProjectBindingForRoot(project?.rootPath ?? normalizedRootPath),
                 );
               }
+              trackedSwitch.finish("succeeded");
               return project;
             } catch (error) {
+              trackedSwitch.markDispatched();
               // Exactly what main holds, never this switch's optimistic binding
               // (or an earlier one's that nobody confirmed).
               if (isLatest()) await windowBindingChanges.adoptMainBinding(isLatest, previousBinding);
+              trackedSwitch.finish("failed");
               throw error;
             }
           },
         );
+        // Binding listeners run synchronously. Guard mutations before
+        // publishing the optimistic target, through success or rollback.
+        rememberProjectBinding(nextBinding);
+        return queued;
       });
     },
     inspectRemoval: async (rootPath: string): Promise<ProjectRemovalReport> =>
@@ -8812,7 +8865,11 @@ const adeBridge = {
         });
       }
       if (pin) {
-        return ipcRenderer.invoke(IPC.localRuntimeListActionRegistry, { rootPath: pin.rootPath });
+        return invokeLocalRuntime<AdeActionRegistryEntry[]>(
+          IPC.localRuntimeListActionRegistry,
+          pin.rootPath,
+          { rootPath: pin.rootPath },
+        );
       }
       noteDefaultMachineRoute("actions", "listRegistry", "actions.listRegistry");
       const binding = await getRemoteProjectBinding({ fresh: true });
@@ -8824,9 +8881,13 @@ const adeBridge = {
       }
       const localBinding = await getLocalProjectBinding({ fresh: true });
       if (localBinding) {
-        return ipcRenderer.invoke(IPC.localRuntimeListActionRegistry, {
-          rootPath: localBinding.rootPath,
-        });
+        return invokeLocalRuntime<AdeActionRegistryEntry[]>(
+          IPC.localRuntimeListActionRegistry,
+          localBinding.rootPath,
+          {
+            rootPath: localBinding.rootPath,
+          },
+        );
       }
       return ipcRenderer.invoke(IPC.adeActionsListRegistry);
     },
@@ -11704,6 +11765,7 @@ const adeBridge = {
     getOwnerSnapshot: async (
       args: ComputerUseOwnerSnapshotArgs,
       pin?: OpenProjectBinding | null,
+      options?: { fresh?: boolean },
     ): Promise<ComputerUseOwnerSnapshot> =>
       pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<ComputerUseOwnerSnapshot>(
@@ -11714,7 +11776,10 @@ const adeBridge = {
           )
         : computerUseOwnerSnapshotCache.get(
             serializeIpcCacheArgs(args),
-            boundCopyCacheLoad(pin, "computer_use_artifacts", "getOwnerSnapshot", { args }),
+            {
+              ...boundCopyCacheLoad<ComputerUseOwnerSnapshot>(pin, "computer_use_artifacts", "getOwnerSnapshot", { args }),
+              force: options?.fresh === true,
+            },
           ),
     deleteArtifacts: async (
       args: ComputerUseArtifactDeleteArgs,
@@ -15786,19 +15851,19 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.mcpRegistrySetSecret, args),
     removeSecret: (args: McpRegistrySecretRef): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryRemoveSecret, args),
-    syncWhere: (args: { server: string; where: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+    syncWhere: (args: { server: string; connectionId?: string; where: WhereScope | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistrySyncWhere, args),
-    pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
+    pruneSecrets: (args: { server: string; connectionId?: string; keep: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryPruneSecrets, args),
     scan: (args: { projectRoot: string | null }): Promise<McpRegistryScan> =>
       ipcRenderer.invoke(IPC.mcpRegistryScan, args),
-    import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }): Promise<McpRegistryImportResult> =>
+    import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string }): Promise<McpRegistryImportResult> =>
       ipcRenderer.invoke(IPC.mcpRegistryImport, args),
     signIn: (args: { server: McpRegistryServer }): Promise<McpRegistrySignInResult> =>
       ipcRenderer.invoke(IPC.mcpRegistrySignIn, args),
     cancelSignIn: (args: { server: string }): Promise<boolean> =>
       ipcRenderer.invoke(IPC.mcpRegistryCancelSignIn, args),
-    signOut: (args: { server: string }): Promise<McpRegistryResult<null>> =>
+    signOut: (args: { server: string; connectionId?: string }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistrySignOut, args),
     /**
      * Registry servers a chat's running agent lacks or still has after a removal, read on the

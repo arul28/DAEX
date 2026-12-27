@@ -6,8 +6,8 @@
  * plan, as the fallback when NoMac refuses. A free plan's phone is NoMac's
  * alone; when NoMac refuses it, the person is told the phone is busy. A paid
  * plan's Revyl use stops at the plan's own price each period
- * (`revylLimitMicros`), so a paying account never costs more at Revyl than
- * it pays; past it, a refusal is the same busy answer with no upgrade line. A tester
+ * (`revylLimitMicros`), so a paying account's phones never cost more at
+ * Revyl than it pays (app builds: `deviceBuildLimitMicros`); past it, a refusal is the same busy answer with no upgrade line. A tester
  * (on the iPhone's beta list) may pick one provider for every phone of theirs
  * (`cloud_phone_beta.provider`, set from a beta app's toggle,
  * `POST /cloud/phone/provider`): only that one, never another quietly.
@@ -92,6 +92,13 @@ export const phoneBusy = (plan: "free" | "paid" = "free"): Response =>
  * on Pro and 830 on Max. Internal: never shown or named to the person.
  */
 export const revylLimitMicros = (priceUsd: number): number => Math.round(priceUsd * 1_000_000);
+
+/**
+ * What install links and TestFlight builds may cost DAEX at Revyl in one
+ * period: the plan's price, and never under $10 (about 166 minutes), so Plus
+ * gets no less than Free (owner, 2026-12-26). Internal, like the limit above.
+ */
+export const deviceBuildLimitMicros = (priceUsd: number): number => revylLimitMicros(Math.max(10, priceUsd));
 
 /**
  * What the account's Revyl use cost ADE since `periodStart`: its phones, each

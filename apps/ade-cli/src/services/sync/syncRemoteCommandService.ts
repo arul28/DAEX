@@ -1,4 +1,5 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
+import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
 import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../../desktop/src/shared/lead";
 import { spawnTakeoverMark, unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
@@ -5428,6 +5429,8 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       : await resolveTrackedCliUserMcp({
         provider,
         cwd: resolveLaneWorktreePathForSync(args, parsed.laneId),
+        projectRoot: args.projectRoot,
+        primaryRoot: () => args.laneService?.getPrimaryLane?.()?.worktreePath,
         instance: resolvedInstance,
         presetEnv: remotePreset?.env ?? null,
       });
@@ -6083,6 +6086,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
       laneService: args.laneService,
       ptyService: args.ptyService,
+      projectRoot: args.projectRoot ?? null,
       sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
       logger: args.logger,
       ...(agentChatService
@@ -6189,6 +6193,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").cancelScheduledWork({
       sessionId: requireString(payload.sessionId, "chat.cancelScheduledWork requires sessionId."),
       scheduleId: requireString(payload.scheduleId, "chat.cancelScheduledWork requires scheduleId."),
+      ifUnchanged: readScheduledWorkIdentity(payload.ifUnchanged),
     }));
   // Owner-only: unlike cancelling a row, resuming now spends a provider turn.
   register("chat.resumeUsageLimitNow", { viewerAllowed: false, queueable: false }, async (payload) =>

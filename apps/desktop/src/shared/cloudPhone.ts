@@ -62,8 +62,7 @@ export const CLOUD_PHONE_SPEND_ACTIONS = [
  * Builds with no phone (`build`, a compile check; `release`, a signed App
  * Store build sent to App Store Connect) and their logs (`buildLog`): no
  * credits are spent (the runner's time is ADE's), so agents use them without
- * the spending guard; `build` refuses where builds need the phone, and
- * `release` on the Free plan.
+ * the spending guard. Signed releases and install links share a monthly limit.
  */
 export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "release", "buildUnsignedIpa", "buildLog"] as const;
 

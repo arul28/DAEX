@@ -50,6 +50,16 @@ const DOC_ASSET = /^(?:(?:assets|logo|media)\/.+\.(?:gif|jpg|md|png|svg|webp)|do
 const under = (...dirs) => (file) => dirs.some((dir) => file.startsWith(dir));
 const shipped = (...dirs) => (file) => under(...dirs)(file) && !TEST.test(file);
 
+// A server-only PR needs the web build when an import reaches it from the
+// renderer, shared code or build tools. Other inputs (including deletions)
+// keep the broad desktop rule below.
+const SERVER_OR_DOC = /^(?:apps\/(?:desktop\/src\/(?:main|preload)|ade-cli\/src)\/.+\.tsx?|docs\/.+\.mdx?)$/;
+const WEB_CLIENT = shipped(
+  "apps/desktop/src/renderer/", "apps/desktop/src/shared/",
+  "apps/desktop/vite.", "apps/desktop/tailwind.", "apps/desktop/postcss.",
+  "apps/desktop/scripts/sceneThreeBundle.mjs", "apps/desktop/scripts/check-webclient-entry.mjs",
+);
+
 /**
  * The files each skippable job checks. secret-scan, docs and
  * windows-foundation are not here: scope never skips them. `types` follows
@@ -229,6 +239,9 @@ export function plan(changed, { files, read, durationsOf }, labels = []) {
   const needed = (job) => {
     const { checks, types, typed, direct, label } = JOBS[job];
     if (labels.includes(label)) return true;
+    if (job === "build-webclient" && changed.every((file) => present.has(file) && SERVER_OR_DOC.test(file))) {
+      return [...reached.run].some(WEB_CLIENT);
+    }
     if (typed && !changed.some((file) => CODE.test(file) || file.endsWith(".json"))) return false;
     return [...(direct ? changed : types ? reached.types : reached.run)].some(checks);
   };

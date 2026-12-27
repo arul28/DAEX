@@ -404,7 +404,13 @@ function desktopVisibleRosterRows(rows: TerminalSessionRow[], visibleLaneIds: Se
     // roster entry whether it is live or ended — the hub must list every CLI
     // session, not just agent chats.
     return true;
-  });
+  }).map((row) => (
+    // A Lead is never settled or snoozed. Its own computer clears an older row
+    // at startup (`reopenSettledLeads`); one it has not opened yet still says so.
+    row.lead_json && (row.settled_at || row.snoozed_until) && parseSessionLeadConfigJson(row.lead_json)
+      ? { ...row, settled_at: null, snoozed_until: null, snoozed_at: null }
+      : row
+  ));
 }
 
 /** A project with nothing to show; a fresh object each call. */

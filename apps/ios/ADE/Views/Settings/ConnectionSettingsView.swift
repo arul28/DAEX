@@ -372,7 +372,9 @@ struct ConnectionSettingsView: View {
     case .chat: SettingsChatPage(syncService: syncService)
     case .voice: SettingsVoicePage()
     case .providers: SettingsProvidersPage(syncService: syncService)
-    case .integrations: SettingsIntegrationsPage(syncService: syncService)
+    case .integrations:
+      SettingsIntegrationsPage(syncService: syncService)
+        .id(account.currentPairingAuthorization?.generation)
     case .passwords:
       // A stale link from before a sign-out still lands on the page, which
       // says it needs an account rather than showing an empty vault.
@@ -383,7 +385,8 @@ struct ConnectionSettingsView: View {
         CloudSettingsPage(syncService: syncService)
       }
     case .projects:
-      SettingsProjectsPage()
+      SettingsProjectsPage(syncService: syncService)
+        .id(account.currentPairingAuthorization?.generation)
     case .notifications:
       ADESettingsPage(route: .notifications) {
         SettingsPushDeliverySection(
@@ -1215,9 +1218,10 @@ func settingsMachineRowErrorsRetiring<Failure>(
 // MARK: - Settings › Projects
 
 /// The account's projects, one list whatever computer holds them.
-/// Tapping a project opens `ProjectLocationScreen` to inspect folders, clone
-/// onto another machine, or change the main checkout used for new lanes.
+/// Tapping a project opens `SettingsProjectDetailPage` to manage which DAEX MCP
+/// accounts apply to the project and open `ProjectLocationScreen` for folders and copies.
 private struct SettingsProjectsPage: View {
+  let syncService: SyncService
   @ObservedObject private var store = AccountProjectStore.shared
   @ObservedObject private var account = AccountService.shared
 
@@ -1238,7 +1242,7 @@ private struct SettingsProjectsPage: View {
           ADESettingsRows {
             ForEach(projects) { project in
               NavigationLink {
-                ProjectLocationScreen(projectId: project.id)
+                SettingsProjectDetailPage(projectId: project.id, syncService: syncService)
               } label: {
                 ADESettingsRow(
                   title: project.shownName,

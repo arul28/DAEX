@@ -23,6 +23,7 @@ import { wrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { githubExtraHeaderGitEnv, runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { COMPACT_FIRST_MIN_TOKENS, compactFirstIdleMs, compactFirstIdleMsFromEnv, compactFirstMinTokensFromEnv, compactFirstOffer, compactFirstSupportedProvider, startsNewProviderContext, warmIdleCompactAtMs } from "../../../shared/compactFirst";
+import { CHANGED_WHILE_ASLEEP_MESSAGE, isScheduledWorkUnchanged } from "../../../shared/chatActionsGuard";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import type { CtoAccountCopyRoutine } from "../../../shared/ctoAccountCopy";
 import {
@@ -272,6 +273,7 @@ import {
   createChatScheduledWorkScheduler,
   isSteadyRecurringCron,
   nextChatScheduledCronFireAt,
+  type ChatScheduledWorkCheck,
   type ChatScheduledWorkRecord,
   type ChatScheduledWorkScheduler,
   type ChatScheduledWorkStatus,
@@ -618,11 +620,14 @@ import {
   LEAD_PROMPT_REVOKED,
 } from "./leadPrompt";
 import {
+  ALREADY_LEAD_REFUSAL,
   isLeadSession,
+  leadMadeByAgent,
   normalizeSessionLeadConfig,
   type LeadChildReportMode,
   type SessionLeadConfig,
 } from "../../../shared/lead";
+import { crewWaitsForLine, leadWaitsForLine } from "../../../shared/leadRestLine";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
 import { createPersistedRateWindow } from "../shared/persistedRateWindow";
 import { withDeadline } from "../shared/withTimeout";
@@ -812,6 +817,7 @@ import {
   resolveDaexCliCommand,
   resolveMcpRegistryForLaunch,
   resolveNativeMcpBlock,
+  type McpRegistryLaunch,
   type NativeMcpBlock,
 } from "./mcpRegistryLaunch";
 import { leaseAppsBridge, leaseMcpBridge, type BridgeLease } from "./sharedMcpBridge";
@@ -822,8 +828,10 @@ import { assembleAdeChatContextParts, type AdeChatContextPart, type AdeChatConte
 import { codexConfiguredMcpServers, codexHomeDir } from "../mcp/codexMcpOff";
 import { providerOwnMcpServerNames } from "../mcp/mcpProviderConfigScan";
 import {
+  mcpOAuthTokenState,
   mcpOAuthVaultKey,
   mcpRegistrySignInGap,
+  mcpRegistrationSlot,
   mcpRegistryState,
   parseMcpOAuthToken,
   sameMcpServerUrl,
@@ -834,7 +842,7 @@ import { noteMcpTurnedAway } from "../mcp/mcpTurnedAway";
 import { mcpLaunchRecord, mcpLaunchTarget, registryServerOfTool, withStandIns, type McpLaunchRecord } from "../mcp/mcpLaunchRecord";
 import { isMcpSignInFailure } from "../mcp/mcpSignInFailure";
 import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
-import type { McpRegistryAuthLookup } from "../mcp/mcpRegistryService";
+import type { McpRegistryAuthLookup, McpRegistryAuthLookupContext } from "../mcp/mcpRegistryService";
 import { createChatUserMcp, type ClaudeMcpOptions } from "../mcp/chatUserMcp";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import {
@@ -1507,6 +1515,7 @@ import {
   stepCtoQuietTurn,
   type CtoQuietTurnState,
 } from "./ctoQuietTurn";
+import { COMMAND_WITHOUT_TEXT, leadNoReplyRunningNote, leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn, type LeadWakeTurn } from "./leadQuietTurn";
 import { createCtoReviewTurns, ctoLearnedEvent } from "./ctoLearningLoop";
 import {
   ctoReactableMessage,
@@ -7006,30 +7015,6 @@ type ReconstructionSectionSpan = {
   /** Character offset of the section's first character within the prefix. */
   start: number;
 };
-
-/** What a Lead's background wake turn has done so far, for `daex chat no-reply`. */
-type LeadWakeTurn = {
-  /** The Lead ended this turn with no reply: its later events are internal and its `done` is quiet. */
-  silent: boolean;
-  /** An error or a card already reached the person, so the end is not quiet. */
-  surfaced: boolean;
-  /** An explicit user update reached the person: it shows, and the end still tells them, even when the rest is hidden. */
-  updated?: boolean;
-  /** Characters of normal reply text written in this turn. */
-  replyChars: number;
-};
-
-/** The events of a silent Lead turn that say what it did; status, errors, cards and `done` stay as they are. */
-const LEAD_INTERNAL_EVENT_TYPES: ReadonlySet<AgentChatEvent["type"]> = new Set<AgentChatEvent["type"]>([
-  "text", "reasoning", "tool_call", "tool_result", "command", "file_change", "web_search",
-]);
-
-function asLeadInternalEvent(event: AgentChatEvent): AgentChatEvent {
-  if (!LEAD_INTERNAL_EVENT_TYPES.has(event.type)) return event;
-  const metadata = (event as { metadata?: AgentChatEventMetadata | null }).metadata;
-  if (metadata?.leadUserUpdate === true || metadata?.leadInternal === true) return event;
-  return { ...event, metadata: { ...(metadata ?? {}), leadInternal: true } } as AgentChatEvent;
-}
 
 /**
  * The epoch directives that live only in memory. Each is re-sent when its key
@@ -15114,7 +15099,7 @@ export function createAgentChatService(args: {
   getVoiceActionServices?: () => VoiceActionServicesMap | null;
   pipeMcp?: (stream: import("node:stream").Duplex, target:
     | { url: string; headers?: Record<string, string> }
-    | { serverName: string; projectRoot: string; cwd: string; isPersonalChat: boolean }
+    | { serverName: string; projectRoot: string; cwd: string; isPersonalChat: boolean; scoutBotId?: string | null }
   ) => Promise<void>;
   /**
    * One account-vault secret by key, or null when this machine does not hold
@@ -15132,7 +15117,7 @@ export function createAgentChatService(args: {
   /** Resolve an ADE registry MCP sign-in from the owning brain's account vault. */
   resolveMcpAuthToken?: ((
     serverUrl: string,
-    lookupContext?: { serverName?: string | null; projectRoot?: string | null; isPersonalChat?: boolean },
+    lookupContext?: McpRegistryAuthLookupContext,
   ) => Promise<McpRegistryAuthLookup>) | null;
   /** Optional main-process analytics sink for successful desktop voice starts. */
   analytics?: FeatureAnalytics | null;
@@ -15818,6 +15803,7 @@ export function createAgentChatService(args: {
       isPersonalChat,
       scoutBotId: isPersonalChat || projectCtoBotSet() ? null : scoutIdOfSession(session),
       callerServers: session.mcpServers ?? null,
+      readSecret: (key) => args.readAccountSecret?.(key) ?? null,
     });
   };
   const chatMcpTarget = (managed: ManagedChatSession) => ({
@@ -15878,7 +15864,9 @@ export function createAgentChatService(args: {
     // Passed with no credential and turned away: Settings shows "Needs
     // sign-in" for it on this computer until someone signs in.
     const adeHome = args.machineAdeHome?.trim();
-    if (adeHome && target.url && target.credential == null) noteMcpTurnedAway(adeHome, server, target.url, logger);
+    if (adeHome && target.url && target.credential == null) {
+      noteMcpTurnedAway(adeHome, mcpRegistrationSlot({ name: server, connectionId: target.binding?.connectionId }), target.url, logger);
+    }
   };
 
   /**
@@ -15914,7 +15902,10 @@ export function createAgentChatService(args: {
    * profile (side jobs, embedders, personal chats), get none: those callers
    * decide their own servers.
    */
-  const registryMcpServersForChat = (managed: ManagedChatSession): { servers: CallerMcpServers; gaps: string[]; withheld: string[]; ownKeyed: string[] } | null => {
+  const registryMcpServersForChat = (managed: ManagedChatSession): {
+    servers: CallerMcpServers; gaps: string[]; withheld: string[]; ownKeyed: string[];
+    bindings?: McpRegistryLaunch["bindings"];
+  } | null => {
     const adeHome = args.machineAdeHome?.trim();
     if (!adeHome) return null;
     if (managed.session.strictMcpConfig === true || managed.session.sessionProfile === "light") return null;
@@ -15946,6 +15937,7 @@ export function createAgentChatService(args: {
     });
     return {
       servers: registry.servers ?? {},
+      bindings: registry.bindings,
       gaps: mcpRegistryLaunchNotices(registry),
       withheld: registry.withheld.map((entry) => entry.server),
       ownKeyed: registry.ownKeyed,
@@ -15975,6 +15967,7 @@ export function createAgentChatService(args: {
     if (mcpRegistryLaunchedBySession.get(managed)?.epoch !== epoch) {
       const native = target.blocked ? chatUserMcp.nativeServers(target) : [];
       mcpRegistryLaunchedBySession.set(managed, mcpLaunchRecord(epoch, registry.servers, Object.keys(passed ?? {}), {
+        bindings: registry.bindings,
         blocked: native.filter((server) => server.blocked).map((server) => server.name),
         disabled: native.filter((server) => server.disabled).map((server) => server.name),
       }));
@@ -15996,9 +15989,11 @@ export function createAgentChatService(args: {
     const servers = readCachedMcpRegistry(adeHome, args.projectRoot).cached?.servers ?? [];
     return Object.fromEntries(names.map((name) => {
       const server = servers.find((entry) => entry.name === name);
-      const token = parseMcpOAuthToken(args.readAccountSecret?.(mcpOAuthVaultKey(name)));
-      const signIn = token && token.url === server?.url ? token.signedInAt ?? token.clientId : null;
-      return [name, createHash("sha256").update(JSON.stringify([server?.url ?? null, signIn])).digest("hex").slice(0, 16)];
+      const token = server ? parseMcpOAuthToken(args.readAccountSecret?.(mcpOAuthVaultKey(server))) : null;
+      const signIn = server && token && mcpOAuthTokenState(token, server) !== "none"
+        ? token.signedInAt ?? token.clientId : null;
+      const identity = [server?.connectionId ?? null, server?.url ?? null, signIn];
+      return [name, createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 16)];
     }));
   };
 
@@ -16033,7 +16028,7 @@ export function createAgentChatService(args: {
       ...(registry?.withheld ?? []),
       ...[...(hits ?? [])].filter(([name, refusedUnder]) => {
         const server = current[name];
-        return server && server.type !== "stdio" && !ownKeyed.has(name) && mcpLaunchTarget(server).key === refusedUnder;
+        return server && server.type !== "stdio" && !ownKeyed.has(name) && mcpLaunchTarget(server, registry?.bindings?.get(name)).key === refusedUnder;
       }).map(([name]) => name),
     ])].filter((name) => !callerOwns(name)).sort();
     const target = chatMcpTarget(managed);
@@ -16047,7 +16042,7 @@ export function createAgentChatService(args: {
       .filter((name) => !callerOwns(name)).sort();
     const added: CallerMcpServers = {};
     for (const [name, server] of Object.entries(current)) {
-      if (launched.targets.get(name)?.key !== mcpLaunchTarget(server).key && !callerOwns(name)) added[name] = server;
+      if (launched.targets.get(name)?.key !== mcpLaunchTarget(server, registry?.bindings?.get(name)).key && !callerOwns(name)) added[name] = server;
     }
     const leftOut = chatUserMcp.registryServersLeftToProvider(target, added);
     const missing = [...new Set([...Object.keys(added).filter((name) => !leftOut.has(name)), ...switchedOn])]
@@ -16186,12 +16181,14 @@ export function createAgentChatService(args: {
   const registryShim = async (managed: ManagedChatSession, name: string) => {
     const pipe = args.pipeMcp;
     const isPersonalChat = isPersonalSession(managed.session);
+    const scoutBotId = isPersonalChat || projectCtoBotSet() ? null : scoutIdOfSession(managed.session);
     if (!pipe) return registryBridgeLaunch(name, {
+      scoutBotId,
       adeHome: args.machineAdeHome, projectRoot: isPersonalChat ? null : args.projectRoot, isPersonalChat,
     });
     const config = await chatBridge(managed, "registry/" + name, () => leaseMcpBridge({
       pipe: stream => pipe(stream, {
-        serverName: name, projectRoot: args.projectRoot, cwd: managed.laneWorktreePath, isPersonalChat,
+        serverName: name, projectRoot: args.projectRoot, cwd: managed.laneWorktreePath, isPersonalChat, scoutBotId,
       }),
     }));
     return mcpShimLaunch(config);
@@ -16232,7 +16229,7 @@ export function createAgentChatService(args: {
     if (!renewable.length && !appsWarm) return attachApps();
     const renewAll = renewable.length ? renewMcpSignInsForLaunch(renewable, (entry) => args.resolveMcpAuthToken!(entry.url, {
       serverName: entry.name,
-      ...(scoutBotId ? {} : { projectRoot: args.projectRoot }),
+      ...(scoutBotId ? { scoutBotId } : { projectRoot: args.projectRoot }),
     })) : null;
     const epoch = runtimeTeardownEpoch(managed);
     return Promise.all([renewAll, appsWarm]).then(() => {
@@ -33989,16 +33986,20 @@ export function createAgentChatService(args: {
     );
   };
 
-  /** Children of a Lead still at work, here or on other machines: the crew it may still hear from. */
-  const countRunningCrew = (leadSessionId: string): number => {
+  /**
+   * Children of a Lead still at work, here or on other machines: the crew it may still hear from. `watchers`: also one
+   * whose only work is a monitor, which wakes it.
+   */
+  const countRunningCrew = (leadSessionId: string, { watchers = true }: { watchers?: boolean } = {}): number => {
     let count = getExternalParentRouter()?.countActiveRemoteChildren?.(leadSessionId) ?? 0;
     for (const child of managedSessions.values()) {
       if (child.deleted || child.session.spawnKind !== "subagent") continue;
       if (child.session.orchestrationParentSessionId?.trim() !== leadSessionId) continue;
+      const background = runtimeBackgroundWork(child.runtime ?? null);
       if (
         child.session.status === "active"
         || runtimeMidTurn(child)
-        || totalBackgroundWork(runtimeBackgroundWork(child.runtime ?? null)) > 0
+        || (watchers ? totalBackgroundWork(background) : background?.workingCount ?? 0) > 0
       ) count += 1;
     }
     return count;
@@ -34034,18 +34035,10 @@ export function createAgentChatService(args: {
       && !managed.leadTurnPersonWrote
       && getSessionLead(managed.session.id)
     ) {
-      managed.leadWakeTurn = { silent: false, surfaced: false, replyChars: 0 };
+      managed.leadWakeTurn = newLeadWakeTurn();
     }
     const leadWake = managed.leadWakeTurn;
-    if (leadWake) {
-      if (decoratedEvent.type === "error" || decoratedEvent.type === "approval_request" || decoratedEvent.type === "structured_question") {
-        leadWake.surfaced = true;
-        leadWake.silent = false;
-      } else if (decoratedEvent.type === "text" && decoratedEvent.metadata?.leadUserUpdate !== true) {
-        leadWake.replyChars += decoratedEvent.text.trim().length;
-      }
-      if (leadWake.silent) decoratedEvent = asLeadInternalEvent(decoratedEvent);
-    }
+    if (leadWake) decoratedEvent = stepLeadWakeTurn(leadWake, decoratedEvent, managed.session.provider);
     // A child's raw report in a Lead's thread is crew traffic: clients keep it
     // in the Managing pane and out of the conversation.
     if (
@@ -34094,7 +34087,7 @@ export function createAgentChatService(args: {
       // Lead's background wake it ended with no reply, and a subagent chat.
       // Every client reads these off the event itself.
       const leadQuietDone = Boolean(
-        leadWake?.silent
+        leadWakeEndsQuiet(leadWake, () => getSessionLead(managed.session.id)?.quietBackgroundWakes === true)
         && decoratedEvent.status === "completed"
         && !hasLivePendingInput(managed)
         && !hasMirroredChildPendingInput(managed)
@@ -34239,7 +34232,7 @@ export function createAgentChatService(args: {
           const opensTurn = !decoratedEvent.steerId
             || (decoratedEvent.deliveryState === "delivered" && !managed.leadTurnPersonWrote && !managed.leadWakeTurn);
           if (opensTurn && getSessionLead(managed.session.id)) {
-            managed.leadWakeTurn = { silent: false, surfaced: false, replyChars: 0 };
+            managed.leadWakeTurn = newLeadWakeTurn();
             managed.leadTurnPersonWrote = false;
           }
         } else if (!isDroppedSteerDeliveryState(decoratedEvent.deliveryState)) {
@@ -35020,7 +35013,7 @@ export function createAgentChatService(args: {
     }
     const liveCommandEvent: AgentChatEvent = {
       type: "command",
-      command: "command",
+      command: COMMAND_WITHOUT_TEXT,
       cwd: managed.laneWorktreePath,
       output: delta,
       itemId,
@@ -35033,7 +35026,7 @@ export function createAgentChatService(args: {
     }
     const storedCommandEvent: AgentChatEvent = {
       type: "command",
-      command: "command",
+      command: COMMAND_WITHOUT_TEXT,
       cwd: managed.laneWorktreePath,
       output: compacted?.text ?? delta,
       itemId,
@@ -49370,6 +49363,7 @@ export function createAgentChatService(args: {
     }));
     const personal = isPersonalSession(managed.session);
     const bridgeEnv = buildRegistryBridgeContextEnv({
+      scoutBotId: personal || projectCtoBotSet() ? null : scoutIdOfSession(managed.session),
       adeHome: args.machineAdeHome,
       projectRoot: personal ? null : args.projectRoot,
       isPersonalChat: personal,
@@ -57651,7 +57645,7 @@ export function createAgentChatService(args: {
       if (compacted) state.commandOutputStorageClosedItemIds.add(itemId);
       const commandEvent: AgentChatEvent = {
         type: "command",
-        command: "command",
+        command: COMMAND_WITHOUT_TEXT,
         cwd: managed.laneWorktreePath,
         output: compacted?.text ?? delta,
         itemId,
@@ -58726,7 +58720,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, {
           type: "activity",
           activity: "running_command",
-          detail: String(item.command ?? "command"),
+          detail: String(item.command ?? COMMAND_WITHOUT_TEXT),
           turnId,
         });
       }
@@ -58740,7 +58734,7 @@ export function createAgentChatService(args: {
       if (commandSource === "userShell") runtime.userShellItemIds.add(itemId);
       emitChatEvent(managed, {
         type: "command",
-        command: String(item.command ?? "command"),
+        command: String(item.command ?? COMMAND_WITHOUT_TEXT),
         cwd: String(item.cwd ?? managed.laneWorktreePath),
         output,
         itemId,
@@ -69391,14 +69385,6 @@ export function createAgentChatService(args: {
       }
     },
   });
-  try {
-    // Chats this service keeps state for: a synced row of another machine's Lead is not ours to change.
-    const cleared = sessionService.clearStaleLeadDrawings?.((sessionId) => readPersistedState(sessionId) !== null) ?? 0;
-    if (cleared > 0) logger.info("agent_chat.lead_avatar_stale_drawings_cleared", { count: cleared });
-  } catch (error) {
-    logger.warn("agent_chat.lead_avatar_stale_drawings_failed", { error: getErrorMessage(error) });
-  }
-
   const forgetLeadState = (sessionId: string): void => {
     leadAvatars.forget(sessionId);
     lastKnownLeads.delete(sessionId);
@@ -69424,10 +69410,15 @@ export function createAgentChatService(args: {
     if (chatState && isPersonalSession(chatState)) {
       throw new AdeExpectedError("Personal chats cannot be DAEX Leads.", "user");
     }
+    if (chatState?.sideChatParentSessionId) {
+      throw new AdeExpectedError("Side chats cannot be DAEX Leads.", "user");
+    }
     if (chatState?.identityKey || chatState?.botId?.trim() || row.identityKey) {
       throw new AdeExpectedError("CTO and Scout threads cannot be changed to or from a DAEX Lead.", "user");
     }
     const previousLead = getSessionLead(sessionId);
+    // The person can make it one while an agent's request is on its way: theirs stays.
+    if (args.byAgent && previousLead) throw new AdeExpectedError(ALREADY_LEAD_REFUSAL, "user");
     const updated = sessionService.setLead(sessionId, previousLead && args.lead && !args.generateAvatar
       ? leadAvatars.editedLead(sessionId, previousLead, args.lead)
       : args.lead);
@@ -69531,7 +69522,8 @@ export function createAgentChatService(args: {
   /**
    * `daex chat no-reply`: a Lead ends a background wake with nothing to tell
    * the person. What it writes from here on is tagged `leadInternal`, and its
-   * `done` is `quiet`, which hides the whole turn by its id. What the turn
+   * `done` is `quiet`, which hides the whole turn by its id. New facts later in
+   * the turn open it again (`stepLeadWakeTurn`). What the turn
    * already wrote is not rewritten: history merges the live ring with the
    * transcript by payload (`envelopeDedupKey`), so a changed copy would show
    * twice. Refused on a turn the person wrote in, and on one that already
@@ -69568,7 +69560,8 @@ export function createAgentChatService(args: {
       };
     }
     wake.silent = true;
-    return { silent: true };
+    const note = leadNoReplyRunningNote(wake);
+    return { silent: true, ...(note ? { note } : {}) };
   };
 
   const postLeadUserUpdate = (args: PostLeadUserUpdateArgs): { ok: boolean } => {
@@ -72211,13 +72204,13 @@ export function createAgentChatService(args: {
     }
     const actor = publicArgs.runtimeActor;
     // A snapshot is written into the account's preset list: an agent's create
-    // runs on the list as it stands. Lead mode is strictly the person's call:
-    // no runtime actor (agent, CTO, or Scout) may start a Lead.
+    // runs on the list as it stands. A chat it starts may be a Lead, without
+    // the drawn look the person pays for.
     if (actor?.kind === "agent") {
       delete publicArgs.presetSnapshot;
     }
-    if (actor) {
-      delete publicArgs.lead;
+    if (actor && publicArgs.lead) {
+      publicArgs.lead = leadMadeByAgent(publicArgs.lead) ?? undefined;
     }
     // A recovery continues an earlier chat; it is not a launch by the actor.
     const agentLaunch = !publicArgs.orchestrationParentSessionId?.trim()
@@ -86545,20 +86538,19 @@ export function createAgentChatService(args: {
         const row = request && typeof request === "object" ? request as Record<string, unknown> : {};
         const serverUrl = typeof row.serverUrl === "string" ? row.serverUrl : typeof row.url === "string" ? row.url : "";
         const serverName = typeof row.serverName === "string" ? row.serverName : "This MCP server";
-        // ADE already hands authenticated registry servers to Copilot through
-        // mcpServers.Authorization. They need no OAuth handoff or sign-in card.
-        const configuredServers = callerMcpServersForLaunch(target) ?? {};
-        const alreadyAuthorized = serverUrl && Object.values(configuredServers).some((server) =>
-          server.type !== "stdio" && sameMcpServerUrl(server.url, serverUrl)
-          && Object.entries(server.headers ?? {}).some(([name, value]) =>
-            name.toLowerCase() === "authorization" && Boolean(value.trim()),
-          ),
-        );
-        if (alreadyAuthorized) return { kind: "cancelled" };
-        if (serverUrl && args.resolveMcpAuthToken) {
+        // Only a server DAEX actually handed to this runtime may request its
+        // sign-in. An independent provider config can have the same name or URL.
+        const launch = mcpRegistryLaunchedBySession.get(target);
+        const launched = launch?.targets.get(serverName);
+        if (isPersonalSession(target.session) || target.session.strictMcpConfig === true || target.session.sessionProfile === "light"
+          || target.session.mcpServers?.[serverName]) return { kind: "cancelled" };
+        if (serverUrl && args.resolveMcpAuthToken && launch?.epoch === runtimeTeardownEpoch(target)
+          && launch.passed.has(serverName) && launched?.binding && launched.url && sameMcpServerUrl(launched.url, serverUrl)) {
           const token: McpRegistryAuthLookup = await args.resolveMcpAuthToken(serverUrl, {
             serverName,
+            expected: launched.binding,
             projectRoot: args.projectRoot,
+            scoutBotId: !projectCtoBotSet() ? scoutIdOfSession(target.session) : null,
             isPersonalChat: isPersonalSession(target.session),
           }).catch((error: unknown): McpRegistryAuthLookup => {
             logger.warn("agent_chat.copilot_mcp_auth_lookup_failed", {
@@ -86568,6 +86560,7 @@ export function createAgentChatService(args: {
             });
             return { registryConfigured: false };
           });
+          if (target.deleted || launch.epoch !== runtimeTeardownEpoch(target)) return { kind: "cancelled" };
           if (token.accessToken) return { kind: "token", accessToken: token.accessToken, expiresIn: token.expiresIn ?? 3600 };
           const registryName = token.serverName ?? serverName;
           // Origin and path only: a query string can carry a token.
@@ -86579,12 +86572,14 @@ export function createAgentChatService(args: {
               return "its URL";
             }
           })();
-          const signInMessage = token.off
+          const signInMessage = token.unmatched
+            ? `${serverName} no longer matches a saved account. Review its connection in Settings → Integrations and refresh this chat.`
+            : token.off
             ? `${serverName} needs a sign-in, but ${registryName} is off here in ${BRAND.NAME}'s MCP servers. Turn it on in Settings → Integrations → MCP servers, then start a new chat.`
             : token.registryConfigured
               ? `${serverName} needs a sign-in. Sign in to ${registryName} from Settings → Integrations → MCP servers, then start a new chat.`
-              : `${serverName} needs a sign-in. Add it to ${BRAND.NAME}'s MCP servers (Settings → Integrations → MCP servers: Import, or Add with ${shownUrl}) and sign in once — every agent will use it.`;
-          const key = `${chatId}:${serverUrl || serverName}`;
+              : `${serverName} needs a sign-in. Add it to ${BRAND.NAME}'s MCP servers (Settings → Integrations → MCP servers: Import, or Add with ${shownUrl}) and choose which projects can use it.`;
+          const key = JSON.stringify([chatId, serverName, serverUrl]);
           if (!copilotMcpAuthNotices.has(key)) {
             copilotMcpAuthNotices.add(key);
             emitChatEvent(target, { type: "system_notice", noticeKind: "warning", severity: "warning", message: signInMessage });
@@ -97949,6 +97944,32 @@ export function createAgentChatService(args: {
     return children;
   };
 
+  /**
+   * What a Lead waits for through children here that only wait themselves (a
+   * timer, a pull request, a monitor), in words. Read at each save of a Lead at rest, so
+   * it costs one indexed query, and one read each of the watches, the moves and
+   * the scheduled work, however large the crew is: no child is loaded.
+   */
+  const leadCrewWaitsFor = async (leadSessionId: string): Promise<string | null> => {
+    const childIds = sessionService.listOpenCrewIds?.(leadSessionId) ?? [];
+    if (!childIds.length) return null;
+    await scheduledWorkReady;
+    const paused = projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true;
+    const wakeTimes = scheduledWorkScheduler?.nextWakeTimes(paused, isUpdateResumeScheduledWork);
+    const watches: ReadonlyMap<string, SessionActivePrWatch> = args.listActivePrWatches?.() ?? new Map();
+    // As in a row's summary: the watch of a chat that moved away is parked here.
+    const moves = crossMachineSource.readMoves(childIds.filter((id) => watches.has(id)));
+    return crewWaitsForLine(childIds.flatMap((id) => {
+      const wakeAt = wakeTimes?.get(id);
+      const child = {
+        activePrWatch: readCrossMachineMoveLock(moves.get(id)?.record) ? null : watches.get(id) ?? null,
+        nextWakeAt: wakeAt == null ? null : new Date(wakeAt).toISOString(),
+      };
+      const monitors = runtimeBackgroundWork(managedSessions.get(id)?.runtime ?? null)?.monitoringCount ?? 0;
+      return leadWaitsForLine(child) || monitors > 0 ? [child] : [];
+    }));
+  };
+
   // --- Event-driven waits ---------------------------------------------------
   /** Another live brain runs the chat; a CLI's terminal is claimed by the runtime that runs its PTY, not by a chat runtime claim. */
   const chatOwnedByAnotherBrain = (sessionId: string): boolean =>
@@ -97958,6 +97979,23 @@ export function createAgentChatService(args: {
     ownedElsewhere: chatOwnedByAnotherBrain(sessionId) ? true : null,
     crossMachineHandoff: readCrossMachineMove(sessionId)?.record,
   });
+  // At startup, on the Leads that live here now: these writes sync, so a Lead
+  // that moved away, is being moved, or runs under another brain is left to
+  // its owner. Runs here because the move records are readable only by now.
+  const ownsLeadNow = (sessionId: string): boolean =>
+    readPersistedState(sessionId) !== null && !isCrossMachineMovedCopy(sessionId) && !chatOwnedByAnotherBrain(sessionId);
+  try {
+    const cleared = sessionService.clearStaleLeadDrawings?.(ownsLeadNow) ?? 0;
+    if (cleared > 0) logger.info("agent_chat.lead_avatar_stale_drawings_cleared", { count: cleared });
+  } catch (error) {
+    logger.warn("agent_chat.lead_avatar_stale_drawings_failed", { error: getErrorMessage(error) });
+  }
+  try {
+    const reopened = sessionService.reopenSettledLeads?.(ownsLeadNow) ?? 0;
+    if (reopened > 0) logger.info("agent_chat.settled_leads_reopened", { count: reopened });
+  } catch (error) {
+    logger.warn("agent_chat.settled_leads_reopen_failed", { error: getErrorMessage(error) });
+  }
   const readEventWaitPr = async (fullName: string, number: number) => {
     const repo = await githubService?.detectRepo?.();
     if (!repo || !githubService?.apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
@@ -100309,7 +100347,7 @@ export function createAgentChatService(args: {
 
   const requestClaudeScheduledWorkCancellation = async (
     schedules: ChatScheduledWorkRecord[],
-    options: { awaitConfirmation: boolean; preserveAutoPause?: boolean },
+    options: { awaitConfirmation: boolean; preserveAutoPause?: boolean; check?: ChatScheduledWorkCheck },
   ): Promise<{
     schedules: ChatScheduledWorkRecord[];
     providerCancellationRequested: boolean;
@@ -100327,7 +100365,7 @@ export function createAgentChatService(args: {
     const originalPauseFlags = new Map(schedules.map((schedule) => [schedule.id, schedule.pausedFlag]));
     if (!preserveAutoPause) {
       await Promise.all(schedules.map(async (schedule) =>
-        await scheduledWorkScheduler!.setSchedulePaused(schedule.id, true) ?? schedule));
+        await scheduledWorkScheduler!.setSchedulePaused(schedule.id, true, { check: options.check }) ?? schedule));
     }
     const managed = managedSessions.get(sessionId);
     const currentProviderSessionId = (
@@ -100366,7 +100404,7 @@ export function createAgentChatService(args: {
         return;
       }
       await Promise.all(staleOwnerSchedules.map(async (schedule) =>
-        await scheduledWorkScheduler!.cancel(schedule.id) ?? schedule));
+        await scheduledWorkScheduler!.cancel(schedule.id, options.check) ?? schedule));
       logger.warn("agent_chat.claude_scheduled_work_forgotten_after_owner_change", {
         sessionId,
         scheduleCount: staleOwnerSchedules.length,
@@ -100476,6 +100514,7 @@ export function createAgentChatService(args: {
   const cancelScheduledWork = async ({
     sessionId,
     scheduleId,
+    ifUnchanged,
   }: AgentChatCancelScheduledWorkArgs): Promise<AgentChatCancelScheduledWorkResult> => {
     const normalizedSessionId = sessionId.trim();
     const normalizedScheduleId = scheduleId.trim();
@@ -100489,17 +100528,26 @@ export function createAgentChatService(args: {
       .list(normalizedSessionId)
       .find((schedule) => schedule.id === normalizedScheduleId);
     if (!existing) {
-      throw new AdeExpectedError(`Scheduled work '${normalizedScheduleId}' was not found in chat '${normalizedSessionId}'.`, "user");
+      throw new AdeExpectedError(ifUnchanged
+        ? CHANGED_WHILE_ASLEEP_MESSAGE
+        : `Scheduled work '${normalizedScheduleId}' was not found in chat '${normalizedSessionId}'.`, "user");
     }
-    if (isAutoResumeScheduledWork(existing)) {
-      autoResume.noteScheduleDismissed(normalizedSessionId);
-    }
-    // The transcript must read this as the user's cancel, never as a delivery.
-    userCancelledScheduleIds.add(existing.id);
+    // The scheduler runs this in the step that cancels, so a refused cancel leaves no note behind.
+    let noted = false;
+    const check: ChatScheduledWorkCheck = (current) => {
+      if (ifUnchanged && !isScheduledWorkUnchanged(toScheduledWorkItem(current), ifUnchanged)) {
+        throw new AdeExpectedError(CHANGED_WHILE_ASLEEP_MESSAGE, "user");
+      }
+      if (noted) return;
+      noted = true;
+      if (isAutoResumeScheduledWork(current)) autoResume.noteScheduleDismissed(normalizedSessionId);
+      // The transcript must read this as the user's cancel, never as a delivery.
+      userCancelledScheduleIds.add(current.id);
+    };
     if (existing.provider === "claude") {
       const cancellation = await requestClaudeScheduledWorkCancellation(
         [existing],
-        { awaitConfirmation: false },
+        { awaitConfirmation: false, check },
       );
       const [current = existing] = cancellation.schedules;
       return {
@@ -100508,7 +100556,7 @@ export function createAgentChatService(args: {
         providerCancellationConfirmed: cancellation.providerCancellationConfirmed,
       };
     }
-    const cancelled = await scheduledWorkScheduler.cancel(normalizedScheduleId) ?? existing;
+    const cancelled = await scheduledWorkScheduler.cancel(normalizedScheduleId, check) ?? existing;
     if (existing.id.startsWith(DROID_LOOP_SCHEDULE_PREFIX)) {
       // Droid has no call that stops its loop from outside, and the loop lives
       // only as long as the chat's Droid process. Between turns, end that
@@ -110710,7 +110758,7 @@ export function createAgentChatService(args: {
         ];
       }
       case "commandExecution": {
-        const command = typeof item.command === "string" ? item.command : "command";
+        const command = typeof item.command === "string" ? item.command : COMMAND_WITHOUT_TEXT;
         const cwd = typeof item.cwd === "string" ? item.cwd : "";
         const output = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : "";
         const exitCode = typeof item.exitCode === "number" ? item.exitCode : null;
@@ -115505,6 +115553,7 @@ ${schedule.prompt}`
         machineKey: context.machineKey ?? null,
         isCloud: context.isCloud === true,
         projectKeys: context.projectKeys ?? [],
+        projectAccess: context.projectAccess,
       };
       const rows = registry.servers.map((server) => {
         const readSecret = args.readAccountSecret;
@@ -117114,6 +117163,9 @@ ${schedule.prompt}`
     generateLeadAvatar: leadAvatars.generate,
     postLeadUserUpdate,
     markLeadTurnSilent,
+    /** Children of a Lead still at work, here or on other machines; one that only watches waits (`leadCrewWaitsFor`). */
+    countLeadCrewAtWork: (sessionId: string): number => countRunningCrew(sessionId, { watchers: false }),
+    leadCrewWaitsFor,
     setParent,
     dismissSubagentTakeoverPrompt,
     reconcileThreadPointerFromRedundantSources,

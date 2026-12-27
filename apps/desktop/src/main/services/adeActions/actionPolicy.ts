@@ -457,9 +457,9 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   cto_memory: ["undoLearned", "updateNotes", "writeSkill", "deleteSkill", "recallArchived", "tidy"],
   // Deleting a scout is final for every client (a tombstone), so only the person does it.
   bots: ["deleteBot"],
-  // Promoting/demoting a DAEX Lead and drawing its avatar are the person's
-  // calls: an agent must not turn a chat into a Lead or spend helper turns
-  // generating avatars.
+  // Changing or ending a DAEX Lead and drawing its avatar are the person's
+  // calls. An agent may only make its own chat a Lead, which the action server
+  // allows by itself (`agentSetLeadArgs`), but not for an automation's own chat.
   session: ["setLead", "generateLeadAvatar"],
   // Dropping a deleted lane's saved work means it can no longer be restored.
   lane: ["removeDeletedLane"],
@@ -591,6 +591,9 @@ export function personOnlyAccountSettingRefusal(
   }
   // One computer's own copy of a setting is guarded like the setting.
   const plainKey = splitAccountDeviceSettingKey(key.trim())?.key ?? key.trim();
+  if (plainKey === "mcp.access" || plainKey.startsWith("mcp.access.") || plainKey === "mcp.off" || plainKey === "mcp.servers") {
+    return { kind: "policy", message: "Use the MCP connection card or let the person manage connections in Settings." };
+  }
   if (PERSON_ONLY_ACCOUNT_SETTINGS.has(plainKey)) {
     return { kind: "policy", message: LANE_SHARE_PERSON_ONLY_MESSAGE };
   }

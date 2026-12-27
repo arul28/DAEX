@@ -101,6 +101,8 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   case cloudInvite = "cloud_invite"
   /// How a GitHub connect of the ADE account, started on the phone, ended.
   case githubConnect = "github_connect"
+  /// Successful direct MCP settings write. No account, service or project details.
+  case mcpServers = "mcp_servers"
   /// An ADE Cloud plan landed (bought, or moved up) and the phone said so: `completed` only.
   case cloudPlan = "cloud_plan"
   /// The host took a thread comment made on the phone: `completed` only.

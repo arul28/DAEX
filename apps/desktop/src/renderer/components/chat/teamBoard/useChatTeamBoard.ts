@@ -38,6 +38,7 @@ export function useChatTeamBoard({
   provider,
   fetchBoard,
   chatActionsOpen,
+  away = false,
   cli,
   onShow,
   onShowMember,
@@ -49,6 +50,8 @@ export function useChatTeamBoard({
   /** Null when the chat's API has no team board. */
   fetchBoard: ((args: TeamBoardArgs) => Promise<TeamBoardSnapshot | null>) | null;
   chatActionsOpen: boolean;
+  /** True while the chat's computer is asleep/unreachable: pauses polling without dropping last-known board. */
+  away?: boolean;
   cli: {
     laneId: string | null;
     model: string | null;
@@ -65,7 +68,7 @@ export function useChatTeamBoard({
 }): ChatTeamBoard {
   const available = Boolean(sessionId && fetchBoard && (provider === "antigravity" || provider === "claude"));
   const [open, setOpen] = useState(false);
-  const state = useTeamBoard({ sessionId: available ? sessionId : null, active: open || chatActionsOpen, fetchBoard });
+  const state = useTeamBoard({ sessionId: available ? sessionId : null, active: !away && (open || chatActionsOpen), fetchBoard });
   // Callbacks change identity every render; the effects read the newest.
   const callbacks = useRef({ onShow, onShowMember, onLeaveChat, onError, cli });
   callbacks.current = { onShow, onShowMember, onLeaveChat, onError, cli };

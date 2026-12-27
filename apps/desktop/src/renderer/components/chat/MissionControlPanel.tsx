@@ -6,6 +6,7 @@ import {
   Circle,
   CircleHalf,
   CircleNotch,
+  Pause,
   Prohibit,
   Rocket,
   X,
@@ -17,6 +18,11 @@ import type {
 } from "../../../shared/types";
 import type { MissionSnapshot } from "./chatMission";
 import { missionFeatureCounts, orderMissionFeatures } from "./chatMission";
+import {
+  awayRunningWorkLabel,
+  useChatActionsAvailabilityContext,
+  type ChatMachineReachState,
+} from "./chatActionsCloudState";
 
 /* ── Mission state chip ── */
 
@@ -25,6 +31,8 @@ const MISSION_STATE_LABEL: Record<string, string> = {
   initializing: "Initializing",
   running: "Running",
   paused: "Paused",
+  last_seen_running: "Last seen running",
+  stopped: "Stopped",
   orchestrator_turn: "Planning",
   completed: "Completed",
 };
@@ -35,14 +43,26 @@ const MISSION_STATE_TONE: Record<string, string> = {
   running: "text-[color:var(--color-accent-bright,#C4B5FD)] bg-[color:color-mix(in_srgb,var(--color-accent)_12%,transparent)] ring-[color:color-mix(in_srgb,var(--color-accent)_28%,transparent)]",
   orchestrator_turn: "text-[color:var(--color-accent-bright,#C4B5FD)] bg-[color:color-mix(in_srgb,var(--color-accent)_12%,transparent)] ring-[color:color-mix(in_srgb,var(--color-accent)_28%,transparent)]",
   paused: "text-amber-200/90 bg-amber-400/10 ring-amber-300/20",
+  last_seen_running: "text-fg/60 bg-fg/[0.05] ring-fg/10",
+  stopped: "text-fg/55 bg-fg/[0.05] ring-fg/10",
   completed: "text-emerald-200/90 bg-emerald-400/10 ring-emerald-300/20",
 };
 
-function MissionStateChip({ state }: { state: AgentChatMissionState | null }) {
-  const key = state ?? "";
+function MissionStateChip({
+  state,
+  reachState = "awake",
+}: {
+  state: AgentChatMissionState | null;
+  reachState?: ChatMachineReachState;
+}) {
+  const rawKey = state ?? "";
+  const isLiveState = rawKey === "running" || rawKey === "orchestrator_turn" || rawKey === "initializing";
+  const key = reachState !== "awake" && isLiveState
+    ? (reachState === "asleep" ? "paused" : reachState === "disconnected" ? "last_seen_running" : "stopped")
+    : rawKey;
   const label = MISSION_STATE_LABEL[key] ?? (state ? state.replace(/_/g, " ") : "Idle");
   const tone = MISSION_STATE_TONE[key] ?? "text-fg/60 bg-fg/[0.05] ring-fg/10";
-  const live = key === "running" || key === "orchestrator_turn";
+  const live = reachState === "awake" && (key === "running" || key === "orchestrator_turn");
   return (
     <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] font-medium ring-1 ring-inset", tone)}>
       {live ? (
@@ -55,11 +75,17 @@ function MissionStateChip({ state }: { state: AgentChatMissionState | null }) {
 
 /* ── Feature status glyph ── */
 
-function FeatureGlyph({ status }: { status: string }) {
+function FeatureGlyph({ status, reachState = "awake" }: { status: string; reachState?: ChatMachineReachState }) {
   if (status === "completed") {
     return <Check aria-hidden size={14} weight="bold" className="text-emerald-300/90" />;
   }
   if (status === "in_progress") {
+    if (reachState === "asleep") {
+      return <Pause aria-hidden size={12} weight="fill" className="text-amber-300/75" />;
+    }
+    if (reachState !== "awake") {
+      return <Circle aria-hidden size={14} weight="regular" className="text-fg/45" />;
+    }
     return <CircleHalf aria-hidden size={14} weight="fill" className="text-[color:var(--color-accent,#A78BFA)] motion-safe:ade-glow-pulse" />;
   }
   if (status === "cancelled") {
@@ -72,19 +98,21 @@ function FeatureGlyph({ status }: { status: string }) {
 
 function FeatureRow({
   feature,
+  reachState = "awake",
   onKillWorker,
   killing,
 }: {
   feature: AgentChatMissionFeature;
+  reachState?: ChatMachineReachState;
   onKillWorker?: (workerSessionId: string) => void;
   killing: boolean;
 }) {
   const worker = feature.currentWorkerSessionId?.trim() || null;
-  const canKill = feature.status === "in_progress" && Boolean(worker) && Boolean(onKillWorker);
+  const canKill = reachState === "awake" && feature.status === "in_progress" && Boolean(worker) && Boolean(onKillWorker);
   return (
     <div className="group flex items-start gap-2.5 rounded-md px-2 py-1.5 transition-colors hover:bg-fg/[0.03]">
       <span className="mt-[1px] flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-        <FeatureGlyph status={feature.status} />
+        <FeatureGlyph status={feature.status} reachState={reachState} />
       </span>
       <div className="min-w-0 flex-1">
         <div
@@ -187,6 +215,9 @@ export function MissionControlPanel({
   killingWorkerIds?: ReadonlySet<string>;
   className?: string;
 }) {
+  const availability = useChatActionsAvailabilityContext();
+  const reachState = availability.reachState;
+  const awayLabel = awayRunningWorkLabel(reachState);
   const features = useMemo(() => orderMissionFeatures(mission.features), [mission.features]);
   const counts = useMemo(() => missionFeatureCounts(mission.features), [mission.features]);
   const hasFeatures = features.length > 0;
@@ -199,7 +230,7 @@ export function MissionControlPanel({
           <Rocket aria-hidden size={15} weight="duotone" className="text-[color:var(--color-accent,#A78BFA)]" />
           Mission
         </span>
-        <MissionStateChip state={mission.state} />
+        <MissionStateChip state={mission.state} reachState={reachState} />
       </div>
 
       {/* Feature checklist — absent until Droid proposes features. */}
@@ -209,7 +240,7 @@ export function MissionControlPanel({
             <span className="font-sans text-[10px] font-medium uppercase tracking-[0.06em] text-fg/45">Features</span>
             <span className="font-sans text-[10.5px] tabular-nums text-fg/35">
               {counts.completed}/{counts.total}
-              {counts.inProgress ? ` · ${counts.inProgress} active` : ""}
+              {counts.inProgress ? ` · ${counts.inProgress} ${awayLabel ?? "active"}` : ""}
             </span>
           </div>
           <div className="space-y-px px-2 pb-1">
@@ -217,6 +248,7 @@ export function MissionControlPanel({
               <FeatureRow
                 key={feature.id}
                 feature={feature}
+                reachState={reachState}
                 onKillWorker={onKillWorker}
                 killing={Boolean(feature.currentWorkerSessionId && killingWorkerIds?.has(feature.currentWorkerSessionId))}
               />

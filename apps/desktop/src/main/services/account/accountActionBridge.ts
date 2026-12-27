@@ -112,6 +112,8 @@ export type AccountActionBridgeOptions<TRow> = {
 type CallOptions = AccountStoreWriteOptions & {
   /** Treat a bare false action result as a rejected write. */
   rejectFalse?: boolean;
+  /** Optional settings value observed by the writer before editing. */
+  expectedValue?: unknown;
   /** Device id allowed to rotate a vaulted refresh grant. */
   refreshOwner?: string | null;
   /** The vault revision a write replaces; see `AccountVaultWriteOptions`. */
@@ -125,6 +127,7 @@ function writeOptionsArg(callOptions: CallOptions): Record<string, unknown> | un
   if (callOptions.expectedAccountUserId !== undefined) {
     extra.expectedAccountUserId = callOptions.expectedAccountUserId;
   }
+  if (callOptions.expectedValue !== undefined) extra.expectedValue = callOptions.expectedValue;
   if (callOptions.refreshOwner !== undefined) {
     extra.refreshOwner = callOptions.refreshOwner;
   }

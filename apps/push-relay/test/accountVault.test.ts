@@ -596,6 +596,24 @@ describe("account vault", () => {
       { key: "mcp/HIGGSFIELD/oauth/token", value: null, withheld: true, refreshOwner: "released", where: { mode: "only", machines: ["mac-pro"] } },
     ]);
 
+    // A new account with the same service has its own immutable slot. It
+    // starts on Cloud and can be narrowed without changing the older login.
+    const personal = { ...header, key: "mcp/_c585a3a5-01c1-4598-877d-6dc5accaccec/header/X-Key", value: "SECOND" };
+    await put([personal]);
+    const cloud = from("cloud-1", { "x-ade-machine-kind": "cloud" });
+    const readCloud = async () => (await call("GET", "/attention/account/vault", undefined, USER, cloud)).body.items;
+    expect(await readCloud()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: personal.key, value: "SECOND" }),
+      expect.objectContaining({ key: header.key, value: null, withheld: true }),
+    ]));
+    expect((await call("PUT", "/attention/account/vault/where", {
+      items: [{ scope: personal.scope, kind: personal.kind, key: personal.key }],
+      where: { mode: "except", machines: ["__ade_cloud__"] },
+    })).status).toBe(200);
+    expect(await readCloud()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: personal.key, value: null, withheld: true }),
+    ]));
+
     // Non-MCP secrets and `end: true` on MCP/integration rows are rejected; integration rows accept `where`.
     expect((await call("PUT", "/attention/account/vault/where", {
       items: [{ scope: "all", kind: "secret", key: "other/secret" }],

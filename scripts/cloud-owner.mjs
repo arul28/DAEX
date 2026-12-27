@@ -13,7 +13,7 @@ const USAGE = `Usage: node scripts/cloud-owner.mjs <command> [args]
 
 Accounts (an email, or a Clerk user id that starts with user_):
   show <account>                         the real plan, gift, bonus credits, test, what is in force, the change log
-  comp <account> <plus|pro|max|off>      give a real paid plan everywhere (Revyl, App Store builds, monthly renewals,
+  comp <account> <plus|pro|max|off>      give a real paid plan everywhere (Revyl iPhones, monthly renewals,
                                          idle cleanup) at $0 with no end date by default; off takes it back like a
                                          normal downgrade. Options: --days N (optional end date), --note "why",
                                          --force (stack on an active Stripe sub), --no-email (skip welcome email)
@@ -81,6 +81,9 @@ Switches:
                                          free_models_fallback_account_daily_usd 3|1|2|5|10|20 (100% of one account's daily bar),
                                          free_models_gravity_weight_pct 10|0|5|20 (how much of a Gravity call's cost the bar takes),
                                          free_models_own_key off|testers|all (GPT-6.1 Terra and GPT-6.2 Sol),
+                                         free_github_gate on|open (open: Free starts without GitHub or a card),
+                                         unverified_daily_warn_usd 25|10|50|100 (emails you when unverified accounts cost this much in 24 h),
+                                         unverified_daily_cap_usd 50|25|100|200 (closes free_github_gate at this much; reopen it by hand),
                                          pricing_v3 off|testers|all (the ad price, credit scale 10),
                                          ad_discount_pct 0-50 in steps of 5 (start 20),
                                          ad_window_minutes 5|10|15|30|45|60|90|120|240|480|720|1440 (start 60),

@@ -22,6 +22,8 @@ import {
   startCtoQuietTurn,
   stepCtoQuietTurn,
 } from "./ctoQuietTurn";
+import { leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn } from "./leadQuietTurn";
+import { commandIsOnlyLeadStatus } from "./readOnlyShellCommand";
 import { assistantReactionPartId, type AgentChatEvent } from "../../../shared/types/chat";
 
 describe("the CTO's untold reactions", () => {
@@ -194,5 +196,101 @@ describe("silent reaction wakes", () => {
     expect(isDelegationToolName("my_Agent")).toBe(false);
     expect(isDelegationToolName("other_spawnChat")).toBe(false);
     expect(isDelegationToolName("spawnChat", { server: "third-party", tool: "spawnChat" })).toBe(false);
+  });
+});
+
+describe("a Lead's no-reply", () => {
+  // The end of any other command is news, so a doubt is a "no": news must not stay hidden.
+  it.each<[string, boolean, NodeJS.Platform?]>([
+    ["daex chat no-reply", true],
+    ["ade chat note 'npm test && done'", true],
+    ['"$DAEX_CLI_PATH" chat note "Tests pass"', true],
+    ['cd "/a b" && "$ADE_CLI_PATH" chat note "Waiting" --session "$DAEX_CHAT_SESSION_ID" && daex chat no-reply', true],
+    ["/bin/bash -lc 'cd repo && daex chat no-reply'", true],
+    ['cd repo && npm test -- -t "chat note"', false],
+    ["npm test -- chat no-reply", false],
+    ["cd repo && ./daex chat note x", false],
+    ["cd repo", false],
+    ["cd a && cd b && daex chat no-reply", false],
+    ["daex chat no-reply && npm test", false],
+    ["npm test; daex chat no-reply", false],
+    ["daex chat no-reply\nnpm test", false],
+    ["npm test || daex chat no-reply", false],
+    ["npm test | daex chat note x", false],
+    ["npm test & daex chat no-reply", false],
+    ["daex chat note x > out.txt", false],
+    ["npm test $(daex chat no-reply)", false],
+    ['daex chat note "$(npm test)"', false],
+    ["daex chat note `npm test`", false],
+    ["CI=1 daex chat no-reply", false],
+    ["daex chat send abc hello", false],
+    ["/bin/bash -lc 'daex chat note a'; npm test 'x'", false],
+    ["/bin/bash -lc 'npm test && daex chat no-reply'", false],
+    ["ssh box 'daex chat no-reply'", false],
+    // With no wrapper on Windows the shell can be PowerShell, where a `\` escapes nothing.
+    ['cd C:\\repo && "$DAEX_CLI_PATH" chat note "Tests pass"', true, "win32"],
+    ["daex chat note Checking C:\\; npm test", false, "win32"],
+    ["daex chat note Checking C:\\\nnpm test", false, "win32"],
+    ["daex chat note Checking C:\\| npm test", false, "win32"],
+  ])("takes %j for the Lead's own status words only: %s", (text, isStatus, platform = "linux") => {
+    expect(commandIsOnlyLeadStatus(text, platform)).toBe(isStatus);
+  });
+
+  it("shows what a Lead writes about news that came after its no-reply, and stays quiet without it", () => {
+    const step = (wake: ReturnType<typeof newLeadWakeTurn>, event: Record<string, unknown>) => stepLeadWakeTurn(wake, event as any, "claude") as any;
+    const command = (status: string, id = "npm test", text = id) => ({ type: "command", itemId: id, command: text, status, output: "", cwd: "/" });
+    const wake = newLeadWakeTurn();
+    step(wake, command("running"));
+    step(wake, command("running", "daex chat no-reply"));
+    wake.silent = true;
+    // Codex sends a command's output without the command's text.
+    step(wake, command("running", "daex chat no-reply", "command"));
+    step(wake, command("completed", "daex chat no-reply"));
+    expect(step(wake, { type: "text", text: "Noted." }).metadata?.leadInternal).toBe(true);
+
+    // The tests it started end: that alone shows nothing, its words about them do.
+    const endsQuiet = (hidesRoutineWakes = true) => leadWakeEndsQuiet(wake, () => hidesRoutineWakes);
+    step(wake, command("failed"));
+    expect(endsQuiet()).toBe(true);
+    // A word that only confirms the report is no news, in whatever pieces it streams.
+    for (const text of ["Not", "ed. "]) step(wake, { type: "text", text });
+    expect(endsQuiet()).toBe(true);
+    expect(step(wake, { type: "text", text: "The tests fail." }).metadata?.leadInternal).toBeUndefined();
+    expect(endsQuiet()).toBe(false);
+
+    // The no-reply in one command with work: the end of that work is news. A lone "." stays hidden, one that opens a word does not get lost.
+    const mixed = newLeadWakeTurn();
+    step(mixed, command("running", "daex chat no-reply && npm test"));
+    mixed.silent = true;
+    step(mixed, command("completed", "daex chat no-reply && npm test"));
+    expect(step(mixed, { type: "text", text: ".", messageId: "a" }).metadata?.leadInternal).toBe(true);
+    expect(leadWakeEndsQuiet(mixed, () => true)).toBe(true);
+    step(mixed, { type: "text", text: ".", messageId: "b" });
+    expect(step(mixed, { type: "text", text: "env is missing", messageId: "b" })).toEqual({ type: "text", text: ".env is missing", messageId: "b" });
+    expect(step(mixed, { type: "text", text: "\n\n", messageId: "b" }).metadata?.leadInternal).toBeUndefined();
+    const plainQuiet = newLeadWakeTurn();
+    step(plainQuiet, command("running", "cd /x && daex chat no-reply"));
+    plainQuiet.silent = true;
+    step(plainQuiet, command("completed", "cd /x && daex chat no-reply"));
+    expect(plainQuiet.silent).toBe(true);
+
+    // A command that comes in parts under one id: its last text decides, also when only its end has it.
+    for (const lastRunning of ["daex chat no-reply && npm test", "command"]) {
+      const parts = newLeadWakeTurn();
+      step(parts, command("running", "a", "daex chat no-reply"));
+      step(parts, command("running", "a", lastRunning));
+      parts.silent = true;
+      step(parts, command("failed", "a", "daex chat no-reply && npm test"));
+      expect(step(parts, { type: "text", text: "Tests failed. Retry?" }).metadata?.leadInternal).toBeUndefined();
+      expect(leadWakeEndsQuiet(parts, () => true)).toBe(false);
+    }
+
+    // The same with no no-reply at all, unless the person asked to see every wake.
+    for (const [text, quiet] of [["Noted.", true], ["got it!", true], ["OK?", false], ["❌", false], ["Noted. Got it", false], [`Noted.${" ".repeat(300)}The deploy broke.`, false], ["", false]] as const) {
+      const plain = newLeadWakeTurn();
+      if (text) step(plain, { type: "text", text });
+      expect(leadWakeEndsQuiet(plain, () => true)).toBe(quiet);
+      expect(leadWakeEndsQuiet(plain, () => false)).toBe(false);
+    }
   });
 });

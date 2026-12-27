@@ -481,6 +481,16 @@ SDK. One event per outcome per installation per UTC day, under the existing
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
 
+**Direct MCP settings.** After a successful desktop settings write,
+`ade_feature_used` records `mcp_servers` with `account_created` for a new
+connection or `run_on_changed` for an access change and outcome `completed`.
+Reservations, reads and previews generate neither action. One per action
+per hour gives at most 48 per day within the existing feature budget.
+A successful settings write on iPhone records `ade_mobile_feature_used` with
+`mcp_servers` and `completed` once per foreground, within the shared seven
+feature events a day. Neither path sends service, project, computer or
+account details, server configuration or credentials.
+
 **Device picks.** `ade_feature_used` with `feature: "connections"`, `action:
 "device_pick_ios"`, `"device_pick_android"`, `"device_pick_mac"`, or
 `"device_pick_changed"` (`devicePickRuntime.ts`, from the brain): outcomes

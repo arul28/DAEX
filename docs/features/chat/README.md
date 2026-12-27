@@ -106,7 +106,7 @@ host-authoritative over cr-sqlite CRR, mirrored in `DatabaseBootstrap.sql` and
 `rosterBuilder.ts`). Unlike a permanent Scout/CTO, a Lead keeps raw model/provider
 capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap.
 
-- **Top shelf, Start pill & child encapsulation:** Active (non-archived, non-settled) Leads appear
+- **Top shelf, Start pill & child encapsulation:** Non-archived Leads appear
   in the Work sidebar's top **Leads** shelf (`WorkLeadsShelf`) as unboxed floating
   `open-bot-avatar` characters (default `"fluffy"` finish, pointer-following when visible,
   calm orbital ribbon glide while generating, reactive `blocked` / `working` / `waiting` /
@@ -117,8 +117,17 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   avatar live via `matchLeadPresetLocally` + Jev (`lead_avatar`) across 45 validated presets
   (`LEAD_AVATAR_CATALOG`). Cross-lane managed subagents (`spawnKind: "subagent"`) fold out
   of the sidebar into **Chat Actions → Managing** (`sessionSpawnNesting.ts` /
-  `WorkSpawnNesting.swift`); settled/snoozed Leads pull up unfinished children automatically,
-  and search still surfaces hidden children.
+  `WorkSpawnNesting.swift`); search still surfaces hidden children.
+- **Never settled, never snoozed:** A person archives or deletes a Lead when it is done. Every
+  write refuses it (`settleOne`, `setSettleOverride`, `snoozeSession` in `sessionService.ts`,
+  abort reason `lead`), and the menus, the board's Done column, the nudge and the merge
+  follow-up (`prMergeAutoSettlementService.ts`) leave it out. `setLead` takes a settle or a
+  snooze off the chat it promotes, also one still in its window; `reopenSettledLeads` does so
+  at startup for older Leads that live on this computer now, not one that moved away. Readers ignore both on a Lead
+  (`withoutLeadSettleAndSnooze`, `canonicalStateFromSummary`, `isSessionSnoozed`), as an older
+  computer may still send them. The account server refuses both for a saved Lead
+  (`lead_stays_open`, `/settle` and `/edits`) and tells no app of an old mark. The hourly lane
+  clean-up keeps a lane with an open Lead (`laneLifecycleScan.ts`). Its crew settles by the usual rules.
 - **Clean Lead feed & bottom working indicator:** a Lead's thread shows the
   conversation (`leadTranscriptRows`): the person's messages, the Lead's first words after
   each, its answers (a longer text, or the last one of a turn), questions, errors, problems,
@@ -129,7 +138,15 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   shows only avatar + title; active Lead or crew work displays a compact animated working
   footer above the composer (`LeadWorkingFooter`): one short phrase from the Lead's concrete
   step, its `statusNote`, its only thread's note, or "Working on N threads", never a list of
-  titles. A Lead gets an automatic status line after its opening turn too.
+  titles. Three dots after it move (CSS only, opacity only, still under reduced motion) while the Lead or its
+  crew works; with nothing at work there are none and the line says what the Lead waits for
+  ("Waiting for PR #12"). A child that only waits (a timer, a pull request, a monitor) is not at work
+  and not in the count (`summarizeLeadCrew`). A Lead gets an automatic status line after its opening turn too.
+- **What it says at rest:** `leadRestLine` (`shared/leadRestLine.ts`) is read when the row is saved or uploaded, not when
+  the Lead last wrote: "Needs you", "Waiting for N threads", what it waits for, or "Done" without a note. It is saved in
+  its own field (`restLine`) beside the Lead's own words (`statusNote`), which a restore gives back unchanged. Only the
+  client joins them to show (`leadLineAtRest`): the rest line, else the whole note told as the past ("Asleep. Last note:
+  Tests in flight: 3 passed"). DAEX never guesses what a note means.
 - **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
   children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
   switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person
@@ -143,9 +160,14 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   project or on another computer gets the mode from its Lead's calls there
   (`leadReportModeOf`). Child reports arriving while a Lead is mid-turn wait until the turn finishes (never splicing a reply mid-sentence), and sibling completions
   coalesce up to 12 s while siblings run (immediate bypass on failure/needs-you/alert).
-  Normal text on background wakes always renders visibly so final answers are never swallowed;
+  Normal text on background wakes renders visibly so final answers are never swallowed;
   intermediate coordination wakes can end silently via `daex chat no-reply` (`chat.leadSilent`,
   refused on direct user turns or completed crew summaries), hiding the turn with `done.quiet`.
+  News after the no-reply (a report the turn reads, or a command or helper it started that ends)
+  opens the turn again, as for a scout (`leadQuietTurn.ts`): what the Lead writes then shows, and
+  the turn stays quiet only if it writes nothing, or its whole reply is one of a fixed list
+  of words that a report came in ("Noted.", "Got it", "OK"), which is quiet on any background wake
+  unless the person asked to see every one. Any other reply shows, however short.
 - **Lifecycle & two-stage avatars:** Normal chats managing 3+ lanes offer a dismissible
   promotion card; Stage-1 Jev picks an immediate curated icon + color, and Stage-2
   automatically upgrades the avatar once after 2+ substantive user messages (unless
@@ -164,14 +186,17 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   one it has. The menu entries, the header's look picker and the promotion card wait for a wake.
   The row says in the same way which chat it reports to (null: to none now), so a restored lane
   brings its parents back before their threads (`parentsFirst`).
-- **Person-only creation:** Only person-initiated starts may create a Lead; local paths
-  reject/strip `lead` for any `runtimeActor` caller (`createSession`, `parseAgentChatCreateFields`
-  in `chatLaunchArgs.ts`), while DAEX Cloud launch paths (`cloudAgentActions.ts`,
-  `withCloudParentGrant`, `cloudBootLaunch.ts`) strip `lead` via `withoutLeadConfig` for agent,
-  CTO, automation, and CLI callers. At the brain RPC ingress boundary (`adeRpcServer.ts`),
-  `LEAD_CREATE_STRIPPERS` strips `lead` (and requires object args) across `createSession`,
-  `createSessionAndSend`, `startLaunch`, and `launchHeadless` for DAEX MCP and unbound CLI
-  callers, while `remoteMcpConnectionId` callers are excluded from `mayUseUserOnlyActions`.
+- **Who makes a Lead:** The person, or an agent without a card, as for a lane: of a chat it
+  starts (`lead` on the create, `--lead`) or of its own chat (`daex chat lead`,
+  `agentSetLeadArgs` in `adeRpcServer.ts`). `setLead` stays user-only for everything else: no
+  agent changes or ends a Lead, promotes another chat or calls `generateLeadAvatar`. An
+  automation's own chat and an automation's own step make no Lead (`isAutomationChat`,
+  `scopeAutomationAdeActionArgs`); an ordinary chat that a rule starts or writes to may
+  make itself one, as any chat may. `leadMadeByAgent` holds the config to the role and a look from the
+  catalog, with no drawing owed, on every path (`LEAD_CREATE_READERS`, `createSession`,
+  `parseAgentChatCreateFields`, `cloudAgentActions.ts`, `withCloudParentGrant`,
+  `cloudBootLaunch.ts`). The role grants nothing: access, spending and approvals are held to
+  the maker as for any chat an agent starts.
 
 ## Wait for an event
 
@@ -775,10 +800,12 @@ user's own MCP config. They merge with DAEX-managed servers.
 
 ## The MCP registry
 
-Servers defined once in Settings › Integrations › MCP servers reach every
-ordinary chat at launch. The list is the account setting `mcp.servers`; names
-can be turned off per device or per repository; secret values live in the
-account vault (`readAccountSecret`). `registryMcpServersForLaunch` resolves
+DAEX saves connections from Settings › Integrations › MCP servers in the
+account setting `mcp.servers`. Current and future projects and computers, including
+DAEX Cloud, are selected by default for a first connection. A project's
+`mcp.access` rule can restrict which accounts reach ordinary chats.
+Credentials sync through the account vault to the computers selected for
+each connection. `registryMcpServersForLaunch` resolves
 through `resolveMcpRegistryForLaunch` (`mcpRegistryLaunch.ts`) from the account
 settings cache, so offline launches work. Caller-injected servers win on name
 clashes. See [MCP servers](../onboarding-and-settings/mcp-servers.md).

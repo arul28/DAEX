@@ -233,6 +233,16 @@ function rowToSetting(row: SettingRowRecord): AccountSettingRow {
   };
 }
 
+const isMcpSetting = (key: string) => key === "mcp.servers" || key === "mcp.access" || key === "mcp.off"
+  || key.startsWith("mcp.access.") || (key.startsWith("device.") && key.endsWith(".mcp.off"));
+const localMcpAccessKey = /^mcp\.access\.[a-z0-9_-]+\.project_[a-z0-9_-]+$/;
+const MCP_SETTING_KEYS = "(setting_key in ('mcp.servers', 'mcp.access', 'mcp.off') or setting_key glob 'mcp.access.*' or setting_key glob 'device.*.mcp.off')";
+// The conditional route uses the relay timestamp as its revision. Advance it
+// even when concurrent requests (including legacy writes) share a clock tick.
+// Keep millisecond ISO ordering for account-settings cursors.
+const MCP_NEXT_TIMESTAMP = "coalesce(strftime('%Y-%m-%dT%H:%M:%fZ', account_settings.updated_at, '+0.001 seconds'), '')";
+const MCP_UPSERT_TIMESTAMP = `max(excluded.updated_at, ${MCP_NEXT_TIMESTAMP})`;
+
 async function handleRead(
   env: AttentionRelayEnv,
   userId: string,
@@ -257,6 +267,7 @@ async function handleRead(
     select scope_key, setting_key, value_json, updated_at, changed_at, writer_device_id, deleted
     from account_settings
     where ${query.where}
+      ${url.searchParams.get("mcp") === "1" ? "and " + MCP_SETTING_KEYS : ""}
     order by ${query.orderBy}
     limit ?
   `).bind(...query.bindings).all<{
@@ -277,6 +288,7 @@ async function handleRead(
   return json({
     ok: true,
     settings: paged.page.map(rowToSetting),
+    ...(url.searchParams.get("mcp") === "1" ? { conditionalMcpWrites: true } : {}),
     truncated: paged.truncated,
     cursor: paged.cursor,
   });
@@ -284,10 +296,93 @@ async function handleRead(
 
 const MAX_SETTINGS_BODY_BYTES = 256 * 1024;
 
+async function settingsAtCapacity(env: AttentionRelayEnv, userId: string, adding: number): Promise<Response | null> {
+  if (await countAndGuard({
+    env,
+    table: "account_settings",
+    userId,
+    adding,
+    ceiling: MAX_SETTINGS_PER_ACCOUNT + MAX_SETTINGS_PER_WRITE,
+    extraWhere: " and deleted = 0",
+  })) {
+    return json(
+      { ok: false, error: "account settings limit reached" },
+      { status: 507 },
+    );
+  }
+  return null;
+}
+
+/**
+ * A phone writes directly to the relay. A new account and its project rule
+ * must both land or neither can land, even when another device saves in the
+ * interval between reviewing the latest registry and finishing the vault write.
+ * The dedicated route makes older relays refuse, never ignore the condition.
+ */
+async function writeMcpSettings(
+  env: AttentionRelayEnv, userId: string, writer: string | null,
+  writes: ParsedWrite[], expected: unknown,
+): Promise<Response> {
+  const invalid = () => json({ ok: false, error: "invalid MCP settings comparison" }, { status: 400 });
+  if (!writes.length || writes.length > 2 || !Array.isArray(expected) || expected.length > MAX_SETTINGS_PER_WRITE) return invalid();
+  const guards = [];
+  const seen = new Set<string>();
+  for (const entry of expected) {
+    if (!isRecord(entry)) return invalid();
+    const scope = parseAccountScopeKey(entry.scope);
+    const key = parseSettingKey(entry.key);
+    const revision = requiredString(entry.revision, 64);
+    if (!scope || !key || !isMcpSetting(key) || (entry.revision !== null && !revision)) return invalid();
+    const id = `${scope}\0${key}`;
+    if (seen.has(id)) return invalid();
+    seen.add(id);
+    guards.push({ scope, key, revision });
+  }
+  if (!seen.has("all\0mcp.servers")) return invalid();
+  for (const { scope, key } of writes) {
+    const allowed = scope === "all"
+      ? key === "mcp.servers" || localMcpAccessKey.test(key)
+      : key === "mcp.access";
+    if (!allowed || !seen.delete(`${scope}\0${key}`)) return invalid();
+  }
+  const refusal = await settingsAtCapacity(env, userId, writes.length);
+  if (refusal) return refusal;
+  const updatedAt = new Date().toISOString();
+  // Materialize the precondition once, before either upsert. A tombstone is
+  // absent, as in GET. Alias rows can be guarded without being rewritten.
+  const result = await env.DB.prepare(`
+    with changed(already) as materialized (
+      select exists(
+        select 1 from json_each(?) as expected
+        left join account_settings old on old.user_id = ?
+          and old.scope_key = json_extract(expected.value, '$.scope')
+          and old.setting_key = json_extract(expected.value, '$.key') and old.deleted = 0
+        where old.updated_at is not json_extract(expected.value, '$.revision')
+      )
+    )
+    insert into account_settings(
+      user_id, scope_key, setting_key, value_json, updated_at, changed_at, writer_device_id, deleted
+    )
+    select ?, json_extract(item.value, '$.scope'), json_extract(item.value, '$.key'),
+      json_extract(item.value, '$.valueJson'), ?, json_extract(item.value, '$.changedAt'), ?, 0
+    from json_each(?) as item where (select already from changed) = 0
+    on conflict(user_id, scope_key, setting_key) do update set
+      value_json = excluded.value_json, updated_at = ${MCP_UPSERT_TIMESTAMP},
+      changed_at = excluded.changed_at, writer_device_id = excluded.writer_device_id, deleted = 0
+    returning updated_at
+  `).bind(JSON.stringify(guards), userId, userId, updatedAt, writer, JSON.stringify(writes)).all<{ updated_at: string }>();
+  if (result.results.length !== writes.length) {
+    return json({ ok: false, error: "Connections changed on another device. Reload and review them before saving." }, { status: 409 });
+  }
+  const revision = result.results.reduce((stamp, row) => row.updated_at > stamp ? row.updated_at : stamp, updatedAt);
+  return json({ ok: true, written: writes.length, updatedAt: revision });
+}
+
 async function handleWrite(
   request: Request,
   env: AttentionRelayEnv,
   userId: string,
+  conditionalMcp = false,
 ): Promise<Response> {
   const parsedBody = await readJsonBodyWithinLimit(request, MAX_SETTINGS_BODY_BYTES);
   if (!parsedBody.ok) {
@@ -309,7 +404,7 @@ async function handleWrite(
   const writerDeviceId = requiredString(body.deviceId, 128);
   // Per-item answers and the stale check are opt-in (see the vault): a client
   // that does not ask reads a 200 as "every setting landed".
-  const itemResults = body.itemResults === true;
+  const itemResults = !conditionalMcp && body.itemResults === true;
   const clock = writeClock(body.sentAt);
 
   const verdicts = body.settings.map(checkWriteItem);
@@ -325,6 +420,7 @@ async function handleWrite(
     );
   }
   const parsed = verdicts.flatMap((verdict) => (verdict.ok ? [verdict.write] : []));
+  if (conditionalMcp && !parsed.length) return json({ ok: false, error: "MCP settings required" }, { status: 400 });
   if (!parsed.length) {
     return json({
       ok: true,
@@ -334,19 +430,9 @@ async function handleWrite(
     });
   }
 
-  if (await countAndGuard({
-    env,
-    table: "account_settings",
-    userId,
-    adding: parsed.length,
-    ceiling: MAX_SETTINGS_PER_ACCOUNT + MAX_SETTINGS_PER_WRITE,
-    extraWhere: " and deleted = 0",
-  })) {
-    return json(
-      { ok: false, error: "account settings limit reached" },
-      { status: 507 },
-    );
-  }
+  if (conditionalMcp) return writeMcpSettings(env, userId, writerDeviceId, parsed, body.expected);
+  const refusal = await settingsAtCapacity(env, userId, parsed.length);
+  if (refusal) return refusal;
 
   // Stamped here, never by the caller. Machine clocks disagree, and ADE has
   // already had one sync bug caused by trusting a peer's clock for ordering.
@@ -360,9 +446,9 @@ async function handleWrite(
   // A live scout record that would add a scout past the cap writes nothing:
   // its count is in the insert's own `where` (one statement), so two clients
   // creating at once can't both pass it (`LIVE_SCOUT_GUARD_SQL`).
-  const updatedAt = new Date(clock.nowMs).toISOString();
+  let updatedAt = new Date(clock.nowMs).toISOString();
   const scoutGuarded = parsed.map(isLiveScoutWrite);
-  const outcomes = await env.DB.batch(parsed.map((write, index) => env.DB.prepare(`
+  const outcomes = await env.DB.batch<{ updated_at: string }>(parsed.map((write, index) => env.DB.prepare(`
     insert into account_settings(
       user_id, scope_key, setting_key, value_json, updated_at, changed_at, writer_device_id, deleted
     )
@@ -370,11 +456,12 @@ async function handleWrite(
     where ${scoutGuarded[index] ? LIVE_SCOUT_GUARD_SQL : "1"}
     on conflict(user_id, scope_key, setting_key) do update set
       value_json = excluded.value_json,
-      updated_at = excluded.updated_at,
+      updated_at = ${isMcpSetting(write.key) ? MCP_UPSERT_TIMESTAMP : "excluded.updated_at"},
       changed_at = excluded.changed_at,
       writer_device_id = excluded.writer_device_id,
       deleted = 0
     where account_settings.updated_at <= ? or account_settings.writer_device_id = ?
+    ${isMcpSetting(write.key) ? "returning updated_at" : ""}
   `).bind(
     userId,
     write.scope,
@@ -392,6 +479,8 @@ async function handleWrite(
   // it, or when the guard still fails (a stale edit of a live scout passes it).
   const overCap = new Set<number>();
   for (const [index, write] of parsed.entries()) {
+    const stamp = outcomes[index]?.results?.[0]?.updated_at;
+    if (typeof stamp === "string" && stamp > updatedAt) updatedAt = stamp;
     if (!scoutGuarded[index] || changesOf(outcomes[index]) > 0) continue;
     const stored = await readSettingRow(env, userId, write.scope, write.key);
     const guardHolds = stored
@@ -456,10 +545,12 @@ async function handleDelete(
   const updatedAt = new Date(clock.nowMs).toISOString();
   const result = await env.DB.prepare(`
     update account_settings
-    set deleted = 1, value_json = 'null', updated_at = ?, writer_device_id = ?
+    set deleted = 1, value_json = 'null',
+      updated_at = case when ${MCP_SETTING_KEYS} then max(?, ${MCP_NEXT_TIMESTAMP}) else ? end,
+      writer_device_id = ?
     where user_id = ? and scope_key = ? and setting_key = ? and deleted = 0
       and (updated_at <= ? or writer_device_id = ?)
-  `).bind(updatedAt, deviceId, userId, scope, key, threshold, deviceId).run();
+  `).bind(updatedAt, updatedAt, deviceId, userId, scope, key, threshold, deviceId).run();
   const deleted = (result.meta?.changes ?? 0) > 0;
   if (!deleted && url.searchParams.has("writtenAt")) {
     const row = await readSettingRow(env, userId, scope, key);
@@ -495,6 +586,9 @@ export async function handleAccountSettingsRoute(
 
   if (route.length === 1 && request.method === "GET") {
     return await handleRead(env, userId, url);
+  }
+  if (route.length === 2 && route[1] === "mcp" && request.method === "PUT") {
+    return await handleWrite(request, env, userId, true);
   }
   if (route.length === 1 && request.method === "PUT") {
     return await handleWrite(request, env, userId);

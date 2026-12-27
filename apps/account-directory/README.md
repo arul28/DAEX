@@ -1033,8 +1033,17 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
 
 Anti-spam and fast owner alerts, not usage limits (`src/cloud/blocks.ts`,
 `src/cloud/safety.ts`, migration `0037_cloud_safety.sql`). The free plan is
-50 hours (Medium-hours; Small is unlimited) and 2 computers with the GitHub rules (`freePlanGithub.ts`: a GitHub account at
-least 30 days old, one free plan per GitHub account).
+50 Medium-hours and 2 computers. With `free_github_gate=open`, a DAEX account
+is enough. No GitHub account, a GitHub account younger than 30 days and a
+Clerk profile GitHub can't find all get the same limits. An eligible GitHub
+account is claimed at the first check once it reaches 30 days. One free plan
+per GitHub account and per computer still applies. Blocks still apply.
+
+The owner can close admission (`free_github_gate=on`). The spending backstop
+also closes it at the rolling 24-hour cap. Closing keeps existing admissions
+and their credits. New accounts then need a connected GitHub account for
+free credits. If it's younger than 30 days, a card can lift the wait.
+Reopening clears missing and young GitHub holds on the next check.
 
 - **Kill switch.** `CLOUD_CREATES_PAUSED=1` refuses every new computer, copy
   and launch start with 503 `creates_paused`. Existing computers keep working.
@@ -1091,7 +1100,11 @@ least 30 days old, one free plan per GitHub account).
   (`pending`). `"provider": "nomac" | "revyl" | null` with an add sets that
   tester's provider (null: the server's). See "The ADE Cloud iPhone".
 - **One card, one free unlock** (`cloud_free_card_claims`, unique on the
-  fingerprint). The free-unlock Checkout takes cards only, asks for 3D Secure
+  fingerprint). An unverified Free account can add a card at no charge even
+  without a hold. This raises the daily model limit and lifts network limits
+  specific to unverified accounts. If GitHub verifies the account before
+  completion, Stripe keeps the saved card and DAEX leaves its unlock unused.
+  The free-unlock Checkout takes cards only, asks for 3D Secure
   (`request_three_d_secure=any`), and the webhook reads the fingerprint from
   the SetupIntent. A used or blocked card is refused, detached from the
   customer, and alerts the owner. Paid plans take any card. A completion that
@@ -1225,7 +1238,7 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 | --- | --- | --- |
 | `GET/PUT/DELETE /cloud/chats[/:m/:c]` (`chats.ts`) | Saved chats, one R2 object per part. Parts append by sequence and every upload can be replayed: the same part answers 200, the newest part may be resent with more text, anything else is `409 sequence_conflict` and the computer starts that chat over. Each part carries the chat's row; its `settings` (model, preset, thinking level, Fast, access modes; `cloudChatRowSettingsOf` keeps only known fields) are sealed in the summary and come back on the row, so a client shows them while the computer rests. So is the chat's Workstream Group (below). | 8 MiB a part; 2 GiB an account (`cloud.chat_account_full`) |
 | `POST /cloud/chats/:m/:c/move` (`chats.ts`) | From the new computer after a continue: the D1 row takes the new machine key and keeps its R2 key, so old parts stay readable. It records `forked_from_*`, deletes the old capsule, and moves the queued messages. A GET of the old key finds the moved row; a PUT to it answers 409. The same move again answers `moved: false`. | |
-| `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. | |
+| `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. A Lead is never settled: whether it is one, the copy of the computer that the change goes to says, else that of the one it took the place of, unless the chat was worked on or made a Lead there after the move. Between copies, the one its computer saved last decides (`savedAt`, sealed in the summary), never one that a client's edit touched. It is left out, and a request with nothing else gets 403 `lead_stays_open`; `/edits` does the same for a settle or a snooze. | |
 | `GET/PUT/DELETE /cloud/sessions[/:m/:s]` (`sessionCopies.ts`) | CLI and shell copies, one sealed object each. A shell keeps its last 5,000 lines. | 2 MiB a copy; 512 MiB an account; 50 copies a computer |
 | `GET/PUT /cloud/git/:m/:lane` (`gitSummaries.ts`) | One sealed Git summary per lane, with the lane's pull requests (`prs`: number, title, state, branches and chat links). A PUT with an older `checkedAt` answers `kept: false`. A PUT with no `prs` (an older computer, or a failed read) keeps the saved list; an empty list removes it. | 500 changed files; 10 pull requests |
 | `GET/PUT /cloud/mentions/:m` (`mentionSnapshots.ts`) | The `@` menu a computer saves when it rests, one per computer and project (`?project=`): its rows but machines, each lane's file and folder names, and the models it can run. Gzipped, then sealed. Only the computer whose machine key is `:m` writes (a browser `Origin` is refused), filed under its own key; `:m` matches in any case. A PUT whose `savedAt` is not newer, or a `partial: true` one (a roster the computer failed to read) where a copy exists, answers `kept: true` and changes nothing; one more than 10 minutes past the server's clock is refused (400). A computer keeps its newest 8 projects. A GET with `since` equal to the saved time answers `{ unchanged: true }`; `lane` keeps one lane's files; `part=models` answers only the models, compact (`{ savedAt, models }`, `shared/cloudSavedModels.ts`: about 9 KB for 184 models). A deleted saved chat leaves the copies that list it (their saved time moves on 1 ms); deleted with the lane's saved chats, with a computer deleted without `keepLane`, and with the account. A blocked account still reads it. | 900 KB a copy (413 `snapshot_too_large`) |
@@ -1349,7 +1362,7 @@ online.
 | `GET /cloud/account-secrets?kind=&origin=` (`accountSecrets.ts`) | Saved secret names and times, never a value. Only the kinds `secret`, `provider_api_key`, `provider_key`, `integration` and `project_secret`. | |
 | `GET /cloud/cto?origin=` (`ctoCopy.ts`) | The CTO account copy (at most 1 MB decoded, notes 20,000 characters, 50 routines). | `cloud.cto_copy_unreadable` in the log |
 | `POST /cloud/integrations/linear/query` (`integrations.ts`) | Fixed Linear documents only, with the account's Linear sign-in. The server renews a sign-in made with ADE's own Linear app (`linearRenewal.ts`, migration `0041`, off with `CLOUD_LINEAR_RENEWAL=0`). | 409 `linear_renewing`, `linear_needs_renewal`, `linear_not_connected` |
-| `POST /cloud/integrations/jira/search`, `.../jira/issue` | Jira through the account's Jira sign-in. Only `https://<label>.atlassian.net`, no redirects, answers capped at 4 MB. | `jira_not_connected`, `jira_site_unsupported`, `integration_failed` |
+| `POST /cloud/integrations/jira/search`, `.../jira/issue` | Jira through the account's Jira sign-in. Only `https://<label>.atlassian.net`, no redirects, answers capped at 4 MB. | `jira_not_connected`, `jira_refused`, `jira_site_unsupported`, `integration_failed` |
 
 The three integration routes share 30 requests a minute per account
 (`cloud_request_windows`, 429 `rate_limited`). Tokens stay in memory, and the
@@ -1426,8 +1439,8 @@ account's bar, kept in `cloud_free_model_spend` with running calls held in
 owner email when it stops a call; until its real cost is in, a call counts at
 what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past `free_models_fallback_daily_usd`
 (default $20) the owner gets one email and nothing stops. It is part of the
-month's cost estimate, and the daily report has its own line. An account with
-neither GitHub nor a card may use $0.50 a day of it (a call goes only when a
+month's cost estimate, and the daily report has its own line. An unverified
+Free account has a smaller daily limit (a call goes only when a
 usual answer still fits, so one very long answer can end past it), and ten ad
 requests in a row with no ad to show, a long turn's timed ones too, pause these
 calls for the account until one comes (migration `0156`). Before a rollback to a Worker from before 0156, set

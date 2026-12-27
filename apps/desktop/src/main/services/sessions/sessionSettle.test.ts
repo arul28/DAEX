@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TerminalSessionSummary } from "../../../shared/types";
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import { createDefaultLeadConfig } from "../../../shared/lead";
 import { createSessionService } from "./sessionService";
 import { listSessionsWithChatProjection } from "./chatSessionProjection";
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
@@ -376,8 +377,11 @@ describe("settle race matrix", () => {
     // What a check that refused reports back (a working chat).
     let checkAbortedBy: SettleAbortedReason | null = null;
     const remoteWrites: Array<{ columns: string[]; changesetSessionCount: number }> = [];
+    const subagentsOf = new Map<string, string[]>();
     const service = createSessionService({
       db,
+      listSubagentLinks: async (parentIds) => parentIds.flatMap((parentSessionId) =>
+        (subagentsOf.get(parentSessionId) ?? []).map((sessionId) => ({ sessionId, parentSessionId }))),
       onRemoteSettleWrite: (args) => { remoteWrites.push(args); },
       checkSettle: async (sessionId) => {
         await duringCheck(sessionId);
@@ -409,6 +413,7 @@ describe("settle race matrix", () => {
       setDuringCheck,
       setCheckAbortedBy,
       remoteWrites,
+      subagentsOf,
     };
   }
 
@@ -495,6 +500,92 @@ describe("settle race matrix", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("a Lead never settles or snoozes, and a chat made one comes back", async () => {
+    const { db, service, create, setDuringCheck, subagentsOf } = await fixture();
+    create("other");
+    const later = "2099-01-01T00:00:00.000Z";
+    const lead = createDefaultLeadConfig({ seed: "session-1" });
+
+    // Made a Lead while its settle is in flight: the settle must not land on it.
+    service.snoozeSession("session-1", later);
+    setDuringCheck((id) => { if (id === "session-1") service.setLead(id, lead); });
+    const raced = await service.settleSessionsReportingAborts(["session-1", "other"]);
+    expect(raced.settled).toEqual(["other"]);
+    expect(raced.aborted).toEqual([{ sessionId: "session-1", reason: "lead" }]);
+
+    // The same through sync, which announces nothing here: a bare row write.
+    create("synced");
+    setDuringCheck((id) => db.run("update terminal_sessions set lead_json = ? where id = ?", [JSON.stringify(lead), id]));
+    expect(await service.settleSessionsReportingAborts(["synced"])).toEqual({ settled: [], aborted: [{ sessionId: "synced", reason: "lead" }] });
+    service.deleteSession("synced");
+    setDuringCheck(() => {});
+
+    // Between the look and the write: the write leaves it out, and the answer does too.
+    create("late");
+    const run = db.run.bind(db);
+    db.run = ((sql: string, params?: Parameters<typeof run>[1]) => {
+      if (/set snoozed_until = \?/.test(sql)) run("update terminal_sessions set lead_json = ? where id = 'late'", [JSON.stringify(lead)]);
+      return run(sql, params);
+    }) as typeof db.run;
+    expect(service.snoozeSessions(["late", "other"], later)).toEqual(["other"]);
+    db.run = run;
+    service.deleteSession("late");
+    service.wakeSession("other");
+
+    expect(service.snoozeSessions(["session-1", "other"], later)).toEqual(["other"]);
+    expect(() => service.snoozeSession("session-1", later)).toThrow(/Lead/);
+    expect(() => service.setSettleOverride("session-1", "settled")).toThrow(/Lead/);
+    const raw = () => db.get<{ settled_at: string | null; snoozed_until: string | null }>(
+      "select settled_at, snoozed_until from terminal_sessions where id = 'session-1'",
+    );
+    expect(raw()).toEqual({ settled_at: null, snoozed_until: null });
+
+    // An older app still writes both: hidden at once, cleared by the Lead's own computer only.
+    db.run("update terminal_sessions set settled_at = ?, snoozed_until = ? where id = 'session-1'", [later, later]);
+    expect(service.get("session-1")).toMatchObject({ settledAt: null, snoozedUntil: null });
+    // A refused settle of it does not pass that mark on to its crew either.
+    create("crew");
+    subagentsOf.set("session-1", ["crew"]);
+    expect((await service.settleSessionsReportingAborts(["session-1"])).settled).toEqual([]);
+    expect(service.get("crew")?.settledAt).toBeNull();
+    // Nor one settled in this very call, made a Lead while the check of the next one still waits.
+    create("early");
+    create("late");
+    subagentsOf.set("early", ["crew"]);
+    setDuringCheck(async (id) => {
+      if (id !== "late") return;
+      await vi.waitFor(() => expect(service.get("early")?.settledAt).toBeTruthy());
+      service.setLead("early", lead);
+    });
+    expect((await service.settleSessionsReportingAborts(["early", "late"])).settled).toEqual(["early", "late"]);
+    expect(service.get("crew")?.settledAt).toBeNull();
+    // Nor when the parent becomes one while the check of its own crew waits.
+    create("boss");
+    subagentsOf.set("boss", ["crew"]);
+    setDuringCheck((id) => { if (id === "crew") service.setLead("boss", lead); });
+    expect((await service.settleSessionsReportingAborts(["boss"])).settled).toEqual(["boss"]);
+    expect(service.get("crew")?.settledAt).toBeNull();
+    for (const id of ["early", "late", "boss", "crew"]) service.deleteSession(id);
+    setDuringCheck(() => {});
+    // The Work list keeps it, also as a subagent its parent would fold away, and past a full settled page.
+    create("parent");
+    service.upsertSpawnLineage([
+      { sessionId: "parent", orchestrationParentSessionId: null, spawnKind: null, isHidden: false },
+      { sessionId: "session-1", orchestrationParentSessionId: "parent", spawnKind: "subagent", isHidden: false },
+      { sessionId: "other", orchestrationParentSessionId: "parent", spawnKind: "subagent", isHidden: false },
+    ]);
+    const work = { includeArchived: false, excludeSettledSubagents: true } as const;
+    for (const page of [{ limit: 50, settledLimit: 0 }, { limit: 50, workPage: {} }]) {
+      expect(service.list({ ...work, ...page }).map((row) => row.id).sort()).toEqual(["parent", "session-1"]);
+    }
+    expect(service.get("parent")?.settledSubagentCount).toBe(1);
+    expect(service.list({ includeArchived: false, settledOnly: true, settledLimit: 10 }).map((row) => row.id)).toEqual(["other"]);
+    expect(service.reopenSettledLeads(() => false)).toBe(0);
+    expect(service.reopenSettledLeads(() => true)).toBe(1);
+    expect(raw()).toEqual({ settled_at: null, snoozed_until: null });
+    expect(service.get("other")?.settledAt).toBeTruthy();
   });
 
   it("does not settle a session whose check refused", async () => {

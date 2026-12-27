@@ -481,7 +481,7 @@ ade devices --text                                                 # every devic
 ade devices use ios@"Mac mini"                                      # keep this chat's iPhone on that machine; device commands follow it as --machine does (use ios@here to undo)
 ade devices current                                                # this chat's choice per kind
 ade devices use ios@cloud                                          # the ADE Cloud iPhone (any machine; when the account has it), then ade apple … drives it
-ade apple release --machine cloud [--build-number N] [--team ID] # a signed App Store build sent to App Store Connect (TestFlight) with no Mac and no phone; paid plans; the account's App Store Connect key
+ade apple release --machine cloud --upload [--build-number N] [--team ID] # a signed App Store build sent to App Store Connect (TestFlight) with no Mac and no phone; Free and paid plans (monthly build limit); the account's default App Store Connect key (enabled for DAEX Cloud)
 ade terminal list --lane lane-id --text
 ade terminal resume --terminal session-id --text
 ade terminal write --terminal session-id --data "y" --submit   # type keys, then Enter; --data reads \n, \r, \t, \\ and \xNN (\x03 is Ctrl+C); --raw sends the text as given
