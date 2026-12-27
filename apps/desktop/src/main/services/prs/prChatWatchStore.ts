@@ -198,8 +198,8 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       const existing = bySession.get(row.session_id);
       // A watch on a PR with no row here (`gh:owner/repo#n`) carries its number in the id.
       const githubPrNumber = row.github_pr_number ?? parseSyntheticGithubPrId(row.pr_id)?.githubPrNumber ?? null;
-      // Switching mode keeps started_at but changes what the agent is expected to do.
-      const key = JSON.stringify([row.pr_id, row.started_at, row.mode]);
+      // Replacing even a non-oldest watch invalidates a quiet report. Changing mode does not.
+      const key = JSON.stringify([row.pr_id, row.started_at]);
       const shipCount = row.mode === "ship" ? 1 : 0;
       if (existing) {
         existing.count += 1;
