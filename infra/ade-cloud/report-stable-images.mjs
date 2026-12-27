@@ -7,7 +7,7 @@ const { RELEASE_TAG, LINUX_BUILD, LINUX_READY, MAC_READY, GITHUB_SERVER_URL, GIT
 const missing = [];
 if (LINUX_READY !== "yes") missing.push(LINUX_BUILD ? "linux_promotion" : "linux_build");
 if (MAC_READY !== "yes") missing.push("mac_build");
-if (missing.length) {
+if (missing.length && GITHUB_REPOSITORY?.toLowerCase() === "arul28/daex") {
   const run = `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
   console.error(`::error::Stable Cloud update unconfirmed for ${missing.join(", ")}. See ${run}`);
   const config = parseJsonc(readFileSync(new URL("../../apps/account-directory/wrangler.jsonc", import.meta.url), "utf8"));

@@ -991,7 +991,10 @@ describe("lane backups", () => {
     expect(await local(null)).toMatchObject({ failed: true });
     metadata.ade_kept_lane_machine_key = "key-a";
     metadata.ade_lane_id = "another-lane";
+    const report = vi.fn().mockResolvedValue(undefined);
+    server.api.reportCloudRestore = report;
     expect(await cloud()).toMatchObject({ failed: true });
+    expect(report.mock.calls).toEqual([["box2", "files_failed"]]);
     expect(fs.existsSync(path.join(target, ".env"))).toBe(false);
     expect(server.rows.get(id)?.restoredByMachineKey).toBeNull();
   }, TEST_TIMEOUT_MS);

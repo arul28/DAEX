@@ -25,6 +25,7 @@
 import { isCloudBlocked } from "./blocks";
 import { fail, json, readJson, UNREADABLE_REQUEST_MESSAGE } from "./http";
 import { CLOUD_PATHS, type CloudLaneArchiveAsks, type CloudLaneArchived } from "./contract";
+import { captureCloudWork, workRefusal } from "./analytics";
 import { NO_LANE_CODE, deleteThroughGate } from "./deleteGate";
 import { lastSave } from "./deleteSave";
 import { cleanupBusy } from "./jobs";
@@ -68,12 +69,14 @@ const FREEABLE = `
 const IN_USE_SENTENCE = "Something else still needs its computer, so it stays asleep for now.";
 
 /** Frees one archived computer now, or says why it stays (a code for the log, and a sentence for the person). Never wakes it. */
-async function freeArchivedComputer(env: CloudEnv, provider: CloudProvider, instanceId: string): Promise<{ why: "freed" | "not_resting" | "busy" | "blocked" | "failed"; stays: string | null }> {
+async function freeArchivedComputer(env: CloudEnv, provider: CloudProvider, instanceId: string, requested?: ComputerRow): Promise<{ why: "freed" | "not_resting" | "busy" | "blocked" | "failed"; stays: string | null }> {
   const stays = (why: "not_resting" | "busy" | "blocked" | "failed", sentence = IN_USE_SENTENCE) => ({ why, stays: sentence });
   const freeable = () => env.DB.prepare(`${FREEABLE} and c.instance_id = ?`).bind(instanceId).first<ComputerRow>();
   const computer = await freeable();
   if (!computer) {
     const saved = await lastSave(env, instanceId, { chats: true, restingOnly: true });
+    // Count the person's attempt once, never each sweep of the same archive.
+    if (requested && !saved.ok) captureCloudWork(env, requested, "free", "held", workRefusal(saved.code), Date.now());
     return stays("not_resting", saved.ok ? undefined : saved.reason);
   }
   if (await isCloudBlocked(env, computer.user_id)) return stays("blocked");
@@ -213,6 +216,6 @@ export async function routeLaneArchive(request: Request, path: string, env: Clou
   // For the save it rests with: anyone who uses the computer after this makes another, and then it never goes for this archive.
   await laneArchiveStatement(env, computer, { reportId: computer.backup_report_id ?? "", archivedAt: now, asked: true, nextAt: now + RETRY_MS }).run();
   await alsoBorrowed();
-  const stays = provider ? (await freeArchivedComputer(env, provider, computer.instance_id)).stays : IN_USE_SENTENCE;
+  const stays = provider ? (await freeArchivedComputer(env, provider, computer.instance_id, computer)).stays : IN_USE_SENTENCE;
   return json({ ok: true, ...(stays ? { computerStays: stays } : {}) } satisfies CloudLaneArchived);
 }

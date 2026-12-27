@@ -1556,6 +1556,8 @@ export async function restoreUnownedBranches(args: {
 }): Promise<SavedWorkLeft> {
   const { api, laneId, projectRoot: cwd, logger } = args;
   let restoredExtra = false;
+  let branchHeld = false;
+  let branchFailed = false;
   const result: SavedWorkLeft = { files: 0, failed: false };
   try {
     // A lane with nothing off GitHub has no backup that names its old computer; this computer's own record does when the
@@ -1584,10 +1586,13 @@ export async function restoreUnownedBranches(args: {
         project: metadata?.[CLOUD_LANE_METADATA.projectOrigin] ?? args.keptProject ?? undefined,
         branch: metadata?.[CLOUD_LANE_METADATA.branch] ?? args.keptBranch,
       }, retiredCopy);
-      restoredExtra ||= ignored.restored === true;
+      if (ignored.failed || ignored.files || ignored.restored) {
+        reportCloudRestore(api, args.instanceId, ignored.failed ? "files_failed" : ignored.files ? "files_left" : "files_applied");
+      }
       result.files += ignored.files;
       result.failed ||= ignored.failed;
     } else if (sourceKey) {
+      reportCloudRestore(api, args.instanceId, "files_failed");
       result.failed = true;
     } else {
       // With no former key, warn about possible work left behind, never take it. Live machines keep their own copies.
@@ -1597,6 +1602,7 @@ export async function restoreUnownedBranches(args: {
       };
       result.failed = await leftBehind(ignoredCopyId(laneId))
         || (!args.instanceId && await leftBehind(mainFolderIgnoredCopyId(projectKey, cwd)));
+      if (result.failed) reportCloudRestore(api, args.instanceId, "files_failed");
     }
     // Only Git copies can identify an earlier Git source. Its project never substitutes for the checkout's.
     const former = [...laneCopies, ...stagedCopies]
@@ -1650,6 +1656,7 @@ export async function restoreUnownedBranches(args: {
             else isHere = local === backup.headSha || (await isAncestor(cwd, backup.headSha, local)) === true;
           }
           if (!isHere && !branch) {
+            branchHeld = true;
             logger.info("cloud.branch_restore_skipped", { laneId: backup.laneId, why: "branch_differs" });
             continue;
           }
@@ -1657,17 +1664,17 @@ export async function restoreUnownedBranches(args: {
           await settle(backup);
         } catch (error) {
           logger.warn("cloud.branch_restore_failed", { laneId: backup.laneId, error: errorText(error).slice(0, 200) });
-          result.failed = true;
+          branchFailed = true;
         }
       }
     }
   } catch (error) {
     logger.warn("cloud.branch_restore_failed", { laneId, error: errorText(error).slice(0, 200) });
-    result.failed = true;
+    branchFailed = true;
   }
-  if (result.failed || result.files || restoredExtra) {
-    reportCloudRestore(api, args.instanceId, result.failed ? (result.files ? "files_failed" : "extra_work_failed")
-      : result.files ? "files_left" : "extras_applied");
+  result.failed ||= branchFailed;
+  if (branchFailed || branchHeld || restoredExtra) {
+    reportCloudRestore(api, args.instanceId, branchFailed ? "extra_work_failed" : branchHeld ? "kept_extra_branch" : "extras_applied");
   }
   return result;
 }

@@ -629,13 +629,15 @@ on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
 leave the server. A save reports `current` for files and `completed` after
 chats are confirmed. Count them separately. `save_before_delete` checks an
 awake computer. A `delete` or `free` can be held for safety or pending provider
-confirmation. Successful deferred cleanup reports `after_retry`.
+confirmation. Free can also stop during `free_check`, `free_push` or
+`free_recheck`. Successful deferred cleanup reports `after_retry`.
 Five backup refusals on one platform in ten minutes trigger
 `cloud.backup_refusals_spike` in Sentry, at most once per platform per 30 minutes.
 
 `restore_listing` means a lane is listed again. At startup the updated Cloud
 computer reports `restore_files` for Git work and `restore_extras` for ignored
-files and extra branches when present. A conflict keeps the saved work.
+files and extra branches separately when present. Use the reason to distinguish
+them. A conflicting extra branch reports `kept_extra_branch` and stays saved.
 Sentry receives `cloud.restore_failed` or `cloud.restore_incomplete` for errors
 and partial restores. Missing reports are inconclusive when a computer
 never starts or cannot reach the server. The Stable publication workflow

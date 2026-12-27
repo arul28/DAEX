@@ -204,13 +204,21 @@ export async function restoreIgnoredFiles(cwd: string, bundle: Buffer): Promise<
     const wanted = files.filter((file) => !tracked.has(file.path) && placeOf(cwd, file.path) !== null);
     if (wanted.length > 0) await excludeHere(cwd, wanted.map((file) => file.path));
     let failed = 0;
+    // Two paths from a case-sensitive source can be one file here, even with identical bytes.
+    const destinations = new Set<string>();
     const put = wanted.filter((file) => {
       try {
         if (!putFile(cwd, file, false)) return false;
         // Verify the actual contents before the caller can acknowledge the copy.
         const target = placeOf(cwd, file.path);
         const there = target ? fs.lstatSync(target, { throwIfNoEntry: false }) : undefined;
-        if (target && there && isSaved(target, there, file) && hasSavedMode(there, file)) return true;
+        if (target && there && isSaved(target, there, file) && hasSavedMode(there, file)) {
+          const { dev, ino } = fs.lstatSync(target, { bigint: true });
+          const id = `${dev}:${ino}`;
+          if (destinations.has(id)) return false;
+          destinations.add(id);
+          return true;
+        }
         failed += 1;
         return false;
       } catch {

@@ -321,7 +321,9 @@ export type KeepLane = { reason: CloudLaneWithoutComputer["reason"]; branch?: st
  * - `after`: what runs once it is gone, kept on the row from its close on.
  */
 export async function deleteThroughGate(...args: Parameters<typeof runDelete>) {
-  const [env, , computer, , options] = args;
+  const [env, , computer, by, options] = args;
+  // Account erasure can race anonymization, including when the provider is already gone.
+  if (by.who === "system" && by.reason === "account_deleted") return runDelete(...args);
   const action = options.keepLane ? "free" : "delete";
   const result = await runDelete(...args).catch((error: unknown) => {
     captureCloudWork(env, computer, action, "failed", "exception", Date.now());

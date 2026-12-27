@@ -184,7 +184,7 @@ jobs:
   report-stable-images:
     needs: [build-template, promote-template, build-mac-template]
     if: >-
-      ${{ always() && github.event_name == 'release' && !github.event.release.prerelease &&
+      ${{ always() && github.repository == 'arul28/DAEX' && github.event_name == 'release' && !github.event.release.prerelease &&
           (needs.promote-template.outputs.ready != 'yes' || needs.build-mac-template.outputs.ready != 'yes') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

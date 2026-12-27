@@ -819,7 +819,7 @@ async function restoreResult(request: Request, env: CloudEnv, userId: string, no
   if (!body || !result) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
   const computer = await callingComputer(env, request, userId, body.instanceId);
   if (!computer?.machine_key || computer.deleted_at != null) return noComputer();
-  const extras = ["files_failed", "files_left", "extra_work_failed", "extras_applied"].includes(result);
+  const extras = ["files_failed", "files_left", "files_applied", "extra_work_failed", "extras_applied", "kept_extra_branch"].includes(result);
   const outcome = result.startsWith("kept_") ? "held" : result === "files_left" || result === "tree_mismatch" ? "partial"
     : result.endsWith("_failed") ? "failed" : "completed";
   captureCloudWork(env, computer, extras ? "restore_extras" : "restore_files", outcome, result, now);

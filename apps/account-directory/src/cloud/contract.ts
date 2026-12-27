@@ -3357,7 +3357,7 @@ export type CloudBackupReport = {
 export const CLOUD_RESTORE_RESULTS = [
   "applied", "already_here", "kept_newer_local_work", "kept_branch_differs",
   "git_failed", "tree_mismatch", "branch_prepare_failed", "mark_failed",
-  "extra_work_failed", "files_left", "files_failed", "extras_applied",
+  "extra_work_failed", "kept_extra_branch", "extras_applied", "files_left", "files_failed", "files_applied",
 ] as const;
 export type CloudRestoreResult = typeof CLOUD_RESTORE_RESULTS[number];
 

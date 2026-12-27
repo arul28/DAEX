@@ -3,7 +3,7 @@ import type { CloudRestoreResult, CloudFreeModelsErrorCode, CloudPlanId, CloudTi
 import { isDeletedAccountKey } from "./deletedAccount";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { readClerkUser } from "./email";
-import { logCloud, reportCloudFailure, reportOutage, type CloudDb, type CloudEnv } from "./store";
+import { admitThrottledReport, logCloud, reportOutage, sendCloudFailure, type CloudDb, type CloudEnv } from "./store";
 
 /**
  * ADE Cloud's server-side product analytics (docs/logging.md, "ADE Cloud
@@ -150,6 +150,7 @@ function hold(waitUntil: CloudWaitUntil, work: Promise<void>): void {
 type WorkReason = CloudRestoreResult | "backup_not_current" | "backup_never_saved" | "backup_incomplete"
   | "prepare_stop_failed" | "backup_unsupported" | "computer_awake" | "computer_deleting" | "work_changed"
   | "other" | "too_large" | "read_failed" | "save_failed" | "older_version" | "ignored_not_saved"
+  | "free_check" | "free_push" | "free_recheck"
   | "not_found" | "exception" | "without_copy" | "gone" | "without_computer" | "after_retry";
 
 /** Closed values only. A report id deduplicates upload retries. No paths, instance ids or exception text in properties. */
@@ -169,8 +170,10 @@ export function captureCloudWork(
         { key: "cloud_backup_refusals_" + platform, windowMs: 10 * MINUTE_MS }));
     }
     if (action.startsWith("restore_") && (outcome === "failed" || outcome === "partial")) {
-      reportCloudFailure(outcome === "partial" ? "cloud.restore_incomplete" : "cloud.restore_failed",
-        { component: platform, step: action, code: reason });
+      const event = outcome === "partial" ? "cloud.restore_incomplete" : "cloud.restore_failed";
+      const meta = { component: platform, step: action, code: reason };
+      logCloud(event, meta);
+      if (admitThrottledReport([event, platform, action, reason].join(":"))) sendCloudFailure(event, meta);
     }
     if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
     hold(undefined, (async () => {
