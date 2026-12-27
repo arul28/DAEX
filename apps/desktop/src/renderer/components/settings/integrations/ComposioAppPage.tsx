@@ -6,7 +6,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Plus } from "@phosphor-icons/react";
+import { ArrowsClockwise, Plus } from "@phosphor-icons/react";
 import {
   DEFAULT_COMPOSIO_TIER_POLICY,
   composioCuratedApp,
@@ -411,11 +411,22 @@ export function ComposioAppPage({
         </>
       )}
 
-      <p className="ade-app-trust-line">
-        {accounts.length > 0
-          ? `Sign-in runs through Composio. Disconnect removes the account here and asks ${appName} to revoke access.`
-          : `Sign-in runs through Composio. You can disconnect ${appName} anytime.`}
-      </p>
+      <div className="ade-app-footer-row">
+        <p className="ade-app-trust-line">
+          {accounts.length > 0
+            ? `Sign-in runs through Composio. Disconnect removes the account here and asks ${appName} to revoke access.`
+            : `Sign-in runs through Composio. You can disconnect ${appName} anytime.`}
+        </p>
+        {accounts.length > 0 ? (
+          <button
+            type="button"
+            className="ade-app-inline-link"
+            onClick={() => void state.reload(true)}
+          >
+            <ArrowsClockwise size={12} aria-hidden /> Refresh
+          </button>
+        ) : null}
+      </div>
 
       <Dialog
         open={draft.addOpen}

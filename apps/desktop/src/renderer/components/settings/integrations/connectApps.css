@@ -369,6 +369,7 @@
   gap: 12px;
   flex-wrap: wrap;
 }
+.ade-app-footer-row > .ade-app-trust-line { margin: 0; }
 .ade-app-inline-link {
   display: inline-flex;
   align-items: center;

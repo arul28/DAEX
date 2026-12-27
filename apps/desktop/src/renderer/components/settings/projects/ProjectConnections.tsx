@@ -161,9 +161,14 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
   const writable = Boolean(mcpAccessRow(entry.project.repoKey)) && !webMode;
   const locked = !writable || saving || Boolean(settings.error);
   const count = index.servers.filter(allowed).length;
+  const integrationsLink = (
+    <button type="button" className="ade-modern-btn" data-variant="link" onClick={() => navigate("/settings?tab=integrations")}>
+      Integrations
+    </button>
+  );
   return (
     <ModernSection group="Connections" anchor="projects-connections" title="Connections"
-      hint={`Choose which MCP accounts agents can use in ${entry.name}. Computer settings control where credentials sync.`}>
+      hint={<>Choose which MCP accounts agents can use in {entry.name}. Manage accounts in {integrationsLink}.</>}>
       <ModernRows>
         <div className="ade-project-mcp-control">
           <div>
@@ -258,10 +263,7 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
         </ModernRows>
       ) : (
         <p className="ade-project-mcp-note">
-          No MCP connections yet. Add one in{" "}
-          <button type="button" className="ade-modern-btn" data-variant="link" onClick={() => navigate("/settings?tab=integrations")}>
-            Integrations
-          </button>.
+          No MCP connections yet. Add one in {integrationsLink}.
         </p>
       )}
       {draft ? (

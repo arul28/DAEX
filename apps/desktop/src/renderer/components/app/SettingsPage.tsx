@@ -676,19 +676,8 @@ export function SettingsPage({
             }}
           >
             <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, rowGap: 6, minWidth: 0, maxWidth: "100%" }}>
-              {/* Standalone Settings has no project to return to but the
-                  new-project screen, so it carries its own Back. */}
-              {standalone && onClose ? (
-                <button
-                  type="button"
-                  aria-label="Back to new project"
-                  onClick={onClose}
-                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, height: 28, padding: section === "general" ? "0 8px 0 4px" : 0, width: section === "general" ? "auto" : 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6, fontSize: 13, fontWeight: 500 }}
-                >
-                  <ArrowLeft size={16} weight="bold" />
-                  {section === "general" ? <span>Back</span> : null}
-                </button>
-              ) : null}
+              {/* One back arrow: inside a sub-page it returns to the parent;
+                  only from a top-level standalone page does it leave Settings. */}
               {subViewOpen ? (
                 <button
                   type="button"
@@ -697,6 +686,16 @@ export function SettingsPage({
                   style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6 }}
                 >
                   <ArrowLeft size={18} weight="bold" />
+                </button>
+              ) : standalone && onClose ? (
+                <button
+                  type="button"
+                  aria-label="Back to new project"
+                  onClick={onClose}
+                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, height: 28, padding: section === "general" ? "0 8px 0 4px" : 0, width: section === "general" ? "auto" : 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6, fontSize: 13, fontWeight: 500 }}
+                >
+                  <ArrowLeft size={16} weight="bold" />
+                  {section === "general" ? <span>Back</span> : null}
                 </button>
               ) : null}
               {headerOverride?.icon ? <span className="ade-settings-page-title-icon">{headerOverride.icon}</span> : null}

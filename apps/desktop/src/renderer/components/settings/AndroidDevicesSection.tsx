@@ -552,9 +552,20 @@ function AndroidSdkPageBody({
             fact="Could not read the Android SDK"
             sub={statusError.sentence}
             action={(
-              <button type="button" className="ade-modern-btn" onClick={onRefresh}>
-                Retry
-              </button>
+              <>
+                <button type="button" className="ade-modern-btn" onClick={onRefresh}>
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  data-variant="ghost"
+                  onClick={() => void pickOwnSdk()}
+                  data-android-setup-use-mine=""
+                >
+                  Use mine…
+                </button>
+              </>
             )}
           />
         </div>

@@ -7,7 +7,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Plus } from "@phosphor-icons/react";
+import { ArrowsClockwise, Plus } from "@phosphor-icons/react";
 import {
   matchMcpCatalogue, mcpCatalogueEntry, mcpCatalogueServer, type McpCatalogueEntry,
 } from "../../../../shared/mcpCatalogue";
@@ -276,11 +276,18 @@ export function VendorMcpAppPage({
             </button>
           ) : null}
         </p>
-        {!isWeb ? (
-          <button type="button" className="ade-app-inline-link" onClick={onOpenAdvanced}>
-            All MCP servers &amp; import
-          </button>
-        ) : null}
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 14 }}>
+          {accounts.length > 0 ? (
+            <button type="button" className="ade-app-inline-link" onClick={() => void registry.reload(true)}>
+              <ArrowsClockwise size={12} aria-hidden /> Refresh
+            </button>
+          ) : null}
+          {!isWeb ? (
+            <button type="button" className="ade-app-inline-link" onClick={onOpenAdvanced}>
+              All MCP servers &amp; import
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {adding ? (
