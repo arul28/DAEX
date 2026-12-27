@@ -13,7 +13,6 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { CheckCircle, GitBranch, GitPullRequest } from "@phosphor-icons/react";
-import { useNavigate } from "react-router-dom";
 import type { GitHubStatus } from "../../../../shared/types";
 import { BRAND } from "../../../../shared/brand";
 import { machineScopeUpdateMessage } from "../../../../shared/machineScope";
@@ -41,6 +40,7 @@ import { JiraSection } from "../JiraSection";
 import { NoProjectCopyNotice } from "../ProjectComputersNotice";
 import { ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useOpenProjectKey, useProjectCopyPage } from "../ProjectCopyScope";
 import { SettingsMachineScopeProvider } from "../SettingsMachineScope";
+import { useLeaveSettingsForHome } from "../useLeaveSettingsForHome";
 import { machineRouteAnswers, routedPageFor, settingsMachinePageFor } from "../SettingsMachinesNav";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
 import { useMachineFacts } from "../machines/machineFacts";
@@ -87,13 +87,8 @@ const GITHUB_POINTS: readonly SettingsEmptyPoint[] = [
 function GitHubAccountPage() {
   const github = useGithubAccountApp();
   const login = useStreamerMode() ? null : github.status?.githubLogin?.trim() || null;
-  const navigate = useNavigate();
-  const setStandaloneSettingsOpen = useAppStore((state) => state.setStandaloneSettingsOpen);
+  const goHome = useLeaveSettingsForHome();
   if (!github.loaded) return null;
-  const goHome = () => {
-    setStandaloneSettingsOpen(false);
-    navigate("/work");
-  };
   return (
     <>
       <SettingsSubPageHeader title="GitHub" backLabel="Back to Integrations" />

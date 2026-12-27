@@ -9,6 +9,8 @@ import type {
   CloudAccountSignInsWithCarried,
   CloudLaunchState,
   CloudModelCatalog,
+  CloudRemoteSignInStart,
+  CloudRemoteSignInStatus,
 } from "../../../account-directory/src/cloud/contract";
 
 export type {
@@ -35,6 +37,14 @@ export type AccountCloudLaunchesBridge = {
   saveSignIn: (signInId: string, key: string) => Promise<CloudAccountSignIns>;
   removeSignIn: (signInId: string) => Promise<CloudAccountSignIns>;
   models: () => Promise<CloudModelCatalog>;
+  /**
+   * Starts a provider's own sign-in on one of the account's cloud computers
+   * (it wakes for it). A code from the provider's page goes back through
+   * `window.ade.cloud.sendLaunchSignInCode`.
+   */
+  startSignIn: (instanceId: string, provider: string) => Promise<CloudRemoteSignInStart>;
+  /** Reads that sign-in; never wakes the computer. */
+  signInStatus: (instanceId: string, jobId: string) => Promise<CloudRemoteSignInStatus>;
 };
 
 /**

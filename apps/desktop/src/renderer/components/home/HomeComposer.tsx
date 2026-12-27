@@ -86,6 +86,7 @@ import {
   captureHomePromptSent,
   coarseHomeModelFamily,
 } from "./homeAnalytics";
+import { useHomeComposerDraftStore } from "./homeLayout";
 import type { HomePromptDestination } from "../../../shared/types/productAnalytics";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import { showToast } from "../app/toast/toastStore";
@@ -542,6 +543,14 @@ export default function HomeComposer({
     retryAccountAdd,
   } = useHomeCloudTarget({ webMode, selected, picks, machine, setMachine });
   const personal = selected?.kind === "personal";
+  // A model asked for from Settings › Providers signs in on DAEX Cloud, so the chat starts there. Once per ask: a Run on pick after it stands.
+  const requestedModelId = useHomeComposerDraftStore((state) => state.requestedModelId);
+  const cloudAskedForRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!requestedModelId || !selected || personal || cloudAskedForRef.current === requestedModelId) return;
+    cloudAskedForRef.current = requestedModelId;
+    setMachine({ project: selected.id, key: cloudPickOfProject ? homePickKey(cloudPickOfProject) : HOME_CLOUD_OPTION_ID });
+  }, [cloudPickOfProject, personal, requestedModelId, selected]);
   const executionDestination: "local" | "cloud" = isCloudTarget ? "cloud" : "local";
   const pickKey = pick ? homePickKey(pick) : null;
   useEffect(() => {
@@ -677,7 +686,8 @@ export default function HomeComposer({
     cloudModelIds: cloudModels,
     computerVersion,
   }), [aiStatus, cloudAccount?.freeModels, cloudModels, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
-  const effectiveModelId = modelChoice?.id ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
+  const askedModelId = isCloudTarget && requestedModelId && cloudModels.includes(requestedModelId) ? requestedModelId : null;
+  const effectiveModelId = modelChoice?.id ?? askedModelId ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);
   const descriptor = resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey, isCloudTarget);
@@ -891,7 +901,8 @@ export default function HomeComposer({
         onLaunchAccepted,
         onLaunchRejected,
       });
-      if (!ok) {
+      if (ok) useHomeComposerDraftStore.getState().requestModel(null);
+      else {
         captureHomePromptFunnel({
           stage: "blocked",
           ...about,

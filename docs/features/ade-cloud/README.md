@@ -2569,6 +2569,16 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   revokes a removed login at the server; the computer that signed in renews
   ahead of expiry (it makes OpenCode renew by loading an empty folder; checked
   on 2.0.29 and 2.4.2).
+- **Sign in from the web with no computer of your own**
+  (`settings/providers/cloud/AccountCloudProvidersPanel.tsx`,
+  `CloudProviderSignInSheet.tsx`): Claude, Codex, Grok, Droid, Devin and Kimi run
+  their own sign-in on one of the account's cloud computers
+  (`POST /cloud/instances/:id/sign-ins`), and that computer saves it to the
+  account. It picks a computer that is awake, then one that wakes without
+  credits; waking any other one asks first. Never a Mac or a borrowed computer.
+  With no cloud computer, the page opens Home on that provider's model and
+  DAEX Cloud, and the first chat asks for the sign-in. Copilot and Muse sign in
+  at the chat, because their login stays on its computer.
 - A card per account picks the freshest usable copy (`cloudPlacePicks`).
 - **Where each sign-in is** (read-only): a provider's page has one Accounts
   list, each account once with the computers it is on (a click shows how it got

@@ -695,7 +695,10 @@ type HomeComposerDraftStore = {
   draft: string;
   /** Files the composer already saved, as the refs a Work draft holds. */
   attachments: AgentChatFileRef[];
+  /** A model another page asked the next cloud chat to start on (Settings › Providers), until it sends. */
+  requestedModelId: string | null;
   setDraft: (next: string) => void;
+  requestModel: (modelId: string | null) => void;
   setAttachments: (updater: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[])) => void;
   syncOwner: (userId: string | null) => void;
 };
@@ -759,7 +762,9 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
   ownerUserId: null,
   draft: "",
   attachments: [],
+  requestedModelId: null,
   setDraft: (draft) => set({ draft }),
+  requestModel: (requestedModelId) => set({ requestedModelId }),
   setAttachments: (updater) => set((state) => ({
     attachments: typeof updater === "function" ? updater(state.attachments) : updater,
   })),
@@ -771,7 +776,7 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
       restoreCarriedHeldAttachments(kept.held);
       return { ownerUserId: userId, draft: kept.draft, attachments: kept.attachments };
     }
-    return { ownerUserId: userId, draft: "", attachments: [] };
+    return { ownerUserId: userId, draft: "", attachments: [], requestedModelId: null };
   }),
 }));
 
