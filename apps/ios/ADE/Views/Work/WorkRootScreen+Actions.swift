@@ -2014,7 +2014,7 @@ extension WorkRootListScreen {
       let subject = handoffSubject(for: session)
       let summary = chatSummaries[session.id]
       let canonicalState = workCanonicalSessionState(session: session, summary: summary)
-      let canonical = canonicalState.restingOnPrWatch ? CanonicalSessionPhase.ready : canonicalState.phase
+      let canonical = canonicalState.restingWork != nil ? CanonicalSessionPhase.ready : canonicalState.phase
       crossMachineHandoffTarget = WorkCrossMachineHandoffTarget(
         sessionId: subject.sessionId,
         laneId: subject.laneId,
@@ -2367,7 +2367,7 @@ func workPrepareAndBuildRootSessionPresentation(
       // Prefer live roster fields and fall back only to a fresh `liveSummary`
       // — never stale `syncChatSummaryCache` — so omitted live fields cannot
       // revive cleared wakes, coordinator verdicts, or stale turn counts.
-      let liveTurn = rosterChat.status == .running
+      let liveTurn = rosterChat.turnStatus == .running
       if let value = nonEmptyTrimmed(rosterChat.nextWakeAt) {
         session.nextWakeAt = value
       } else if rosterChat.status == .ended {
@@ -2409,7 +2409,8 @@ func workPrepareAndBuildRootSessionPresentation(
       // consumers that read `summary?.X ?? session.X` (turn-stall, wake, Jev
       // coordinator, timers, row cards) never observe stale `listChatSessions`
       // values overriding live roster transitions.
-      if var reconciledSummary = liveSummary {
+      if var reconciledSummary = liveSummary ?? (rosterChat.restingPrWatch != nil ? rosterChat.rosterChatSummary : nil) {
+        rosterChat.applyRestingWatch(to: &reconciledSummary)
         if !session.startedAt.isEmpty, nonEmptyTrimmed(rosterChat.startedAt) != nil {
           reconciledSummary.startedAt = session.startedAt
         }

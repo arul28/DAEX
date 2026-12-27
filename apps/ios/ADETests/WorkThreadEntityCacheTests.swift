@@ -1162,10 +1162,14 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       id: "rm-legacy", laneId: "rm-lane", title: "Legacy Host", provider: "claude", model: "claude-opus",
       toolType: "claude-chat", status: .running, lastActivityAt: "2026-12-09T11:59:00.000Z"
     )
+    var watcher = legacyRemoteChat
+    watcher.id = "rm-watch"
+    watcher.restingPrWatch = SessionActivePrWatch(startedAt: "2026-12-09T11:00:00Z", count: 3, shipCount: 1)
+    watcher.backgroundWork = SessionBackgroundWork(workingCount: 0, monitoringCount: 1)
     let remoteRepo = WorkRemoteMachineRepo(
       machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
       lanes: [RemoteRosterLane(id: "rm-lane", name: "Remote", color: nil, icon: nil, laneType: "worktree", branchRef: "feat")],
-      chats: [remoteChat, legacyRemoteChat]
+      chats: [remoteChat, legacyRemoteChat, watcher]
     )
     let input1 = WorkRootPresentationBuildInput(
       localSessions: [], localLanes: [], localArchivedLanes: [],
@@ -1187,16 +1191,35 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(projected?.awaitingOwnWorkAt, "2026-12-09T11:58:00.000Z")
     XCTAssertEqual(projected?.turnOpenWorkCount, 0)
     XCTAssertEqual(built1.rosterStartedAtBySessionId["rm-legacy"], "2026-12-09T11:59:00.000Z")
+    XCTAssertEqual(built1.presentation.rowById["rm-legacy"]?.runtimeState, "running")
+    guard let row = built1.presentation.rowById[watcher.id], var watched = built1.effectiveChatSummaries[watcher.id]
+    else { return XCTFail("Missing remote watch") }
+    XCTAssertEqual(watched.activePrWatch, watcher.restingPrWatch)
+    XCTAssertTrue(workCanonicalSessionState(session: row, summary: watched, now: now).restingOnPrWatch)
+    watched.backgroundWork = SessionBackgroundWork(workingCount: 1, monitoringCount: 1)
+    XCTAssertEqual(workCanonicalSessionState(session: row, summary: watched, now: now).restingWork, .background(2))
 
     var updatedLegacy = legacyRemoteChat
     updatedLegacy.lastActivityAt = "2026-12-09T12:04:00.000Z"
     var input2 = input1
+    input2.localChatSummaries = built1.effectiveChatSummaries
+    watcher.restingPrWatch?.shipCount = 0
     input2.remoteMachineRepos = [WorkRemoteMachineRepo(
       machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
-      lanes: remoteRepo.lanes, chats: [remoteChat, updatedLegacy]
+      lanes: remoteRepo.lanes, chats: [watcher]
+    )]
+    let switched = workPrepareAndBuildRootSessionPresentation(input: input2)
+    XCTAssertEqual(switched.effectiveChatSummaries[watcher.id]?.activePrWatch?.shipCount, 0)
+    watcher.status = .idle
+    watcher.restingPrWatch = nil
+    watcher.backgroundWork = nil
+    input2.remoteMachineRepos = [WorkRemoteMachineRepo(
+      machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
+      lanes: remoteRepo.lanes, chats: [remoteChat, updatedLegacy, watcher]
     )]
     input2.rosterStartedAtBySessionId = built1.rosterStartedAtBySessionId
     let built2 = workPrepareAndBuildRootSessionPresentation(input: input2)
+    XCTAssertNil(built2.effectiveChatSummaries[watcher.id]?.activePrWatch)
     XCTAssertEqual(
       built2.presentation.rowById["rm-legacy"]?.startedAt,
       "2026-12-09T11:59:00.000Z",

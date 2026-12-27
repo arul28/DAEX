@@ -100,9 +100,11 @@ struct SessionBadge: Equatable {
 /// copy riding along on the state value where it could drift.
 struct CanonicalSessionState: Equatable {
   let phase: CanonicalSessionPhase
-  /// `running` only because a PR watch is live between turns (desktop's
-  /// `liveness == "pr_watch"`). The turn is over, so such a row can be settled.
-  var restingOnPrWatch: Bool = false
+  /// A watch keeps a chat running between turns. A real job alongside it
+  /// takes priority, but either way the person can still settle the row.
+  enum RestingWork: Equatable { case prWatch, background(Int) }
+  var restingWork: RestingWork? = nil
+  var restingOnPrWatch: Bool { restingWork == .prWatch }
 }
 
 /// A session still marked running that has produced no output for this long is
@@ -219,6 +221,8 @@ func workCanonicalSessionState(
   // stale `detached` status (mirrors desktop `canonicalSessionState`'s
   // `chatTurnLive`).
   let chatTurnLive = chat && runtimeLower == "running"
+  let watchWork: CanonicalSessionState.RestingWork = (backgroundWorkingCount ?? backgroundTaskCount) > 0
+    ? .background(backgroundTaskCount) : .prWatch
 
   // 1. Deterministic attention beats everything — including the failure and
   // stale checks below (an agent explicitly asking is actionable regardless).
@@ -274,7 +278,7 @@ func workCanonicalSessionState(
         return CanonicalSessionState(phase: .ended)
       }
       return prWatchActive
-        ? CanonicalSessionState(phase: .running, restingOnPrWatch: true)
+        ? CanonicalSessionState(phase: .running, restingWork: watchWork)
         : CanonicalSessionState(phase: .ready)
     }
 
@@ -312,7 +316,7 @@ func workCanonicalSessionState(
       return CanonicalSessionState(phase: .stale)
     }
     if chat && prWatchActive {
-      return CanonicalSessionState(phase: .running, restingOnPrWatch: true)
+      return CanonicalSessionState(phase: .running, restingWork: watchWork)
     }
     return chat
       ? CanonicalSessionState(phase: .ready)
@@ -515,7 +519,7 @@ func workSessionRowPresentation(
   let phase = state.phase
   let resolved = workSessionPhasePresentation(
     phase: phase,
-    isPlanning: workSessionIsPlanning(summary: summary)
+    isPlanning: state.restingWork == nil && workSessionIsPlanning(summary: summary)
   )
 
   let badge = resolved.kind.map { kind in
@@ -551,7 +555,8 @@ func workSessionRowPresentation(
     waitingOnSubagent: waitingOnSubagent,
     usageLimitStatus: usageLimitStatus,
     currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
-    restingPrWatch: state.restingOnPrWatch ? summary?.activePrWatch : nil,
+    restingWork: state.restingWork,
+    summary: summary,
     restingWord: restingWord
   )
   // Whether the usage-limit overlay actually took the slot is the slot
@@ -661,7 +666,8 @@ private func workSessionStatusSlot(
   waitingOnSubagent: Bool,
   usageLimitStatus: WorkUsageLimitRowStatus?,
   currentTurnStartedAt: String?,
-  restingPrWatch: SessionActivePrWatch?,
+  restingWork: CanonicalSessionState.RestingWork?,
+  summary: AgentChatSessionSummary?,
   restingWord: WorkSessionStatusPresentation? = nil
 ) -> (presentation: WorkSessionStatusPresentation?, ownedByUsageLimit: Bool) {
   // needsYou skips the overlay gate entirely and falls straight through to the
@@ -709,6 +715,19 @@ private func workSessionStatusSlot(
     }
   }
 
+  if case .background(let count) = restingWork {
+    return (WorkSessionStatusPresentation(
+      label: count > 1 ? "Background work ×\(count)" : "Background work",
+      tone: .blue,
+      glyph: .working,
+      showsElapsed: true,
+      prominent: false,
+      kind: nil,
+      activityReportUpdatedAt: summary?.backgroundWorkSince ?? summary?.lastActivityAt
+    ), false)
+  }
+  let restingPrWatch = restingWork == .prWatch ? summary?.activePrWatch : nil
+
   // Above the phase table on purpose: the turn that hit the limit usually
   // settles as `failed`, and "Failed" is exactly the wrong word for a chat that
   // is going to pick itself back up at 7:31 PM.
@@ -741,7 +760,8 @@ private func workSessionStatusSlot(
   let detectedExplorationDuringPlanning = resolved.kind == .planning
     && session.activityStatus?.source == "detected"
     && session.activityStatus?.value == "exploring"
-  if !detectedExplorationDuringPlanning, let activityPresentation = workSessionActivityDetailPresentation(
+  if restingPrWatch == nil || session.activityStatus?.value == "compaction_failed",
+     !detectedExplorationDuringPlanning, let activityPresentation = workSessionActivityDetailPresentation(
     session: session,
     phase: phase,
     currentTurnStartedAt: currentTurnStartedAt
@@ -749,7 +769,7 @@ private func workSessionStatusSlot(
     return (activityPresentation, false)
   }
 
-  // The turn is over but ADE is still watching the chat's PR and will wake it.
+  // The turn is over but DAEX is still watching the chat's PR and will wake it.
   // Mirrors desktop's `pr_watch` branch; the elapsed counts from the watch.
   if let restingPrWatch {
     let total = restingPrWatch.count
@@ -838,7 +858,8 @@ func workCanonicalSessionState(
     settleOverride: session.isLead ? nil : session.settleOverride,
     attentionRequestedAt: session.attentionRequestedAt,
     lastTurnFailedAt: session.lastTurnFailedAt,
-    backgroundTaskCount: summary?.activeBackgroundTaskCount ?? 0,
+    backgroundTaskCount: summary?.backgroundWork.map { $0.workingCount + $0.monitoringCount }
+      ?? summary?.activeBackgroundTaskCount ?? 0,
     backgroundWorkingCount: summary?.backgroundWork?.workingCount,
     prWatchActive: summary?.activePrWatch != nil,
     now: now

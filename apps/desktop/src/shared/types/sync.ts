@@ -1,4 +1,6 @@
 import type { SessionToolUse } from "../sessionToolUse";
+import type { SessionActivePrWatch } from "../prWatch";
+import type { SessionBackgroundWork } from "../sessionCanonicalState";
 import type { ChatThreadComment } from "../threadComments";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
@@ -1557,6 +1559,11 @@ export type SyncRosterChat = {
    * Absent when not in a live turn or on older hosts.
    */
   turnOpenWorkCount?: number | null;
+  /** A chat kept running by a watch between turns. Never sent during a live turn. */
+  restingPrWatch?: SessionActivePrWatch;
+  /** Work beside that watch. Jobs take priority over the watch, passive monitors do not. */
+  backgroundWork?: SessionBackgroundWork;
+  backgroundWorkSince?: string;
 };
 
 export type SyncRosterLane = {

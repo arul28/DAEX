@@ -30355,7 +30355,10 @@ export function createAgentChatService(args: {
       activePrWatch: (sessionId: string): SessionActivePrWatch | null => {
         activePrWatches ??= args.listActivePrWatches?.() ?? new Map();
         const watch = activePrWatches.get(sessionId) ?? null;
-        return watch && !getCrossMachineMoveLock(sessionId, "pr_watch") ? watch : null;
+        if (!watch || getCrossMachineMoveLock(sessionId, "pr_watch")) return null;
+        // Keep continuation fingerprints and per-watch records on the host.
+        const { startedAt, githubPrNumber, count, shipCount } = watch;
+        return { startedAt, githubPrNumber, count, shipCount };
       },
       providerInstance: (id: string) => {
         accounts ??= getMachineProviderInstanceStore().list();
@@ -98245,6 +98248,8 @@ export function createAgentChatService(args: {
       lastActivityAt?: string | null;
       startedAt?: string | null;
       activeBackgroundTaskCount?: number | null;
+      backgroundWork?: SessionBackgroundWork;
+      backgroundWorkSince?: string | null;
       nextWakeAt?: string | null;
       awaitingOwnWorkAt?: string | null;
       toolUse?: SessionToolUse[] | null;
@@ -98303,9 +98308,8 @@ export function createAgentChatService(args: {
         }
       }
       const status = projectSessionRowStatus(liveSession, row);
-      const activeBackgroundTaskCount = liveManaged
-        ? totalBackgroundWork(runtimeBackgroundWork(liveManaged.runtime ?? null))
-        : 0;
+      const backgroundWork = runtimeBackgroundWork(liveManaged?.runtime ?? null);
+      const activeBackgroundTaskCount = totalBackgroundWork(backgroundWork);
       const activePrWatch = scope.activePrWatch(row.id);
       let nextWakeAt: string | null = null;
       try {
@@ -98347,6 +98351,9 @@ export function createAgentChatService(args: {
         lastActivityAt: liveSession?.lastActivityAt ?? persisted?.lastActivityAt ?? persisted?.updatedAt ?? row.endedAt ?? row.startedAt,
         ...(row.startedAt ? { startedAt: row.startedAt } : {}),
         activeBackgroundTaskCount,
+        ...(activePrWatch && activeBackgroundTaskCount > 0
+          ? { backgroundWork, backgroundWorkSince: runtimeBackgroundWorkSince(liveManaged?.runtime ?? null) }
+          : {}),
         nextWakeAt,
         toolUse,
         ...projectLiveTurnSummaryFields(row.id, liveSession, liveManaged),

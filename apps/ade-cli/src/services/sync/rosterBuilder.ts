@@ -11,6 +11,7 @@ import { parseSessionWorkGroupJson } from "../../../../desktop/src/shared/workGr
 import { parseSessionLeadConfigJson } from "../../../../desktop/src/shared/lead";
 import { normalizeSessionActivityReport } from "../../../../desktop/src/shared/sessionActivity";
 import {
+  backgroundWorkFromSummary,
   isPersistedTurnFailureCurrent,
   isSessionSnoozed,
   lanePrWaitingReason,
@@ -105,6 +106,8 @@ export type RosterLiveSession = {
    * so a chat whose subagents are still working is not reported as idle.
    */
   activeBackgroundTaskCount?: number | null;
+  backgroundWork?: SyncRosterChat["backgroundWork"];
+  backgroundWorkSince?: string | null;
   /** The chat's next scheduled wake, if one is parked. */
   nextWakeAt?: string | null;
   /** Live Jev coordinator verdict when waiting on own launched work. */
@@ -1595,6 +1598,8 @@ async function buildRosterProject(
     const turnOpenWorkCount = status === "running" && liveTurnRunning
       ? nonNegativeInteger(live?.turnOpenWorkCount)
       : null;
+    // The roster's running bit alone cannot distinguish a watch from a turn.
+    const restingPrWatch = status === "running" && !liveTurnRunning ? live?.activePrWatch : null;
     const workGroup = parseSessionWorkGroupJson(row.work_group_json);
     const lead = parseSessionLeadConfigJson(row.lead_json);
     chats.push(withoutNullFields({
@@ -1639,6 +1644,11 @@ async function buildRosterProject(
       ...(live?.currentTurnStartedAt ? { currentTurnStartedAt: live.currentTurnStartedAt } : {}),
       // Sent even when 0: 0 is what enables 5m silent-turn stall detection.
       ...(turnOpenWorkCount !== null ? { turnOpenWorkCount } : {}),
+      ...(restingPrWatch && live ? {
+        restingPrWatch,
+        backgroundWork: backgroundWorkFromSummary(live) ?? undefined,
+        backgroundWorkSince: live.backgroundWorkSince ?? undefined,
+      } : {}),
       ...(chatLog
         ? { maxSequence: chatLog.maxSequence, historyGeneration: chatLog.historyGeneration }
         : {}),
