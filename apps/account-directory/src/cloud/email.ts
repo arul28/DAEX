@@ -29,7 +29,7 @@ export type CloudEmailEnv = {
  * `failure`: what Sentry hears when the email failed. A used-up Resend quota
  * is not that: every sender shares its one report a day (`resendBudget.ts`).
  */
-export type CloudEmail = { subject: string; text: string; kind?: string; idempotencyKey?: string; failure?: { event: string; meta?: Record<string, unknown> } } & (
+export type CloudEmail = { subject: string; text: string; kind?: string; idempotencyKey?: string; idleRetry?: boolean; failure?: { event: string; meta?: Record<string, unknown> } } & (
   /** `percentUsed` draws the hours meter. */
   | { userId: string; percentUsed?: number }
   | { owner: true }
@@ -264,6 +264,9 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
     return "failed";
   };
   const resendKey = env.RESEND_API_KEY?.trim();
+  // Only these fixed cleanup kinds may label Sentry Logs. The general email field stays private.
+  const cleanup = email.kind === "idle_warning" || email.kind === "idle_follow_up" || email.kind === "idle_held" || email.kind === "idle_deleted";
+  if (cleanup) Object.assign(meta, { emailKind: email.kind, retry: email.idleRetry === true });
   if (!resendKey) {
     warnEmailSkipped({ ...meta, reason: "no_resend_key" });
     return "skipped";
@@ -295,10 +298,11 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
     const answer = await postToResend(env, resendKey, { from: FROM_ADDRESS, to: [to], subject: email.subject, text: email.text, html: renderCloudEmail(email) }, email.idempotencyKey);
     // 409 under a key: an earlier try reached Resend; that email is the one that went.
     if (!answer.ok && !(email.idempotencyKey && answer.status === 409)) {
+      if (cleanup) Object.assign(meta, { outcome: answer.quotaSpent ? "quota" : "refused" });
       logEmail("cloud.email_refused", { ...meta, status: answer.status, ...answer.refusal });
       return answer.quotaSpent ? "failed" : failed();
     }
-    logEmail("cloud.email_sent", { ...meta, status: answer.status });
+    logEmail("cloud.email_sent", { ...meta, status: answer.status, ...(cleanup ? { outcome: answer.ok ? "accepted" : "keyed_conflict" } : {}) });
     return "sent";
   } catch {
     logEmail("cloud.email_failed", meta);
