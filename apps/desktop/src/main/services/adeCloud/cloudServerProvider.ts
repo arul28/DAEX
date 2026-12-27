@@ -542,7 +542,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async sleepInstance(id: string, beforeSend?: () => void): Promise<string> {
-      return statusOf(await request("POST", instancePath(id, "sleep"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS, beforeSend }), "sleeping");
+      return statusOf(await request("POST", instancePath(id, "sleep"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS, beforeSend }), "unknown");
     },
 
     async keepIdleComputer(id: string): Promise<void> {

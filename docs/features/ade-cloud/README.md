@@ -2775,10 +2775,12 @@ Stopping a chat's runners also cancels starts waiting on that brain for checks,
 approval or sign-in. Sleeping one computer cancels its pending wakes, including
 those requested through a chat, a connection or a machine command. If a wake
 finishes after Sleep, DAEX asks that computer to sleep again unless a newer
-wake or delete has taken its place. A later start can proceed. If a start already
-went out, DAEX tries to cancel its own unfinished launch or put its new runner
-to sleep if it finished starting. Check runner status for a computer that was
-already in use or that DAEX couldn't reach.
+wake or delete succeeded. A new wake on the same brain waits for any cleanup
+Sleep already in progress on that computer. Other devices act independently.
+If a start already went out, DAEX tries to cancel its own unfinished launch
+or put its new runner to sleep if it finished starting. If a reply is lost,
+DAEX checks the original launch ID. Check runner status if the computer was
+already in use or DAEX couldn't confirm that it stopped.
 
 A chat can keep its agent where it runs while offloading heavy tools (`app-control`, `screen`, `android`, `shell`, or `apple`/`expo --os mac`) to a private DAEX Cloud runner owned by that chat (at most one Linux runner and one Mac runner per chat). A chat on a DAEX Cloud computer borrows only the other OS: Linux borrows a Mac, a Mac borrows Linux (`cloudComputerRules.ts`; the brain's check in `cloudRunnerActions.ts` decides, the CLI only answers sooner):
 

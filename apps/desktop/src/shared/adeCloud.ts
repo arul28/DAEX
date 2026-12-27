@@ -651,6 +651,11 @@ export function cloudStatusCharged(status: string): boolean {
   return status === "running" || status === "restarting" || status === "updating";
 }
 
+/** A refused Sleep can return HTTP 200 with the computer's previous status. */
+export function cloudSleepAccepted(status: string): boolean {
+  return status === "sleeping" || status === "stopping" || status === "stopped";
+}
+
 /**
  * Asleep or stopped, or on its way to or from that: the box can't answer by
  * design, and wakes when it is used.

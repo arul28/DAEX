@@ -4,6 +4,7 @@ import type { CloudTierId } from "../../../../../account-directory/src/cloud/con
 import { buildCloudRunnerActions, type CloudRunnerActionDeps } from "./cloudRunnerActions";
 import { createCloudMachines } from "./cloudMachines";
 import type { CloudProvider } from "./cloudProvider";
+import { createCloudApiClient } from "../../../shared/cloudApiClient";
 
 const CHAT = "chat_1";
 const TIERS: CloudTierId[] = ["small", "medium", "large", "xlarge"];
@@ -139,6 +140,20 @@ describe("stopping a borrowed runner before it starts", () => {
     expect(env.launchPayloads).toHaveLength(1);
   });
 
+  it("keeps a joined caller cancellable after the shared start finishes during its permission check", async () => {
+    const permission = Promise.withResolvers<"ask">();
+    const env = setupRunner({});
+    const start = () => env.actions.runner_ensure({ os: "linux", approval: agent });
+    const first = start();
+    vi.spyOn(env.runnerDeps, "permissionLevel").mockReturnValueOnce(permission.promise);
+    const joined = start();
+    await expect(first).resolves.toMatchObject({ created: true });
+    await buildCloudRunnerActions(env.runnerDeps).actions.runner_stop({ approval: agent });
+    permission.resolve("ask");
+    await expect(joined).rejects.toThrow(/stopp/i);
+    expect(env.ran).toEqual(["sleep:new"]);
+  });
+
   it("lets a targeted stop and fresh wake finish while the original permission check is pending", async () => {
     const permission = Promise.withResolvers<"ask">();
     const env = setupRunner({
@@ -187,7 +202,7 @@ describe("stopping a borrowed runner before it starts", () => {
     expect(env.ran).toEqual(["sleep:mac1"]);
   });
 
-  it.each(["wake", "joining", "done", "new wake"])("keeps Sleep effective across a late %s response", async (stage) => {
+  it.each(["wake", "joining", "done", "new wake", "refused sleep"])("keeps Sleep effective across a late %s response", async (stage) => {
     const sent = Promise.withResolvers<void>();
     const reply = Promise.withResolvers<void>();
     const box = { instanceId: "late1", machineKey: "key", state: "stopped", runnerChatId: CHAT };
@@ -198,14 +213,17 @@ describe("stopping a borrowed runner before it starts", () => {
         startLaunch: async ({ launchId }) => {
           sent.resolve();
           await reply.promise;
-          return { launchId, state: stage, instanceId: box.instanceId, runner: { chatSessionId: CHAT, os: "linux" } };
+          return { launchId, state: stage === "refused sleep" ? "done" : stage, instanceId: box.instanceId, runner: { chatSessionId: CHAT, os: "linux" } };
         },
       },
     });
     const machines = createCloudMachines({
       accountId: () => "runner-test",
       client: async () => ({
-        sleepInstance: async () => { env.ran.push("sleep"); return "sleeping"; },
+        sleepInstance: async () => {
+          env.ran.push("sleep");
+          return stage === "refused sleep" && env.ran.length === 2 ? "updating" : "sleeping";
+        },
         startInstance: async (_id: string, options?: { beforeSend?: () => void }) => {
           options?.beforeSend?.();
           env.ran.push("wake");
@@ -222,9 +240,63 @@ describe("stopping a borrowed runner before it starts", () => {
     else await machines.run({ action: "sleep", instanceId: box.instanceId });
     if (stage === "new wake") await machines.run({ action: "wake", instanceId: box.instanceId });
     reply.resolve();
-    await expect(first).rejects.toMatchObject({ adeExpected: "user" });
+    if (stage === "refused sleep") await expect(first).rejects.toMatchObject({ adeExpected: "user", cause: expect.any(Error) });
+    else await expect(first).rejects.toMatchObject({ adeExpected: "user" });
     expect(env.ran).toEqual(waking ? ["wake", "sleep", stage === "new wake" ? "wake" : "sleep"] : ["sleep", "sleep"]);
     expect(env.cancelledLaunches).toEqual([]);
+  });
+
+  it.each(["lost reply", "launch_started", "other chat", "new wake"])("reconciles the owned launch after Stop during %s", async (race) => {
+    const sent = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    const refreshing = Promise.withResolvers<void>();
+    const renewed = Promise.withResolvers<void>();
+    const env = setupRunner({});
+    let launchId: string;
+    env.runnerDeps.api = () => createCloudApiClient({
+      baseUrl: "https://account.test",
+      accessToken: async (options) => {
+        if (options?.forceRefresh) { refreshing.resolve(); await renewed.promise; }
+        return "token";
+      },
+      fetch: async (_url, init = {}) => {
+        env.ran.push(init.method ?? "GET");
+        if (init.method === "POST") {
+          launchId = JSON.parse(String(init.body)).launchId;
+          sent.resolve();
+          await reply.promise;
+          if (race === "lost reply") throw new Error("lost");
+          return Response.json({ launchId, state: "joining", instanceId: "late" });
+        }
+        if (init.method === "DELETE") return race === "new wake"
+          ? Response.json({ code: "account_token_stale" }, { status: 401 })
+          : Response.json({ error: { code: "launch_started" } }, { status: 409 });
+        return Response.json({ launchId, state: "done", instanceId: "late", runner: { chatSessionId: race === "other chat" ? "other" : CHAT, os: "linux" } });
+      },
+    });
+    const start = env.actions.runner_ensure({ os: "linux", approval: agent });
+    await sent.promise;
+    await env.actions.runner_stop({ approval: agent });
+    reply.resolve();
+    if (race === "new wake") {
+      await refreshing.promise;
+      const machines = createCloudMachines({
+        accountId: () => "runner-test",
+        client: async () => ({
+          startInstance: async (_id: string, options?: { beforeSend?: () => void }) => {
+            options?.beforeSend?.();
+            env.ran.push("wake");
+            return "running";
+          },
+        } as unknown as CloudProvider),
+        removeAccountMachine: async () => {},
+      });
+      await machines.run({ action: "wake", instanceId: "late" });
+      renewed.resolve();
+    }
+    await expect(start).rejects.toMatchObject({ adeExpected: "user" });
+    expect(env.ran).toEqual(race === "new wake" ? ["POST", "DELETE", "wake"]
+      : ["POST", ...(race === "lost reply" ? [] : ["DELETE"]), "GET", ...(race === "other chat" ? [] : ["sleep:late"])]);
   });
 
   it("finishes late cleanup before a fresh wake even if a plan-mode request intervenes", async () => {

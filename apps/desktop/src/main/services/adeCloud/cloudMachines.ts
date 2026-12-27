@@ -30,7 +30,7 @@ import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer } from ".
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CLOUD_ACCESS_REFUSED, CloudProviderError, type CloudProvider, type CloudInstance } from "./cloudProvider";
 import { deleteCloudInstanceConfirmed, lookUpCloudInstance } from "./cloudPendingCreates";
-import { cancelPendingWakes, sendWake, withPendingWake } from "./cloudPendingWakes";
+import { cancelPendingWakes, orderWakeTransition, sendWake, withPendingWake } from "./cloudPendingWakes";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { wakeThroughTransition } from "./cloudInstanceOps";
 import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../shared/wokenMachine";
@@ -493,6 +493,12 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       return withPendingWake(scope, (check) => runAction(args, options, () => check(id)));
     }
     if (id && ((args.action === "sleep" && !options?.lateRunnerCleanup) || args.action === "delete")) cancelPendingWakes(scope, id, args.action);
+    if (id && args.action === "delete") {
+      return orderWakeTransition(scope, id, "delete", () => runAction(args, options), (result) => result.ok);
+    }
+    if (id && args.action === "sleep" && options?.lateRunnerCleanup) {
+      return orderWakeTransition(scope, id, "cleanup", () => runAction(args, options));
+    }
     return runAction(args, options);
   }
 
@@ -508,7 +514,10 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     try {
       const lifecycle = await runCloudMachineLifecycleAction({
         computer: (id) => client.getInstance(id),
-        sleep: (id) => client.sleepInstance(id, options?.lateRunnerCleanup),
+        sleep: (id) => {
+          options?.lateRunnerCleanup?.();
+          return client.sleepInstance(id, options?.lateRunnerCleanup);
+        },
         wake: (id, origin) => sendWake(client, id, {
           origin, beforeSend: () => { checkWake?.(); options?.beforeWake?.(); },
         }, deps.accountId?.()?.trim() || run),
