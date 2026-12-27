@@ -3,11 +3,13 @@ import {
   codexAppServerSpawns,
   createAgentChatService,
   createService,
+  dedicatedTranscriptPath,
   flushAllQueuedTranscriptWrites,
   fs,
   installRealTranscriptParser,
   mapPermissionToCodex,
   mockState,
+  parseAgentChatTranscript,
   path,
   query,
   readPersistedChatState,
@@ -22,6 +24,7 @@ import {
   writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
 import { createDefaultLeadConfig } from "../../../shared/lead";
+import type * as ChatTranscript from "../../../shared/chatTranscript";
 import { describe, expect, it, test, vi } from "vitest";
 
 describe("createAgentChatService", () => {
@@ -602,64 +605,63 @@ describe("createAgentChatService", () => {
     // instead of showing the message twice.
     it.each([
       "verified", "matched", "ambiguous", "unavailable", "restart", "restart-ambiguous", "refused",
+      "truncated-ambiguous", "truncated-unavailable", "truncated-empty",
     ])("checks Run next on a queued opening under its original steer id (%s)", async (mode) => {
-      installRealTranscriptParser();
+      const transcript = await vi.importActual<typeof ChatTranscript>("../../../shared/chatTranscript");
+      vi.mocked(parseAgentChatTranscript).mockImplementation(transcript.parseAgentChatTranscript);
       const events: AgentChatEventEnvelope[] = [];
       const onEvent = (event: AgentChatEventEnvelope) => events.push(event);
+      const starts = () => mockState.codexRequestPayloads.filter((p) => p.method === "turn/start");
       let { service } = createService({ onEvent });
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
       await service.sendMessage({ sessionId: session.id, text: "Start." }, { awaitDispatch: true });
-      // A scheduled wake waits for the turn boundary instead of steering in.
-      await service.messageSession({
-        sessionId: session.id,
-        text: "Queued next.",
-        kind: "wake",
-        metadata: {
-          scheduledWake: { scheduleId: "wake-1", kind: "wakeup", firedAt: "2026-07-09T09:00:00.000Z", reason: "Next" },
-        },
-      });
-      const queuedSteerId = events.find((event) =>
-        event.event.type === "user_message" && event.event.deliveryState === "queued")?.event;
-      expect(queuedSteerId).toMatchObject({ steerId: expect.any(String) });
-      const { steerId } = queuedSteerId as { steerId: string };
+      const truncate = mode.startsWith("truncated");
+      const text = truncate ? "/plan synthetic" : "Queued next.";
+      // The host queue opens the next turn even without a schedule.
+      const metadata = truncate ? undefined : {
+        scheduledWake: { scheduleId: "wake-1", kind: "wakeup" as const, firedAt: "2026-07-09T09:00:00.000Z", reason: "Next" },
+      };
+      await service.messageSession({ sessionId: session.id, text, kind: "wake", metadata });
+      const queued = events.find(({ event }) => event.type === "user_message" && event.deliveryState === "queued")?.event;
+      if (queued?.type !== "user_message" || !queued.steerId) throw new Error("Missing queued opening");
+      const { steerId } = queued;
       mockState.emitCodexPayload({ method: "turn/completed", params: { turn: { id: "turn-1", status: "completed" } } });
-      await vi.waitFor(() => {
-        expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(2);
-      });
+      await vi.waitFor(() => expect(starts()).toHaveLength(2));
 
       await service.interrupt({ sessionId: session.id });
       mockState.emitCodexPayload({ method: "turn/completed", params: { turn: { id: "turn-2", status: "interrupted" } } });
-      await vi.waitFor(() => {
-        expect(events.some((event) => event.event.type === "done" && event.event.turnId === "turn-2")).toBe(true);
-      });
-
-      expect(events
-        .filter((event) => event.event.type === "user_message" && event.event.deliveryState === "unprocessed")
-        .map((event) => event.event)).toEqual([expect.objectContaining({
-        text: "Queued next.",
-        turnId: "turn-2",
-        steerId,
-      })]);
+      await vi.waitFor(() => expect(events.some(({ event }) => event.type === "done" && event.turnId === "turn-2")).toBe(true));
+      const unread = ({ event }: AgentChatEventEnvelope) => event.type === "user_message" && event.deliveryState === "unprocessed";
+      const restored = events.filter(unread);
+      expect(restored).toMatchObject([{ event: { text, turnId: "turn-2", steerId, codexQueuedOpening: true } }]);
 
       const args = { sessionId: session.id, steerId, action: "run_next" as const };
-      const starts = () => mockState.codexRequestPayloads.filter((p) => p.method === "turn/start");
       await flushAllQueuedTranscriptWrites();
       const before = mockState.codexRequestPayloads.length;
+      const unavailable = mode.endsWith("unavailable");
       const items = mode === "matched" ? [{ type: "userMessage", clientId: steerId }]
+        : mode === "truncated-ambiguous" ? [{ type: "userMessage", text: "synthetic" }]
         : mode === "ambiguous" ? [{ type: "userMessage", text: "Queued next." }]
         : mode === "restart-ambiguous" ? [{ type: "userMessage", text: "Transformed opening" }] : [];
-      mockState.codexResponseOverrides.set("thread/turns/list", mode === "unavailable"
+      mockState.codexResponseOverrides.set("thread/turns/list", unavailable
         ? { error: { code: -32601, message: "method not found" } }
         : { data: [{ id: "turn-2", status: "interrupted", items }] });
-      if (mode.startsWith("restart")) {
+      if (truncate || mode.startsWith("restart")) {
         service.forceDisposeAll();
+        if (truncate) {
+          await flushAllQueuedTranscriptWrites();
+          const saved = parseAgentChatTranscript(fs.readFileSync(dedicatedTranscriptPath(session.id), "utf8")).filter(unread);
+          expect(saved).toEqual(restored);
+          expect(saved[0]?.event).not.toHaveProperty("metadata.scheduledWake");
+          writeTestTranscriptEnvelopes(session.id, saved);
+        }
         service = createService({ onEvent }).service;
         await service.resumeSession({ sessionId: session.id });
       }
-      if (items.length || mode === "unavailable") {
+      if (items.length || unavailable) {
         await expect(service.resolveUnprocessedMessage(args)).rejects.toThrow(mode === "matched" ? /no longer/ : /verify/);
         expect(events.findLast(({ event }) => event.type === "user_message" && event.steerId === steerId)?.event)
-          .toMatchObject({ deliveryState: mode === "matched" ? "processed" : "unconfirmed" });
+          .toMatchObject({ deliveryState: mode === "matched" ? "processed" : "unconfirmed", codexQueuedOpening: true });
         expect(starts()).toHaveLength(2);
       } else {
         if (mode === "refused") {
@@ -674,7 +676,7 @@ describe("createAgentChatService", () => {
         expect(starts()).toHaveLength(mode === "refused" ? 4 : 3);
         expect(starts().at(-1)?.params).toMatchObject({ clientUserMessageId: result.replacementMessageId });
         expect(events.findLast(({ event }) => event.type === "user_message")?.event)
-          .toMatchObject({ text: "Queued next.", metadata: { replayedFromUnprocessedSteer: { sourceSteerId: steerId } } });
+          .toMatchObject({ text, metadata: { replayedFromUnprocessedSteer: { sourceSteerId: steerId } } });
         if (mode === "verified") await verifyReplayAfterRestart(service, events, args, result.replacementMessageId!);
       }
       expect(mockState.codexRequestPayloads.slice(before).some((p) => p.method === "thread/turns/list")).toBe(true);
@@ -1106,7 +1108,7 @@ describe("createAgentChatService", () => {
     });
 
     it.each([
-      ...["verified", "offline", "older", "timeout", "ambiguous", "missing", "raced"].map((mode) =>
+      ...["verified", "verified-inline", "offline", "older", "timeout", "ambiguous", "missing", "raced"].map((mode) =>
         ({ mode, text: "Run this after the current turn.", method: "turn/start" })),
       ...replayCommands.map((command) => ({ ...command, mode: "raced" })),
     ])("checks interrupted history before $method replay after restart ($mode)", async ({ mode, text, method }) => {
@@ -1124,7 +1126,8 @@ describe("createAgentChatService", () => {
         } } },
         { ...base, sequence: 3, event: { type: "status", turnStatus: "started", turnId: "optimistic-turn" } },
       ]);
-      const items = mode === "ambiguous" ? [{ type: "userMessage", text }] : [];
+      const items = mode === "verified-inline" ? [{ type: "userMessage", text: "Start." }]
+        : mode === "ambiguous" ? [{ type: "userMessage", text }] : [];
       mockState.codexResponseOverrides.set("thread/turns/list", mode === "timeout"
         ? { error: { code: -32000, message: "Codex request 'thread/turns/list' timed out after 5000ms." } }
         : { data: [{ id: mode === "older" ? "different" : "turn-old", status: "interrupted", items }] });
@@ -1148,7 +1151,7 @@ describe("createAgentChatService", () => {
         expect(emitted.some(({ event }) => event.type === "user_message" && event.deliveryState === "processed")).toBe(true);
         return;
       }
-      if (mode !== "verified") {
+      if (mode !== "verified" && mode !== "verified-inline") {
         await expect(result).rejects.toThrow(/verify/);
         expect(starts()).toBe(before);
         expect(emitted.some(({ event }) => event.type === "user_message" && event.deliveryState === "unconfirmed")).toBe(true);

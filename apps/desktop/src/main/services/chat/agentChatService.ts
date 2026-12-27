@@ -57911,6 +57911,7 @@ export function createAgentChatService(args: {
       ...(steer.metadata ? { metadata: steer.metadata } : {}),
       steerId: steer.steerId,
       deliveryState,
+      ...(steer.queuedOpening ? { codexQueuedOpening: true } : {}),
       ...(deliveryState === "unconfirmed" || deliveryState === "submitted" ? {} : { processed: deliveryState === "processed" }),
       turnId: steer.turnId,
     };
@@ -58097,7 +58098,8 @@ export function createAgentChatService(args: {
     // A queued opening bypassed turn/steer. Keep the same ended candidate
     // that transcript hydration would restore for Run next's receipt check.
     if (restored.steerId !== normalizedTurnId) {
-      registerCodexSteer(runtime, { ...restored, queuedOpening: true, ended: "unprocessed" });
+      restored.queuedOpening = true;
+      registerCodexSteer(runtime, { ...restored, ended: "unprocessed" });
     }
     emitAcceptedCodexSteerState(managed, restored, "unprocessed");
     logger.info("agent_chat.codex_opening_prompt_unread", {
@@ -58213,8 +58215,11 @@ export function createAgentChatService(args: {
         continue;
       }
       if (event.type !== "user_message" || !event.steerId) continue;
-      // turn/start writes the queued bubble as delivered before it has a turn id.
-      if (!event.turnId && event.deliveryState === "delivered") queuedOpenings.add(event.steerId);
+      // The restored row can be the first row left in the transcript tail.
+      // Older hosts only recorded delivery before turn/start supplied an id.
+      if (event.codexQueuedOpening === true || (!event.turnId && event.deliveryState === "delivered")) {
+        queuedOpenings.add(event.steerId);
+      }
       if (!event.turnId && event.deliveryState !== "queued") continue;
       latestBySteerId.set(event.steerId, {
         steer: {

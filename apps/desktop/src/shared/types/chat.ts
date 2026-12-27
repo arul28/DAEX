@@ -2012,6 +2012,8 @@ export type AgentChatEvent =
       turnId?: string;
       steerId?: string;
       deliveryState?: AgentChatUserMessageDeliveryState;
+      /** Host receipt: this queued message opened its own Codex turn. */
+      codexQueuedOpening?: true;
       processed?: boolean;
       runtime?: AgentChatRuntime;
       /**
