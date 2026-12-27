@@ -78,6 +78,7 @@ import {
   CLOUD_KEPT_LANE_MACHINE_KEY_METADATA,
   CLOUD_LANE_METADATA,
   IGNORED_FILES_ID_PREFIX,
+  type CloudRestoreResult,
   type CloudBackupLaneReport,
   type CloudBackupSaveSummary,
   type CloudInstance,
@@ -1124,6 +1125,11 @@ type LaneRestoreArgs = {
   logger: Logger;
 };
 
+/** Diagnostics must never delay startup, consume a saved copy or fail a restore on an older server. */
+export function reportCloudRestore(api: CloudApiClient, instanceId: string | null, result: CloudRestoreResult): void {
+  if (instanceId) void Promise.resolve().then(() => api.reportCloudRestore(instanceId, result)).catch(() => undefined);
+}
+
 /**
  * When a lane starts on this computer: the newest backup of the same lane
  * from a retired machine, applied when the lane lacks its work. Never over
@@ -1133,11 +1139,19 @@ type LaneRestoreArgs = {
  * once the lane's work is on GitHub or a newer backup replaces it.
  */
 export async function restoreLaneBackupIfNeeded(args: LaneRestoreArgs): Promise<LaneRestoreOutcome> {
-  return (await restoreLaneBackupWithRetention(args)).outcome;
+  let problem: CloudRestoreResult | undefined;
+  try {
+    const { outcome } = await restoreLaneBackupWithRetention(args, reason => { problem = reason; });
+    if (outcome !== "none") reportCloudRestore(args.api, args.instanceId, problem ?? (outcome === "failed" ? "git_failed" : outcome));
+    return problem === "tree_mismatch" ? "failed" : outcome;
+  } catch (error) {
+    reportCloudRestore(args.api, args.instanceId, "git_failed");
+    throw error;
+  }
 }
 
 /** A local move may acknowledge only the version verified in the destination checkout. */
-export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs): Promise<{ outcome: LaneRestoreOutcome } & Omit<CloudLaneMovedRequest, "toMachineKey">> {
+export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs, onProblem?: (reason: "tree_mismatch" | "mark_failed") => void): Promise<{ outcome: LaneRestoreOutcome } & Omit<CloudLaneMovedRequest, "toMachineKey">> {
   const { api, laneId, logger } = args;
   const cwd = args.worktreePath;
   const branch = await checkedOutBranch(cwd) ?? "";
@@ -1155,6 +1169,7 @@ export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs): Pro
   const markRestored = async () => {
     if (!args.instanceId) return;
     await api.markLaneBackupRestored(backup.machineKey, laneId, args.instanceId, backup.fingerprint).catch((error: unknown) => {
+      onProblem?.("mark_failed");
       logger.warn("cloud.lane_restore_mark_failed", { laneId, error: errorText(error) });
     });
   };
@@ -1215,9 +1230,13 @@ export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs): Pro
       target: { kind: "existing_worktree", worktreePath: cwd },
     });
     // A backup marked restored goes once the lane reads clean, so only one that is all here is marked.
-    const arrived = snapshot === null || (await readHandoffWorkingTreeSha({ worktreePath: cwd })) === await git(cwd, ["rev-parse", `${snapshot}^{tree}`]);
+    const arrived = (await resolveCommit(cwd, "HEAD")) === tip
+      && (snapshot === null || (await readHandoffWorkingTreeSha({ worktreePath: cwd })) === await git(cwd, ["rev-parse", `${snapshot}^{tree}`]));
     if (arrived) await markRestored();
-    else logger.warn("cloud.lane_restore_incomplete", { laneId });
+    else {
+      onProblem?.("tree_mismatch");
+      logger.warn("cloud.lane_restore_incomplete", { laneId });
+    }
     logger.info("cloud.lane_restored", { laneId, commits: backup.commits, files: backup.files, arrived });
     return { outcome: "applied", keepBackups: hasUnmatched || !arrived, ...(arrived && verified) };
   } finally {
@@ -1460,9 +1479,9 @@ async function restoreIgnoredOf(
   args: Parameters<typeof restoreUnownedBranches>[0],
   source: { key: string; project?: string; branch?: string },
   retiredCopy: (entry: CloudLaneBackup) => boolean,
-): Promise<SavedWorkLeft> {
+): Promise<SavedWorkLeft & { restored?: boolean }> {
   const { api, laneId, logger } = args;
-  const result: SavedWorkLeft = { files: 0, failed: false };
+  const result: SavedWorkLeft & { restored?: boolean } = { files: 0, failed: false };
   try {
     // Absence on this machine is an answer. A copy made on an earlier one may have been removed since.
     const project = normalizeGitRemoteIdentity(readGitOriginUrl(args.projectRoot));
@@ -1498,6 +1517,8 @@ async function restoreIgnoredOf(
       const left = put.failed + put.left;
       logger.info("cloud.ignored_files_restored", { laneId, files: put.files, left });
       result.files += left;
+      if (put.files > 0) result.restored = true;
+      if (put.failed > 0) result.failed = true;
       if (left > 0 || !args.instanceId) continue;
       await api.markLaneBackupRestored(backup.machineKey, backup.laneId, args.instanceId, backup.fingerprint);
     }
@@ -1534,6 +1555,9 @@ export async function restoreUnownedBranches(args: {
   logger: Logger;
 }): Promise<SavedWorkLeft> {
   const { api, laneId, projectRoot: cwd, logger } = args;
+  let restoredExtra = false;
+  let branchHeld = false;
+  let branchFailed = false;
   const result: SavedWorkLeft = { files: 0, failed: false };
   try {
     // A lane with nothing off GitHub has no backup that names its old computer; this computer's own record does when the
@@ -1562,9 +1586,13 @@ export async function restoreUnownedBranches(args: {
         project: metadata?.[CLOUD_LANE_METADATA.projectOrigin] ?? args.keptProject ?? undefined,
         branch: metadata?.[CLOUD_LANE_METADATA.branch] ?? args.keptBranch,
       }, retiredCopy);
+      if (ignored.failed || ignored.files || ignored.restored) {
+        reportCloudRestore(api, args.instanceId, ignored.failed ? "files_failed" : ignored.files ? "files_left" : "files_applied");
+      }
       result.files += ignored.files;
       result.failed ||= ignored.failed;
     } else if (sourceKey) {
+      reportCloudRestore(api, args.instanceId, "files_failed");
       result.failed = true;
     } else {
       // With no former key, warn about possible work left behind, never take it. Live machines keep their own copies.
@@ -1574,6 +1602,7 @@ export async function restoreUnownedBranches(args: {
       };
       result.failed = await leftBehind(ignoredCopyId(laneId))
         || (!args.instanceId && await leftBehind(mainFolderIgnoredCopyId(projectKey, cwd)));
+      if (result.failed) reportCloudRestore(api, args.instanceId, "files_failed");
     }
     // Only Git copies can identify an earlier Git source. Its project never substitutes for the checkout's.
     const former = [...laneCopies, ...stagedCopies]
@@ -1602,6 +1631,7 @@ export async function restoreUnownedBranches(args: {
       const settle = async (backup: CloudLaneBackup): Promise<void> => {
         if (args.instanceId) await api.markLaneBackupRestored(backup.machineKey, backup.laneId, args.instanceId, backup.fingerprint);
         else await api.forgetLaneBackup(backup.machineKey, backup.laneId);
+        restoredExtra = true;
         logger.info("cloud.branch_restored", { laneId: backup.laneId, commits: backup.commits });
       };
       for (const backup of copies) {
@@ -1626,6 +1656,7 @@ export async function restoreUnownedBranches(args: {
             else isHere = local === backup.headSha || (await isAncestor(cwd, backup.headSha, local)) === true;
           }
           if (!isHere && !branch) {
+            branchHeld = true;
             logger.info("cloud.branch_restore_skipped", { laneId: backup.laneId, why: "branch_differs" });
             continue;
           }
@@ -1633,13 +1664,17 @@ export async function restoreUnownedBranches(args: {
           await settle(backup);
         } catch (error) {
           logger.warn("cloud.branch_restore_failed", { laneId: backup.laneId, error: errorText(error).slice(0, 200) });
-          result.failed = true;
+          branchFailed = true;
         }
       }
     }
   } catch (error) {
     logger.warn("cloud.branch_restore_failed", { laneId, error: errorText(error).slice(0, 200) });
-    result.failed = true;
+    branchFailed = true;
+  }
+  result.failed ||= branchFailed;
+  if (branchFailed || branchHeld || restoredExtra) {
+    reportCloudRestore(api, args.instanceId, branchFailed ? "extra_work_failed" : branchHeld ? "kept_extra_branch" : "extras_applied");
   }
   return result;
 }

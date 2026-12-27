@@ -304,10 +304,13 @@ describe("lane backups", () => {
     change(target);
     const before = treeOf(target);
     const head = git(target, "rev-parse", "HEAD");
+    const report = vi.fn().mockRejectedValue(new Error("offline"));
+    server.api.reportCloudRestore = report;
 
     const outcome = await restoreLaneBackupIfNeeded({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: target, projectRoot: target, logger });
 
     expect(["kept_newer_local_work", "kept_branch_differs"]).toContain(outcome);
+    expect(report).toHaveBeenCalledWith("box2", outcome);
     expect([treeOf(target), git(target, "rev-parse", "HEAD")]).toEqual([before, head]);
     expect(server.rows.get(`key-old/${LANE}`)!.restoredByMachineKey).toBeNull();
   }, TEST_TIMEOUT_MS);
@@ -445,6 +448,18 @@ describe("lane backups", () => {
     expect(restored).toMatchObject({ keepBackups: true, notBack: null });
     expect(restored.verifiedGit).toBeUndefined();
     expect(fs.readFileSync(path.join(target, "edit.txt"), "utf8").trim()).toBe("changed");
+
+    // The same mismatch on a new Cloud computer cannot be announced as a successful restore.
+    const cloud = copyBranchClone(origin, "cloud");
+    fs.writeFileSync(path.join(cloud, ".git/info/attributes"), "edit.txt text eol=lf\n");
+    const report = vi.fn().mockResolvedValue({ ok: true });
+    server.api.reportCloudRestore = report;
+    const outcome = await restoreLaneBackupIfNeeded({
+      api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: cloud, projectRoot: cloud, logger,
+    });
+    expect(outcome).toBe("failed");
+    expect(report).toHaveBeenCalledWith("box2", "tree_mismatch");
+    expect(server.rows.get(`key-old/${LANE}`)!.restoredByMachineKey).toBeNull();
   }, TEST_TIMEOUT_MS);
 
   it("a lane branch on neither GitHub nor a backup starts again at the default branch, without a push, and says so", async () => {
@@ -976,7 +991,10 @@ describe("lane backups", () => {
     expect(await local(null)).toMatchObject({ failed: true });
     metadata.ade_kept_lane_machine_key = "key-a";
     metadata.ade_lane_id = "another-lane";
+    const report = vi.fn().mockResolvedValue(undefined);
+    server.api.reportCloudRestore = report;
     expect(await cloud()).toMatchObject({ failed: true });
+    expect(report.mock.calls).toEqual([["box2", "files_failed"]]);
     expect(fs.existsSync(path.join(target, ".env"))).toBe(false);
     expect(server.rows.get(id)?.restoredByMachineKey).toBeNull();
   }, TEST_TIMEOUT_MS);
