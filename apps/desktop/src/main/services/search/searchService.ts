@@ -1361,7 +1361,10 @@ export function createSearchService(deps: SearchServiceDeps) {
    * changes — so without this, "find a chat by its PR number" worked only when
    * the PR happened to be indexed before the chat.
    */
-  const reindexChatsForChangedPrTerms = async (changedSessionIds: Set<string>): Promise<void> => {
+  const reindexChatsForChangedPrTerms = async (
+    changedSessionIds: Set<string>,
+    committed: Map<string, string[]>,
+  ): Promise<void> => {
     if (changedSessionIds.size === 0) return;
     const sessions = await deps.sessions.list();
     const affected = sessions.filter((session) => changedSessionIds.has(session.id) && isChatSession(session));
@@ -1382,6 +1385,11 @@ export function createSearchService(deps: SearchServiceDeps) {
           upsertSessionMetaDoc(session, "chat", link, metaFields);
           putSourceIfChanged(source, sourceId, "chat-session", source.cursor, source.docSeq, nextState);
         });
+        // Each chat has its own transaction. A later failure cannot roll
+        // this one back, even if the next snapshot undoes the link change.
+        const terms = prTermsByChatSession.get(session.id);
+        if (terms) committed.set(session.id, terms);
+        else committed.delete(session.id);
       });
     }
   };
@@ -1389,14 +1397,9 @@ export function createSearchService(deps: SearchServiceDeps) {
   /**
    * Publish a new PR-term map and rewrite the chat meta docs it changes.
    *
-   * The map has to be live BEFORE the rewrite, because `upsertSessionMetaDoc`
-   * reads it — so the commit cannot simply follow the writes. Instead the old
-   * map is restored when the rewrite throws, which is what keeps the failure
-   * RETRYABLE: the next PR event recomputes the same changed set and tries
-   * again. Leaving the new map published would make every retry a no-op,
-   * because `changedPrTermSessions` would compare the new map against itself
-   * and find nothing — stranding those chat docs with stale or missing PR
-   * terms for the life of the process.
+   * The rewrite reads the published map. On failure, restore the terms
+   * actually committed per chat so the next snapshot retries unfinished
+   * writes and reconciles any links that changed during the retry delay.
    */
   const syncPrTermsByChatSession = async (summaries: readonly PrSummary[]): Promise<void> => {
     const next = computePrTermsByChatSession(summaries);
@@ -1406,12 +1409,12 @@ export function createSearchService(deps: SearchServiceDeps) {
       publishPrTermsByChatSession(next);
       return;
     }
-    const previous = new Map(prTermsByChatSession);
+    const committed = new Map(prTermsByChatSession);
     publishPrTermsByChatSession(next);
     try {
-      await reindexChatsForChangedPrTerms(changed);
+      await reindexChatsForChangedPrTerms(changed, committed);
     } catch (error) {
-      publishPrTermsByChatSession(previous);
+      publishPrTermsByChatSession(committed);
       throw error;
     }
   };

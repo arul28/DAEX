@@ -38468,7 +38468,7 @@ async function runServe(
         }));
       }
       return {
-        projects: markActiveHostProjectOpen(projects, activeHostProjectId),
+        projects: markActiveHostProjectOpen(projects, scopeRegistry.getActiveSyncHostProjectId()),
       };
     },
     prepareProjectConnection: async (
