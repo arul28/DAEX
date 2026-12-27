@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCloudLaneLaunchService, type CloudLaneLaunchDeps, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
 import { COMPUTER_DELETED_SENTENCE } from "../../../shared/cloudLaunchCard";
 import { CANCEL_PIPELINE_WAIT_MS } from "./cloudLaneLaunchSteps";
+import { REMOTE_TARGET_NOT_FOUND_MESSAGE } from "../../../shared/types/remoteRuntime";
 import { createFoundCloudLaunches } from "./foundCloudLaunches";
 import { CloudProviderError } from "./cloudProvider";
 import HANDED_OFF_RECORD from "./__fixtures__/handedOffCloudLaunch.json";
@@ -1073,6 +1074,56 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
       ...over,
     } as unknown as CloudLaunchRecord;
   }
+
+  it.each(["throw", "reject"])("recovers a dropped stream but stops retrying a removed target (%s)", async (failure) => {
+    let endStream = () => {};
+    let attempts = 0;
+    let latest: ChatLaunchSnapshot | undefined;
+    const server = launchOnServer(PHONE);
+    const found = createFoundCloudLaunches({
+      creator: {
+        directoryBaseUrl: () => "https://account.example",
+        getAccountToken: async () => "token",
+        getAccountUserId: () => "me",
+        client: async () => ({ listInstances: async () => [{ id: "box-1", metadata: { ade_machine_key: "k1" } }], getAccount: async () => null }),
+        fetch: async (url: string) => Response.json(url.includes("/messages") ? { messages: [] } : url.includes(PHONE) ? server : { launches: [server] }),
+      } as never,
+      logger: quiet,
+      emit: (event) => { if (event.type === "launch-updated") latest = event.launch; },
+      isOwn: () => false,
+      connectMachine: async () => ({ ok: true, address: { kind: "remote", machineKey: "k1", targetId: "box", name: "box" } } as const),
+      dropFiles: () => undefined,
+      sameRepository: (a, b) => a === b,
+      listProjects: async () => [{ projectId: "p1", rootPath: "/work/app", gitOriginUrl: `https://${ORIGIN}.git` }] as never,
+      resolveBinding: async () => BINDING as never,
+      callChatAction: async () => ({ ...latest, cloud: undefined, sequence: attempts + 1, laneCreated: true, phase: "running" }),
+      subscribeChatLaunchEvents: (_binding, _listener, ended) => {
+        attempts++;
+        if (attempts === 2 || attempts === 4) {
+          const error = new Error(attempts === 2 ? "Connection lost" : REMOTE_TARGET_NOT_FOUND_MESSAGE);
+          if (failure === "throw") throw error;
+          return Promise.reject(error);
+        }
+        endStream = ended;
+        return Promise.resolve(() => undefined);
+      },
+      uploadAttachment: vi.fn(),
+    });
+    try {
+      found.list(ORIGIN);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(attempts).toBe(1);
+      endStream();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(attempts).toBe(3);
+      endStream();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(attempts).toBe(4);
+      expect(found.owns(PHONE)).toBe(true);
+    } finally {
+      found.dispose();
+    }
+  });
 
   it("follows a start another device sent, reaches its computer after a failed setup only on a press, and keeps nothing for another account", async () => {
     let server = launchOnServer(PHONE);
