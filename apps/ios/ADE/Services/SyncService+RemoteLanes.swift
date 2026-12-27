@@ -496,11 +496,14 @@ extension SyncService {
     }
   }
 
+  /// Stands in for the name of a primary machine that the phone knows no name for.
+  static let unnamedComputer = "This computer"
+
   /// The primary (focused) machine's name for machine lists and chips: the
   /// account's name for it ("windows") when it has one, as Settings shows it,
   /// else the computer's own host name.
   var focusedMachineDisplayName: String {
-    isCloudFleetKey(focusedMachineKey) ? ADECloudMachine.name : focusedMachineAccountName ?? "This machine"
+    isCloudFleetKey(focusedMachineKey) ? ADECloudMachine.name : focusedMachineAccountName ?? Self.unnamedComputer
   }
 
   /// `focusedMachineDisplayName` without the placeholder: nil when the phone

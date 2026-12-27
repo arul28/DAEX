@@ -1962,20 +1962,23 @@ export type AgentChatWorkflowProgress = {
  *
  * - `queued`: staged, or put back on the queue.
  * - Codex: `accepted` = the server took it into the live turn, then
- *   `processed` (the model read it) or `unprocessed` (the turn ended first).
+ *   `processed` (the model read it) or `unprocessed` (interrupted before receipt).
+ *   `unconfirmed` means the turn ended without a read receipt. Never auto-replay it.
  * - Cursor local, OpenCode, Pi: `accepted` = offered to the running turn
  *   ("Steering…"), then `inline` (the turn took it), `queued` (refused and
  *   staged), `delivered` (sent as its own turn), or `failed` (went nowhere).
  * - Claude: `inline` only.
  *
- * `queued` and `accepted` are the only unsettled states; see
+ * `queued`, `submitted` and `accepted` are the only unsettled states; see
  * `isSettledSteerDeliveryState` in `shared/chatTranscript.ts`.
  */
 export type AgentChatUserMessageDeliveryState =
   | "queued"
+  | "submitted" // Request sent, RPC acceptance unknown.
   | "accepted"
   | "processed"
   | "unprocessed"
+  | "unconfirmed"
   | "delivered"
   | "inline"
   | "failed";
@@ -2009,6 +2012,8 @@ export type AgentChatEvent =
       turnId?: string;
       steerId?: string;
       deliveryState?: AgentChatUserMessageDeliveryState;
+      /** Host receipt: this queued message opened its own Codex turn. */
+      codexQueuedOpening?: true;
       processed?: boolean;
       runtime?: AgentChatRuntime;
       /**

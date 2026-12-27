@@ -354,7 +354,8 @@ extension WorkNewChatScreen {
       machineName: target.remoteRepo?.machineName,
       projectId: activeProjectId,
       projectRootPath: activeProjectRootPath,
-      originClientId: syncService.pairingDeviceId
+      originClientId: syncService.pairingDeviceId,
+      lead: request.lead
     )
     let machine = phoneLaunchSource.makeMachine(
       plan,
