@@ -140,7 +140,7 @@ function setOriginUrl(repoDir: string, originPath: string): void {
 
 /** GitHub as a bare repository with `main` and the lane's branch at one pushed commit, copied from the once-seeded template. */
 function seedOrigin(): { origin: string; source: string } {
-  const origin = path.join(root, "origin.git");
+  const origin = path.join(root, "origin.git").replace(/\\/g, "/");
   const source = path.join(root, "source");
   fs.cpSync(templateOrigin, origin, { recursive: true });
   fs.cpSync(templateSource, source, { recursive: true });
