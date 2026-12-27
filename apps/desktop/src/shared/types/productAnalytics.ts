@@ -179,6 +179,14 @@ export type AppBannerAnalyticsTone = (typeof APP_BANNER_ANALYTICS_TONES)[number]
 export const HOME_LANDING_GATE_MODES = ["open", "on", "unknown"] as const;
 export type HomeLandingGateMode = (typeof HOME_LANDING_GATE_MODES)[number];
 
+/** Whether a Home with no projects showed the sample prompts (`home_landing_seen`): half of accounts do. */
+export const HOME_SAMPLE_PROMPT_GROUPS = ["shown", "hidden"] as const;
+export type HomeSamplePromptGroup = (typeof HOME_SAMPLE_PROMPT_GROUPS)[number];
+
+/** The sample prompt a person put in the Home prompt box (`home_sample_prompt_used`). */
+export const HOME_SAMPLE_PROMPTS = ["iphone_app", "game", "crew"] as const;
+export type HomeSamplePrompt = (typeof HOME_SAMPLE_PROMPTS)[number];
+
 /** Closed Focus Home prompt destination categories (`home_prompt_*`). */
 export const HOME_PROMPT_DESTINATIONS = [
   "new_hosted",
