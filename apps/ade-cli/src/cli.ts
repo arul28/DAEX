@@ -677,7 +677,7 @@ import {
   jsonRpcErrorFromReply,
   type DescribeBrainConnectionLoss,
 } from "./lib/brainConnectionLoss";
-import { newChatFlagsWithoutLane, newLaneStartFailure, printedTargetFlags } from "./lib/newLaneStart";
+import { lostFirstMessageAction, newChatFlagsWithoutLane, newLaneStartFailure, printedMachineFlags, printedTargetFlags } from "./lib/newLaneStart";
 import { BRAIN_CONNECTION_LOST_CODE } from "../../desktop/src/shared/brainConnectionLoss";
 import {
   ADE_RPC_AUTH_PARAM,
@@ -52045,10 +52045,11 @@ function isLostAnswer(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return error instanceof RpcRequestTimeoutError
     || message.includes(BRAIN_CONNECTION_LOST_CODE)
-    || /may (?:still|or may not) have run/i.test(message);
+    || /may (?:still|or may not) have run/i.test(message)
+    || /^Failed to parse .* endpoint response/.test(message);
 }
 
-function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, machine: string | null, hostName: string): CliExecutionError {
+function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, target: GlobalOptions, hostName: string): CliExecutionError {
   const details = isRecord(error) && isRecord(error.details) ? error.details : {};
   const source = isRecord(details.error) ? details.error : details;
   const code = source.code ?? source.status ?? details.code ?? (isRecord(error) ? error.code : null);
@@ -52067,16 +52068,18 @@ function firstTurnFailure(error: unknown, sessionId: string, provider: string | 
     : /(?:^| )32601\b|rpc method not found|method not found.*chat\.messagesession|unsupported (?:chat |rpc )method|(?:incompatible|unsupported) (?:runtime )?protocol|protocol version mismatch/.test(reason)
       ? `Update and restart ${BRAND.NAME} on ${hostName}`
     : `Check the reported error on ${hostName}`;
-  const target = machine ? ` --machine '${machine.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'` : "";
+  const daex = `daex${printedTargetFlags(target)}`;
+  const on = printedMachineFlags(target);
+  const sendPrompt = `\`${daex} chat message ${sessionId} --kind auto${on} --text "<prompt>"\``;
   if (isLostAnswer(error)) {
     return new CliExecutionError(`${BRAND.NAME} created chat ${sessionId}, but the answer about its first message got lost.`, {
       cause, sessionId, hostName,
-      nextAction: `Look for the message first: \`daex chat read ${sessionId}${target} --limit 5 --text\`. It is not there: \`daex chat message ${sessionId} --kind auto${target} --text "<prompt>"\`.`,
+      nextAction: lostFirstMessageAction(`${daex} chat read ${sessionId}${on}`, sendPrompt),
     });
   }
   return new CliExecutionError(
     `${BRAND.NAME} created chat ${sessionId}, but the connected brain could not start its first turn.`,
-    { cause, sessionId, hostName, nextAction: `${advice}, then retry with \`daex chat message ${sessionId} --kind auto${target} --text "<prompt>"\`.` },
+    { cause, sessionId, hostName, nextAction: `${advice}, then retry with ${sendPrompt}.` },
   );
 }
 
@@ -52231,16 +52234,15 @@ async function executePlan(
           }
           const createdSessionId = madeChatId;
           if (createdSessionId && step.key === "result") {
-            const machine = options.machine?.trim() || null;
-            const host = connection.targetMachineName ?? machine ?? os.hostname();
-            throw firstTurnFailure(error, createdSessionId, createdProvider, machine, host);
+            const host = connection.targetMachineName ?? (options.machine?.trim() || os.hostname());
+            throw firstTurnFailure(error, createdSessionId, createdProvider, options, host);
           }
           const halfMade = plan.startsInNewLane
             ? newLaneStartFailure({
                 ...plan.startsInNewLane,
                 targetFlags: printedTargetFlags(options),
                 laneId: laneIdFromCreateLaneValue(values.lane),
-                machine: options.machine?.trim() || null,
+                machineFlags: printedMachineFlags(options),
                 answerLost: isLostAnswer(error),
               })
             : null;

@@ -27,6 +27,8 @@ afterEach(async () => {
 // Windows serves a named pipe, never a socket file.
 const socketPath = () => process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}` : path.join(dir, "b.sock");
 
+const DROP_CONNECTION = Symbol("the brain closes the socket instead of an answer");
+
 /** This machine's brain, answering only what routing a remote parent asks. */
 async function startBrain(answer: (method: string, params: Record<string, any>) => unknown) {
   const calls: Array<{ method: string; params: unknown }> = [];
@@ -46,7 +48,9 @@ async function startBrain(answer: (method: string, params: Record<string, any>) 
             reply = { result: { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } } };
           } else {
             calls.push({ method: message.method, params: message.params });
-            reply = { result: answer(message.method, message.params ?? {}) ?? {} };
+            const result = answer(message.method, message.params ?? {});
+            if (result === DROP_CONNECTION) return void socket.destroy();
+            reply = { result: result ?? {} };
           }
         } catch (error) {
           reply = { error: { code: -32602, message: (error as Error).message } };
@@ -152,4 +156,36 @@ it.each<["chat" | "cli", string, string, string, string]>([
   const lane = failing === "create_lane" ? "<its id>" : "lane-made";
   expect(failure?.details.nextAction)
     .toContain(`${daex} new ${surface} --lane ${lane} --provider codex --model openai/gpt-5.6-sol --prompt "<the same prompt>"`);
+});
+
+it.each<[string, string | null, string?]>([
+  ["refused", "The provider is not signed in."],
+  ["lost with the connection to the other computer", "The connection to Studio dropped during chat.messageSession. It may or may not have run there; check before repeating it.", " --machine Studio --machine-project Website"],
+  ["lost with the brain's own socket", null],
+])("keeps the target, and wants the whole transcript read before a second send, when a new chat's first message is %s", async (kind, cause, machine = "") => {
+  await startBrain((method, params) => {
+    const there = method === "machines.call";
+    const request = there ? params.request.params : params;
+    const call = request.arguments?.action ?? request.name;
+    const made = call === "createSession" ? { sessionId: "chat-new" } : {};
+    if (call !== "messageSession") return there ? { machine: { name: "Studio" }, result: made } : made;
+    if (cause) throw new Error(cause);
+    return DROP_CONNECTION;
+  });
+  const failure = await runCli([
+    "--socket", socketPath(), "--project-root", dir, "new", "chat", "--lane", "lane-1", ...machine.split(" ").filter(Boolean),
+    "--provider", "codex", "--model", "openai/gpt-5.6-sol", "--prompt", "Fix login",
+  ]).then(() => null, (error: { details: { nextAction: string } }) => error);
+  const next = failure?.details.nextAction ?? "";
+  const daex = `daex --socket ${quotePrintedWord(socketPath())} --project-root ${quotePrintedWord(dir)}`;
+  const send = next.indexOf(`\`${daex} chat message chat-new --kind auto${machine} --text "<prompt>"\``);
+  expect(send).toBeGreaterThan(0);
+  if (kind === "refused") return expect(next).not.toContain("chat read");
+  // A read of the newest entries can miss a prompt that arrived: every page comes before the send.
+  expect(next).not.toContain("--limit");
+  const firstPage = next.indexOf(`\`${daex} chat read chat-new${machine} --page --text\``);
+  const olderPage = next.indexOf(`\`${daex} chat read chat-new${machine} --page --cursor <n> --text\``);
+  expect(firstPage).toBeGreaterThan(0);
+  expect(olderPage).toBeGreaterThan(firstPage);
+  expect(send).toBeGreaterThan(olderPage);
 });

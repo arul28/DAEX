@@ -46,6 +46,26 @@ export function printedTargetFlags(target: {
   ].join("");
 }
 
+/** The flags that picked another computer, and the project on it, ready to paste after a command. */
+export function printedMachineFlags(target: { machine?: string | null; machineProject?: string | null }): string {
+  const machine = target.machine?.trim();
+  const project = target.machineProject?.trim();
+  if (!machine) return "";
+  return ` --machine ${quotePrintedWord(machine)}${project ? ` --machine-project ${quotePrintedWord(project)}` : ""}`;
+}
+
+/**
+ * No answer came back about a new chat's first message. A second copy starts
+ * the work twice, and one read shows only the newest part of the transcript:
+ * only a whole one without the prompt says that it did not arrive.
+ */
+export function lostFirstMessageAction(read: string, sendPrompt: string): string {
+  return `Don't send it again yet: it may have arrived. Read the whole transcript: \`${read} --page --text\`, `
+    + `and while it prints a \`more:\` line, the older page: \`${read} --page --cursor <n> --text\`. `
+    + "The prompt is there: it arrived. You can't read every page, or the oldest one was cut to fit: don't send it, ask the person. "
+    + `Only if no page has the prompt, and a second whole read after a minute has none either: ${sendPrompt}.`;
+}
+
 /**
  * `daex new chat --lane auto` stopped after it made the lane, or may have: the
  * same command again would make a second lane and a second helper, so the error
@@ -63,13 +83,14 @@ export function newLaneStartFailure(start: {
   chatFlags: string;
   /** The lane it made; null when that answer never came. */
   laneId: string | null;
-  machine: string | null;
+  /** `printedMachineFlags` of the command. */
+  machineFlags: string;
   /** The failed step may have run: no answer came back. */
   answerLost: boolean;
 }): { message: string; laneId?: string; nextAction: string } | null {
   const { laneId, answerLost } = start;
   if (!laneId && !answerLost) return null;
-  const on = start.machine ? ` --machine ${quotePrintedWord(start.machine)}` : "";
+  const on = start.machineFlags;
   const daex = `daex${start.targetFlags}`;
   const goOn = `\`${daex} new ${start.surface}${on} --lane ${laneId ?? "<its id>"}${start.chatFlags ? ` ${start.chatFlags}` : ""}\``;
   if (!laneId) {
