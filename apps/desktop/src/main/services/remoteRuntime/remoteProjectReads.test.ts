@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BOTS_SCOPE_PROJECT_ID } from "../../../shared/botScreen";
 import { expectedErrorKind } from "../../../shared/expectedError";
+import { MACHINE_SCOPE_PROJECT_ID } from "../../../shared/machineScope";
 import type { RemoteRuntimeTarget } from "../../../shared/types/remoteRuntime";
 import * as bootstrap from "./remoteBootstrap";
 import { RemoteConnectionPool } from "./remoteConnectionPool";
@@ -13,6 +15,7 @@ const old = { projectId: "project_" + "a".repeat(24), rootPath: "C:\\code\\repo"
 const fresh = { ...old, projectId: "project_" + "b".repeat(24) };
 const other = { ...old, projectId: "project_" + "c".repeat(24) };
 const refusal = { code: -32603, message: `Unknown projectId: ${old.projectId}` };
+const refusedB = { code: -32603, message: `Unknown projectId: ${fresh.projectId}` };
 const reads = [{ domain: "lane", action: "list" }, { domain: "session", action: "list" }, { domain: "pr", action: "listAll" }];
 const pools: RemoteConnectionPool[] = [];
 
@@ -23,7 +26,7 @@ afterEach(async () => {
 
 // Only the dial and the peer are simulated. Exercise the real error envelope,
 // connection lifetime, cache and policy through the service's public reads.
-async function peer(warm = true) {
+async function peer(initial = [old]) {
   let saved: RemoteRuntimeTarget = {
     id: "test", name: "test", hostname: "host.example.test", sshUser: "test", port: 22, sshKeyPath: null,
     lastSeenArch: null, runtimeBinaryVersion: null, lastConnectedAt: 1, accountOwnerUserId: "owner",
@@ -31,7 +34,7 @@ async function peer(warm = true) {
   const registry = { get: () => saved, list: () => [saved] } as unknown as RemoteTargetRegistry;
   const sent: string[] = [];
   const list = vi.fn((): object => ({ result: [fresh] }));
-  if (warm) list.mockReturnValueOnce({ result: [old] });
+  if (initial.length) list.mockReturnValueOnce({ result: initial });
   const action = vi.fn((id: string): object => id === old.projectId
     ? { error: refusal } : { result: { ok: true, result: id } });
   let receive!: (chunk: Buffer) => void;
@@ -52,10 +55,15 @@ async function peer(warm = true) {
   const pool = new RemoteConnectionPool(registry, "1.0.0", {} as never);
   pools.push(pool);
   const service = new RemoteConnectionService(registry, pool, {}, {} as never);
-  if (warm) await service.projects(saved.id);
-  const read = (request = reads[0]!, projectRootPath: string | null = old.rootPath) =>
-    service.callAction(saved.id, old.projectId, request, { projectRootPath });
-  return { read, sent, list, action, change: (patch: Partial<RemoteRuntimeTarget>) => { saved = { ...saved, ...patch }; } };
+  if (initial.length) await service.projects(saved.id);
+  const read = (request = reads[0]!, projectRootPath: string | null = old.rootPath, pinId = old.projectId) =>
+    service.callAction(saved.id, pinId, request, { projectRootPath });
+  const moveTo = (checkout: typeof old) => {
+    list.mockReturnValue({ result: [checkout] });
+    action.mockImplementation((id) => id === checkout.projectId
+      ? { result: { ok: true, result: id } } : { error: { code: -32603, message: `Unknown projectId: ${id}` } });
+  };
+  return { read, sent, list, action, moveTo, change: (patch: Partial<RemoteRuntimeTarget>) => { saved = { ...saved, ...patch }; } };
 }
 
 describe("remote project list reads", () => {
@@ -69,10 +77,54 @@ describe("remote project list reads", () => {
   });
 
   it("keeps cold folder routing and a successful cached read at one action each", async () => {
-    const { read, sent } = await peer(false);
+    const { read, sent } = await peer([]);
     await read();
     await read();
     expect(sent).toEqual(["projects.list", fresh.projectId, fresh.projectId]);
+  });
+
+  it("repairs a folder-routed pin A from cached B to C and back to A at the same folder", async () => {
+    const { read, moveTo, sent } = await peer([fresh]);
+    moveTo(other);
+    await expect(read()).resolves.toMatchObject({ result: other.projectId });
+    moveTo(old);
+    await expect(read()).resolves.toMatchObject({ result: old.projectId });
+    expect(sent).toEqual(["projects.list", fresh.projectId, "projects.list", other.projectId,
+      other.projectId, "projects.list", old.projectId]);
+  });
+
+  it("shares a second repair across all three reads while the original pin stays open", async () => {
+    const { read, moveTo, sent } = await peer();
+    await read();
+    moveTo(other);
+    const results = await Promise.all(reads.map((request) => read(request)));
+    expect(results.map((value) => value.result)).toEqual(reads.map(() => other.projectId));
+    expect(sent).toEqual(["projects.list", old.projectId, "projects.list", fresh.projectId,
+      ...reads.map(() => fresh.projectId), "projects.list", ...reads.map(() => other.projectId)]);
+  });
+
+  it("skips discovery for a refusal naming the pin instead of the sent id, and for non-project scopes", async () => {
+    const { read, action, sent } = await peer([fresh]);
+    action.mockReturnValueOnce({ error: refusal }).mockReturnValue({ error: refusedB });
+    await expect(read()).rejects.toThrow(refusal.message);
+    for (const scope of ["", MACHINE_SCOPE_PROJECT_ID, BOTS_SCOPE_PROJECT_ID]) {
+      await expect(read(reads[0], old.rootPath, scope)).rejects.toThrow(refusedB.message);
+    }
+    expect(sent).toEqual(["projects.list", fresh.projectId, fresh.projectId, fresh.projectId, fresh.projectId]);
+  });
+
+  it.each([old, fresh])("rejects a refreshed list that places the pinned or sent id elsewhere (#%#)", async (row) => {
+    const { read, action, list, sent } = await peer([fresh]);
+    action.mockReturnValue({ error: refusedB });
+    list.mockReturnValue({ result: [other, { ...row, rootPath: "/different" }] });
+    await expect(read()).rejects.toThrow(refusedB.message);
+    expect(sent).toEqual(["projects.list", fresh.projectId, "projects.list"]);
+  });
+
+  it("keeps a cached id and pinned folder mismatch from triggering discovery", async () => {
+    const { read, sent } = await peer([fresh, { ...old, rootPath: "/different" }]);
+    await expect(read()).rejects.toThrow(refusal.message);
+    expect(sent).toEqual(["projects.list", old.projectId]);
   });
 
   it("uses the repaired cache for a late refusal without another discovery", async () => {

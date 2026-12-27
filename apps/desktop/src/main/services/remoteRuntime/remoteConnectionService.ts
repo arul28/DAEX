@@ -180,9 +180,13 @@ function projectSource(target: RemoteRuntimeTarget): string {
       : [target.hostname, target.port, target.sshUser])]);
 }
 
-function uniqueCheckout(projects: RemoteRuntimeProjectRecord[], rootPath: string): RemoteRuntimeProjectRecord | null {
-  const matches = projects.filter((row) => findMachineProject([row], { rootPath }));
+type ProjectListPin = { projectId: string; rootPath: string };
+
+function uniqueCheckout(projects: RemoteRuntimeProjectRecord[], pin: ProjectListPin): RemoteRuntimeProjectRecord | null {
+  const matches = projects.filter((row) => findMachineProject([row], { rootPath: pin.rootPath }));
   const row = matches[0];
+  // An older pin may have regained its own id, but never at a different folder.
+  if (findMachineProject(projects, pin) !== row) return null;
   return matches.length === 1 && row && folderMayBeThere(row) && /^project_[0-9a-f]{24}$/.test(row.projectId)
     && projects.filter((other) => other.projectId === row.projectId).length === 1 ? row : null;
 }
@@ -2805,8 +2809,8 @@ export class RemoteConnectionService {
 
   private async retryRefusedList(
     target: RemoteRuntimeTarget,
-    projectId: string,
-    rootPath: string,
+    sentProjectId: string,
+    pin: ProjectListPin,
     request: RemoteRuntimeActionRequest,
     initial: StatusPatch,
     generation: number,
@@ -2814,14 +2818,14 @@ export class RemoteConnectionService {
   ): Promise<RemoteRuntimeActionResult> {
     const source = projectSource(target);
     const cached = initial.projects ?? [];
-    const before = uniqueCheckout(cached, rootPath);
-    if (!before || before.projectId !== projectId || initial.projectSource !== source) throw error;
-    const link = this.pool.projectRefusalLink(target.id, projectId, error);
+    const before = uniqueCheckout(cached, pin);
+    if (!before || before.projectId !== sentProjectId || initial.projectSource !== source) throw error;
+    const link = this.pool.projectRefusalLink(target.id, sentProjectId, error);
     if (!link || projectSource(link.target) !== source) throw error;
     const checkLink = async () => {
       const current = await this.requireTargetForImplicitUse(target.id);
       if (!this.isDisconnectGenerationCurrent(target.id, generation) || projectSource(current) !== source
-        || this.pool.projectRefusalLink(target.id, projectId, error) !== link) throw error;
+        || this.pool.projectRefusalLink(target.id, sentProjectId, error) !== link) throw error;
     };
     await checkLink();
     // The three lists poll together. Share discovery until the first retry
@@ -2848,8 +2852,8 @@ export class RemoteConnectionService {
       const status = this.statusById.get(target.id);
       if (status?.projectSource !== source || !status.projects) throw error;
       const projects = status.projects === cached ? fresh ?? [] : status.projects;
-      const next = uniqueCheckout(projects, rootPath);
-      if (!next || projects.some((row) => row.projectId === projectId)
+      const next = uniqueCheckout(projects, pin);
+      if (!next || projects.some((row) => row.projectId === sentProjectId)
         || cached.some((row) => row.projectId === next.projectId) || !sameRepository(before, next)) throw error;
       const result = await this.pool.callAction(target.id, next.projectId, request);
       await checkLink();
@@ -2860,7 +2864,7 @@ export class RemoteConnectionService {
       if (current.projects === cached) {
         this.mergeStatus(target.id, { projects: cached.map((row) => row === before ? next : row) });
       } else {
-        const latest = uniqueCheckout(current.projects ?? [], rootPath);
+        const latest = uniqueCheckout(current.projects ?? [], pin);
         if (latest?.projectId !== next.projectId || !sameRepository(before, latest)) throw error;
       }
       return result;
@@ -2926,6 +2930,7 @@ export class RemoteConnectionService {
       try {
         result = await this.sendThroughShortDrop(target, request, () => routedProjectId(target),
           !wakes && options?.projectRootPath && isProjectListRead(request)
+            && projectId.trim() && projectId !== MACHINE_SCOPE_PROJECT_ID && projectId !== BOTS_SCOPE_PROJECT_ID
             ? { projectId, rootPath: options.projectRootPath } : null);
       } catch (error) {
         // A connection that looked open to a box that is asleep: wake it. The
@@ -2970,15 +2975,18 @@ export class RemoteConnectionService {
     target: RemoteRuntimeTarget,
     request: RemoteRuntimeActionRequest,
     projectId: () => Promise<string>,
-    listPin: { projectId: string; rootPath: string } | null,
+    listPin: ProjectListPin | null,
   ): Promise<RemoteRuntimeActionResult> {
     const initial = listPin && this.statusById.get(target.id);
     const generation = this.getDisconnectGeneration(target.id);
+    // A saved pin can route by folder, including after a previous repair.
+    let sentProjectId: string | null = null;
     try {
-      return await this.pool.callActionForTarget(target, await projectId(), request);
+      sentProjectId = await projectId();
+      return await this.pool.callActionForTarget(target, sentProjectId, request);
     } catch (error) {
-      if (listPin && initial?.projects?.length) {
-        return await this.retryRefusedList(target, listPin.projectId, listPin.rootPath, request, initial, generation, error);
+      if (listPin && sentProjectId && initial?.projects?.length) {
+        return await this.retryRefusedList(target, sentProjectId, listPin, request, initial, generation, error);
       }
       if (!(error instanceof RemoteActionOutcomeUnknownError) || error.reconnected !== false) throw error;
       if (!isDedupedSend(request, this.statusById.get(target.id)?.capabilities)) throw error;
