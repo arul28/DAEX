@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { describe, expect, it } from "vitest";
+import type * as SQLite from "node:sqlite";
+import { describe, expect, it, vi } from "vitest";
 import { CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE } from "../../../shared/types/sync";
 import { openKvDb } from "./kvDb";
 import { isCrsqliteAvailable } from "./crsqliteExtension";
@@ -105,6 +106,75 @@ describe.skipIf(!isCrsqliteAvailable())("kvDb sync foundation", () => {
       db.close();
     },
   );
+
+  it.each([
+    { errcode: 17, failures: 1, recovers: true },
+    { errcode: 17, failures: 2, recovers: false },
+    { errcode: 11, failures: 1, recovers: false },
+  ])("preserves site identity across $failures catalog failures (SQLite $errcode)", async ({ errcode, failures, recovers }) => {
+    const { DatabaseSync } = require("node:sqlite") as typeof SQLite;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-kvdb-site-id-"));
+    const dbPath = path.join(root, "kv.sqlite");
+    const logger = { ...createLogger(), error: vi.fn() };
+    const first = await openKvDb(dbPath, logger as any);
+    const original = first.sync.getSiteId();
+    first.close();
+    // A copied database needs the destination's own site id before extension load.
+    const local = "ab".repeat(16);
+    const siteFile = path.join(root, "secrets", "sync-site-id");
+    fs.writeFileSync(siteFile, local);
+
+    // Fail the cached probe inside forceSiteId. A stale native statement
+    // stays unusable, so calling get again on the same object cannot recover.
+    const prepare = DatabaseSync.prototype.prepare;
+    let probes = 0;
+    let failed = 0;
+    const spy = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: SQLite.DatabaseSync, sql) {
+      const statement = prepare.call(this, sql);
+      if (/from sqlite_master/i.test(sql)) {
+        const get = statement.get;
+        let stale = false;
+        statement.get = ((...args: unknown[]) => {
+          if (args[0] === "crsql_site_id" && ++probes > 1 && (stale || failed < failures)) {
+            stale = true;
+            failed++;
+            throw Object.assign(new Error("database schema has changed"), { errcode });
+          }
+          return Reflect.apply(get, statement, args);
+        }) as typeof get;
+      }
+      return statement;
+    });
+    let opened: Awaited<ReturnType<typeof openKvDb>> | undefined;
+    try {
+      const opening = openKvDb(dbPath, logger as any).then((db) => {
+        opened = db;
+        return db;
+      });
+      if (recovers) {
+        const db = await opening;
+        expect(db.get("select lower(hex(crsql_site_id())) as id")).toEqual({ id: local });
+        expect(logger.error).not.toHaveBeenCalled();
+      } else {
+        await expect(opening).rejects.toMatchObject({ errcode });
+        expect(logger.error).toHaveBeenCalledWith("db.init_failed", expect.objectContaining({
+          error: expect.objectContaining({ errcode }),
+        }));
+        const raw = new DatabaseSync(dbPath);
+        try {
+          expect(raw.prepare("select lower(hex(site_id)) as id from crsql_site_id where ordinal = 0").get()).toEqual({ id: original });
+        } finally {
+          raw.close();
+        }
+      }
+      expect(failed).toBe(failures);
+      expect(fs.readFileSync(siteFile, "utf8")).toBe(local);
+    } finally {
+      spy.mockRestore();
+      opened?.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it("exports and applies CRDT changes across two databases", async () => {
     const db1 = await openKvDb(makeDbPath("ade-kvdb-sync-a-"), createLogger() as any);
