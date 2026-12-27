@@ -2,6 +2,7 @@ import { captureProblem, isSentryActive } from "../../shared/sentry/capture";
 import { createEventLimiter } from "../../shared/sentry/guardrails";
 
 type ExitKind =
+  | "pty_signal" | "pty_nonzero" | "pty_clean_exit"
   | "capture_crash_loop"
   | "transcribe_unsupported_cpu"
   | "transcribe_crash_loop"

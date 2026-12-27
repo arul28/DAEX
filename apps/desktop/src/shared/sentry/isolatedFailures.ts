@@ -41,6 +41,7 @@ export const ISOLATED_FAILURES = {
       "capture_crash_loop", "transcribe_unsupported_cpu", "transcribe_crash_loop",
       "simulator_signal", "simulator_nonzero", "cursor_signal", "cursor_nonzero",
       "droid_signal", "droid_nonzero", "pi_signal", "pi_nonzero",
+      "pty_signal", "pty_nonzero", "pty_clean_exit",
     ],
   },
   update_failure: {
