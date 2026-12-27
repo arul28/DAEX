@@ -18,9 +18,9 @@ Personal chats stay on the separate personal-chat surface.
 
 It searches this machine only (other machines' chats: `daex chat list
 --all-machines --text`). Run from inside a chat, `--text` marks that chat's own
-hits `[this chat]`; they are not another chat's. Each project gives at
-most its first 200 matches to one query; with `resultsTruncated: true` (or a
-`bounded:` line in text mode), narrow the query. Use a result’s deep link when present.
+hits `[this chat]`; they are not another chat's. A search that
+includes chats takes at most the first 200 matches of each project; with `resultsTruncated: true` (or
+a `bounded:` line in text mode), narrow the query. Use a result’s deep link when present.
 
 Use it instead of poking at `.ade/ade.db`, replaying `git log`, or asking the
 user "which chat was that in".

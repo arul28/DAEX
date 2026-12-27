@@ -30,6 +30,22 @@ export function newChatFlagsWithoutLane(args: readonly string[]): string {
   return [...kept, ...(hasPrompt ? ['--prompt "<the same prompt>"'] : [])].join(" ");
 }
 
+/** The global flags that picked the brain and the project, ready to paste after `daex`: a command printed without them can reach another one. */
+export function printedTargetFlags(target: {
+  requireSocket: boolean;
+  socketPath: string | null;
+  projectSelector?: string | null;
+  projectRoot: string | null;
+  workspaceRoot: string | null;
+}): string {
+  const project = target.projectSelector ?? target.projectRoot;
+  return [
+    ...(target.requireSocket ? [" --socket", ...(target.socketPath ? [` ${quotePrintedWord(target.socketPath)}`] : [])] : []),
+    ...(project ? [` --project-root ${quotePrintedWord(project)}`] : []),
+    ...(target.workspaceRoot ? [` --workspace-root ${quotePrintedWord(target.workspaceRoot)}`] : []),
+  ].join("");
+}
+
 /**
  * `daex new chat --lane auto` stopped after it made the lane, or may have: the
  * same command again would make a second lane and a second helper, so the error
@@ -37,6 +53,10 @@ export function newChatFlagsWithoutLane(args: readonly string[]): string {
  */
 export function newLaneStartFailure(start: {
   laneName: string;
+  /** `daex new chat` or `daex new cli`. */
+  surface: "chat" | "cli";
+  /** `printedTargetFlags` of the command. */
+  targetFlags: string;
   /** `newChatFlagsWithoutLane` of the command. */
   chatFlags: string;
   /** The lane it made; null when that answer never came. */
@@ -48,18 +68,19 @@ export function newLaneStartFailure(start: {
   const { laneId, answerLost } = start;
   if (!laneId && !answerLost) return null;
   const on = start.machine ? ` --machine ${quotePrintedWord(start.machine)}` : "";
-  const goOn = `\`daex new chat${on} --lane ${laneId ?? "<its id>"}${start.chatFlags ? ` ${start.chatFlags}` : ""}\``;
+  const daex = `daex${start.targetFlags}`;
+  const goOn = `\`${daex} new ${start.surface}${on} --lane ${laneId ?? "<its id>"}${start.chatFlags ? ` ${start.chatFlags}` : ""}\``;
   if (!laneId) {
     return {
       message: `The answer got lost, so lane "${start.laneName}" may exist. No chat was started.`,
-      nextAction: `Look for the lane first: \`daex lanes list${on} --text\`. It is there: start the chat in it with ${goOn}. It is not there: start again.`,
+      nextAction: `Look for the lane first: \`${daex} lanes list${on} --text\`. It is there: start the chat in it with ${goOn}. It is not there: it may still be on its way, so look again after a minute, and only then start again.`,
     };
   }
   return answerLost
     ? {
         message: `${BRAND.NAME} made lane ${laneId}, but the answer about its chat got lost, so the chat may exist.`,
         laneId,
-        nextAction: `Look for the chat first: \`daex chat list --lane ${laneId}${on} --text\`. It is not there: start it in that lane with ${goOn}.`,
+        nextAction: `Look for the chat first: \`${daex} chat list --lane ${laneId}${on} --text\`. It is not there: start it in that lane with ${goOn}.`,
       }
     : {
         message: `${BRAND.NAME} made lane ${laneId}, but its chat did not start.`,

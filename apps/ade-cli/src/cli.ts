@@ -677,7 +677,7 @@ import {
   jsonRpcErrorFromReply,
   type DescribeBrainConnectionLoss,
 } from "./lib/brainConnectionLoss";
-import { newChatFlagsWithoutLane, newLaneStartFailure } from "./lib/newLaneStart";
+import { newChatFlagsWithoutLane, newLaneStartFailure, printedTargetFlags } from "./lib/newLaneStart";
 import { BRAIN_CONNECTION_LOST_CODE } from "../../desktop/src/shared/brainConnectionLoss";
 import {
   ADE_RPC_AUTH_PARAM,
@@ -1546,7 +1546,7 @@ export type CliPlan =
       /** The answer names the chat or CLI session it made: the output adds its `ade link session` link. */
       printsSessionLink?: boolean;
       /** This plan makes a lane, then a chat in it: the lane's name, and the chat's flags for a start that goes on in that lane. */
-      startsInNewLane?: { laneName: string; chatFlags: string };
+      startsInNewLane?: { laneName: string; surface: "chat" | "cli"; chatFlags: string };
       visualizer?: "lanes";
       summary?: "status" | "doctor" | "auth";
       formatter?: FormatterId;
@@ -11235,7 +11235,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
 
   const steps: InvocationStep[] = [];
   const startsInNewLane = lane.autoCreateLane
-    ? { startsInNewLane: { laneName: asString(lane.createLaneArgs?.name) ?? "", chatFlags } }
+    ? { startsInNewLane: { laneName: asString(lane.createLaneArgs?.name) ?? "", surface: defaultMode, chatFlags } }
     : {};
   if (lane.autoCreateLane) {
     const create = { ...(lane.createLaneArgs ?? {}) };
@@ -52219,6 +52219,7 @@ async function executePlan(
           const halfMade = plan.startsInNewLane
             ? newLaneStartFailure({
                 ...plan.startsInNewLane,
+                targetFlags: printedTargetFlags(options),
                 laneId: laneIdFromCreateLaneValue(values.lane),
                 machine: options.machine?.trim() || null,
                 answerLost: isLostAnswer(error),

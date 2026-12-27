@@ -3,6 +3,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { quotePrintedWord } from "../../desktop/src/shared/shell";
 import { buildCliPlan, parseCliArgs, runCli } from "./cli";
 import { chatIdForLookup, routedFromForeignChatId } from "./cliChatLocate";
 import { extractMachineTargeting } from "./cliMachineTargeting";
@@ -128,23 +129,25 @@ it.each<[string, string[], string | null, string | RegExp]>([
   else await expect(outcome).rejects.toThrow(expected);
 });
 
-it.each([
-  ["its chat did not start", "createSession", "The provider is not signed in.", /^Start the chat in that lane/],
-  ["answer about its chat got lost", "createSession", "Studio did not answer chat.createSession within 2m. It may still have run there.", /^Look for the chat first: `daex chat list --lane lane-made --text`/],
-  ["lane \"fix-login\" may exist", "create_lane", "The connection to Studio dropped during create_lane. It may or may not have run there; check before repeating it.", /^Look for the lane first: `daex lanes list --text`/],
-])("names the command that goes on when a start in a new lane fails: %s", async (message, failing, cause, nextAction) => {
+it.each<["chat" | "cli", string, string, string, string]>([
+  ["chat", "its chat did not start", "createSession", "The provider is not signed in.", "new"],
+  ["cli", "its chat did not start", "start_cli_session", "The shell did not start.", "new"],
+  ["chat", "answer about its chat got lost", "createSession", "Studio did not answer chat.createSession within 2m. It may still have run there.", "chat list --lane lane-made --text`"],
+  ["chat", "lane \"fix-login\" may exist", "create_lane", "The connection to Studio dropped during create_lane. It may or may not have run there; check before repeating it.", "lanes list --text`"],
+])("names the command that goes on when a start in a new lane fails: %s, %s", async (surface, message, failing, cause, firstCommand) => {
   await startBrain((_method, params) => {
     const call = params.arguments?.action ?? params.name;
     if (call === failing) throw new Error(cause);
     return call === "create_lane" ? { lane: { id: "lane-made" } } : {};
   });
   const failure = await runCli([
-    "--socket", socketPath(), "new", "chat", "--lane", "auto", "--lane-name", "fix-login",
+    "--socket", socketPath(), "--project-root", dir, "new", surface, "--lane", "auto", "--lane-name", "fix-login",
     "--provider", "codex", "--model", "openai/gpt-5.6-sol", "--prompt", "Fix login",
   ]).then(() => null, (error: { message: string; details: { nextAction: string } }) => error);
   expect(failure?.message).toContain(message);
-  expect(failure?.details.nextAction).toMatch(nextAction);
+  const daex = `daex --socket ${quotePrintedWord(socketPath())} --project-root ${quotePrintedWord(dir)}`;
+  expect(failure?.details.nextAction).toContain(`\`${daex} ${firstCommand}`);
   const lane = failing === "create_lane" ? "<its id>" : "lane-made";
   expect(failure?.details.nextAction)
-    .toContain(`daex new chat --lane ${lane} --provider codex --model openai/gpt-5.6-sol --prompt "<the same prompt>"`);
+    .toContain(`${daex} new ${surface} --lane ${lane} --provider codex --model openai/gpt-5.6-sol --prompt "<the same prompt>"`);
 });
