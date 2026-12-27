@@ -326,8 +326,7 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
 - **A stopped Mac's work check.** The delete's work check never starts a Mac:
   one that rested with every lane saved answers from its backups, and any
   other says it can't be checked without a start
-  (`cloudRestingWorkState`), so the delete warns and offers Delete anyway,
-  with no push. A session DAEX stopped itself (`mac_stopped_session_id`,
+  (`cloudRestingWorkState`), so the delete window asks for a tick. A session DAEX stopped itself (`mac_stopped_session_id`,
   written with the stop) never reads as a failed start, whenever NoMac
   reports its end.
 - **Updates and the screen.** Before starting the brain on each session, the
@@ -973,7 +972,7 @@ for the current branch tips.
     that this delete counts on, and it says `ignored_saved = 1`. A count of
     zero files from an older report proves nothing;
   - a person said to delete it without a copy (`withoutCopy`: "Delete without a
-    copy", "Delete anyway"). No cleanup has this reason: it keeps the computer
+    copy", and "Delete anyway" of older apps). No cleanup has this reason: it keeps the computer
     and says why;
   - another computer took its place, with its files.
 - **Moving a lane to this computer.** The app sends `verifiedGit` to
@@ -3794,8 +3793,9 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
 - **Deleting a resting cloud lane** checks the account's resting backups first
   without waking. If a resting Linux computer has no saved backup record,
   `cloudLaneLife.workState` returns `canWakeToCheck: true` instead of
-  auto-waking, and the dialog offers explicit **Wake & check** alongside
-  **Delete anyway**.
+  auto-waking. The delete window never wakes it for a check: it says that the
+  lane couldn't be checked and asks for the tick "Delete this work too". The
+  server still saves a copy before the delete, or refuses it.
 - **Per-account client state** (`state/accountScopedStorage.ts`): cached lane
   index, kept lanes and access state are dropped on sign-out or account change.
 - **Saved chats** carry `computer: exists | deleted` (with reason) or `null` (a
@@ -4065,7 +4065,7 @@ Opening, browsing, focusing, reading chats, opening a project, tapping Hub/Activ
 | `apps/desktop/src/renderer/components/terminals/SessionBulkContextMenu.tsx`, `commandPaletteThreads.tsx` | Bulk/palette actions on saved resting cloud rows | **Fixed:** excludes `cloudSavedCopy` rows from wake-inducing Pin/Rename/Snooze (keeps account-side Settle/Unsettle). |
 | `apps/desktop/src/renderer/components/app/CloudIphoneSheet.tsx`, `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx` | Stopping/viewing Cloud iPhone while computer rests | **Fixed:** uses shared `stopCloudPhone` (`isAccountAnsweredPin` + account-server `phoneAccountStop`) and skips `keepCloudPhoneOn` when resting. |
 | `apps/desktop/src/renderer/components/chat/chipActions.ts`, `ChatCodeBlockRun.tsx` | Browser tab chip & Run code block on sleeping chat | **Fixed:** skips `builtInBrowser.switchTab` while resting; shows Run confirmation dialog **before** calling `machine.wakeThen` (`user_command`). |
-| `apps/desktop/src/renderer/components/cloudLane/cloudLaneActions.ts`, `deleteCloudLane.tsx` | Deleting resting Linux lane without saved backups | **Fixed:** warns with explicit **Wake & check** + **Delete anyway** buttons instead of auto-waking. |
+| `apps/desktop/src/renderer/components/cloudLane/cloudLaneActions.ts`, `deleteCloudLane.tsx` | Deleting resting Linux lane without saved backups | **Fixed:** the delete window says that it couldn't check the lane and asks for a tick, with no wake. |
 | `apps/desktop/src/renderer/webclient/adapter/federated.ts`, `adapter/cloud.ts`, `adapter/cloudLaneLifeWeb.ts`, `ProjectWelcomePage.tsx`, `WebClientRoot.tsx` | Web project open, deep link, reload reconnect, tool watch idle, delete-lane wake check | **Fixed:** `openProject` builds fallback resting `adeCloudBinding` instead of silent wake; `WebClientRoot` detects resting cloud chats in links and skips resting cloud boxes on reload (`isRestingAdeCloudMachine`); `adapter/cloud.ts` forwards `wake: true` for explicit `workState` checks and tightens active window to 150 s; `cloudLaneLifeWeb.ts` passes `onlyIfRunning: true` to non-waking `exec` calls. |
 
 #### iOS App (`apps/ios/ADE/`)

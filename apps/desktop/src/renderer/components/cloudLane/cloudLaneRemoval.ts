@@ -65,9 +65,9 @@ export type CloudLaneRemoval =
 /**
  * Deletes a cloud lane with its computer, account level (no pin), as the
  * person confirmed it. The one place that calls the delete: it never deletes
- * work the person didn't see. Work that is, or may be, only there is saved
- * first; when that fails it asks once more. Throws when the account can't be
- * asked.
+ * work the person didn't see. DAEX Cloud saves a copy of the lane before every
+ * delete; when it can't, nothing goes and this asks once more. Throws when the
+ * account can't be asked.
  */
 export async function removeCloudLane(input: {
   instanceId: string;
@@ -90,19 +90,17 @@ export async function removeCloudLane(input: {
       if (now.unpushed !== false) return { deleted: false, message: "It has new work since the check. Delete it again to see it." };
     }
     setCloudLaneDeletePhase(instanceId, "deleting");
-    // A rest already saved it.
-    const saveFirst = mayLose && work.copyKept && work.restedAt == null;
-    const remove = (save: boolean) => {
-      onStep(save ? "Saving a copy of its work…" : "Deleting…");
+    const remove = (withoutCopy: boolean) => {
+      onStep("This can take a few minutes.");
       return deleteCloudLane(instanceId, {
         skipCheck: true,
         keepChats: input.keepChats,
         ...(input.onlyChats ? { onlyChats: input.onlyChats } : {}),
         ...(work.restedAt != null ? { onlyIfRestedAt: work.restedAt } : {}),
-        ...(save ? { saveFirst: true } : {}),
+        ...(withoutCopy ? { withoutCopy: true } : {}),
       });
     };
-    let done = await remove(saveFirst);
+    let done = await remove(false);
     let copied = mayLose && work.copyKept;
     if (!done.ok && done.notSaved) {
       const anyway = await confirmDialog({
@@ -114,7 +112,7 @@ export async function removeCloudLane(input: {
       });
       if (!anyway) return { deleted: false, message: null };
       copied = false;
-      done = await remove(false);
+      done = await remove(true);
     }
     if (!done.ok) return { deleted: false, message: done.message, ...(done.retryLater ? { later: true } : {}) };
     deleted = true;

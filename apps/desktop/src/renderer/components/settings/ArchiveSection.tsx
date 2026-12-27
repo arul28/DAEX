@@ -282,11 +282,6 @@ type MachinesResult = {
   failed: Array<ArchiveActionResult["failed"][number] & { pinKey: string }>;
 };
 
-/** The key of an item on its machine: two machines can hold the same id. */
-function pinnedKey(item: ArchiveItemRef & { pinKey: string }): string {
-  return `${item.pinKey}\n${refKey(item)}`;
-}
-
 /** Runs one archive action on each machine its rows are on, and adds the answers up. */
 async function onEachMachine(
   rows: readonly Row[],

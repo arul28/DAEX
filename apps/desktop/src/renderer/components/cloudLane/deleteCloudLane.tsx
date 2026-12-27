@@ -75,7 +75,7 @@ export async function deleteCloudLaneWithCheck(input: {
       confirmLabel: "Delete computer",
       destructive: true,
     })) return false;
-    const work = { lines: [], unchecked: false, message: null, copyKept: false, githubBranch: null, canKeepChats: false, running: 0, readAt: Date.now() };
+    const work = await readLaneDeleteWork(target);
     return finish((await runLaneDeletes(rootAppStoreApi, [{ target, choices, work, takeWork: false, repositoryPin: null }])).done);
   }
 

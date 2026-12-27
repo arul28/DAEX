@@ -3167,18 +3167,21 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     expect(events.at(-1)?.progress.overallStatus).toBe("failed");
   });
 
+  /** The lane's branch is on the remote. */
+  const stubBranchOnRemote = () => vi.mocked(runGit).mockImplementation(async (args: string[]) => {
+    const laneBranchGitStub = defaultLaneBranchGitStub(args);
+    if (laneBranchGitStub) return laneBranchGitStub;
+    if (args[0] === "show-ref") return { exitCode: 0, stdout: "", stderr: "" } as any;
+    if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 0, stdout: "git@example.test/repo.git\n", stderr: "" } as any;
+    if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc\trefs/heads/feature/child\n", stderr: "" } as any;
+    return { exitCode: 0, stdout: "", stderr: "" } as any;
+  });
+
   it("deletes the lane locally when optional remote branch cleanup fails", async () => {
     const events: any[] = [];
     const fake = makeFakeServices();
     const { service, db } = await setupWithLane({ teardown: fake, events, createWorktree: false });
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      if (args[0] === "show-ref") return { exitCode: 0, stdout: "", stderr: "" } as any;
-      if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 0, stdout: "git@example.test/repo.git\n", stderr: "" } as any;
-      if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc\trefs/heads/feature/child\n", stderr: "" } as any;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
+    stubBranchOnRemote();
     vi.mocked(runGitOrThrow).mockImplementation(async (args: string[]) => {
       if (args[0] === "push") throw new Error("remote rejected delete");
       return { exitCode: 0, stdout: "", stderr: "" } as any;
@@ -3204,14 +3207,7 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const events: any[] = [];
     const fake = makeFakeServices();
     const { service, db } = await setupWithLane({ teardown: fake, events, createWorktree: false });
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      if (args[0] === "show-ref") return { exitCode: 0, stdout: "", stderr: "" } as any;
-      if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 0, stdout: "git@example.test/repo.git\n", stderr: "" } as any;
-      if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc\trefs/heads/feature/child\n", stderr: "" } as any;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
+    stubBranchOnRemote();
     vi.mocked(runGitOrThrow).mockImplementation(async (args: string[]) => {
       if (args[0] === "push") throw new Error("remote rejected delete");
       return { exitCode: 0, stdout: "", stderr: "" } as any;
@@ -3242,18 +3238,17 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const { service, db } = await setupWithLane({ teardown: fake, events, createWorktree: false });
     db.run("update lanes set branch_ref = ? where id = ?", ["origin/feature/child", "lane-child"]);
     const gitOrThrowCalls: string[][] = [];
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      if (args[0] === "show-ref") return { exitCode: 0, stdout: "", stderr: "" } as any;
-      if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 0, stdout: "git@example.test/repo.git\n", stderr: "" } as any;
-      if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc\trefs/heads/feature/child\n", stderr: "" } as any;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
+    stubBranchOnRemote();
     vi.mocked(runGitOrThrow).mockImplementation(async (args: string[]) => {
       gitOrThrowCalls.push(args);
       return { exitCode: 0, stdout: "", stderr: "" } as any;
     });
+
+    // A deleted cloud lane's branch goes by name: never the project's own, nor one a lane here is on.
+    for (const branchRef of ["main", "refs/heads/feature/child"]) {
+      await expect(service.deleteGithubBranch({ branchRef })).rejects.toThrow("so it stays on GitHub");
+    }
+    expect(gitOrThrowCalls.filter(([command]) => command === "push")).toEqual([]);
 
     await service.delete({
       laneId: "lane-child",

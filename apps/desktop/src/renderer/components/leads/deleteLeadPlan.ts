@@ -24,7 +24,8 @@ export type LeadLaneRow = {
    * the Lead's own may go; `unknown` can only be let go of.
    */
   kind: "lane" | "cloud" | "main_checkout" | "lead_lane" | "unknown";
-  cloud: { instanceId: string; origin: string | null } | null;
+  /** `asleep`: the account says that its computer is off, not only out of reach. */
+  cloud: { instanceId: string; origin: string | null; asleep: boolean } | null;
 };
 
 /** One row per lane, or per cloud computer: what is done to it is done once, for all its chats. */
@@ -42,6 +43,7 @@ export function buildLeadLaneRows({ leadLaneId, children, cloudComputers }: {
       known.threads.push(session);
       continue;
     }
+    const computer = cloudRef ? cloudComputers.find((entry) => entry.instanceId === cloudRef.instanceId) : null;
     byKey.set(key, {
       key,
       laneId: session.laneId,
@@ -54,7 +56,8 @@ export function buildLeadLaneRows({ leadLaneId, children, cloudComputers }: {
       cloud: cloudRef
         ? {
             instanceId: cloudRef.instanceId,
-            origin: cloudComputers.find((computer) => computer.instanceId === cloudRef.instanceId)?.projectOrigin ?? null,
+            origin: computer?.projectOrigin ?? null,
+            asleep: computer?.state === "asleep" || computer?.state === "stopped",
           }
         : null,
     });
@@ -73,6 +76,9 @@ function rowKind(
   if (isCloud) return "cloud";
   return lane ? "lane" : "unknown";
 }
+
+/** Who else uses a lane. `chatsRead` false: its computer didn't list its chats, so this window may know only some. */
+type LeadLaneUse = { user: string | null; chatsRead: boolean };
 
 /** Who else uses a lane, in one line; null when it is the Lead's alone. `known`: the sessions that can name another Lead. */
 function usedByOthers(
@@ -114,24 +120,24 @@ export function useLeadLaneUsers(
   leadSessionId: string,
   rows: readonly LeadLaneRow[],
   known: readonly TerminalSessionSummary[],
-): Readonly<Record<string, string | null>> {
-  const [users, setUsers] = useState<Record<string, string | null>>({});
+): Readonly<Record<string, LeadLaneUse>> {
+  const [users, setUsers] = useState<Record<string, LeadLaneUse>>({});
   const mayGo = rows.filter((row) => row.kind === "lane" || row.kind === "cloud");
   // The threads belong to the key: one that joins the lane is not an outsider.
   const keys = mayGo.map((row) => `${row.key}:${row.threads.map((thread) => thread.id).join(",")}`).join("|");
   useEffect(() => {
     let cancelled = false;
-    const settle = (key: string, user: string | null) => {
-      if (!cancelled) setUsers((all) => ({ ...all, [key]: user }));
+    const settle = (key: string, user: string | null, chatsRead: boolean) => {
+      if (!cancelled) setUsers((all) => ({ ...all, [key]: { user, chatsRead } }));
     };
     for (const { key, laneId, binding, threads } of mayGo) {
       const from = (sessions: readonly TerminalSessionSummary[]) => usedByOthers(sessions, leadSessionId, threads, known);
-      if (!binding) settle(key, "Its computer isn't connected, so who else uses it is unknown.");
-      else if (cloudMachineKeyAtRest(binding)) settle(key, from(known.filter((session) => session.laneId === laneId)));
+      if (!binding) settle(key, "Its computer isn't connected, so who else uses it is unknown.", false);
+      else if (cloudMachineKeyAtRest(binding)) settle(key, from(known.filter((session) => session.laneId === laneId)), false);
       else {
         listSessionsCached({ laneId, limit: null }, { force: true }, binding)
-          .then((sessions) => settle(key, from(sessions)))
-          .catch(() => settle(key, "Couldn't check who else uses it."));
+          .then((sessions) => settle(key, from(sessions), true))
+          .catch(() => settle(key, "Couldn't check who else uses it.", false));
       }
     }
     return () => {

@@ -28,8 +28,8 @@ const DEFAULT_CHOICES: LaneDeleteChoices = { localBranch: true, githubBranch: fa
 export type LaneDeletePlace =
   /** A lane in a folder on a person's computer. */
   | { kind: "local"; pin: OpenProjectBinding | null }
-  /** A lane on DAEX Cloud. `hasLane` false: a computer with no lane on it. `onlyChats`: the chats a move took with it. `pin`: the list its row is on. */
-  | { kind: "cloud"; instanceId: string; hasLane: boolean; pin?: OpenProjectBinding | null; onlyChats?: readonly string[] }
+  /** A lane on DAEX Cloud. `hasLane` false: a computer with no lane on it. `borrowed`: a chat borrowed it, so it has no lane and no chats of its own. `onlyChats`: the chats a move took with it. `pin`: the list its row is on. */
+  | { kind: "cloud"; instanceId: string; hasLane: boolean; borrowed?: boolean; pin?: OpenProjectBinding | null; onlyChats?: readonly string[] }
   /** A DAEX Cloud lane whose computer is gone already. `remove` deletes what is left of it. `kept` false: only its chats are left. */
   | { kind: "gone"; kept: boolean; remove: () => Promise<LaneRemains> }
   /** A place that stays, such as the main checkout: only these chats go. `remove` deletes them, or lets go of them. */
@@ -51,6 +51,8 @@ export type LaneDeleteTarget = {
   origin?: string | null;
   /** One line under its name, such as the chats a Lead has in it. */
   detail?: string | null;
+  /** Chats of it that this window can't name, said while they go with it. */
+  unseenChats?: string | null;
   /** Something else uses it: it is named and not ticked. `undefined` while that is read. */
   usedBy: string | null | undefined;
   /** Lets go of its chats when they are kept: they no longer belong to the Lead that goes. */
@@ -74,8 +76,8 @@ export type LaneDeleteWork = {
   readAt: number;
   /** The rest a sleeping computer's saved work is from: it goes only while it still rests from it. */
   restedAt?: number;
-  /** A sleeping computer with no saved check: only the person may wake it for one. */
-  canWakeToCheck?: boolean;
+  /** Its computer sleeps and only a wake could check it. A delete never wakes one to look, so another check says the same. */
+  asleep?: boolean;
 };
 
 const UNKNOWN_WORK: Omit<LaneDeleteWork, "readAt"> = {
@@ -114,9 +116,9 @@ async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding |
   };
 }
 
-async function readCloudWork(instanceId: string, hasLane: boolean, wake: boolean): Promise<Omit<LaneDeleteWork, "readAt">> {
+async function readCloudWork(instanceId: string, hasLane: boolean): Promise<Omit<LaneDeleteWork, "readAt">> {
   const [work, undo] = await Promise.all([
-    cloudLaneWorkState(instanceId, wake ? { wake: true } : undefined),
+    cloudLaneWorkState(instanceId),
     // Only a lane has the undo: a computer with none keeps no copy.
     hasLane ? cloudLaneUndoKept() : false,
   ]);
@@ -129,7 +131,7 @@ async function readCloudWork(instanceId: string, hasLane: boolean, wake: boolean
     canKeepChats: true,
     running: 0,
     ...(work.restedAt != null ? { restedAt: work.restedAt } : {}),
-    ...(work.canWakeToCheck ? { canWakeToCheck: true } : {}),
+    ...(work.canWakeToCheck || work.macAtRest ? { asleep: true } : {}),
   };
 }
 
@@ -146,13 +148,13 @@ async function readRemainingWork(laneId: string, kept: boolean): Promise<Omit<La
 }
 
 /** Reads what a lane has that is nowhere else. A check that fails says so: the person is asked as if there were work. */
-export async function readLaneDeleteWork(target: LaneDeleteTarget, wake = false): Promise<LaneDeleteWork> {
+export async function readLaneDeleteWork(target: LaneDeleteTarget): Promise<LaneDeleteWork> {
   const { place } = target;
   try {
     const work = place.kind === "local"
       ? await readLocalWork(target, place.pin)
       : place.kind === "cloud"
-        ? await readCloudWork(place.instanceId, place.hasLane, wake)
+        ? place.borrowed ? { ...UNKNOWN_WORK, unchecked: false } : await readCloudWork(place.instanceId, place.hasLane)
         : place.kind === "gone"
           ? await readRemainingWork(target.laneId, place.kept)
           : { ...UNKNOWN_WORK, unchecked: false, canKeepChats: true };
@@ -200,6 +202,7 @@ function choiceState(
       return { on: wanted, fixed: null };
     case "keepChats":
       if (place.kind === "chats" && place.cantKeep) return { on: false, fixed: place.cantKeep };
+      if (place.kind === "cloud" && place.borrowed) return { on: false, fixed: "The chat that borrowed it stays." };
       if (place.kind === "cloud" && place.onlyChats) return { on: true, fixed: "The chats that moved go. Any others stay." };
       if (place.kind === "gone") return { on: false, fixed: "Its computer is gone, so its chats go too." };
       if (place.kind === "local" && work && !work.unchecked && !work.canKeepChats) {
@@ -258,7 +261,7 @@ export type LaneDeletePlan = {
   setTicked: (key: string, on: boolean) => void;
   takeWork: boolean;
   setTakeWork: (on: boolean) => void;
-  checkAgain: (key: string, wake: boolean) => void;
+  checkAgain: (key: string) => void;
   /** Why it can't start yet, or null. */
   blocked: string | null;
   checking: boolean;
@@ -284,13 +287,13 @@ function useLaneDeleteWork(targets: readonly LaneDeleteTarget[], active: boolean
       next();
     });
   };
-  const read = (target: LaneDeleteTarget, wake: boolean) => {
+  const read = (target: LaneDeleteTarget) => {
     const turn = (reads.current.get(target.key) ?? 0) + 1;
     reads.current.set(target.key, turn);
     const current = () => reads.current.get(target.key) === turn;
     queue.current.push(async () => {
       if (!current()) return;
-      const answer = await readLaneDeleteWork(target, wake);
+      const answer = await readLaneDeleteWork(target);
       if (current()) setWork((known) => ({ ...known, [target.key]: answer }));
     });
     next();
@@ -303,16 +306,16 @@ function useLaneDeleteWork(targets: readonly LaneDeleteTarget[], active: boolean
       setWork({});
       return;
     }
-    for (const target of targets) if (!reads.current.has(target.key)) read(target, false);
+    for (const target of targets) if (!reads.current.has(target.key)) read(target);
     // `targets` is rebuilt on each render; `keys` says when the lanes changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, keys]);
   useEffect(() => () => { reads.current = new Map(); queue.current = []; }, []);
   return {
     work,
-    checkAgain: (target: LaneDeleteTarget, wake: boolean) => {
+    checkAgain: (target: LaneDeleteTarget) => {
       setWork(({ [target.key]: _old, ...others }) => others);
-      read(target, wake);
+      read(target);
     },
   };
 }
@@ -405,9 +408,9 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     },
     takeWork,
     setTakeWork: (on) => setCovered(new Set(on ? atRisk : [])),
-    checkAgain: (key, wake) => {
+    checkAgain: (key) => {
       const target = targets.find((entry) => entry.key === key);
-      if (target) checkAgain(target, wake);
+      if (target) checkAgain(target);
     },
     checking,
     blocked: checking

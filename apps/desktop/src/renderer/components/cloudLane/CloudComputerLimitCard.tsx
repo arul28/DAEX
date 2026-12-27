@@ -28,7 +28,7 @@ import { LaneDeleteForm, laneDeleteLabel } from "../lanes/laneDelete/LaneDeleteF
 import { useLaneDelete } from "../lanes/laneDelete/laneDeletePlan";
 import { runLaneDeletes } from "../lanes/laneDelete/laneDeleteRun";
 import { cloudLaneDeleteTarget } from "../lanes/laneDelete/laneDeleteTargets";
-import { BORROWED_COMPUTER_GOES,  } from "./borrowedLead";
+import { BORROWED_COMPUTER_GOES } from "./borrowedLead";
 import { borrowedComputerName } from "../../../shared/cloudRunnerDeleteWords";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useCloudLanesWithoutComputer } from "./cloudLaneStores";

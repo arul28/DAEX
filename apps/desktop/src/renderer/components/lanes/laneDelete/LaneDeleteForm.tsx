@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { ArrowClockwise, ChatCircle, Cloud, Folder, GithubLogo } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
 import { cloudWorkLine } from "../../../../shared/cloudLaneLife";
@@ -146,6 +146,8 @@ function LaneRow({ row, plan, disabled }: { row: LaneDeleteRow; plan: LaneDelete
   const { target } = row;
   const tag = rowTag(row);
   const why = target.fixed?.why ?? target.usedBy;
+  const unseenChats = row.ticked && isLane(row) && !row.choices.keepChats.on ? target.unseenChats : null;
+  const unseenId = useId();
   return (
     <li className="lane-del-lane" data-ticked={row.ticked || undefined} data-lane-delete-row={target.key}>
       <div className="lane-del-lane-head">
@@ -154,6 +156,7 @@ function LaneRow({ row, plan, disabled }: { row: LaneDeleteRow; plan: LaneDelete
             type="checkbox"
             checked={row.ticked}
             disabled={disabled || target.fixed != null}
+            aria-describedby={unseenChats ? unseenId : undefined}
             onChange={(event) => plan.setTicked(target.key, event.target.checked)}
           />
           <span className="lane-del-icon" aria-hidden>
@@ -166,6 +169,7 @@ function LaneRow({ row, plan, disabled }: { row: LaneDeleteRow; plan: LaneDelete
             </span>
             {why ? <span className="lane-del-hint" data-warn={!target.fixed || undefined}>{why}</span> : null}
             {target.detail ? <span className="lane-del-hint">{target.detail}</span> : null}
+            {unseenChats ? <span id={unseenId} className="lane-del-hint" data-warn="">{unseenChats}</span> : null}
           </span>
         </label>
         {tag ? <span className="kit-tag" data-tone={tag.tone}>{tag.text}</span> : null}
@@ -208,7 +212,7 @@ function WorkBlock({ plan, disabled, onLeave }: { plan: LaneDeletePlan; disabled
     }]));
   const uncopied = rows.filter((row) => !row.work?.copyKept);
   const only = plan.picked.length === 1 ? rows[0]! : null;
-  const stale = rows.filter((row) => row.work?.unchecked);
+  const stale = rows.filter((row) => row.work?.unchecked && !row.work.asleep);
   return (
     <section className="lane-del-work" aria-label="Work that is only here">
       <p className="lane-del-work-title">{rows.every((row) => !row.loss.length) ? "There may be work that is only here" : "This work is only here"}</p>
@@ -225,10 +229,10 @@ function WorkBlock({ plan, disabled, onLeave }: { plan: LaneDeletePlan; disabled
               className="kit-btn"
               data-size="sm"
               disabled={disabled}
-              onClick={() => plan.checkAgain(row.target.key, row.work?.canWakeToCheck === true)}
+              onClick={() => plan.checkAgain(row.target.key)}
             >
               <ArrowClockwise size={12} />
-              {row.work?.canWakeToCheck ? "Wake and check" : "Check again"}{stale.length > 1 ? ` ${row.target.laneName}` : ""}
+              Check again{stale.length > 1 ? ` ${row.target.laneName}` : ""}
             </button>
           ))}
         </div>

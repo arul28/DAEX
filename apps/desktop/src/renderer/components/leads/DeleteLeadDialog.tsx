@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { Trash } from "@phosphor-icons/react";
+import { BRAND } from "../../../shared/brand";
 import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { listSessionsCached } from "../../lib/sessionListCache";
@@ -82,6 +83,13 @@ export function DeleteLeadDialog({
     for (const thread of row.threads) await deleteChatOrThrow(thread.id, row.binding, { permanent: cloudComputerGone(row.binding) });
   };
 
+  /** Its chats can be more than the list names, and they go with it. */
+  const unseenChats = (row: LeadLaneRow): string | null => {
+    if (users[row.key]?.chatsRead !== false) return null;
+    if (row.cloud?.asleep) return `${row.laneName} is asleep. Deleting it also deletes any chats missing from this list.`;
+    return `${BRAND.NAME} couldn't check ${row.laneName}. Some of its chats may be missing from this list.`;
+  };
+
   const targetOf = (row: LeadLaneRow): LaneDeleteTarget => {
     const chats = row.threads.map(primarySessionLabel).join(", ");
     const base = {
@@ -111,7 +119,8 @@ export function DeleteLeadDialog({
       case "lane":
         return {
           ...base,
-          usedBy: users[row.key],
+          usedBy: users[row.key]?.user,
+          unseenChats: unseenChats(row),
           releaseChats: () => releaseThreads(row),
           ...(row.cloud
             ? { place: { kind: "cloud", instanceId: row.cloud.instanceId, hasLane: true, pin: row.binding }, origin: row.cloud.origin }

@@ -4,6 +4,7 @@ import type { LaneSummary, OpenProjectBinding } from "../../../../shared/types";
 import {
   adeCloudCloudComputersNow,
   adeCloudLaneComputersNow,
+  adeCloudRunnersNow,
   useAdeCloudLaneComputers,
   type AdeCloudLaneComputer,
 } from "../../../state/adeCloudLaneIndex";
@@ -40,9 +41,12 @@ const NO_TARGETS: readonly LaneDeleteTarget[] = [];
 /** The one lane of a lane menu's dialog, to delete. */
 export function useLaneDeleteTargets(lane: LaneSummary | null | undefined, pin: OpenProjectBinding | null | undefined, key?: string): readonly LaneDeleteTarget[] {
   const { computers } = useAdeCloudLaneComputers();
+  // The key names the same binding, and a rebuilt one would start the lane's checks again.
+  const pinKey = pin?.key;
   return useMemo(
     () => (lane && lane.laneType !== "primary" ? [laneDeleteTarget({ lane, pin, key }, computers)] : NO_TARGETS),
-    [computers, key, lane, pin],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [computers, key, lane, pinKey],
   );
 }
 
@@ -53,14 +57,16 @@ export function cloudLaneDeleteTarget({ instanceId, laneName, onlyChats }: {
   onlyChats?: readonly string[];
 }): LaneDeleteTarget {
   const computer = adeCloudLaneComputersNow().find((entry) => entry.instanceId === instanceId) ?? null;
-  const noLane = !computer && adeCloudCloudComputersNow().some((entry) => entry.instanceId === instanceId && !entry.hasLane);
+  const borrowed = adeCloudRunnersNow().some((entry) => entry.instanceId === instanceId);
+  const noLane = borrowed || !computer && adeCloudCloudComputersNow().some((entry) => entry.instanceId === instanceId && !entry.hasLane);
   return {
     key: `cloud:${instanceId}`,
     laneId: computer?.laneId ?? "",
     laneName,
     branchRef: computer ? knownBranchOf(computer.laneId) : null,
-    place: { kind: "cloud", instanceId, hasLane: !noLane, ...(onlyChats ? { onlyChats } : {}) },
+    place: { kind: "cloud", instanceId, hasLane: !noLane, ...(borrowed ? { borrowed } : {}), ...(onlyChats ? { onlyChats } : {}) },
     origin: computer?.projectOrigin ?? null,
+    detail: borrowed ? "A chat borrowed it. Anything saved only on it is gone." : null,
     usedBy: null,
   };
 }
