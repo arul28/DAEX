@@ -3824,9 +3824,9 @@ struct WorkChatSessionView: View, Equatable {
     return workChatInfoSubagents(subagentSnapshots).filter { $0.status == .running && !$0.needsInput && $0.childWaitsLine == nil }
   }
 
-  /// The Lead's child chats that wait for the person.
+  /// The Lead's child chats that wait for the person and have no card here.
   private var leadWaitingThreads: [WorkSubagentSnapshot] {
-    subagentSnapshots.filter { $0.needsInput && workChatInfoChildSessionId($0) != nil }
+    subagentSnapshots.filter { $0.needsInput && !$0.hasOpenCard && workChatInfoChildSessionId($0) != nil }
   }
 
   /// What a Lead at rest with a crew or a watch waits for. Mirrors the
@@ -3845,12 +3845,12 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   /// One quiet line above the composer while the Lead or its crew works, and at
-  /// rest what the Lead waits for. Not over an open card: that already says
-  /// what is needed.
+  /// rest what the Lead waits for. Over an open card only for another chat that
+  /// waits without one: the card already says what is needed.
   @ViewBuilder
   private var leadWorkingFooter: some View {
-    if let leadConfig, !pendingInputs.contains(where: \.blocksComposer) {
-      let waiting = leadWaitingThreads
+    let waiting = leadConfig == nil ? [] : leadWaitingThreads
+    if let leadConfig, !waiting.isEmpty || !pendingInputs.contains(where: \.blocksComposer) {
       let working = workLeadStatusLine(
         isLeadRunning: isStreamingTurn,
         step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
@@ -3864,6 +3864,7 @@ struct WorkChatSessionView: View, Equatable {
           seed: session.id,
           status: status,
           waitingCount: waiting.count,
+          asks: waiting.first?.childAsk,
           atRest: working == nil,
           hint: tap.hint,
           onOpen: tap.action
@@ -5594,6 +5595,8 @@ func workSubagentSnapshotsRenderSignature(_ snapshots: [WorkSubagentSnapshot]) -
     hasher.combine(snapshot.resultLanded)
     hasher.combine(snapshot.lastActivity)
     hasher.combine(snapshot.needsInput)
+    hasher.combine(snapshot.childAsk)
+    hasher.combine(snapshot.hasOpenCard)
     hasher.combine(snapshot.childStatusNote)
     hasher.combine(snapshot.childWaitsLine)
   }

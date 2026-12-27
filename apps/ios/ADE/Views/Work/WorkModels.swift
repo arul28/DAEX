@@ -2191,6 +2191,10 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   /// from the child's own Work row, not the parent's transcript, so the row
   /// says "Needs you" even after the spawn result landed.
   var needsInput: Bool = false
+  /// What that chat asks, in its agent's words (`workChildAskWords`).
+  var childAsk: String? = nil
+  /// The ask has its card open in this chat: no other line has to say it.
+  var hasOpenCard: Bool = false
   /// The child chat's own status line, from its Work row.
   var childStatusNote: String? = nil
   /// What the row's child chat waits for while it does not work; nil else.

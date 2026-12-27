@@ -5009,6 +5009,8 @@ private struct WorkChatInfoSubagentRow: View {
   }
 
   private var subtitleText: Text? {
+    // "Needs you" never stands alone: the agent's own words say what for.
+    if snapshot.needsInput, let ask = snapshot.childAsk { return Text(ask) }
     var parts: [Text] = []
     // The roster is where the agent TYPE lives now — the transcript row is
     // glyph · name · status only, and the title prefers the spawn label /

@@ -2443,6 +2443,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case leadPromotion = "lead-promotion"
   /// A Lead's thread at rest: the line above the composer says what it waits for.
   case leadAtRest = "lead-at-rest"
+  /// A chat of the Lead needs the person: the line says what it asks.
+  case leadNeedsYou = "lead-needs-you"
   /// Delete Lead: closed, one lane open, while it checks, after a failure, one
   /// chat of the main checkout unticked, chats that are not the Lead's, and 12 lanes.
   case leadDelete = "lead-delete"
@@ -3160,7 +3162,8 @@ struct ADEPreviewScreenHost: View {
     case .devicePickClosed: WorkDevicePickPreview(closed: true)
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     case .leadPromotion: WorkLeadPromotionPreview()
-    case .leadAtRest: NavigationStack { workLeadAtRestPreview() }
+    case .leadAtRest: NavigationStack { workLeadPreview(WorkListPreviewData.restingLeadId, status: "idle") }
+    case .leadNeedsYou: NavigationStack { workLeadPreview("wl-lead-release", status: "active") }
     case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteNew, .leadDeleteMany, .leadDeleteOff, .leadDeleteAsleep, .leadDeleteChatsOnly:
       ADEColor.pageBackground.ignoresSafeArea()
         .sheet(isPresented: .constant(true)) { WorkLeadDeleteSheet(model: WorkListPreviewData.leadDeleteModel(screen)) }
@@ -4575,6 +4578,7 @@ enum WorkListPreviewData {
       case "cli-failed": session.lastTurnFailedAt = at
       case "cli-signin":
         session.attentionRequestedAt = at
+        session.attentionMessage = row.preview
         session.signInNeeded = TerminalSignInNeed(provider: row.provider, reason: "signed-out-screen")
       default: break
       }
@@ -6559,16 +6563,16 @@ struct WorkFreeModelErrorPreviewHarness: View {
 /// dot) and the merged compact `WorkTurnErrorBlockView` states (collapsed raw
 /// CLI error, expanded `Details`, and GitHub auth action).
 @MainActor
-private func workLeadAtRestPreview() -> some View {
+private func workLeadPreview(_ leadId: String, status: String) -> some View {
   let fixture = WorkListPreviewData.leadsFixture()
   let now = Date()
   var view = workPreviewChatSessionView()
-  view.leadConfig = fixture.sessions.first { $0.id == WorkListPreviewData.restingLeadId }?.lead
-  view.resolvedSessionStatus = "idle"
+  view.leadConfig = fixture.sessions.first { $0.id == leadId }?.lead
+  view.resolvedSessionStatus = status
   view.subagentSnapshots = workChatInfoSubagentsWithChildChats(
     [],
     roster: workChatChildRoster(
-      parentId: WorkListPreviewData.restingLeadId,
+      parentId: leadId,
       sessions: fixture.sessions,
       chatSummaries: fixture.chatSummaries,
       focusedMachineKey: nil,
