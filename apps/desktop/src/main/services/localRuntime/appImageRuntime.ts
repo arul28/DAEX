@@ -61,7 +61,7 @@ export async function materializeAppImageRuntime(version: string): Promise<{ bin
     await fs.mkdir(stagedRoot, { recursive: true });
     await fs.copyFile(path.join(source, `ade-${target}`), stagedBinary);
     await fs.chmod(stagedBinary, 0o755);
-    await exec("tar", ["-xzf", archive, "-C", stagedRoot], { timeout: 120_000 });
+    await exec("tar", ["-xozf", archive, "-C", stagedRoot], { timeout: 120_000 });
     const stagedEnv = { ...env, ADE_RUNTIME_ROOT: stagedRoot, ADE_RUNTIME_NODE_MODULES: path.join(stagedRoot, "node_modules"), NODE_PATH: path.join(stagedRoot, "node_modules") };
     const checked = await exec(stagedBinary, ["--version"], { env: stagedEnv, timeout: 30_000 });
     const stagedVersion = stripCliNamePrefix(checked.stdout.trim());

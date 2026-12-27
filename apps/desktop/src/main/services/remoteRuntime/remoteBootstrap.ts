@@ -253,6 +253,7 @@ export function validateRemoteRuntimeInitializeResult(args: {
     capabilities: {
       projects: true,
       machineProjects: normalizedMachineProjects,
+      ...(capabilities.expectedRepositoryCheck === true ? { expectedRepositoryCheck: true } : {}),
       ...(capabilities.clientSendDedupe === true ? { clientSendDedupe: true } : {}),
       ...(capabilities.threadCommentClientDedupe === true ? { threadCommentClientDedupe: true } : {}),
       ...(capabilities.agentCliTypeNow === true ? { agentCliTypeNow: true } : {}),

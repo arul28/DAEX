@@ -143,7 +143,8 @@ import {
   getSshHostKeyTrustForTarget,
   trustSshHostKeyForTarget,
 } from "./sshTransport";
-import { decodeRemoteRuntimeHandoffStoragePreflightResult, normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
+import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
+import { decodeRemoteRuntimeHandoffStoragePreflightResult, isHostedRepositoryOrigin } from "../../../shared/crossMachineHandoff";
 import { folderMayBeThere } from "../../../shared/projectFolderState";
 import {
   describeHostWentAway,
@@ -181,6 +182,12 @@ function projectSource(target: RemoteRuntimeTarget): string {
 }
 
 type ProjectListPin = { projectId: string; rootPath: string };
+type ProjectRefresh = {
+  link: object;
+  pending?: Promise<RemoteRuntimeProjectRecord[]>;
+  confirmation?: Promise<RemoteRuntimeProjectRecord[]>;
+  retryAt: number;
+};
 
 function uniqueCheckout(projects: RemoteRuntimeProjectRecord[], pin: ProjectListPin): RemoteRuntimeProjectRecord | null {
   const matches = projects.filter((row) => findMachineProject([row], { rootPath: pin.rootPath }));
@@ -192,9 +199,10 @@ function uniqueCheckout(projects: RemoteRuntimeProjectRecord[], pin: ProjectList
 }
 
 function sameRepository(before: RemoteRuntimeProjectRecord, after: RemoteRuntimeProjectRecord): boolean {
-  const origin = normalizeGitRemoteIdentity(before.gitOriginUrl);
-  return Boolean(origin || before.githubRepoId || before.accountProjectId)
-    && (!origin || origin === normalizeGitRemoteIdentity(after.gitOriginUrl))
+  // Both records come from the same machine. A normalized key alone loses
+  // non-default ports and case-sensitive paths on self-hosted Git servers.
+  const origin = before.gitOriginUrl?.trim();
+  return Boolean(origin) && origin === after.gitOriginUrl?.trim()
     && (!before.githubRepoId || before.githubRepoId === after.githubRepoId)
     && (!before.accountProjectId || before.accountProjectId === after.accountProjectId);
 }
@@ -664,11 +672,7 @@ function isRetriableAfterSleep(
 
 export class RemoteConnectionService {
   private readonly statusById = new Map<string, StatusPatch>();
-  private readonly projectRefreshes = new WeakMap<RemoteRuntimeProjectRecord, {
-    link: object;
-    pending?: Promise<RemoteRuntimeProjectRecord[]>;
-    retryAt: number;
-  }>();
+  private readonly projectRefreshes = new WeakMap<RemoteRuntimeProjectRecord, ProjectRefresh>();
   /** The newest connect per machine: only its connecting deadline may end "connecting". */
   private readonly latestConnectAttemptById = new Map<string, object>();
   private readonly connectClicksById = new Map<string, number>();
@@ -2828,48 +2832,52 @@ export class RemoteConnectionService {
         || this.pool.projectRefusalLink(target.id, sentProjectId, error) !== link) throw error;
     };
     await checkLink();
-    // The three lists poll together. Share discovery until the first retry
-    // completes, then cool down a missing project on this link only.
-    let pending: Promise<RemoteRuntimeProjectRecord[]> | undefined;
+    const expected = accountRepoScopeKey(before.gitOriginUrl);
+    if (!expected || !isHostedRepositoryOrigin(expected.slice("repo:".length))) throw error;
+    const discover = () => this.pool.projects(target.id).then(coerceProjects).catch((failure) => {
+      // Report discovery separately and keep the original refusal for IPC.
+      captureError(failure, { fingerprint: ["remote-runtime", "project-list-refresh"] });
+      return [];
+    });
+    const replacement = (rows: RemoteRuntimeProjectRecord[]) => {
+      const row = uniqueCheckout(rows, pin);
+      if (!row || rows.some((item) => item.projectId === sentProjectId)
+        || cached.some((item) => item.projectId === row.projectId) || !sameRepository(before, row)) throw error;
+      return row;
+    };
+    // The three lists poll together. Share both the discovery and confirmation.
+    let refresh: ProjectRefresh | undefined;
     if (this.statusById.get(target.id)?.projects === cached) {
       const previous = this.projectRefreshes.get(before);
-      if (previous?.link === link) {
-        if (previous.retryAt > Date.now()) throw error;
-        pending = previous.pending;
-      }
-      if (!pending) {
-        pending = this.pool.projects(target.id).then(coerceProjects).catch((failure) => {
-          // Report discovery separately and keep the original refusal for IPC.
-          captureError(failure, { fingerprint: ["remote-runtime", "project-list-refresh"] });
-          return [];
-        });
-        this.projectRefreshes.set(before, { link, pending, retryAt: 0 });
-      }
+      if (previous?.link === link && previous.retryAt > Date.now()) throw error;
+      refresh = previous?.link === link && previous.pending ? previous : { link, pending: discover(), retryAt: 0 };
+      this.projectRefreshes.set(before, refresh);
     }
     try {
-      const fresh = await pending;
+      const fresh = await refresh?.pending;
       await checkLink();
       const status = this.statusById.get(target.id);
       if (status?.projectSource !== source || !status.projects) throw error;
-      const projects = status.projects === cached ? fresh ?? [] : status.projects;
-      const next = uniqueCheckout(projects, pin);
-      if (!next || projects.some((row) => row.projectId === sentProjectId)
-        || cached.some((row) => row.projectId === next.projectId) || !sameRepository(before, next)) throw error;
-      const result = await this.pool.callAction(target.id, next.projectId, request);
+      const next = replacement(status.projects === cached ? fresh ?? [] : status.projects);
+      const result = await this.pool.retryProjectRead(target.id, next.projectId, request, link, expected, error);
       await checkLink();
-      // Publish only the verified replacement. An ambiguous or unrelated list
-      // must not turn into a folder fallback on a later poll or write.
+      // Check the host again before publishing a route that later writes can use.
+      // A concurrent refresh wins, but it must identify the same replacement.
+      let confirmed: RemoteRuntimeProjectRecord[] | undefined;
+      if (refresh && this.statusById.get(target.id)?.projects === cached) {
+        confirmed = await (refresh.confirmation ??= discover());
+        await checkLink();
+      }
       const current = this.statusById.get(target.id);
-      if (current?.projectSource !== source) throw error;
+      if (current?.projectSource !== source || !current.projects) throw error;
+      const latest = replacement(current.projects === cached ? confirmed ?? [] : current.projects);
+      if (latest.projectId !== next.projectId || !sameRepository(next, latest)) throw error;
       if (current.projects === cached) {
-        this.mergeStatus(target.id, { projects: cached.map((row) => row === before ? next : row) });
-      } else {
-        const latest = uniqueCheckout(current.projects ?? [], pin);
-        if (latest?.projectId !== next.projectId || !sameRepository(before, latest)) throw error;
+        this.mergeStatus(target.id, { projects: cached.map((row) => row === before ? latest : row) });
       }
       return result;
     } finally {
-      if (pending && this.projectRefreshes.get(before)?.pending === pending) {
+      if (refresh && this.projectRefreshes.get(before) === refresh) {
         this.projectRefreshes.set(before, { link, retryAt: Date.now() + 30_000 });
       }
     }

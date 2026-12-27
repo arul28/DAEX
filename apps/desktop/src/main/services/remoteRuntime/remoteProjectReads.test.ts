@@ -26,13 +26,14 @@ afterEach(async () => {
 
 // Only the dial and the peer are simulated. Exercise the real error envelope,
 // connection lifetime, cache and policy through the service's public reads.
-async function peer(initial = [old]) {
+async function peer(initial = [old], expectedRepositoryCheck = true) {
   let saved: RemoteRuntimeTarget = {
     id: "test", name: "test", hostname: "host.example.test", sshUser: "test", port: 22, sshKeyPath: null,
     lastSeenArch: null, runtimeBinaryVersion: null, lastConnectedAt: 1, accountOwnerUserId: "owner",
   };
   const registry = { get: () => saved, list: () => [saved] } as unknown as RemoteTargetRegistry;
   const sent: string[] = [];
+  const expectedRepositories: (string | undefined)[] = [];
   const list = vi.fn((): object => ({ result: [fresh] }));
   if (initial.length) list.mockReturnValueOnce({ result: initial });
   const action = vi.fn((id: string): object => id === old.projectId
@@ -43,6 +44,7 @@ async function peer(initial = [old]) {
     close() {},
     write(line) {
       const { id, method, params } = JSON.parse(line);
+      if (method === "ade/actions/call") expectedRepositories.push(params.expectedRepository);
       const reply = method === "projects.list" ? list() : action(params.projectId);
       sent.push(method === "projects.list" ? method : params.projectId);
       void Promise.resolve(reply).then((value) => receive(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, ...value }) + "\n")));
@@ -50,7 +52,8 @@ async function peer(initial = [old]) {
   });
   vi.spyOn(bootstrap, "bootstrapRemoteRuntime").mockResolvedValue({
     client, ssh: { once() {}, end() {} } as never,
-    result: { target: saved, arch: "linux-x64", version: "1.0.0", projects: [] },
+    result: { target: saved, arch: "linux-x64", version: "1.0.0", projects: [],
+      capabilities: { projects: true, machineProjects: {}, expectedRepositoryCheck } },
   });
   const pool = new RemoteConnectionPool(registry, "1.0.0", {} as never);
   pools.push(pool);
@@ -63,17 +66,42 @@ async function peer(initial = [old]) {
     action.mockImplementation((id) => id === checkout.projectId
       ? { result: { ok: true, result: id } } : { error: { code: -32603, message: `Unknown projectId: ${id}` } });
   };
-  return { read, sent, list, action, moveTo, change: (patch: Partial<RemoteRuntimeTarget>) => { saved = { ...saved, ...patch }; } };
+  return { read, sent, list, action, expectedRepositories, moveTo, change: (patch: Partial<RemoteRuntimeTarget>) => { saved = { ...saved, ...patch }; } };
 }
 
 describe("remote project list reads", () => {
-  it("shares one discovery across stale reads and keeps the verified id for later polls", async () => {
+  it("shares discovery and confirmation across stale reads and keeps the verified id for later polls", async () => {
     const { read, sent } = await peer();
     const results = await Promise.all(reads.map((request) => read(request)));
     expect(results.map((value) => value.result)).toEqual(reads.map(() => fresh.projectId));
     await read();
     expect(sent).toEqual(["projects.list", ...reads.map(() => old.projectId), "projects.list",
-      ...reads.map(() => fresh.projectId), fresh.projectId]);
+      ...reads.map(() => fresh.projectId), "projects.list", fresh.projectId]);
+  });
+
+  it("never retries a repository on a different SSH port at the same path", async () => {
+    const { read, sent, list } = await peer([{ ...old, gitOriginUrl: "ssh://git@example.test:2222/team/repo.git" }]);
+    list.mockReturnValue({ result: [{ ...fresh, gitOriginUrl: "ssh://git@example.test:2223/team/repo.git" }] });
+    await expect(read()).rejects.toThrow(refusal.message);
+    expect(sent).toEqual(["projects.list", old.projectId, "projects.list"]);
+  });
+
+  it("requires the peer to verify the repository on the retry and preserves the refusal on older peers", async () => {
+    const older = await peer([old], false);
+    await expect(older.read()).rejects.toThrow(refusal.message);
+    expect(older.sent).toEqual(["projects.list", old.projectId]);
+    const current = await peer();
+    await current.read();
+    expect(current.expectedRepositories).toEqual([undefined, "repo:example.test/team/repo"]);
+  });
+
+  it("discards the result and leaves the old route intact if the checkout changes during the retry", async () => {
+    const { read, sent, list } = await peer();
+    list.mockReturnValueOnce({ result: [fresh] })
+      .mockReturnValue({ result: [{ ...fresh, gitOriginUrl: "https://example.test/team/other.git" }] });
+    await expect(read()).rejects.toThrow(refusal.message);
+    await expect(read()).rejects.toThrow(refusal.message);
+    expect(sent).toEqual(["projects.list", old.projectId, "projects.list", fresh.projectId, "projects.list", old.projectId]);
   });
 
   it("keeps cold folder routing and a successful cached read at one action each", async () => {
@@ -90,7 +118,7 @@ describe("remote project list reads", () => {
     moveTo(old);
     await expect(read()).resolves.toMatchObject({ result: old.projectId });
     expect(sent).toEqual(["projects.list", fresh.projectId, "projects.list", other.projectId,
-      other.projectId, "projects.list", old.projectId]);
+      "projects.list", other.projectId, "projects.list", old.projectId, "projects.list"]);
   });
 
   it("shares a second repair across all three reads while the original pin stays open", async () => {
@@ -100,7 +128,7 @@ describe("remote project list reads", () => {
     const results = await Promise.all(reads.map((request) => read(request)));
     expect(results.map((value) => value.result)).toEqual(reads.map(() => other.projectId));
     expect(sent).toEqual(["projects.list", old.projectId, "projects.list", fresh.projectId,
-      ...reads.map(() => fresh.projectId), "projects.list", ...reads.map(() => other.projectId)]);
+      "projects.list", ...reads.map(() => fresh.projectId), "projects.list", ...reads.map(() => other.projectId), "projects.list"]);
   });
 
   it("skips discovery for a refusal naming the pin instead of the sent id, and for non-project scopes", async () => {
@@ -135,7 +163,7 @@ describe("remote project list reads", () => {
     await read(reads[1]);
     fail();
     await expect(late).resolves.toMatchObject({ result: fresh.projectId });
-    expect(sent).toEqual(["projects.list", old.projectId, old.projectId, "projects.list", fresh.projectId, fresh.projectId]);
+    expect(sent).toEqual(["projects.list", old.projectId, old.projectId, "projects.list", fresh.projectId, "projects.list", fresh.projectId]);
   });
 
   it.each([

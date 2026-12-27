@@ -1,4 +1,5 @@
 import { app } from "electron";
+import { EXPECTED_REPOSITORY_PARAM } from "../../../shared/runtimeClientNames";
 import { randomUUID } from "node:crypto";
 import net from "node:net";
 import { captureError } from "../../../shared/sentry/capture";
@@ -1184,6 +1185,19 @@ export class RemoteConnectionPool {
     return error instanceof Error && link?.ids.get(error) === projectId ? link : null;
   }
 
+  /** A repaired read must reach the refusing host with its own repository check.
+   * Never join an ordinary in-flight read or reuse its conditional response. */
+  async retryProjectRead(
+    targetId: string, projectId: string, request: RemoteRuntimeActionRequest,
+    link: object, expectedRepository: string, refusal: unknown,
+  ): Promise<RemoteRuntimeActionResult> {
+    const entry = await this.requireEntry(targetId);
+    if (this.projectRefusals.get(entry.client) !== link || !entry.result.capabilities?.expectedRepositoryCheck
+      || adeActionAccess(request.domain, request.action) !== "read" || !isReplaySafeAdeAction(request.domain, request.action)) throw refusal;
+    assertRequiredActionRoute(entry, request.requiredRouteKind);
+    return this.callActionWithEntryUncoalesced(entry, projectId, request, undefined, expectedRepository);
+  }
+
   async projects(targetId: string): Promise<unknown> {
     const entry = await this.requireEntry(targetId);
     return await entry.client.call("projects.list", {}, {
@@ -1798,6 +1812,7 @@ export class RemoteConnectionPool {
     projectId: string,
     request: RemoteRuntimeActionRequest,
     follow?: { jobId: string },
+    expectedRepository?: string,
   ): Promise<RemoteRuntimeActionResult> {
     const optionalFallback = optionalRemoteActionFallbackResult(request);
     const optionalFallbackKey = optionalFallback
@@ -1815,7 +1830,7 @@ export class RemoteConnectionPool {
     // and one-shot bulk reads (`file.readFile`, `diff.*`, `chat.getHistory*`,
     // `search.query`) are skipped so they neither waste host SHA-1 hashing nor
     // evict hot list/status reads from the 96-entry cache.
-    const conditionalKey = !follow
+    const conditionalKey = !follow && !expectedRepository
       && isReplaySafeAdeAction(request.domain, request.action)
       && isConditionalCacheableAction(request.domain, request.action)
       ? this.conditionalResults.key(entry.result.target.id, projectId, request, conditionalResultScope(entry.result.target))
@@ -1829,6 +1844,7 @@ export class RemoteConnectionPool {
       const params = {
         projectId,
         name: "run_ade_action",
+        ...(expectedRepository ? { [EXPECTED_REPOSITORY_PARAM]: expectedRepository } : {}),
         ...callerReportsFailureParam(),
         ...(conditionalKey ? { [CONDITIONAL_ACTION_PARAM]: true } : {}),
         ...(etag ? { [CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM]: etag } : {}),
@@ -1851,7 +1867,7 @@ export class RemoteConnectionPool {
     } catch (error) {
       // ProjectScopeRegistry.get refuses before dispatch. An action's own
       // { ok: false } reply below can contain the same text and must stand.
-      if (error instanceof Error && !expectedErrorKind(error)
+      if (entry.result.capabilities?.expectedRepositoryCheck && error instanceof Error && !expectedErrorKind(error)
         && error.message === `Remote ${BRAND.NAME} service method ade/actions/call failed (code -32603): Unknown projectId: ${projectId}`) {
         let link = this.projectRefusals.get(entry.client);
         if (!link) {
