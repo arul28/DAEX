@@ -1,5 +1,5 @@
-import { isDeleting } from "./jobs";
-import { reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { deleteClaimCutoff, notDeletingSql } from "./jobs";
+import { reportCloudFailure, type CloudEnv } from "./store";
 
 /**
  * Whether a launch's computer had use other than the launch's own, before
@@ -46,7 +46,9 @@ export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, n
   }
 }
 
-const noteUseStatement = (env: CloudEnv, instanceId: string, now: number, states: readonly string[]): D1PreparedStatement =>
+const commandComputerSql = () => `select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and ${notDeletingSql("c")}`;
+
+const noteUseStatement = (env: CloudEnv, instanceId: string, now: number, states: readonly string[], cutoff?: number): D1PreparedStatement =>
   env.DB.prepare(`
     update cloud_launches set computer_used_at = ? where instance_id = ? and computer_used_at is null
       and state in (select value from json_each(?))
@@ -54,7 +56,8 @@ const noteUseStatement = (env: CloudEnv, instanceId: string, now: number, states
         select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
         where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
       )
-  `).bind(now, instanceId, JSON.stringify(states), LAUNCH_AGENT_STAGE);
+      ${cutoff == null ? "" : `and exists (${commandComputerSql()})`}
+  `).bind(now, instanceId, JSON.stringify(states), LAUNCH_AGENT_STAGE, ...(cutoff == null ? [] : [instanceId, cutoff]));
 
 /**
  * The same note for a command that is about to run, and whether it may. Any command can write files, so none runs before
@@ -62,11 +65,13 @@ const noteUseStatement = (env: CloudEnv, instanceId: string, now: number, states
  */
 export async function noteCommandUse(env: CloudEnv, instanceId: string, now: number): Promise<"noted" | "deleting" | "failed"> {
   try {
-    const [, claim] = await env.DB.batch([
-      noteUseStatement(env, instanceId, now, COMMAND_NOTED_STATES),
-      env.DB.prepare("select idle_deleting_at, mac_delete_after_save_at from cloud_computers where instance_id = ? and deleted_at is null").bind(instanceId),
+    // A computer can have no launch to update, so check the same condition independently in this transaction.
+    const cutoff = deleteClaimCutoff(now);
+    const [, live] = await env.DB.batch([
+      noteUseStatement(env, instanceId, now, COMMAND_NOTED_STATES, cutoff),
+      env.DB.prepare(commandComputerSql()).bind(instanceId, cutoff),
     ]);
-    return isDeleting(claim?.results?.[0] as Pick<ComputerRow, "idle_deleting_at" | "mac_delete_after_save_at"> | undefined, now) ? "deleting" : "noted";
+    return live?.results?.length ? "noted" : "deleting";
   } catch (error) {
     reportCloudFailure("cloud.launch_computer_use_note_failed", { instanceId, message: error instanceof Error ? error.name : "unknown" });
     return "failed";

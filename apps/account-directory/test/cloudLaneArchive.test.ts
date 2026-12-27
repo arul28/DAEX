@@ -382,9 +382,38 @@ it("finishes a delete whose request was cut off in its save, once and with the s
   }
   exec("delete from cloud_chat_runners");
 
+  // An agent can also delete a lane it made itself, without a runner link.
+  await cutOff({ reason: "user", who: "chat chat-1" });
+  expect(await left()).toEqual({ asks: 0, claims: 1 });
+  exec("update cloud_computers set idle_deleting_at = null");
+
   await cutOff();
   expect(await later(true)).toBe(1);
   expect([deleted, await kept(), await left()]).toEqual([["abcde12345"], [["lane-1", undefined]], { asks: 0, claims: 0 }]);
+});
+
+it("lets a later delete through while a whole tick of failed provider reads waits to retry", async () => {
+  await report(REPORT, null);
+  await rest(REPORT);
+  const asked = NOW - 11 * 60_000;
+  const body = JSON.stringify({ reason: "user", after: { personDeletedLane: true, laneId: "lane-1" } });
+  for (let i = 0; i < 5; i++) {
+    exec(`insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+      select ?, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at from cloud_computers where instance_id = 'abcde12345'`, `waiting${i}`);
+  }
+  exec("update cloud_computers set idle_deleting_at = ?", asked);
+  exec(`insert into cloud_delete_asks (instance_id, user_id, asked_at, body_json, next_at)
+    select instance_id, user_id, idle_deleting_at, ?, case when instance_id = 'abcde12345' then ? else ? end from cloud_computers`, body, NOW, NOW - 1);
+  const box: CloudProvider = { ...provider, getInstance: async (id) => {
+    if (id.startsWith("waiting")) throw new CloudProviderError("No answer.", "network", 504);
+    return provider.getInstance(id);
+  } };
+  expect(await runDeleteAsks(env, box, NOW)).toBe(0);
+  expect(await runDeleteAsks(env, box, NOW + 60_000)).toBe(1);
+  expect(deleted).toEqual(["abcde12345"]);
+  expect(await env.DB.prepare(`select count(*) as waiting from cloud_delete_asks a join cloud_computers c using (instance_id)
+    where a.asked_at = ? and c.idle_deleting_at = ? and a.body_json = ? and a.next_at > ? and a.next_at < ?`)
+    .bind(asked, asked, body, NOW, asked + 20 * 60_000).first()).toEqual({ waiting: 5 });
 });
 
 it("closes a delete that died after the provider did it with all that was left to do", async () => {

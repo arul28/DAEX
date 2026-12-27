@@ -2837,11 +2837,9 @@ export async function deleteComputerAsAsked(
     const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, reason === "user", { provider, now, waitUntil });
     if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user");
   };
-  // Only a person's own delete is the minute tick's to finish, and to email about. The others have their own next try
-  // (a server job, an app's clean-up), or leave the computer in the person's list. Apps already out delete what a deleted
-  // chat had borrowed as `user` too, by themselves, again and again (`cloudRunnerRelease.ts`): only `who` tells, that very chat.
-  const borrowersOwn = computer.runner_chat_id != null && who === `chat ${computer.runner_chat_id}`;
-  const persons = origin == null && !borrowersOwn && (reason === "user" || reason === "freed");
+  // Both an agent deleting its own computer and an older app releasing a chat's borrowed computer send
+  // `reason: "user"`. Only the chat marker distinguishes them from a person's delete, which can omit `who`.
+  const persons = origin == null && !/^chat \S+$/.test(who ?? "") && (reason === "user" || reason === "freed");
   // The person was told what they lose, and said to delete this computer anyway. A move from the saved copy never says it.
   const withoutCopy = (body.withoutCopy === true && (!onlyIfSaved || restedAt != null)) || deletesHeld;
   const gone = await deleteThroughGate(env, provider, computer, { who, reason }, {

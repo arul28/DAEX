@@ -99,8 +99,13 @@ async function notDeleted(env: CloudEnv, provider: CloudProvider, computer: Comp
  */
 async function takeOver(env: CloudEnv, provider: CloudProvider, row: AskRow, askedAt: number, body: Record<string, unknown>, tries: number): Promise<MayRun | null> {
   const at = Date.now();
-  // Throws when the provider doesn't say: nothing changes, and the next tick asks again.
-  const gone = await readInstance(provider, row.instance_id) == null;
+  const postpone = (delay: number) => env.DB.prepare("update cloud_delete_asks set next_at = ? where instance_id = ? and asked_at = ? and next_at = ?")
+    .bind(Math.max(Date.now(), row.next_at) + delay, row.instance_id, askedAt, row.next_at).run();
+  // Give later asks a turn without spending a try. The ten-minute handover leaves ten minutes on the claim.
+  const gone = await readInstance(provider, row.instance_id).catch(async (error: unknown) => {
+    await postpone(2 * 60_000);
+    throw error;
+  }) == null;
   // Once only. Without a copy, only one that is gone already still ends: its row is left to close.
   const mayDo = tries === 1 && (row.without_copy !== 1 || gone);
   const tried = "without_copy = 0, body_json = json_set(body_json, '$.tries', ?), next_at = ?";
@@ -112,7 +117,7 @@ async function takeOver(env: CloudEnv, provider: CloudProvider, row: AskRow, ask
   ]);
   if (taken?.meta.changes !== 1 && gone) {
     // That delete did it and died. Its claim stays, however old: by it the close (`confirmGone`) finds this ask, and what is left to do.
-    await env.DB.prepare("update cloud_delete_asks set next_at = ? where instance_id = ? and asked_at = ? and next_at = ?").bind(at + RELEASED_RETRY_MS, row.instance_id, askedAt, row.next_at).run();
+    await postpone(RELEASED_RETRY_MS);
     return null;
   }
   if (taken?.meta.changes !== 1) {

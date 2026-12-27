@@ -78,10 +78,24 @@ it.each([
   // A delete that claimed it first may have read "unused" already.
   harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", clock, MADE);
   expect(await command()).toEqual([409, 0]);
+  const used = () => harness.row("select computer_used_at from cloud_launches where launch_id = ?", LAUNCH).computer_used_at;
+  expect(used()).toBeNull();
   harness.exec("update cloud_computers set idle_deleting_at = null where instance_id = ?", MADE);
   expect(await command()).toEqual([200, 1]);
+  expect(used()).toBe(clock);
   expect((await harness.send(OWNER, "DELETE", `/cloud/launches/${LAUNCH}`)).status).toBe(200);
   expect([(await record()).state, computer(harness, MADE).deleted_at]).toEqual(["cancelled", null]);
+});
+
+it("runs a command without a launch but refuses one whose computer closed during the running check", async () => {
+  harness.exec("delete from cloud_launches where launch_id = ?", LAUNCH);
+  const command = () => harness.send(OWNER, "POST", `/cloud/instances/${MADE}/exec`, { command: "touch notes", onlyIfRunning: true });
+  expect((await command()).status).toBe(200);
+  harness.net.after.push({ match: /GET .*\/instances\/madenew12345$/, run: () => {
+    harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, MADE);
+  } });
+  expect((await command()).status).toBe(409);
+  expect(providerCalls(harness, /POST .*\/exec$/).filter((call) => call.body?.command === "touch notes")).toHaveLength(1);
 });
 
 it.each([
