@@ -179,6 +179,11 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   project or on another computer gets the mode from its Lead's calls there
   (`leadReportModeOf`). Child reports arriving while a Lead is mid-turn wait until the turn finishes (never splicing a reply mid-sentence), and sibling completions
   coalesce up to 12 s while siblings run (immediate bypass on failure/needs-you/alert).
+  A Lead reports verified milestones (including PR opens and merges) even while other
+  helpers run. It gives a short checkpoint on a phase change, blocker or long wait,
+  combining related news and skipping repeats. The status line does not replace that
+  message. For a mid-turn update, `daex chat lead-update --text "<one line>"` posts
+  a visible message that survives a quiet end to the turn.
   Normal text on background wakes renders visibly so final answers are never swallowed;
   intermediate coordination wakes can end silently via `daex chat no-reply` (`chat.leadSilent`,
   refused on direct user turns or completed crew summaries), hiding the turn with `done.quiet`.
