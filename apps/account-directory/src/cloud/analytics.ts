@@ -163,6 +163,10 @@ export type BackupSaveFailure =
 // can be identical, so alternate between two fixed forms when the same failure recurs.
 let lastBackupTitle = "";
 
+export function workPlatform(owner: { type?: string | null; provider?: string | null }) {
+  return owner.provider === "nomac" || owner.type === "mac" ? "mac" : owner.type ? "linux" : "unknown";
+}
+
 /** Closed values only. A report id deduplicates upload retries. No paths, instance ids or exception text in properties. */
 export function captureCloudWork(
   env: CloudDb & AnalyticsEnv, owner: { user_id: string; type?: string | null; provider?: string | null },
@@ -173,7 +177,7 @@ export function captureCloudWork(
   // Even a synchronous SDK or waitUntil error must leave the original result intact.
   try {
     if (isDeletedAccountKey(owner.user_id)) return;
-    const platform = owner.provider === "nomac" || owner.type === "mac" ? "mac" : owner.type ? "linux" : "unknown";
+    const platform = workPlatform(owner);
     if (action === "save" && outcome === "failed" && saveFailures) {
       const event = "cloud.backup_save_failed";
       for (const { code, step } of saveFailures) {
@@ -201,7 +205,8 @@ export function captureCloudWork(
     }
     // A blocked deletion is normally the safety check doing its job. Count bursts even without PostHog.
     if (outcome === "held" && (reason === "backup_never_saved" || reason === "backup_not_current" || reason === "backup_incomplete" || reason === "backup_unsupported")) {
-      hold(undefined, reportOutage(env, "cloud.backup_refusals_spike", { component: platform }, now,
+      // The window may mix causes and operations. These tags describe only the triggering refusal.
+      hold(undefined, reportOutage(env, "cloud.backup_refusals_spike", { component: platform, code: reason, step: action }, now,
         { key: "cloud_backup_refusals_" + platform, windowMs: 10 * MINUTE_MS }));
     }
     if (action.startsWith("restore_") && (outcome === "failed" || outcome === "partial")) {

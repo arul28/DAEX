@@ -53,6 +53,18 @@ export async function readInstance(provider: Pick<CloudProvider, "getInstance">,
   }
 }
 
+// Diagnostic evidence for idle cleanup only. A missing confirmation doesn't establish a failed save.
+type HoldStage = "no_report" | "no_active_report" | "report_failed" | "rest_unconfirmed"
+  | "proof_missing" | "ignored_unconfirmed" | "chats_unconfirmed" | "unknown";
+
+function reportAge(at: number | null | undefined, now: number) {
+  if (at == null || !Number.isFinite(at) || at <= 0 || at > now) return "report_age_unknown";
+  const days = (now - at) / 86_400_000;
+  return days < 1 ? "report_under_day" : days < 7 ? "report_under_week" : "report_week_plus";
+}
+
+export type SaveRefusal = DeleteRefusal & { ok: false; diagnostic?: { stage: HoldStage; signal: ReturnType<typeof reportAge> } };
+
 /**
  * Whether the computer's last save holds everything on it: when it rests from
  * that save (null: it is awake), else why not. Reads rows only. `restingOnly`:
@@ -63,17 +75,32 @@ export async function readInstance(provider: Pick<CloudProvider, "getInstance">,
  * failed, and its next rest saves it. `chats`: false when the person deletes
  * them too, so one that couldn't be saved keeps nothing.
  */
-export async function lastSave(env: Pick<CloudEnv, "DB">, instanceId: string, { chats, restingOnly }: { chats: boolean; restingOnly: boolean }): Promise<{ ok: true; reportId: string; restedAt: number | null } | ({ ok: false } & DeleteRefusal)> {
+export async function lastSave(
+  env: Pick<CloudEnv, "DB">, instanceId: string,
+  { chats, restingOnly, idleCheckAt }: { chats: boolean; restingOnly: boolean; idleCheckAt?: number },
+): Promise<{ ok: true; reportId: string; restedAt: number | null } | SaveRefusal> {
   const row = await env.DB.prepare(`
-    select c.backup_rest_at, c.backup_report_id, c.backup_report_state, c.backup_problems_json, s.all_saved, s.ignored_saved
+    select c.backup_rest_at, c.backup_report_at, c.backup_report_id, c.backup_report_state, c.backup_problems_json, s.all_saved, s.ignored_saved
     from cloud_computers c left join cloud_computer_saves s on s.instance_id = c.instance_id and s.report_id = c.backup_report_id
     where c.instance_id = ?
-  `).bind(instanceId).first<Pick<ComputerRow, "backup_rest_at" | "backup_report_id" | "backup_report_state" | "backup_problems_json"> & { all_saved: number | null; ignored_saved: number | null }>();
-  const no = (code: string, reason: string) => ({ ok: false as const, code, reason, unsaved: true as const });
-  if (row?.backup_report_id == null) return no(BACKUP_NEVER_SAVED_CODE, CLOUD_BACKUP_NEVER_SAVED_SENTENCE);
-  if (row.backup_report_state !== "current" || (restingOnly && row.backup_rest_at == null)) return no(BACKUP_NOT_CURRENT_CODE, backupNotSavedReason(row));
-  if (row.ignored_saved !== 1) return no(BACKUP_INCOMPLETE_CODE, CLOUD_SAVE_FILES_LEFT_SENTENCE);
-  if (chats && row.all_saved !== 1) return no(BACKUP_INCOMPLETE_CODE, CLOUD_SAVE_CHATS_LEFT_SENTENCE);
+  `).bind(instanceId).first<Pick<ComputerRow, "backup_rest_at" | "backup_report_at" | "backup_report_id" | "backup_report_state" | "backup_problems_json"> & { all_saved: number | null; ignored_saved: number | null }>();
+  const no = (code: string, reason: string, stage: HoldStage): SaveRefusal => ({
+    ok: false, code, reason, unsaved: true,
+    ...(idleCheckAt == null ? {} : { diagnostic: { stage, signal: reportAge(row?.backup_report_id == null ? null : row.backup_report_at, idleCheckAt) } }),
+  });
+  if (row?.backup_report_id == null) {
+    // A wake can clear the active report but leave the previous timestamp.
+    return no(BACKUP_NEVER_SAVED_CODE, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, !row ? "unknown" : row.backup_report_at == null ? "no_report" : "no_active_report");
+  }
+  if (row.backup_report_state !== "current" || (restingOnly && row.backup_rest_at == null)) {
+    return no(BACKUP_NOT_CURRENT_CODE, backupNotSavedReason(row),
+      row.backup_report_state === "failed" ? "report_failed" : row.backup_report_state === "current" ? "rest_unconfirmed" : "unknown");
+  }
+  // ignored_saved is NOT NULL on a matching save. Zero includes clients that omitted the field.
+  if (row.ignored_saved !== 1) return no(BACKUP_INCOMPLETE_CODE, CLOUD_SAVE_FILES_LEFT_SENTENCE,
+    row.ignored_saved === null ? "proof_missing" : row.ignored_saved === 0 ? "ignored_unconfirmed" : "unknown");
+  if (chats && row.all_saved !== 1) return no(BACKUP_INCOMPLETE_CODE, CLOUD_SAVE_CHATS_LEFT_SENTENCE,
+    row.all_saved === 0 ? "chats_unconfirmed" : "unknown");
   return { ok: true, reportId: row.backup_report_id, restedAt: row.backup_rest_at ?? null };
 }
 

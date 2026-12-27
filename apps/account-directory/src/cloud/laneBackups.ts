@@ -21,7 +21,7 @@ import {
   type CloudLaneBackupFacts,
   type CloudLaneMovedRequest,
 } from "./contract";
-import { captureCloudWork, type BackupSaveFailure } from "./analytics";
+import { captureCloudWork, workPlatform, type BackupSaveFailure } from "./analytics";
 import { runWithConcurrency } from "./concurrency";
 import { dropOldestDeletedLane, deleteLaneWithoutComputerStatements, keepDeletedLaneStatements, type DeletedLaneFrom } from "./deletedLanes";
 import { laneArchiveStatement } from "./lanesWithoutComputer";
@@ -748,9 +748,12 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
   const reason = !body.complete ? "read_failed" : lanes.some(lane => lane.state === "too_large") ? "too_large"
     : state !== "current" ? "save_failed" : body.ignoredSaved === undefined ? "older_version"
     : !body.ignoredSaved ? "ignored_not_saved" : null;
-  captureCloudWork(env, computer, "save", state !== "current" ? "failed" : reason ? "partial" : allSaved ? "completed" : "current",
-    reason, now, reportId, failures);
+  const outcome = state !== "current" ? "failed" : reason ? "partial" : allSaved ? "completed" : "current";
+  captureCloudWork(env, computer, "save", outcome, reason, now, reportId, failures);
   logCloud("cloud.backup_report", { userId, instanceId: computer.instance_id, state, lanes: lanes.length, problems: problems.length,
+    platform: workPlatform(computer), outcome, ...(reason ? { reason } : {}),
+    stage: body.ignoredSaved === undefined ? "ignored_unspecified" : body.ignoredSaved === false ? "ignored_unconfirmed"
+      : body.ignoredSaved === true ? "ignored_confirmed" : "unknown",
     ...(!body.complete && body.interrupted === true ? { interrupted: true } : {}) });
   return json({ state } satisfies CloudBackupReportAnswer);
 }

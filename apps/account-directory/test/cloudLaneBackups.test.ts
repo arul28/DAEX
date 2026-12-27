@@ -9,7 +9,8 @@ import { afterComputerDeleted } from "../src/cloud/computerDeleteAfter";
 import { keepForgottenLaneStatements, removeCopiesOfMovedLane, routeLaneBackups } from "../src/cloud/laneBackups";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_DELETED_LANE_KEEP_MS, CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
 import { pruneDeletedLanes, routeDeletedLanes } from "../src/cloud/deletedLanes";
-import { scrubIgnoredNames } from "../src/cloud/idleCleanup";
+import { safeWorkerLog } from "../../worker-common/src/sentryLogs";
+import { runIdleCleanup, scrubIgnoredNames } from "../src/cloud/idleCleanup";
 import { listLanesWithoutComputer, routeLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
 import { runProjectComputerDeletes } from "../src/cloud/projectComputers";
 import { createCloudProvider } from "../src/cloud/provider";
@@ -87,7 +88,75 @@ it("alerts once after five blocked frees in ten minutes and never removes the co
     if (i < 4) expect(alerts()).toHaveLength(0);
   }
   await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+  expect(alerts()[0]?.[1]).toMatchObject({
+    fingerprint: ["cloud.backup_refusals_spike"],
+    tags: { component: "linux", failure_code: "backup_never_saved", failure_step: "free" },
+    extra: { failures: 5, windowMinutes: 10 },
+  });
   expect(providerCalls(harness, /DELETE .*\/instances\//)).toHaveLength(0);
+});
+
+it.each<[string, Record<string, unknown>, string?]>([
+  ["report_failed", { backup_report_state: "failed", backup_rest_at: null }],
+  ["rest_unconfirmed", { backup_rest_at: null }],
+  ["unknown", { backup_report_state: "unrecognized" }],
+  ["no_active_report", { backup_report_id: null, backup_report_state: null, backup_rest_at: null }],
+  ["no_report", { backup_report_id: null, backup_report_state: null, backup_rest_at: null, backup_report_at: null }],
+  ["proof_missing", {}, "update cloud_computer_saves set report_id = 'prior'"],
+  ["ignored_unconfirmed", {}, "update cloud_computer_saves set ignored_saved = 0"],
+  ["chats_unconfirmed", {}, "update cloud_computer_saves set all_saved = 0"],
+])("idle hold evidence distinguishes %s without waking, deleting or alerting on retries", async (stage, overrides, change) => {
+  const day = 86_400_000;
+  let now = HARNESS_NOW;
+  const h = buildCloudHarness({ getToken: () => undefined, getClock: () => now });
+  seedAccount(h, OWNER);
+  seedComputer(h, {
+    status: "sleeping", awake_since: null, last_awake_at: now - 4 * day, status_changed_at: now - 4 * day,
+    machine_key: "key-a", lane_id: "lane_pricing", lane_name: "pricing-page", lane_project_origin: "github.com/acme/web", lane_branch: "ade/pricing-page",
+    backup_report_id: "b".repeat(32), backup_report_state: "current", backup_rest_at: now - 4 * day, backup_report_at: now - 4 * day,
+    idle_warned_at: now - day, idle_deletes_at: now, idle_emailed_at: now - 6 * 3_600_000, ...overrides,
+  });
+  if (change) h.exec(change);
+  provide(h, INSTANCE, "sleeping");
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const provider = createCloudProvider("provider-key");
+  sentry.mockClear();
+  for (const elapsed of [0, day - 1, day]) {
+    now = HARNESS_NOW + elapsed;
+    await runIdleCleanup(h.env, provider, now);
+  }
+  const holds = log.mock.calls.map(([message]) => safeWorkerLog({ message, level: "info" }, "ade-account-directory"))
+    .filter(line => line?.message === "cloud.idle_cleanup_held");
+  const signal = stage.startsWith("no_") ? "report_age_unknown" : "report_under_week";
+  expect(holds).toMatchObject([
+    { attributes: { platform: "linux", stage, signal, phase: "initial", count: 1 } },
+    { attributes: { platform: "linux", stage, signal, phase: "retry", count: 2 } },
+  ]);
+  expect(JSON.stringify(holds)).not.toContain(INSTANCE);
+  expect(providerCalls(h, /(?:DELETE|POST) .*\/instances\//)).toHaveLength(0);
+  expect(sentry).not.toHaveBeenCalled();
+});
+
+it("backup report evidence distinguishes missing, negative and confirmed ignored-file proof without changing acceptance", async () => {
+  const url = new URL("https://directory.test/cloud/backups/report");
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  sentry.mockClear();
+  for (const ignoredSaved of [undefined, false, true]) {
+    const body = JSON.stringify({ instanceId: COMPUTER.instance_id, reportId: "a".repeat(32), complete: true, lanes: [], ignoredSaved });
+    const response = await routeLaneBackups(new Request(url, { method: "POST", body }), url, url.pathname, env, COMPUTER.user_id, NOW);
+    expect(await response.json()).toEqual({ state: "current" });
+    expect(await env.DB.prepare("select ignored_saved, all_saved from cloud_computer_saves").first())
+      .toEqual({ ignored_saved: ignoredSaved ? 1 : 0, all_saved: 0 });
+  }
+  const reports = log.mock.calls.map(([message]) => safeWorkerLog({ message, level: "info" }, "ade-account-directory"))
+    .filter(line => line?.message === "cloud.backup_report");
+  expect(reports).toMatchObject([
+    { attributes: { platform: "linux", stage: "ignored_unspecified", outcome: "partial", reason: "older_version" } },
+    { attributes: { stage: "ignored_unconfirmed", outcome: "partial", reason: "ignored_not_saved" } },
+    { attributes: { stage: "ignored_confirmed", outcome: "current" } },
+  ]);
+  expect(JSON.stringify(reports)).not.toContain(COMPUTER.user_id);
+  expect(sentry).not.toHaveBeenCalled();
 });
 
 it("deleting a lane during a pending free preserves undo and counts each completion once", async () => {
