@@ -298,7 +298,12 @@ export type CloudBilling = {
   autoTopUpEnabled: boolean;
 };
 
+/** `at`: seconds. */
 export type CloudEvent = { type: string; at: number };
+
+/** Days that one read of a computer's events asks for: Agent 37 answers at most 90. */
+const EVENTS_WINDOW_DAYS = 90;
+const DAY_MS = 86_400_000;
 
 /** The provider's health readout of a computer's container (`GET .../logs`); null fields when it has none. */
 export type CloudInstanceHealth = {
@@ -579,15 +584,24 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
       return { instances };
     },
 
-    /** Oldest first. Read this before a delete: the history goes with the instance. */
-    async instanceEvents(id: string): Promise<CloudEvent[]> {
-      const body = await api("GET", instancePath(id, "events")) as Record<string, unknown> | null;
+    /** Oldest first, from the day of `since` on, else of the last 30 days. Read this before a delete: the history goes with the instance. */
+    async instanceEvents(id: string, since?: number): Promise<CloudEvent[]> {
+      const now = Date.now();
+      const day = (at: number) => new Date(at).toISOString().slice(0, 10);
+      const windows = since == null ? [""] : [];
+      for (let from = since == null ? now + 1 : Math.floor(since / DAY_MS) * DAY_MS; from <= now; from += EVENTS_WINDOW_DAYS * DAY_MS) {
+        windows.push(`?${new URLSearchParams({ from: day(from), to: day(Math.min(now, from + (EVENTS_WINDOW_DAYS - 1) * DAY_MS)) }).toString()}`);
+      }
       const out: CloudEvent[] = [];
-      for (const entry of Array.isArray(body?.events) ? body.events : []) {
-        const record = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
-        const type = str(record?.type);
-        const at = num(record?.at);
-        if (type && at != null) out.push({ type, at });
+      for (const window of windows) {
+        const body = await api("GET", `${instancePath(id, "events")}${window}`) as Record<string, unknown> | null;
+        if (!Array.isArray(body?.events)) throw new CloudProviderError("DAEX Cloud couldn't read when this computer started.", "bad_events", 502);
+        for (const entry of body.events) {
+          const record = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
+          const type = str(record?.type);
+          const at = num(record?.at);
+          if (type && at != null) out.push({ type, at });
+        }
       }
       return out;
     },

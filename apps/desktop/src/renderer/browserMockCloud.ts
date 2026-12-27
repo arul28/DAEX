@@ -106,6 +106,7 @@ import {
   type CloudAdsState,
   type CloudComputerPrice,
   type CloudFullPriceReason,
+  type CloudDeletedLane,
   type CloudLaneBackup,
   type CloudLaneBackupFacts,
   type CloudPricingState,
@@ -1166,6 +1167,18 @@ export function applyBrowserMockCloud(ade: any): void {
     mockBackup({ laneId: "lane-without-0", laneName: "onboarding-copy", branchRef: "ade/onboarding-copy", projectKey: "github.com/acme-labs/browser-preview", commits: 2, files: 3, savedAt: now - 3 * DAY }),
     mockBackup({ laneId: "lane-docs-search", laneName: "docs-search", branchRef: "ade/docs-search", projectKey: "github.com/acme/docs", commits: 4, files: 0, savedAt: now - 5 * DAY }),
   ] : [];
+  // Recently deleted: the work of a cloud lane the person deleted.
+  let deletedLanes: CloudDeletedLane[] = [{
+    laneId: "lane-deleted-0",
+    laneName: "billing-retry",
+    projectOrigin: "github.com/acme-labs/browser-preview",
+    branchRef: "ade/billing-retry",
+    deletedAt: now - 2 * DAY,
+    expiresAt: now + 28 * DAY,
+    commits: 1,
+    files: 4,
+    bytes: 18_400,
+  }];
   const statusListeners = new Set<() => void>();
   // `&mockCloudUnread=1`: the web app's computer list failed (`computersUnread`), the plan still read.
   const unread = param("mockCloudUnread") === "1";
@@ -1493,6 +1506,12 @@ export function applyBrowserMockCloud(ade: any): void {
     } : {}),
     laneLife: async ({ method, args }: { method: string; args?: unknown }) => {
       if (method === "lanesWithoutComputer") return without;
+      if (method === "deletedLanes") return deletedLanes;
+      if (method === "archiveLane") return { answer: "ok" };
+      if (method === "restoreDeletedLane" || method === "removeDeletedLane") {
+        deletedLanes = deletedLanes.filter((lane) => lane.laneId !== (args as { laneId: string }).laneId);
+        return { ok: true };
+      }
       if (method === "listJobs") return [];
       if (method === "workState") return { unpushed: false, checked: true };
       console.info(`[browser mock] cloud.laneLife ${method}`);

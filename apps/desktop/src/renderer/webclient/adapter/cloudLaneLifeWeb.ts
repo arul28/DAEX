@@ -18,6 +18,7 @@ import {
   type CloudLaneJobSnapshot,
   type CloudLaneJobStage,
   type CloudLaneJobStageId,
+  cloudWorkLanesOf,
   type CloudLaneWorkLane,
   type CloudLaneWorkState,
 } from "../../../shared/cloudLaneLife";
@@ -49,7 +50,7 @@ import {
   readPushWorkTally,
   shellJobId,
 } from "../../../../../account-directory/src/cloud/computerCommands";
-import type { CloudFreeRecord, CloudInstance } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_WORK_NOT_SAVED_CODE, type CloudFreeRecord, type CloudInstance } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import type { LocalState } from "./infra/localState";
 import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../shared/wokenMachine";
@@ -103,37 +104,9 @@ const isNotFound = (error: unknown) => error instanceof CloudApiError && error.s
 
 type PushWorkTally = { pushed: number; failed: number; skipped: number; lanes: CloudLaneWorkLane[] | null };
 
-const WORK_LANE_STATES = new Set<CloudLaneWorkLane["state"]>(["clean", "pushed", "failed", "unpushed"]);
-
-/** `readPushWorkTally`'s answer with each lane's `dirty` and `ahead`, which the delete's list names. */
 function workTallyOf(stdout: string): PushWorkTally | null {
   const tally = readPushWorkTally(stdout);
-  if (!tally) return null;
-  let raw: Record<string, { dirty?: unknown; ahead?: unknown }> = {};
-  try {
-    const parsed = JSON.parse(stdout.trim()) as { result?: { lanes?: unknown }; lanes?: unknown };
-    const lanes = (parsed.result ?? parsed).lanes;
-    if (Array.isArray(lanes)) {
-      raw = Object.fromEntries(lanes.flatMap((lane) => (lane && typeof lane === "object" && typeof (lane as { laneId?: unknown }).laneId === "string" ? [[(lane as { laneId: string }).laneId, lane]] : [])));
-    }
-  } catch {
-    // `readPushWorkTally` read it, so this can't fail; the counts stay zero if it does.
-  }
-  return {
-    pushed: tally.pushed,
-    failed: tally.failed,
-    skipped: tally.skipped,
-    lanes: tally.lanes?.map((lane) => ({
-      laneId: lane.laneId,
-      laneName: lane.laneName,
-      branchRef: lane.branchRef,
-      primary: lane.primary,
-      dirty: raw[lane.laneId]?.dirty === true,
-      ahead: Number(raw[lane.laneId]?.ahead) || 0,
-      state: WORK_LANE_STATES.has(lane.state as CloudLaneWorkLane["state"]) ? lane.state as CloudLaneWorkLane["state"] : "unpushed",
-      reason: lane.reason,
-    })) ?? null,
-  };
+  return tally ? { ...tally, lanes: tally.lanes && cloudWorkLanesOf(tally.lanes) } : null;
 }
 
 const leftLanes = (lanes: readonly CloudLaneWorkLane[] | null): CloudLaneWorkLane[] =>
@@ -188,6 +161,8 @@ async function wakeThroughTransition(api: CloudApiClient, instanceId: string): P
   }
 }
 
+const isWorkNotSaved = (error: unknown): boolean => error instanceof CloudApiError && error.code === CLOUD_WORK_NOT_SAVED_CODE;
+
 /** Deletes a computer and waits until the server says it is gone (a 404 or `deleted`). False when it isn't yet. */
 async function deleteComputerConfirmed(
   api: CloudApiClient,
@@ -195,11 +170,12 @@ async function deleteComputerConfirmed(
   keepLane = false,
   onlyIfRestedAt?: number,
   keepChats = false,
+  withoutCopy = false,
 ): Promise<boolean> {
   try {
     await api.deleteComputer(instanceId, keepLane
-      ? { keepLane: { branchRef: null } }
-      : { reason: "user", ...(keepChats ? { keepChats: true } : {}), ...(typeof onlyIfRestedAt === "number" ? { onlyIfRestedAt } : {}) });
+      ? { keepLane: { branchRef: null }, ...(withoutCopy ? { withoutCopy: true } : {}) }
+      : { reason: "user", ...(keepChats ? { keepChats: true } : {}), ...(typeof onlyIfRestedAt === "number" ? { onlyIfRestedAt } : {}), ...(withoutCopy ? { withoutCopy: true } : {}) });
   } catch (error) {
     // A computer already gone is what a delete wants.
     if (!isNotFound(error)) throw error;
@@ -325,13 +301,13 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
     },
 
     /** Deletes the computer, and so the lane on it; then its saved chats unless `keepChats`. */
-    deleteComputer: async (instanceId: string): Promise<CloudMachineActionResult> => {
+    deleteComputer: async (instanceId: string, withoutCopy = false): Promise<CloudMachineActionResult> => {
       const api = need();
       try {
-        if (!(await deleteComputerConfirmed(api, instanceId))) return { ok: false, blocker: null, message: DELETE_UNCONFIRMED };
+        if (!(await deleteComputerConfirmed(api, instanceId, false, undefined, false, withoutCopy))) return { ok: false, blocker: null, message: DELETE_UNCONFIRMED };
         return { ok: true, blocker: null, message: `Deleted on ${BRAND.CLOUD_NAME} and removed from ${BRAND.NAME}.` };
       } catch (error) {
-        return { ok: false, blocker: null, message: errorText(error) };
+        return { ok: false, blocker: null, message: errorText(error), ...(isWorkNotSaved(error) ? { notSaved: true } : {}) };
       }
     },
 
@@ -363,10 +339,13 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
       let gone: boolean;
       try {
         // A check read from the saved copy holds only while the computer still rests from that rest (the server refuses otherwise).
-        gone = await deleteComputerConfirmed(api, args.instanceId, keepLane, keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt, args.keepChats === true || args.onlyChats != null);
+        gone = await deleteComputerConfirmed(api, args.instanceId, keepLane, keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt, args.keepChats === true || args.onlyChats != null, args.withoutCopy === true);
       } catch (error) {
         // A Mac still saving its drive (`try_again`), or a computer used since the check: a wait, not a failure.
-        return refuse(errorText(error), state, error instanceof CloudApiError && DELETE_WAIT_CODES.has(error.code));
+        return {
+          ...refuse(errorText(error), state, error instanceof CloudApiError && DELETE_WAIT_CODES.has(error.code)),
+          ...(isWorkNotSaved(error) ? { notSaved: true } : {}),
+        };
       }
       if (!gone) return refuse(DELETE_UNCONFIRMED, state);
       // The chats go after the computer, so a turn that saves a last part can't bring one back.

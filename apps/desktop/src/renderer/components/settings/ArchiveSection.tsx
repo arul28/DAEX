@@ -21,7 +21,10 @@ import "./primitives/settingsModern.css";
 import "./machineSettings.css";
 import { groupByMachine } from "../../state/repositoryScope";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { useWithCloudCopy } from "../../state/cloudCopyRead";
 import { useEveryCopyRead } from "../../state/everyCopyRead";
+import { deleteArchivedCloudLanes, readArchivedCloudLanes, restoreArchivedCloudLanes } from "./cloudLaneLists";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
 import { MetaLine } from "./MetaLine";
 import { NoProjectCopyNotice } from "./ProjectComputersNotice";
@@ -167,7 +170,8 @@ function ArchiveRow({
   busy: boolean;
   onToggle: () => void;
   onRestore: () => void;
-  onFreeUp: () => void;
+  /** Null for a DAEX Cloud lane: DAEX frees its space by itself. */
+  onFreeUp: (() => void) | null;
   onDelete: () => void;
 }) {
   const { bytes: storageBytes } = useStorageBytes();
@@ -202,7 +206,7 @@ function ArchiveRow({
           <IconAction label="Restore" onClick={onRestore} disabled={busy}>
             <ArrowCounterClockwise size={14} />
           </IconAction>
-          {item.kind === "lane" && !freed ? (
+          {item.kind === "lane" && !freed && onFreeUp ? (
             <IconAction label="Free up space" onClick={onFreeUp} disabled={busy}>
               <Broom size={14} />
             </IconAction>
@@ -245,6 +249,7 @@ async function deleteInBatches(
   pin: OpenProjectBinding,
   force = false,
 ): Promise<ArchiveActionResult> {
+  if (isAdeCloudBinding(pin)) return await deleteArchivedCloudLanes(refs);
   const lanes = refs.filter((ref) => ref.kind === "lane");
   const batches = [refs.filter((ref) => ref.kind !== "lane")];
   for (let i = 0; i < lanes.length; i += LANES_PER_DELETE) batches.push(lanes.slice(i, i + LANES_PER_DELETE));
@@ -274,6 +279,8 @@ async function readArchive(pin: OpenProjectBinding, timed: <R>(call: Promise<R>)
   const result = await timed(window.ade.archive.list({}, pin));
   return { items: result.items, staleAfterDays: result.staleAfterDays ?? null };
 }
+
+const readCloudArchive = async (origin: string): Promise<MachineArchive> => ({ items: await readArchivedCloudLanes(origin), staleAfterDays: null });
 
 function rowKey(pin: OpenProjectBinding, ref: ArchiveItemRef): string {
   return `${pin.key}\n${refKey(ref)}`;
@@ -325,7 +332,9 @@ async function onEachMachine(
  * space and Delete go there, and a selection that spans machines is split.
  */
 export function ArchiveSection() {
-  const { machines, noCopy, reload } = useEveryCopyRead(readArchive, ARCHIVE_READ_TIMEOUT_MS);
+  const copies = useEveryCopyRead(readArchive, ARCHIVE_READ_TIMEOUT_MS);
+  const { machines, cloud, reload } = useWithCloudCopy(copies, readCloudArchive);
+  const noCopy = copies.noCopy && !cloud?.value?.items.length;
   const [filter, setFilter] = React.useState<KindFilter>("all");
   const [query, setQuery] = React.useState("");
   const [selected, setSelected] = React.useState<Set<string>>(() => new Set());
@@ -420,7 +429,7 @@ export function ArchiveSection() {
     if (targets.length === 0) return;
     setBusy(true);
     try {
-      report("Restored", await onEachMachine(targets, (pin, refs) => window.ade.archive.restore({ items: refs }, pin)));
+      report("Restored", await onEachMachine(targets, (pin, refs) => (isAdeCloudBinding(pin) ? restoreArchivedCloudLanes(refs) : window.ade.archive.restore({ items: refs }, pin))));
     } finally {
       setBusy(false);
       reloadRows(targets);
@@ -443,7 +452,7 @@ export function ArchiveSection() {
         laneId: item.laneId,
         ...(item.parentChatId ? { orchestrationParentSessionId: item.parentChatId, spawnKind: "subagent" as const } : {}),
       }));
-    if (!(await readBorrowersOnce(...targets.map((row) => row.pin)))) return;
+    if (!(await readBorrowersOnce(...targets.map((row) => row.pin).filter((pin) => !isAdeCloudBinding(pin))))) return;
     const runnerWarning = borrowedRunnersWarningForLanesAndChats(laneIds, chatIds, extraSessions);
     const baseMessage = hasLane
       ? "Gone for good — transcripts and lane folders too. Branches stay. Any subagents are deleted too."
@@ -518,7 +527,7 @@ export function ArchiveSection() {
         busy={busy}
         onToggle={() => toggle(row.key)}
         onRestore={() => void restore([row])}
-        onFreeUp={() => void reclaim.open(row.item.id, row.pin)}
+        onFreeUp={isAdeCloudBinding(row.pin) ? null : () => void reclaim.open(row.item.id, row.pin)}
         onDelete={() => void remove([row])}
       />
     ));

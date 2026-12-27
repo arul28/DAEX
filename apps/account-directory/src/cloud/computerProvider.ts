@@ -196,9 +196,9 @@ export function createComputerProvider(env: CloudEnv, fetcher: typeof fetch = fe
       if (await hasLive(false)) noLinux();
       return { instances: [] };
     },
-    async instanceEvents(id) {
+    async instanceEvents(id, since) {
       if (await macOf(id)) return [];
-      return L().instanceEvents(id);
+      return L().instanceEvents(id, since);
     },
     billing: () => L().billing(),
     hasTemplate: (name) => L().hasTemplate(name),
