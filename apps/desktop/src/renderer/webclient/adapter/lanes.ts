@@ -17,6 +17,7 @@ import type { AdapterInfra, AdeNamespace } from "./types";
 import { assertWebRuntimePinRoutable, isWebRuntimePinUnroutableError, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
+import { readDeleteLaneTarget } from "../../../shared/laneDeleteFollow";
 
 export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes"> {
   const { commands, events } = infra;
@@ -161,12 +162,16 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
       return result;
     },
     delete: async (args: unknown, pin?: RuntimePinArg) => {
-      guardPin("delete", pin);
-      const result = await call<Partial<DeleteLaneResult> | null>("lanes.delete", args, null, false);
       const record = asRecord(args);
+      if ("checkedLeadLaneId" in record && pin == null) {
+        throw new Error("lanes.delete with checkedLeadLaneId requires an explicit runtime binding.");
+      }
+      guardPin("delete", pin);
+      const { laneId } = readDeleteLaneTarget(record);
+      const result = await call<Partial<DeleteLaneResult> | null>("lanes.delete", record, null, false);
       emitLifecycle({
         type: "lane-deleted",
-        laneId: stringField(record, "checkedLaneId") || stringField(record, "laneId"),
+        laneId,
         laneName: stringField(record, "laneName") || stringField(record, "name") || "Lane",
       });
       return { leftoverWorktree: null, ...result };

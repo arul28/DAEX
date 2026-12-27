@@ -2,6 +2,7 @@ import { useRef } from "react";
 
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAppStore } from "../../state/appStore";
+import { useAccountProvidersInSettings } from "./useAccountProviders";
 import { useGitHubIssuePin, useProjectGitHubRepo } from "../issues/githubIssueStore";
 import type { WebProject } from "./settingsManifest";
 
@@ -15,8 +16,9 @@ export function useWebProject(active = true): WebProject & { repoReading: boolea
   const bound = useAppStore((state) => state.projectBinding != null);
   const { repo, checked } = useProjectGitHubRepo(ask);
   const canAsk = useGitHubIssuePin() != null;
-  const latest = useRef<WebProject>({ bound, githubRepo: false });
-  latest.current = { bound, githubRepo: bound && repo != null };
+  const accountProviders = useAccountProvidersInSettings();
+  const latest = useRef<WebProject>({ bound, githubRepo: false, accountProviders });
+  latest.current = { bound, githubRepo: bound && repo != null, accountProviders };
   const resolver = useRef(() => latest.current).current;
   return { ...latest.current, repoReading: ask && bound && canAsk && !checked, resolver };
 }

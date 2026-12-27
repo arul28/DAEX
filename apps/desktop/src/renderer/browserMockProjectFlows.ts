@@ -25,7 +25,8 @@
  *    approves the permission there.
  *  - `?mockOpenLink=<ade:// link>`: the app opens this link a few seconds after
  *    the load, as a link in a chat does.
- *  - `?mockWeb=1`: the app as DAEX Web lays it out.
+ *  - `?mockWeb=1`: the app as DAEX Web lays it out. With `&mockNoProjects=1`,
+ *    the account's own provider list answers (Settings › Providers).
  */
 import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
 import type { PublishProjectInput } from "../shared/types";
@@ -33,6 +34,7 @@ import {
   PROJECT_PUBLISH_METADATA_KEY,
   type PublishToGithubRequestCard,
 } from "../shared/publishToGithubRequest";
+import { CLOUD_REMOTE_SIGN_IN, type CloudAccountSignIns, type CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 
 const SLOW_COPY_MS = 60_000;
 
@@ -241,6 +243,22 @@ function mockPublishCard(deps: { sessions: any[]; emitChatEvent: (sessionId: str
   }, 3_000);
 }
 
+/** `window.ade.cloudLaunches` for a new account: every provider, and no key saved. */
+function mockCloudLaunches() {
+  const catalog: CloudModelCatalog = {
+    version: "preview",
+    providers: CLOUD_REMOTE_SIGN_IN.map((row) => ({ provider: row.provider, label: row.label, remoteSignIn: row.remoteSignIn, defaultModelId: null, models: [] })),
+  };
+  const key = (id: "cursor" | "openrouter" | "qwen", label: string, providers: string[], keyName: string): CloudAccountSignIns["signIns"][number] =>
+    ({ id, label, providers, method: "key", keyName, keyUrl: null, saved: false, savedAt: null });
+  const signIns: CloudAccountSignIns = {
+    signIns: [key("cursor", "Cursor", ["cursor"], "Cursor API key"), key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"), key("qwen", "Qwen Code", ["qwen"], "DashScope API key")],
+    claudePasses: 0,
+    unknown: false,
+  };
+  return { signIns: async () => signIns, saveSignIn: async () => signIns, removeSignIn: async () => signIns, models: async () => catalog };
+}
+
 export function applyBrowserMockProjectFlows(
   ade: any,
   deps: {
@@ -250,6 +268,7 @@ export function applyBrowserMockProjectFlows(
     emitChatEvent: (sessionId: string, event: Record<string, unknown>) => void;
   },
 ): void {
+  if (params.has("mockWeb") && params.has("mockNoProjects")) ade.cloudLaunches = mockCloudLaunches();
   if (params.has("mockNoProjects")) {
     ade.project.accountList = async () => ({ state: "ready", projects: [] });
     // The first prompt creates a project, and Work opens on that one.
@@ -261,7 +280,7 @@ export function applyBrowserMockProjectFlows(
     const readStats = ade.usage.getAdeStats;
     ade.usage.getAdeStats = async (args: any) => {
       const stats = await readStats(args);
-      return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0 } };
+      return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0, totalTokens: 0 } };
     };
   }
   if (params.get("mockAccountProjects") === "here") mockAccountProjectsHere(ade, deps.recents);
