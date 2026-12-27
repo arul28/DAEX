@@ -256,8 +256,8 @@ export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { SCENE_GUIDE } from "../../desktop/src/shared/sceneGuide";
-import { isAdeCloudSettingEntry, settingsEntryLabel } from "../../desktop/src/shared/settingsManifest";
-import { searchSettings } from "../../desktop/src/shared/settingsSearch";
+import { isAdeCloudSettingEntry, settingsEntryLabel, settingsLinkLabelPath, settingsTabLabel, type SettingEntry } from "../../desktop/src/shared/settingsManifest";
+import { findSettingsLinks, searchSettings } from "../../desktop/src/shared/settingsSearch";
 import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess";
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
@@ -677,6 +677,7 @@ import {
   jsonRpcErrorFromReply,
   type DescribeBrainConnectionLoss,
 } from "./lib/brainConnectionLoss";
+import { lostFirstMessageAction, newChatFlagsWithoutLane, newLaneStartFailure, printedMachineFlags, printedTargetFlags } from "./lib/newLaneStart";
 import { BRAIN_CONNECTION_LOST_CODE } from "../../desktop/src/shared/brainConnectionLoss";
 import {
   ADE_RPC_AUTH_PARAM,
@@ -1544,6 +1545,8 @@ export type CliPlan =
       steps: InvocationStep[];
       /** The answer names the chat or CLI session it made: the output adds its `ade link session` link. */
       printsSessionLink?: boolean;
+      /** This plan makes a lane, then a chat in it: the lane's name, and the chat's flags for a start that goes on in that lane. */
+      startsInNewLane?: { laneName: string; surface: "chat" | "cli"; promptIsNextStep: boolean; chatFlags: string };
       visualizer?: "lanes";
       summary?: "status" | "doctor" | "auth";
       formatter?: FormatterId;
@@ -11088,6 +11091,7 @@ function applyMergedProviderTitle(input: JsonObject): void {
 }
 
 function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan {
+  const chatFlags = newChatFlagsWithoutLane(args);
   const mode = readNewChatMode(args, defaultMode);
   const prompt = readNewChatPrompt(args);
   const lane = resolveNewChatLaneArgs(args, prompt);
@@ -11234,6 +11238,9 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
   }
 
   const steps: InvocationStep[] = [];
+  const startsInNewLane = lane.autoCreateLane
+    ? { startsInNewLane: { laneName: asString(lane.createLaneArgs?.name) ?? "", surface: defaultMode, promptIsNextStep: mode === "chat" && Boolean(prompt), chatFlags } }
+    : {};
   if (lane.autoCreateLane) {
     const create = { ...(lane.createLaneArgs ?? {}) };
     const start = laneStartFromFlags(isRecord(create._startFlags) ? create._startFlags as LaneStartFlags : null);
@@ -11264,6 +11271,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
       formatter: "pty-create",
       printsSessionLink: true,
       steps,
+      ...startsInNewLane,
       ...laneSetupTimeout,
     };
   }
@@ -11316,6 +11324,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
     label: "new chat",
     printsSessionLink: true,
     steps,
+    ...startsInNewLane,
     ...laneSetupTimeout,
   };
 }
@@ -25586,20 +25595,28 @@ type SettingsFindRow = {
 };
 
 /**
- * `ade settings find <words>`: where a setting (or an ADE page) is, as a link
- * the chat draws as a chip. Read from the manifest this binary ships with, so
+ * `ade settings find <words>`: where a setting, a whole settings page or an
+ * ADE page is, as a link the chat draws as a chip. Read from the manifest this binary ships with, so
  * it needs no brain and costs one short line per hit.
  */
 function findSettings(query: string): { query: string; results: SettingsFindRow[] } {
-  const rows: SettingsFindRow[] = searchSettings(query, { limit: 3, excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) }).map((entry) => {
+  const cardRow = (entry: SettingEntry): SettingsFindRow => {
     const access = settingAgentAccess(entry.id);
     return {
-      path: settingsEntryLabel(entry),
+      path: `${settingsEntryLabel(entry)}${entry.webOnly ? ` (only in ${BRAND.NAME} Web)` : ""}`,
       link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${entry.id}`,
       onlyUser: access.agent === "owner-only" ? access.explanation : null,
       names: SETTING_VALUES.filter((value) => value.entryId === entry.id).slice(0, 4).map((value) => value.id),
     };
-  });
+  };
+  const found = findSettingsLinks(query, { excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) });
+  const rows: SettingsFindRow[] = found.map((link) => (link.kind === "card"
+    ? cardRow(link.entry)
+    : { path: `${settingsLinkLabelPath(link).join(" › ")} (whole page)`, link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${link.tab}`, onlyUser: null }));
+  // Last, so DAEX Web's own cards never take a place from a setting every app has.
+  // One named like its page is that page.
+  const [webCard] = searchSettings(query, { limit: 1, everyWord: true, excluded: (entry) => entry.webOnly !== true });
+  if (webCard && webCard.label !== settingsTabLabel(webCard.tab)) rows.push(cardRow(webCard));
   const words = new Set(query.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean));
   for (const place of OPEN_PLACES) {
     if (rows.length >= 4) break;
@@ -52033,7 +52050,16 @@ async function sessionLinkOn(
   });
 }
 
-function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, machine: string | null, hostName: string): CliExecutionError {
+/** The request went out and no answer came back, so it may have run (`machineBridge.ts` words the other machine's cases). */
+function isLostAnswer(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return error instanceof RpcRequestTimeoutError
+    || message.includes(BRAIN_CONNECTION_LOST_CODE)
+    || /may (?:still|or may not) have run/i.test(message)
+    || /^Failed to parse .* endpoint response/.test(message);
+}
+
+function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, target: GlobalOptions, hostName: string): CliExecutionError {
   const details = isRecord(error) && isRecord(error.details) ? error.details : {};
   const source = isRecord(details.error) ? details.error : details;
   const code = source.code ?? source.status ?? details.code ?? (isRecord(error) ? error.code : null);
@@ -52052,10 +52078,18 @@ function firstTurnFailure(error: unknown, sessionId: string, provider: string | 
     : /(?:^| )32601\b|rpc method not found|method not found.*chat\.messagesession|unsupported (?:chat |rpc )method|(?:incompatible|unsupported) (?:runtime )?protocol|protocol version mismatch/.test(reason)
       ? `Update and restart ${BRAND.NAME} on ${hostName}`
     : `Check the reported error on ${hostName}`;
-  const target = machine ? ` --machine '${machine.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'` : "";
+  const daex = `daex${printedTargetFlags(target)}`;
+  const on = printedMachineFlags(target);
+  const sendPrompt = `\`${daex} chat message ${sessionId} --kind auto${on} --text "<prompt>"\``;
+  if (isLostAnswer(error)) {
+    return new CliExecutionError(`${BRAND.NAME} created chat ${sessionId}, but the answer about its first message got lost.`, {
+      cause, sessionId, hostName,
+      nextAction: lostFirstMessageAction(`${daex} chat read ${sessionId}${on}`, sendPrompt),
+    });
+  }
   return new CliExecutionError(
     `${BRAND.NAME} created chat ${sessionId}, but the connected brain could not start its first turn.`,
-    { cause, sessionId, hostName, nextAction: `${advice}, then retry with \`daex chat message ${sessionId} --kind auto${target} --text "<prompt>"\`.` },
+    { cause, sessionId, hostName, nextAction: `${advice}, then retry with ${sendPrompt}.` },
   );
 }
 
@@ -52210,9 +52244,21 @@ async function executePlan(
           }
           const createdSessionId = madeChatId;
           if (createdSessionId && step.key === "result") {
-            const machine = options.machine?.trim() || null;
-            const host = connection.targetMachineName ?? machine ?? os.hostname();
-            throw firstTurnFailure(error, createdSessionId, createdProvider, machine, host);
+            const host = connection.targetMachineName ?? (options.machine?.trim() || os.hostname());
+            throw firstTurnFailure(error, createdSessionId, createdProvider, options, host);
+          }
+          const halfMade = plan.startsInNewLane
+            ? newLaneStartFailure({
+                ...plan.startsInNewLane,
+                targetFlags: printedTargetFlags(options),
+                laneId: laneIdFromCreateLaneValue(values.lane),
+                machineFlags: printedMachineFlags(options),
+                answerLost: isLostAnswer(error),
+              })
+            : null;
+          if (halfMade) {
+            const { message, ...details } = halfMade;
+            throw new CliExecutionError(message, { cause: error instanceof Error ? error.message : String(error), ...details });
           }
           if (plan.proofFiling) {
             const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;

@@ -2406,7 +2406,7 @@ export function cloudCanRunOf(answer: unknown): string[] {
 /** The line under a machine or device list that names what DAEX Cloud adds to it. */
 export function cloudCanRunNote(canRun: unknown): string[] {
   if (!Array.isArray(canRun) || !canRun.length) return [];
-  return [`None of these fits? ${ADE_CLOUD_NAME} can run: ${canRun.join(", ")}. Agents: read the daex-cloud skill, then ask the person before you start one.`];
+  return [`Only if none of these fits, or the person named it: ${ADE_CLOUD_NAME} can run ${canRun.join(", ")}. Agents: read the daex-cloud skill. ${BRAND.NAME}'s card asks the person.`];
 }
 
 type CloudComputerKeysCheck =
@@ -3443,7 +3443,7 @@ export async function otherMachinesForRefusalHint(
   const noun = NEEDED_SYSTEM_NOUN[first];
   const cloud = refusal.cloudIphone
     ? `The ${ADE_CLOUD_NAME} iPhone runs from any machine: add --machine cloud (or \`${BRAND.CLI} devices use ios@cloud\`).`
-    : `${ADE_CLOUD_NAME} may run it: read the daex-cloud skill, then ask the person before you start one.`;
+    : `None fits: ${ADE_CLOUD_NAME} may run it. Read the daex-cloud skill; ${BRAND.NAME}'s card asks the person.`;
   if (!machines) {
     return `Another of your machines may run this: \`${BRAND.CLI} machines list --text\`, then add --machine "<name>". ${cloud}`;
   }

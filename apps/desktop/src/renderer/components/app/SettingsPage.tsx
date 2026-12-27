@@ -14,6 +14,8 @@ import { SettingsHeaderSlotContext } from "../settings/primitives/SettingsHeader
 import { SettingsSidebar, TAB_TONES } from "../settings/SettingsSidebar";
 import { SettingsSky } from "../settings/art/SettingsSky";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
+import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
+import { chatSettingsMachineId } from "../chat/chatDeeplinks";
 import {
   SETTINGS_ENTRIES,
   availableSettingsTabs,
@@ -25,6 +27,8 @@ import {
   clearStandaloneSettingsResolver,
   type SettingsTabId,
   DEFAULT_SETTINGS_TAB,
+  SETTINGS_LINK_PARAM,
+  SETTINGS_PROJECT_PARAM,
   isAccountOnlyTab,
   isMachineSelectableSettingsTab,
   isMachineSettingsTab,
@@ -49,6 +53,8 @@ import {
   settingsTabPickerKind,
 } from "../settings/settingsTabContent";
 import { isIntegrationId } from "../settings/integrations/integrationBrand";
+import { useSettingsLinkNotice, type SettingsLinkMachine } from "../settings/useSettingsLinkNotice";
+import { useSettingsPageMenu } from "../settings/useSettingsPageMenu";
 import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../lib/settingsAnchorLanding";
 
 /**
@@ -183,6 +189,14 @@ export function SettingsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [machineBound, standalone, cloudEnabled],
   );
+  const linkMachineId = searchParams.has(SETTINGS_LINK_PARAM) ? searchParams.get(PROVIDER_COMPUTER_PARAM) ?? machineParam : null;
+  let linkMachine: SettingsLinkMachine = "here";
+  if (linkMachineId && linkMachineId !== THIS_MACHINE_ID && linkMachineId !== ADE_CLOUD_PLACE_ID && !isAdeCloudComputer({ targetId: linkMachineId })) {
+    if (!machinesEnabled) linkMachine = !machineBound || linkMachineId === chatSettingsMachineId({ pin: null }) ? "here" : "other";
+    else if (!machines.some((machine) => machine.machineId === linkMachineId)) linkMachine = machinesSettled ? "gone" : "reading";
+  }
+  useSettingsLinkNotice(active, tabs, linkMachine);
+  const pageMenu = useSettingsPageMenu();
   // Explicit, so reordering the sidebar cannot move where Settings opens.
   const defaultTab = tabs.some((tab) => tab.id === DEFAULT_SETTINGS_TAB)
     ? DEFAULT_SETTINGS_TAB
@@ -269,19 +283,14 @@ export function SettingsPage({
   }, [active, resolvedTab, section]);
 
   // Rewrite a legacy ?tab= to its canonical id, so the URL a user copies out
-  // of the address bar is the one we would have generated.
+  // of the address bar is the one we would have generated. A page this window
+  // can't show yet (DAEX Cloud before the sign-in is read) keeps its own id, so
+  // it opens when it can.
   useEffect(() => {
     if (!active) return;
-    if (!tabParam || !resolvedTab || tabParam === resolvedTab) return;
+    if (!tabParam || !requestedTab || tabParam === requestedTab) return;
     const nextParams = new URLSearchParams(searchParams);
-    nextParams.set("tab", resolvedTab);
-    // A legacy tab that was one integration's page (`?tab=github`,
-    // `?tab=mcp`) opens that page, unless the link already names one.
-    const legacyIntegration = tabParam.trim().toLowerCase().replace(/^mcp-servers$/, "mcp");
-    if (resolvedTab === "integrations" && !location.hash && !nextParams.has("integration")
-      && (legacyIntegration === "mcp" || isIntegrationId(legacyIntegration))) {
-      nextParams.set("integration", legacyIntegration);
-    }
+    nextParams.set("tab", requestedTab);
     // A legacy tab that was one card's page (`?tab=archive`) lands on that
     // card on its new page, unless the link already names a card.
     const legacyAnchor = location.hash ? null : legacyTabAnchor(tabParam);
@@ -292,7 +301,7 @@ export function SettingsPage({
       { pathname: location.pathname, search: `?${nextParams.toString()}`, hash: legacyAnchor ? `#${legacyAnchor}` : location.hash },
       { replace: true },
     );
-  }, [active, location.hash, location.pathname, navigate, resolvedTab, searchParams, tabParam]);
+  }, [active, location.hash, location.pathname, navigate, requestedTab, searchParams, tabParam]);
 
   // A card on a computer's own page, linked without a computer (`#keep-awake`): this one.
   useEffect(() => {
@@ -354,6 +363,9 @@ export function SettingsPage({
     // So does one integration's page; a setting on one opens it by its hash.
     nextParams.delete("integration");
     nextParams.delete("mcpServer");
+    // What a link asked for ends with the link.
+    nextParams.delete(SETTINGS_LINK_PARAM);
+    nextParams.delete(SETTINGS_PROJECT_PARAM);
     // The machine travels with Machines pages only. Account and Project pages
     // have no machine, and a stale one in the URL would mislead the next link.
     // Appearance describes this computer's own screen, so it never carries one.
@@ -468,8 +480,8 @@ export function SettingsPage({
       : oneMachine ? "only" : machineNamed ? "computer" : "everywhere";
   // The machines are still being read: the page waits for the one it names,
   // and for the first list, so "one computer" is never a guess.
-  const machinePending = section === "agents" && machinesEnabled && !adeCloudPlace
-    && ((oneMachine && !machinesListed)
+  const machinePending = machinesEnabled && !adeCloudPlace && isMachineSelectableSettingsTab(section)
+    && ((section === "agents" && oneMachine && !machinesListed)
       || (!machinesSettled && pageMachineParam != null && pageMachineParam !== ADE_CLOUD_PLACE_ID && !machineNamed));
 
   // An older link to one computer's page of a provider (`?machine=Y&provider=X`,
@@ -613,6 +625,7 @@ export function SettingsPage({
       {/* scrollPaddingTop: a setting that search opens stops below the heading of its group, not against the top bar. */}
       <div ref={contentRef} style={{ position: "relative", isolation: "isolate", flex: 1, overflow: "auto", scrollPaddingTop: 88, background: COLORS.pageBg, padding: 24 }}>
         <SettingsSky tone={TAB_TONES[section]} />
+        {pageMenu.menu}
         {/* The remote banner contrasts a remote machine against this desktop.
             A browser has no "this one", and every section already states its
             own scope, so web gets the per-section lines instead. */}
@@ -671,7 +684,11 @@ export function SettingsPage({
                   <ArrowLeft size={18} weight="bold" />
                 </button>
               ) : null}
-              <h1 className={section === "general" ? "sr-only" : "ade-settings-page-title"}>
+              <h1
+                className={section === "general" ? "sr-only" : "ade-settings-page-title"}
+                // A page with no sidebar row of its own has the row's menu here.
+                onContextMenu={activeTab.parent ? (event) => pageMenu.open(event, activeTab) : undefined}
+              >
                 {machineDetailOpen && pageMachine
                   ? <span data-ph-mask="">{machinesValue.machineNames.get(pageMachine.machineId) ?? pageMachine.machineName}</span>
                   : providersPlace === "computer" && pageMachine

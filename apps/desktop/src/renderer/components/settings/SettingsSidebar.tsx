@@ -41,6 +41,7 @@ import {
   type SettingsTabId,
 } from "./settingsManifest";
 import { SettingsRowIcon, type SettingsTone } from "./primitives/SettingsRows";
+import { useSettingsPageMenu } from "./useSettingsPageMenu";
 import { AccountAvatar } from "../account/AccountAvatar";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { accountSessionShortLabel, accountSessionState, useAccountStatus } from "../../lib/account";
@@ -171,6 +172,8 @@ export function SettingsSidebar({
     entry.onMachinePage ? THIS_MACHINE_ID : entry.tab === "agents" || entry.tab === "machines" ? null : undefined,
   );
 
+  const pageMenu = useSettingsPageMenu();
+
   // A page that opens from another one lights its parent's row.
   const activeRow = tabs.find((tab) => tab.id === activeTab)?.parent ?? activeTab;
   const rows = tabs.filter((tab) => !tab.parent);
@@ -239,7 +242,7 @@ export function SettingsSidebar({
             <div key={group.id} className="ade-settings-nav-group" role="group" aria-label={group.label ?? undefined}>
               {group.label ? <h2>{group.label}</h2> : null}
               {groupRows.map((tab) => {
-                if (tab.id === "general") return <AccountRow key={tab.id} selected={activeRow === tab.id} label={tab.label} onOpen={() => onOpen(tab.id)} />;
+                if (tab.id === "general") return <AccountRow key={tab.id} selected={activeRow === tab.id} label={tab.label} onOpen={() => onOpen(tab.id)} onContextMenu={(event) => pageMenu.open(event, tab)} />;
                 const Icon = TAB_ICONS[tab.id];
                 const selected = tab.id === activeRow;
                 return (
@@ -252,6 +255,7 @@ export function SettingsSidebar({
                     className="ade-settings-nav-row"
                     // Providers and Your computers open on every computer.
                     onClick={() => onOpen(tab.id, undefined, isMachineSettingsTab(tab.id) ? null : undefined)}
+                    onContextMenu={(event) => pageMenu.open(event, tab)}
                   >
                     <SettingsRowIcon icon={<Icon size={14} weight="bold" />} tone={TAB_TONES[tab.id]} />
                     <span>{tab.label}</span>
@@ -262,12 +266,18 @@ export function SettingsSidebar({
           );
         })}
       </nav>
+      {pageMenu.menu}
     </div>
   );
 }
 
 /** The top page's row: the person, by picture and name. */
-function AccountRow({ selected, label, onOpen }: { selected: boolean; label: string; onOpen: () => void }) {
+function AccountRow({ selected, label, onOpen, onContextMenu }: {
+  selected: boolean;
+  label: string;
+  onOpen: () => void;
+  onContextMenu: (event: React.MouseEvent) => void;
+}) {
   const { status } = useAccountStatus();
   const github = useGithubAccountApp();
   const streamerMode = useStreamerMode();
@@ -282,6 +292,7 @@ function AccountRow({ selected, label, onOpen }: { selected: boolean; label: str
       aria-current={selected ? "page" : undefined}
       className="ade-settings-nav-row ade-settings-nav-me"
       onClick={onOpen}
+      onContextMenu={onContextMenu}
     >
       <AccountAvatar status={status} githubLogin={github.status?.githubLogin ?? null} githubConnected={github.connected} size={28} />
       <span className="ade-settings-nav-me-text">
