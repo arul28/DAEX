@@ -2454,6 +2454,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case leadDeleteNew = "lead-delete-new"
   case leadDeleteMany = "lead-delete-many"
   case leadDeleteOff = "lead-delete-off"
+  case leadDeleteAsleep = "lead-delete-asleep"
+  case leadDeleteChatsOnly = "lead-delete-chats-only"
   /// The fallback chain of an ordinary chat.
   case chatFallbackChain = "chat-fallback-chain"
   /// The cards for a free model that can't answer: no ads, no GitHub, the day used up.
@@ -3159,7 +3161,7 @@ struct ADEPreviewScreenHost: View {
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     case .leadPromotion: WorkLeadPromotionPreview()
     case .leadAtRest: NavigationStack { workLeadAtRestPreview() }
-    case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteNew, .leadDeleteMany, .leadDeleteOff:
+    case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteNew, .leadDeleteMany, .leadDeleteOff, .leadDeleteAsleep, .leadDeleteChatsOnly:
       ADEColor.pageBackground.ignoresSafeArea()
         .sheet(isPresented: .constant(true)) { WorkLeadDeleteSheet(model: WorkListPreviewData.leadDeleteModel(screen)) }
     case .chatFallbackChain:
@@ -4294,7 +4296,7 @@ enum WorkListPreviewData {
     func add(
       _ name: String, kind: WorkLeadDeleteRow.Kind = .lane, own: Bool = false, branch: String? = nil,
       color: String? = nil, icon: LaneIcon? = nil, computer: String = "Mac Studio", off: Bool = false,
-      dirty: Bool = false, commits: Int = 0, ignored: [String] = [], unpushed: Bool = false, _ chats: [String]
+      dirty: Bool = false, commits: Int = 0, ignored: [String] = [], unpushed: Bool = false, resting: Bool = false, asleep: Bool = false, _ chats: [String]
     ) {
       let lane = Self.lane(id: "wl-del-\(name)", name: name, type: kind == .chats ? "primary" : "worktree", branch: branch ?? name, color: nil)
       var sessions = chats.enumerated().map { index, text -> TerminalSessionSummary in
@@ -4315,7 +4317,7 @@ enum WorkListPreviewData {
         cloud: kind == .cloud
           ? CloudLaneDeleteTarget(instanceId: "wl-del-cloud", accountMachineKey: nil, laneId: lane.id, laneName: name, unpushed: unpushed)
           : nil,
-        off: off, color: color, icon: icon,
+        resting: resting || asleep, asleep: asleep, off: off, color: color, icon: icon,
         machine: kind == .cloud ? .init(facts: "Linux, standard computer, Medium") : nil,
         crew: sessions.filter { $0.orchestrationParentSessionId == leadId }
       ))
@@ -4338,7 +4340,8 @@ enum WorkListPreviewData {
       ])
       add("checkout-fix", color: "#ec4899", icon: .bolt, ["New checkout page|running", "Why does the button jump?|other"])
     } else {
-      add("checkout-fix", kind: .cloud, color: "#ec4899", icon: .bolt, ["New checkout page|running"])
+      let asleep = [.leadDeleteOff, .leadDeleteAsleep, .leadDeleteChatsOnly].contains(screen)
+      add("checkout-fix", kind: .cloud, color: "#ec4899", icon: .bolt, asleep: asleep, [asleep ? "New checkout page" : "New checkout page|running"])
     }
     if screen == .leadDeleteMany {
       for (index, name) in ["product-search", "gift-cards", "refund-page", "load-time", "order-emails", "guest-login", "price-labels"].enumerated() {
@@ -4347,6 +4350,11 @@ enum WorkListPreviewData {
           "Build the \(title)\(index % 2 == 0 ? "|running" : "")", "Review the \(title)", "Update the docs|settled",
         ] + (index < 2 ? ["Check the texts|archived"] : []))
       }
+    }
+    if screen == .leadDeleteAsleep {
+      add("android-push", kind: .cloud, color: "#06b6d4", unpushed: true, asleep: true, ["Send the order updates", "Read the old code|settled"])
+      add("gift-cards", kind: .cloud, color: "#f59e0b", resting: true, ["Build the gift cards"])
+      add("load-time", kind: .cloud, color: "#22c55e", asleep: true, ["Measure the first page"])
     }
     if screen == .leadDeleteOff {
       add("gift-cards", color: "#06b6d4", computer: "MacBook Pro", off: true, ["Build the gift cards", "Review the gift cards|settled"])
@@ -4373,6 +4381,16 @@ enum WorkListPreviewData {
       )
     case .leadDeleteOff:
       return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed, partial: ["checkout-fix"])
+    case .leadDeleteAsleep:
+      return WorkLeadDeleteModel(
+        previewPlan: plan, rows: rows, work: work, listed: listed,
+        partial: ["checkout-fix", "android-push", "gift-cards", "load-time"], ticks: ["load-time": false]
+      )
+    case .leadDeleteChatsOnly:
+      return WorkLeadDeleteModel(
+        previewPlan: plan, rows: rows, work: work, listed: listed, partial: ["checkout-fix", "Main checkout"],
+        ticks: Dictionary(uniqueKeysWithValues: rows.filter { $0.kind != .chats }.map { ($0.id, false) })
+      )
     case .leadDeleteNew:
       return WorkLeadDeleteModel(
         previewPlan: plan, rows: rows, work: work, listed: listed, newChats: ["wl-del-tax-rules-0"],

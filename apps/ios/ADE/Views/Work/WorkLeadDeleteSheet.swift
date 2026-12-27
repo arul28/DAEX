@@ -546,8 +546,8 @@ struct WorkLeadDeleteSheet: View {
   private var footnotes: some View {
     let takesCloud = model.lanesGoing.contains { $0.kind == .cloud }
     VStack(alignment: .leading, spacing: 8) {
-      if let more = model.moreChatsLine {
-        Text(more)
+      if let unchecked = model.uncheckedChatsLine {
+        Text(unchecked)
           .font(.footnote)
           .foregroundStyle(ADEColor.warningText)
       }

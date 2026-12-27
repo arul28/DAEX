@@ -34,8 +34,10 @@ struct WorkLeadDeleteRow: Identifiable {
   /// The project on the lane's own computer. Every call for the lane names it.
   let target: Target?
   let cloud: CloudLaneDeleteTarget?
-  /// Its DAEX Cloud computer sleeps or is gone.
+  /// Its DAEX Cloud computer is not connected here, or is gone.
   var resting = false
+  /// The account says that this computer sleeps.
+  var asleep = false
   /// That computer is gone: these saved copies are the last ones.
   var gone = false
   /// Another computer that is not connected now.
@@ -78,7 +80,7 @@ enum WorkLeadWorkCheck: Equatable {
   case failed
   case lane(LaneDeleteRisk)
   /// `unpushed` nil: its computer never said.
-  case cloud(unpushed: Bool?, restedAt: Double?)
+  case cloud(unpushed: Bool?, restedAt: Double?, asleep: Bool = false)
 }
 
 /// The check of each lane. Only its newest one counts: the answer or the time
@@ -362,6 +364,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     } else if isNew(row) {
       facts.append(Fact(text: "New lane"))
     }
+    if row.machine != nil, let missing = missingChatsFact(row) { facts.append(missing) }
     if hasDepth(row) {
       let work = workFact(row)
       if let work { facts.append(work) } else if row.isMerged { facts.append(Fact(text: "Merged")) }
@@ -383,9 +386,9 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   private func workFact(_ row: WorkLeadDeleteRow) -> Fact? {
     switch work[row.id] {
-    case .failed, .cloud(unpushed: nil, _): return Fact(text: "Couldn’t check for unsaved work", warns: true)
+    case .failed, .cloud(unpushed: nil, _, _): return Fact(text: "Couldn’t check for unsaved work", warns: true)
     case .lane(let risk): return risk.workFact.map { Fact(text: $0, warns: true) }
-    case .cloud(let unpushed, _): return unpushed == true ? Fact(text: "Work not on GitHub", warns: true) : nil
+    case .cloud(let unpushed, _, _): return unpushed == true ? Fact(text: "Work not on GitHub", warns: true) : nil
     case .checking, nil: return nil
     }
   }
@@ -428,14 +431,36 @@ final class WorkLeadDeleteModel: ObservableObject {
     )
   }
 
-  /// The computers that did not say which chats they have, in one line.
-  var moreChatsLine: String? {
+  /// The list of a selected lane can miss chats. Only a computer that sleeps
+  /// takes them with its lane: an awake one is asked again before its lane goes.
+  private func missingChatsFact(_ row: WorkLeadDeleteRow) -> Fact? {
+    guard mayMissChats(row) else { return nil }
+    if row.kind == .cloud, isAsleep(row) {
+      return Fact(text: "\(row.name) is asleep. Deleting it also deletes any chats missing from this list.", warns: true)
+    }
+    return isChecking ? nil : Fact(text: "Couldn’t check for other chats", warns: true)
+  }
+
+  private func mayMissChats(_ row: WorkLeadDeleteRow) -> Bool {
+    partial.contains(row.id) && goes(row) && states[row.id] != .done && states[row.id] != .deleting
+  }
+
+  /// The account's list or its last answer says so. A computer that is only
+  /// not connected here does not count.
+  private func isAsleep(_ row: WorkLeadDeleteRow) -> Bool {
+    guard row.resting else { return false }
+    if case .cloud(_, _, asleep: true) = checks.computer(row.id) { return true }
+    return row.asleep
+  }
+
+  /// The person's own computers that did not say which chats they have, in one line.
+  var uncheckedChatsLine: String? {
     guard !isChecking else { return nil }
-    let open = rows.filter { partial.contains($0.id) && goes($0) && states[$0.id] != .done }
+    let open = rows.filter { $0.machine == nil && mayMissChats($0) }
     let named = Set(rows.compactMap { $0.target?.projectId })
     let others = asked.filter { unread.contains($0.target.projectId) && !named.contains($0.target.projectId) }
-    let places = unique(open.map { $0.machine == nil ? "on \($0.computer)" : "in \($0.name)" } + others.map { "on \($0.computer)" })
-    return places.isEmpty ? nil : "There can be more chats \(places.formatted(.list(type: .and)))."
+    let computers = unique(open.map(\.computer) + others.map(\.computer))
+    return computers.isEmpty ? nil : "Couldn’t check for other chats on \(computers.formatted(.list(type: .and)))."
   }
 
   private func checkName(_ row: WorkLeadDeleteRow) -> String {
@@ -550,7 +575,7 @@ final class WorkLeadDeleteModel: ObservableObject {
   var cloudLanesWithoutCopy: [WorkLeadDeleteRow] {
     lanesGoing.filter { row in
       guard row.kind == .cloud else { return false }
-      if case .cloud(unpushed: false, _) = work[row.id] { return false }
+      if case .cloud(unpushed: false, _, _) = work[row.id] { return false }
       return true
     }
   }
@@ -1022,7 +1047,7 @@ final class WorkLeadDeleteModel: ObservableObject {
   private func deleteCloudLane(_ row: WorkLeadDeleteRow) async throws {
     guard let target = row.cloud else { throw syncPlaceChangedError }
     var restedAt: Double?
-    if case .cloud(_, let stamp) = confirmedChecks.computer(row.id) { restedAt = stamp }
+    if case .cloud(_, let stamp, _) = confirmedChecks.computer(row.id) { restedAt = stamp }
     let why = try await sync.deleteLeadCloudLane(target, onlyIfRestedAt: restedAt) { try await self.recheck(row) }
     guard let why else { return }
     checkWork(row)
@@ -1253,6 +1278,7 @@ extension SyncService {
         target: project?.target,
         cloud: cloud,
         resting: resting,
+        asleep: cloud.map { cloud in cloudServerInstances.contains { $0.id == cloud.instanceId && $0.isResting } } ?? false,
         gone: gone,
         off: off,
         mustGo: gone && plan.leadComputerGone && place.isSame(as: plan.place),
@@ -1440,7 +1466,7 @@ extension SyncService {
     if let cloud = row.cloud {
       guard let client = await cloudServerClient() else { throw syncPlaceChangedError }
       var restedAt: Double?
-      if case .cloud(_, let stamp) = work {
+      if case .cloud(_, let stamp, _) = work {
         restedAt = stamp
       } else if row.resting {
         // Nobody saw which rest this is.
@@ -1519,7 +1545,7 @@ extension SyncService {
   func leadWorkCheck(of row: WorkLeadDeleteRow, goneIsNil: Bool) async -> WorkLeadWorkCheck? {
     if let cloud = row.cloud {
       guard let client = await cloudServerClient(), let instance = try? await client.instance(cloud.instanceId) else { return .failed }
-      return .cloud(unpushed: instance.laneWork?.unpushed, restedAt: instance.savedRestStamp)
+      return .cloud(unpushed: instance.laneWork?.unpushed, restedAt: instance.savedRestStamp, asleep: instance.isResting)
     }
     guard let target = row.target,
           canInvokeRemoteAction("lanes.getDeleteRisk", targetProjectId: target.projectId)

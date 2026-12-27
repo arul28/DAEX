@@ -993,8 +993,10 @@ drift).
   nothing. The one tick of a group changes only its lanes that can still go,
   never a chat on the main checkout; its remote branch choice changes only the
   ticked lanes whose computer found that branch. A computer that sleeps is not
-  woken for the list: the sheet shows the known chats and says that there can be
-  more.
+  woken for the list: the sheet shows the known chats. When the account says that
+  a selected lane's computer sleeps, the lane says that its delete also takes any
+  chats missing from the list. A computer that only gave no answer gets "Couldn’t
+  check for other chats".
 - `hubChatBoardState` is the Swift copy of the brain's `rosterBoardColumn`.
 
 ### Work session list rows
