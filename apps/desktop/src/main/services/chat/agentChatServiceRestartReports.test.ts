@@ -14,6 +14,8 @@ import {
   tmpRoot,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
+import { createDefaultLeadConfig } from "../../../shared/lead";
+import { setExternalParentRouter, type ExternalParentWake } from "./externalChats";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -32,13 +34,23 @@ describe("a restart that cuts off a managed subagent", () => {
     const self = { pid, startedAt: `2026-07-10T08:00:0${pid}.000Z` };
     return { ...self, isProcessIdentityLive: (other: number) => other === pid, listLiveProcessIdentities: () => [self] };
   };
+  const realImmediate = setImmediate;
+  /** The clock is a stand-in and the files are not: let real reads and writes end before time goes on. */
+  const filesIdle = async () => {
+    do await new Promise<void>((resolve) => realImmediate(resolve));
+    while (process.getActiveResourcesInfo().some((resource) => resource.startsWith("FSReq")));
+  };
   const settle = async (ms = 100) => {
-    for (let left = ms; left > 0; left -= 1_000) await vi.advanceTimersByTimeAsync(Math.min(left, 1_000));
+    for (let left = ms; left > 0; left -= 1_000) {
+      await vi.advanceTimersByTimeAsync(Math.min(left, 1_000));
+      await filesIdle();
+    }
     await flushAllQueuedTranscriptWrites();
+    await filesIdle();
     await vi.advanceTimersByTimeAsync(1);
   };
 
-  async function cutOff(options: { spawnKind?: "subagent" | "peer"; children?: number } = {}) {
+  async function cutOff(options: { spawnKind?: "subagent" | "peer"; children?: number; lead?: boolean } = {}) {
     vi.useFakeTimers();
     vi.setSystemTime(SCHEDULE_TEST_START);
     installRealTranscriptParser();
@@ -71,10 +83,15 @@ describe("a restart that cuts off a managed subagent", () => {
     const store = createScheduledWorkDb();
     const host = { paused: false, continues: true, laneGone: false };
     let pid = 0;
-    const brain = () => {
+    const brain = (startupPasses = false) => {
       pid += 1;
       const events: AgentChatEventEnvelope[] = [];
       const { projectConfigService: base, laneService } = createService() as any;
+      // The startup passes arm themselves only outside a test run.
+      if (startupPasses) {
+        vi.stubEnv("VITEST", "");
+        vi.stubEnv("NODE_ENV", "development");
+      }
       const { service } = createService({
         db: store.db,
         processRegistry: processRegistry(pid),
@@ -97,6 +114,7 @@ describe("a restart that cuts off a managed subagent", () => {
         },
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
       });
+      vi.unstubAllEnvs();
       return { service, events };
     };
 
@@ -106,17 +124,20 @@ describe("a restart that cuts off a managed subagent", () => {
     for (let index = 0; index < (options.children ?? 1); index += 1) {
       const child = await before.service.createSession({
         laneId: "lane-1", provider: "claude", model: "sonnet", title: `Child ${index}`,
-        orchestrationParentSessionId: parent.id, spawnKind: options.spawnKind ?? "subagent",
+        // Past the 25 a chat may run at once: children of earlier waves, linked in `stop`.
+        ...(index < 25 ? { orchestrationParentSessionId: parent.id, spawnKind: options.spawnKind ?? "subagent" } : {}),
       });
       children.push(child.id);
       void before.service.sendMessage({
         sessionId: child.id,
         text: "Do the job.",
-        metadata: { spawnDispatch: { parentSessionId: parent.id, dispatchedAt: new Date().toISOString() } },
+        ...(index < 25 ? { metadata: { spawnDispatch: { parentSessionId: parent.id, dispatchedAt: new Date().toISOString() } } } : {}),
       });
       await settle();
     }
     const childId = children[0]!;
+    // Made a Lead after its children: a Lead takes at most 25 running ones.
+    if (options.lead) await before.service.setSessionLead({ sessionId: parent.id, lead: createDefaultLeadConfig({ seed: parent.id }) } as any);
 
     /** The brain goes away; its rows read as a restart leaves them. */
     const stop = async (stopped: { service: ReturnType<typeof createService>["service"] }) => {
@@ -126,10 +147,14 @@ describe("a restart that cuts off a managed subagent", () => {
         row.status = children.includes(row.id) ? "detached" : "completed";
         row.endedAt = new Date().toISOString();
       }
+      if (stopped !== before) return;
+      for (const id of children.slice(25)) {
+        writePersistedChatState(id, { ...readPersistedChatState(id), orchestrationParentSessionId: parent.id, spawnKind: "subagent", openTurn: true });
+      }
     };
-    /** A new brain that loads the children, as its startup pass does. */
-    const start = async (load = true) => {
-      const next = brain();
+    /** A new brain. `load` opens the children; `startupPasses` leaves them to the brain itself. */
+    const start = async (load = true, startupPasses = false) => {
+      const next = brain(startupPasses);
       ends.push(() => next.service.forceDisposeAll());
       if (load) for (const id of children) await next.service.getChatTranscript({ sessionId: id });
       await vi.advanceTimersByTimeAsync(1);
@@ -351,5 +376,140 @@ describe("a restart that cuts off a managed subagent", () => {
     }
     expect(heard.length).toBeGreaterThan(1);
     expect(heard.at(-1)).toEqual(["0:stopped"]);
+  });
+
+  describe("the startup report pass", () => {
+    const childTurns = (run: Awaited<ReturnType<typeof cutOff>>, events: AgentChatEventEnvelope[]) => events.filter(({ sessionId, event }) =>
+      run.children.includes(sessionId) && event.type === "status" && event.turnStatus === "started").length;
+    const HOUR = 3_600_000;
+
+    it.each([
+      ["continuing is off", 40, (host: { continues: boolean }) => { host.continues = false; }, 0],
+      ["the cut-off is too old to continue", 30, () => undefined, 7 * HOUR],
+    ])("tells a Lead of every child in one wake and starts none when %s", async (_name, count, setUp, away) => {
+      const run = await cutOff({ children: count, lead: true });
+      setUp(run.host);
+      await run.stop(run.before);
+      vi.setSystemTime(Date.now() + away);
+      run.provider.turn = "finish";
+      const first = await run.start(false, true);
+      await settle(240_000);
+      expect(run.reports(first.events).sort()).toEqual(run.children.map((_, index) => `${index}:stopped`).sort());
+      expect(run.wakes(first.events)).toBe(1);
+      expect(childTurns(run, first.events)).toBe(0);
+      expect(run.children.some((id) => run.continueRow(id))).toBe(false);
+
+      // The next restart has nothing left to say.
+      await run.stop(first);
+      const second = await run.start(false, true);
+      await settle(240_000);
+      expect(run.reports(second.events)).toEqual([]);
+      expect(run.wakes(second.events)).toBe(0);
+    });
+
+    it("tells a Lead of its paused children in one wake", async () => {
+      const run = await cutOff({ children: 30, lead: true });
+      run.host.paused = true;
+      await run.stop(run.before);
+      run.provider.turn = "finish";
+      const { events } = await run.start(false, true);
+      await settle(300_000);
+      expect(run.reports(events).sort()).toEqual(run.children.map((_, index) => `${index}:stopped`).sort());
+      expect(childTurns(run, events)).toBe(0);
+      // The startup sweep recovers 25, and the other 5 two minutes later.
+      expect(run.wakes(events)).toBe(2);
+    });
+
+    it.each(["continuing is off", "work is paused"])("does not wake a stopped Lead, and tells it after its next turn, when %s", async (why) => {
+      const run = await cutOff({ children: 3, lead: true });
+      if (why === "work is paused") run.host.paused = true;
+      else run.host.continues = false;
+      void run.before.service.sendMessage({ sessionId: run.parentId, text: "Lead them." });
+      await settle();
+      await run.before.service.interrupt({ sessionId: run.parentId });
+      await settle();
+      await run.stop(run.before);
+      run.provider.turn = "finish";
+      const { service, events } = await run.start(false, true);
+      await settle(240_000);
+      expect(run.reports(events)).toEqual([]);
+      expect(run.wakes(events)).toBe(0);
+
+      await service.sendMessage({ sessionId: run.parentId, text: "Go on." });
+      await settle(120_000);
+      expect(run.reports(events).sort()).toEqual(["0:stopped", "1:stopped", "2:stopped"]);
+      // The person's turn, and one wake for all three.
+      expect(run.wakes(events)).toBe(2);
+      expect(childTurns(run, events)).toBe(0);
+    });
+
+    it("leaves alone what is not a live Lead's cut-off child", async () => {
+      const run = await cutOff({ children: 4, lead: true });
+      run.host.continues = false;
+      const [old, asks, taken] = run.children as [string, string, string];
+      run.before.service.setSpawnKind({ sessionId: taken, spawnKind: "peer" });
+      await run.stop(run.before);
+      // Cut off by a version that kept no mark, and one that waits on the person.
+      const { openTurn: _openTurn, ...unmarked } = readPersistedChatState(old);
+      writePersistedChatState(old, unmarked);
+      writePersistedChatState(asks, { ...readPersistedChatState(asks), awaitingInput: true });
+      const { events } = await run.start(false, true);
+      await settle(240_000);
+      expect(run.reports(events)).toEqual(["3:stopped"]);
+      expect(events.some(({ sessionId }) => [old, asks, taken].includes(sessionId))).toBe(false);
+    });
+
+    it.each(["archived", "no longer a Lead"])("tells nobody when the Lead is %s", async (gone) => {
+      const run = await cutOff({ children: 2, lead: true });
+      run.host.continues = false;
+      if (gone === "archived") await run.before.service.archiveSession({ sessionId: run.parentId });
+      else await run.before.service.setSessionLead({ sessionId: run.parentId, lead: null } as any);
+      await run.stop(run.before);
+      const { events } = await run.start(false, true);
+      await settle(240_000);
+      expect(events).toEqual([]);
+    });
+
+    it("keeps queued reports through another restart: one wake, each child once", async () => {
+      const run = await cutOff({ children: 6, lead: true });
+      run.host.continues = false;
+      await run.stop(run.before);
+      run.provider.turn = "finish";
+      // The brain's durable outbox: saved first, delivered at once and after each restart until it lands.
+      const outbox = new Map<string, string>();
+      let service: Awaited<ReturnType<typeof run.start>>["service"];
+      const deliver = async (key: string) => {
+        const result = await service.deliverExternalChildCompletion(JSON.parse(outbox.get(key)!) as ExternalParentWake);
+        if (result === "delivered") outbox.delete(key);
+      };
+      ends.push(setExternalParentRouter({
+        route: () => false,
+        queueLocal: (wake) => {
+          const key = `${wake.childSessionId}:${wake.spawnCompletion.childTurnId}`;
+          if (!outbox.has(key)) {
+            outbox.set(key, JSON.stringify(wake));
+            void deliver(key);
+          }
+          return true;
+        },
+      }));
+      const first = await run.start(false, true);
+      service = first.service;
+      // Reported and queued, but the Lead's one wake is still being gathered.
+      await settle(8_000);
+      expect(outbox.size).toBe(6);
+      expect(run.wakes(first.events)).toBe(0);
+      await run.stop(first);
+
+      const second = await run.start(false, true);
+      service = second.service;
+      for (const key of [...outbox.keys()]) await deliver(key);
+      await settle(240_000);
+      for (const key of [...outbox.keys()]) await deliver(key);
+      expect(outbox.size).toBe(0);
+      expect([...run.reports(first.events), ...run.reports(second.events)].sort()).toEqual(run.children.map((_, index) => `${index}:stopped`));
+      expect(run.wakes(second.events)).toBe(1);
+      expect(childTurns(run, second.events)).toBe(0);
+    });
   });
 });

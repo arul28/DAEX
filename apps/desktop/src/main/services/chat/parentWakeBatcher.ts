@@ -13,6 +13,8 @@ export const LEAD_WAKE_BATCH_HOLD_MS = 12_000;
  * saying so, or a runtime still busy at that moment.
  */
 export const PARENT_BUSY_RECHECK_MS = 1_000;
+/** The longest a batch waits for more of a wave (`gatherMsFor`), however many keep coming. */
+const PARENT_WAKE_GATHER_MAX_MS = 60_000;
 
 type PendingEntry = {
   childSessionId: string;
@@ -28,6 +30,8 @@ type PendingBatch = {
   startedAt: number;
   /** When the batch may go without the siblings still running. */
   dueAt: number;
+  /** The batch stays open until then for more of the same wave. */
+  gatherUntil: number;
   /** The person stopped the parent's turn: nothing here restarts it until a turn ends or a new result lands. */
   stopped: boolean;
 };
@@ -62,6 +66,8 @@ export function createParentWakeBatcher(deps: {
   holdMs?: number;
   /** Optional per-parent/completion burst debounce override (0 flushes immediately). */
   holdMsForParent?: (parentSessionId: string, spawnCompletion: AgentChatSpawnCompletion) => number;
+  /** How long an idle parent's batch stays open after this result, for results that come in a wave. */
+  gatherMsFor?: (parentSessionId: string, spawnCompletion: AgentChatSpawnCompletion) => number;
 }) {
   const holdMs = deps.holdMs ?? PARENT_WAKE_BATCH_HOLD_MS;
   const pending = new Map<string, PendingBatch>();
@@ -119,7 +125,7 @@ export function createParentWakeBatcher(deps: {
     if (batch.stopped) return;
     const busy = deps.isParentBusy(parentSessionId);
     const held = (busy || delivering.has(parentSessionId)) && deps.holdsWhileBusy?.(parentSessionId) === true;
-    const waitMs = held ? PARENT_BUSY_RECHECK_MS : busy ? 0 : batch.dueAt - Date.now();
+    const waitMs = held ? PARENT_BUSY_RECHECK_MS : busy ? 0 : Math.max(batch.dueAt, batch.gatherUntil) - Date.now();
     if (waitMs <= 0) {
       void flush(parentSessionId);
       return;
@@ -155,7 +161,7 @@ export function createParentWakeBatcher(deps: {
       return new Promise<boolean>((resolve, reject) => {
         const now = Date.now();
         const batch: PendingBatch = existing
-          ?? { entries: [], timer: null, startedAt: now, dueAt: Number.POSITIVE_INFINITY, stopped: false };
+          ?? { entries: [], timer: null, startedAt: now, dueAt: Number.POSITIVE_INFINITY, gatherUntil: 0, stopped: false };
         batch.entries.push({ childSessionId, wakeText, spawnCompletion, resolve, reject });
         batch.stopped = false;
         pending.set(parentSessionId, batch);
@@ -165,6 +171,8 @@ export function createParentWakeBatcher(deps: {
           ? deps.holdMsForParent?.(parentSessionId, spawnCompletion) ?? holdMs
           : 0;
         batch.dueAt = Math.min(batch.dueAt, now + entryHoldMs);
+        const gatherMs = deps.gatherMsFor?.(parentSessionId, spawnCompletion) ?? 0;
+        if (gatherMs > 0) batch.gatherUntil = Math.min(now + gatherMs, batch.startedAt + PARENT_WAKE_GATHER_MAX_MS);
         pump(parentSessionId);
         if (pending.get(parentSessionId) === batch) options?.onHeld?.();
       });

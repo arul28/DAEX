@@ -626,6 +626,8 @@ export type AgentChatSpawnCompletion = {
   /** Child turn whose completion produced this delivery. Enables durable dedupe. */
   childTurnId?: string;
   status: "completed" | "failed" | "stopped";
+  /** A restart cut the turn off. Such stops come in a wave, so a Lead gets them as one wake. */
+  restartCut?: true;
   summary?: string;
   /**
    * Closed failure kind when `status === "failed"` (e.g. `"usage_limit"`,

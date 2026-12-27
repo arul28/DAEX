@@ -1479,6 +1479,12 @@ decides for every restart kind.
   turn starts, which reports instead. A continue that is paused, cancelled,
   refused or never armed sends it (`reportRestartContinueEnded`). A Stop of
   the child also cancels its waiting continue.
+- **Startup report pass** (`restartStoppedReportPass.ts`): tells a live Lead of
+  the cut-off children nothing continues (continuing off, too old, past the
+  sweep's bounds). It arms nothing. Selection is by saved state (`openTurn`),
+  not age, so chats cut off by an older version stay as they are. A stopped
+  Lead is told after its next completed turn. Reports marked `restartCut`
+  gather into one wake per wave.
 - **Updates:** `armUpdateResume` continues each chat at work; the desktop
   retries unarmed chats at 15 s, 60 s, 3 min, 10 min.
 - **Tracked agent CLIs** (`cliReopenAfterRestart.ts`): a planned stop saves open
