@@ -1056,11 +1056,8 @@ type CollapseTranscriptContext = {
    */
   workLogRowIndexByCollapseKey: Map<string, number>;
   /**
-   * Text rows that a later fragment of the same message joined across a tool
-   * (or other) row because the row stopped inside open code or a provider item (see
-   * `continuedTextRowIndex`), keyed by row key, with the row count at that
-   * join. Once the code closed, the rest of the message keeps joining the row
-   * only while no row was added after it; a new tool row ends that.
+   * Text row key → newest visible row crossed by a continuation. Keep joining
+   * later fragments only until another visible row arrives.
    */
   continuedTextRowWatermarks: Map<string, string>;
   /**
@@ -2196,7 +2193,6 @@ function isNonBlockingInterveningRow(row: ChatTranscriptRenderEnvelope): boolean
     || type === "subagent_result_card"
     || type === "background_job_line"
     || type === "scheduled_work_update"
-    || (type === "context_usage" && !rowDrawsVisibleItem(row))
     || type === "approval_request"
     || type === "system_notice"
     || type === "team_start"
@@ -2212,15 +2208,6 @@ function isNonBlockingInterveningRow(row: ChatTranscriptRenderEnvelope): boolean
 function isMidSentenceContinuation(previousText: string, nextText: string): boolean {
   return (/[\p{L}\p{N},] ?$/u.test(previousText) && /^ ?\p{Ll}/u.test(nextText))
     || (/\*\*[\p{L}\p{N}_]+$/u.test(previousText) && /^[\p{L}\p{N}_]*\*\*/u.test(nextText));
-}
-
-/** Key of the newest blocking (non-async) row at or before the end of `rows`, for continuation watermarks. */
-function lastBlockingRowKey(rows: readonly ChatTranscriptRenderEnvelope[]): string {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const row = rows[i]!;
-    if (!isNonBlockingInterveningRow(row)) return row.key;
-  }
-  return "";
 }
 
 function stitchContinuedText(
@@ -2354,7 +2341,8 @@ function continuedTextRowIndex(
     ) {
       return index;
     }
-    return context?.continuedTextRowWatermarks.get(row.key) === lastBlockingRowKey(rows) ? index : -1;
+    const watermark = context?.continuedTextRowWatermarks.get(row.key);
+    return watermark && watermark === rows.findLast(rowDrawsVisibleItem)?.key ? index : -1;
   }
   return -1;
 }
@@ -4321,10 +4309,8 @@ export function appendCollapsedChatTranscriptEvent(
       const target = rows[continuedIndex]!;
       if (target.event.type === "text") {
         const interveningRows = rows.slice(continuedIndex + 1);
-        // A hidden usage sample alone must not let later text jump over a new approval.
-        if (interveningRows.some(rowDrawsVisibleItem)) {
-          context?.continuedTextRowWatermarks.set(target.key, lastBlockingRowKey(rows));
-        }
+        const lastVisible = interveningRows.findLast(rowDrawsVisibleItem);
+        if (lastVisible) context?.continuedTextRowWatermarks.set(target.key, lastVisible.key);
         rows[continuedIndex] = {
           ...target,
           event: {

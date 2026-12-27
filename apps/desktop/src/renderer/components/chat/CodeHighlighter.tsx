@@ -20,14 +20,8 @@ import { CODE_BLOCK_ACTION_BUTTON_CLASS, CODE_BLOCK_ACTION_BUTTON_STYLE } from "
 /* ── LRU cache for highlighted HTML ── */
 
 const highlightCache = new LRUCache<string, string>(300);
-type CodeHighlight = { code: string; language: string; themeKey: string; html: string | null };
-// Closing a fence remounts the block. Keep just the latest streamed prefix
-// for that handoff so partial versions never fill the settled cache.
-let lastStreamingHighlight: CodeHighlight | null = null;
-registerChatCacheCompactor(() => {
-  highlightCache.trimTo(32);
-  lastStreamingHighlight = null;
-});
+export type CodeHighlight = { code: string; language: string; themeKey: string; html: string | null };
+registerChatCacheCompactor(() => highlightCache.trimTo(32));
 
 /**
  * The colours a block is highlighted with. Stock dark keeps Shiki's
@@ -407,18 +401,20 @@ function HighlightedCodeInner({
   language,
   codeTheme,
   streaming = false,
+  streamingHighlightRef,
 }: {
   code: string;
   language: string;
   codeTheme: CodeTheme;
   streaming?: boolean;
+  streamingHighlightRef?: React.MutableRefObject<CodeHighlight | null>;
 }) {
   // A cache hit renders highlighted on the first frame: a remounted row (a
   // virtualized row scrolling back in, a reopened chat) must not flash plain
   // code and then re-highlight at a different height.
   const [state, setState] = useState<CodeHighlight>(() => {
     const html = readCachedHighlight(code, language, codeTheme.key);
-    const prefix = lastStreamingHighlight;
+    const prefix = streamingHighlightRef?.current;
     if (html === undefined && !streaming && prefix && prefix.language === language
       && prefix.themeKey === codeTheme.key && code.slice(0, prefix.code.length) === prefix.code) return prefix;
     return { code, language, themeKey: codeTheme.key, html: html ?? null };
@@ -498,7 +494,10 @@ function HighlightedCodeInner({
       void highlightCode(reqCode, reqLang, reqTheme, { skipCacheWrite }).then((result) => {
         if (!mountedRef.current || requestSeqRef.current !== seq) return;
         const next = { code: reqCode, language: reqLang, themeKey: reqTheme.key, html: result || null };
-        if (skipCacheWrite && result) lastStreamingHighlight = next;
+        if (streamingHighlightRef && result) {
+          if (skipCacheWrite) streamingHighlightRef.current = next;
+          else if (streamingHighlightRef.current === stateRef.current) streamingHighlightRef.current = null;
+        }
         setState((previous) => (
           previous.code === reqCode
           && previous.language === reqLang
@@ -551,7 +550,7 @@ function HighlightedCodeInner({
         runHighlight(nextTarget, latest.language, latest.codeTheme, latest.streaming);
       }, Math.max(16, STREAM_HIGHLIGHT_THROTTLE_MS - elapsed));
     }
-  }, [cachedHtml, code, language, codeTheme, streaming]);
+  }, [cachedHtml, code, language, codeTheme, streaming, streamingHighlightRef]);
 
   if (!displayHtml) {
     return <PlainCodeFallback code={code} />;
@@ -588,6 +587,7 @@ export const HighlightedCode = React.memo(function HighlightedCode({
   language,
   runnable = false,
   streaming = false,
+  streamingHighlightRef,
 }: {
   code: string;
   language: string;
@@ -604,6 +604,7 @@ export const HighlightedCode = React.memo(function HighlightedCode({
    * intermediate prefixes never evict settled blocks across other chats.
    */
   streaming?: boolean;
+  streamingHighlightRef?: React.MutableRefObject<CodeHighlight | null>;
 }) {
   const copyButtonPosition = useAppStore((s) => s.codeBlockCopyButtonPosition);
   const resolvedTheme = useActiveResolvedTheme();
@@ -649,7 +650,7 @@ export const HighlightedCode = React.memo(function HighlightedCode({
         ) : (
           <CodeErrorBoundary fallback={<PlainCodeFallback code={trimmedCode} />}>
             <Suspense fallback={<PlainCodeFallback code={trimmedCode} />}>
-              <HighlightedCodeInner code={trimmedCode} language={language} codeTheme={codeTheme} streaming={streaming} />
+              <HighlightedCodeInner code={trimmedCode} language={language} codeTheme={codeTheme} streaming={streaming} streamingHighlightRef={streamingHighlightRef} />
             </Suspense>
           </CodeErrorBoundary>
         )}

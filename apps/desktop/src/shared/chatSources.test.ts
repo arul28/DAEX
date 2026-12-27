@@ -503,10 +503,13 @@ describe("deriveChatSources", () => {
       envelope(sample, 2),
       envelope({ ...reply, text: "Script** passed." }, 3),
       envelope(sample, 4),
-      envelope({ ...reply, text: "\n\nPlease approve" }, 5),
-      envelope({ type: "approval_request", turnId: "build", itemId: "apr", kind: "command", description: "Run deploy" }, 6),
-      envelope({ ...reply, text: "All done." }, 7),
-      envelope({ type: "done", turnId: "build", status: "completed" }, 8),
+      envelope({ ...reply, text: "\n\nPlease ap" }, 5),
+      envelope({ type: "system_notice", turnId: "build", noticeKind: "info", message: "Background work complete" }, 6),
+      envelope({ ...reply, text: "prove" }, 7),
+      envelope(sample, 8),
+      envelope({ type: "approval_request", turnId: "build", itemId: "apr", kind: "command", description: "Run deploy" }, 9),
+      envelope({ ...reply, text: "All done." }, 10),
+      envelope({ type: "done", turnId: "build", status: "completed" }, 11),
     ]);
     expect(buildRows.flatMap(({ event }) => event.type === "text" ? [event.text] : []))
       .toEqual(["**TypeScript** passed.\n\nPlease approve", "All done."]);
