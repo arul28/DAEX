@@ -20,6 +20,7 @@ import { runtimeActionFingerprint } from "../../shared/sentry/grouping";
 import { IPC } from "../../shared/ipc";
 import { forwardLogToSentry } from "../../shared/sentry/logBridge";
 import { runInCapturedIpcCall } from "./ipcCallScope";
+import { failureReason } from "./desktopFailure";
 import { readBrainFrames } from "../../shared/runtimeActionReplyError";
 import { IpcHandlerTimeoutError, ipcTimerFiredWhilePaused } from "./ipcHandlerTimeout";
 
@@ -295,6 +296,14 @@ function joinStall(now: number): { id: string; first: boolean; calls: number } {
 /** The channels that carry every brain action; `labelFor` names the action. */
 const RUNTIME_ACTION_CHANNELS: ReadonlySet<string> = new Set([IPC.localRuntimeCallAction, IPC.remoteRuntimeCallAction]);
 
+// One IPC channel carries all of these. Preserve the existing issue grouping,
+// and never promote a free-form method from the renderer to a tag.
+const LANE_METHODS = new Set([
+  "workState", "deleteLane", "freeLane", "lanesWithoutComputer", "forgetLaneWithoutComputer",
+  "archiveLane", "deletedLanes", "restoreDeletedLane", "removeDeletedLane", "changeTier",
+  "listJobs", "retryJob", "promoteJobNow", "cancelJob", "dismissJob",
+]);
+
 /**
  * `labelFor` names a call more precisely than its channel when it can (the
  * brain's action channels carry every action); it returns the channel
@@ -363,9 +372,11 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
           const runtimeAction = RUNTIME_ACTION_CHANNELS.has(channel);
           const rpcCode = (error as { rpcCode?: unknown } | null)?.rpcCode;
           const brainFrames = runtimeAction ? readBrainFrames(error) : null;
+          const method = channel === IPC.cloudLaneLifeCall ? (args[0] as { method?: unknown } | null)?.method : null;
           captureError(error, {
             tags: {
               "ipc.channel": channel,
+              ...(typeof method === "string" && LANE_METHODS.has(method) ? { operation: method, reason: failureReason(error) } : {}),
               ...(runtimeAction ? { "runtime.action": label } : {}),
               ...(code ? { "error.code": code } : {}),
               ...(typeof rpcCode === "number" ? { "rpc.code": String(rpcCode) } : {}),

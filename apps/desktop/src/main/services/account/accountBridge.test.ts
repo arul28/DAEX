@@ -1,4 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as sentry from "../../../shared/sentry/capture";
+import { runInCapturedIpcCall } from "../../sentry/ipcCallScope";
+import { createAccountSettingsSyncService } from "./accountSettingsSync";
+import { createAccountVaultBridge } from "./accountVaultBridge";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createAccountBridge,
@@ -657,6 +662,34 @@ describe("accountBridge.status auto-repair", () => {
 
     expect(bridge.status()).toMatchObject({ sessionState: "unreadable" });
   });
+});
+
+it("reports only delegated account failures once without exposing arguments or changing local fallback", async () => {
+  const active = vi.spyOn(sentry, "isSentryActive").mockReturnValue(true);
+  const capture = vi.spyOn(sentry, "captureProblem").mockImplementation(() => {});
+  const callActionForRoot = vi.fn().mockRejectedValue(new Error("private-message"));
+  const routing = { getPool: () => ({ callActionForRoot }), getRootPath: () => "private-project" };
+  const settings = createAccountSettingsSyncService(routing);
+  const vault = createAccountVaultBridge(routing);
+  const write = () => settings.set("private-scope", "private-key", "private-value");
+  try {
+    await write(); // Background project action is the host's responsibility.
+    callActionForRoot.mockResolvedValueOnce({ result: false });
+    await runInCapturedIpcCall(write);
+    callActionForRoot.mockRejectedValueOnce(new AdeExpectedError("private-refusal", "user"));
+    await runInCapturedIpcCall(write);
+    expect(capture).not.toHaveBeenCalled();
+    expect(await runInCapturedIpcCall(write)).toMatchObject({ ok: false, unavailable: true });
+    await runInCapturedIpcCall(write);
+    await runInCapturedIpcCall(() => vault.list("private-scope"));
+    expect(capture.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
+      ["desktop", "account_settings", "set"], ["desktop", "account_vault", "list"],
+    ]);
+    expect(JSON.stringify(capture.mock.calls)).not.toContain("private-");
+  } finally {
+    active.mockRestore();
+    capture.mockRestore();
+  }
 });
 
 describe("accountBridge.publishAccountProject", () => {

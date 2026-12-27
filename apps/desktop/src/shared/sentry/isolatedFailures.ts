@@ -52,6 +52,18 @@ export const ISOLATED_FAILURES = {
     ownership: ["fix_failed"],
   },
   desktop_failure: {
+    auto_save: ["checkout", "index", "status", "stage", "inspect", "write_tree", "commit", "local_ref", "snapshot"],
+    auto_save_sync: ["list_remote", "invalid_ref", "fetch", "compare", "join", "record", "history", "push"],
+    project_move: ["activity", "journal", "prepare", "copy", "git", "data", "verify", "switch", "unknown",
+      "reopen_original", "reopen_destination", "recover", "recover_record", "recover_cleanup"],
+    account_settings: ["list", "deletedKeys", "get", "set", "remove", "sync"],
+    account_vault: ["list", "get", "set", "remove", "sync", "pendingKeys", "setWhere"],
+    scene_save: ["attach_proof", "store_still", "file_still"],
+    cloud_machine: ["sleep", "wake", "resize", "backup", "delete", "update", "sign-in", "remove_account_row"],
+    cloud_work: ["check", "push", "push_all"],
+    cloud_lane: ["start_free", "delete_chats", "delete_ended_chats", "read_instance", "read_backups", "check_live"],
+    cloud_account: ["chat_cancel", "call"],
+    project_publish: ["outcome_unknown", "unexpected"],
     service_install: ["fallback_restore_failed"],
     browser_login: ["persist_failed", "invalid_response"],
     device_login: ["persist_failed", "invalid_response"],
@@ -71,6 +83,15 @@ export const ISOLATED_FAILURES = {
     saved_chats_sync: ["apply_failed"],
   },
 } as const;
+
+export const ACCOUNT_CALL_OPERATIONS: readonly string[] = [
+  "account", "upstreamHome", "upstreamIssue", "upstreamJoin", "upstreamGithub", "upstreamGithubConnect",
+  "upstreamGithubSignIn", "upstreamGithubDisconnect", "upstreamStart", "signIns", "automations", "automationRuns",
+  "cto", "botCopy", "botShelf", "limits", "saveLimits", "accountSecrets", "accountLanes", "modelFavorites",
+  "spendTotals", "changeModelFavorites", "savedSession", "gitSummary", "mentionSnapshot", "linearQuery",
+  "jiraSearch", "jiraIssue", "macView", "botLaunchStart", "botLaunchStatus", "activeLaunches", "cancelLaunch",
+  "scoutTexts", "setUpScoutTexts", "turnOffScoutTexts",
+];
 
 const areas = {
   brain_failure: "brain", child_failure: "brain", update_failure: "update",
@@ -133,6 +154,23 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
   if (key === "desktop_failure" && stage === "service_install") {
     keep("install_step", ["predecessor_exit", "replacement_pid", "replacement_responsive", "launchd_register",
       "entrypoint_too_old", "timeout", "command_error", "command_failed"]);
+  }
+  if (key === "desktop_failure" && [
+    "auto_save", "auto_save_sync", "project_move", "account_settings", "account_vault", "scene_save",
+    "cloud_machine", "cloud_work", "cloud_lane", "cloud_account", "project_publish",
+  ].includes(stage)) {
+    keep("reason", ["EACCES", "EPERM", "EIO", "ENOENT", "EROFS", "ENOSPC", "EMFILE", "ENOMEM", "sqlite",
+      "defect", "bad_response", "http_500", "http_501", "server_error", "exit", "invalid_tally", "unexpected"]);
+    keep("outcome", ["failed", "saved_local", "unavailable", "not_filed", "account_row_left", "chats_left",
+      "unknown", "moved", "interrupted", "blocked"]);
+    if (stage === "auto_save" || stage === "auto_save_sync") {
+      keep("trigger", ["turn_end", "turn_error", "periodic_10m"]);
+      keep("retry", ["initial", "after_wait"]);
+    }
+    if (stage === "account_settings" || stage === "account_vault") keep("route", ["project", "machine"]);
+    if (stage === "cloud_account") {
+      keep("operation", ACCOUNT_CALL_OPERATIONS);
+    }
   }
   const { event_id, timestamp, release, dist, environment, platform } = event;
   // Main admits forwarded renderer events again, including the separate fatal budget.

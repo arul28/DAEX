@@ -1902,7 +1902,7 @@ import {
 } from "../../../shared/adeCliGuidance";
 import { resolveCodeHostKindForCwd } from "../ai/tools/systemPrompt";
 import { getPathEnvValue } from "../ai/cliExecutableResolver";
-import { createDaexAutoSaveService } from "../git/daexAutoSaveService";
+import { createDaexAutoSaveService, reportTerminalAutoSave } from "../git/daexAutoSaveService";
 import { hostname } from "node:os";
 import {
   adePromptAgentSkillRoots,
@@ -18097,9 +18097,11 @@ export function createAgentChatService(args: {
       if (retriedForDrive(result.status !== "saved" && result.status !== "noop")) {
         logger.warn("agent_chat.auto_save_failed", { laneId, reason, failure: "drive_not_answering" });
       } else if (result.status === "failed") {
+        reportTerminalAutoSave(reason, result);
         logger.warn("agent_chat.auto_save_failed", { laneId, reason, failure: result.reason });
         autoSaveNote(laneId, result.error, "local");
       } else if (result.status === "saved_local") {
+        reportTerminalAutoSave(reason, result);
         autoSaveNote(laneId, result.error, "local");
       } else if (result.status === "saved" || result.status === "noop") {
         lastAutoSaveNotes.delete(laneId + ":local");
@@ -18109,6 +18111,7 @@ export function createAgentChatService(args: {
     }).catch((error) => {
       logger.warn("agent_chat.auto_save_failed", { laneId, reason });
       if (retriedForDrive(true, error)) return;
+      reportTerminalAutoSave(reason, null, error);
       autoSaveNote(laneId, "DAEX could not finish the automatic save. Check this lane's Git status.", "local");
     });
   };

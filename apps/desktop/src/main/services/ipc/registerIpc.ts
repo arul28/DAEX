@@ -248,6 +248,7 @@ import type { ProductAnalyticsService } from "../analytics/productAnalyticsServi
 import { createAccountSignInAnalytics } from "../analytics/accountSignInAnalytics";
 import { NO_NOTE_FEEDBACK_MESSAGE, sendSentryUserFeedback } from "../../sentry/userFeedback";
 import { IpcHandlerTimeoutError } from "../../sentry/ipcHandlerTimeout";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { armDeadline } from "../../../shared/deadlineTimer";
 import { noteRendererMemory } from "../../rendererMemoryLedger";
 import {
@@ -11463,6 +11464,7 @@ export function registerIpc({
         }
       } catch (error) {
         logSceneFailure("scene.attach_proof_failed", error);
+        reportDesktopFailure("scene_save", "attach_proof", error, { outcome: "unknown" });
         return false;
       }
     },
@@ -11580,10 +11582,12 @@ export function registerIpc({
           }
         } catch (error) {
           logSceneNote("scene.still_not_filed", { path: artifactPath, error: String(error) });
+          reportDesktopFailure("scene_save", "file_still", error, { outcome: "unknown" });
         }
         return record;
       } catch (error) {
         logSceneFailure("scene.store_still_failed", error);
+        reportDesktopFailure("scene_save", "store_still", error, { outcome: "not_filed" });
         return null;
       }
     },
