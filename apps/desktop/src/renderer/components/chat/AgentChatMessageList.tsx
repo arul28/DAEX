@@ -822,7 +822,7 @@ function TurnDiffSummaryFallback({
           Files changed
         </span>
         <span>This turn: {formatDiffCounts(turnFiles.length, turnAdditions, turnDeletions)}</span>
-        <span>Full thread: {formatDiffCounts(threadFiles.length, threadAdditions, threadDeletions)}</span>
+        <span>Full chat: {formatDiffCounts(threadFiles.length, threadAdditions, threadDeletions)}</span>
       </div>
     </div>
   );
@@ -1848,8 +1848,8 @@ function FoldedMessageRow({
           type="button"
           onClick={sender.open}
           className="ml-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg/35 transition-colors hover:bg-fg/[0.06] hover:text-fg/75 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg/25"
-          aria-label={`Open ${senderName}'s thread`}
-          title="Open thread"
+          aria-label={`Open ${senderName}'s chat`}
+          title="Open chat"
           data-testid="folded-message-open-thread"
         >
           <ArrowSquareOut size={11} weight="regular" aria-hidden />
@@ -4245,7 +4245,7 @@ function renderEvent(
     return (
       <div className="inline-flex max-w-[var(--chat-content-width,52rem)] items-center gap-2 rounded-lg border border-amber-300/16 bg-amber-500/[0.055] px-2.5 py-1.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] text-amber-100/78">
         <Warning size={12} weight="duotone" className="shrink-0 text-amber-200/75" />
-        <span className="shrink-0 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-amber-200/55">Thread</span>
+        <span className="shrink-0 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-amber-200/55">Chat</span>
         <span className="min-w-0 truncate">Deleted upstream. Next message starts fresh.</span>
       </div>
     );

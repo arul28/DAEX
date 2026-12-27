@@ -78,7 +78,7 @@ is read only while a usage surface is on screen or during its turns.
 ## Continuing on another account
 
 When the user asks to keep going now on another account, move the same chat
-(same thread, nothing restarted) instead of starting a new one:
+(same conversation, nothing restarted) instead of starting a new one:
 
 ```bash
 daex chat continue-on-account <session>                 # an account that still has room; exit 1 when none has

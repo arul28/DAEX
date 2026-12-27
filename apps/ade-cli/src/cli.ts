@@ -3706,7 +3706,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Exit 1 when the host reports no live usage limit.
     $ daex chat continue-on-account <session>       Continue a usage-limited chat on another account that still has room
                                                     Exit 1 when no other account can take it.
-    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same thread
+    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same conversation
                                                     Accounts: daex providers accounts list. Exit 1 when refused.
     $ daex chat fallback show|set|clear [session]   The chat's fallback chain: backup models it moves down at a
                                                     usage limit (or other failures you turn on), same chat. set:
@@ -3778,7 +3778,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Omit --dispatch to stage for the next turn.
                                                     Claude and Cursor take inline and interrupt; Codex and
                                                     OpenCode take inline only. Cursor's interrupt cancels
-                                                    and resends on the same thread, and a Cursor cloud run
+                                                    and resends in the same chat, and a Cursor cloud run
                                                     declines inline and stages instead. Other providers
                                                     reject the flag outright and nothing is sent; omit
                                                     --dispatch to stage the message.
@@ -3966,7 +3966,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     a move with --to refuses both.
     Same-provider, same-lane forks use the provider's own native fork where
     available; switching provider or lane replays the transcript onto a fresh
-    thread in the target lane's worktree, dropping oldest turns only if the
+    chat in the target lane's worktree, dropping oldest turns only if the
     transcript exceeds the replay budget (a share of the target model's context
     window) or the provider input limit.
 
@@ -4130,7 +4130,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     wait    Keep the current turn alive and restart its stalled-turn watchdog.
     nudge   Ask the current provider turn for a short status update.
     retry   Interrupt, then retry on the same provider runtime.
-    resume  Restart the provider runtime, resume its thread, then retry.
+    resume  Restart the provider runtime, resume the chat, then retry.
     resume-turn
             Continue a stopped, failed or crashed Cursor turn (local chats)
             from its last saved step; --turn is that turn. When Cursor can't,
@@ -5746,7 +5746,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   window near its limit blocks the plan. The router runs in shadow mode: it
   logs the route it would have picked for each subagent and changes nothing.
   Registry data is based on Artificial Analysis (artificialanalysis.ai). The
-  efficiency report replays every chat thread from the turn ledger — history
+  efficiency report replays every chat from the turn ledger — history
   from day one — and the shadow-logged subagents; dollars are list prices.
 
     $ daex router routes --text                     Every route with score, cost, time, and billing
@@ -5755,7 +5755,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     The route it would pick for one task (dry run)
     $ daex router pick "fix the flaky test" --provider codex --model gpt-6-sol --kind light_edit
     $ daex router shadow --days 7 --text            What it would have changed for recent subagents
-    $ daex router efficiency --days 7 --text        What it would have saved across every chat thread and subagent
+    $ daex router efficiency --days 7 --text        What it would have saved across every chat and subagent
     $ daex router refresh --text                    Fetch the newest registry (signed-in accounts)
 
   Env: ADE_MODEL_ROUTER_SHADOW=0 stops the shadow log; ADE_MODEL_REGISTRY_FILE=<path>
@@ -44411,7 +44411,7 @@ function formatRouterEfficiency(value: unknown): string {
           num(registry.agents) != null ? `${count(registry.agents)} agents` : "",
         ].filter(Boolean).join(", "),
       ],
-      ["threads", `${count(threads.threads)}${num(threads.childThreads) ? ` (${count(threads.childThreads)} child)` : ""}`],
+      ["chats", `${count(threads.threads)}${num(threads.childThreads) ? ` (${count(threads.childThreads)} child)` : ""}`],
       ["turns", `${count(threads.turns)} (${count(threads.pricedTurns)} priced)`],
       ["segments", count(threads.segments)],
       ["actual", usd(threads.actualUsd)],
@@ -44422,7 +44422,7 @@ function formatRouterEfficiency(value: unknown): string {
     ]),
     "",
     renderKeyValues("Segments by start", [
-      ["thread start", count(byStart.thread_start)],
+      ["chat start", count(byStart.thread_start)],
       ["compaction", count(byStart.compaction)],
       ["cache expired", count(byStart.cache_expired)],
       ["route changed", count(byStart.route_changed)],
@@ -44504,7 +44504,7 @@ function formatRouterEfficiency(value: unknown): string {
   if (topThreads.length) {
     sections.push(
       "",
-      "Top threads by cost",
+      "Top chats by cost",
       renderTable(
         ["session", "route", "turns", "segments", "actual", "same model", "same harness", "any harness"],
         topThreads.map((thread) => [
@@ -44517,7 +44517,7 @@ function formatRouterEfficiency(value: unknown): string {
           usd(thread.sameHarnessUsd),
           usd(thread.anyHarnessUsd),
         ]),
-        "No threads.",
+        "No chats.",
       ),
     );
   }

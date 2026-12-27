@@ -254,7 +254,7 @@ export function AccountSwitchRecoveryCard({
             onClick={() => void run("new", onNewThread)}
           >
             {busy === "new" ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
-            Continue in a new thread
+            Continue in a new chat
           </button>
           {canChangeBack ? (
             <button
