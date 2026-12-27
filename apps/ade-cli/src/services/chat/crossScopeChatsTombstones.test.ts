@@ -5,8 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCrossScopeChats, type CrossScopeChatsDeps } from "./crossScopeChats";
 import {
   configureExternalChatStore,
+  rememberChildWakeToken,
+  rememberExternalChat,
   type ExternalParentWake,
 } from "../../../../desktop/src/main/services/chat/externalChats";
+import { mirroredChildCardItemId } from "../../../../desktop/src/main/services/chat/scoutMirroredChildCards";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
 import { ChatMoveInFlightError, MovedAwayChatError } from "../../../../desktop/src/shared/crossMachineMoveLock";
@@ -118,6 +121,7 @@ function createBrain(options: {
   isOpenBlocked?: (projectId: string) => boolean;
   scopeGet?: (projectId: string) => Promise<{ runtime: ReturnType<typeof fakeRuntime>["runtime"] }>;
   scopeGetIfBooted?: (projectId: string) => Promise<{ runtime: ReturnType<typeof fakeRuntime>["runtime"] }> | null;
+  deliverRemoteCard?: CrossScopeChatsDeps["deliverRemoteCard"];
   logger?: CrossScopeChatsDeps["logger"];
   now?: () => number;
 }) {
@@ -135,7 +139,7 @@ function createBrain(options: {
     personalChatScope: options.personalChatScope ?? null,
     botsScope: null,
     deliverRemote: null,
-    deliverRemoteCard: null,
+    deliverRemoteCard: options.deliverRemoteCard ?? null,
     callRemote: null,
     cancelCloudLaunch: null,
     ...(options.logger ? { logger: options.logger } : {}),
@@ -572,5 +576,52 @@ describe("a terminal watch on another machine", () => {
     fs.rmSync(lock);
     service.stop();
     expect(watching({ stateDir }).watches("scout-1")).toBe(1);
+  });
+});
+
+describe("a card passed on by a chat whose project closed since", () => {
+  const passedId = mirroredChildCardItemId("child-local", "item-1");
+  const ended = { kind: "resolved" as const, parentSessionId: "middle", childSessionId: "child-local", childItemId: "item-1", resolution: "accepted" as const };
+  const passedOn = (lead: string) => ({ ...localCard(lead, passedId), childSessionId: "middle" });
+
+  it("closes with the question at a Lead in another project, and only there", async () => {
+    const lead = fakeRuntime(["lead"]);
+    const { service } = createBrain({
+      projects: [{ projectId: "proj-a", rootPath: "/projects/a" }, { projectId: "proj-b", rootPath: "/projects/b" }],
+      scopeGetIfBooted: (projectId) => (projectId === "proj-a" ? Promise.resolve({ runtime: lead.runtime }) : null),
+    });
+    for (const [id, projectId] of [["lead", "proj-a"], ["middle", "proj-b"]] as const) {
+      rememberExternalChat(id, { scope: { kind: "project", projectId }, machineKey: null, machineName: null, permissionLevel: null });
+    }
+    const { router } = service;
+    router.mirrorChildPendingInput?.(localCard("middle", "item-1"));
+    router.mirrorChildPendingInput?.(passedOn("lead"));
+    router.mirrorChildPendingInput?.(localCard("lead", "item-own"));
+    router.mirrorChildPendingInput?.(ended);
+    expect(router.externalChildCardParentIds?.()).toEqual(["lead"]);
+    expect(router.collectExternalChildPendingInputs?.("lead").map((card) => card.childItemId)).toEqual(["item-own"]);
+    await vi.waitFor(() => expect(lead.chats.receiveExternalChildPendingInput).toHaveBeenCalledWith(
+      { ...ended, parentSessionId: "lead", childSessionId: "middle", childItemId: passedId },
+    ));
+    service.stop();
+  });
+
+  it("closes with the question at a Lead on another computer", async () => {
+    const deliverRemoteCard = vi.fn(async () => "delivered" as const);
+    const { service } = createBrain({
+      projects: [{ projectId: "proj-b", rootPath: "/projects/b" }],
+      deliverRemoteCard,
+    });
+    rememberExternalChat("middle", { scope: { kind: "project", projectId: "proj-b" }, machineKey: null, machineName: null, permissionLevel: null });
+    rememberExternalChat("remote:device-a:lead", { scope: null, machineKey: "mk-lead", machineName: "Mac", permissionLevel: null });
+    rememberChildWakeToken("middle", "tok-middle");
+    service.router.mirrorChildPendingInput?.(localCard("middle", "item-1"));
+    service.router.mirrorChildPendingInput?.(passedOn("remote:device-a:lead"));
+    service.router.mirrorChildPendingInput?.(ended);
+    await vi.waitFor(() => expect(deliverRemoteCard).toHaveBeenLastCalledWith("mk-lead", expect.objectContaining({
+      parentChatSessionId: "lead",
+      card: expect.objectContaining({ kind: "resolved", childSessionId: "middle", childItemId: passedId, resolution: "accepted" }),
+    })));
+    service.stop();
   });
 });

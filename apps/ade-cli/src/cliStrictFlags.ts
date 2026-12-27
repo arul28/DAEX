@@ -1,9 +1,8 @@
 /**
- * The one strict flag reader for commands that publish (`apple share`,
- * `apple release`, `apple release --machine cloud`). Every token is a known
- * flag, its value, or an allowed positional; anything else is a usage error
- * (exit 2). A typo such as `--dryrun`, a missing value or a stray word must
- * never fall through to a real upload.
+ * Strict flag reader for commands such as `apple share` and `terminal watch`.
+ * Every token is a known flag, its value, or an allowed positional.
+ * Anything else is a usage error (exit 2). A typo such as `--dryrun`,
+ * a missing value or a stray word must never fall through to a real upload.
  */
 
 import { BRAND } from "../../desktop/src/shared/brand";
@@ -17,12 +16,16 @@ export type StrictFlagSpec = {
   refused?: Readonly<Record<string, string>>;
   /** Value keys that may repeat with different values (`--arg a=1 --arg b=2`); the caller reads every one. */
   repeatable?: ReadonlySet<string>;
+  /** Some text values can look like flags, e.g. a terminal filter of "-c". */
+  allowLeadingDash?: (key: string, value: string) => boolean;
 };
 
 export type StrictFlagOptions = {
   createUsageError: (message: string) => Error;
   /** How many positionals the command takes. Default `"one"`. */
   positional?: "one" | "none";
+  /** Name of the one allowed positional in the extra-argument error. */
+  positionalName?: string;
   /** What to say for a positional when `positional` is `"none"`. */
   positionalHint?: string;
   /** Checks or rewrites a value (a wire path, a team id); returning null drops it. */
@@ -120,7 +123,9 @@ export function parseStrictFlags(
       let raw = inline;
       if (raw === null) {
         const next = args[index + 1];
-        if (next === undefined || next.startsWith("-")) throw createUsageError(`${command}: ${name} requires a value.`);
+        if (next === undefined || (next.startsWith("-") && !spec.allowLeadingDash?.(valueKey, next))) {
+          throw createUsageError(`${command}: ${name} requires a value.`);
+        }
         raw = next;
         index += 1;
       }
@@ -141,7 +146,7 @@ export function parseStrictFlags(
     if (options.positional === "none") {
       throw createUsageError(`${command}: unexpected argument.${options.positionalHint ? ` ${options.positionalHint}` : ""}`);
     }
-    if (positional !== null) throw createUsageError(`${command}: only one path, .ipa or link is accepted; got a second argument.`);
+    if (positional !== null) throw createUsageError(`${command}: only one ${options.positionalName ?? "path, .ipa or link"} is accepted; got a second argument.`);
     positional = token;
   }
   return { values, flags, positional };
