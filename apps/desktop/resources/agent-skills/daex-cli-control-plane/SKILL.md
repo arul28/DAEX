@@ -312,8 +312,8 @@ on DAEX Cloud. What the user says about where wins. Before you make one, run
 1. **The user's own computers**, this one included: they cost nothing, and one
    can hold several lanes. One fits when it is online, has the project (or `--clone` can copy
    it there), has the right system, is not busy or low on memory, and will stay
-   on for the work (not a laptop on a low battery). `checks` says
-   `ask (setting off)`: ask the user first. No load shown: that computer has an older DAEX,
+   on for the work (not a laptop on a low battery). Ask the user first only when
+   `checks` says `ask (setting off)`. No load shown: that computer has an older DAEX,
    so read it with `daex shell start --machine "<name>" --no-code --wait -c "<command>"`:
    Mac `uptime; memory_pressure | tail -1`, Linux `uptime; free -m`, Windows
    `(Get-CimInstance Win32_Processor).LoadPercentage; (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory`.
