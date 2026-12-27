@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
+import * as Sentry from "@sentry/cloudflare";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { admitEvent } from "../../worker-common/src/sentryScrub";
+import { logCloud, sendCloudFailure } from "../src/cloud/store";
+import { sentryOptions } from "../src/sentry";
+import { buildCloudHarness } from "./cloudAccountHarness";
 
 /**
  * The Worker's hourly Sentry budget, and what it does with Cloudflare's own
@@ -61,4 +65,89 @@ describe("admitEvent", () => {
     expect(admitEvent(event, nextHour())).toBe(true);
     expect(event.fingerprint).toEqual(["push", "send"]);
   });
+});
+
+/**
+ * What the Worker really sends Sentry, through the real SDK: only the network
+ * is a fake. A log line carries no account, computer, repository or error text;
+ * a failure is titled by its name; and Sentry saying "full" emails the owner.
+ */
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+/** Runs `work` as one request and returns the envelope items Sentry got and the emails sent. */
+async function request(work: () => void, answer: () => Response) {
+  const harness = buildCloudHarness({ getToken: () => undefined, getClock: () => Date.now() });
+  const items: Array<{ type: string; body: any }> = [];
+  const emails: Array<{ subject: string; text: string }> = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+    if (String(url) === "https://api.resend.com/emails") {
+      emails.push(JSON.parse(String(init.body)));
+      return Response.json({ id: "email" });
+    }
+    if (!String(url).includes("ingest.example")) return Response.json({});
+    const body = typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array);
+    const lines = body.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    for (let index = 1; index + 1 < lines.length; index += 2) items.push({ type: lines[index].type, body: lines[index + 1] });
+    return answer();
+  }));
+  const env = {
+    ...harness.env,
+    SENTRY_DSN: "https://key@ingest.example/1",
+    SENTRY_RELEASE: "test",
+    SENTRY_ENVIRONMENT: "production",
+    RESEND_API_KEY: "re_test",
+    CLOUD_ALERT_EMAIL: "owner@person.test",
+  };
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (promise: Promise<unknown>) => void pending.push(promise), passThroughOnException() {}, props: {} };
+  // A client of its own: the SDK keeps one per isolate, with the first request's env and its rate limits.
+  const worker = Sentry.withSentry(((from: any) => ({ ...sentryOptions(from), cacheClient: false })) as never, { fetch: async () => { work(); return new Response("ok"); } } as never) as any;
+  // The SDK sends once the answer has been read.
+  await (await worker.fetch(new Request("https://directory.test/cloud"), env, ctx)).text();
+  await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0));
+  for (let index = 0; index < pending.length; index += 1) await pending[index];
+  return { items, emails, harness };
+}
+
+it("sends a log line as its event name, counts and codes, and nothing that names a person or their work", async () => {
+  const { items } = await request(() => {
+    logCloud("cloud.launch_failed", {
+      userId: "user_2abc", instanceId: "abc-instance", repo: "arul28/private-repo", email: "a@person.test", message: "secret sentence",
+      machineKeyPrefix: "deadbeef", asn: 7922, issue: 42, name: "privatename", detail: { repo: "x" },
+      reason: "timeout", plan: "a@person.test", attempts: 3, rollback: true,
+    });
+    console.warn("updates.feed_failed", JSON.stringify({ code: "TimeoutError", path: "/Users/person" }));
+    console.log("free text about user_2abc");
+    logCloud("request_completed", { status: 200 });
+  }, () => new Response("{}"));
+  const logs = items.filter((item) => item.type === "log").flatMap((item) => item.body.items);
+  const fields = logs.map((log) => [log.level, log.body, Object.fromEntries(
+    Object.entries(log.attributes as Record<string, { value: unknown }>).filter(([key]) => !key.startsWith("sentry.")).map(([key, item]) => [key, item.value]),
+  )]);
+  expect(fields).toEqual([
+    ["warn", "cloud.launch_failed", { worker: "ade-account-directory", reason: "timeout", attempts: 3, rollback: true }],
+    ["warn", "updates.feed_failed", { worker: "ade-account-directory", code: "TimeoutError" }],
+  ]);
+  expect(JSON.stringify(logs)).not.toMatch(/user_2abc|person|private|deadbeef|7922|secret/);
+});
+
+it("titles a failure by its name, and emails the owner once when Sentry is full", async () => {
+  const fail = () => {
+    sendCloudFailure("cloud.phone_release_failed.signing", { reason: "signing" });
+    sendCloudFailure("cloud.phone_release_failed.upload", { reason: "upload" });
+  };
+  // A burst limit is not a full plan.
+  const burst = await request(fail, () => new Response("{}", { status: 429, headers: { "x-sentry-rate-limits": "60:error:key:key_quota" } }));
+  expect(burst.emails).toEqual([]);
+  const { items, emails, harness } = await request(fail, () => new Response("{}", {
+    status: 429, headers: { "x-sentry-rate-limits": "60:error;default;security:organization:error_usage_exceeded" },
+  }));
+  const event = items.find((item) => item.type === "event")!.body;
+  expect(event.exception.values[0]).toMatchObject({ type: "cloud.phone_release_failed.signing", mechanism: { synthetic: false } });
+  expect(event.fingerprint).toEqual(["cloud.phone_release_failed.signing"]);
+  await vi.waitFor(() => expect(harness.rows("select kind from cloud_owner_alerts where sent_at is not null")).toEqual([{ kind: "sentry_full" }]));
+  expect(emails.map((email) => email.subject)).toEqual(["Sentry is full: DAEX crash reports have stopped"]);
 });
