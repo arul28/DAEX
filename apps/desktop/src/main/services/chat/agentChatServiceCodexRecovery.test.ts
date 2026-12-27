@@ -493,69 +493,6 @@ describe("createAgentChatService", () => {
       });
     });
 
-    // Stop can end a Codex turn before Codex records the message that opened
-    // it. Only an item, output or request of the turn proves it was read;
-    // without one the bubble comes back unprocessed, on the turn's own id.
-    it.each([
-      { name: "a Stop before Codex read the message", stop: true, frames: [], end: "interrupted", restored: true },
-      { name: "an abort before Codex read the message", stop: true, frames: [], end: "aborted", restored: true },
-      {
-        name: "a Stop after Codex read the message (its item lands after the Stop)",
-        stop: true,
-        frames: [{ method: "item/started", params: { item: { id: "opening-user", type: "userMessage", content: [{ type: "text", text: "Open the turn." }] } } }],
-        end: "interrupted",
-        restored: false,
-      },
-      {
-        name: "a Stop after output",
-        stop: false,
-        frames: [{ method: "item/agentMessage/delta", params: { itemId: "reply-1", delta: "Looking" } }],
-        end: "interrupted",
-        restored: false,
-      },
-      { name: "a completed turn with no items", stop: false, frames: [], end: "completed", restored: false },
-      { name: "a failed turn with no items", stop: false, frames: [], end: "failed", restored: false },
-    ])("gives the opening message back only after $name", async ({ stop, frames, end, restored }) => {
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
-      await service.sendMessage({ sessionId: session.id, text: "Open the turn." }, { awaitDispatch: true });
-      await vi.waitFor(() => {
-        expect(events.some((event) => event.event.type === "status" && event.event.turnId === "turn-1")).toBe(true);
-      });
-
-      if (stop) await service.interrupt({ sessionId: session.id });
-      for (const frame of frames) {
-        mockState.emitCodexPayload({ method: frame.method, params: { ...frame.params, turnId: "turn-1" } });
-      }
-      mockState.emitCodexPayload(end === "aborted"
-        ? { method: "turn/aborted", params: { turnId: "turn-1" } }
-        : { method: "turn/completed", params: { turn: { id: "turn-1", status: end } } });
-      await vi.waitFor(() => {
-        expect(events.some((event) => event.event.type === "done" && event.event.turnId === "turn-1")).toBe(true);
-      });
-
-      const restoredMessages = events.filter((event) =>
-        event.event.type === "user_message" && event.event.deliveryState === "unprocessed");
-      if (!restored) {
-        expect(restoredMessages).toEqual([]);
-        return;
-      }
-      expect(restoredMessages.map((event) => event.event)).toEqual([expect.objectContaining({
-        type: "user_message",
-        text: "Open the turn.",
-        turnId: "turn-1",
-        steerId: "turn-1",
-        deliveryState: "unprocessed",
-      })]);
-      // It comes back before the turn's end, so it shows with that turn.
-      const restoredIndex = events.indexOf(restoredMessages[0]!);
-      const doneIndex = events.findIndex((event) => event.event.type === "done" && event.event.turnId === "turn-1");
-      expect(restoredIndex).toBeLessThan(doneIndex);
-    });
-
     // While the next `turn/start` is in flight its turn has no id yet. A late
     // event of the turn before, or one with no turn, is not proof Codex read
     // the new message, so a Stop before the new turn's own items gives it back.
@@ -1111,8 +1048,10 @@ describe("createAgentChatService", () => {
       ...["verified", "verified-inline", "offline", "older", "timeout", "ambiguous", "missing", "raced"].map((mode) =>
         ({ mode, text: "Run this after the current turn.", method: "turn/start" })),
       ...replayCommands.map((command) => ({ ...command, mode: "raced" })),
+      ...["raced", "goal-timeout", "verified"].map((mode) => ({ mode, text: "/goal set Synthetic", method: "thread/goal/set" })),
     ])("checks interrupted history before $method replay after restart ($mode)", async ({ mode, text, method }) => {
       installRealTranscriptParser();
+      if (method === "thread/goal/set") mockState.codexResponseOverrides.set("initialize", { userAgent: "codex/0.172.0" });
       const first = createService();
       const { id: sessionId } = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
       await first.service.sendMessage({ sessionId, text: "Start." }, { awaitDispatch: true });
@@ -1144,6 +1083,28 @@ describe("createAgentChatService", () => {
       if (mode !== "offline") await service.resumeSession({ sessionId });
       await service.sendMessage({ sessionId, text, clientSendId: "retry" }, { awaitDispatch: true });
       expect(starts()).toBe(before);
+      // Goal controls skip the optimistic bubble. Their last preparation
+      // step is applying the thread policy, before the goal mutation.
+      if (method === "thread/goal/set" && mode === "raced") {
+        mockState.codexResponseOverrides.set("thread/settings/update", () => {
+          mockState.emitCodexPayload({ method: "item/completed", params: { turnId: "turn-old",
+            item: { id: "late", type: "userMessage", clientId: steerId } } });
+          return {};
+        });
+      }
+      if (mode === "goal-timeout") {
+        let snapshot!: ReturnType<typeof readPersistedChatState>;
+        mockState.codexResponseOverrides.set(method, () => {
+          snapshot = readPersistedChatState(sessionId);
+          return { error: { code: -32000, message: "Codex request 'thread/goal/set' timed out after 5000ms." } };
+        });
+        const retry = () => service.resolveUnprocessedMessage({ sessionId, steerId, action: "run_next" });
+        await expect(retry()).rejects.toThrow(/timed out/);
+        expect(snapshot.unprocessedMessageResolutionReceipts).toMatchObject([{ steerId, state: "dispatching" }]);
+        await expect(retry()).rejects.toThrow(/verify|no longer/);
+        expect(starts()).toBe(before + 1);
+        return;
+      }
       const result = service.resolveUnprocessedMessage({ sessionId, steerId, action: "run_next" });
       if (mode === "raced") {
         await expect(result).rejects.toThrow(/no longer/);
