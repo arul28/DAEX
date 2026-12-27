@@ -181,8 +181,8 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
   return (
     <ModernSection group="Connections" anchor="projects-connections" title="Connections"
       hint={groups.length > 0
-        ? <>Choose which MCP accounts agents can use in {entry.name}. Manage accounts in {integrationsLink}.</>
-        : `Choose which MCP accounts agents can use in ${entry.name}.`}>
+        ? <>Choose which MCP accounts agents can use in <span data-ph-mask="">{entry.name}</span>. Manage accounts in {integrationsLink}.</>
+        : <>Choose which MCP accounts agents can use in <span data-ph-mask="">{entry.name}</span>.</>}>
       <div className="ade-project-mcp-policy">
         <div className="ade-project-mcp-policy-cell">
           <div className="ade-project-mcp-policy-head">
@@ -200,7 +200,7 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
         <div className="ade-project-mcp-policy-cell">
           <div className="ade-project-mcp-policy-head">
             <strong>Preview on</strong>
-            <span className="ade-project-mcp-preview-picker">
+            <span className="ade-project-mcp-preview-picker" data-ph-mask="">
               {isCloudPreview ? (
                 <span className="ade-projects-cloud-glyph" data-size="xs" aria-hidden>
                   <Cloud size={12} weight="duotone" />
@@ -239,8 +239,10 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
             const brand = resolvedVendor ? mcpCatalogueBrand(resolvedVendor) : null;
             const choose = (ids: string[] | null) => change(selectMcpAccounts(access, service, ids));
             const selected = explicit ?? picked.map(mcpProjectAccountId);
-            const names = active.map((s) => s.label || s.name).join(", ");
-            const summary = names === name ? `Allowed on ${machine.name}` : names
+            const activeNames = active.map((s) => (s.label || s.name).trim()).filter(Boolean);
+            const names = activeNames.join(", ");
+            const sameAsService = activeNames.length === 1 && activeNames[0]!.toLowerCase() === name.trim().toLowerCase();
+            const summary = sameAsService ? `Allowed on ${machine.name}` : names
               || (missing.length ? "Account unavailable" : picked.length ? `Unavailable on ${machine.name}` : "Off here");
             const isActive = active.length > 0;
             return (
@@ -249,6 +251,7 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
                   <span
                     className="ade-project-mcp-icon"
                     data-brand={brand ? "catalogue" : "custom"}
+                    data-ph-mask={brand ? undefined : ""}
                     style={brand ? { ...brand.banner, color: brand.logo.face } : undefined}
                     aria-hidden
                   >

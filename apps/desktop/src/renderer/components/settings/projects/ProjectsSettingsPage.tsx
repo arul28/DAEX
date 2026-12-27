@@ -188,10 +188,12 @@ function CopyRow({
   // Only a copy this client can reach is read or removed; DAEX Cloud lane computers are listed, never called.
   const reachable = copy.online && copy.address != null && !copy.isAdeCloud;
   let statusText: string;
-  let presence: "online" | "offline" | "error";
+  let presence: "online" | "offline" | "error" | null;
   if (copy.isAdeCloud) {
-    presence = "offline";
-    statusText = seen ? `${BRAND.CLOUD_NAME} · ${seen}` : BRAND.CLOUD_NAME;
+    presence = copy.online ? "online" : null;
+    statusText = copy.online
+      ? (seen ? `${BRAND.CLOUD_NAME} · ${seen}` : BRAND.CLOUD_NAME)
+      : (seen ? `${BRAND.CLOUD_NAME} · Last seen ${seen}` : BRAND.CLOUD_NAME);
   } else if (!copy.online) {
     presence = "offline";
     statusText = seen ? `Offline · ${seen}` : "Offline";
@@ -212,18 +214,20 @@ function CopyRow({
           <Cloud size={17} weight="duotone" />
         </span>
       ) : (
-        <MachineAvatar
-          colorKey={copy.machineKey ?? copy.machineId}
-          name={copy.machineName}
-          platform={platform}
-          formFactor={formFactor}
-          size={34}
-        />
+        <span data-ph-mask="" style={{ display: "contents" }}>
+          <MachineAvatar
+            colorKey={copy.machineKey ?? copy.machineId}
+            name={copy.machineName}
+            platform={platform}
+            formFactor={formFactor}
+            size={34}
+          />
+        </span>
       )}
       <div className="ade-projects-copy-main" data-ph-mask="">
         <div className="ade-projects-copy-title">
           <span className="ade-projects-ellipsis" title={copy.machineName}>{machineLabel(copy, sources.machineNames)}</span>
-          {copy.isMain ? <span className="kit-tag" data-tone="accent">Main</span> : null}
+          {copy.isMain ? <span className="kit-tag" data-tone="accent">Main folder</span> : null}
         </div>
         <div className="ade-projects-copy-sub">
           <code className="ade-projects-path">
@@ -233,8 +237,8 @@ function CopyRow({
         </div>
       </div>
       <div className="ade-projects-copy-end">
-        <span className="ade-projects-copy-status" data-state={presence}>
-          <PresenceDot state={presence} />
+        <span className="ade-projects-copy-status" data-state={presence ?? "cloud"}>
+          {presence ? <PresenceDot state={presence} /> : null}
           <span>{statusText}</span>
         </span>
         {removable ? (
@@ -270,14 +274,14 @@ function ProjectIcon({ entry, size = "md" }: { entry: ProjectEntry; size?: "md" 
   const style = { "--project-accent": accent } as CSSProperties;
   if (entry.project.iconDataUrl) {
     return (
-      <span className="ade-project-emblem" data-size={size} data-kind="image" style={style} aria-hidden>
+      <span className="ade-project-emblem" data-size={size} data-kind="image" data-ph-mask="" style={style} aria-hidden>
         <img src={entry.project.iconDataUrl} width={size === "lg" ? 26 : 22} height={size === "lg" ? 26 : 22} alt="" loading="lazy" />
       </span>
     );
   }
   return (
-    <span className="ade-project-emblem" data-size={size} data-kind="monogram" style={style} aria-hidden>
-      <span className="ade-project-emblem-letter" data-ph-mask="">{projectMonogram(entry.name)}</span>
+    <span className="ade-project-emblem" data-size={size} data-kind="monogram" data-ph-mask="" style={style} aria-hidden>
+      <span className="ade-project-emblem-letter">{projectMonogram(entry.name)}</span>
     </span>
   );
 }
@@ -347,7 +351,6 @@ function ProjectDetail({ entry, sources, webMode, settings, onBack, current }: {
         group="Computers and storage"
         anchor="projects-copies"
         title="Computers and storage"
-        hint="Folders, main copy, and disk space across your computers."
         actions={entry.copies.length > 0 ? (
           <span className="ade-project-section-count">
             {entry.copies.length} {entry.copies.length === 1 ? "copy" : "copies"}
