@@ -124,7 +124,7 @@ import type { IssueRef } from "../../../shared/issueRefs";
 import type { LaneJiraIssue } from "../../../shared/types/jira";
 import type { createOperationService } from "../history/operationService";
 import type { Logger } from "../logging/logger";
-import { createWorktreeResidualCleanup } from "./worktreeResidualCleanup";
+import { createWorktreeResidualCleanup, laneMaintenanceFailureKind } from "./worktreeResidualCleanup";
 import { assertLaneIdArg, describeArgType } from "./laneIdArg";
 import { laneWorktreeFolderName, legacyLaneWorktreeFolderName } from "./laneWorktreeNaming";
 import { createLaneWorktreeLockService } from "./laneWorktreeLockService";
@@ -3242,6 +3242,8 @@ export function createLaneService({
     return !(await gitAdminDirStillExists(target));
   };
 
+  let failedReconciles = 0;
+  let failedSnapshotPrunes = 0;
   const residualWorktreeCleanup = createWorktreeResidualCleanup({
     db,
     projectId,
@@ -4223,9 +4225,13 @@ export function createLaneService({
     // needs it: a leftover folder is not a git worktree, and the sweep runs
     // one at a time.
     void residualWorktreeCleanup.retry().catch((err: unknown) => {
-      logger.warn("laneService.residualWorktreeCleanup_failed", { error: err instanceof Error ? err.message : String(err) });
+      logger.warn("laneService.residualWorktreeCleanup_failed", {
+        failureKind: laneMaintenanceFailureKind(err),
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     if (!noRepository) {
+      let stage = "list_worktrees";
       try {
         // One `git worktree list` feeds both directions of the reconcile: adopt
         // worktrees that have no lane, drop lanes whose worktree is gone. If git
@@ -4234,13 +4240,22 @@ export function createLaneService({
         const gitWorktrees = await listGitWorktrees();
         canonicalPathPass = new Map();
         try {
+          stage = "recover_rows";
           await recoverManagedWorktreeRows(gitWorktrees);
+          stage = "reconcile_missing";
           removeVanishedWorktreeLanes(gitWorktrees, await resolveWorktreeOwnershipScope());
+          failedReconciles = 0;
         } finally {
           canonicalPathPass = null;
         }
       } catch (err) {
-        logger.warn("laneService.reconcileWorktreeLanes_failed", { error: err instanceof Error ? err.message : String(err) });
+        failedReconciles = Math.min(3, failedReconciles + 1);
+        logger.warn("laneService.reconcileWorktreeLanes_failed", {
+          stage,
+          failureKind: laneMaintenanceFailureKind(err),
+          streak: failedReconciles === 3 ? "3+" : String(failedReconciles),
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
     try {
@@ -10148,8 +10163,14 @@ export function createLaneService({
     async pruneDeletedLanes(): Promise<void> {
       try {
         await pruneDeletedLaneSnapshots(projectRoot);
+        failedSnapshotPrunes = 0;
       } catch (error) {
-        logger.warn("lane.deleted_snapshot.prune_failed", { error: error instanceof Error ? error.message : String(error) });
+        failedSnapshotPrunes = Math.min(3, failedSnapshotPrunes + 1);
+        logger.warn("lane.deleted_snapshot.prune_failed", {
+          failureKind: laneMaintenanceFailureKind(error),
+          streak: failedSnapshotPrunes === 3 ? "3+" : String(failedSnapshotPrunes),
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
       try {
         const removed = pruneKeptDeletedChatFiles(db, resolveAdeLayout(projectRoot), logger);
