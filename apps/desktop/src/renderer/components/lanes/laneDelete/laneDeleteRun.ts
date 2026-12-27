@@ -23,8 +23,6 @@ import { withChatPin } from "../../chat/chatMachinePin";
 import { runLaneDeleteBatchWithConcurrency } from "../lanePageModel";
 import { branchName, laneDeleteLoss, type LaneDeletePick } from "./laneDeletePlan";
 
-type ConfirmedTarget = LaneDeletePick["target"] & { beforeDelete?: () => Promise<void> };
-
 /** What one lane's delete did. */
 export type LaneDeleteOutcome = {
   pick: LaneDeletePick;
@@ -110,7 +108,7 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
   }
   const row = markRow(store, pin, target.laneId);
   const ended = noteLaneDeleteHere(target.laneId);
-  const { beforeDelete }: ConfirmedTarget = target;
+  const { beforeDelete } = target;
   // A failed membership read can itself be a lost reply. Only a delete's
   // lost reply can be reconciled by looking for the lane on the other machine.
   let refusal: string | null = null;
@@ -179,7 +177,7 @@ async function deleteGithubBranchOf({ target, repositoryPin }: LaneDeletePick): 
 
 async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep: (message: string) => void): Promise<LaneDeleteOutcome> {
   const { target, choices, work } = pick;
-  const { place, beforeDelete }: ConfirmedTarget = target;
+  const { place, beforeDelete } = target;
   const stays: string[] = [];
   let copied = false;
   let keptChats: string | null = null;

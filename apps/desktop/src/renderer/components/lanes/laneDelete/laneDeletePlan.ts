@@ -53,6 +53,7 @@ export type LeadLaneDetails = {
   own: boolean;
   mark?: { emoji?: string | null; icon?: string | null; color: string | null };
   computer?: string;
+  still?: boolean;
   error?: string;
   done?: boolean;
   chats: readonly LeadLaneChat[];

@@ -156,7 +156,7 @@ function isTerminalSession(session: TerminalSessionSummary): boolean {
 }
 
 /** Quiet state word for a Lead chat row. `still`: nothing runs on its computer (asleep, off, or gone). */
-export function leadChatStateWord(
+function leadChatStateWord(
   session: TerminalSessionSummary,
   nowMs: number,
   still: boolean,
@@ -168,15 +168,15 @@ export function leadChatStateWord(
 }
 
 /** Whether a chat row in Delete Lead goes with the delete (not dimmed). */
-export function leadChatGoes(row: LaneDeleteRow, details: LeadLaneDetails, chat: LeadLaneChat): boolean {
+function leadChatGoes(row: LaneDeleteRow, details: LeadLaneDetails, chat: LeadLaneChat): boolean {
   if (chat.done || details.done) return false;
   if (chat.role === "lead") return true;
   if (row.choices.keepChats.on) return false;
-  return isLane(row) ? row.ticked && chat.checked : chat.checked;
+  return row.ticked && chat.checked;
 }
 
 /** Right-side status label and warning tone for one Lead chat row. */
-export function leadChatPresentation(
+function leadChatPresentation(
   row: LaneDeleteRow,
   details: LeadLaneDetails,
   chat: LeadLaneChat,
@@ -191,7 +191,7 @@ export function leadChatPresentation(
   if (chatDone) return { name, word: "Deleted", warn: false, going: false, quiet: true };
   if (rowDone) return { name, word: null, warn: false, going: false, quiet: true };
   if (chat.role === "lead") return { name, word: "This Lead", warn: false, going: true, quiet: false };
-  const still = target.place.kind === "gone" || row.work?.asleep === true || /\boff\b/i.test(details.computer ?? "");
+  const still = target.place.kind === "gone" || row.work?.asleep === true || details.still === true;
   const state = leadChatStateWord(chat.session, nowMs, still) ?? (isTerminalSession(chat.session) ? "Terminal" : null);
   const stranger = chat.role === "other" && going;
   const word = [chat.isNew && "New", stranger && "Not from this Lead", state]
