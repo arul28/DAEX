@@ -3806,6 +3806,15 @@ describe("registerIpc sync bridge", () => {
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserSavedLogins)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserFillSavedLogin)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.botsAdoptChat)).toBeGreaterThan(30_000);
+    const life = (method: string) => ipcInvokeTimeoutMs(IPC.cloudLaneLifeCall, [{ method }]);
+    const launch = (method: string) => ipcInvokeTimeoutMs(IPC.cloudLaneLaunchCall, [{ method }]);
+    expect([life("listJobs"), launch("list"), launch("unknown")]).toEqual([30_000, 30_000, 30_000]);
+    expect(life("cancelJob")).toBeGreaterThan(30_000);
+    for (const method of ["deletedLanes", "restoreDeletedLane", "removeDeletedLane", "lanesWithoutComputer", "forgetLaneWithoutComputer"]) {
+      expect(life(method)).toBeGreaterThan(60_000);
+    }
+    expect(life("changeTier")).toBeGreaterThan(90_000);
+    for (const method of ["start", "get", "retry", "cancel"]) expect(launch(method)).toBeGreaterThan(75_000);
     const localBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "__local__" }]);
     const cloudBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "m1", cloudInstanceId: "inst-1" }]);
     const cloudBotsWakeTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.send" }, { machineId: "m1", cloudInstanceId: "inst-1" }]);

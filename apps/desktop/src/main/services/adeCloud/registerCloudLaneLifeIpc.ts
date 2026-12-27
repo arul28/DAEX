@@ -1,4 +1,5 @@
 import path from "node:path";
+import { markCloudLanePhase } from "../../sentry/ipcCallScope";
 import { app, ipcMain } from "electron";
 import type { CloudLaneChangeTierArgs, CloudLaneLifeCallRequest } from "../../../shared/cloudLaneLife";
 import { IPC } from "../../../shared/ipc";
@@ -72,7 +73,12 @@ export function registerCloudLaneLifeIpc(args: {
   const life = createCloudLaneLife({
     recordsDir: path.join(app.getPath("userData"), "cloud-lane-jobs"),
     machines: args.machines,
-    client: args.client,
+    client: async () => {
+      markCloudLanePhase("access");
+      const client = await args.client();
+      markCloudLanePhase("provider");
+      return client;
+    },
     copyDeps: args.copyDeps,
     forgetMachineConnections: args.forgetMachineConnections,
     connectMachine,
