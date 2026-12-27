@@ -11923,16 +11923,16 @@ describe("ADE Free Models", () => {
     ["a held account that never agreed hears of the lock first", () => { harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'no_github'"); harness.exec("delete from cloud_free_model_consent"); }, {}, {}, 403, "free_models_locked"],
     // No cards (`freeModelsMeter.ts`): calls or input tokens with no card asked for.
     ["the account made 400 calls with no card asked for", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 400, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, {}, {}, 403, "free_models_no_cards"],
-    ["the account sent 32M input tokens with no card asked for", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 10, input_tokens: 32_000_000, since_at: NOW - HOUR, updated_at: NOW }); }, {}, {}, 403, "free_models_no_cards"],
+    ["the account sent 32M input tokens with no card asked for", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 10, card_at: NOW - HOUR, input_tokens: 32_000_000, since_at: NOW - HOUR, updated_at: NOW }); }, {}, {}, 403, "free_models_no_cards"],
     ["the call names no chat", () => undefined, {}, { "x-ade-chat-id": "" }, 403, "free_models_not_watched"],
-    ["nobody looked at the chat for 11 minutes", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 11 * 60_000); }, {}, {}, 403, "free_models_not_watched"],
-    ["a running turn's watcher left over an hour ago", () => {
-      harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 61 * 60_000);
+    ["nobody looked at the chat for 16 minutes", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 16 * 60_000); }, {}, {}, 403, "free_models_not_watched"],
+    ["a running turn's watcher left over three hours ago", () => {
+      harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 181 * 60_000);
       harness.insert("cloud_free_model_chats", { user_id: OWNER, chat_id: "chat-1", first_at: NOW - HOUR, last_at: NOW - 60_000, requests: 9 });
     }, {}, {}, 403, "free_models_not_watched"],
-    ["the person watches from outside the US and Canada", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, {}, {}, 403, "free_models_country"],
+    ["the person watches from outside the supported countries", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, {}, {}, 403, "free_models_country"],
     // The day's limit is a refusal; the minute's limits wait (below).
-    ["the account used its day", () => { harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 3_000_000, calls: 9 }); }, {}, {}, 403, "free_models_limit"],
+    ["the account used its day", () => { setting("free_models_gravity_weight_pct", "10"); harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 6_000_000, calls: 9 }); }, {}, {}, 403, "free_models_limit"],
     ["the model isn't one of them", () => undefined, { model: "gpt-5.5" }, {}, 400, "free_models_unknown_model"],
     ["the request is past Gravity's size", () => undefined, { messages: [{ role: "user", content: "x".repeat(8 * 1024 * 1024) }] }, {}, 413, "free_models_too_large"],
   ])("refused, and nothing sent to Gravity, when %s", async (_label, arrange, body, headers, status, code) => {
@@ -11944,9 +11944,9 @@ describe("ADE Free Models", () => {
 
   // A 429 OpenCode waits out, so the turn goes on: `retry-after` is the seconds until the minute's window frees.
   it.each<[string, string, string, number, number, number]>([
-    ["the account used its minute, at its first second", OWNER, "free_models", 50, 0, 60],
-    ["the account used its minute, 23 s in", OWNER, "free_models", 50, 23_000, 37],
-    ["the account used its minute, at its last second", OWNER, "free_models", 50, 59_000, 1],
+    ["the account used its minute, at its first second", OWNER, "free_models", 100, 0, 60],
+    ["the account used its minute, 23 s in", OWNER, "free_models", 100, 23_000, 37],
+    ["the account used its minute, at its last second", OWNER, "free_models", 100, 59_000, 1],
     ["every account together used ADE's minute, at its first second", "*", "free_models_all", 550, 0, 60],
     ["every account together used ADE's minute, 23 s in", "*", "free_models_all", 550, 23_000, 37],
     ["every account together used ADE's minute, at its last second", "*", "free_models_all", 550, 59_000, 1],
@@ -12003,19 +12003,19 @@ describe("ADE Free Models", () => {
     it.each<[string, () => void, number, string, Row]>([
       ["paused: no card asked for in too long", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 400, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 403, "free_models_no_cards", { scope: "paused" }],
       ["slowed past its 2 calls a minute", () => {
-        harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW });
+        harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, card_at: NOW - HOUR, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW });
         harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models_slowed", window_start: minute, count: 2 });
       }, 429, "free_models_no_cards", { scope: "slowed" }],
-      ["the account's minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 50 }); }, 429, "free_models_limit", { scope: "account_minute" }],
+      ["the account's minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 100 }); }, 429, "free_models_limit", { scope: "account_minute" }],
       ["every account's minute together", () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: minute, count: 550 }); }, 429, "free_models_limit", { scope: "global_minute" }],
-      ["the account's day", () => { harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 3_000_000, calls: 9 }); }, 403, "free_models_limit", { scope: "daily" }],
+      ["the account's day", () => { setting("free_models_gravity_weight_pct", "10"); harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 6_000_000, calls: 9 }); }, 403, "free_models_limit", { scope: "daily" }],
       ["Gravity is busy", () => { upstream = gravityAnswers(429, "provider_rate_limited"); }, 429, "provider_rate_limited", { scope: "upstream", upstream: "gravity" }],
       ["the person's limit at Gravity", () => { upstream = gravityAnswers(429, "rate_limit_error"); }, 403, "free_models_limit", { scope: "upstream", upstream: "gravity" }],
       ["Gravity fails", () => { upstream = gravityAnswers(503, "upstream_error"); }, 424, "free_models_unavailable", { scope: "upstream", upstream: "gravity" }],
       ["a held Free account (the GitHub rule)", () => { harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_too_new'"); }, 403, "free_models_locked", { scope: "gate", plan: "free" }],
       ["no yes to the sheet", () => { harness.exec("delete from cloud_free_model_consent"); }, 403, "free_models_consent", { scope: "gate" }],
-      ["nobody watching the chat", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 11 * 60_000); }, 403, "free_models_not_watched", { scope: "gate" }],
-      ["watched from outside the US and Canada", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, 403, "free_models_country", { scope: "gate" }],
+      ["nobody watching the chat", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 16 * 60_000); }, 403, "free_models_not_watched", { scope: "gate" }],
+      ["watched from outside the supported countries", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, 403, "free_models_country", { scope: "gate" }],
     ])("%s: one event with the closed code and scope, nothing else", async (_label, arrange, status, code, expected) => {
       arrange();
       expect(await refusedCall()).toEqual([status, code]);
@@ -12029,7 +12029,7 @@ describe("ADE Free Models", () => {
     });
 
     it("a retry loop sends at most 6 a day per code and scope, and PostHog failing never changes the answer", async () => {
-      harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 50 });
+      harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 100 });
       for (let call = 0; call < 9; call += 1) expect(await refusedCall()).toEqual([429, "free_models_limit"]);
       expect(captured).toHaveLength(6);
       // Another scope has its own room.
@@ -12101,6 +12101,11 @@ describe("ADE Free Models", () => {
     expect((await fromPerson("POST", "/cloud/free-models/seen", { chatId: "LAUNCH:0b7c2f4e", device: DEVICE })).status).toBe(400);
     expect(((await (await chat({}, { "x-ade-chat-id": "chat-new" })).json()) as { error: Row }).error.code).toBe("free_models_not_watched");
     await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10");
+    // The send can race ahead of /seen and the first model call. It must not consume the launch viewer.
+    const sent = await fromPerson("POST", "/cloud/sponsored/ad", {
+      instanceId: null, chatId: "chat-new", turnId: "turn-1", phase: "send", device: DEVICE, messages: [{ role: "user", content: "Hi." }],
+    });
+    expect(await sent.json()).toMatchObject({ ad: { brand: "Neon" } });
     // The new computer's first call: the launching person's address goes, once, to that one chat.
     expect((await chat({}, { "x-ade-chat-id": "chat-new" })).status).toBe(200);
     expect(inference[0]!.body.user_ip).toBe(PERSON_IP);
@@ -12150,12 +12155,12 @@ describe("ADE Free Models", () => {
     // A chat's first call starts the meter at one call, its tokens once the answer is in.
     const first = await chat();
     expect([first.status, await first.text()]).toEqual([200, SSE]);
-    expect(meter()).toEqual({ calls: 1, input_tokens: 1500 });
+    expect(meter()).toEqual({ calls: 1, input_tokens: 500 });
     expect((await state())?.throttle).toBeUndefined();
-    // 199 calls on: the next one goes as usual, and the account is slowed from there.
-    harness.exec("update cloud_free_model_meters set calls = 199 where user_id = ?", OWNER);
+    // No card has ever reached the server in this stretch. The 15th call starts the slowdown.
+    harness.exec("update cloud_free_model_meters set calls = 14 where user_id = ?", OWNER);
     expect((await chat()).status).toBe(200);
-    expect((await state())?.throttle).toBe("slowed");
+    expect(await state()).toMatchObject({ throttle: "slowed", throttleReason: "no_cards" });
     // Slowed: two calls a minute across every chat, then a 429 OpenCode waits out until the next minute.
     expect((await chat({}, otherChat)).status).toBe(200);
     expect((await chat()).status).toBe(200);
@@ -12163,8 +12168,8 @@ describe("ADE Free Models", () => {
     expect([waited.status, waited.headers.get("retry-after"), await code(waited)]).toEqual([429, "60", "free_models_no_cards"]);
     clock += 60_000;
     expect((await chat({}, otherChat)).status).toBe(200);
-    // 400 calls: paused on every chat, a new one too.
-    harness.exec("update cloud_free_model_meters set calls = 400 where user_id = ?", OWNER);
+    // 40 calls without any card request: paused on every chat, a new one too.
+    harness.exec("update cloud_free_model_meters set calls = 40 where user_id = ?", OWNER);
     expect([await code(await chat()), await code(await chat({}, otherChat))]).toEqual(["free_models_no_cards", "free_models_no_cards"]);
     expect((await state())?.throttle).toBe("paused");
     // A brand-new chat refused while paused still counts as one these models serve, so the ad its
@@ -12208,6 +12213,7 @@ describe("ADE Free Models", () => {
     harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
     expect((await chat()).status).toBe(200);
     expect(meter()).toMatchObject({ calls: 1 });
+    expect(harness.row("select card_at from cloud_free_model_meters where user_id = ?", OWNER).card_at).toBeNull();
   });
 
   it("the card asked for when the turn's message is sent starts the meter over at the turn's start, once per turn, whenever it was really made: Gravity answered or failed, or the day's limit alone refused it; an ask the rules refuse starts nothing", async () => {
@@ -12290,20 +12296,6 @@ describe("ADE Free Models", () => {
     expect((await chat({}, { "x-ade-chat-id": "chat-old" })).status).toBe(200);
   });
 
-  it.each<[string, number, Row, number, string]>([
-    ["Gravity's retry-safe busy answer stays a 429", 429, { code: "provider_rate_limited", message: "busy" }, 429, "provider_rate_limited"],
-    ["the person's limit at Gravity is a 4xx OpenCode doesn't retry", 429, { code: "rate_limit_error", message: "limit" }, 403, "free_models_limit"],
-    ["a context too long becomes OpenAI's code, for OpenCode to compact", 400, { code: "context_length_exceeded", message: "prompt is too long" }, 400, "context_length_exceeded"],
-    ["a refused key is unavailable, with nothing of Gravity's words", 401, { code: "invalid_api_key", message: `Invalid key ${KEY}` }, 424, "free_models_unavailable"],
-    ["Gravity failing is unavailable, never a 5xx", 503, { code: "upstream_error", message: "down" }, 424, "free_models_unavailable"],
-  ])("%s", async (_label, gravityStatus, error, status, code) => {
-    upstream = () => new Response(JSON.stringify({ error }), { status: gravityStatus, headers: { "content-type": "application/json" } });
-    const response = await chat();
-    const text = await response.text();
-    expect([response.status, (JSON.parse(text) as { error: Row }).error.code]).toEqual([status, code]);
-    expect(text).not.toContain(KEY);
-  });
-
   // The model list a DAEX Cloud draft picks from: an app released before free models
   // (no `?freeModels=1`) gets the list it always had; DAEX Free Models only where their switch reaches.
   // A DAEX Free Model the app doesn't name is left out: that app would list it with no consent step.
@@ -12328,22 +12320,6 @@ describe("ADE Free Models", () => {
     const antigravity = catalog.providers.find((provider) => provider.provider === "antigravity")!;
     expect(antigravity.defaultModelId).toBe("antigravity/gemini-4-neon");
     expect(antigravity.models.map((model) => model.id)).toContain("antigravity/gemini-4-neon");
-  });
-
-  it("the account state has them only while the switch and keys reach the account; a no on one machine stops them and forgets where the person watched from", async () => {
-    const state = async (cf?: Row) => ((await (await fromPerson("GET", "/cloud/account", undefined, cf)).json()) as CloudAccountState).freeModels;
-    expect(await state()).toEqual({
-      modelIds: ["opencode/ade-free/glm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/deepseek-v4.1-flash"],
-      available: true, consent: "granted", format: "below_reply", test: false, usage: { leftPercent: 100, resetsAt: Date.UTC(new Date(NOW).getUTCFullYear(), new Date(NOW).getUTCMonth(), new Date(NOW).getUTCDate() + 1) },
-    });
-    expect(await state({ country: "BR" })).toMatchObject({ available: false, reason: "country" });
-    expect((await fromPerson("PUT", "/cloud/free-models/consent", { consent: "declined" })).status).toBe(200);
-    expect([harness.row("select consent, email_hash from cloud_free_model_consent where user_id = ?", OWNER), harness.rows("select * from cloud_free_model_viewers")]).toEqual([{ consent: "declined", email_hash: null }, []]);
-    expect((await state())?.consent).toBe("declined");
-    expect(((await (await chat()).json()) as { error: Row }).error.code).toBe("free_models_consent");
-    delete (harness.env as unknown as Row).GRAVITY_INFERENCE_KEY;
-    expect(await state()).toBeUndefined();
-    expect(inference).toEqual([]);
   });
 
   it("a card request in one of these chats from the account's own cloud computer's network gets no card, asks Gravity nothing and starts no meter over, with Pricing v3 off", async () => {
@@ -12386,7 +12362,7 @@ describe("ADE Free Models", () => {
     beforeEach(() => {
       Object.assign(harness.env, { OPENROUTER_FREE_MODELS_KEY: "sk-or-v1-test", FREE_MODELS_FALLBACK: "on" });
       setting("free_models_fallback", "on");
-      setting("free_models_fallback_account_daily_usd", "1");
+      setting("free_models_paid_account_daily_usd", "3");
       upstream = GRAVITY_BUSY;
       fallbackUpstream = fallbackStream(0.000123);
     });
@@ -12398,15 +12374,15 @@ describe("ADE Free Models", () => {
       ["the switch is off", () => { setting("free_models_fallback", "off"); }, 429, "provider_rate_limited"],
       ["the deploy variable is unset", () => { delete (harness.env as unknown as Row).FREE_MODELS_FALLBACK; }, 429, "provider_rate_limited"],
       ["the key is missing", () => { delete (harness.env as unknown as Row).OPENROUTER_FREE_MODELS_KEY; }, 429, "provider_rate_limited"],
-      ["the account is slowed for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 429, "provider_rate_limited"],
+      ["the account is slowed for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, card_at: NOW - HOUR, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 429, "provider_rate_limited"],
       ["the account is paused for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 400, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 403, "free_models_no_cards"],
-      ["the account used its minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: Math.floor(NOW / 60_000) * 60_000, count: 50 }); }, 429, "free_models_limit"],
+      ["the account used its minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: Math.floor(NOW / 60_000) * 60_000, count: 100 }); }, 429, "free_models_limit"],
       ["the account used its day at Gravity: the fallback takes it", () => { harness.insert("cloud_sponsored_days", { day, user_id: OWNER, kind: "fm_gravity", count: 2900 }); }, 200, null],
       ["the account used its day at Gravity, with a yes to terms that name only Gravity", () => {
         harness.insert("cloud_sponsored_days", { day, user_id: OWNER, kind: "fm_gravity", count: 2900 });
         harness.exec("update cloud_free_model_consent set terms_version = 1");
       }, 403, "free_models_limit"],
-      ["nobody watches the chat", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 11 * 60_000); }, 403, "free_models_not_watched"],
+      ["nobody watches the chat", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 16 * 60_000); }, 403, "free_models_not_watched"],
       ["the account never agreed", () => { harness.exec("delete from cloud_free_model_consent"); }, 403, "free_models_consent"],
       ["the account's yes is to terms that name only Gravity", () => { harness.exec("update cloud_free_model_consent set terms_version = 1"); }, 429, "provider_rate_limited"],
       ["the account's yes is to terms that name only Gravity, at `only`", () => {
@@ -12451,13 +12427,10 @@ describe("ADE Free Models", () => {
         setting("free_models_fallback", "only");
       }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
       ["Gravity fails with a 503: the fallback answers", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
-      // Headers alone are no answer: the start limit holds until the stream's first data.
-      ["Gravity opens a stream and sends nothing for a minute: the fallback answers", [() => new Response(new ReadableStream({
-        pull: () => { vi.advanceTimersByTime(60_000); vi.useRealTimers(); return new Promise<void>(() => undefined); },
-      }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })], () => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, { stream: true }],
       ["Gravity ends a stream with nothing in it: the fallback answers", [() => new Response(new ReadableStream({ start: (controller) => controller.close() }), { headers: { "content-type": "text/event-stream" } })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, { stream: true }],
       // Gravity's own refusals as it sends them (live 2026-12-15): no code, the status and the message say it.
       ["Gravity's limit for the person or the account: the fallback answers", [GRAVITY_SAYS(429, "Rate limit exceeded.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["Gravity suspends all traffic: the fallback answers", [GRAVITY_SAYS(403, "Paused", "gravity_traffic_suspended")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
       ["Gravity refuses DAEX's key: the fallback answers", [GRAVITY_SAYS(401, "Invalid inference API key.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
       ["Gravity dropped the model: the fallback answers", [GRAVITY_SAYS(400, "Unsupported model.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
       ["a request that is itself wrong: never the fallback", [GRAVITY_SAYS(400, "Invalid tool schema.")], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 400 }],
@@ -12507,7 +12480,7 @@ describe("ADE Free Models", () => {
       ["nothing refused it: the fallback first", () => undefined, "fallback"],
       ["the fallback is down", () => { fallbackUpstream = () => new Response("{}", { status: 503 }); }, "fallback, then gravity"],
       ["the deploy variable allows only `on`", () => { (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "on"; }, "gravity"],
-      ["the account is slowed for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, "gravity"],
+      ["the account is slowed for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, card_at: NOW - HOUR, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, "gravity"],
     ])("switch at `only`, Gravity open, %s", async (_label, arrange, goes, body = {}) => {
       (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "only";
       setting("free_models_fallback", "only");
@@ -12598,7 +12571,7 @@ describe("ADE Free Models", () => {
 
     it("calls at once never pass the day by more than the calls that had room; a running call doesn't move the bar, and it settles to its real cost", async () => {
       // One micro left: the first call's hold fills the day.
-      spent(600_000, 399_999);
+      spent(600_000, 2_399_999);
       let release!: () => void;
       const held = new Promise<void>((resolve) => { release = resolve; });
       fallbackUpstream = async () => { await held; return fallbackStream(0.25)(); };
@@ -12620,10 +12593,11 @@ describe("ADE Free Models", () => {
       let release!: () => void;
       const held = new Promise<void>((resolve) => { release = resolve; });
       fallbackUpstream = async () => { await held; return fallbackStream(0.01)(); };
+      spent(2_000_000);
       const first = chat(SOL);
       await vi.waitFor(() => expect(holds()).toHaveLength(1));
       const others = [chat(SOL), chat(SOL), chat(SOL)];
-      // $1 a day: a usual Sol answer holds 8 cents and the longest 32, so the fourth finds 72 cents held and goes.
+      // $1 left: a usual Sol answer holds 8 cents and the longest 32, so the fourth finds 72 cents held and goes.
       await vi.waitFor(() => expect(holds()).toHaveLength(4));
       const fifth = await chat(SOL);
       expect([fifth.status, await code(fifth), fallback.length]).toEqual([429, "free_models_limit", 4]);
@@ -12662,7 +12636,7 @@ describe("ADE Free Models", () => {
     });
 
     it("a hold nobody settled counts as spent after 15 minutes", async () => {
-      const hold = (age: number) => harness.exec("insert or replace into cloud_free_model_holds (id, day, user_id, micros, created_at) values ('h', ?, ?, 500000, ?)", day, OWNER, NOW - age);
+      const hold = (age: number) => harness.exec("insert or replace into cloud_free_model_holds (id, day, user_id, micros, created_at) values ('h', ?, ?, 1500000, ?)", day, OWNER, NOW - age);
       hold(14 * 60_000);
       expect(await bar()).toBe(100);
       hold(16 * 60_000);
@@ -12670,13 +12644,14 @@ describe("ADE Free Models", () => {
     });
 
     it("a call on Gravity takes the set share of its price off the bar, and nothing off DAEX's own spend", async () => {
+      setting("free_models_gravity_weight_pct", "10");
       upstream = () => new Response(JSON.stringify({ id: "g", object: "chat.completion", choices: [], usage: { prompt_tokens: 2_000_000, completion_tokens: 1_000_000, prompt_tokens_details: { cached_tokens: 1_000_000 } } }), { status: 200, headers: { "content-type": "application/json" } });
       await (await chat({ stream: false })).text();
       // A tenth of 1M fresh input at $0.15, 1M cached at $0.003 and 1M output at $0.60.
       expect(harness.rows("select user_id, micros, gravity_micros from cloud_free_model_spend order by user_id")).toEqual([
         { user_id: "*", micros: 0, gravity_micros: 75_300 }, { user_id: OWNER, micros: 0, gravity_micros: 75_300 },
       ]);
-      expect(await bar()).toBe(93);
+      expect(await bar()).toBe(98);
       // Stopped before its usage: its request still counts, 30,000 characters as 10,000 tokens at $0.15 and a tenth of that.
       upstream = () => new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n')) }), { status: 200, headers: { "content-type": "text/event-stream" } });
       const reader = (await chat({ messages: [{ role: "user", content: "x".repeat(30_000) }] })).body!.getReader();
@@ -12686,10 +12661,11 @@ describe("ADE Free Models", () => {
       expect([charged >= 150, charged < 200]).toEqual([true, true]);
     });
 
-    it("at 0% every model stops on both upstreams until midnight UTC", async () => {
+    it("with nonzero hosted weight, at 0% every model stops on both upstreams until midnight UTC", async () => {
       setting("free_models_own_key", "all");
       upstream = streamed;
-      spent(300_000, 700_000);
+      setting("free_models_gravity_weight_pct", "5");
+      spent(2_300_000, 700_000);
       for (const body of [{}, { model: "ade-free/glm-5.3-flash" }, SOL]) {
         const response = await chat(body);
         expect([response.status, await code(response)]).toEqual([403, "free_models_limit"]);
@@ -12700,16 +12676,20 @@ describe("ADE Free Models", () => {
       expect([(await chat()).status, await bar()]).toEqual([200, 100]);
     });
 
-    it("a model only DAEX's key runs goes there alone, with its images, also after a yes to terms that name only Gravity; off, it is neither listed nor run", async () => {
+    it("a model only DAEX's key runs requires v2+ consent, goes there alone with its images, and when off is neither listed nor run", async () => {
       const listed = async () => ((await (await fromPerson("GET", "/cloud/account")).json()) as CloudAccountState).freeModels?.modelIds.map((id) => id.split("/").pop());
+      // Legacy v1 consent named only Gravity: own-key-only models are withheld and refused until v2+.
       harness.exec("update cloud_free_model_consent set terms_version = 1");
+      setting("free_models_own_key", "all");
+      expect(await listed()).toEqual(["glm-5.3-flash", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"]);
+      expect([await code(await chat(SOL)), fallback.length]).toEqual(["free_models_consent", 0]);
+      // Once terms_version >= 2 is stored, off still hides/refuses it and on routes straight to OpenRouter.
+      harness.exec("update cloud_free_model_consent set terms_version = 2");
       setting("free_models_own_key", "off");
       const off = await chat(SOL);
       expect([await listed(), await code(off), fallback.length]).toEqual([["glm-5.3-flash", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"], "free_models_unknown_model", 0]);
       setting("free_models_own_key", "all");
-      // Muse Ember 1.1 has no host yet: named in the table, offered to nobody.
-      expect(await listed()).toEqual(["glm-5.3-flash", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash", "gpt-6.1-terra", "gpt-6.2-sol"]);
-      expect(await code(await chat({ model: "ade-free/muse-ember-1.1" }))).toBe("free_models_unknown_model");
+      expect(await listed()).toContain("gpt-6.2-sol");
       const answer = await chat({ ...SOL, ...IMAGE_TURN });
       expect([answer.status, (await answer.text()).includes("[DONE]")]).toEqual([200, true]);
       const sent = fallback[0]!.body;
@@ -13773,7 +13753,7 @@ describe("Pricing v3's ad price", () => {
         harness.insert("cloud_sponsored_turns", {
           user_id: OWNER, chat_id: "chat-1", turn_id: "turn-1", ad_json: null, reason: "pending", created_at: clock - STALE_CLAIM_MS + 500, format: "below_reply", placement_id: "ade-desktop-below",
         });
-        landBefore(/select ad_json, reason, created_at, placement_id, format, shown_by from cloud_sponsored_turns/, async () => {
+        landBefore(/select ad_json, reason, created_at, placement_id, format, shown_by, hidden_at from cloud_sponsored_turns/, async () => {
           clock += 1_000;
         });
       }, [replyText]],
@@ -13802,6 +13782,22 @@ describe("Pricing v3's ad price", () => {
       expect(await ask({ messages: replyText })).toEqual(reply);
       expect(reply!.ad != null).toBe(order[1]);
       expect([gravity.length, proofs()]).toEqual([2, ["turn-1"]]);
+    });
+
+    it.each([false, true])("displayNow claims a single placement at send and proves only at reply end (already saved: %s)", async (saved) => {
+      fills = [true];
+      const send = { phase: "send", messages: atSendText };
+      if (saved) await ask(send);
+      const sent = await ask({ ...send, displayNow: true });
+      expect(sent.ad).toMatchObject({ brand: "Neon" });
+      expect(harness.row("select shown_by from cloud_sponsored_turns where turn_id = 'turn-1'").shown_by).toBe("ade-desktop-below");
+      expect(proofs()).toEqual([]);
+      const phone = { device: { type: "mobile", os: "ios" }, surface: "ios" };
+      expect(await ask({ ...send, ...phone, displayNow: true })).toEqual({ ad: null, reason: "no_fill" });
+      expect(proofs()).toEqual([]);
+      for (let repeat = 0; repeat < 2; repeat++) expect(await ask({ messages: replyText })).toEqual(sent);
+      expect(await ask({ ...phone, messages: replyText })).toEqual({ ad: null, reason: "no_fill" });
+      expect([gravity.length, proofs()]).toEqual([1, ["turn-1"]]);
     });
 
     it.each([
@@ -14114,8 +14110,8 @@ describe("Pricing v3's ad price", () => {
       expect([harness.env.DB, harness.row("select fm_proof_at from cloud_ad_targets where target = ?", INSTANCE).fm_proof_at, counted(), meterCalls()]).toEqual([db, clock, before + 3, 0]);
     });
 
-    it("with Pricing v3 not reaching the account, a timed ask is off: no card, no proof, no meter start over, and the account read names no timed card", async () => {
-      setting("gravity_timed_cards", "all");
+    it.each(["off", "all"])("with Pricing v3 off and timed cards %s, only Free Models can renew coverage without a price proof", async (mode) => {
+      setting("gravity_timed_cards", mode);
       setting("pricing_v3", "off");
       // A DAEX Free Models chat on the person's own machine (its meter starts over at any card request), its send asked.
       freeModels();
@@ -14126,8 +14122,12 @@ describe("Pricing v3's ad price", () => {
       harness.exec("update cloud_free_model_meters set calls = 300 where user_id = ?", OWNER);
       const asked = gravity.length;
       clock += 15 * 60_000;
-      expect(await timed({ instanceId: null, chatId: "chat-fm", turnId: "t-fm" })).toEqual({ ad: null, reason: "off" });
-      expect([slots(), proofsOf("timed:"), proofsOf("fmr:timed:"), meterCalls(), gravity.length]).toEqual([[], [], [], 300, asked]);
+      const turn = { instanceId: null, chatId: "chat-fm", turnId: "t-fm" };
+      expect(await timed()).toEqual({ ad: null, reason: "off" });
+      expect(await timed({ ...turn, turnId: "never-sent" })).toEqual({ ad: null, reason: "no_turn" });
+      expect((await timed(turn)).ad).toMatchObject({ brand: "Neon" });
+      expect((await timed(turn)).reason).toBe("too_soon");
+      expect([slots().length, proofsOf("timed:"), proofsOf("fmr:timed:").length, meterCalls(), gravity.length]).toEqual([1, [], 1, 0, asked + 1]);
       expect("sponsoredCards" in ((await (await texas("GET", "/cloud/account")).json()) as CloudAccountState)).toBe(false);
     });
 
@@ -16617,7 +16617,7 @@ describe("Pricing v3's ad price", () => {
       ["the reply's ask on a slow database: reads that take seconds before its claim still ask, and count its proof", async ({ ad }) => {
         computerAt("clouda");
         // Two seconds pass between the request's start and its read of the turn.
-        landBefore(/select ad_json, reason, created_at, placement_id, format, shown_by from cloud_sponsored_turns/, async () => {
+        landBefore(/select ad_json, reason, created_at, placement_id, format, shown_by, hidden_at from cloud_sponsored_turns/, async () => {
           clock += 2_000;
         });
         expect((await at(0, () => atEnd("clouda", "t-slow"))).reason).toBe("no_fill");

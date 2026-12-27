@@ -1617,6 +1617,7 @@ struct WorkModelIdMatcher {
 }
 
 func workKnownModelDisplayName(_ raw: String?) -> String? {
+  if let free = workAdeFreeModel(modelId: raw) { return free.displayName }
   switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "" {
   case "muse/muse-spark-1.3", "muse-spark-1.3", "muse-spark":
     return "Muse Spark 1.3"
@@ -1726,6 +1727,7 @@ private func workProviderDisplayName(
     }
     return workPiProviderLabel(providerKey)
   }
+  if providerKey.lowercased() == "openrouter" { return "API gateway" }
   if let curated = curatedGroups
     .first(where: { $0.key == groupKey })?
     .providers
@@ -1751,7 +1753,6 @@ private func workProviderDisplayName(
   case "xai": return "xAI"
   case "deepseek": return "DeepSeek"
   case "lmstudio": return "LM Studio"
-  case "openrouter": return "OpenRouter"
   case "groq": return "Groq"
   case "ollama": return "Ollama"
   case "together": return "Together"
@@ -1869,6 +1870,7 @@ func workPiProviderLabel(_ provider: String) -> String {
   case "anthropic": return "Anthropic"
   case "openai": return "OpenAI"
   case "openai-codex": return "OpenAI Codex"
+  case "openrouter": return "API gateway"
   case "google": return "Google"
   case "google-gemini-cli": return "Google Gemini CLI"
   case "google-antigravity": return "Google Antigravity"

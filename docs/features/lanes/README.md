@@ -72,6 +72,7 @@ Renderer (`apps/desktop/src/renderer/`):
 | `components/lanes/LaneBranchDrift.tsx` | Drift chips. |
 | `components/lanes/CreateLaneDialog*.tsx`, `LaneStartPicker.tsx`, `lib/pendingLaneCreates.ts` | New lane dialog; background create against the binding fixed at submit. |
 | `components/lanes/ManageLaneDialog.tsx`, `LaneContextMenu.tsx`, `laneContextMenuItems.tsx` | Manage/archive/delete; `buildLaneMenuGroups`, the one action inventory (shared with Work). |
+| `components/lanes/laneDelete/` | [The one delete window](#one-delete-window): `useLaneDelete` (choices, checks, ticks), `LaneDeleteForm`, `openLaneDelete`, `runLaneDeletes`. |
 | `components/lanes/lanePageModel.ts` | `selectLanePrs` / `selectChatPrs` ([PRs](../pull-requests/README.md#lane-surfaces-and-chat-surfaces-need-two-different-selectors)). |
 | `hooks/useLaneListInvalidation.ts`, `lib/laneReadCache.ts`, `lib/laneDeleteProgress.ts` | Event-driven refresh, read coalescing, delete progress. |
 | `components/laneShare/` | Lane sharing UI (owner; `guest/` for the guest). |
@@ -351,6 +352,26 @@ checkout or `.ade/worktrees` itself, and never through a symlink.
 - **Rename aside:** the folder is renamed aside (`.<name>.ade-deleting-<hex>`), its git record is dropped, and it is removed in the background, so the worktree queue (every create and delete in the project) is held for milliseconds, not the 16-28 s a large `git worktree remove` took on macOS. Off Windows this is only for a direct child of `.ade/worktrees`. Lane deletes, archives and failed creates never run `git worktree prune`: it would also drop another lane whose folder is missing at that moment (an unplugged drive), and the reconcile then its row. They drop one record: the lane's own (`findOwnWorktreeRecord`: found from its `.git` pointer before the move, under this project's git dir, pointing back at the folder), or by its path through git once the folder has left it (`dropGoneWorktreeRecord`). Windows renames any registered lane folder, waiting for handles to close. A brain that stopped during the removal leaves the rest; the next delete finishes it (`sweepLaneDeletingTrash`), or 90 s after the project opens `sweepLaneTrashLeftBefore`, which takes only what was there at the open.
 - Every whole-folder removal runs in a child process (`removeTreeOffProcess`): a recursive `fs.rm` in the brain blocked its I/O threads for 30 s on a large folder.
 - A delete on another machine answers once its checks pass (`background`) and the window follows `lane.listDeleteProgress`.
+
+### One delete window
+
+Every delete of a lane shows the same choices (`components/lanes/laneDelete/`):
+the lane menus, a batch, Delete Lead, History, Settings › Deleted & Archived,
+Free up space and the limit card. `openLaneDelete` is the window for code outside
+React; Manage lane, Delete Lead and the limit card draw `LaneDeleteForm` in their own dialog.
+
+- **Choices:** folder and local branch go. Branch on GitHub is off, and its row
+  names the pull request it closes. Keep the chats is off: a local lane's chats go on
+  as copies in the main checkout (`DeleteLaneArgs.keepChats`), a cloud lane's stay in
+  Work to read. A choice that can't apply stays in view, dimmed, with the reason.
+- **Work that is only here** is named before the delete and needs a tick. The tick
+  covers the work on screen: more work found later needs a new one. Nothing shows when nothing would be lost.
+- **A sleeping lane is never woken for a check.** The window says that it couldn't
+  be checked. DAEX Cloud saves a copy before every delete; when it can't, one more
+  question offers "Delete without a copy" (`removeCloudLane`).
+- **The result** is one toast: what went, what stayed and why (`runLaneDeletes`).
+- `deleteGithubBranch` deletes a cloud lane's branch from any open copy of its project.
+  It refuses the project's own branch and one that a lane there is on.
 
 ### What a deleted lane leaves behind
 

@@ -137,6 +137,41 @@ export function MuseLogo({ size = 16, className }: LogoProps) {
   return <LobeStaticMark src={museMarkSrc} size={size} className={className} />;
 }
 
+/**
+ * Particle's geometric halftone-sphere emblem, drawn in `currentColor` with
+ * graduated dot radii and contrast so it stays crisp on both dark and light themes.
+ */
+export function ParticleLogo({ size = 16, className }: LogoProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="currentColor"
+      aria-hidden
+      className={cn("block shrink-0", className)}
+    >
+      <circle cx="12" cy="12" r="10.25" fill="none" stroke="currentColor" strokeWidth="1.25" strokeOpacity="0.26" />
+      {/* Upper-left highlight cluster (dense, full ink) */}
+      <circle cx="8.2" cy="7.4" r="2.05" fillOpacity="0.96" />
+      <circle cx="12.3" cy="6.2" r="1.8" fillOpacity="0.92" />
+      <circle cx="6.2" cy="11.3" r="1.8" fillOpacity="0.92" />
+      <circle cx="10.3" cy="10.6" r="1.75" fillOpacity="0.88" />
+      {/* Mid-band transition */}
+      <circle cx="16.1" cy="7.7" r="1.45" fillOpacity="0.72" />
+      <circle cx="14.2" cy="10.8" r="1.45" fillOpacity="0.74" />
+      <circle cx="7.4" cy="15.3" r="1.45" fillOpacity="0.72" />
+      <circle cx="11.5" cy="14.5" r="1.35" fillOpacity="0.66" />
+      {/* Lower-right halftone tail */}
+      <circle cx="17.8" cy="11.6" r="1.15" fillOpacity="0.48" />
+      <circle cx="15.5" cy="14.6" r="1.1" fillOpacity="0.46" />
+      <circle cx="10.5" cy="18.1" r="1.05" fillOpacity="0.44" />
+      <circle cx="14.4" cy="17.9" r="0.9" fillOpacity="0.34" />
+      <circle cx="17.4" cy="15.7" r="0.85" fillOpacity="0.3" />
+    </svg>
+  );
+}
+
 export function DevinLogo({ size = 16, className }: LogoProps) {
   return <LobeStaticMark src={devinMarkSrc} size={size} className={cn("rounded-[3px]", className)} />;
 }
@@ -282,7 +317,10 @@ export function ProviderLogo({
     case "pi":
       return <PiLogo size={size} className={className} />;
     case "muse":
+    case "meta":
       return <MuseLogo size={size} className={className} />;
+    case "particle":
+      return <ParticleLogo size={size} className={className} />;
     case "devin":
       return <DevinLogo size={size} className={className} />;
     case "opencode":
@@ -374,7 +412,10 @@ export function ModelRowLogo({
     const sub = openCodeProviderId.trim().toLowerCase();
     // A DAEX Free Model wears its maker's mark; the DAEX mark stays on their tab.
     const adeFree = sub === ADE_FREE_OPENCODE_PROVIDER_ID ? adeFreeModelById(modelId) : null;
-    if (adeFree) return <ProviderLogo family={adeFree.maker} size={size} className={className} />;
+    if (adeFree) {
+      if (adeFree.maker === "anthropic") return <Claude.Avatar size={size} className={c} />;
+      return <ProviderLogo family={adeFree.maker} size={size} className={className} />;
+    }
     if (sub === "anthropic") return <Claude.Avatar size={size} className={c} />;
     if (sub === "openai") return <OpenAI size={size} className={lobeMarkClass(cn("opacity-95", className))} />;
     if (sub === "google") return <Gemini.Color size={size} className={c} />;

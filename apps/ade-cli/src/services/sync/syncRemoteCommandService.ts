@@ -1,4 +1,5 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
+import { readDeleteLaneTarget } from "../../../../desktop/src/shared/laneDeleteFollow";
 import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
 import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../../desktop/src/shared/lead";
 import { spawnTakeoverMark, unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
@@ -233,7 +234,7 @@ import type {
   CreatePrFromLaneArgs,
   CreateGitHubPrStackArgs,
   DeleteLaneArgs,
-  DeletedLaneSnapshot,
+  DeleteLaneResult,
   DeletePrArgs,
   GetDiffChangesArgs,
   GetFileDiffArgs,
@@ -2434,11 +2435,13 @@ function parseArchiveLaneArgs(value: Record<string, unknown>, action: string): A
 
 function parseDeleteLaneArgs(value: Record<string, unknown>): DeleteLaneArgs {
   return {
-    laneId: requireString(value.laneId, "lanes.delete requires laneId."),
+    ...readDeleteLaneTarget(value),
     deleteBranch: asOptionalBoolean(value.deleteBranch),
     deleteRemoteBranch: asOptionalBoolean(value.deleteRemoteBranch),
     ...(asTrimmedString(value.remoteName) ? { remoteName: asTrimmedString(value.remoteName)! } : {}),
     force: asOptionalBoolean(value.force),
+    ...(value.keepChats === true ? { keepChats: true } : {}),
+    ...(value.onlyIfArchived === true ? { onlyIfArchived: true } : {}),
   };
 }
 
@@ -4285,7 +4288,7 @@ function resolveLaneWorktreePathForSync(args: SyncRemoteCommandServiceArgs, lane
 async function deleteLaneWithRuntimeCleanup(
   args: SyncRemoteCommandServiceArgs,
   payload: Record<string, unknown>,
-): Promise<{ ok: true; savedWork: DeletedLaneSnapshot | null }> {
+): Promise<{ ok: true } & DeleteLaneResult> {
   const deleteArgs = parseDeleteLaneArgs(payload);
   const teardownEnv = await buildLaneEnvTeardown(
     {
@@ -4302,7 +4305,7 @@ async function deleteLaneWithRuntimeCleanup(
   const result = await args.laneService.delete(deleteArgs, { teardownEnv });
   args.portAllocationService?.release(deleteArgs.laneId);
   // The phone offers to restore what the delete kept.
-  return { ok: true, savedWork: result.savedWork ?? null };
+  return { ok: true, ...result, savedWork: result.savedWork ?? null };
 }
 
 /**
@@ -4862,6 +4865,8 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("lanes.listDeleted", { viewerAllowed: true }, async () => args.laneService.listDeletedLanes());
   register("lanes.restoreDeleted", { viewerAllowed: true }, async (payload) =>
     args.laneService.restoreDeletedLane({ id: requireString(payload.id, "lanes.restoreDeleted requires id.") }));
+  register("lanes.deleteGithubBranch", { viewerAllowed: true }, async (payload) =>
+    args.laneService.deleteGithubBranch({ branchRef: requireString(payload.branchRef, "lanes.deleteGithubBranch requires branchRef.") }));
   register("lanes.removeDeleted", { viewerAllowed: true }, async (payload) =>
     args.laneService.removeDeletedLane({ id: requireString(payload.id, "lanes.removeDeleted requires id.") }));
   // A stop is only worth anything now, so neither is queued.

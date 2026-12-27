@@ -308,6 +308,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
   const PERSON_IP = "203.0.113.7";
   const DEVICE = { type: "desktop", os: "macos", osVersion: "15.1", ua: "ADE/1.2.133" };
   const SOL = { model: "ade-free/gpt-6.2-sol" };
+  const MINIMAX = { model: "ade-free/minimax-m3.1-flash" };
   const day = new Date(NOW).toISOString().slice(0, 10);
   /** An answer's stream; `cost` is OpenRouter's own figure for it. */
   const answer = (cost?: number) => () => new Response([
@@ -362,7 +363,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
       GRAVITY_API_KEY: "gravity-key", GRAVITY_INFERENCE_KEY: "gr_inf_secret_key_1", GRAVITY_INFERENCE: "all", GRAVITY_LIVE: "1",
       OPENROUTER_FREE_MODELS_KEY: "sk-or-v1-test", FREE_MODELS_FALLBACK: "on",
     });
-    for (const [key, value] of [["gravity_inference", "all"], ["gravity_live", "on"], ["free_models_fallback", "on"], ["free_models_own_key", "all"], ["free_models_fallback_account_daily_usd", "3"]]) setting(key!, value!);
+    for (const [key, value] of [["gravity_inference", "all"], ["gravity_live", "on"], ["free_models_fallback", "on"], ["free_models_own_key", "all"]]) setting(key!, value!);
     seedAccount(harness, OWNER, { plan: "paid", paid_plan: "pro" });
     harness.insert("cloud_free_model_consent", { user_id: OWNER, consent: "granted", email_hash: "e".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
     harness.insert("cloud_free_model_viewers", { user_id: OWNER, chat_id: "chat-1", ip: PERSON_IP, ua: "ADE/1", device_type: "desktop", os: "macos", country: "US", seen_at: NOW });
@@ -389,6 +390,8 @@ describe("DAEX Free Models on DAEX's own key", () => {
   it("every account together never passes the hard daily cap, calls at once included; then only DAEX's own key stops, with a plain sentence and one email to the owner", async () => {
     Object.assign(harness.env, { RESEND_API_KEY: "re_test", CLOUD_ALERT_EMAIL: "owner@example.test" });
     setting("free_models_fallback_hard_daily_usd", "20");
+    // Keep the account covered while testing the fleet cap with a single answer over the no-card pause.
+    await fromPerson("POST", "/cloud/sponsored/ad", { instanceId: null, chatId: "chat-1", turnId: "msg-1", phase: "send", device: DEVICE, messages: [{ role: "user", content: "hi" }] });
     // 50 cents left: room for the longest Sol answer (32 cents) of one call, whoever asks, and not for two of them.
     harness.insert("cloud_free_model_spend", { day, user_id: "*", micros: 19_500_000, calls: 9 });
     // Another account's long answer, just stopped before its cost came: it still counts at the most it can cost, not at
@@ -459,8 +462,8 @@ describe("DAEX Free Models on DAEX's own key", () => {
     expect([reported.length, modelDays().every((row) => Number(row.cost_micros) >= Number(row.model_cost_micros))]).toEqual([2, true]);
   });
 
-  it("DAEX's own money spent with no card asked for slows the account at 50 cents and pauses it at a dollar, long before the calls would; a card request covers the half hour after it", async () => {
-    setting("free_models_fallback_account_daily_usd", "10");
+  it("DAEX's own money spent with no card asked for slows the account at 50 cents and pauses it at a dollar, long before the calls would; a card request covers 45 minutes after it", async () => {
+    setting("free_models_paid_account_daily_usd", "10");
     // Two calls at once, and the first to start is the last to answer: both are this stretch's money.
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
@@ -474,7 +477,13 @@ describe("DAEX Free Models on DAEX's own key", () => {
     await (await slow).text();
     await vi.waitFor(() => expect(harness.rows("select * from cloud_free_model_holds")).toEqual([]));
     expect(harness.row("select own_key_micros from cloud_free_model_meters where user_id = ?", OWNER).own_key_micros).toBe(300_000);
-    harness.exec("delete from cloud_free_model_meters");
+    // Without any card, even a single 20-cent charge pauses the account. Ten cents slows it.
+    expect(await code(await chat(SOL))).toBe("free_models_no_cards");
+    harness.exec("update cloud_free_model_meters set own_key_micros = 100000");
+    expect(await (await harness.send(OWNER, "GET", "/cloud/account")).json()).toMatchObject({
+      freeModels: { throttle: "slowed", throttleReason: "no_cards" },
+    });
+    harness.exec("update cloud_free_model_meters set card_at = ?, calls = 0, own_key_micros = 0", clock - HOUR);
     ownKeyAnswer = answer(0.3);
     const statuses: Array<[number, string | null]> = [];
     for (let call = 0; call < 6; call += 1) {
@@ -497,9 +506,13 @@ describe("DAEX Free Models on DAEX's own key", () => {
       return codes;
     };
     expect(await reply(5)).toEqual([null, null, null, null, null]);
-    // One more of that reply, stopped; its cost comes when the half hour is over, and is still that ad's.
+    // One more of that reply, stopped; its cost comes when coverage is over, and is still that ad's.
     harness.insert("cloud_free_model_holds", { id: "late", day, user_id: OWNER, micros: 100, created_at: clock, stopped_at: clock, alias: "gpt-6.2-sol", generation_id: "gen-1" });
-    clock += 31 * MINUTE;
+    clock += 45 * MINUTE;
+    harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
+    expect(await reply(1)).toEqual([null]);
+    expect(harness.row("select own_key_micros from cloud_free_model_meters where user_id = ?", OWNER).own_key_micros).toBe(0);
+    clock += MINUTE;
     ownKeyAnswer = () => Response.json({ data: { total_cost: 0.9 } });
     await settleStoppedCalls(harness.env, clock, undefined);
     ownKeyAnswer = answer(0.3);
@@ -541,7 +554,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
     ads = "none";
     expect(await sendTurn()).toEqual([false, "free_models_no_ads"]);
     const refused = await chat(SOL);
-    expect([refused.status, ((await refused.json()) as { error: Row }).error.message]).toEqual([403, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."]);
+    expect([refused.status, await code(refused)]).toEqual([403, "free_models_no_ads"]);
     expect((await chat()).status).toBe(200);
     ads = "fill";
     expect(await sendTurn()).toEqual([true, null]);
@@ -580,33 +593,33 @@ describe("DAEX Free Models on DAEX's own key", () => {
     setting("free_github_gate", "open");
     harness.exec("update cloud_accounts set plan = 'free', stripe_customer_id = 'cus_1', unverified_admitted_at = ? where user_id = ?", NOW, OWNER);
     spent(500_000);
-    expect(await code(await chat(SOL))).toBe("free_models_connect_github");
+    expect(await code(await chat(MINIMAX))).toBe("free_models_connect_github");
     const state = await (await harness.send(OWNER, "GET", "/cloud/account")).json();
     expect(state).toMatchObject({ freePlan: { github: { state: "ok", canUnlockWithCard: true } } });
     harness.net.once.push({ match: /GET .*\/customers\/cus_1\/payment_methods/, reply: harness.net.reply({ data: [{ id: "pm_1", card: { fingerprint: "fp_1" } }] }) });
     expect(await (await harness.send(OWNER, "POST", "/cloud/billing/free-unlock", {})).json()).toEqual({ url: null, unlocked: true });
     expect(await isUnverifiedFreeAccount(harness.env, await loadAccount(harness.env, OWNER, clock))).toBe(false);
-    expect([(await chat(SOL)).status, ownKeyCalls]).toEqual([200, 1]);
+    expect([(await chat(MINIMAX)).status, ownKeyCalls]).toEqual([200, 1]);
   });
 
   it("an account with neither GitHub nor a card stops at 50 cents a day on DAEX's own key; DeepSeek and GLM go on, and GitHub opens the whole day", async () => {
     setting("free_github_gate", "open");
     harness.exec("update cloud_accounts set plan = 'free', unverified_admitted_at = ? where user_id = ?", NOW, OWNER);
-    // 35 cents left: a call beside a running one holds the most it can cost (32 cents), so it waits for that one.
-    spent(150_000);
+    // 2.3 cents left: a call beside a running one holds the most it can cost (2.08 cents), so it waits for that one.
+    spent(477_000);
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
-    ownKeyAnswer = async () => { await held; return answer(0.08)(); };
-    const calls = [chat(SOL), chat(SOL)];
+    ownKeyAnswer = async () => { await held; return answer(0.004)(); };
+    const calls = [chat(MINIMAX), chat(MINIMAX)];
     expect((await Promise.race(calls)).status).toBe(429);
     release();
     const both = await Promise.all(calls);
     await Promise.all(both.filter((response) => response.ok).map((response) => response.text()));
     expect([both.map((response) => response.status).sort(), ownKeyCalls]).toEqual([[200, 429], 1]);
     ownKeyCalls = 0;
-    // A usual Sol answer (8 cents) no longer fits.
-    spent(450_000);
-    const refused = await chat(SOL);
+    // A usual MiniMax answer (0.52 cents) no longer fits.
+    spent(495_000);
+    const refused = await chat(MINIMAX);
     expect([refused.status, ((await refused.json()) as { error: Row }).error]).toEqual([403, {
       type: "invalid_request_error", code: "free_models_connect_github",
       message: expect.any(String),
@@ -615,9 +628,9 @@ describe("DAEX Free Models on DAEX's own key", () => {
     // Too many such accounts on one network in a day: the same models stop, whatever the account spent itself.
     spent(0);
     for (let other = 0; other < 20; other += 1) harness.exec("insert into cloud_unverified_ip_accounts select ip_prefix_hash, ?, created_at from cloud_unverified_ip_accounts where user_id = ?", `other-${other}`, OWNER);
-    expect([await code(await chat(SOL)), (await chat()).status, ownKeyCalls]).toEqual(["free_models_connect_github", 200, 0]);
+    expect([await code(await chat(MINIMAX)), (await chat()).status, ownKeyCalls]).toEqual(["free_models_connect_github", 200, 0]);
     harness.insert("cloud_free_github_claims", { github_user_id: 501, user_id: OWNER, claimed_at: NOW });
-    expect([(await chat(SOL)).status, ownKeyCalls]).toEqual([200, 1]);
+    expect([(await chat(MINIMAX)).status, ownKeyCalls]).toEqual([200, 1]);
   });
 
   it("the month's cost, and the free part the owner's cap reads, count what DAEX's own key spent, a deleted account's too", async () => {

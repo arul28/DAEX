@@ -798,6 +798,8 @@ describe("lane storage lifecycle", () => {
     expect(db.get("select id from lanes where id = ?", [laneId])).toBeTruthy();
     expect(db.get("select id from terminal_sessions where id = 'lead'")).toBeTruthy();
     expect(vi.mocked(runGit)).toHaveBeenCalledWith(["branch", "feature/storage", "abc"], expect.anything());
+    // Settings still lists it as archived: its delete doesn't take the lane that came back before it.
+    if (restored === "the lane") await expect(service.delete({ laneId, onlyIfArchived: true })).rejects.toThrow(reason);
     db.close();
   });
 

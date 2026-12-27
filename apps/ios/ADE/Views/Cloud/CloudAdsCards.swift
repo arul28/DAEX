@@ -124,13 +124,13 @@ struct CloudSponsoredCard: View {
 
   private func stateLine(_ sponsored: CloudSponsoredState) -> String {
     // What the cards do, as the chat's question and notice say it (`CloudPlans.tsx` `SPONSORED_SETTINGS_DO`).
-    let does = "\(Brand.cloudName) chats can show one card under a finished reply, and an agent may suggest a sponsored tool."
+    let does = "\(Brand.cloudName) chats can show one card during or after a reply, and an agent may suggest a sponsored tool."
     guard sponsored.granted || sponsored.toldOn else {
       return "Off. When on, free \(does)\(sponsored.gpcOff ? " \(CloudSponsoredState.gpcOffLine)" : "")"
     }
     return sponsored.ads
       ? "On.\(sponsored.toldOn || toldHere ? " They start on where you are; you can turn them off here." : "") Free \(does)"
-      : "On, but none show for you now: sponsored cards run only in Free \(Brand.cloudName) chats, in the countries Gravity serves."
+      : "On, but none show for you now: sponsored cards run only in Free \(Brand.cloudName) chats, in supported countries."
   }
 
   private func save(_ consent: String, confirmed: Bool = false, since: Int? = nil) {
@@ -182,7 +182,7 @@ struct CloudFreeModelsCard: View {
           }
         }
         Text(state.granted
-          ? "On. Free models in the model picker, on any computer and any plan; each chat that uses one shows an ad. Turning this off stops them on every device."
+          ? "On. Chats using \(Brand.name) Free Models show ads. Your plan determines which models you can pick. Turning this off stops them on every device."
           : "Off. To turn them on, pick one of them in the model picker.")
           .font(.system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
@@ -190,9 +190,20 @@ struct CloudFreeModelsCard: View {
           .padding(.horizontal, ADEKit.inset)
           .padding(.top, -2)
           .padding(.bottom, failure == nil ? 12 : 4)
+        if let ids = state.upgradeModelIds, !ids.isEmpty {
+          let names = workAdeFreeModels.filter { ids.contains($0.id) }.map(\.displayName)
+          if !names.isEmpty {
+            Text("\(Brand.name) Plus, Pro and Max include \(names.formatted(.list(type: .and))) and 2× the daily allowance.")
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(.horizontal, ADEKit.inset)
+              .padding(.bottom, 12)
+          }
+        }
         // Their own daily allowance, apart from the credits. The bar reads it again while it is on screen.
         if let usage = state.usageInCards {
-          WorkFreeModelsDayBar(usage: usage, syncService: syncService)
+          WorkFreeModelsDayBar(usage: usage, syncService: syncService, hasNoBarModels: state.noBarModelIds?.isEmpty == false)
             .padding(.horizontal, ADEKit.inset)
             .padding(.bottom, 14)
         }

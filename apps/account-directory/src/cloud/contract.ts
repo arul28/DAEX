@@ -6536,8 +6536,29 @@ export type CloudFreeModelsState = {
   locked?: CloudFreeModelsLock;
   /** Absent: running normally. */
   throttle?: CloudFreeModelsThrottle;
+  /**
+   * Why `throttle` is active, when known: `background` (user stepped away or
+   * switched tabs while a turn ran, slowed smoothly until they return) or
+   * `no_cards` (no ad request reached the server, e.g. ad blocker or headless
+   * use). Absent on older servers.
+   */
+  throttleReason?: CloudFreeModelsThrottleReason;
   /** The account's daily bar. Absent: an older server. */
   usage?: CloudFreeModelsUsage;
+  /**
+   * Model ids that do NOT draw from the daily bar right now (and remain usable
+   * even when `usage.leftPercent === 0`), e.g. standard models under their
+   * daily hosted cap in supported regions. Absent on older servers or when
+   * every model uses the bar.
+   */
+  noBarModelIds?: string[];
+  /**
+   * Paid-plan DAEX Free Models (`paidOnly: true`, e.g. Particle-1, GPT-6.1
+   * Terra, GPT-6.2 Sol) that are available on Plus / Pro / Max but locked for
+   * a Free-plan account. Kept separate from `modelIds` so older clients never
+   * list unusable rows while current clients show them as a Plus upgrade perk.
+   */
+  upgradeModelIds?: string[];
 };
 /**
  * What is left of the account's DAEX Free Models today, one bar for every
@@ -6569,6 +6590,7 @@ export type CloudFreeModelsLock = {
  * answers.
  */
 export type CloudFreeModelsThrottle = "slowed" | "paused";
+export type CloudFreeModelsThrottleReason = "no_cards" | "background";
 /** `PUT /cloud/free-models/consent`. */
 export type CloudFreeModelsConsentRequest = {
   consent: CloudSponsoredConsent;
@@ -6597,6 +6619,7 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  *   runs wait for a real one. The other models go on. The turn's own ad request still goes: a real ad ends it.
  * - `free_models_connect_github`: an unverified account reached its smaller daily limit on DAEX's own
  *   key or its network's limit. A GitHub account at least 30 days old or a card raises these limits.
+ * - `free_models_plan_required`: the requested model is a paid-plan DAEX Free Model (Plus / Pro / Max).
  */
 export type CloudFreeModelsErrorCode =
   | "free_models_off"
@@ -6610,7 +6633,8 @@ export type CloudFreeModelsErrorCode =
   | "free_models_locked"
   | "free_models_no_cards"
   | "free_models_no_ads"
-  | "free_models_connect_github";
+  | "free_models_connect_github"
+  | "free_models_plan_required";
 
 /** One message of the chat as an ad request sends it: the latest request and reply only. */
 export type CloudSponsoredMessage = { role: "user" | "assistant"; content: string };
@@ -6688,6 +6712,17 @@ export type CloudSponsoredAdRequest = {
    * (writing one window proof for that target, which renews its ad price).
    */
   phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
+  /**
+   * `send` only: the caller will paint the returned card immediately docked
+   * above the composer while the turn runs (when its pane is visible and the
+   * window's card slot is free). The server atomically claims `shown_by` for
+   * this placement before returning the ad so no other surface double-shows
+   * the same turn's card; the Pricing v3 ad-price proof is still written once
+   * the reply finishes. Older clients omit this and wait until reply end.
+   */
+  displayNow?: boolean;
+  /** True when sent from a DAEX Free Models chat; scopes provisional `launch:*` matching on Turn #1 Send. */
+  freeModels?: boolean;
   /**
    * Reply-end or `prefetch` only: the turn ended early (stopped or failed)
    * after running at least 2 minutes. The server independently verifies the

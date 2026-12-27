@@ -142,6 +142,8 @@ struct WorkModelPickerSheet: View {
 
   let currentModelId: String
   let currentProvider: String
+  private let initialProvider: String?
+  private let preferNonFreeDefault: Bool
   let currentReasoningEffort: String
   let currentCodexFastMode: Bool
   /// False when the account forbids Fast. Rows then draw the bolt toggle
@@ -207,6 +209,8 @@ struct WorkModelPickerSheet: View {
   init(
     currentModelId: String,
     currentProvider: String,
+    initialProvider: String? = nil,
+    preferNonFreeDefault: Bool = false,
     messageActions: AnyView? = nil,
     currentReasoningEffort: String = "",
     currentCodexFastMode: Bool = false,
@@ -243,6 +247,8 @@ struct WorkModelPickerSheet: View {
     self.adeFreeModelsBlockedInChat = adeFreeModelsBlockedInChat
     self.currentModelId = currentModelId
     self.currentProvider = currentProvider
+    self.initialProvider = initialProvider
+    self.preferNonFreeDefault = preferNonFreeDefault
     self.currentReasoningEffort = currentReasoningEffort
     self.currentCodexFastMode = currentCodexFastMode
     self.fastModeAllowed = fastModeAllowed
@@ -262,6 +268,11 @@ struct WorkModelPickerSheet: View {
     self.copilotAutoTierPending = copilotAutoTierPending
     self.onSelectCopilotTiers = onSelectCopilotTiers
     self.onSelect = onSelect
+    // A recovery shortcut is an explicit selection, even while the catalog is loading.
+    if let initialProvider {
+      _selection = State(initialValue: .providerGroup(key: initialProvider, label: workProviderSignInLabel(initialProvider)))
+      _userPickedRail = State(initialValue: true)
+    }
     _selectedModelId = State(initialValue: currentModelId)
     _selectedRuntimeProvider = State(initialValue: currentProvider)
     _selectedReasoningEffort = State(initialValue: currentReasoningEffort)
@@ -281,6 +292,7 @@ struct WorkModelPickerSheet: View {
   @State private var consentModel: WorkModelOption?
   /// A tap on an ADE Free Model in a chat that reports to its parent: the reason, nothing picked.
   @State private var blockedFreeModelNotice = false
+  @State private var showsCloudPlans = false
   /// Incremented by the fleet observer only when the target remote host's
   /// connected boolean actually flips, so reconnect retries fire without
   /// re-rendering on unrelated fleet updates.
@@ -415,6 +427,13 @@ struct WorkModelPickerSheet: View {
   /// The Free page's DAEX tab is on screen: the day's bar, and rows cheapest first.
   private var showsAdeFreeTab: Bool {
     !isSearching && effectiveSelection == .free && activeFreeSource == workAdeFreeModelsSource
+  }
+
+  /// Upgrade rows are informational. They never enter the selectable catalog or favorites.
+  private var plusModels: [WorkAdeFreeModel] {
+    guard showsAdeFreeTab, !adeFreeModelsBlockedInChat, modelFilter == nil, runtimeProviderLock == nil,
+          availableModelIds == nil, let free = offeredAdeFree, let upgrades = free.upgradeModelIds else { return [] }
+    return workAdeFreeModels.filter { $0.paidOnly && upgrades.contains($0.id) && !free.lists($0.id) }
   }
 
   /// The Free page lists the free machine's models only. Until that machine
@@ -724,7 +743,9 @@ struct WorkModelPickerSheet: View {
                   return state.locked?.rowLine
                 },
                 freeModelsLockDimmed: adeFreeModelsBlockedInChat,
-                freeModelsUsage: showsAdeFreeTab ? accountStore.account?.freeModels?.usage : nil,
+                freeModels: accountStore.account?.freeModels,
+                plusModels: plusModels,
+                onShowPlans: { showsCloudPlans = true },
                 syncService: syncService,
                 cheapestFirst: showsAdeFreeTab
               )
@@ -788,6 +809,9 @@ struct WorkModelPickerSheet: View {
     } message: {
       Text(workAdeFreeModelsReportingChatMessage)
     }
+    .sheet(isPresented: $showsCloudPlans) {
+      CloudPaneSheet(syncService: syncService)
+    }
     .sheet(item: $consentModel) { model in
       WorkFreeModelsGateSheet(modelId: model.id, modelName: model.displayName) {
         if let failure = await cloudSaveFreeModelsAnswer(CloudSponsoredState.granted) { return failure }
@@ -834,7 +858,8 @@ struct WorkModelPickerSheet: View {
     case .custom:
       return customHarnessesAvailable ? selection : (firstProviderSelection() ?? .favorites)
     case .providerGroup(let key, _):
-      if railGroups.contains(where: { $0.key == key }) {
+      // Keep a requested provider's sign-in hint visible if it has no models yet.
+      if key == initialProvider || railGroups.contains(where: { $0.key == key }) {
         return selection
       }
       return firstProviderSelection() ?? .favorites
@@ -910,6 +935,35 @@ struct WorkModelPickerSheet: View {
     didPickInitialSelection = true
     // A page picked while the list loaded stays.
     guard !userPickedRail else { return }
+    // "Change model" from an exhausted Free Model recovery card routes to
+    // Favorites -> Recents -> first signed-in provider instead of reopening Free,
+    // skipping collections that only contain exhausted Free Models.
+    if preferNonFreeDefault {
+      let hasUsableNonFree: ([String]) -> Bool = { ids in
+        ids.contains { id in
+          guard scoped[id] != nil else { return false }
+          return !workIsAdeFreeModel(id)
+        }
+      }
+      if hasUsableNonFree(picker.favorites) {
+        selection = .favorites
+        return
+      }
+      if hasUsableNonFree(picker.recents) {
+        selection = .recents
+        return
+      }
+      if let provider = firstProviderSelection() {
+        selection = provider
+        return
+      }
+      if showsFreeEntry {
+        selection = .free
+        return
+      }
+      selection = .favorites
+      return
+    }
     // Favorites and Recents are empty for a person with nothing signed in.
     if freeStatus?.nothingSignedIn == true, showsFreeEntry {
       selection = .free
@@ -1966,8 +2020,9 @@ struct ModelPickerContentPane: View {
   var freeModelsLockLine: (WorkModelOption) -> String? = { _ in nil }
   /// Locked rows look unavailable (a chat that reports to its parent), not only locked.
   var freeModelsLockDimmed = false
-  /// What is left today of DAEX Free Models, drawn above their rows. Nil anywhere else.
-  var freeModelsUsage: CloudFreeModelsUsage? = nil
+  var freeModels: CloudFreeModelsState?
+  var plusModels: [WorkAdeFreeModel] = []
+  var onShowPlans: () -> Void = {}
   let syncService: SyncService
   /// The rows are DAEX Free Models, in that order.
   var cheapestFirst = false
@@ -2035,16 +2090,13 @@ struct ModelPickerContentPane: View {
   private var modelList: some View {
     let favoriteIds = Set(favorites)
     return ScrollView {
-      if cheapestFirst {
-        VStack(alignment: .leading, spacing: 10) {
-          if let freeModelsUsage { WorkFreeModelsDayBar(usage: freeModelsUsage, syncService: syncService) }
-          Text("Cheapest first")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
+      if cheapestFirst, let usage = freeModels?.usage {
+        WorkFreeModelsDayBar(usage: usage, syncService: syncService, hasNoBarModels: models.contains {
+          workDaexFreeModelSkipsBar($0.id, free: freeModels)
+        })
+        .adeKitCard(padding: 12)
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
       }
       // Keep each row a direct lazy child, even for a full-catalog search.
       ADEDividedLazyRows(items: models, id: \.id) { model in
@@ -2072,11 +2124,59 @@ struct ModelPickerContentPane: View {
           onPiLogin: onPiLogin,
           isPiLoginBusy: isPiLoginBusy,
           lockLine: freeModelsLockLine(model),
-          lockDimmed: freeModelsLockDimmed
+          lockDimmed: freeModelsLockDimmed,
+          skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
+          barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
+          suppressAdSupportedBadge: cheapestFirst
         )
       }
       .adeKitCard(padding: nil)
       .padding(12)
+      if !plusModels.isEmpty {
+        HStack(alignment: .center, spacing: 8) {
+          ADEEyebrow("Included with Plus")
+          Spacer(minLength: 4)
+          ADEKitTag(text: "2× daily limit", tone: .accent, keepsCase: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        ADEDividedLazyRows(items: plusModels, id: \.id) { model in
+          Button {
+            ADEHaptics.light()
+            onShowPlans()
+          } label: {
+            HStack(spacing: 9) {
+              let logo = model.maker.logoKey
+              WorkProviderBareLogo(provider: logo, fallbackSymbol: providerIcon(logo), tint: providerTint(logo), size: 20)
+              VStack(alignment: .leading, spacing: 3) {
+                Text(model.displayName)
+                  .font(.system(size: 14.5, weight: .medium))
+                  .foregroundStyle(ADEColor.textPrimary)
+                  .lineLimit(1)
+                HStack(spacing: 6) {
+                  Text(model.maker.label)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(ADEColor.textSecondary)
+                  WorkFreeModelUsage(cost: model.cost, unlimited: workDaexFreeModelSkipsBar(model.id, free: freeModels))
+                }
+              }
+              Spacer(minLength: 4)
+              ADEKitTag(text: "Plus", tone: .accent, keepsCase: true)
+              ADESettingsChevron()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+          .accessibilityHint("View \(Brand.cloudName) plans")
+        }
+        .adeKitCard(padding: nil)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 16)
+      }
     }
     .scrollIndicators(.hidden)
     .id(isSearching)
@@ -2450,11 +2550,18 @@ struct ModelPickerListRow: View {
   /// The locked row is not offered in this chat: greyed and read as
   /// unavailable, and still tappable so the tap can say why.
   var lockDimmed = false
+  var skipsBar = false
+  var barEmpty = false
+  /// True on the dedicated DAEX Free Models tab where the whole list is ad-supported,
+  /// preventing repetitive per-row `Ads` / `Ad-supported` pills from truncating model names.
+  var suppressAdSupportedBadge = false
+
+  private var meteredOut: Bool { barEmpty && adeFree != nil && !skipsBar && lockLine == nil }
   @State private var rememberedLinearEffort: String? = nil
 
   /// Drawn and read as available: neither unavailable nor a dimmed lock.
   private var looksAvailable: Bool {
-    model.isAvailable && !(lockDimmed && lockLine != nil)
+    model.isAvailable && !meteredOut && !(lockDimmed && lockLine != nil)
   }
 
   private var isHighlighted: Bool {
@@ -2502,8 +2609,7 @@ struct ModelPickerListRow: View {
   /// The caption under the name: a DAEX Free Model's maker and cost, a Pi
   /// model's context, or Copilot's facts.
   private var modelCaption: String? {
-    if let adeFree { return "\(adeFree.maker.label) · \(adeFree.cost.label)" }
-    return workPiModelContextLabel(for: model) ?? model.copilotFacts
+    adeFree?.maker.label ?? workPiModelContextLabel(for: model) ?? model.copilotFacts
   }
 
   var body: some View {
@@ -2516,9 +2622,10 @@ struct ModelPickerListRow: View {
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .disabled(isBusy || !model.isAvailable)
+      .disabled(isBusy || !model.isAvailable || meteredOut)
+      .opacity(meteredOut ? 0.55 : 1)
 
-      if isHighlighted && shouldShowSelectedControls {
+      if isHighlighted && shouldShowSelectedControls && !meteredOut {
         VStack(alignment: .leading, spacing: 8) {
           if isCopilotAutoRow {
             copilotAutoProfilePills
@@ -2578,7 +2685,8 @@ struct ModelPickerListRow: View {
   private var headerRow: some View {
     let compact = style == .compact
     let logo = rowLogoProvider
-    let badge = workFreeModelEntry(modelId: model.id)?.badge
+    let rawBadge = workFreeModelEntry(modelId: model.id)?.badge
+    let badge = suppressAdSupportedBadge && rawBadge == .adSupported ? nil : rawBadge
     let newer = workModelNewerVersionName(model.id)
     let caption = modelCaption
     HStack(spacing: compact ? 8 : 9) {
@@ -2603,10 +2711,15 @@ struct ModelPickerListRow: View {
           }
         }
         if let caption {
-          Text(caption)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
+          HStack(spacing: 6) {
+            Text(caption)
+              .font(.caption2.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(1)
+            if let adeFree {
+              WorkFreeModelUsage(cost: adeFree.cost, unlimited: skipsBar)
+            }
+          }
         }
         if let lockLine { lockLineView(lockLine) }
       }
@@ -2644,6 +2757,7 @@ struct ModelPickerListRow: View {
       badge?.label,
       newerVersionName.map { "Previous version. \($0) is the newer version" },
       modelCaption,
+      skipsBar ? "Unlimited" : adeFree?.cost.label,
       lockLine,
       looksAvailable ? "Available" : "Unavailable",
       isSelected ? "Selected" : nil,
