@@ -113,7 +113,7 @@ extension SyncService {
       laneId = navigationLaneId(of: location)
     } else if let remote = remoteMachineChat(sessionId: parentId),
               let rosterChat = remoteMachineRosterChat(sessionId: parentId) {
-      laneId = laneId(
+      laneId = self.laneId(
         workRemoteLaneId(machineKey: remote.machineKey, laneId: rosterChat.laneId), ofChat: parentId
       )
     } else if foreignParent != nil {

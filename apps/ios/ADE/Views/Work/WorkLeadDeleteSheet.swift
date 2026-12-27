@@ -5,6 +5,7 @@ import SwiftUI
 /// the desktop's (`DeleteLeadDialog.tsx`).
 struct WorkLeadDeleteSheet: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @StateObject private var model: WorkLeadDeleteModel
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @State private var asksWithoutCopy = false
@@ -18,6 +19,10 @@ struct WorkLeadDeleteSheet: View {
     var id: String { row.id }
   }
 
+  @ScaledMetric(relativeTo: .footnote) private var textScale: CGFloat = 1
+  /// The lane's icon and the chats' logos stand in one column, the names in the next.
+  private var markSize: CGFloat { 14 * min(textScale, 1.5) }
+  private var markWidth: CGFloat { markSize + 10 }
   private static let failureAnchor = "failure"
   private static let stopAnchor = "stop"
 
@@ -41,7 +46,8 @@ struct WorkLeadDeleteSheet: View {
               ADESettingsNotice(message: stopped, tone: .warn).id(Self.stopAnchor)
             }
             if !model.failures.isEmpty { failureNotice.id(Self.failureAnchor) }
-            lanes
+            group("Lead’s lane", model.rows.filter(\.own))
+            group("Its agents’ lanes", model.rows.filter { !$0.own })
             footnotes
           }
           .padding(16)
@@ -85,6 +91,7 @@ struct WorkLeadDeleteSheet: View {
     }
     .onAppear { model.start() }
     .onDisappear { model.hide() }
+    .onChange(of: model.offNow) { model.computersChanged() }
     .onChange(of: model.isDone) { _, isDone in if isDone { dismiss() } }
   }
 
@@ -114,6 +121,9 @@ struct WorkLeadDeleteSheet: View {
 
   @ViewBuilder
   private var notices: some View {
+    if let computer = model.leadComputerOff {
+      ADESettingsNotice(message: "\(computer) is off. Turn it on to delete this Lead.", tone: .warn)
+    }
     if let borrowed = cloudBorrowedDeleteSentence(model.borrowed, subject: .chats) {
       ADESettingsNotice(message: borrowed, tone: .warn)
     }
@@ -164,19 +174,29 @@ struct WorkLeadDeleteSheet: View {
 
   // MARK: Lanes
 
-  private var lanes: some View {
-    VStack(spacing: 0) {
-      ForEach(model.rows.filter(\.own)) { row in laneRow(row) }
-      if model.subagentRows.count > 1 {
-        rule
-        allRow
+  @ViewBuilder
+  private func group(_ title: String, _ rows: [WorkLeadDeleteRow]) -> some View {
+    if !rows.isEmpty {
+      VStack(alignment: .leading, spacing: 8) {
+        Text(title)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.horizontal, 4)
+          .accessibilityAddTraits(.isHeader)
+        VStack(spacing: 0) {
+          if rows[0].own == false, model.subagentRows.count > 1 {
+            allRow
+            rule
+          }
+          ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            if index > 0 { rule }
+            laneRow(row)
+          }
+        }
+        .adeKitCard(padding: nil)
       }
-      ForEach(Array(model.rows.filter { !$0.own }.enumerated()), id: \.element.id) { _, row in
-        rule
-        laneRow(row)
-      }
+      .padding(.top, 4)
     }
-    .adeKitCard(padding: nil)
   }
 
   private var rule: some View {
@@ -189,8 +209,8 @@ struct WorkLeadDeleteSheet: View {
     let total = model.subagentRows.count
     return VStack(alignment: .leading, spacing: 0) {
       rowHead(
-        name: "All subagent lanes",
-        label: "All subagent lanes",
+        name: "Select all",
+        label: "all lanes of its agents",
         tick: model.subagentTick,
         locked: !model.canChangeSubagents,
         side: model.subagentTick == true ? "\(total)" : "\(model.subagentRows.filter(model.goes).count) of \(total)",
@@ -235,13 +255,13 @@ struct WorkLeadDeleteSheet: View {
   private func laneRow(_ row: WorkLeadDeleteRow) -> some View {
     let state = model.states[row.id]
     let going = model.goes(row)
+    let ends = state == .done
     let hasDepth = going && (row.kind == .lane || row.kind == .cloud) && !model.isRunning && state != .done
     return VStack(alignment: .leading, spacing: 0) {
       rowHead(
         name: row.name,
-        label: [row.name, row.cloud != nil ? "\(Brand.cloudName) lane" : row.machineName.map { "on \($0)" }].compactMap { $0 }.joined(separator: ", "),
-        cloud: row.cloud != nil,
-        machine: row.machineName,
+        label: "\(row.name), \(row.machine == nil ? "on \(row.computer)" : "\(Brand.cloudName) lane")",
+        lane: row,
         tick: model.tick(row),
         locked: model.isLocked(row),
         side: side(row, state: state, going: going),
@@ -249,9 +269,11 @@ struct WorkLeadDeleteSheet: View {
         openKey: hasDepth ? row.id : nil,
         onTick: { model.toggle(row, $0) }
       )
-      VStack(alignment: .leading, spacing: 8) {
-        facts(row, going: going, state: state)
-        chatList(row)
+      VStack(alignment: .leading, spacing: 10) {
+        if !ends {
+          facts(row, going: going)
+          chatList(row)
+        }
         if hasDepth, model.opened.contains(row.id) {
           LaneDeleteChecklist(
             worktree: true,
@@ -267,7 +289,7 @@ struct WorkLeadDeleteSheet: View {
         }
       }
       .padding(.leading, 44)
-      .padding(.bottom, 12)
+      .padding(.bottom, ends ? 0 : 14)
     }
   }
 
@@ -279,7 +301,9 @@ struct WorkLeadDeleteSheet: View {
     case .failed: return "Not deleted"
     case nil: break
     }
+    if row.off { return "Stays" }
     if row.kind == .chats || row.kind == .unknown { return nil }
+    if model.isCheckingWork(row) { return "Checking…" }
     if !going { return model.isNew(row) ? "New, stays" : "Stays" }
     return row.isMerged ? "Merged" : nil
   }
@@ -287,8 +311,7 @@ struct WorkLeadDeleteSheet: View {
   private func rowHead(
     name: String,
     label: String,
-    cloud: Bool = false,
-    machine: String? = nil,
+    lane: WorkLeadDeleteRow? = nil,
     tick: Bool?,
     locked: Bool,
     side: String?,
@@ -303,10 +326,16 @@ struct WorkLeadDeleteSheet: View {
           LaneDeleteTick(on: tick)
             .opacity(locked ? 0.45 : 1)
             .frame(width: 44)
-          ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) { nameWords(name, cloud: cloud, machine: machine, dims: dims) }
-            VStack(alignment: .leading, spacing: 2) { nameWords(name, cloud: cloud, machine: machine, dims: dims) }
+          if let lane {
+            WorkLaneLogoMark(color: LaneColorPalette.displayColor(forHex: lane.color), laneIcon: lane.icon, emoji: lane.emoji, size: markSize)
+              .frame(width: markWidth, alignment: .leading)
+              .opacity(dims ? 0.5 : 1)
           }
+          Text(name)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(dims ? ADEColor.textSecondary : ADEColor.textPrimary)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
           Spacer(minLength: 8)
         }
         .frame(minHeight: 44)
@@ -346,58 +375,56 @@ struct WorkLeadDeleteSheet: View {
     }
   }
 
-  @ViewBuilder
-  private func nameWords(_ name: String, cloud: Bool, machine: String?, dims: Bool) -> some View {
-    Text(name)
-      .font(.subheadline.weight(.semibold))
-      .foregroundStyle(dims ? ADEColor.textSecondary : ADEColor.textPrimary)
-      .lineLimit(2)
-      .multilineTextAlignment(.leading)
-    if cloud {
-      Image(systemName: "cloud")
-        .font(.caption)
-        .foregroundStyle(ADEColor.textMuted)
-    } else if let machine {
-      Text("on \(machine)")
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textMuted)
-        .lineLimit(1)
+  /// The lane's computer and branch, then what is worth knowing before it goes.
+  private func facts(_ row: WorkLeadDeleteRow, going: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      home(row)
+      ForEach(model.facts(row)) { fact in
+        Text(fact.text)
+          .font(.footnote)
+          .foregroundStyle(fact.warns ? ADEColor.warningText : ADEColor.textMuted)
+      }
+      if going, model.isUncheckable(row), !model.isRunning {
+        Button { openManage(row) } label: {
+          HStack(spacing: 6) {
+            Text("Open Manage lane to delete it")
+            if openingManage == row.id { ProgressView().controlSize(.mini) }
+          }
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.accent)
+          .frame(minHeight: 44)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(openingManage != nil)
+      }
     }
+    .fixedSize(horizontal: false, vertical: true)
+    .padding(.leading, markWidth)
+    .padding(.trailing, 14)
+    .padding(.top, -8)
   }
 
-  /// What is worth knowing before this lane goes, under its name.
-  @ViewBuilder
-  private func facts(_ row: WorkLeadDeleteRow, going: Bool, state: WorkLeadDeleteModel.RowState?) -> some View {
-    let lines = model.facts(row)
-    if state != .done, !lines.isEmpty {
-      VStack(alignment: .leading, spacing: 3) {
-        ForEach(lines) { fact in
-          Text(fact.text)
-            .font(fact.isBranch ? .caption.monospaced() : .footnote)
-            .foregroundStyle(fact.warns ? ADEColor.warningText : ADEColor.textMuted)
-            .lineLimit(fact.isBranch ? 1 : nil)
-            .truncationMode(.middle)
-            .accessibilityLabel(fact.isBranch ? "Branch \(fact.text)" : fact.text)
-        }
-        if going, model.isUncheckable(row), !row.off, !model.isRunning {
-          Button { openManage(row) } label: {
-            HStack(spacing: 6) {
-              Text("Open Manage lane to delete it")
-              if openingManage == row.id { ProgressView().controlSize(.mini) }
-            }
-            .font(.footnote.weight(.medium))
-            .foregroundStyle(ADEColor.accent)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .disabled(openingManage != nil)
+  private func home(_ row: WorkLeadDeleteRow) -> some View {
+    let machine = row.machine.map { machine in
+      [Brand.cloudName, machine.isMac ? "Mac" : "Linux", machine.kind, machine.size].compactMap { $0 }
+    }
+    let branch = row.kind == .lane && !row.off ? model.branch(row).flatMap { $0 == row.name ? nil : $0 } : nil
+    return HStack(alignment: .firstTextBaseline, spacing: 5) {
+      Group {
+        if let machine = row.machine {
+          CloudKindLogo(mac: machine.isMac, size: 11 * min(textScale, 1.5)).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1.5 }
+        } else {
+          Image(systemName: machineSymbol(machineKey: row.place.machineKey, name: row.computer)).font(.caption2)
         }
       }
-      .padding(.trailing, 14)
-      .fixedSize(horizontal: false, vertical: true)
-      .padding(.top, -6)
+      .accessibilityHidden(true)
+      Text(((machine ?? [row.computer]) + [row.off ? "Off" : nil, branch].compactMap { $0 }).joined(separator: " · "))
+        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+        .truncationMode(.middle)
     }
+    .font(.caption)
+    .foregroundStyle(ADEColor.textMuted)
   }
 
   // MARK: Chats
@@ -405,16 +432,17 @@ struct WorkLeadDeleteSheet: View {
   private static let chatsShown = 3
 
   /// The chats of one lane, by name. They go with their lane, so they are plain
-  /// lines on a rail; only where no lane goes does each one have its own tick.
+  /// lines; only where no lane goes does each one have its own tick.
   @ViewBuilder
   private func chatList(_ row: WorkLeadDeleteRow) -> some View {
     let chats = model.chats[row.id] ?? []
     let all = model.unfolded.contains(row.id)
-    let folded = Array(chats.dropFirst(Self.chatsShown))
-    let note = model.chatsNote(row)
-    if !chats.isEmpty || note != nil {
-      VStack(alignment: .leading, spacing: row.kind == .chats ? 0 : 7) {
-        ForEach(all ? chats : Array(chats.prefix(Self.chatsShown))) { chat in chatLine(chat, in: row) }
+    // One more chat takes the same line as "Show 1 more".
+    let shown = chats.count == Self.chatsShown + 1 ? chats : Array(chats.prefix(Self.chatsShown))
+    let folded = Array(chats.dropFirst(shown.count))
+    if !chats.isEmpty {
+      VStack(alignment: .leading, spacing: row.kind == .chats ? 0 : 8) {
+        ForEach(all ? chats : shown) { chat in chatLine(chat, in: row) }
         if !folded.isEmpty {
           let strangers = folded.filter { $0.role == .outsider && model.goes($0, in: row) }.count
           Button {
@@ -425,23 +453,13 @@ struct WorkLeadDeleteSheet: View {
             (Text(all ? "Show fewer" : "Show \(folded.count) more").foregroundStyle(ADEColor.textSecondary)
               + Text(!all && strangers > 0 ? ", \(strangers) not from this Lead" : "").foregroundStyle(ADEColor.warningText))
               .font(.footnote.weight(.medium))
+              .padding(.leading, markWidth)
               .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
               .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .accessibilityHint("The chats in \(row.name)")
         }
-        if let note {
-          Text(note.text)
-            .font(.footnote)
-            .foregroundStyle(note.warns ? ADEColor.warningText : ADEColor.textMuted)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.vertical, 2)
-        }
-      }
-      .padding(.leading, row.kind == .chats ? 0 : 11)
-      .overlay(alignment: .leading) {
-        if row.kind != .chats { Capsule().fill(ADEKit.edge).frame(width: 2) }
       }
       .padding(.trailing, 14)
       .accessibilityElement(children: .contain)
@@ -457,9 +475,11 @@ struct WorkLeadDeleteSheet: View {
     if row.kind == .chats {
       let locked = model.isLocked(chat, in: row)
       Button { model.toggle(chat, in: row, !going) } label: {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
           LaneDeleteTick(on: going)
             .opacity(locked ? 0.45 : 1)
+            .frame(width: 32 * min(textScale, 1.6), alignment: .leading)
+          logo(chat, going: going)
           chatWords(name, word: word, going: going)
         }
         .frame(minHeight: 40)
@@ -472,9 +492,23 @@ struct WorkLeadDeleteSheet: View {
       .accessibilityValue(going ? "On" : "Off")
       .accessibilityAddTraits(going ? [.isButton, .isSelected] : .isButton)
     } else {
-      chatWords(name, word: word, going: going)
-        .accessibilityElement(children: .combine)
+      HStack(alignment: .firstTextBaseline, spacing: 0) {
+        logo(chat, going: going)
+        chatWords(name, word: word, going: going)
+      }
+      .accessibilityElement(children: .combine)
     }
+  }
+
+  private func logo(_ chat: WorkLeadDeleteChat, going: Bool) -> some View {
+    let provider = chat.isTerminal ? nil : workChatProviderFamilyFromToolType(chat.session.toolType)
+    return WorkProviderBareLogo(
+      provider: provider, fallbackSymbol: sessionSymbol(chat.session, provider: provider), tint: providerTint(provider), size: markSize
+    )
+    .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2.5 }
+    .frame(width: markWidth, alignment: .leading)
+    .opacity(going ? 1 : 0.45)
+    .accessibilityHidden(true)
   }
 
   /// The name keeps its room: a word that does not fit beside it goes under it.
@@ -507,10 +541,20 @@ struct WorkLeadDeleteSheet: View {
   @ViewBuilder
   private var footnotes: some View {
     VStack(alignment: .leading, spacing: 8) {
-      ForEach(model.unreadComputers, id: \.self) { computer in
-        Text("There can be more chats on \(computer).")
+      if !model.reading.isEmpty {
+        Text("Checking for more chats…")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textMuted)
+      }
+      if let more = model.moreChatsLine {
+        Text(more)
           .font(.footnote)
           .foregroundStyle(ADEColor.warningText)
+      }
+      ForEach(model.offComputers, id: \.self) { computer in
+        Text("\(computer) is off. Its chats stay there as normal chats.")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
       }
       if let ignored = model.ignoredFilesLine {
         Text(ignored)
@@ -535,7 +579,7 @@ struct WorkLeadDeleteSheet: View {
         .disabled(model.isRunning)
       }
       if model.lanesGoing.contains(where: { $0.kind == .cloud }) {
-        Text("Cloud lanes go with their computers. If any work isn’t on GitHub, \(Brand.name) asks first.")
+        Text("Cloud lanes go with their computers.")
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
       }
@@ -552,7 +596,7 @@ struct WorkLeadDeleteSheet: View {
       }
     }
     .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true, adaptive: true))
-    .disabled(model.isRunning || model.isChecking || !model.stuck.isEmpty)
+    .disabled(model.isRunning || model.isChecking || !model.stuck.isEmpty || model.leadComputerOff != nil)
     .padding(.horizontal, 16)
     .padding(.vertical, 10)
     .frame(maxWidth: 640)

@@ -974,16 +974,18 @@ drift).
   (`workLeadThreads`, `remoteParentIs`): a chat whose parent names a computer that the phone
   does not know is never in it.
 - **Delete Lead is a sheet** (`WorkLeadDeleteSheet.swift`, state and commands in
-  `WorkLeadDeleteModel.swift`), the phone's `DeleteLeadDialog`: one row for each
-  lane with every chat that goes under it by name, and the lane choices of Manage
+  `WorkLeadDeleteModel.swift`), the phone's `DeleteLeadDialog`: the groups
+  "Lead’s lane" and "Its agents’ lanes", one row for each lane with its icon,
+  its computer and every chat that goes, by name, and the lane choices of Manage
   lane (`LaneDeleteChecklist`). The crew is every subagent at each depth; a
   chat that the person took over, and what it started, is "Not from this Lead".
   When the sheet opens it reads each copy of the repository on a computer that is
   on, once, so settled and archived chats show too. The red button reads the
-  lanes that go once more: when a chat came that was not on screen, nothing goes
-  and the sheet shows it. Force goes only to a lane whose check
-  showed work that would be lost. A computer that is asleep or off is not woken
-  for the list: the sheet shows the known chats and says that there can be more.
+  lanes that go once more: when a chat that would go was not on screen, or a
+  computer does not answer, nothing goes and the sheet says why. Force goes only
+  to a lane whose check showed work that would be lost. A lane on a computer
+  that is off never goes. A computer that sleeps is not woken for the list: the
+  sheet shows the known chats and says that there can be more.
 - `hubChatBoardState` is the Swift copy of the brain's `rosterBoardColumn`.
 
 ### Work session list rows

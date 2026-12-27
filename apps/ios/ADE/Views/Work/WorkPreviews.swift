@@ -2453,6 +2453,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case leadDeleteStrangers = "lead-delete-strangers"
   case leadDeleteNew = "lead-delete-new"
   case leadDeleteMany = "lead-delete-many"
+  case leadDeleteOff = "lead-delete-off"
   /// The fallback chain of an ordinary chat.
   case chatFallbackChain = "chat-fallback-chain"
   /// The cards for a free model that can't answer: no ads, no GitHub, the day used up.
@@ -3158,7 +3159,7 @@ struct ADEPreviewScreenHost: View {
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     case .leadPromotion: WorkLeadPromotionPreview()
     case .leadAtRest: NavigationStack { workLeadAtRestPreview() }
-    case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteNew, .leadDeleteMany:
+    case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteNew, .leadDeleteMany, .leadDeleteOff:
       ADEColor.pageBackground.ignoresSafeArea()
         .sheet(isPresented: .constant(true)) { WorkLeadDeleteSheet(model: WorkListPreviewData.leadDeleteModel(screen)) }
     case .chatFallbackChain:
@@ -4291,7 +4292,8 @@ enum WorkListPreviewData {
 
     /// `chats`: "name", or "name|running", "|settled", "|archived", "|other" (not the Lead's).
     func add(
-      _ name: String, _ kind: WorkLeadDeleteRow.Kind = .lane, own: Bool = false, branch: String? = nil,
+      _ name: String, kind: WorkLeadDeleteRow.Kind = .lane, own: Bool = false, branch: String? = nil,
+      color: String? = nil, icon: LaneIcon? = nil, computer: String = "Mac Studio", off: Bool = false,
       dirty: Bool = false, commits: Int = 0, ignored: [String] = [], unpushed: Bool = false, _ chats: [String]
     ) {
       let lane = Self.lane(id: "wl-del-\(name)", name: name, type: kind == .chats ? "primary" : "worktree", branch: branch ?? name, color: nil)
@@ -4299,7 +4301,7 @@ enum WorkListPreviewData {
         let parts = text.split(separator: "|").map(String.init)
         let state = parts.count > 1 ? parts[1] : ""
         var chat = fixture(rows: [Row(
-          id: "\(lane.id)-\(index)", lane: lane, title: parts[0], state: state == "running" ? "running" : "done",
+          id: "\(lane.id)-\(index)", lane: lane, title: parts[0], provider: ["claude", "codex", "cursor"][(name.count + index) % 3], state: state == "running" ? "running" : "done",
           minutesAgo: 60 - index, preview: "", parentId: state == "other" ? nil : leadId
         )], lanes: [lane]).sessions[0]
         if state == "settled" { chat.settledAt = iso(5) }
@@ -4308,11 +4310,13 @@ enum WorkListPreviewData {
       }
       if own { sessions.insert(leadDeleteLead, at: 0) }
       rows.append(WorkLeadDeleteRow(
-        id: name, kind: kind, own: own, name: name, branch: branch ?? name, machineName: nil, computer: "this computer",
+        id: name, kind: kind, own: own, name: name, branch: branch ?? name, computer: computer,
         place: place, laneId: lane.id, listedLaneId: lane.id, target: nil,
         cloud: kind == .cloud
           ? CloudLaneDeleteTarget(instanceId: "wl-del-cloud", accountMachineKey: nil, laneId: lane.id, laneName: name, unpushed: unpushed)
           : nil,
+        off: off, color: color, icon: icon,
+        machine: kind == .cloud ? .init(kind: "Standard", size: "Medium") : nil,
         crew: sessions.filter { $0.orchestrationParentSessionId == leadId }
       ))
       listed[name] = sessions
@@ -4324,17 +4328,17 @@ enum WorkListPreviewData {
         ))
     }
 
-    add("checkout-page", own: true, branch: "ade/relaunch-checkout", dirty: true, commits: 3, ignored: [".env", "dev.db"], [])
-    add("ios-receipt", commits: 2, ["Cache the receipt|running", "Read the old code|settled", "Fix the small screen|archived"])
-    add("tax-rules", dirty: true, ["Build the tax rules"])
+    add("checkout-page", own: true, branch: "ade/relaunch-checkout", color: "#8b5cf6", icon: .star, dirty: true, commits: 3, ignored: [".env", "dev.db"], [])
+    add("ios-receipt", color: "#3b82f6", commits: 2, ["Cache the receipt|running", "Read the old code|settled", "Fix the small screen|archived"])
+    add("tax-rules", color: "#22c55e", icon: .flag, dirty: true, ["Build the tax rules"])
     if screen == .leadDeleteStrangers || screen == .leadDeleteMany {
-      add("address-form", dirty: true, commits: 1, [
+      add("address-form", color: "#f59e0b", dirty: true, commits: 1, [
         "Build the address form|running", "Write the tests", "Try a new cart icon|other", "Compare two map services|other",
         "Read the old code|settled", "Check the texts|settled", "First sketch|archived",
       ])
-      add("checkout-fix", ["New checkout page|running", "Why does the button jump?|other"])
+      add("checkout-fix", color: "#ec4899", icon: .bolt, ["New checkout page|running", "Why does the button jump?|other"])
     } else {
-      add("checkout-fix", .cloud, ["New checkout page|running"])
+      add("checkout-fix", kind: .cloud, color: "#ec4899", icon: .bolt, ["New checkout page|running"])
     }
     if screen == .leadDeleteMany {
       for (index, name) in ["product-search", "gift-cards", "refund-page", "load-time", "order-emails", "guest-login", "price-labels"].enumerated() {
@@ -4344,9 +4348,14 @@ enum WorkListPreviewData {
         ] + (index < 2 ? ["Check the texts|archived"] : []))
       }
     }
-    add("Main checkout", .chats, [
+    add("Main checkout", kind: .chats, [
       "Speed up the product search", "Tax label follows the store currency", "List the pages that link to the checkout|archived",
     ])
+
+    if screen == .leadDeleteOff {
+      add("gift-cards", color: "#06b6d4", computer: "MacBook Pro", off: true, ["Build the gift cards", "Review the gift cards|settled"])
+      add("order-emails", color: "#f59e0b", computer: "MacBook Pro", off: true, ["Write the order emails"])
+    }
 
     let plan = WorkLeadDeletePlan(lead: leadDeleteLead, place: place, threads: [], threadPlaces: [:], threadCount: 0)
     let firstChatOnMain = "wl-del-Main checkout-1"
@@ -4363,6 +4372,8 @@ enum WorkListPreviewData {
         states: ["ios-receipt": .done, "checkout-fix": .done, "tax-rules": .failed],
         failures: [WorkLeadDeleteFailure(id: "tax-rules", name: "tax-rules", reason: "A terminal in this lane did not stop.")]
       )
+    case .leadDeleteOff:
+      return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed, partial: ["checkout-fix"])
     case .leadDeleteNew:
       return WorkLeadDeleteModel(
         previewPlan: plan, rows: rows, work: work, listed: listed, newChats: ["wl-del-tax-rules-0"],

@@ -689,6 +689,12 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: leadOnGoneCloud.id
     )
 
+    let goneLane = workRemoteLaneId(machineKey: goneFleetKey, laneId: "lane-a")
+    let helperOfThread = makeSession(id: "t-helper", laneId: goneLane, spawnKind: .subagent, parentId: threadOnGoneCloud.id)
+    // The person took this one over, so it and what it started are not the Lead's.
+    let takenOver = makeSession(id: "t-taken", laneId: goneLane, spawnKind: .peer, parentId: leadOnGoneCloud.id)
+    let helperOfTakenOver = makeSession(id: "t-taken-helper", laneId: goneLane, spawnKind: .subagent, parentId: takenOver.id)
+
     // Unrouted sessions must resolve against their own machine/copy, not focusedMachineKey.
     XCTAssertEqual(service.cloudSessionRest(for: leadOnGoneCloud), .deleted)
     XCTAssertEqual(service.cloudSessionRest(for: threadOnGoneCloud), .deleted)
@@ -699,14 +705,17 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     let plan = try XCTUnwrap(service.leadDeletePlan(
       for: leadOnGoneCloud,
       at: service.place(ofRow: leadOnGoneCloud),
-      sessions: [leadOnGoneCloud, threadOnGoneCloud, threadOnAsleepCloud, threadOnLiveMac, savedCliCopyOnGoneCloud],
+      sessions: [
+        leadOnGoneCloud, threadOnGoneCloud, threadOnAsleepCloud, threadOnLiveMac, savedCliCopyOnGoneCloud,
+        helperOfTakenOver, takenOver, helperOfThread,
+      ],
       chatSummaries: [:],
       listedCount: 0
     ))
     XCTAssertTrue(plan.leadComputerGone)
     // `gone-dev` is no computer this phone knows, so it is not known to be the Lead's.
-    XCTAssertEqual(plan.threads.map(\.id), [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id])
-    XCTAssertEqual(plan.deletedThreadIds, [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id])
+    XCTAssertEqual(plan.threads.map(\.id), [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id, helperOfThread.id])
+    XCTAssertEqual(plan.deletedThreadIds, [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id, helperOfThread.id])
 
     // Inverse: when focusedMachineKey is a deleted Cloud computer, an unrouted
     // thread on a live non-Cloud machine must NOT be marked `.deleted`.
@@ -1372,6 +1381,58 @@ final class LeadAvatarAndNestingTests: XCTestCase {
   }
 
   // MARK: - Helper
+
+  /// What goes is what the sheet shows as ticked: never a lane on a computer
+  /// that is off, and a saved copy only together with the chat that started it.
+  @MainActor
+  func testDeleteLeadLeavesLanesThatAreOffAndCountsWhatGoes() throws {
+    let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("lead-delete-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: baseURL)
+    let service = SyncService(database: database)
+    defer {
+      service.disconnect(clearCredentials: false)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+    let lead = makeSession(id: "lead", laneId: "own", lead: createDefaultLeadConfig(seed: "lead", promotedAt: "2026-12-24T09:00:00Z"))
+    let mac = SyncPlace(machineKey: "device:mac", projectId: "p", rootPath: nil)
+    let gone = SyncPlace(machineKey: "machine:gone", projectId: nil, rootPath: nil)
+    func row(_ id: String, _ kind: WorkLeadDeleteRow.Kind, at place: SyncPlace, own: Bool = false, off: Bool = false, crew: [TerminalSessionSummary]) -> WorkLeadDeleteRow {
+      WorkLeadDeleteRow(
+        id: id, kind: kind, own: own, name: id, branch: nil, computer: "Mac", place: place, laneId: id, listedLaneId: id,
+        target: nil, cloud: nil, gone: kind == .chats, off: off, crew: crew
+      )
+    }
+    let onOff = makeSession(id: "on-off", laneId: "off", spawnKind: .subagent, parentId: "lead")
+    let helper = makeSession(id: "helper", laneId: "on", spawnKind: .subagent, parentId: "lead")
+    let stranger = makeSession(id: "stranger", laneId: "on")
+    let parent = makeSession(id: "parent", laneId: "gone-a", spawnKind: .subagent, parentId: "lead")
+    let child = makeSession(id: "child", laneId: "gone-b", spawnKind: .subagent, parentId: "parent")
+    let rows = [
+      row("own", .lane, at: mac, own: true, crew: []),
+      row("on", .lane, at: mac, crew: [helper]),
+      row("off", .lane, at: mac, off: true, crew: [onOff]),
+      row("gone-a", .chats, at: gone, crew: [parent]),
+      row("gone-b", .chats, at: gone, crew: [child]),
+    ]
+    let clean = WorkLeadWorkCheck.lane(LaneDeleteRisk(branchRef: "refs/heads/x", dirty: false, unpushedCommitCount: 0, remoteBranchExists: false, ignoredFiles: nil))
+    let model = WorkLeadDeleteModel(
+      previewPlan: WorkLeadDeletePlan(lead: lead, place: mac, threads: [], threadPlaces: [:], threadCount: 0),
+      sync: service, rows: rows, work: ["own": clean, "on": clean],
+      listed: ["own": [lead], "on": [helper, stranger], "off": [onOff]],
+      chatTicks: ["child": false], ticks: ["off": true]
+    )
+    XCTAssertFalse(model.goes(rows[2]))
+    XCTAssertTrue(model.isLocked(rows[2]))
+    XCTAssertEqual(model.lanesGoing.map(\.id), ["own", "on"])
+    // helper, stranger, parent, and child with its parent; the Lead is not counted.
+    XCTAssertEqual(model.confirmLabel, "Delete Lead, 2 lanes and 4 chats")
+    let childChat = try XCTUnwrap(model.chats["gone-b"]?.first)
+    model.toggle(try XCTUnwrap(model.chats["gone-a"]?.first), in: rows[3], false)
+    XCTAssertFalse(model.goes(childChat, in: rows[4]))
+    XCTAssertEqual(model.chatsGoing.map(\.id).sorted(), ["helper", "stranger"])
+  }
 
   private func makeSession(
     id: String,
