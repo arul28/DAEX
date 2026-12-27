@@ -26,7 +26,7 @@ import {
 } from "./contract";
 import { fail, json } from "./http";
 import { LIVE_STATES, TOKEN_MINUTES, VIEW_MINUTES, stopRefused, type PhoneProviderServer, type PhoneRead, type PhoneWhere } from "./phoneProvider";
-import { revylDefaultImage, revylToolchainOf } from "./phoneRevylBuild";
+import { reportRevylFailure, revylDefaultImage, revylToolchainOf } from "./phoneRevylBuild";
 import {
   SLOW_REQUEST_TIMEOUT_MS,
   UUID,
@@ -875,12 +875,14 @@ async function routeRevylStoreKit(
       const answer = await workspaceJson(env, workspace, "POST", "/files/upload-url", {
         body: { filename, file_size: size, display_name: filename, content_type: "application/json" },
       });
+      reportRevylFailure("upload", "storekit_upload", answer.status);
       return json(answer.body ?? {}, answer.status);
     }
     if (action === "storekit.complete_upload") {
       const fileId = stringArg(args.file_id);
       if (!fileId || !UUID.test(fileId)) return fail("bad_request", "file_id is required.", 400);
       const answer = await workspaceJson(env, workspace, "POST", `/files/${encodeURIComponent(fileId)}/complete-upload`, { body: {} });
+      reportRevylFailure("upload", "storekit_complete", answer.status);
       return json(answer.body ?? {}, answer.status);
     }
     if (action === "storekit.set") {
@@ -964,7 +966,9 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
     } else if (stopping && response.status < 500) {
       await env.DB.prepare("update cloud_phones set recording_ref = null where phone_id = ? and user_id = ?").bind(phone.id, userId).run();
     }
-    return passthrough(response);
+    const result = passthrough(response);
+    reportRevylFailure("proxy", resolved.base === "install_status" ? "install_status" : "device_proxy", result.status);
+    return result;
   }
   if (action !== "build.install") return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
   // build.install: the build's app, into the live phone via install_async + install_status (avoiding Cloudflare proxy timeouts).
@@ -972,34 +976,45 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
   if (!version || !UUID.test(version)) return fail("bad_request", "version_id is the build's version.", 400);
   if (!phone.ref) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
   const asyncClient = args.async === true;
+  const timedOut = (step: "build_lookup" | "install_async" | "install_sync_fallback" | "install_poll", upstream?: 504) => {
+    reportRevylFailure("install", step, upstream ?? "timeout");
+    return fail("install_timeout", "Installing the app is taking longer than expected. Try again.", 504);
+  };
   // Single end-to-end deadline started before workspace lookup and covering app resolution, auth/retries, build lookup, submission, and polling (#21).
   const deadline = requestStartMs + (asyncClient ? SLOW_REQUEST_TIMEOUT_MS : LEGACY_ASYNC_INSTALL_WAIT_MS);
   const budgetMs = (capMs: number): number => Math.min(capMs, Math.max(0, deadline - Date.now()));
   const app = await workspaceApp(env, workspace, now, { deadlineMs: deadline });
-  if (app instanceof Response) return app;
+  if (app instanceof Response) {
+    if (app.status === 504) reportRevylFailure("install", "workspace", "timeout");
+    return app;
+  }
   const lookupTimeout = budgetMs(30_000);
-  if (lookupTimeout <= 0) return fail("install_timeout", "Installing the app is taking longer than expected. Try again.", 504);
+  if (lookupTimeout <= 0) return timedOut("build_lookup");
   const build = await workspaceJson(env, workspace, "GET", `/apps/builds/${encodeURIComponent(version)}`, {
     query: { include_download_url: "true" },
     timeoutMs: lookupTimeout,
     deadlineMs: deadline,
   });
   if (build.status === 504 || Date.now() >= deadline) {
-    return fail("install_timeout", "Installing the app is taking longer than expected. Try again.", 504);
+    return timedOut("build_lookup", build.status === 504 ? 504 : undefined);
   }
   if (build.status >= 500 || build.status === 429) {
+    reportRevylFailure("install", "build_lookup", build.status);
     return fail("phone_unavailable", "The cloud iPhone couldn't read the build right now. Try again in a moment.", build.status === 429 ? 429 : 502);
   }
   if (build.status !== 200 || build.body?.app_id !== app) return fail("bad_request", "That build isn't one of this account's.", 400);
   const named = typeof build.body?.download_url === "string" && build.body.download_url.startsWith("https://") ? build.body.download_url : undefined;
   const download = named ?? Object.values(build.body ?? {}).find((value): value is string => typeof value === "string" && value.startsWith("https://"));
-  if (!download) return fail("phone_unavailable", "The build has no app to install.", 502);
+  if (!download) {
+    reportRevylFailure("install", "build_lookup", "missing_download");
+    return fail("phone_unavailable", "The build has no app to install.", 502);
+  }
   const bundleId = typeof (build.body?.metadata as { bundle_id?: unknown } | undefined)?.bundle_id === "string"
     ? (build.body!.metadata as { bundle_id: string }).bundle_id
     : typeof build.body?.package_id === "string" ? build.body.package_id : undefined;
   const installPayload = { app_url: download, build_id: version, ...(bundleId ? { bundle_id: bundleId } : {}) };
   const startTimeout = budgetMs(30_000);
-  if (startTimeout <= 0) return fail("install_timeout", "Installing the app is taking longer than expected. Try again.", 504);
+  if (startTimeout <= 0) return timedOut("install_async");
   const asyncStarted = await workspaceJson(env, workspace, "POST", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install_async`, {
     body: installPayload,
     substituteGatewayStatus: true,
@@ -1009,7 +1024,7 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
   // Older workers without install_async answer 404/405/501: fall back seamlessly to synchronous install.
   if (asyncStarted.status === 404 || asyncStarted.status === 405 || asyncStarted.status === 501) {
     const syncTimeout = budgetMs(SLOW_REQUEST_TIMEOUT_MS);
-    if (syncTimeout <= 0) return fail("install_timeout", "Installing the app is taking longer than expected. Try again.", 504);
+    if (syncTimeout <= 0) return timedOut("install_sync_fallback");
     const installed = await workspaceJson(env, workspace, "POST", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install`, {
       body: installPayload,
       substituteGatewayStatus: true,
@@ -1022,12 +1037,15 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
         return json({ ...(installed.body ?? {}), success: false }, 500);
       }
       if (verdict !== "succeeded") {
+        reportRevylFailure("install", "install_sync_fallback", "invalid_response");
         return fail("install_invalid_response", "The cloud iPhone returned an invalid install response. Try again.", 502);
       }
     }
+    reportRevylFailure("install", "install_sync_fallback", installed.status);
     return json({ ...(installed.body ?? {}), ...(bundleId && !installed.body?.bundle_id ? { bundle_id: bundleId } : {}) }, installed.status);
   }
   if (asyncStarted.status >= 300) {
+    reportRevylFailure("install", "install_async", asyncStarted.status);
     return json({ ...(asyncStarted.body ?? {}), ...(bundleId && !asyncStarted.body?.bundle_id ? { bundle_id: bundleId } : {}) }, asyncStarted.status);
   }
   const startVerdict = classifyRevylInstallPayload(asyncStarted.body);
@@ -1040,6 +1058,7 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
     if (asyncStarted.status === 200 && startVerdict === "succeeded" && asyncStarted.body) {
       return json({ ...asyncStarted.body, ...(bundleId && !asyncStarted.body.bundle_id ? { bundle_id: bundleId } : {}) }, 200);
     }
+    reportRevylFailure("install", "install_async", "invalid_response");
     return fail("install_invalid_response", "The cloud iPhone returned an invalid install response. Try again.", 502);
   }
   // Modern brains poll `proxy.install_status/<install_id>` themselves, eliminating Cloudflare 100s timeout risk on large .apps.
@@ -1051,7 +1070,7 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
   let consecutiveErrors = 0;
   for (;;) {
     const pollTimeout = budgetMs(30_000);
-    if (pollTimeout <= 0) return fail("install_timeout", "Installing the app is taking longer than expected. Try again.", 504);
+    if (pollTimeout <= 0) return timedOut("install_poll");
     const polled = await workspaceJson(env, workspace, "GET", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install_status/${encodeURIComponent(installId)}`, {
       substituteGatewayStatus: true,
       timeoutMs: pollTimeout,
@@ -1060,6 +1079,7 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
     if (polled.status >= 500 || polled.status === 429) {
       consecutiveErrors += 1;
       if (consecutiveErrors >= 3 || budgetMs(delayMs) <= 0) {
+        if (polled.status >= 500) reportRevylFailure("install", "install_poll", consecutiveErrors >= 3 ? "poll_exhausted" : "timeout");
         return json(polled.body ?? {}, polled.status);
       }
     } else if (polled.status >= 400) {
@@ -1080,11 +1100,12 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
         return json({ ...result, ...(bundleId && !result.bundle_id ? { bundle_id: bundleId } : {}) }, 200);
       }
       if (verdict === "invalid") {
+        reportRevylFailure("install", "install_poll", "invalid_response");
         return fail("install_invalid_response", "The cloud iPhone returned an invalid install status response. Try again.", 502);
       }
     }
     const sleepMs = budgetMs(delayMs);
-    if (sleepMs <= 0) return fail("install_timeout", "Installing the app is taking longer than expected. Try again.", 504);
+    if (sleepMs <= 0) return timedOut("install_poll");
     await new Promise((resolve) => setTimeout(resolve, sleepMs));
     delayMs = Math.min(2_000, delayMs * 2);
   }

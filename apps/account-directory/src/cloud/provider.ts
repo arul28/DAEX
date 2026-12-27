@@ -1,3 +1,4 @@
+import { withScope } from "@sentry/cloudflare";
 import type { CloudExecResult, CloudInstance, CloudMetricSample, CloudResourcePressure } from "./contract";
 import type { ComputerRow } from "./store";
 
@@ -20,11 +21,28 @@ const CREATE_TIMEOUT_MS = 5 * 60_000;
 const LIFECYCLE_TIMEOUT_MS = 3 * 60_000;
 const BACKUP_TIMEOUT_MS = 15 * 60_000;
 
+// The SDK's inbound route and outbound fetch breadcrumbs can name a computer or phone.
+// Isolate only these provider reports, leaving the rest of the request's scope untouched.
+export function withProviderReport(capture: () => void): void {
+  try {
+    withScope((scope) => {
+      scope.addEventProcessor((event) => {
+        delete event.request;
+        delete event.transaction;
+        delete event.breadcrumbs;
+        return event;
+      });
+      capture();
+    });
+  } catch { /* Reporting must never change a provider response. */ }
+}
+
 export class CloudProviderError extends Error {
   constructor(
     message: string,
     readonly code: string,
     readonly status: number,
+    readonly operation?: "list_instances" | "get_instance" | "create_instance" | "add_public_port" | "fork_instance" | "signed_url" | "snapshot_instance",
   ) {
     super(message);
     this.name = "CloudProviderError";
@@ -444,8 +462,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
       const read = async (): Promise<CloudInstance[]> => {
         const body = await api("GET", "/instances") as Record<string, unknown> | null;
         // A list with no `data` is an answer DAEX can't read, never "no computers": nothing is kept of it.
-        // 502: a provider fault, so `providerCall` reports it (a 200 would reach the person unreported).
-        if (!Array.isArray(body?.data)) throw new CloudProviderError("DAEX Cloud answered with a list DAEX could not read.", "bad_response", 502);
+        if (!Array.isArray(body?.data)) throw new CloudProviderError("DAEX Cloud answered with a list DAEX could not read.", "bad_response", 502, "list_instances");
         const list = body.data.map(toInstance).filter((instance): instance is CloudInstance => instance != null);
         if (list.length < body.data.length) {
           console.warn(JSON.stringify({ ts: new Date().toISOString(), svc: "ade-account-directory", kind: "cloud.instance_list_unreadable_rows", level: "warn", count: body.data.length - list.length }));
@@ -457,7 +474,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
 
     async getInstance(id: string): Promise<CloudInstance> {
       const instance = toInstance(await api("GET", instancePath(id)));
-      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 200);
+      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 200, "get_instance");
       return instance;
     },
 
@@ -474,7 +491,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         ...(input.metadata ? { metadata: input.metadata } : {}),
         ...(input.publicPorts?.length ? { public_ports: input.publicPorts } : {}),
       }, CREATE_TIMEOUT_MS));
-      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 201);
+      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 201, "create_instance");
       return instance;
     },
 
@@ -521,7 +538,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
     async addPublicPort(id: string, input: { port: number; label: string }): Promise<{ port: number; url: string }> {
       const body = await api("POST", instancePath(id, "public-ports"), input) as Record<string, unknown> | null;
       const url = str(body?.url);
-      if (!url || !/^https:\/\//.test(url)) throw new CloudProviderError("DAEX Cloud answered with a public port DAEX could not read.", "bad_response", 201);
+      if (!url || !/^https:\/\//.test(url)) throw new CloudProviderError("DAEX Cloud answered with a public port DAEX could not read.", "bad_response", 201, "add_public_port");
       return { port: num(body?.port) ?? input.port, url };
     },
 
@@ -535,7 +552,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         ...(input.metadata ? { metadata: input.metadata } : {}),
         auto_sleep: false,
       }, CREATE_TIMEOUT_MS));
-      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 201);
+      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 201, "fork_instance");
       return instance;
     },
 
@@ -543,7 +560,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
     async signedUrl(id: string, input: { port: number; ttlSeconds: number }): Promise<{ url: string; expiresAt: number | null }> {
       const body = await api("POST", instancePath(id, "signed-url"), { port: input.port, ttl_seconds: input.ttlSeconds }) as Record<string, unknown> | null;
       const url = str(body?.url);
-      if (!url || !/^https:\/\//.test(url)) throw new CloudProviderError("DAEX Cloud answered with a link DAEX could not read.", "bad_response", 200);
+      if (!url || !/^https:\/\//.test(url)) throw new CloudProviderError("DAEX Cloud answered with a link DAEX could not read.", "bad_response", 200, "signed_url");
       return { url, expiresAt: num(body?.expires_at) };
     },
 
@@ -648,7 +665,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         ...(input.description ? { description: input.description } : {}),
       }, LIFECYCLE_TIMEOUT_MS) as Record<string, unknown> | null;
       const parsed = parseSnapshotTemplate(body, input.name);
-      if (!parsed) throw new CloudProviderError("DAEX Cloud answered with a snapshot DAEX could not read.", "bad_response", 201);
+      if (!parsed) throw new CloudProviderError("DAEX Cloud answered with a snapshot DAEX could not read.", "bad_response", 201, "snapshot_instance");
       return parsed;
     },
 

@@ -174,7 +174,7 @@ import {
   type CloudSize,
   type V3Rate,
 } from "./plans";
-import { CloudProviderError, TRY_AGAIN_CODE, cloudErrorMessage, isNoRoomError, type CloudProvider } from "./provider";
+import { CloudProviderError, TRY_AGAIN_CODE, cloudErrorMessage, isNoRoomError, withProviderReport, type CloudProvider } from "./provider";
 import { createComputerProvider } from "./computerProvider";
 import { templateDriveFor } from "./macDrives";
 import { hiddenMacInstance, isMacRow, macExecRefusal, macsStoppedByPerson, touchMac, viewMac } from "./macProvider";
@@ -664,6 +664,14 @@ function providerFor(env: CloudEnv, waitUntil?: CloudWaitUntil): CloudProvider |
   return createComputerProvider(env, fetch, { waitUntil });
 }
 
+// These contract errors retain the upstream success status for callers and retry policy.
+function reportUnreadableProviderResponse(error: CloudProviderError, step: "provider_call" | "wake_url_check"): void {
+  if (error.code !== "bad_response" || error.status < 200 || error.status >= 300) return;
+  withProviderReport(() => reportCloudFailure("cloud.provider_bad_response", {
+    provider: "agent37", step: error.operation, surface: step, code: "bad_response",
+  }, "cloud", { status: error.status, outcome: "returned_502", retryable: false }));
+}
+
 /** Runs a provider call; its failure becomes the plain sentence the client shows. */
 async function providerCall(run: () => Promise<Response>): Promise<Response> {
   try {
@@ -672,7 +680,8 @@ async function providerCall(run: () => Promise<Response>): Promise<Response> {
     if (error instanceof CloudProviderError) {
       // The provider refusing ADE's own key is ours to fix, not the person's sign-in.
       const providerAuth = error.status === 401 || error.status === 403;
-      if (providerAuth || error.status >= 500 || error.status === 0) reportCloudFailure("cloud.provider_call_failed", { code: error.code, status: error.status });
+      if (providerAuth || error.status >= 500 || error.status === 0) reportCloudFailure("cloud.provider_call_failed", { code: error.code, status: error.status, step: error.operation });
+      else reportUnreadableProviderResponse(error, "provider_call");
       const status = !providerAuth && error.status >= 400 && error.status < 600 ? error.status : 502;
       return fail(error.code, error.message, status);
     }
@@ -3415,7 +3424,10 @@ async function refuseForeignWake(body: Record<string, unknown> | null, env: Clou
   try {
     wakeUrl = (await provider.getInstance(instanceId)).publicPorts.find((port) => port.port === WAKE_PORT)?.url ?? null;
   } catch (error) {
-    if (error instanceof CloudProviderError) return fail(error.code, error.message, 502);
+    if (error instanceof CloudProviderError) {
+      reportUnreadableProviderResponse(error, "wake_url_check");
+      return fail(error.code, error.message, 502);
+    }
     throw error;
   }
   return wakeUrl && normalized(wakeUrl) === normalized(body.url) ? null : badRequest("That isn't this computer's wake address.");

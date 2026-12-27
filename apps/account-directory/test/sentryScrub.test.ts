@@ -1,11 +1,17 @@
+import { createHmac } from "node:crypto";
 import * as Sentry from "@sentry/cloudflare";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { admitEvent } from "../../worker-common/src/sentryScrub";
+import { handleCloudBillingPublicRequest } from "../src/cloud/billing";
 import { runJob } from "../src/cloud/jobs";
 import { createCloudProvider } from "../src/cloud/provider";
+import { REVYL_PHONE } from "../src/cloud/phoneRevyl";
+import { routeRevylBuild } from "../src/cloud/phoneRevylBuild";
+import { enqueueRepoSnapshotBuild } from "../src/cloud/repoSnapshots";
 import { logCloud, sendCloudFailure } from "../src/cloud/store";
 import { sentryOptions } from "../src/sentry";
-import { buildCloudHarness, HOUR, INSTANCE, OWNER, provide, seedComputer, type Harness } from "./cloudAccountHarness";
+import { buildCloudHarness, HOUR, INSTANCE, OWNER, provide, seedAccount, seedComputer, WEBHOOK_SECRET, type Harness } from "./cloudAccountHarness";
+import { mintToken } from "./jwks";
 
 /**
  * The Worker's hourly Sentry budget, and what it does with Cloudflare's own
@@ -80,7 +86,7 @@ afterEach(() => {
 });
 
 /** Runs `work` as one request and returns the envelope items Sentry got and the emails sent. */
-async function request(work: (harness: Harness) => void | Promise<void>, answer: () => Response) {
+async function request(work: (harness: Harness) => void | Promise<void>, answer: () => Response, upstream?: (url: string) => Response) {
   const harness = buildCloudHarness({ getToken: () => undefined, getClock: () => Date.now() });
   const items: Array<{ type: string; body: any }> = [];
   const emails: Array<{ subject: string; text: string }> = [];
@@ -89,7 +95,7 @@ async function request(work: (harness: Harness) => void | Promise<void>, answer:
       emails.push(JSON.parse(String(init.body)));
       return Response.json({ id: "email" });
     }
-    if (!String(url).includes("ingest.example")) return Response.json({});
+    if (!String(url).includes("ingest.example")) return upstream?.(String(url)) ?? harness.net.fetchStub(url, init);
     const body = typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array);
     const lines = body.split("\n").filter(Boolean).map((line) => JSON.parse(line));
     for (let index = 1; index + 1 < lines.length; index += 2) items.push({ type: lines[index].type, body: lines[index + 1] });
@@ -108,7 +114,8 @@ async function request(work: (harness: Harness) => void | Promise<void>, answer:
   // A client of its own: the SDK keeps one per isolate, with the first request's env and its rate limits.
   const worker = Sentry.withSentry(((from: any) => ({ ...sentryOptions(from), cacheClient: false })) as never, { fetch: async () => { await work(harness); return new Response("ok"); } } as never) as any;
   // The SDK sends once the answer has been read.
-  await (await worker.fetch(new Request("https://directory.test/cloud"), env, ctx)).text();
+  const path = upstream ? "/cloud/instances/private-request" : "/cloud";
+  await (await worker.fetch(new Request(`https://directory.test${path}`), env, ctx)).text();
   await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0));
   for (let index = 0; index < pending.length; index += 1) await pending[index];
   return { items, emails, harness };
@@ -182,6 +189,119 @@ it("keeps free failures in one hourly warning with a closed reason and no job de
     });
   }
   expect(JSON.stringify(events)).not.toMatch(/private-job-|private provider details|user_owner|abcde12345/);
+});
+
+it("reports unreadable successes once at the route or snapshot job, without changing retries", async () => {
+  const { items } = await request(async (h) => {
+    seedAccount(h, OWNER);
+    seedComputer(h);
+    const authorization = `Bearer ${await mintToken({ sub: OWNER })}`;
+    for (const status of [400, 200, 200]) {
+      h.net.once.push({ match: /GET .*\/instances\//, reply: Response.json({ error: { code: "bad_response" } }, { status }) });
+      const response = await h.send(OWNER, "GET", `/cloud/instances/${INSTANCE}`, undefined, { authorization });
+      expect(response.status).toBe(status === 400 ? 400 : 502);
+      expect(await response.json()).toMatchObject({ error: { code: "bad_response" } });
+    }
+    const now = Date.now();
+    h.exec("insert into cloud_settings values ('template_version_stable', 'ade@170', ?)", now);
+    const { jobId } = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER, sourceInstanceId: INSTANCE, repoOrigin: "github.com/private-fixture/app",
+      instanceType: "default", channel: "stable", baseTemplateVersion: "ade@170", diskGb: 8, now,
+    });
+    h.exec("update cloud_jobs set step = 'snapshot', facts_json = ?", JSON.stringify({ forkId: "temporary" }));
+    h.exec("update cloud_repo_snapshots set fork_instance_id = 'temporary'");
+    const provider = createCloudProvider("fixture", h.net.fetchStub);
+    vi.spyOn(provider, "getTemplate").mockResolvedValue(null);
+    h.net.once.push({ match: /POST .*\/snapshot$/, reply: Response.json(null, { status: 201 }) });
+    await runJob(h.env, jobId!, { provider, clock: () => now, createComputer: vi.fn() });
+    expect(h.row("select state from cloud_jobs where job_id = ?", jobId).state).toBe("failed");
+    expect(h.net.calls.filter(({ url }) => url.endsWith("/snapshot"))).toHaveLength(1);
+  }, () => Response.json({}));
+  const events = items.filter((item) => item.type === "event").map((item) => item.body);
+  expect(events.map((event) => event.fingerprint)).toEqual([["cloud.provider_bad_response"], ["cloud.repo_snapshot_create_failed"]]);
+  expect(events.map((event) => event.tags.failure_code)).toEqual(["bad_response", "bad_response"]);
+  expect(events[0]).toMatchObject({ tags: { provider: "agent37", failure_step: "get_instance" }, extra: { status: 200, retryable: false } });
+  expect(JSON.stringify(events)).not.toMatch(/private-fixture|user_owner|abcde12345/);
+});
+
+it("keeps invalid webhooks quiet, resets after a verified delivery and reports sustained mismatches and missing configuration", async () => {
+  const { items } = await request(async ({ env }) => {
+    const body = JSON.stringify({ id: "evt_private_fixture", object: "event", type: "fixture", data: { object: {} } });
+    const now = Math.floor(Date.now() / 1000);
+    const send = async (t: number, digest: string) => (await handleCloudBillingPublicRequest(new Request("https://directory.test/webhooks/stripe", {
+      method: "POST", body, headers: { "stripe-signature": `t=${t},v1=${digest}` },
+    }), env)).status;
+    const mismatch = "a".repeat(64);
+    for (let i = 1; i <= 6; i++) {
+      expect(await send(now - i, "abcd")).toBe(400);
+      expect(await send(now - 600 - i, mismatch)).toBe(400);
+      expect(await send(now, mismatch)).toBe(400);
+    }
+    expect(await send(now, createHmac("sha256", WEBHOOK_SECRET).update(`${now}.${body}`).digest("hex"))).toBe(200);
+    const capture = vi.spyOn(Sentry.getClient()!, "captureMessage");
+    for (let i = 1; i <= 10; i++) {
+      expect(await send(now - i, mismatch)).toBe(400);
+      expect(capture).toHaveBeenCalledTimes(i < 5 ? 0 : 1);
+    }
+    env.STRIPE_WEBHOOK_SECRET = "";
+    expect(await send(now, mismatch)).toBe(503);
+    expect(await send(now, mismatch)).toBe(503);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 2 * HOUR);
+    try {
+      capture.mockImplementationOnce(() => { throw new Error("SDK unavailable"); });
+      expect(await send(now, mismatch)).toBe(503);
+      expect(capture).toHaveBeenCalledTimes(3);
+    } finally {
+      clock.mockRestore();
+      capture.mockRestore();
+    }
+  }, () => Response.json({}));
+  const events = items.filter((item) => item.type === "event").map((item) => item.body);
+  expect(events.map((event) => event.fingerprint)).toEqual([["cloud.stripe_webhook_verification_failed"], ["cloud.stripe_webhook_not_configured"]]);
+  expect(events.map((event) => event.tags.failure_step)).toEqual(["verify_signature", "configuration"]);
+  expect(JSON.stringify(events)).not.toMatch(/evt_private_fixture|whsec_|a{64}/);
+});
+
+it("keeps Revyl fallbacks and refusals quiet, reports broken installs and repeated proxy or upload failures without upstream data", async () => {
+  const app = crypto.randomUUID();
+  const version = crypto.randomUUID();
+  let fallback = true;
+  let status = 429;
+  const { items } = await request(async (h) => {
+    h.env.REVYL_PARTNER_API_KEY = "private-fixture";
+    Sentry.addBreadcrumb({ category: "fetch", data: { url: "https://revyl.test/private-device" } });
+    h.insert("cloud_phone_revyl", { user_id: OWNER, external_id: "private-workspace", app_id: app, created_at: 0, updated_at: 0 });
+    const call = (action: string) => REVYL_PHONE.call!(h.env, OWNER, { id: "private-phone", ref: "private-device" },
+      { action, body: { version_id: version, async: true } }, Date.now());
+    const upload = () => routeRevylBuild(h.env, OWNER, { action: "build.upload_url", body: { file_size: 100 } }, Date.now(),
+      { phoneId: null, mayBuild: async () => null, mayUploadDeviceBuild: async () => null, onEnded: async () => {} });
+    const capture = vi.spyOn(Sentry.getClient()!, "captureMessage");
+    expect((await call("build.install")).status).toBe(200);
+    for (let i = 0; i < 10; i++) {
+      if (i === 5) status = 500;
+      const result = await call("proxy.install_status/private-install");
+      expect(result.status).toBe(status === 500 ? 504 : 429);
+      expect(await result.json()).toEqual({ detail: "private-response" });
+      expect((await upload()).status).toBe(status === 500 ? 504 : 429);
+      if (i < 9) expect(capture).not.toHaveBeenCalled();
+    }
+    fallback = false;
+    expect((await call("build.install")).status).toBe(502);
+    capture.mockRestore();
+  }, () => Response.json({}), (url) => {
+    if (url.endsWith("/session-credentials")) return Response.json({ credential: { secret: "private-key" } }, { status: 201 });
+    if (url.includes(version)) return Response.json({ app_id: app, download_url: "https://private-download.test/app" });
+    if (url.endsWith("/install_async")) return Response.json({}, { status: fallback ? 501 : 202 });
+    if (url.endsWith("/install")) return Response.json({ success: true });
+    return Response.json({ detail: "private-response" }, { status, headers: { "X-Revyl-Gateway-Status": "504" } });
+  });
+  const events = items.filter((item) => item.type === "event").map((item) => item.body);
+  expect(events.map((event) => event.tags.failure_step)).toEqual(["install_status", "source_upload", "install_async"]);
+  expect(events.map((event) => [event.exception.values[0].type, event.tags.failure_code])).toEqual([
+    ["cloud.phone_revyl_proxy_failed", "upstream_5xx"], ["cloud.phone_revyl_upload_failed", "upstream_5xx"],
+    ["cloud.phone_revyl_install_failed", "invalid_response"],
+  ]);
+  expect(JSON.stringify(events)).not.toMatch(new RegExp(`private-|user_owner|${app}|${version}`));
 });
 
 it("titles a failure by its name, and emails the owner once when Sentry is full", async () => {
