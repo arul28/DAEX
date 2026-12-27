@@ -7,6 +7,7 @@ import type {
 } from "../../../shared/types/androidEmulator";
 import { showToast } from "../app/toast/toastStore";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { describeAndroidError, type AndroidErrorDescription } from "./androidDeviceState";
 import { formatAndroidBytes } from "../../../shared/androidFormat";
 
@@ -135,7 +136,11 @@ export function useAndroidSystemImages(pin: OpenProjectBinding | null, open: boo
     try {
       installingRef.current = { id: entry.id, name: entry.name };
       setInstallingId(entry.id);
-      const request = { id: entry.id, acceptedLicenseIds, acceptedLicense: true };
+      const request = {
+        id: entry.id,
+        acceptedLicenseIds,
+        ...(isWebClientMode() ? { acceptedLicense: true } : {}),
+      };
       const next = await api.installSystemImage(request, pinRef.current);
       settle(next);
       return true;
