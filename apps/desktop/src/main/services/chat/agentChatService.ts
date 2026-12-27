@@ -104953,7 +104953,9 @@ export function createAgentChatService(args: {
       const key = mirroredChildCardItemId(entry.childSessionId, entry.childItemId);
       if (key !== trimmedItemId || !externalCardReaches(entry, chatId)) continue;
       const route = externalCardRouteOf(entry);
-      const shown = { ...entry, ...(route && !route.away ? { shownIn: route.toId } : {}) };
+      // Remembered only where it shows: a chat that just passes it on must not get a copy.
+      if (!route || route.away) return entry;
+      const shown = { ...entry, shownIn: route.toId };
       externalMirroredChildCards.set(key, shown);
       return shown;
     }
