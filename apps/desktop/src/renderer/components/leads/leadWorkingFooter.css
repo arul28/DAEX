@@ -29,9 +29,7 @@
   60%, 100% { opacity: 0.25; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .ade-lead-dots > span {
-    animation: none;
-    opacity: 0.7;
-  }
+.ade-lead-dots[data-still] > span {
+  animation: none;
+  opacity: 0.7;
 }

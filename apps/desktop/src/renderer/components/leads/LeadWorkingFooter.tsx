@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState } from "react";
 import type { SessionLeadConfig } from "../../../shared/lead";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { SESSION_TONE_TEXT_CLASS } from "../../../shared/sessionStatusPresentation";
+import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
+import { useAppearanceStore } from "../../state/appearanceStore";
 import { clipWords, ctoLatestStepWords } from "../chat/cto/ctoToolWords";
 import type { ChatWorkLogEntry } from "../chat/chatTranscriptRows";
 import { cn } from "../ui/cn";
-import { LeadAvatar } from "./LeadAvatar";
+import { LeadWorkingAvatar } from "./LeadWorkingAvatar";
 import "./leadWorkingFooter.css";
 
 /** What the chat pane knows about a Lead and its crew; the transcript adds the live step. */
@@ -144,9 +146,9 @@ function useSteadyLine(line: string, urgent: boolean): string {
 }
 
 /** Three dots after the line while work goes on. CSS only: nothing renders, and they keep their width. */
-function WorkingDots() {
+function WorkingDots({ still }: { still: boolean }) {
   return (
-    <span aria-hidden className="ade-lead-dots" data-testid="lead-working-dots">
+    <span aria-hidden className="ade-lead-dots" data-still={still || undefined} data-testid="lead-working-dots">
       <span>.</span><span>.</span><span>.</span>
     </span>
   );
@@ -171,6 +173,9 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
 }) {
   const crewAtWork = work.subagentLabels.length + work.threadTitles.length;
   const atWork = work.compacting || work.leadAtWork || crewAtWork > 0;
+  const systemReduced = usePrefersReducedMotion();
+  const reduced = useAppearanceStore((s) => s.interfacePreferences.reduceMotion) || systemReduced;
+  const animate = atWork && !waitingThread && !reduced;
   const line = useSteadyLine(
     waitingThread ? crewLabel(waitingThread.title) : work.compacting ? "Compacting" : workingLine(work),
     waitingThread != null || work.compacting || !atWork,
@@ -187,10 +192,10 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
         onClick={waitingThread && others === 0 ? waitingThread.onOpen : onOpenManaging}
         title={title}
         data-testid="lead-working-footer"
-        // The padding is room for the ring of an avatar being drawn: the transcript clips at its edge.
+        // Leave room for the avatar to lift without clipping at the transcript edge.
         className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
       >
-        <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : atWork ? "working" : "waiting"} still={!atWork && !waitingThread} />
+        <LeadWorkingAvatar lead={lead} seed={seed} active={animate} />
         <span
           className="flex min-w-0 text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
         >
@@ -200,7 +205,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
           {waitingThread && atWork ? (
             <span className="shrink-0 whitespace-pre">{crewAtWork > 0 ? ` · ${crewAtWork} working` : " · working"}</span>
           ) : null}
-          {atWork ? <WorkingDots /> : null}
+          {atWork ? <WorkingDots still={!animate} /> : null}
         </span>
       </button>
       {/* Read aloud only when the person must act, not at every step. */}
