@@ -1,0 +1,29 @@
+name: Check Windows installer on two fresh hosts
+on:
+  push:
+    branches:
+      - daex/verify-release-paths-f2586c09
+permissions:
+  actions: read
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'arul28/DAEX' && github.event_name == 'push' && github.ref == 'refs/heads/daex/verify-release-paths-f2586c09' && github.run_attempt == 1 && github.event.created
+    uses: ./.github/workflows/trial-win-jobs.yml
+    with:
+      release_tag: v1.2.154-beta.14
+      windows_proof: false
+  verify:
+    if: always() && github.event.created && github.run_attempt == 1
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    steps:
+      - env:
+          COMBINED: ${{ needs.build.outputs.windows_result }}
+          WHOLE: ${{ needs.build.result }}
+        run: |-
+          echo "workflow=$WHOLE windows=$COMBINED"
+          [[ "$WHOLE" == success && "$COMBINED" == success ]]

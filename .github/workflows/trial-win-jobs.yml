@@ -1,0 +1,147 @@
+name: Windows checks from the draft, with a previously published installer
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+      windows_proof:
+        type: boolean
+        required: true
+    outputs:
+      windows_result:
+        value: ${{ jobs.build-results.outputs.windows_result }}
+permissions:
+  actions: read
+  contents: read
+jobs:
+  build-win-release:
+    if: github.repository == 'arul28/DAEX' && github.event_name == 'push' && github.ref == 'refs/heads/daex/verify-release-paths-f2586c09' && github.run_attempt == 1 && github.event.created && inputs.release_tag == 'v1.2.154-beta.14' && !inputs.windows_proof
+    runs-on: windows-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      installer_sha256: ${{ steps.installer.outputs.sha256 }}
+      source_sha: ${{ steps.installer.outputs.source }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ef21724065a05d40c0a80e7466f7ca9b4dc39249
+          sparse-checkout: apps/desktop/scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: "17954052653"
+          run-id: "52052655497"
+          github-token: ${{ github.token }}
+          path: apps/desktop/release
+          merge-multiple: true
+      - name: Match the three published files and require a valid signature
+        shell: pwsh
+        run: |-
+          $file = Get-Item -LiteralPath 'apps/desktop/release/DAEX-1.2.154-beta.14-win-x64.exe'
+          $actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+          if ($actual -ne 'b72983fc73fd23c434daac99318506a407f07b7c8a21e0c8587701781afe8343') { throw 'Does not match the published installer' }
+          if ((Get-FileHash 'apps/desktop/release/latest.yml' -Algorithm SHA256).Hash -ne 'fddd8c47ebaee0a7c88f59e941357e9db46a6dd3214fe05c68a2794b0be54130') { throw 'Wrong feed manifest' }
+          if ((Get-FileHash "$($file.FullName).blockmap" -Algorithm SHA256).Hash -ne 'c9f0ea367d8d1ccdf276563193f76ba2065297bd2d9192a8fcb872bb0e8d5990') { throw 'Wrong blockmap' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+          if ($signature.Status -ne 'Valid') { throw "Expected a valid Authenticode signature, found $($signature.Status)" }
+          Write-Host "Confirmed published artifact and valid signature. SHA256 $actual"
+      - name: Bind installer checks to the signed file and its source
+        id: installer
+        if: ${{ !inputs.windows_proof }}
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem "apps/desktop/release/DAEX-[0-9]*-win-x64.exe" -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one signed Windows installer." }
+          $source = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $source -notmatch '^[0-9a-f]{40}$') { throw "Cannot identify the source commit." }
+          "source=$source" >> $env:GITHUB_OUTPUT
+          "sha256=$((Get-FileHash -LiteralPath $installers[0].FullName -Algorithm SHA256).Hash)" >> $env:GITHUB_OUTPUT
+      - name: Upload signed Windows release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ade-win-release-${{ inputs.release_tag }}
+          path: |
+            apps/desktop/release/DAEX-*-win-x64.exe
+            apps/desktop/release/DAEX-*-win-x64.exe.blockmap
+            apps/desktop/release/latest.yml
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+  smoke-win-release:
+    needs: build-win-release
+    if: ${{ !inputs.windows_proof }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - lifecycle
+          - update
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-win-release.outputs.source_sha }}
+          sparse-checkout: apps/desktop/scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ade-win-release-${{ inputs.release_tag }}
+          path: apps/desktop/release
+      - name: Verify the source commit and signed installer before running it
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE: ${{ needs.build-win-release.outputs.source_sha }}
+          EXPECTED_INSTALLER: ${{ needs.build-win-release.outputs.installer_sha256 }}
+        run: |
+          $source = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or !$source -or $source -ne $env:EXPECTED_SOURCE) { throw "Wrong source commit." }
+          $installers = @(Get-ChildItem "apps/desktop/release/DAEX-[0-9]*-win-x64.exe" -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one signed Windows installer." }
+          $hash = (Get-FileHash -LiteralPath $installers[0].FullName -Algorithm SHA256).Hash
+          if (!$hash -or $hash -ne $env:EXPECTED_INSTALLER) { throw "Unexpected Windows installer." }
+      - name: Test installed signed Windows product lifecycle
+        if: ${{ matrix.check == 'lifecycle' }}
+        shell: pwsh
+        env:
+          DO_NOT_TRACK: "1"
+        run: |
+          $installers = @(Get-ChildItem "apps/desktop/release/DAEX-[0-9]*-win-x64.exe" -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one signed Windows installer, found $($installers.Count)." }
+          # Proof runs also install ten times in a row, counting installer
+          # crashes without retrying, to measure the installer's crash rate.
+          $repeat = if ("${{ inputs.windows_proof }}" -eq "true") { 10 } else { 0 }
+          & apps/desktop/scripts/windows-installed-product-smoke.ps1 -InstallerPath $installers[0].FullName -FreshInstallRepeat $repeat
+      - name: Update the last stable release to this build
+        if: ${{ matrix.check == 'update' }}
+        shell: pwsh
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $installers = @(Get-ChildItem "apps/desktop/release/DAEX-[0-9]*-win-x64.exe" -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one signed Windows installer, found $($installers.Count)." }
+          & apps/desktop/scripts/windows-update-over-stable-smoke.ps1 -InstallerPath $installers[0].FullName
+  build-results:
+    if: always()
+    needs:
+      - build-win-release
+      - smoke-win-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    outputs:
+      windows_result: ${{ (inputs.windows_proof || needs.build-win-release.result != 'success') && needs.build-win-release.result || needs.smoke-win-release.result }}
+    steps:
+      - env:
+          B: ${{ needs.build-win-release.result }}
+          S: ${{ needs.smoke-win-release.result }}
+          H: ${{ needs.build-win-release.outputs.installer_sha256 }}
+        run: echo "source=$B matrix=$S installer=$H"
