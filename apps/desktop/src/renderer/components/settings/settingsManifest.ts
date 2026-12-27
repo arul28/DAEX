@@ -55,8 +55,9 @@ export function isSettingAvailable(entry: SettingEntry): boolean {
   if (entry.web === "hidden") return false;
   // A machine-scoped setting writes to the machine the active project tab is
   // bound to. With no tab open there is no such machine, so the control would
-  // be a write with nowhere to land — the same reason `hidden` exists.
-  return entry.web !== "machine" || hasWebMachineBinding();
+  // be a write with nowhere to land — the same reason `hidden` exists. A card
+  // that needs a project isn't drawn then either, wherever it saves.
+  return (entry.web !== "machine" && entry.needsProject !== true) || hasWebMachineBinding();
 }
 
 /**

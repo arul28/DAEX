@@ -267,7 +267,7 @@ export type SettingEntry = {
    * its nav, search and palette must not offer an anchor it never draws.
    */
   webOnly?: true;
-  /** Read and saved through an open project, so it has no card in Settings with none open. */
+  /** Its card shows only for an open project, so Settings with none open doesn't offer it. */
   needsProject?: true;
   /** Only macOS has this capability; elsewhere nav, search and the palette never offer it. */
   macOnly?: true;
@@ -477,7 +477,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "general",
     anchor: "at-a-glance",
     scope: "machine",
-    web: "hidden",
+    web: "account",
     group: "Overview",
   },
 
@@ -1964,8 +1964,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "github-reminders",
     scope: "machine-repo",
-    web: "hidden",
+    web: "browser",
     group: "GitHub",
+    needsProject: true,
   },
   {
     id: "integrations.github",
@@ -1984,7 +1985,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "github-connect-mode",
     scope: "machine",
-    web: "hidden",
+    web: "account",
     group: "GitHub",
   },
   {
@@ -2138,7 +2139,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "github-issues-top-bar",
     scope: "machine",
-    web: "hidden",
+    web: "browser",
     group: "GitHub",
   },
   // ── Notifications ───────────────────────────────────────────────────────
