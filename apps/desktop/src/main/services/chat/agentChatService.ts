@@ -36350,7 +36350,7 @@ export function createAgentChatService(args: {
           scheduledWorkScheduler.recordTurnFinished(
             normalizedEvent.turnId,
             scheduledTurnOutcome(managed, normalizedEvent),
-            options.zenLimit,
+            { completed: normalizedEvent.status === "completed", zenLimit: options.zenLimit },
           ),
         );
       }

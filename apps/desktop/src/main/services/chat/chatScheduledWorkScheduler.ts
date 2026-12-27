@@ -208,6 +208,8 @@ export type ChatScheduledWorkRecord = {
   status: ChatScheduledWorkStatus;
   pausedFlag: boolean;
   lastFiredAt?: number;
+  /** The last cron fire was an extra Run now, even if its turn settles after a restart. */
+  lastFireManual?: true;
   lateFlag: boolean;
   activeTurnId?: string;
   outcomeSummary?: string;
@@ -504,7 +506,11 @@ export type ChatScheduledWorkScheduler = {
   /** Stores the coordinator's counts. Ignored before the durable state loaded. */
   setUnattendedAutoResumes(sessionId: string, count: number, consecutiveFailures?: number): void;
   recordTurnStarted(scheduleId: string, turnId: string): Promise<void>;
-  recordTurnFinished(turnId: string, outcomeSummary?: string, zenLimit?: { resetAt: number | null }): Promise<void>;
+  recordTurnFinished(
+    turnId: string,
+    outcomeSummary?: string,
+    result?: { completed: boolean; zenLimit?: { resetAt: number | null } },
+  ): Promise<void>;
 };
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -574,6 +580,7 @@ function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
     ...(readTimestamp(record.lastFiredAt) != null
       ? { lastFiredAt: readTimestamp(record.lastFiredAt) }
       : {}),
+    ...(record.lastFireManual === true ? { lastFireManual: true } : {}),
     lateFlag: record.lateFlag === true,
     ...(typeof record.activeTurnId === "string" && record.activeTurnId
       ? { activeTurnId: record.activeTurnId }
@@ -680,8 +687,6 @@ export function createChatScheduledWorkScheduler(
   const waitingIds = new Set<string>();
   const unattendedLedgers = new Map<string, ChatScheduledWorkUnattendedLedger>();
   const timerHandles = new Map<string, unknown>();
-  // Run now is an extra attempt. Its failure must not postpone an automatic run.
-  const manualRuns = new WeakSet<ChatScheduledWorkRecord>();
   // A chat taking a scheduled wake, by when it started. Once the send returns,
   // shouldDefer sees the accepted turn, so the hold ends with the delivery; one
   // that never returns lets go after a ceiling instead of silencing the chat.
@@ -1347,9 +1352,10 @@ export function createChatScheduledWorkScheduler(
       const lateThresholdMs = nativeFireGraceMs(schedule) + TIMER_LATE_TOLERANCE_MS;
       const late = overdueWhenArmed || currentTime - schedule.fireAt > lateThresholdMs;
       const previousLastFiredAt = schedule.lastFiredAt;
+      const previousManual = schedule.lastFireManual;
       const previousLateFlag = schedule.lateFlag;
       schedule.status = "fired";
-      manualRuns.delete(schedule);
+      delete schedule.lastFireManual;
       schedule.lastFiredAt = currentTime;
       schedule.lateFlag = late;
       const unattendedRecord = recordUnattendedFire(schedule, currentTime);
@@ -1362,6 +1368,7 @@ export function createChatScheduledWorkScheduler(
         if (replacement.lastFiredAt === currentTime) {
           if (previousLastFiredAt == null) delete replacement.lastFiredAt;
           else replacement.lastFiredAt = previousLastFiredAt;
+          replacement.lastFireManual = previousManual;
         }
       };
       try {
@@ -1372,6 +1379,7 @@ export function createChatScheduledWorkScheduler(
         schedule.status = "scheduled";
         if (previousLastFiredAt == null) delete schedule.lastFiredAt;
         else schedule.lastFiredAt = previousLastFiredAt;
+        schedule.lastFireManual = previousManual;
         schedule.lateFlag = previousLateFlag;
         setCheckState(schedule, previousCheck);
         undoUnattendedFire(schedule, unattendedRecord);
@@ -1446,6 +1454,7 @@ export function createChatScheduledWorkScheduler(
         current.status = isEffectivelyPaused(current) ? "paused" : "scheduled";
         if (previousLastFiredAt == null) delete current.lastFiredAt;
         else current.lastFiredAt = previousLastFiredAt;
+        current.lastFireManual = previousManual;
         current.lateFlag = previousLateFlag;
         setCheckState(current, previousCheck);
         delete current.activeTurnId;
@@ -1480,7 +1489,7 @@ export function createChatScheduledWorkScheduler(
       // A fast turn can settle and move the next run before fire() returns.
       if (current.fireAt == null || current.fireAt <= now()) current.fireAt = nextCronOccurrence(current, now());
       const refusedRuns = refused ? (current.refusedRuns ?? 0) + 1 : 0;
-      if (refused) clearZenLimits(current);
+      // A refusal before the turn starts says nothing about Zen availability.
       if (refusedRuns >= MAX_REFUSED_CRON_RUNS) {
         // Counted anew once a person resumes it or writes in the chat.
         delete current.refusedRuns;
@@ -1531,6 +1540,7 @@ export function createChatScheduledWorkScheduler(
     schedule.status = persisted.status;
     schedule.fireAt = persisted.fireAt;
     schedule.lastFiredAt = persisted.lastFiredAt;
+    schedule.lastFireManual = persisted.lastFireManual;
     schedule.lateFlag = persisted.lateFlag;
     schedule.terminalAt = persisted.terminalAt;
     // The owner ran the check too; keep its verdict so this brain doesn't report the same news again.
@@ -1641,7 +1651,10 @@ export function createChatScheduledWorkScheduler(
 
     if (schedule.status === "fired") {
       if (schedule.kind === "cron") {
-        schedule.fireAt = nextCronOccurrence(schedule, Math.max(now(), schedule.lastFiredAt ?? 0));
+        // An interrupted Run now did not consume the next automatic tick.
+        if (!schedule.lastFireManual || schedule.fireAt == null || schedule.fireAt <= now()) {
+          schedule.fireAt = nextCronOccurrence(schedule, Math.max(now(), schedule.lastFiredAt ?? 0));
+        }
         schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
       } else {
         // A persisted fired one-shot was already claimed before the previous
@@ -1778,7 +1791,7 @@ export function createChatScheduledWorkScheduler(
   /** True if a repeated limit moved the timer. Keep the original cron and
    * time zone, including the last chance before a long gap or expiry. */
   const recordZenLimit = (schedule: ChatScheduledWorkRecord, resetAt: number | null): boolean => {
-    if (manualRuns.has(schedule) || isTerminal(schedule) || isEffectivelyPaused(schedule)) return false;
+    if (schedule.lastFireManual || isTerminal(schedule) || isEffectivelyPaused(schedule)) return false;
     schedule.zenLimitChangedAt = Math.max(now(), (schedule.zenLimitChangedAt ?? 0) + 1);
     const runs = (schedule.zenLimitedRuns ?? 0) + 1;
     if (runs < ZEN_LIMIT_THRESHOLD) {
@@ -1959,6 +1972,7 @@ export function createChatScheduledWorkScheduler(
         if (deliveringSessions.get(schedule.sessionId) === delivery) deliveringSessions.delete(schedule.sessionId);
       };
       const previousLastFiredAt = schedule.lastFiredAt;
+      const previousManual = schedule.lastFireManual;
       const previousFireAt = schedule.fireAt;
       // A cron's occurrence stays where it was unless it came due meanwhile;
       // its claim goes back then, or the real fire would find it taken.
@@ -1970,7 +1984,7 @@ export function createChatScheduledWorkScheduler(
         }
       };
       schedule.status = "fired";
-      manualRuns.add(schedule);
+      if (schedule.kind === "cron") schedule.lastFireManual = true;
       schedule.lastFiredAt = now();
       // A person pressed Run now: the chat's unattended streak starts over.
       // An agent's Run now is unattended work like any other.
@@ -1983,6 +1997,7 @@ export function createChatScheduledWorkScheduler(
         schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
         if (previousLastFiredAt == null) delete schedule.lastFiredAt;
         else schedule.lastFiredAt = previousLastFiredAt;
+        schedule.lastFireManual = previousManual;
         inFlight.delete(scheduleId);
         releaseDelivery();
         options.releaseFire?.(claimed);
@@ -2028,6 +2043,7 @@ export function createChatScheduledWorkScheduler(
         current.status = isEffectivelyPaused(current) ? "paused" : "scheduled";
         if (previousLastFiredAt == null) delete current.lastFiredAt;
         else current.lastFiredAt = previousLastFiredAt;
+        current.lastFireManual = previousManual;
         delete current.activeTurnId;
         await persist();
         await emitTransition(current, current.status);
@@ -2163,6 +2179,7 @@ export function createChatScheduledWorkScheduler(
       clearTimer(schedule.id);
       inFlight.add(schedule.id);
       schedule.status = "fired";
+      delete schedule.lastFireManual;
       schedule.lastFiredAt = currentTime;
       schedule.lateFlag = currentTime - (schedule.fireAt ?? currentTime) > TIMER_LATE_TOLERANCE_MS;
       schedule.activeTurnId = turnId;
@@ -2289,7 +2306,8 @@ export function createChatScheduledWorkScheduler(
       await persist();
     },
 
-    async recordTurnFinished(turnId, outcomeSummary, zenLimit): Promise<void> {
+    async recordTurnFinished(turnId, outcomeSummary, result): Promise<void> {
+      const zenLimit = result?.zenLimit;
       await start();
       const finished: ChatScheduledWorkRecord[] = [];
       const rescheduled: ChatScheduledWorkRecord[] = [];
@@ -2297,7 +2315,10 @@ export function createChatScheduledWorkScheduler(
       for (const schedule of schedules.values()) {
         if (schedule.activeTurnId !== turnId) continue;
         delete schedule.activeTurnId;
-        if (schedule.kind === "cron" && !zenLimit && schedule.zenLimitedRuns) {
+        // Automatic runs break the streak on a different outcome. An extra
+        // manual run only proves recovery when the turn actually completed.
+        const resetStreak = !schedule.lastFireManual || result?.completed;
+        if (schedule.kind === "cron" && !zenLimit && schedule.zenLimitedRuns && resetStreak) {
           clearZenLimits(schedule);
           rescheduled.push(schedule);
         }

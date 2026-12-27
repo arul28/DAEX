@@ -175,19 +175,23 @@ describe("unattended scheduled-work runaway cap", () => {
     let state = storedState([wakeup({
       kind: "cron", cron: "*/5 * * * *", fireAt: START + minutes(5), durable: true,
     })]);
+    let refuse = false;
     const options = {
       loadState: () => structuredClone(state),
       saveState: (next: ChatScheduledWorkState) => { state = structuredClone(next); },
       isGlobalPaused: () => false,
       sessionState: () => "active" as const,
-      fire: createFireMock(),
+      fire: vi.fn(async () => refuse ? { complete: true as const, refused: true as const } : undefined),
       onRoutineDelayed: vi.fn(),
     };
     let scheduler = createChatScheduledWorkScheduler(options);
     await scheduler.start();
     const settle = async (turnId: string, limited: boolean) => {
       await scheduler.recordTurnStarted("wake-1", turnId);
-      await scheduler.recordTurnFinished(turnId, undefined, limited ? { resetAt: START + minutes(52) } : undefined);
+      await scheduler.recordTurnFinished(turnId, undefined, {
+        completed: !limited,
+        zenLimit: limited ? { resetAt: START + minutes(52) } : undefined,
+      });
     };
     for (const turn of ["first", "second"]) {
       await vi.advanceTimersByTimeAsync(minutes(5));
@@ -196,8 +200,12 @@ describe("unattended scheduled-work runaway cap", () => {
     scheduler.dispose();
     scheduler = createChatScheduledWorkScheduler(options);
     await scheduler.start();
+    // A refusal before a turn says nothing about whether Zen recovered.
+    refuse = true;
     await vi.advanceTimersByTimeAsync(minutes(5));
-    // A second brain already armed minute 20 before the turn settled.
+    refuse = false;
+    await vi.advanceTimersByTimeAsync(minutes(5));
+    // A second brain already armed minute 25 before the turn settled.
     const released: Array<number | undefined> = [];
     const other = createChatScheduledWorkScheduler({
       ...options,
@@ -205,20 +213,27 @@ describe("unattended scheduled-work runaway cap", () => {
       releaseFire: (row) => { released.push(row.fireAt); },
     });
     await other.start();
-    expect(other.nextWakeAt("session-1")).toBe(START + minutes(20));
+    expect(other.nextWakeAt("session-1")).toBe(START + minutes(25));
     await settle("third", true);
     expect(scheduler.nextWakeAt("session-1")).toBe(START + minutes(55));
     expect(options.onRoutineDelayed).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(minutes(11));
-    expect(options.fire).toHaveBeenCalledTimes(3);
-    expect(released).toEqual([START + minutes(20)]);
+    await vi.advanceTimersByTimeAsync(minutes(6));
+    expect(options.fire).toHaveBeenCalledTimes(4);
+    expect(released).toEqual([START + minutes(25)]);
     expect(other.nextWakeAt("session-1")).toBe(START + minutes(55));
     other.dispose();
+    await scheduler.runNow("wake-1", { byPerson: true });
+    await scheduler.recordTurnStarted("wake-1", "interrupted");
+    scheduler.dispose();
+    scheduler = createChatScheduledWorkScheduler(options);
+    await scheduler.start();
+    await scheduler.recordTurnFinished("interrupted", undefined, { completed: false });
+    expect(scheduler.nextWakeAt("session-1")).toBe(START + minutes(55));
     await scheduler.runNow("wake-1", { byPerson: true });
     await settle("manual", false);
     expect(scheduler.nextWakeAt("session-1")).toBe(START + minutes(30));
     await vi.advanceTimersByTimeAsync(minutes(4));
-    expect(options.fire).toHaveBeenCalledTimes(5);
+    expect(options.fire).toHaveBeenCalledTimes(7);
     scheduler.dispose();
   });
 

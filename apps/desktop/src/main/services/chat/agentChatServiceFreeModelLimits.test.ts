@@ -280,14 +280,22 @@ it("leaves a Zen reset to the routine and never sends a continuation on a model 
   expect(await service.listScheduledWork({ sessionId })).toMatchObject([
     { id: item.id, nextRunAt: new Date(SCHEDULE_TEST_START + 50 * 60_000).toISOString() },
   ]);
-  mockState.openCodePromptError = null;
-  await service.updateSession({ sessionId, modelId: PAID_MODEL_ID });
-  await vi.advanceTimersByTimeAsync(60_000);
-  expect(chat.texts()).toHaveLength(3);
+  // An unsuccessful manual attempt cannot bring the next timer forward.
+  mockState.openCodePromptError = new Error("Network unavailable");
   await expect(service.runScheduledWorkNow({ sessionId, scheduleId: item.id, requestedBy: "person" }))
     .resolves.toMatchObject({ fired: true });
   await vi.advanceTimersByTimeAsync(1_000);
+  expect(await service.listScheduledWork({ sessionId })).toMatchObject([
+    { id: item.id, nextRunAt: new Date(SCHEDULE_TEST_START + 50 * 60_000).toISOString() },
+  ]);
+  mockState.openCodePromptError = null;
+  await service.updateSession({ sessionId, modelId: PAID_MODEL_ID });
+  await vi.advanceTimersByTimeAsync(60_000);
   expect(chat.texts()).toHaveLength(4);
+  await expect(service.runScheduledWorkNow({ sessionId, scheduleId: item.id, requestedBy: "person" }))
+    .resolves.toMatchObject({ fired: true });
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(chat.texts()).toHaveLength(5);
   expect(await service.listScheduledWork({ sessionId })).toMatchObject([
     { id: item.id, nextRunAt: new Date(SCHEDULE_TEST_START + 20 * 60_000).toISOString() },
   ]);
