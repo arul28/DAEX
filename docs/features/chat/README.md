@@ -132,13 +132,15 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   conversation (`leadTranscriptRows`): the person's messages, the Lead's first words after
   each, its answers (a longer text, or the last one of a turn), questions, errors, problems,
   images and proof. Steps, thoughts, short lines about the next step, CI, pull request and
-  lane cards, compaction, child reports and quiet wakes are hidden in every turn. **Show
-  every step** in the chat's menu brings them back. The sponsored line sits last, under the
+  lane cards, child reports and quiet wakes are hidden in every turn. **Show
+  every step** in the chat's menu brings them back. While the provider compacts context,
+  the Lead's working line says **Compacting** in either view. A request for input takes
+  priority. The transcript keeps the completed reduction or failure and retry. The sponsored line sits last, under the
   working line. The header
   shows only avatar + title; active Lead or crew work displays a compact animated working
   footer above the composer (`LeadWorkingFooter`): one short phrase from the Lead's concrete
-  step, its `statusNote`, its only thread's note, or "Working on N threads", never a list of
-  titles. Three dots after it move (CSS only, opacity only, still under reduced motion) while the Lead or its
+  step, its `statusNote`, the active crew's latest reported phase or a count of working
+  threads. A quiet wake can update this line without adding a reply. Three dots after it move (CSS only, opacity only, still under reduced motion) while the Lead or its
   crew works; with nothing at work there are none and the line says what the Lead waits for
   ("Waiting for PR #12"). A child that only waits (a timer, a pull request, a monitor) is not at work
   and not in the count (`summarizeLeadCrew`). A Lead gets an automatic status line after its opening turn too.
@@ -2444,11 +2446,24 @@ workers whose owner pid is dead (shared helpers in
 
 ### Message delivery, turn health, and quiet diagnostics
 
-A user message moves `accepted` → `processed`; a steer the turn never consumed
-persists `unprocessed`, offering **Run next**, **Edit**, **Dismiss**
-(`chat.resolveUnprocessedMessage`, durable `user_message_resolution`). Desktop
-draws delivery as one small line under the bubble: Steered, Steering…, Not
-steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
+Codex steers carry the same client ID through a direct send or a hold during
+automatic compaction. DAEX matches a `userMessage` receipt to that ID in the
+same turn. Only live items without an ID can match by unique input text,
+including attachment labels. A provider item can acknowledge only one
+message across its start and completion. When the turn ends before the
+request returns, a `submitted` row anchors the bubble without claiming
+acceptance. A late receipt updates that bubble. Recent Codex steer send
+IDs remain protected against client retries across interruptions and restarts.
+
+An interrupted accepted steer offers **Run next**, **Edit** and **Dismiss**
+(`chat.resolveUnprocessedMessage`, durable `user_message_resolution`).
+On reconnect and before replay, DAEX checks the five most recent turns.
+**Run next** requires the original interrupted turn with a full item list
+and no matching or ambiguous receipt. DAEX checks for a late receipt
+again immediately before dispatch. If verification fails, or a normal
+turn ends without a receipt, desktop shows **Read status unknown** with
+**Edit** and **Dismiss**. A missing receipt never triggers a retry.
+
 `user_message_reaction` (CTO emoji on a user message) and
 `assistant_message_reaction` (person's emoji on a CTO reply) are keyed by
 `userMessageReactionKey()` / `assistantMessageReactionKey()`.
