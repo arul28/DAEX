@@ -818,10 +818,10 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const { lane } = await resolveLane(text(args, "lane"), { write: true });
       if (lane.computer) throw new AdeExpectedError(`${lane.name} is on a computer already (${lane.state}). Send it a message, or ade cloud wake ${lane.computer.name ?? lane.computer.instanceId}.`, "user");
       const branch = lane.branch ?? await savedBranchOf(lane, true);
-      if (!branch) throw new AdeExpectedError(`${BRAND.NAME} never learned ${lane.name}'s branch. Start a new lane on ${BRAND.CLOUD_NAME} instead.`, "user");
+      if (!branch) throw new AdeExpectedError(`${BRAND.NAME} never learned ${lane.name}'s branch. Start a new lane instead, on one of your own computers or on ${BRAND.CLOUD_NAME}.`, "user");
       const here = normalizeGitRemoteIdentity(deps.projectOriginUrl());
       // The lane's own repository decides: this folder's never stands in for an unknown one.
-      if (!lane.projectOrigin) throw new AdeExpectedError(`${BRAND.NAME} doesn't know which repository ${lane.name} is from. Start a new lane on ${BRAND.CLOUD_NAME} in that project instead.`, "user");
+      if (!lane.projectOrigin) throw new AdeExpectedError(`${BRAND.NAME} doesn't know which repository ${lane.name} is from. Start a new lane in that project instead, on one of your own computers or on ${BRAND.CLOUD_NAME}.`, "user");
       if (!sameRepositoryHere(here, normalizeGitRemoteIdentity(lane.projectOrigin))) throw new AdeExpectedError(`${lane.name} is a lane of ${lane.projectOrigin}. Run this in a folder of that project.`, "user");
       const size = text(args, "size");
       return await deps.laneLaunch({

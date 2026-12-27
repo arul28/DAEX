@@ -5,7 +5,7 @@ description: "Before you open a PR or write its description. PR tab data, stacke
 
 # DAEX PR workflows
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 ## Start with typed PR commands
 
