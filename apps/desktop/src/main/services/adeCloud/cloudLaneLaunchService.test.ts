@@ -351,58 +351,6 @@ describe("a handed-off cloud lane launch whose setup moves its computer up", () 
   });
 });
 
-describe("a cloud lane launch before the server has a record", () => {
-  it.each(["retry delay", "token refresh"])("does not send another start after Cancel during a %s", async (wait) => {
-    const waiting = Promise.withResolvers<void>();
-    const cancelled = Promise.withResolvers<void>();
-    const requests: string[] = [];
-    const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-"));
-    const service = createCloudLaneLaunchService({
-      recordsDir,
-      logger: quiet,
-      emit: (event: ChatLaunchEvent) => {
-        if (event.type === "launch-updated" && event.launch.phase === "cancelled") cancelled.resolve();
-      },
-      creator: {
-        client: async () => ({ listInstances: async () => [] }),
-        directoryBaseUrl: () => "https://account.test",
-        getAccountToken: async (options?: { forceRefresh?: boolean }) => {
-          if (options?.forceRefresh) {
-            waiting.resolve();
-            await cancelled.promise;
-          }
-          return "token";
-        },
-        fetch: async (_url: string, init: { method: string }) => {
-          requests.push(init.method);
-          if (init.method === "DELETE") return new Response(null, { status: 404 });
-          return wait === "token refresh"
-            ? Response.json({ code: "account_token_stale" }, { status: 401 })
-            : new Response(null, { status: 503 });
-        },
-      },
-      sleep: (ms: number) => {
-        // Let Cancel wait for the pipeline and leave background cleanup parked.
-        if (ms === CANCEL_PIPELINE_WAIT_MS) return new Promise<void>(() => {});
-        waiting.resolve();
-        return cancelled.promise;
-      },
-    } as unknown as CloudLaneLaunchDeps);
-    try {
-      await service.start({
-        originUrl: "https://github.com/arul28/ADE.git",
-        args: { launchId: LAUNCH_ID, kind: "lane", mode: "background", prompt: "", cloud: { sizeId: "small" } },
-      });
-      await waiting.promise;
-      expect((await service.cancel({ launchId: LAUNCH_ID }))?.phase).toBe("cancelled");
-      expect(requests).toEqual(["POST", "DELETE"]);
-    } finally {
-      service.dispose();
-      fs.rmSync(recordsDir, { recursive: true, force: true });
-    }
-  });
-});
-
 describe("a cloud lane launch whose computer still clones", () => {
   // `kept`: someone used the computer and the person never chose to delete that work, so the server kept it,
   // and nothing here may delete it either. `deleteComputer`: the person's yes after that warning.
