@@ -126,6 +126,8 @@ export type JobContext = {
 export type CloudJobKind = {
   /** Runs `job.step` once. */
   run: (env: CloudEnv, job: JobRow, ctx: JobContext) => Promise<StepResult>;
+  /** Closed failure code when a step still throws after its last retry. */
+  stepExceptionCode?: string;
   /** The row's fields for a failure with `error` (its state, the person's sentence). */
   failed: (job: JobRow, error: string) => JobPatch;
   /** Undoes what the job did, for a failure or a cancel. True once nothing is left to undo. */
@@ -296,7 +298,7 @@ export async function runJob(env: CloudEnv, jobId: string, deps: CloudJobDeps, o
           released = true;
           return;
         }
-        result = { kind: "fail", error: asSentence(errorText(error)) };
+        result = { kind: "fail", code: kind.stepExceptionCode, error: asSentence(errorText(error)) };
       }
       const after = clock();
       if (result.kind === "fail") {
