@@ -11,6 +11,7 @@
  * returns, logs, or puts a secret value in a card or a transcript.
  */
 
+import path from "node:path";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { ADE_RESERVED_MCP_SERVER_NAMES } from "../../../shared/callerMcpServers";
 import { isConnectProviderId, type ConnectProviderId, type IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
@@ -25,11 +26,14 @@ import {
   MCP_OFF_SETTING_KEY,
   MCP_SECRET_VAULT_KIND,
   MCP_SERVERS_SETTING_KEY,
-  addMcpRegistryServer,
+  MCP_REGISTRY_LABEL_MAX_LENGTH,
+  nextUniqueMcpServerName,
+  sameMcpServerTarget,
   findSameMcpServer,
   isValidMcpFieldName,
   isValidMcpRegistryName,
   mcpRegistryState,
+  mcpServerAllowedOnMachine,
   mcpSecretVaultKey,
   normalizeMcpOffList,
   normalizeMcpRegistry,
@@ -38,6 +42,10 @@ import {
   type McpSecretField,
 } from "../../../shared/mcpRegistry";
 import {
+  MCP_SERVER_COMPUTER_QUESTION_ID,
+  MCP_SERVER_PROJECT_QUESTION_ID,
+  mcpCardChoices,
+  type McpCardAccess,
   MCP_SERVER_APPROVE_QUESTION_ID,
   MCP_SERVER_APPROVE_VALUE,
   MCP_SERVER_DECLINE_VALUE,
@@ -54,6 +62,11 @@ import {
   type McpServerRequestSecret,
   type McpServerRequestSource,
 } from "../../../shared/mcpServerRequest";
+import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../shared/whereScope";
+import {
+  DEFAULT_MCP_PROJECT_ACCESS, mcpAccessRow, mcpConnectionId, mcpProjectAccountId, mcpProjectAllowsConnection, mcpServiceKey, readMcpProjectAccess,
+} from "../../../shared/mcpProjectAccess";
+import { isPendingMcpRegistration, MCP_EDIT_CONFLICT, registerMcpConnection } from "../../../shared/mcpRegistration";
 import type { AccountVaultItem, AccountVaultWriteOptions } from "../../../shared/types/accountVault";
 import { captureError, captureProblem } from "../../../shared/sentry/capture";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -82,7 +95,8 @@ const MCP_SERVER_ADDED_NEXT = "Added. Ask the person to press Refresh chat to lo
 /** The account settings calls this module makes. A runtime's `accountSettingsStore` satisfies it. */
 export type McpRegistrySettingsStore = {
   get(scope: string, key: string): unknown;
-  set(scope: string, key: string, value: unknown): boolean;
+  set(scope: string, key: string, value: unknown, options?: { expectedValue?: unknown }): boolean;
+  remove(scope: string, key: string, options?: { expectedValue?: unknown }): boolean;
   /** Pull the account's rows into the local cache. */
   sync?(): Promise<"ready" | "unavailable" | "failed">;
 };
@@ -191,18 +205,26 @@ function readRegistry(deps: McpServerRequestDeps): {
       live: false,
     };
   }
+  const { settings } = deps;
+  const projectOff = [...new Set([context.repoScope, ...context.projectKeys ?? [], ...context.unprovenProjectKeys ?? []])]
+    .filter((key): key is string => !!key && key.startsWith("repo:"))
+    .map((key) => settings.get(key, MCP_OFF_SETTING_KEY))
+    .find((value) => value != null);
   return {
     servers: normalizeMcpRegistry(deps.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY)),
     off: {
       machine: context.deviceOffKey ? normalizeMcpOffList(deps.settings.get(ACCOUNT_SCOPE_ALL, context.deviceOffKey)) : [],
-      project: context.repoScope ? normalizeMcpOffList(deps.settings.get(context.repoScope, MCP_OFF_SETTING_KEY)) : [],
+      project: normalizeMcpOffList(projectOff),
     },
-    context,
+    context: {
+      ...context,
+      projectAccess: readMcpProjectAccess((scope, key) => settings.get(scope, key), context.projectKeys ?? [], context.unprovenProjectKeys),
+    },
     live: true,
   };
 }
 
-function secretIsSet(deps: McpServerRequestDeps, server: string, field: McpSecretField, name: string): boolean {
+function secretIsSet(deps: McpServerRequestDeps, server: McpRegistryServer, field: McpSecretField, name: string): boolean {
   const value = deps.vault?.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, mcpSecretVaultKey(server, field, name));
   return typeof value === "string" && value.length > 0;
 }
@@ -211,7 +233,7 @@ const REDACTED = "<hidden>";
 /** A flag that names a credential: `--api-key`, `--token`, `--client-secret`, `--password`. */
 const SECRET_FLAG = /^--?[\w-]*(key|token|secret|password|passwd|credential|auth)[\w-]*$/i;
 /** A value shaped like a credential: a known key prefix, a JWT, or a long random run of letters and digits. */
-const SECRET_VALUE = /^(sk-|sk_|pk_|rk_|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-|AKIA|eyJ)[\w.-]{8,}$|^(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{32,}$/;
+const SECRET_VALUE = /^(sk-|sk_|pk_|rk_|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-|AKIA|eyJ)[\w.-]{8,}$|^(?:crsr|grok)_[A-Za-z0-9]{24,}$|^(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{32,}$/;
 /** A name that holds a credential: `API_KEY=…` (`docker run -e`), `Authorization: …`, `X-Api-Token: …`. */
 const SECRET_NAME = /(key|token|secret|password|passwd|credential|auth|cookie)/i;
 /** `Name: value`, as `--header` takes it. */
@@ -271,31 +293,37 @@ function serverForAgent<T extends Pick<McpRegistryServer, "transport" | "command
 export function listMcpRegistry(deps: McpServerRequestDeps): McpRegistryListing {
   const { servers, off, context, live } = readRegistry(deps);
   const scan = deps.scanConfigs(deps.projectRoot);
-  const known = new Set(servers.map((server) => server.name));
   const scope = {
     machineKey: context.machineKey ?? null,
     isCloud: context.isCloud === true,
     projectKeys: context.projectKeys ?? [],
+    projectAccess: context.projectAccess,
   };
   return {
-    servers: servers.map(serverForAgent).map((server) => ({
-      name: server.name,
-      transport: server.transport,
-      ...(server.command ? { command: server.command } : {}),
-      ...(server.args?.length ? { args: [...server.args] } : {}),
-      ...(server.url ? { url: server.url } : {}),
-      runs: mcpServerRunsLine(server),
-      enabled: server.enabled,
-      offOnThisMachine: off.machine.includes(server.name),
-      offInThisProject: off.project.includes(server.name),
-      state: mcpRegistryState(server, off, scope),
-      secrets: [
-        ...server.envNames.map((name) => ({ field: "env" as const, name, set: secretIsSet(deps, server.name, "env", name) })),
-        ...server.headerNames.map((name) => ({ field: "header" as const, name, set: secretIsSet(deps, server.name, "header", name) })),
-      ],
-    })),
+    servers: servers.filter((server) => !isPendingMcpRegistration(server)).map((server) => {
+      // Only redact the display fields. Scope and identity use the original target.
+      const display = serverForAgent(server);
+      const offOnThisMachine = off.machine.includes(server.name) || !mcpServerAllowedOnMachine(server, scope);
+      const offInThisProject = off.project.includes(server.name) || !mcpProjectAllowsConnection(server, scope.projectKeys, scope.projectAccess);
+      return {
+        name: server.name,
+        ...(server.label ? { label: server.label } : {}),
+        transport: server.transport,
+        ...(display.command ? { command: display.command } : {}),
+        ...(display.args?.length ? { args: [...display.args] } : {}),
+        ...(display.url ? { url: display.url } : {}),
+        runs: mcpServerRunsLine(display),
+        enabled: server.enabled,
+        offOnThisMachine,
+        offInThisProject,
+        state: !server.enabled ? "off-account" : offOnThisMachine ? "off-machine" : offInThisProject ? "off-project" : "on",
+        secrets: [
+          ...server.envNames.map((name) => ({ field: "env" as const, name, set: secretIsSet(deps, server, "env", name) })),
+          ...server.headerNames.map((name) => ({ field: "header" as const, name, set: secretIsSet(deps, server, "header", name) })),
+        ],
+      };
+    }),
     found: scan.servers
-      .filter((server) => !known.has(server.name))
       .map(serverForAgent)
       .map((server) => ({
         name: server.name,
@@ -374,7 +402,11 @@ async function connectNative(
 }
 
 function proposeImported(deps: McpServerRequestDeps, name: string): Proposal {
-  const found = deps.scanConfigs(deps.projectRoot).servers.find((server) => server.name === name);
+  const candidates = deps.scanConfigs(deps.projectRoot).servers.filter((server) => server.name === name);
+  if (candidates.length > 1) {
+    throw new Error("Several tools have this name. Choose the source in Settings at ade://settings/mcp.found.");
+  }
+  const found = candidates[0];
   if (!found) {
     throw new Error(`No other tool on this machine has an MCP server named "${name}". Run \`daex mcp servers\` to see the ones it found, or describe the server yourself (--command or --url).`);
   }
@@ -446,7 +478,7 @@ function proposeAgent(args: Record<string, unknown>, name: string): Proposal {
   return { source: "agent", server, providers: [], secrets: secretsFor(server, () => false) };
 }
 
-function already(match: NonNullable<ReturnType<typeof findSameMcpServer>>, name: string): McpServerRequestResult {
+function already(match: NonNullable<ReturnType<typeof findSameMcpServer>>, name: string, active = true): McpServerRequestResult {
   const how = match.by === "name" ? "under that name" : match.by === "url" ? "at that URL" : "with that command";
   return {
     name,
@@ -454,7 +486,9 @@ function already(match: NonNullable<ReturnType<typeof findSameMcpServer>>, name:
     already: true,
     existing: match.server.name,
     matchedBy: match.by,
-    next: match.server.name === name
+    next: !active
+      ? `${match.server.name} is saved but off for this project, computer or account. Review access in Settings. To request a separate sign-in, use --another <label>.`
+      : match.server.name === name
       ? `The person already has ${name} in DAEX. No card was raised.`
       : `The person already has this server in DAEX ${how}, as ${match.server.name}. No card was raised.`,
   };
@@ -511,10 +545,41 @@ export async function requestMcpServer(
   if (!deps.settings || !deps.vault) {
     throw new Error("This machine is not signed in to a DAEX account, or its sync is off, so it cannot add MCP servers. The person can add one at ade://settings/mcp.servers.");
   }
-  const match = findSameMcpServer(readRegistry(deps).servers, proposal.server);
-  if (match) return already(match, name);
-
-  return await joinInFlight(inFlight, `${chatSessionId}\u0000${name}`, () => askToAdd(deps, args, chatSessionId, reason, proposal));
+  const another = typeof args.another === "string" ? args.another.trim() : "";
+  if (args.another !== undefined && (!another || another.length > MCP_REGISTRY_LABEL_MAX_LENGTH || /[\r\n]/.test(another))) {
+    throw new Error(`Give the additional account a name of 1–${MCP_REGISTRY_LABEL_MAX_LENGTH} characters.`);
+  }
+  const snapshot = readRegistry(deps);
+  const { servers, context, off } = snapshot;
+  const target = servers.find((s) => sameMcpServerTarget(s, proposal.server));
+  // Never group two arbitrary servers just because an agent chose the same name.
+  if (target && !matchMcpCatalogue(proposal.server)) proposal.server.groupId = target.groupId ?? target.name;
+  const service = mcpServiceKey(proposal.server);
+  const accounts = servers.filter((s) => mcpServiceKey(s) === service && !isPendingMcpRegistration(s));
+  const match = findSameMcpServer(servers, proposal.server);
+  if (match?.by === "name" && !sameMcpServerTarget(match.server, proposal.server) && !target) {
+    throw new Error(`The name ${name} is already in use for a different server. Choose a different name.`);
+  }
+  if (match && !another) {
+    const active = servers.filter((s) => sameMcpServerTarget(s, proposal.server) && mcpRegistryState(s, off, context) === "on");
+    const available = findSameMcpServer(active, proposal.server);
+    if (available) return already(available, name);
+    return already(match, name, false);
+  }
+  const additional = Boolean(another || accounts.length);
+  if (additional) {
+    const label = another || nextUniqueMcpServerName(name, "", servers.map((s) => s.name));
+    if (accounts.some((s) => (s.label || s.name).toLowerCase() === label.toLowerCase())) {
+      throw new Error("Choose another account name. That one is already in use.");
+    }
+    proposal.server = {
+      ...proposal.server, label,
+      name: nextUniqueMcpServerName(name, another, servers.map((s) => s.name)),
+    };
+  }
+  proposal.server.connectionId = crypto.randomUUID();
+  return await joinInFlight(inFlight, `${chatSessionId}\u0000${name}\u0000${another}`, () =>
+    askToAdd(deps, args, chatSessionId, reason, proposal, snapshot, additional, name));
 }
 
 async function askToAdd(
@@ -523,11 +588,31 @@ async function askToAdd(
   chatSessionId: string,
   reason: string,
   proposal: Proposal,
+  snapshot: ReturnType<typeof readRegistry>,
+  additional: boolean,
+  sourceName: string,
 ): Promise<McpServerRequestResult> {
   const { server } = proposal;
   const timeoutMs = cardTimeoutMs(args);
   const runs = mcpServerRunsLine(server);
+  const { context, off } = snapshot;
+  const keys = context.projectKeys ?? [];
+  const projectKey = keys.find((key) => mcpAccessRow(key));
+  const previous = context.projectAccess ?? DEFAULT_MCP_PROJECT_ACCESS;
+  const service = mcpServiceKey(server);
+  const sameService = (item: McpRegistryServer) => mcpServiceKey(item) === service;
+  const existing = snapshot.servers.filter((s) => sameService(s) && !isPendingMcpRegistration(s)
+    && mcpProjectAllowsConnection(s, keys, previous) && !off.project.includes(s.name));
+  const access: McpCardAccess = {
+    project: projectKey ? projectKey.startsWith("repo:") ? projectKey.slice(5) : path.basename(deps.projectRoot ?? "") || "this project" : null,
+    machine: context.isCloud ? "cloud" : context.machineKey ? "local" : null,
+    additional,
+    existing: existing.map((s) => s.label || s.name),
+    restricted: !mcpProjectAllowsConnection(server, keys, previous),
+  };
+  const choices = mcpCardChoices(access);
   const card: McpServerRequestCard = {
+    access,
     source: proposal.source,
     reason,
     server,
@@ -537,6 +622,7 @@ async function askToAdd(
     ...(proposal.catalogueId ? { catalogueId: proposal.catalogueId } : {}),
   };
   const catalogue = mcpCatalogueEntry(proposal.catalogueId);
+  const browserSignIn = (catalogue ?? matchMcpCatalogue(server))?.auth === "oauth" && !server.headerNames.length;
   const asked = proposal.secrets.filter((secret) => !secret.copied);
 
   // A client that draws the native card reads the metadata; any other client
@@ -546,12 +632,28 @@ async function askToAdd(
     {
       id: MCP_SERVER_APPROVE_QUESTION_ID,
       header: server.name,
-      question: `Add the MCP server ${server.name}? ${mcpServerRunsLabel(server)}: ${runs}`,
+      question: `Add ${server.label ? `${server.label} (${server.name})` : server.name} to your account? ${mcpServerRunsLabel(server)}: ${runs}`,
       allowsFreeform: false,
       options: [
-        { label: "Add server", value: MCP_SERVER_APPROVE_VALUE, description: "Saved to your account, on all your machines.", recommended: true },
+        { label: "Add server", value: MCP_SERVER_APPROVE_VALUE, description: "Choose project and computer access below.", recommended: true },
         { label: "Not now", value: MCP_SERVER_DECLINE_VALUE },
       ],
+    },
+    {
+      id: MCP_SERVER_PROJECT_QUESTION_ID,
+      header: "Project access",
+      question: access.restricted
+        ? "Which projects? This project restricts shared accounts. Select it explicitly to use this account here."
+        : "Which projects can use this connection? All projects includes new projects and respects individual project choices.",
+      allowsFreeform: false,
+      options: choices.projects.map((option, i) => ({ ...option, recommended: i === 0 })),
+    },
+    {
+      id: MCP_SERVER_COMPUTER_QUESTION_ID,
+      header: "Computer access",
+      question: "Which computers can use this connection and receive its credentials? All computers includes future computers.",
+      allowsFreeform: false,
+      options: choices.computers.map((option, i) => ({ ...option, recommended: i === 0 })),
     },
     ...asked.map((secret) => ({
       id: secret.questionId,
@@ -572,50 +674,100 @@ async function askToAdd(
       return;
     }
     const current = await readRegistryForWrite(deps, ", or add the server at ade://settings/mcp.servers");
-    // Another machine may have added it while the card was open.
+    const projectAnswer = firstAnswer(answers, MCP_SERVER_PROJECT_QUESTION_ID);
+    const computerAnswer = firstAnswer(answers, MCP_SERVER_COMPUTER_QUESTION_ID);
+    // A legacy client may only have drawn the original account-wide approval.
+    // Never take silence to mean approval to add a second account.
+    const projects = projectAnswer || (!additional ? "all" : "");
+    const computers = computerAnswer || (!additional ? "everywhere" : "");
+    if (!choices.projects.some((c) => c.value === projects) || !choices.computers.some((c) => c.value === computers)
+      || (answers[MCP_SERVER_PROJECT_QUESTION_ID]?.length ?? 0) > 1
+      || (answers[MCP_SERVER_COMPUTER_QUESTION_ID]?.length ?? 0) > 1) {
+      throw new Error("Choose project and computer access before adding this connection.");
+    }
+    const here = projects !== "all" && projectKey;
+    const actual = deps.registry.context(deps.projectRoot);
+    if ((here && !actual.projectKeys?.includes(here))
+      || (computers === "machine" && (context.machineKey !== actual.machineKey || actual.isCloud))) {
+      throw new Error("The project or computer changed. Request this connection again.");
+    }
     const raced = findSameMcpServer(current.servers, server);
-    if (raced) {
-      outcome = already(raced, server.name);
+    if (raced && !additional) {
+      outcome = already(raced, server.name, mcpRegistryState(raced.server, current.off, context) === "on");
       return;
     }
-    let saved = server;
-    if (proposal.source === "imported") {
-      // Moves the other tool's values into the vault inside this process.
-      const imported = await deps.registry.importServer(server.name, deps.projectRoot);
-      if (!imported.ok) throw new Error(imported.message);
-      saved = imported.value;
+    if (current.servers.some((s) => s.name === server.name)
+      || JSON.stringify(snapshot.servers.filter(sameService)) !== JSON.stringify(current.servers.filter(sameService))) {
+      throw new Error(MCP_EDIT_CONFLICT);
     }
-    // Values first: once the server is in the list the next chat starts it,
-    // and it must find its values already there.
+    const where: WhereScope | undefined = computers === "everywhere" ? undefined : {
+      mode: computers === "no-cloud" ? "except" : "only",
+      machines: [computers === "machine" ? context.machineKey! : DAEX_CLOUD_WHERE_KEY],
+    };
+    const scoped: McpRegistryServer = {
+      ...server, ...(where ? { where } : {}),
+      ...(here ? { projects: { mode: "only" as const, projects: [here], personalChats: false } } : {}),
+    };
     const typed = new Set<string>();
-    for (const secret of asked) {
-      const value = firstAnswer(answers, secret.questionId);
-      if (!value.length) continue;
-      const stored = await deps.registry.setSecret(
-        { server: saved.name, field: secret.field, name: secret.name },
-        mcpCatalogueSecretValue(catalogue, secret.name, value),
-        // Named here: the server is not in the list yet, so the registry cannot look its scope up.
-        { where: saved.where ?? null },
-      );
-      if (!stored.ok) throw new Error(stored.message);
-      typed.add(secret.questionId);
-    }
-    const next = addMcpRegistryServer(current.servers, saved);
-    if (typeof next === "string") throw new Error(next);
-    if (!current.settings.set(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY, next)) {
-      throw new Error("Your DAEX account did not take the change. Try again, or add the server at ade://settings/mcp.servers.");
-    }
-    // Values the server does not name. A failure leaves an unused value, not a broken server.
-    await deps.registry.pruneSecrets(saved.name, saved).catch((error: unknown) => {
-      captureError(error, { fingerprint: ["mcp_registry", "request_prune_secrets"] });
+    const saved = await registerMcpConnection({
+      store: {
+        get: async (row) => current.settings.get(row.scope, row.key),
+        remove: async (row, expectedValue) => {
+          if (!current.settings.remove(row.scope, row.key, { expectedValue })) throw new Error(MCP_EDIT_CONFLICT);
+        },
+        set: async (row, value, expectedValue) => {
+          if (!current.settings.set(row.scope, row.key, value, { expectedValue })) throw new Error(MCP_EDIT_CONFLICT);
+        },
+      },
+      server: scoped,
+      reviewedServers: snapshot.servers,
+      reservationId: server.connectionId,
+      choice: here && (additional || access.restricted) ? {
+        projectKey: here, aliases: keys.filter((key) => key !== here), unproven: context.unprovenProjectKeys,
+        previous, keep: projects === "both" ? existing.map(mcpProjectAccountId) : [],
+      } : undefined,
+      prepare: proposal.source === "imported" || asked.length ? async (reserved) => {
+        if (proposal.source === "imported") {
+          const imported = await deps.registry.importServer(sourceName, deps.projectRoot, {
+            where, projects: reserved.projects, expected: reserved, provider: proposal.providers[0],
+          });
+          if (!imported.ok) throw new Error(imported.message);
+        }
+        for (const secret of asked) {
+          const value = firstAnswer(answers, secret.questionId);
+          if (!value.length) continue;
+          const stored = await deps.registry.setSecret(
+            { server: reserved.name, connectionId: reserved.connectionId, field: secret.field, name: secret.name },
+            mcpCatalogueSecretValue(catalogue, secret.name, value), { where: where ?? null },
+          );
+          if (!stored.ok) throw new Error(stored.message);
+          typed.add(secret.questionId);
+        }
+      } : undefined,
+      discard: async (reserved) => {
+        const pruned = await deps.registry.pruneSecrets(reserved.name, null, reserved.connectionId);
+        if (!pruned.ok) throw new Error(pruned.message);
+      },
     });
+    // A desktop answering a remote card pulls before opening OAuth. Publish
+    // the exact approved registration before acknowledging the answer instead
+    // of leaving it on the host's delayed write timer. A failed sync leaves
+    // the saved row queued and the desktop still checks the connection ID.
+    if (browserSignIn) {
+      await current.settings.sync?.().catch((error: unknown) => {
+        captureError(error, { fingerprint: ["mcp_registry", "account_sync_before_sign_in"] });
+      });
+    }
     outcome = {
       name: saved.name,
       added: true,
       missing: proposal.secrets
         .filter((secret) => !secret.copied && !typed.has(secret.questionId))
         .map((secret) => secret.name),
-      next: MCP_SERVER_ADDED_NEXT,
+      next: mcpRegistryState(saved, current.off, {
+        ...context, projectAccess: readMcpProjectAccess((scope, key) => current.settings.get(scope, key), keys, context.unprovenProjectKeys),
+      }) !== "on" ? "Saved to the account. This project or computer has no access to this connection."
+        : browserSignIn ? "Saved. The person must finish signing in before refreshing this chat." : MCP_SERVER_ADDED_NEXT,
     };
   };
 
@@ -705,12 +857,14 @@ async function askToRemove(
     // Another machine may have removed it while the card was open, or put a
     // different server under the name: that one was not what the person saw.
     const now = current.servers.find((entry) => entry.name === server.name);
-    if (now && sameServerTarget(now) !== sameServerTarget(server)) {
+    if (now && (mcpConnectionId(now) !== mcpConnectionId(server) || sameServerTarget(now) !== sameServerTarget(server))) {
       throw new Error(`${server.name} was changed on another machine while this card was open. Nothing was removed; ask again.`);
     }
     if (now) {
       const next = current.servers.filter((entry) => entry.name !== server.name);
-      if (!settings.set(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY, next)) {
+      if (!settings.set(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY, next, {
+        expectedValue: settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY),
+      })) {
         throw new Error("Your DAEX account did not take the change. Try again in a moment.");
       }
     }
@@ -729,7 +883,7 @@ async function askToRemove(
     }
     // The server is gone either way; values left behind are unused, but the
     // person was told they go with it, so say when they did not.
-    const pruned = await deps.registry.pruneSecrets(server.name, null).catch((error: unknown) => {
+    const pruned = await deps.registry.pruneSecrets(server.name, null, server.connectionId).catch((error: unknown) => {
       captureError(error, { fingerprint: ["mcp_registry", "remove_prune_secrets"] });
       return { ok: false as const, message: error instanceof Error ? error.message : String(error) };
     });

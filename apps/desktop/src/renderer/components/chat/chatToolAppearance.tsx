@@ -175,7 +175,8 @@ for (const [alias, canonical, label] of [
   const base = TOOL_META[canonical]!;
   TOOL_META[alias] ??= label ? { ...base, label } : base;
 }
-// Droid (Factory) tool names, as `droid exec --list-tools` 1.23 lists them.
+// Droid (Factory) tool names, as `droid exec --list-tools` 1.42 lists them
+// (`WaitForScript` is from before 1.40, kept for older chats).
 // Each takes the look of the closest existing tool; a different label is set
 // only where the existing one would describe the call wrongly.
 for (const [alias, canonical, label] of [
@@ -195,6 +196,7 @@ for (const [alias, canonical, label] of [
   ["SendMessage", "send_message", null],
   ["Script", "Bash", "Script"],
   ["WaitForScript", "BashOutput", "Wait for Script"],
+  ["WaitFor", "BashOutput", "Wait"],
   ["loop_create", "CronCreate", null],
   ["loop_list", "CronList", null],
   ["loop_cancel", "CronDelete", null],

@@ -3,7 +3,7 @@
   "agentInfo": {
     "name": "qwen-code",
     "title": "Qwen Code",
-    "version": "0.29.10"
+    "version": "0.32.0"
   },
   "authMethods": [
     {
@@ -26,6 +26,9 @@
       "embeddedContext": true
     },
     "sessionCapabilities": {
+      "delete": {},
+      "close": {},
+      "fork": {},
       "list": {},
       "resume": {}
     },
@@ -38,6 +41,9 @@
         "autoHandlesWrongModel": true,
         "maxBytes": 10380902,
         "maxImagesPerTurn": 4
+      },
+      "automaticMemory": {
+        "optOut": true
       }
     }
   }

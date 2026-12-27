@@ -327,6 +327,8 @@ export type DevicePickAskArgs = {
   /** The saved pick can't do this: ask for another one. Needs `why`. */
   change?: boolean;
   why?: string | null;
+  /** The place the agent recommends, by name ("MacBook"), `here` or `cloud`: the card highlights it. The person still picks. */
+  recommend?: string | null;
 };
 /** `waiting`: the card is open. `closed`: it was closed with no answer, or there is nothing to pick from. */
 export type DevicePickAskResult = {

@@ -339,6 +339,7 @@ export function createHeadlessLinearCredentialService(args: {
 
   const clearEverywhere = (): void => accountSync.disconnect(clearStoredCredential);
 
+  let disconnects = 0;
   const disconnect = (): void => {
     tokenRefresher.forgetOtherOwner();
     clearEverywhere();
@@ -441,7 +442,12 @@ export function createHeadlessLinearCredentialService(args: {
         clientId: args.clientId?.trim() || null,
       });
     },
-    clearToken: disconnect,
+    clearToken() {
+      disconnects += 1;
+      disconnect();
+    },
+    /** How often the person disconnected here. A sign-in that started before the last time must not connect again (`linearOAuthService.ts`). */
+    getDisconnects: () => disconnects,
     hydrateFromVault,
     setOAuthClientCredentials(args: {
       clientId: string;

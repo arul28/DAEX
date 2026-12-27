@@ -19,7 +19,7 @@
  *   reuses the warm process. A re-acquisition inside the window cancels the
  *   timer.
  * - **One process per session.** A dialect whose close style is `kill_process`
- *   has no `session/close`, so ending a chat means ending a process. Sharing
+ *   ends a chat by ending its process. Sharing
  *   would make one chat's close kill another chat's session. Such a dialect
  *   gets a private key per session and no idle window.
  */

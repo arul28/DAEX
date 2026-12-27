@@ -37,6 +37,9 @@ import {
   type AndroidDevicePreferences,
 } from "../../shared/androidDevicePresentation";
 import { GIT_UNTRUSTED_FOLDER_CODE, parseCodedErrorMessage, PROJECT_FOLDER_TOO_SLOW_CODE } from "../lib/codedError";
+import { isLocalRuntimeRootRefusal } from "../../shared/localRuntimeRootRefusal";
+import { ipcErrorMessage } from "../lib/format";
+import { localPathKey, sameLocalPath } from "../lib/pathUtils";
 import { RECOVERY_COPY, toAdeRecoveryErrorCode, type AdeRecoveryErrorCode, type ProjectDataProblem } from "../../shared/types/recovery";
 import { defaultLaneId, pickRestoredLaneId } from "../lib/laneSelection";
 import { isWebClientMode } from "../lib/webClientMode";
@@ -2601,6 +2604,59 @@ function transitionFailureState(
  */
 const CROSS_MACHINE_SYNC_STAMP_PUBLISH_MS = 60_000;
 
+type LocalSwitchWaiter = {
+  settled: Promise<"succeeded" | "failed">;
+};
+
+/**
+ * Local project switches currently in flight across the window, keyed by
+ * canonical local path (`localPathKey`). Shared across the root store and
+ * per-project surface stores so `refreshLanes` can await the switch's
+ * settlement in-loop (keeping `lanesLoading: true` and `runFirstLoadWithRetry`
+ * intact) instead of sticking a transient `lanesLoadError` on screen.
+ */
+const inFlightLocalSwitches = new Map<string, LocalSwitchWaiter>();
+
+function localSwitchKeyForProject(projectKeyOrRoot: string | null | undefined): string {
+  const trimmed = normalizeProjectKey(projectKeyOrRoot);
+  if (!trimmed || trimmed.startsWith("remote:")) return "";
+  return localPathKey(trimmed);
+}
+
+function beginInFlightLocalSwitch(rootPath: string): (outcome: "succeeded" | "failed") => void {
+  const key = localSwitchKeyForProject(rootPath);
+  if (!key) return () => {};
+  let resolveSettled: (outcome: "succeeded" | "failed") => void = () => {};
+  const settled = new Promise<"succeeded" | "failed">((resolve) => {
+    resolveSettled = resolve;
+  });
+  const waiter: LocalSwitchWaiter = { settled };
+  inFlightLocalSwitches.set(key, waiter);
+  let finished = false;
+  return (outcome) => {
+    if (finished) return;
+    finished = true;
+    if (inFlightLocalSwitches.get(key) === waiter) {
+      inFlightLocalSwitches.delete(key);
+    }
+    resolveSettled(outcome);
+  };
+}
+
+function getInFlightLocalSwitch(projectKey: string): LocalSwitchWaiter | null {
+  const key = localSwitchKeyForProject(projectKey);
+  return key ? inFlightLocalSwitches.get(key) ?? null : null;
+}
+
+function clearStaleLanesLoadErrorForLocalRoot(rootPath: string): void {
+  for (const store of new Set<AppStoreApi>([rootAppStore, ...openSurfaceStores()])) {
+    const failed = store.getState().lanesLoadError;
+    if (failed && isLocalRuntimeRootRefusal(failed.message) && sameLocalPath(failed.projectKey, rootPath)) {
+      store.setState({ lanesLoadError: null });
+    }
+  }
+}
+
 const createAppState: StateCreator<AppState> = (set, get) => {
   // The sync stamps of reads that published nothing (`CROSS_MACHINE_SYNC_STAMP_PUBLISH_MS`),
   // so the next publish of that machine's slice carries when it was really last read.
@@ -3107,6 +3163,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       const restoredLaneId = pickRestoredLaneId(laneCache?.lanes ?? [], savedLaneId);
       return {
         projectBinding,
+        ...projectInStepWith(prev, projectBinding),
         ...(bindingChanged ? {
           lanes: laneCache?.lanes ?? [],
           laneSnapshots: laneCache?.laneSnapshots ?? [],
@@ -4064,14 +4121,18 @@ const createAppState: StateCreator<AppState> = (set, get) => {
 
     laneRefreshInFlight = (async () => {
       let nextRequest: LaneRefreshRequest | null = request;
+      let retriedAfterLocalSwitch = false;
       // A failed read whose status or snapshots no later read in this run
       // supplied: the run still fails for its callers.
       let unansweredFailure: { error: unknown; request: LaneRefreshRequest } | null = null;
       while (nextRequest) {
         activeLaneRefreshRequest = nextRequest;
         pendingLaneRefreshRequest = null;
+        const switchKeyBefore = normalizeProjectKey(selectActiveProjectStateKey(get()));
+        const inFlightWaiterBefore = getInFlightLocalSwitch(switchKeyBefore);
         try {
           await runRefresh(nextRequest);
+          retriedAfterLocalSwitch = false;
           if (
             unansweredFailure
             && (nextRequest.includeStatus || !unansweredFailure.request.includeStatus)
@@ -4106,12 +4167,36 @@ const createAppState: StateCreator<AppState> = (set, get) => {
             }
           }
           if (newestForThisProject && get().lanes.length === 0) {
-            set({
-              lanesLoadError: {
-                projectKey,
-                message: error instanceof Error && error.message.trim() ? error.message.trim() : "Couldn't read this project's lanes.",
-              },
-            });
+            const rawMessage = error instanceof Error ? error.message : String(error);
+            const inFlightWaiter = isLocalRuntimeRootRefusal(rawMessage)
+              ? (getInFlightLocalSwitch(projectKey) ?? inFlightWaiterBefore)
+              : null;
+            let shouldStoreError = true;
+            if (inFlightWaiter && !retriedAfterLocalSwitch) {
+              retriedAfterLocalSwitch = true;
+              const outcome = await inFlightWaiter.settled;
+              const stillCurrentAfterWait =
+                activeLaneRefreshToken === laneRefreshVersion &&
+                normalizeProjectKey(selectActiveProjectStateKey(get())) === projectKey &&
+                get().lanes.length === 0;
+              if (outcome === "succeeded" && stillCurrentAfterWait) {
+                if (pendingLaneRefreshRequest) {
+                  nextRequest = mergeLaneRefreshRequests(nextRequest, pendingLaneRefreshRequest);
+                  pendingLaneRefreshRequest = null;
+                }
+                continue;
+              }
+              shouldStoreError = stillCurrentAfterWait;
+            }
+            if (shouldStoreError) {
+              const cleanMessage = ipcErrorMessage(error).trim();
+              set({
+                lanesLoadError: {
+                  projectKey,
+                  message: cleanMessage || "Couldn't read this project's lanes.",
+                },
+              });
+            }
           }
           // A read queued behind this one (a lane lifecycle event's fresh
           // read) still runs: its lanes may be what this one could not see.
@@ -4279,119 +4364,127 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     // responses from the previous project are discarded immediately.
     ++laneRefreshVersion;
     const frontSwitch = ++frontSwitchGeneration;
-    // A press here replaces a remote open still on its way (a warm remote tab
-    // whose open runs behind its view): that open no longer owns the front.
-    const supersededRemote = supersedeRemoteProjectSwitch(get(), "switch");
-    if (supersededRemote) set(supersededRemote);
-    // The copy the tab leaves: a move to this computer's copy of the same
-    // repository (a Disconnect of the tab's computer) keeps the open chat,
-    // tabs and grid, as a move to a remote copy does.
-    const outgoingBinding = get().projectBinding;
-    // Stash the OUTGOING project's lane/session selection so switching back
-    // restores it instead of falling through to "first lane".
-    const outgoingProjectKey = selectActiveProjectStateKey(get());
-    const outgoingSelection = {
-      laneId: get().selectedLaneId,
-      sessionId: get().focusedSessionId,
-    };
-    const cachedProject = get().projectInfoByRoot[rootPath] ?? null;
-    const isWarmTabSwitch =
-      cachedProject != null && get().openProjectTabRoots.includes(rootPath);
-    if (isWarmTabSwitch && cachedProject) {
-      get().setProject(cachedProject, { replaceBinding: true });
-      if (opts?.carryWorkView) carryWorkViewToCopy(outgoingBinding, localBindingForCarry(get().projectBinding, cachedProject));
-    }
-    // A launch restoring its front tab, with nothing on screen yet: the
-    // folder's Work view shows now, from its saved info and lane cache, and
-    // the open below replaces it with what the brain reports. The open is
-    // started in this same task, before any effect of the view can run, so
-    // main has the folder authorized for this window (as an open in flight)
-    // before the view's first pinned call reaches it; those calls wait in the
-    // runtime pool for the brain. With no saved info this is a normal cold
-    // switch.
-    const cachedViewProject =
-      opts?.showCachedView && !isWarmTabSwitch && !get().project && !get().projectTransition
-        ? readKnownProjectInfo(rootPath)
-        : null;
-    const showsCachedView = cachedViewProject != null;
-    if (cachedViewProject) {
-      get().setProject(cachedViewProject, { replaceBinding: true });
-    }
-    const cachedWarmLanes =
-      cachedProject != null ? get().laneCacheByProject[cachedProject.rootPath] : undefined;
-    const restoredWarmSelection =
-      cachedProject != null
-        ? get().laneSelectionByProject[cachedProject.rootPath] ?? { laneId: null, sessionId: null }
-        : { laneId: null, sessionId: null };
-    set({
-      projectTransition: isWarmTabSwitch || showsCachedView
-        ? null
-        : {
-            kind: "switching",
-            rootPath,
-            startedAtMs: Date.now(),
-          },
-      projectTransitionError: null,
-      // `setProject` above already restored the lanes and their selection.
-      ...(cachedViewProject
-        ? {
-            cachedProjectViewRoot: cachedViewProject.rootPath,
-            projectHydrated: true,
-            showWelcome: false,
-            isNewTabOpen: false,
-            standaloneSettingsOpen: false,
-            keybindings: readKeybindingsSnapshot(),
-          }
-        : {}),
-      // A cold switch keeps the open project's binding until the new project
-      // replaces both together: nulling it here left the old project (perhaps
-      // one on another machine) reading as local, and a failure kept it so.
-      ...(isWarmTabSwitch
-        ? {
-            projectHydrated: true,
-            ...(behindHome ? {} : { showWelcome: false, isNewTabOpen: false, standaloneSettingsOpen: false }),
-            laneSnapshots: cachedWarmLanes?.laneSnapshots ?? [],
-            lanes: cachedWarmLanes?.lanes ?? [],
-            // Status measured under the freshness window is current: no read
-            // follows to clear the flag, so it must not be set.
-            laneStatusStale: cachedWarmLanes
-              ? laneStatusAgeMs(normalizeProjectKey(cachedProject.rootPath)) >= LANE_STATUS_MAX_AGE_MS
-              : true,
-            lanesLoading: !cachedWarmLanes,
-            laneDeleteProgressByLaneId: {},
-            selectedLaneId: restoredWarmSelection.laneId,
-            focusedSessionId: restoredWarmSelection.sessionId,
-            laneInspectorTabs: {},
-            keybindings: readKeybindingsSnapshot(),
-            terminalAttention: EMPTY_TERMINAL_ATTENTION,
-            ctoAttention: EMPTY_CTO_ATTENTION,
-          }
-        : {}),
-      ...(outgoingProjectKey
-        ? {
-            laneSelectionByProject: {
-              ...get().laneSelectionByProject,
-              [outgoingProjectKey]: outgoingSelection,
-            },
-          }
-        : {}),
-    });
+    let isWarmTabSwitch = false;
+    let showsCachedView = false;
+    const finishInFlightSwitch = beginInFlightLocalSwitch(rootPath);
     try {
+      // A press here replaces a remote open still on its way (a warm remote tab
+      // whose open runs behind its view): that open no longer owns the front.
+      const supersededRemote = supersedeRemoteProjectSwitch(get(), "switch");
+      if (supersededRemote) set(supersededRemote);
+      clearStaleLanesLoadErrorForLocalRoot(rootPath);
+      // The copy the tab leaves: a move to this computer's copy of the same
+      // repository (a Disconnect of the tab's computer) keeps the open chat,
+      // tabs and grid, as a move to a remote copy does.
+      const outgoingBinding = get().projectBinding;
+      // Stash the OUTGOING project's lane/session selection so switching back
+      // restores it instead of falling through to "first lane".
+      const outgoingProjectKey = selectActiveProjectStateKey(get());
+      const outgoingSelection = {
+        laneId: get().selectedLaneId,
+        sessionId: get().focusedSessionId,
+      };
+      const cachedProject = get().projectInfoByRoot[rootPath] ?? null;
+      isWarmTabSwitch =
+        cachedProject != null && get().openProjectTabRoots.includes(rootPath);
+      if (isWarmTabSwitch && cachedProject) {
+        get().setProject(cachedProject, { replaceBinding: true });
+        if (opts?.carryWorkView) carryWorkViewToCopy(outgoingBinding, localBindingForCarry(get().projectBinding, cachedProject));
+      }
+      // A launch restoring its front tab, with nothing on screen yet: the
+      // folder's Work view shows now, from its saved info and lane cache, and
+      // the open below replaces it with what the brain reports. The open is
+      // started in this same task, before any effect of the view can run, so
+      // main has the folder authorized for this window (as an open in flight)
+      // before the view's first pinned call reaches it; those calls wait in the
+      // runtime pool for the brain. With no saved info this is a normal cold
+      // switch.
+      const cachedViewProject =
+        opts?.showCachedView && !isWarmTabSwitch && !get().project && !get().projectTransition
+          ? readKnownProjectInfo(rootPath)
+          : null;
+      showsCachedView = cachedViewProject != null;
+      if (cachedViewProject) {
+        get().setProject(cachedViewProject, { replaceBinding: true });
+      }
+      const cachedWarmLanes =
+        cachedProject != null ? get().laneCacheByProject[cachedProject.rootPath] : undefined;
+      const restoredWarmSelection =
+        cachedProject != null
+          ? get().laneSelectionByProject[cachedProject.rootPath] ?? { laneId: null, sessionId: null }
+          : { laneId: null, sessionId: null };
+      set({
+        projectTransition: isWarmTabSwitch || showsCachedView
+          ? null
+          : {
+              kind: "switching",
+              rootPath,
+              startedAtMs: Date.now(),
+            },
+        projectTransitionError: null,
+        // `setProject` above already restored the lanes and their selection.
+        ...(cachedViewProject
+          ? {
+              cachedProjectViewRoot: cachedViewProject.rootPath,
+              projectHydrated: true,
+              showWelcome: false,
+              isNewTabOpen: false,
+              standaloneSettingsOpen: false,
+              keybindings: readKeybindingsSnapshot(),
+            }
+          : {}),
+        // A cold switch keeps the open project's binding until the new project
+        // replaces both together: nulling it here left the old project (perhaps
+        // one on another machine) reading as local, and a failure kept it so.
+        ...(isWarmTabSwitch
+          ? {
+              projectHydrated: true,
+              ...(behindHome ? {} : { showWelcome: false, isNewTabOpen: false, standaloneSettingsOpen: false }),
+              laneSnapshots: cachedWarmLanes?.laneSnapshots ?? [],
+              lanes: cachedWarmLanes?.lanes ?? [],
+              // Status measured under the freshness window is current: no read
+              // follows to clear the flag, so it must not be set.
+              laneStatusStale: cachedWarmLanes
+                ? laneStatusAgeMs(normalizeProjectKey(cachedProject.rootPath)) >= LANE_STATUS_MAX_AGE_MS
+                : true,
+              lanesLoading: !cachedWarmLanes,
+              laneDeleteProgressByLaneId: {},
+              selectedLaneId: restoredWarmSelection.laneId,
+              focusedSessionId: restoredWarmSelection.sessionId,
+              laneInspectorTabs: {},
+              keybindings: readKeybindingsSnapshot(),
+              terminalAttention: EMPTY_TERMINAL_ATTENTION,
+              ctoAttention: EMPTY_CTO_ATTENTION,
+            }
+          : {}),
+        ...(outgoingProjectKey
+          ? {
+              laneSelectionByProject: {
+                ...get().laneSelectionByProject,
+                [outgoingProjectKey]: outgoingSelection,
+              },
+            }
+          : {}),
+      });
       const project = await window.ade.project.switchToPath(rootPath);
+      clearStaleLanesLoadErrorForLocalRoot(project.rootPath);
       if (showsCachedView && get().project?.rootPath !== rootPath) {
         // The user moved to another project (or a remote copy) while the saved
         // view's open ran. That move owns the window now; the open only
         // refreshes what this computer knows about the folder.
         get().rememberProjectInfo(project);
+        finishInFlightSwitch("succeeded");
         return;
       }
       if (frontSwitch !== frontSwitchGeneration) {
         // A later press owns the front (rapid presses across tabs): this
         // answer only refreshes what this computer knows about the folder.
         get().rememberProjectInfo(project);
+        finishInFlightSwitch("succeeded");
         return;
       }
       get().setProject(project, { replaceBinding: true });
+      finishInFlightSwitch("succeeded");
       warnIfTemporaryProjectFolder(project.rootPath);
       if (opts?.carryWorkView) carryWorkViewToCopy(outgoingBinding, localBindingForCarry(get().projectBinding, project));
       const restoredSelection =
@@ -4445,8 +4538,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         invalidateAiDiscoveryCache(rootPath, { force: false });
         invalidateProjectConfigCache(rootPath);
       }
-      // A switch back within seconds of the last one repeats no lane read.
-      if (!isWarmTabSwitch || takeWarmSwitchRead(normalizeProjectKey(project.rootPath))) {
+      // A switch back within seconds of the last one repeats no lane read,
+      // unless no lanes are currently shown (e.g. after a transient switch refusal).
+      if (!isWarmTabSwitch || get().lanes.length === 0 || takeWarmSwitchRead(normalizeProjectKey(project.rootPath))) {
         void Promise.allSettled([
           get().refreshLanes({ includeStatus: false }),
           get().refreshKeybindings()
@@ -4570,6 +4664,8 @@ const createAppState: StateCreator<AppState> = (set, get) => {
             : { ...projectTransitionError, retryRootPath: rootPath },
       });
       throw error;
+    } finally {
+      finishInFlightSwitch("failed");
     }
   },
 
@@ -4668,7 +4764,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         set((prev) => {
           const next = reuseTabBinding([prev.projectBinding, ...prev.openRemoteProjectTabs], binding);
           return {
-            projectBinding: prev.projectBinding?.key === binding.key ? next : prev.projectBinding,
+            ...(prev.projectBinding?.key === binding.key ? { projectBinding: next, ...projectInStepWith(prev, next) } : {}),
             // A tab closed while its open ran stays closed.
             openRemoteProjectTabs: withTabEntry(prev.openRemoteProjectTabs, next, { append: false }),
             remoteOpenPendingKey: null,
@@ -5205,6 +5301,18 @@ export function unregisterProjectSurfaceStore(projectKey: string, store: AppStor
     if (covered) _coveredSurfaceStores.set(front, covered);
     else _coveredSurfaceStores.delete(front);
   }
+}
+
+/**
+ * The project of the front tab when a report of the same copy names another
+ * folder (its computer moved its data folder, which keeps the copy's id). The
+ * app takes a project whose folder is not its tab's for a folder of this
+ * computer, and would show and change that one in the tab.
+ */
+function projectInStepWith(prev: AppState, binding: OpenProjectBinding | null): Partial<AppState> {
+  if (binding?.kind !== "remote" || prev.projectBinding?.key !== binding.key) return {};
+  if (!prev.project || prev.project.rootPath === binding.rootPath) return {};
+  return { project: { rootPath: binding.rootPath, displayName: binding.displayName, baseRef: "main" } };
 }
 
 /**

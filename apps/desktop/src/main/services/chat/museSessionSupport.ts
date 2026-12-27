@@ -10,6 +10,7 @@ import type {
   AgentChatControlSubagentArgs,
   AgentChatEvent,
   AgentChatMcpServerConfig,
+  AgentChatMusePermissionMode,
   AgentChatSubagentControlAction,
   AgentChatSubagentSnapshot,
   PendingInputRequest,
@@ -26,6 +27,8 @@ import type {
 } from "@muse-code/sdk/dist/src/msp.js";
 import { buildAcpPromptBlocks, type AcpResolvedAttachment } from "./acpHost/acpPromptBlocks";
 import { chooseProviderOption, museProviderOptions, pickedOptionCandidates } from "../../../shared/providerOptionChooser";
+import { redactCommandLine } from "../../../shared/secretRedaction";
+import { isRecord } from "../shared/utils";
 
 const MUSE_REASONING_EFFORTS: readonly ReasoningEffort[] = [
   "none",
@@ -42,6 +45,48 @@ export function normalizeMuseReasoningEffort(value: string | null | undefined): 
   const trimmed = value?.trim().toLowerCase();
   if (!trimmed) return undefined;
   return MUSE_REASONING_EFFORTS.find((effort) => effort === trimmed);
+}
+
+/**
+ * The `muse serve` flags one permission mode needs. Full access turns Muse's
+ * sandbox off (1.4.25), so commands run unconfined and Windows needs no
+ * sandbox accounts.
+ *
+ * Plan and Read-only (`denyUnmatched`) take away Muse's file-writing and shell
+ * tools. The approval mode alone does not stop a write: Muse holds only shell
+ * commands for approval, so `write_file`, `edit_file` and a project memory
+ * note run with no question, and a saved "always allow" rule lets a shell
+ * write through. Reading and searching files keep working.
+ *
+ * `--disable-shell` also refuses the person's own `!command`, so the host that
+ * runs one starts without it (`forUserCommand`).
+ */
+export function museAccessServeArgs(
+  mode: AgentChatMusePermissionMode,
+  options: { forUserCommand?: boolean } = {},
+): string[] {
+  if (mode === "allowAll") return ["--disable-sandbox"];
+  if (mode !== "denyUnmatched") return [];
+  return options.forUserCommand ? ["--disable-write"] : ["--disable-write", "--disable-shell"];
+}
+
+const MUSE_ACCESS_ARGS: ReadonlySet<string> = new Set(["--disable-sandbox", "--disable-write", "--disable-shell"]);
+
+/** The serve flags with those of {@link museAccessServeArgs} left out. */
+export function withoutMuseAccessArgs(serveArgs: readonly string[]): string[] {
+  return serveArgs.filter((arg) => !MUSE_ACCESS_ARGS.has(arg));
+}
+
+/** Tells the agent why its tools are gone, so it plans instead of looking for another way to write. */
+export function museReadOnlyDirective(plan: boolean): string {
+  return [
+    "[DAEX launch directive]",
+    plan ? "You are in plan mode for this turn." : "This chat is read-only for this turn.",
+    "Your file-writing and shell tools are turned off, and the user turns them on again by changing the chat's permission mode. You can still read and search files.",
+    plan
+      ? "Look into the request, then answer with a plan. Put any step that needs those tools in the plan; do not look for another way to do it now."
+      : "Answer from what you can read. If a step needs those tools, say so; do not look for another way to do it now.",
+  ].join("\n");
 }
 
 /**
@@ -241,11 +286,22 @@ function isApprove(choice: ApprovalChoice): boolean {
 }
 
 /**
+ * The command start a saved shell rule covers, from Muse's own preview
+ * ("Always allow in this workspace: git checkout ..."). Null for any other
+ * preview, for one too long for a button, and for one that holds a secret.
+ */
+function museRuleCommand(rulePreview: string | undefined): string | null {
+  const command = rulePreview?.match(/^Always allow in this workspace: (\S.*?)(?: \.\.\.)?$/)?.[1];
+  return command && command.length <= 40 && redactCommandLine(command) === command ? command : null;
+}
+
+/**
  * The approval as an ADE permission card. Its options are Muse's own,
  * server-minted choices (label and id verbatim), so a decision ADE sends back
  * is always one the request offered.
  */
 export function buildMuseApprovalCard(request: ApprovalRequestParams, cardId: string): PendingInputRequest {
+  const remembered = museChoiceForAnswer(request.availableChoices, { decision: "accept_for_session" });
   return {
     requestId: cardId,
     itemId: cardId,
@@ -275,6 +331,11 @@ export function buildMuseApprovalCard(request: ApprovalRequestParams, cardId: st
         kind: option.kind,
         ...(option.explicitOnly ? { explicitOnly: true } : {}),
       })),
+      // The choice the button sends outlives the chat (`sessionAllowButtonLabel`
+      // names it): Muse saves a rule, so the button must not say "this chat".
+      ...(remembered && remembered.scope !== "once" && remembered.scope !== "session"
+        ? { savesProjectRule: { command: museRuleCommand(remembered.rulePreview) } }
+        : {}),
       approvalId: request.approvalId,
       toolName: request.toolName,
       subject: request.subject,
@@ -552,6 +613,18 @@ export function museDoneEvent(args: {
   };
 }
 
+/**
+ * The mode Muse runs a new session in when its permission profile does not
+ * allow the one DAEX asked for (`session/start` warning, experimental, 1.5.5).
+ */
+export function museApprovalModeCeiling(warnings: unknown): { mode: string; message: string | null } | null {
+  for (const warning of Array.isArray(warnings) ? warnings : []) {
+    if (!isRecord(warning) || warning.code !== "approval_mode_ceiling" || typeof warning.mode !== "string") continue;
+    return { mode: warning.mode, message: typeof warning.message === "string" ? warning.message : null };
+  }
+  return null;
+}
+
 /*
  * Muse's conversation rewind (MSP 1.4.25, ADR 50280 D7). The whole family is
  * experimental: a connection that did not opt into `experimentalApi` gets
@@ -577,7 +650,17 @@ export function museDoneEvent(args: {
 
 // Checked the experimental schemas and signed-out refusals on 1.4.28-R10562.1.
 // Its additional rewindAttach model, config and permission overrides are optional.
-const MUSE_REWIND_CHECKED_VERSIONS = ["1.4.25", "1.4.28"] as const;
+// 1.5.5-R11585.1 changed one thing, `missingInputAssets` (see below); a full
+// rewind ran on that build against a stand-in model.
+const MUSE_REWIND_CHECKED_VERSIONS = ["1.4.25", "1.4.28", "1.5.5"] as const;
+
+function museBuildIsOneOf(initialize: MuseServerInfo, versions: readonly string[]): boolean {
+  const version = typeof initialize?.serverInfo?.version === "string" ? initialize.serverInfo.version : "";
+  return versions.some((checked) =>
+    new RegExp(`(?:^|[^\\d.])${checked.replaceAll(".", "\\.")}(?![\\d])`, "u").test(version));
+}
+
+type MuseServerInfo = { serverInfo?: { version?: unknown } | null } | null | undefined;
 
 /**
  * True when the Muse host is a build whose experimental rewind DAEX checked.
@@ -585,10 +668,17 @@ const MUSE_REWIND_CHECKED_VERSIONS = ["1.4.25", "1.4.28"] as const;
  * so on another build (one DAEX fell forward to, or the person's own) DAEX
  * makes no experimental call. Read from the served `serverInfo.version`.
  */
-export function museRewindBuildChecked(initialize: { serverInfo?: { version?: unknown } | null } | null | undefined): boolean {
-  const version = typeof initialize?.serverInfo?.version === "string" ? initialize.serverInfo.version : "";
-  return MUSE_REWIND_CHECKED_VERSIONS.some((checked) =>
-    new RegExp(`(?:^|[^\\d.])${checked.replaceAll(".", "\\.")}(?![\\d])`, "u").test(version));
+export function museRewindBuildChecked(initialize: MuseServerInfo): boolean {
+  return museBuildIsOneOf(initialize, MUSE_REWIND_CHECKED_VERSIONS);
+}
+
+/**
+ * What `session/rewind` does when an image or file an earlier message carried
+ * is gone. 1.4.x always refused and does not know the member; 1.5.x goes ahead
+ * without it unless asked to `fail`, so DAEX asks for the refusal.
+ */
+export function museRewindMissingAssets(initialize: MuseServerInfo): { missingInputAssets?: "fail" } {
+  return museBuildIsOneOf(initialize, ["1.5.5"]) ? { missingInputAssets: "fail" } : {};
 }
 
 /** One rewind point: a user input Muse can rewind the conversation to. */

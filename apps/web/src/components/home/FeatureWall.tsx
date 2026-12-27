@@ -412,7 +412,7 @@ export function FeatureWall({ lead }: { lead?: ReactNode }) {
             <Small icon={Radar} title="The notch" body="Chats drop out of the notch when they need you." tint="text-amber-300" />
             <Small icon={Smartphone} title="iPhone Duo" body="Run your app on the foldable, then drag the hinge." tint="text-pink-300" />
             <Small icon={FileText} title="Docs, sheets & decks" body="Word, Excel and PowerPoint open the way they look." tint="text-blue-300" />
-            <Small icon={Share2} title="Shareable threads" body="Send a chat to a teammate as one link." tint="text-lime-300" />
+            <Small icon={Share2} title="Shareable chats" body="Send a chat to a teammate as one link." tint="text-lime-300" />
             <Small icon={Globe} title="Browser streaming" body="Stream a browser from any of your computers." tint="text-cyan-300" />
             <Small icon={Sparkles} title="Free Models" body="Chat with no AI account or key. Ads pay for it." tint="text-yellow-300" />
             <Small icon={CalendarClock} title="Scheduled sends" body="Write now, send later." tint="text-yellow-300" />

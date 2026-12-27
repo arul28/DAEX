@@ -1,7 +1,6 @@
 import { useState } from "react";
 import {
   formatCloudDate,
-  idleCleanupWhen,
   type CloudAccountState,
   type CloudIdleCleanupEntry,
 } from "../../../../shared/adeCloud";
@@ -10,7 +9,7 @@ import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { showToast } from "../../app/toast/toastStore";
 import { BRAND } from "../../../../shared/brand";
 import { CloudIdleDeletingBanner } from "../../cloudLane/cloudIdleDeleting";
-import { CloudIdleHeldBanner, heldIdleEntry, heldIdleSentences } from "../../cloudLane/cloudIdleHeld";
+import { CloudIdleHeldBanner, heldIdleEntry } from "../../cloudLane/cloudIdleHeld";
 
 /**
  * The idle cleanup's notices on Settings › ADE Cloud, one per computer the
@@ -28,7 +27,7 @@ import { CloudIdleHeldBanner, heldIdleEntry, heldIdleSentences } from "../../clo
 
 /** The lane or computer, as a person knows it. */
 export function idleEntryName(entry: CloudIdleCleanupEntry): string {
-  return entry.laneName ?? entry.name ?? "A computer without a lane";
+  return entry.laneName ?? entry.borrowed ?? entry.name ?? "A computer without a lane";
 }
 
 /** "pricing-page's computer", or a scout's: the idle cleanup deletes the computer; the lane, or the scout, stays. */
@@ -45,17 +44,15 @@ function idleWhy(entry: CloudIdleCleanupEntry): string {
   return entry.timersDontCount ? `${rule} On Free, schedules don't count as use.` : rule;
 }
 
-/** The lane row's short mark: "Deleted in 1 day", or "Not deleted" for a computer kept after a failed save. */
-export function idleRowTag(entry: CloudIdleCleanupEntry, now: number): { label: string; title: string } {
-  const held = heldIdleEntry(entry);
-  if (held) return { label: "Not deleted", title: heldIdleSentences(held, now) };
-  const when = idleCleanupWhen(entry.deletesAt, now);
-  return { label: when.charAt(0).toUpperCase() + when.slice(1), title: `Unused, so ${BRAND.CLOUD_NAME} deletes its computer on ${formatCloudDate(entry.deletesAt)} unless you keep it. The lane stays.` };
-}
-
-export function CloudIdleCleanupNotices({ account, now, onChanged }: { account: CloudAccountState; now: number; onChanged: () => void }) {
+export function CloudIdleCleanupNotices({ account, now, onChanged, shows }: {
+  account: CloudAccountState;
+  now: number;
+  onChanged: () => void;
+  /** Which warnings to show, by computer: a row shows its own, the page's top the ones with no row. */
+  shows: (instanceId: string) => boolean;
+}) {
   const [busy, setBusy] = useState<string | null>(null);
-  const entries = account.dueForDeletion ?? [];
+  const entries = (account.dueForDeletion ?? []).filter((entry) => shows(entry.instanceId));
   if (!entries.length) return null;
   const keep = async (entry: CloudIdleCleanupEntry) => {
     const bridge = window.ade.cloud?.keepIdleComputer;
@@ -95,14 +92,14 @@ export function CloudIdleCleanupNotices({ account, now, onChanged }: { account: 
           <CloudIdleDeletingBanner
             key={`idle-${entry.instanceId}`}
             id={`cloud-idle-${entry.instanceId}`}
-            subject={idleSubject(entry)}
+            subject={idleSubject(entry).replace(/^the /, "The ")}
             entry={entry}
             now={now}
             why={idleWhy(entry)}
             scout={entry.scout != null}
             keep={{ busy: busy === entry.instanceId, disabled: busy != null, onClick: () => void keep(entry) }}
-            // One computer: its list is open. Several: each opens its own.
-            factsOpen={entries.length === 1}
+            // One warned computer: its list is open. Several: each opens its own.
+            factsOpen={account.dueForDeletion?.length === 1}
           />
         );
       })}

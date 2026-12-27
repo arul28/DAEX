@@ -25,8 +25,10 @@ import type {
   CloudDiskUsageKind,
   CloudDiskUsageReport,
   CloudIdleCleanupEntry,
+  CloudInstance,
   CloudIgnoredFiles,
   CloudLaneWork,
+  CloudLaneWorkPr,
   CloudHoursState,
   CloudPaidPlanId,
   CloudPlanChangeTiming,
@@ -146,6 +148,7 @@ export type { CloudComputerLimitDetail, CloudComputerLimitLane, CloudDiskRefusal
 export {
   CLOUD_BACKUP_NOT_SAVED_SENTENCE,
   CLOUD_IGNORED_FILES_MAX_PATHS,
+  CLOUD_LANE_WORK_MAX_PRS,
   idleCleanupWhen,
   idleDaysAfterGrowSentence,
   ignoredFilesList,
@@ -717,6 +720,8 @@ export type CloudMachine = {
   laneWork?: CloudLaneWork | null;
   /** The files git ignores on it, as it last read them: a delete loses them. Null before its first read. */
   ignoredFiles?: CloudIgnoredFiles | null;
+  /** Its lane backups (`CloudInstance.backups`): whether it rests with every lane saved, and since when. */
+  backups?: CloudInstance["backups"];
   /** What runs it (`CloudInstance.os`); absent is Linux. */
   os?: CloudComputerOs;
   /** A DAEX Cloud Mac's own state (queue, start, drive); null on Linux. */
@@ -1100,7 +1105,7 @@ export function describeCloudAlwaysAllowRule(rule: CloudAgentAlwaysAllowRule): {
 
 export type { CloudAccountState, CloudCatalog, CloudHoursState, CloudPaidPlanId, CloudPlanChangeTiming, CloudPlanFacts, CloudPlanId };
 export type { CloudPlanCleanup, CloudPlanCleanupComputer, CloudPlanCleanupDone, CloudPlanCleanupPick, CloudTimedWakesCancelled };
-export type { CloudDiskUsage, CloudDiskUsageItem, CloudDiskUsageKind, CloudDiskUsageReport, CloudIdleCleanupEntry, CloudIgnoredFiles, CloudLaneWork };
+export type { CloudDiskUsage, CloudDiskUsageItem, CloudDiskUsageKind, CloudDiskUsageReport, CloudIdleCleanupEntry, CloudIgnoredFiles, CloudLaneWork, CloudLaneWorkPr };
 /** A lane computer's live status (its status menu) and its brain's work report. */
 export type {
   CloudComputerActivityReport,
@@ -1236,7 +1241,7 @@ const FREE_GITHUB_STATES = new Set<string>(["ok", "no_github", "too_new", "used"
 export function cloudFreePlanGithubOf(value: unknown): CloudFreePlanGithub {
   const raw = value && typeof value === "object" ? value as Record<string, unknown> : null;
   const state = typeof raw?.state === "string" && FREE_GITHUB_STATES.has(raw.state) ? raw.state as CloudFreePlanGithubState : "ok";
-  if (state === "ok") return { state, oldEnoughAt: null, canUnlockWithCard: false, githubLogin: null, sentence: null };
+  if (state === "ok") return { state, oldEnoughAt: null, canUnlockWithCard: raw?.canUnlockWithCard === true, githubLogin: null, sentence: null };
   return {
     state,
     oldEnoughAt: typeof raw?.oldEnoughAt === "number" && Number.isFinite(raw.oldEnoughAt) ? raw.oldEnoughAt : null,

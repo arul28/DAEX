@@ -31,7 +31,7 @@ import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesW
 import { claimComputerDelete, cleanupBusy } from "./jobs";
 import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
 import { askedSize, isLegacySize, launchSizeFields } from "./plans";
-import { CloudProviderError, type CloudProvider } from "./provider";
+import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { logCloud, ownedComputer, reportCloudFailure } from "./store";
 
 /**
@@ -922,7 +922,8 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
     if (!rule) await env.DB.prepare("delete from cloud_automation_runs where run_id = ?").bind(run.run_id).run();
   };
   const computer = run.instance_id ? await ownedComputer(env, run.user_id, run.instance_id) : null;
-  if (!computer) return end(null, null);
+  // One whose delete is owed is gone too: the sweep finishes it.
+  if (!computer || computer.mac_delete_after_save_at != null) return end(null, null);
   if (rule?.keep_computer === 1) return end("kept", "This rule keeps its computer after a run.");
   // A blocked account's computer stays as it is.
   if (await isCloudBlocked(env, run.user_id)) return end("kept", "Its computer stays: DAEX Cloud is turned off for this account.");
@@ -949,6 +950,8 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
     logCloud("cloud.automation_run_freed", { runId: run.run_id, instanceId: computer.instance_id, keptLane: laneKept });
     return end("freed", null);
   } catch (error) {
+    // Deleted already: there is no computer to keep, and the tick that finds it gone closes its row.
+    if (isGoneError(error)) return end(null, null);
     reportCloudFailure("cloud.automation_run_free_failed", { runId: run.run_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return end("kept", "Its computer stays: DAEX Cloud couldn't reach it to save its work.");
   }

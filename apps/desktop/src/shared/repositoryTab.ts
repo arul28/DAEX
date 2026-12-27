@@ -1,9 +1,10 @@
 import { accountRepoScopeKey } from "./accountSettingsScope";
 import type { AccountProjectCopy, AccountProjectId, AccountProjectView } from "./accountProject";
+import { isDaexHostedRemote } from "./codeHost";
 import { normalizeGitRemoteIdentity, pickLiveCheckout } from "./crossMachineHandoff";
 import { isLinkedWorktree, type LinkedWorktreeFlags } from "./linkedWorktree";
 import { folderMayBeThere, folderPresenceOf, type FolderPresence } from "./projectFolderState";
-import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "./machineIdentity";
+import { THIS_MACHINE_ID, THIS_MACHINE_NAME, UNNAMED_MACHINE_NAME } from "./machineIdentity";
 import type { ContainmentPlatform } from "./pathCase";
 import { normalizePathForComparison } from "./pathNormalize";
 import { remoteProjectBindingKey } from "./projectIdentity";
@@ -29,13 +30,13 @@ export type RepositoryTabId = AccountProjectId | ThisComputerOnlyTabId;
 
 export type RepositoryTab =
   | {
-      /** A GitHub repository on the account (`AccountProjectView`). */
+      /** A repository on the account (`AccountProjectView`): on GitHub, or hosted by DAEX. */
       kind: "account";
       id: AccountProjectId;
       /** The repository's name on the account, never a machine name. */
       displayName: string;
       iconDataUrl: string | null;
-      /** Lowercase GitHub host: `github.com` or a GitHub Enterprise host. */
+      /** Lowercase: `github.com`, a GitHub Enterprise host, or `daex` (its Git host before the account list is read). */
       host: string;
       /** Every address of the project (`repo:<host>/<owner>/<name>`), the current one first. */
       repoKeys: readonly string[];
@@ -140,9 +141,13 @@ export function thisComputerOnlyTab(folder: { rootPath: string; displayName: str
   };
 }
 
-/** ADE Cloud sets up github.com repositories only (`cloudLaneLaunchStartRefusal`). */
+/**
+ * ADE Cloud sets up github.com repositories and the ones DAEX hosts
+ * (`cloudLaneLaunchStartRefusal`). The current address decides: a project that
+ * moved to another host keeps its DAEX address only as an old one.
+ */
 export function repositoryTabCanUseAdeCloud(tab: RepositoryTab): boolean {
-  return tab.kind === "account" && tab.host === "github.com";
+  return tab.kind === "account" && (tab.host === "github.com" || isDaexHostedRemote(tab.repoKeys[0]));
 }
 
 // ── Addresses ───────────────────────────────────────────────────────────────
@@ -370,7 +375,7 @@ export function buildRepositoryCopies(
         : inputs.adeCloudMachineLabel?.({ hostname: null, machineKey: fields.machineKey }))
         ?? (connection
           ? machineName(connection)
-          : inputs.machineNames?.[fields.machineKey]?.trim() || "Another computer"),
+          : inputs.machineNames?.[fields.machineKey]?.trim() || UNNAMED_MACHINE_NAME),
       isThisMachine: false,
       isMain: fields.isMain,
       online: connection?.state === "connected",
@@ -650,7 +655,7 @@ export type StartOnInputs = {
  * 2. this computer's online copy (desktop only; its main copy);
  * 3. other online copies (main copies first);
  * 4. online computers with no copy ("clone first"); not for a this-computer-only project;
- * 5. ADE Cloud, for a github.com project;
+ * 5. ADE Cloud, for a github.com or DAEX-hosted project;
  * 6. offline copies (and copies whose drive is not plugged in, or whose
  *    machine does not list the folder), listed but not available.
  *

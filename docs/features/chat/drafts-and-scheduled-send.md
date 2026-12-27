@@ -97,8 +97,10 @@ queue on start.
 
 **Machine targeting is literal.** A row naming a machine fires only there
 (keys compared trimmed and lower-cased); a row naming none fires on whichever
-runtime is up. Fire times are in the target machine's local time: desktop sends
-a local wall-clock value, the phone an offset-qualified timestamp.
+runtime is up. The person picks a time on the clock of the computer or phone in
+front of them, and the row holds that moment as an absolute timestamp, so
+another time zone on the sending machine changes nothing. When another computer
+sends it, the form names that computer (the lane's machine, never the project).
 
 ## Storage
 

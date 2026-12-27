@@ -153,10 +153,19 @@ namespaces over the wire. Notable rules per family:
   `setDraft` / `setAutoMerge`, `getMobileSnapshot`.
 - **`cto.*`** — session and identity, home machine, memory, archive, Linear
   reads and the phone's Linear OAuth pair (`startLinearMobileOAuth` /
-  `completeLinearMobileOAuth`). `cto.setLinearToken` / `clearLinearToken` are
-  not viewer-allowed. `cto.getAttention` is strictly read-only (never creates a
-  CTO session). See
+  `completeLinearMobileOAuth`; DAEX Web starts with `startLinearWebOAuth`).
+  `cto.setLinearToken` and `cto.clearLinearToken` are the person's writes (below).
+  `cto.getAttention` is strictly read-only (never creates a CTO session). See
   [Linear integration](../linear-integration/README.md#connecting-and-managing-from-mobile).
+- **Connection and Jira issue writes** — `cto.setLinearToken`,
+  `cto.clearLinearToken`, `jira.connect`, `jira.disconnect`, `jira.addComment`,
+  `jira.updateIssue`, `jira.transitionIssue`, `jira.createIssue` and the
+  `appStoreConnect.*` changes are `controllerAllowed` and never queueable: a key
+  must not wait in an outbox, and a late change could undo a newer one. A desktop,
+  a VPS and a lane-share guest get `forbidden_command` on both ingresses. The
+  brain keeps only a hash of the arguments, in memory, so a key reaches no log,
+  answer or ledger, and a repeated command id runs once. The `jira.*` reads are
+  viewer-allowed.
 - **`macDesktop.*`** — registered only with the Mac Desktop service
   (`hello_ok.features.macDesktopStream`). `getStatus` is viewer-allowed;
   `start`, `stop`, `takeControl` and input are controller-only. The holder id is

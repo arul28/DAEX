@@ -17,7 +17,7 @@ import { navigateToAppTarget } from "../../../lib/openExternal";
 import { sameBindingKey } from "../../../lib/pathUtils";
 import { plainErrorText } from "../../../lib/plainError";
 import { useAllMachineLanes, type LaneMachine } from "../../../state/laneMachineRouting";
-import { showToast } from "../../app/toast/toastStore";
+import { READABLE_TOAST_DURATION_MS, showToast } from "../../app/toast/toastStore";
 import { Dialog, type DialogAction } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
 import { cn } from "../../ui/cn";
@@ -53,6 +53,33 @@ type MachineDestinationGroup = {
   disabledReason: string | null;
   items: DestinationOption[];
 };
+
+/** How the last copy stopped: shown in the dialog until the next copy starts. */
+type StoppedCopy = {
+  /** Null when the person canceled. */
+  error: string | null;
+  detail: string | null;
+  /** Folder copies: files known to be at the destination, relative to the copied folder. */
+  copiedPaths: string[];
+};
+
+/** File names listed in a toast, which has no room for the full list. */
+const TOAST_FILE_NAMES = 3;
+
+/** The files that arrived before a folder copy stopped, and where they are. */
+function partialCopyText(args: {
+  copiedPaths: readonly string[];
+  totalFiles: number;
+  folder: string;
+  /** A failed call may still have landed, so the last file is not certain. */
+  failed: boolean;
+}): string {
+  const count = args.copiedPaths.length;
+  const files = `${count} of ${args.totalFiles} files`;
+  return args.failed
+    ? `${files} ${count === 1 ? "is" : "are"} confirmed in ${args.folder}. The file being copied when it stopped may be there too.`
+    : `${files} ${count === 1 ? "was" : "were"} copied to ${args.folder}.`;
+}
 
 function disabledReasonForMachine(machine: LaneMachine): string | null {
   if (!machine.online) {
@@ -91,15 +118,22 @@ export function CopyToResourceDialog() {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [destPath, setDestPath] = useState(() => request?.sourcePath ?? "");
   const [conflictPath, setConflictPath] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [stopped, setStopped] = useState<StoppedCopy | null>(null);
   const [copying, setCopying] = useState(false);
+  const [canceling, setCanceling] = useState(false);
   const [progress, setProgress] = useState<FileTransferProgress | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
 
-  // Abort any active transfer when the dialog unmounts (including on request swap via host key).
-  useEffect(() => () => {
-    abortRef.current?.abort();
-    abortRef.current = null;
+  // Abort any active transfer when the dialog unmounts (including on request
+  // swap via host key). The copy then reports how it ended in a toast.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, []);
 
   const groupedByMachine = useMemo<MachineDestinationGroup[]>(() => {
@@ -188,28 +222,34 @@ export function CopyToResourceDialog() {
 
   const runCopy = useCallback(
     async (conflictMode: CopyConflictMode) => {
+      // A canceled copy still owns the destination until its last write settles.
+      if (abortRef.current) return;
       if (!request || !selectedOption || selectedOption.disabledReason) return;
       if (!destPath.trim()) {
-        setError("Enter a destination path.");
+        setStopped({ error: "Enter a destination path.", detail: null, copiedPaths: [] });
         return;
       }
 
-      abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
-      setError(null);
+      setStopped(null);
       setConflictPath(null);
       setCopying(true);
+      setCanceling(false);
       setProgress(null);
+
+      const isDirectory = request.isDirectory === true;
+      const targetLabel = `${selectedOption.machineName} · ${selectedOption.laneName}`;
+      const copiedPaths: string[] = [];
+      let actualDestination = destPath;
+      let totalFiles = 0;
 
       try {
         const { workspace: destWorkspace, files: destFiles, pin: destPin } = await resolveDestinationWorkspace(selectedOption);
-        if (controller.signal.aborted || abortRef.current !== controller) return;
 
-        const sourceFiles = createPinnedFilesApi(request.sourcePin);
         const result = await copyBetweenWorkspaces({
           source: {
-            files: sourceFiles,
+            files: createPinnedFilesApi(request.sourcePin),
             workspaceId: request.sourceWorkspaceId,
             path: request.sourcePath,
           },
@@ -218,33 +258,38 @@ export function CopyToResourceDialog() {
             workspaceId: destWorkspace.id,
             path: destPath,
           },
-          isDirectory: request.isDirectory === true,
+          isDirectory,
           conflictMode,
           signal: controller.signal,
           onProgress: (next) => {
-            if (abortRef.current === controller) setProgress(next);
+            // A folder reports each file once, after it is in place.
+            if (isDirectory && next.currentPath) {
+              actualDestination = next.destinationPath ?? destPath;
+              copiedPaths.push(next.currentPath);
+              totalFiles = next.totalFiles;
+            }
+            if (mountedRef.current) setProgress(next);
           },
         });
 
-        if (controller.signal.aborted || abortRef.current !== controller) return;
-
         if (result.status === "conflict") {
-          setConflictPath(result.existingPath);
-          setCopying(false);
+          if (mountedRef.current && !controller.signal.aborted) setConflictPath(result.existingPath);
           return;
         }
 
-        const itemName = basenameOfPath(result.destinationPath);
-        const targetLabel = `${selectedOption.machineName} · ${selectedOption.laneName}`;
-        closeCopyToResourceDialog();
+        // Canceling during the last write is too late to stop it: the copy is
+        // complete, so it is reported as copied.
+        const copiedText = isDirectory
+          ? `${result.filesCopied} file${result.filesCopied === 1 ? "" : "s"} → ${targetLabel}`
+          : targetLabel;
+        // After an unmount the store may already hold another request.
+        if (mountedRef.current) closeCopyToResourceDialog();
         showToast({
           tone: "success",
-          title: `Copied ${itemName}`,
-          message: request.isDirectory
-            ? `${result.filesCopied} file${result.filesCopied === 1 ? "" : "s"} → ${targetLabel}`
-            : targetLabel,
+          title: `Copied ${basenameOfPath(result.destinationPath)}`,
+          message: controller.signal.aborted ? `Finished before it could be canceled. ${copiedText}` : copiedText,
           replayMask: { title: true, message: true },
-          actions: request.isDirectory
+          actions: isDirectory
             ? undefined
             : [{
                 label: "Open in Files",
@@ -259,21 +304,43 @@ export function CopyToResourceDialog() {
               }],
         });
       } catch (err) {
-        if (abortRef.current !== controller) return;
-        if (err instanceof DOMException && err.name === "AbortError") {
-          setCopying(false);
-          setProgress(null);
+        const canceled = err instanceof DOMException && err.name === "AbortError";
+        const error = canceled
+          ? null
+          : plainErrorText(err, `${BRAND.NAME} couldn't copy the ${isDirectory ? "folder" : "file"}.`);
+        const detail = copiedPaths.length > 0
+          ? partialCopyText({
+              copiedPaths,
+              totalFiles,
+              folder: `${actualDestination} in ${targetLabel}`,
+              failed: !canceled,
+            })
+          : null;
+
+        if (mountedRef.current) {
+          // Canceling before anything was copied just returns to the form.
+          if (error || detail) setStopped({ error, detail, copiedPaths });
           return;
         }
-        setError(plainErrorText(err, `${BRAND.NAME} couldn't copy the ${request.isDirectory ? "folder" : "file"}.`));
-        setCopying(false);
+        // The dialog was closed mid-copy. Say so only if something may be left behind.
+        if (!error && !detail) return;
+        const names = copiedPaths.slice(0, TOAST_FILE_NAMES).join(", ");
+        const more = copiedPaths.length - TOAST_FILE_NAMES;
+        showToast({
+          tone: "warning",
+          title: `Copy of ${basenameOfPath(request.sourcePath)} stopped`,
+          message: [error, detail, names && `Copied: ${names}${more > 0 ? ` and ${more} more` : ""}.`]
+            .filter(Boolean)
+            .join(" "),
+          replayMask: { title: true, message: true },
+          durationMs: READABLE_TOAST_DURATION_MS,
+        });
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null;
-          if (controller.signal.aborted) {
-            setCopying(false);
-            setProgress(null);
-          }
+          setCopying(false);
+          setCanceling(false);
+          setProgress(null);
         }
       }
     },
@@ -282,17 +349,24 @@ export function CopyToResourceDialog() {
 
   if (!request) return null;
 
+  // A list of copied files names its own destination, so it stays while the
+  // person picks another one.
+  const clearErrorOnEdit = () => setStopped((current) => (current?.copiedPaths.length ? current : null));
+
   const itemName = basenameOfPath(request.sourcePath);
   const genericTitle = request.isDirectory ? "Copy folder" : "Copy file";
   const canSubmit = Boolean(selectedOption && !selectedOption.disabledReason && destPath.trim() && !copying);
 
-  const progressText = progress
-    ? request.isDirectory && progress.totalFiles > 0
-      ? `Copying ${progress.filesDone} / ${progress.totalFiles} files (${formatBytes(progress.bytesTransferred)})…`
-      : progress.totalBytes
-        ? `Copying ${formatBytes(progress.bytesTransferred)} / ${formatBytes(progress.totalBytes)}…`
-        : `Copying ${formatBytes(progress.bytesTransferred)}…`
-    : "Preparing copy…";
+  let progressText = "Preparing copy…";
+  if (canceling) {
+    progressText = "Canceling…";
+  } else if (progress && request.isDirectory && progress.totalFiles > 0) {
+    progressText = `Copying ${progress.filesDone} / ${progress.totalFiles} files (${formatBytes(progress.bytesTransferred)})…`;
+  } else if (progress) {
+    progressText = progress.totalBytes
+      ? `Copying ${formatBytes(progress.bytesTransferred)} / ${formatBytes(progress.totalBytes)}…`
+      : `Copying ${formatBytes(progress.bytesTransferred)}…`;
+  }
 
   const footerActions: DialogAction[] = conflictPath
     ? [
@@ -304,20 +378,23 @@ export function CopyToResourceDialog() {
       ]
     : [
         {
-          label: copying ? "Copying…" : "Copy",
+          // Always asks first, so a retry never replaces files on its own.
+          label: copying ? "Copying…" : stopped ? "Try again" : "Copy",
           variant: "solid",
           disabled: !canSubmit,
           busy: copying,
           onClick: () => void runCopy("ask"),
         },
         {
-          label: "Cancel",
+          label: canceling ? "Canceling…" : stopped ? "Close" : "Cancel",
           variant: "secondary",
+          disabled: canceling,
           onClick: () => {
             if (copying) {
+              // The copy ends by itself once the write in flight settles, and
+              // only then is it known what was copied.
+              setCanceling(true);
               abortRef.current?.abort();
-              setCopying(false);
-              setProgress(null);
             } else {
               closeCopyToResourceDialog();
             }
@@ -329,11 +406,11 @@ export function CopyToResourceDialog() {
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) {
-          abortRef.current?.abort();
-          closeCopyToResourceDialog();
-        }
+        // Unmounting cancels a running copy.
+        if (!open) closeCopyToResourceDialog();
       }}
+      // A stray click must not cancel a copy or lose the list of copied files.
+      closeOnScrimClick={!copying && !stopped?.copiedPaths.length}
       title={genericTitle}
       titleContent={(
         <span data-ph-mask="">
@@ -398,7 +475,7 @@ export function CopyToResourceDialog() {
                           onClick={() => {
                             setSelectedKey(option.key);
                             setConflictPath(null);
-                            setError(null);
+                            clearErrorOnEdit();
                           }}
                           className={cn(
                             "flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors",
@@ -439,7 +516,7 @@ export function CopyToResourceDialog() {
             onChange={(event) => {
               setDestPath(event.target.value);
               setConflictPath(null);
-              setError(null);
+              clearErrorOnEdit();
             }}
             onKeyDown={(event) => {
               if (event.key === "Enter" && canSubmit && !conflictPath) {
@@ -462,10 +539,13 @@ export function CopyToResourceDialog() {
               detail: (
                 <span data-ph-mask="">
                   {conflictPath} already exists in {selectedOption?.machineName} · {selectedOption?.laneName}.
+                  {request.isDirectory
+                    ? " Merging replaces files that have the same path and leaves all other files there. Keep both copies into a new numbered folder."
+                    : null}
                 </span>
               ),
               actions: [
-                { label: "Replace", onClick: () => void runCopy("overwrite") },
+                { label: request.isDirectory ? "Merge and replace files" : "Replace", onClick: () => void runCopy("overwrite") },
                 { label: "Keep both", onClick: () => void runCopy("rename") },
                 { label: "Cancel", onClick: () => setConflictPath(null) },
               ],
@@ -473,16 +553,31 @@ export function CopyToResourceDialog() {
           />
         ) : null}
 
-        {error ? (
+        {stopped ? (
           <Banner
             layout="inline"
             model={{
-              id: "copy-to-resource-error",
-              tone: "error",
-              title: <span data-ph-mask="">{error}</span>,
-              ariaLabel: error,
-              report: { surface: "files_copy_to_resource", technicalDetail: error },
-              dismiss: { onDismiss: () => setError(null) },
+              id: "copy-to-resource-stopped",
+              tone: stopped.error ? "error" : "warning",
+              title: stopped.error ? <span data-ph-mask="">{stopped.error}</span> : "Copy canceled",
+              ariaLabel: stopped.error ?? "Copy canceled",
+              detail: stopped.detail ? (
+                <span data-ph-mask="">
+                  {stopped.detail} Try again checks the destination and asks before it replaces anything.
+                </span>
+              ) : undefined,
+              extra: stopped.copiedPaths.length > 0 ? (
+                <details className="text-[11px] text-muted-fg">
+                  <summary className="cursor-pointer">Show copied files</summary>
+                  <pre className="mt-1 max-h-32 select-text overflow-y-auto whitespace-pre-wrap break-all font-mono text-[10px] text-fg/80">
+                    {stopped.copiedPaths.join("\n")}
+                  </pre>
+                </details>
+              ) : undefined,
+              report: stopped.error
+                ? { surface: "files_copy_to_resource", technicalDetail: stopped.error }
+                : undefined,
+              dismiss: { onDismiss: () => setStopped(null) },
             }}
           />
         ) : null}

@@ -1635,6 +1635,29 @@ export class RemoteConnectionPool {
     }
   }
 
+  /**
+   * Stops one forward's listener on this computer. A connection still open on
+   * it ends on its own. A machine that is not connected has no forward left,
+   * and is not dialed for this.
+   */
+  async closeLocalPortForward(
+    targetId: string,
+    request: Pick<RemoteRuntimePortForwardRequest, "remoteHost" | "remotePort">,
+  ): Promise<void> {
+    const remoteHost = normalizeForwardRemoteHost(request.remoteHost);
+    const remotePort = normalizeForwardPort(request.remotePort);
+    const entry = await this.entries.get(targetId)?.catch(() => null);
+    if (entry?.transport === "paired") {
+      await entry.pairedPortForwardClient.closeForward(remoteHost, remotePort);
+      return;
+    }
+    const key = portForwardKey(targetId, remoteHost, remotePort);
+    const pending = this.localPortForwards.get(key);
+    if (!pending) return;
+    this.localPortForwards.delete(key);
+    (await pending.catch(() => null))?.server.close();
+  }
+
   async callSyncForTarget(
     target: RemoteRuntimeTarget,
     projectId: string,

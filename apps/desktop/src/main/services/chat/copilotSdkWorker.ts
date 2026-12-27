@@ -13,7 +13,7 @@ import type {
   CopilotSdkWorkerResponse,
   CopilotSdkWaiterType,
 } from "./copilotSdkProtocol";
-import { COPILOT_PERSON_ATTRIBUTED_WAITERS, COPILOT_SDK_WAITERS } from "./copilotSdkProtocol";
+import { COPILOT_SDK_WAITERS, copilotDecisionLabel } from "./copilotSdkProtocol";
 import { loadCopilotSdk } from "../ai/copilotSdkLoader";
 import { BRAND } from "../../../shared/brand";
 import { copilotFusionTierOf } from "../../../shared/copilotAutoTier";
@@ -28,13 +28,6 @@ type Client = InstanceType<typeof CopilotSdk.CopilotClient>;
 type Session = Awaited<ReturnType<Client["createSession"]>>;
 type ReasoningEffort = NonNullable<CopilotSdk.SessionInferenceOptions["reasoningEffort"]>;
 type SessionOptions = CopilotSdk.CreateSessionOptions & CopilotSdk.ResumeSessionOptions;
-/** How a person's answer on ADE's card is labeled (SDK createAttributedResult). */
-const PERSON_DECISION: CopilotSdk.PermissionDecisionContext = {
-  source: "human_response",
-  responseCapability: "interactive",
-  surface: "sdk",
-  outcome: "prompted_user",
-};
 
 /**
  * Efforts are the model's own strings since SDK 1.0.34 (`none`, `minimal`, a
@@ -413,6 +406,9 @@ function sessionConfig(config: CopilotSdkSessionConfig, resume = false, autoMode
     events: { streaming: true },
     ...(config.skillDirectories ? { skills: { directories: config.skillDirectories } } : {}),
     mcp: {
+      // Unset, SDK 2.0.13 and newer share MCP sign-ins with every Copilot that
+      // uses the same home folder; in memory they end with the session.
+      oauthTokenStorage: "in-memory",
       ...(config.mcpServers ? { servers: config.mcpServers } : {}),
       ...(config.disabledMcpServers ? { disabledServers: config.disabledMcpServers } : {}),
       // MCP Apps: DAEX renders `ui://` pages (`mcpAppHost.ts`). The runtime
@@ -458,11 +454,16 @@ function sessionConfig(config: CopilotSdkSessionConfig, resume = false, autoMode
     permissions: {
       onRequest: interactive
         // The safety judge's recommendation (`assistedApproval`), managed policy
-        // and the session-approval data live on the invocation's `promptRequest`.
+        // and the session-approval data live on the invocation's `promptRequest`;
+        // `commandSummary` is Copilot's own plain words for a long shell command.
         ? (request, invocation) => waitFor<CopilotSdk.PermissionRequestResult>(
           "permission_request",
           config.chatId,
-          invocation.promptRequest ? { ...request, promptRequest: invocation.promptRequest } : request,
+          {
+            ...request,
+            ...(invocation.promptRequest ? { promptRequest: invocation.promptRequest } : {}),
+            ...(invocation.commandSummary ? { commandSummary: invocation.commandSummary } : {}),
+          },
         )
         : () => ({ kind: "reject" as const }),
       // The level's permission mode is in place before the first turn, so a
@@ -548,8 +549,8 @@ async function dispatch(req: CopilotSdkWorkerRequest): Promise<unknown> {
     if (waiter) {
       const result = req.type === "respond_user_input" ? req.payload.response : req.payload.result;
       waiters.delete(req.payload.waiterId);
-      const byPerson = "byPerson" in req.payload && req.payload.byPerson === true && COPILOT_PERSON_ATTRIBUTED_WAITERS.has(waiter.type);
-      waiter.resolve(byPerson ? (await loadCopilotSdk()).createAttributedResult(result as never, PERSON_DECISION) : result);
+      const label = copilotDecisionLabel(waiter.type, result, req.payload);
+      waiter.resolve(label ? (await loadCopilotSdk()).createAttributedResult(result as never, label) : result);
     }
     return {};
   }

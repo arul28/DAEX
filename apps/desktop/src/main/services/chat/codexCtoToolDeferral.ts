@@ -70,6 +70,8 @@ export const buildCodexDynamicToolSpecs = (
  *   tool from `response.create.tools` — making deferred CTO extension packs
  *   completely unreachable while also sending `daex-apps` eagerly (risking
  *   OpenAI's 128-tool cap).
+ * - Since 0.179 (openai/codex#68087) Codex keeps `tool_search` for these models
+ *   on the default ChatGPT route; custom routes still lose it.
  *
  * When this returns `false`, DAEX must send a compact non-deferred tool set
  * (`filterCtoCompactAdvertisedTools` with `deferLoading: false`) instead of

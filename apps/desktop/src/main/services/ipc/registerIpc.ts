@@ -254,7 +254,8 @@ import {
   brainActionFailureFrame,
   createMachineRegisterRefusalObserver,
 } from "../analytics/reliabilityTelemetry";
-import { projectSecretScopesForRoot, type createProjectSecretService } from "../secrets/projectSecretService";
+import type { createProjectSecretService } from "../secrets/projectSecretService";
+import { listPasswordProjects } from "../secrets/passwordProjects";
 import { purgeAccountApiKeys } from "../ai/apiKeyStore";
 import { parseProjectSecretEnv, PROJECT_SECRET_ENV_MAX_BYTES } from "../secrets/projectSecretEnv";
 import { PASSWORDS_PERSON_CHECK_DECLINED, type PasswordEnvFile, type PasswordsProject } from "../../../shared/types/passwords";
@@ -775,6 +776,8 @@ import type {
   AgentCliLoginStatus,
   AgentCliLoginSubmitCodeArgs,
   AiApiKeyVerificationResult,
+  AiProviderModelListArgs,
+  AiProviderModelListResult,
   AiProviderSignInCheck,
   AiVerifyProviderSignInArgs,
   AiConfig,
@@ -1049,6 +1052,9 @@ import { createAccountVaultBridge } from "../account/accountVaultBridge";
 import { cloudAccountChanged, registerCloudIpc } from "../adeCloud/registerCloudIpc";
 import { cloudMachineAsleep } from "../adeCloud/cloudWakeHook";
 import { registerAdeCloudReadIpc } from "../adeCloud/adeCloudReadIpc";
+import { createAccountProjectConnections } from "../integrations/accountProjectConnections";
+import { createAccountProjectSettings } from "../account/accountProjectSettings";
+import type { AccountProjectConnectionAnswer, AccountProjectConnectionCall } from "../../../shared/adeCloud/projectConnections";
 import { registerCloudLaneLifeIpc } from "../adeCloud/registerCloudLaneLifeIpc";
 import { registerMachineConnectIpc } from "../machines/registerMachineConnectIpc";
 import type { MachineWakeResult } from "../machines/machineConnector";
@@ -1057,7 +1063,7 @@ import { registerCloudPhoneViewIpc } from "../adeCloud/registerCloudPhoneViewIpc
 import { getMachineMainLogger } from "../logging/machineLogger";
 import { startStartupLoopStallWatch, takeStartupLoopStalls } from "../logging/startupLoopStalls";
 import { registerCloudSavedChatsIpc } from "../cloudChats/registerCloudSavedChatsIpc";
-import { createMcpRegistryService } from "../mcp/mcpRegistryService";
+import { createMcpRegistryService, mcpSettingsDecision } from "../mcp/mcpRegistryService";
 import { createComposioAccountClient } from "../../../shared/composioAccountClient";
 import { clearComposioActiveCache, writeComposioActiveCache } from "../composio/composioAppsCache";
 import { createMacAppsService } from "../macApps/macAppsService";
@@ -1104,11 +1110,11 @@ import { accountProjectStatePath, createAccountProjectMetadata } from "../projec
 import { resolveMobileProjectIconDataUrl } from "../projects/projectIconThumbnail";
 import { createDesktopProjectRecords } from "../projects/desktopProjectRecords";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
-import { repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { liveAccountProjectsOnThisComputer, repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { pruneOrphanedPresetConfigHomesFromMachine } from "../chat/harnessPresetConfigHomes";
 import { readHarnessPresetsFromMachine } from "../chat/harnessPresetSettings";
-import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
+import { captureAutomationTestAnalytics, captureFeatureUsedAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
 import type {
   AccountSettingRow,
   AccountSettingsPullState,
@@ -1120,6 +1126,7 @@ import {
   FAST_MODE_SETTING_SCOPE,
 } from "../../../shared/fastModePolicy";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import type { AccountProjectPublishAnswer } from "../../../shared/accountProjectPublish";
 import { coerceAccountProjectListResult, type AccountProjectMetadata, type AccountProjectChangeResult, type AccountProjectListResult } from "../../../shared/accountProject";
 import { PROVIDER_LOGINS_CLOUD_SETTING } from "../../../shared/providerLoginsCloudSetting";
 import type { createPrService } from "../prs/prService";
@@ -5226,6 +5233,7 @@ export function registerIpc({
   let localProjectRegistryForAuthorization: ProjectRegistry | null = null;
   const runtimeBridge = registerRuntimeBridge({
     productAnalyticsService,
+    endOwnLinearSignIn: () => accountProjectConnections.endLinearSignIn(),
     // Pass the shell's version so remote runtime binary selection/verification
     // matches bundled standalone runtime binaries; bootstrapRemoteRuntime derives
     // desktopAppVersion = effectiveAppVersion(appVersion) for RPC handshake & pairing.
@@ -6615,6 +6623,15 @@ export function registerIpc({
   );
 
   handle(
+    IPC.aiLoadProviderModels,
+    async (_event, arg: AiProviderModelListArgs): Promise<AiProviderModelListResult> => {
+      const ctx = getCtx();
+      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
+      return await ctx.aiIntegrationService.loadProviderModels(arg);
+    },
+  );
+
+  handle(
     IPC.aiVerifyProviderSignIn,
     async (_event, arg: AiVerifyProviderSignInArgs): Promise<AiProviderSignInCheck> => {
       const ctx = getCtx();
@@ -6718,6 +6735,7 @@ export function registerIpc({
       _event,
       arg: { providerId: string; methodIndex: number; inputs?: Record<string, string> },
     ): Promise<OpenCodeOAuthStartResult> => {
+      await runtimeBridge.makeRoomForSignIn({ domain: "ai", action: "opencodeOAuthStart", args: arg });
       return await startOpenCodeOAuth(buildOpenCodeAuthDeps(), arg);
     },
   );
@@ -6926,23 +6944,13 @@ export function registerIpc({
     return { lastFetchedAt: getModelsDevLastFetchedAt() };
   });
 
-  // Passwords & Secrets: the projects on this computer a secret can be for,
-  // each by the key its secrets are saved under (its repository, so every
-  // clone on every computer shares them), with the earlier addresses of that
-  // repository its secrets are also read from.
   handle(IPC.passwordsProjects, async (): Promise<PasswordsProject[]> => {
-    const out = new Map<string, PasswordsProject>();
     const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
+    // A project the brain refused as too slow to open is left out: reading
+    // its git config here could freeze this process's main thread.
+    const roots = localRecentRoots().filter((root) => !refusalPool?.isKnownRefused(root));
     const accountUserId = signedInAccountUserId();
-    for (const root of localRecentRoots()) {
-      // A project the brain refused as too slow to open is left out: reading
-      // its git config here could freeze this process's main thread.
-      if (refusalPool?.isKnownRefused(root)) continue;
-      const { write: scope, read } = projectSecretScopesForRoot(root, accountUserId);
-      const aliases = read.filter((key) => key !== scope);
-      if (!out.has(scope)) out.set(scope, { scope, name: path.basename(root), rootPath: root, ...(aliases.length ? { aliases } : {}) });
-    }
-    return [...out.values()];
+    return listPasswordProjects(roots, liveAccountProjectsOnThisComputer(accountUserId) ?? [], accountUserId);
   });
 
   // A card's key button on a Mac: the native menu where macOS offers AutoFill → Passwords.
@@ -8304,6 +8312,15 @@ export function registerIpc({
       if (!accountId) {
         return { ok: false, status: "failure", message: "Pick an account to reset." };
       }
+      // The service checks the kind; anything unknown or malformed is refused.
+      const args = { accountId, ...(arg?.kind !== undefined && arg?.kind !== null ? { kind: arg.kind } : {}) };
+      // The brain, as for the snapshot that showed the credit. No second try
+      // here when it fails: it can have spent the credit before the error.
+      const rootPath = localRuntimeConnectionPool ? bootedUsageScopeRoot(getResourceUsageContexts?.() ?? []) : null;
+      if (localRuntimeConnectionPool && rootPath) {
+        const response = await localRuntimeConnectionPool.callActionForRoot(rootPath, { domain: "usage", action: "consumeResetCredit", args });
+        return response.result as UsageResetCreditResult;
+      }
       const service = getCtx().usageTrackingService;
       if (!service) {
         return {
@@ -8311,11 +8328,7 @@ export function registerIpc({
           message: "Reset credits are not available on this host yet.",
         };
       }
-      // The service checks the kind; anything unknown or malformed is refused.
-      return service.consumeResetCredit({
-        accountId,
-        ...(arg?.kind !== undefined && arg?.kind !== null ? { kind: arg.kind } : {}),
-      });
+      return service.consumeResetCredit(args);
     }
   );
 
@@ -9183,7 +9196,13 @@ export function registerIpc({
     if (typeof record.toIndex !== "number" || !Number.isInteger(record.toIndex) || record.toIndex < 0) {
       throw new Error("Agent chat move steer toIndex must be a non-negative integer");
     }
-    return { sessionId: record.sessionId.trim(), steerId: record.steerId.trim(), toIndex: record.toIndex };
+    const inPlaceOfSteerId = typeof record.inPlaceOfSteerId === "string" ? record.inPlaceOfSteerId.trim() : "";
+    return {
+      sessionId: record.sessionId.trim(),
+      steerId: record.steerId.trim(),
+      toIndex: record.toIndex,
+      ...(inPlaceOfSteerId ? { inPlaceOfSteerId } : {}),
+    };
   };
 
   const parseAgentChatDispatchSteerArgs = (
@@ -13851,8 +13870,14 @@ export function registerIpc({
         args.scope,
         args.key,
         args.value,
-        { expectedAccountUserId: args.expectedAccountUserId },
+        { expectedAccountUserId: args.expectedAccountUserId, expectedValue: args.expectedValue },
       );
+      if (result.ok && args.key.startsWith("mcp.")) {
+        const action = mcpSettingsDecision(args.key, args.expectedValue, args.value);
+        if (action) captureFeatureUsedAnalytics({
+          analytics: productAnalyticsService, surface: "desktop", feature: "mcp_servers", action, outcome: "completed",
+        });
+      }
       // The chat service reads the same cache file on its next action; this is
       // the immediate pass so a live chat does not send one more Fast turn.
       if (result.ok && args.scope === FAST_MODE_SETTING_SCOPE && args.key === FAST_MODE_SETTING_KEY) {
@@ -13870,7 +13895,9 @@ export function registerIpc({
       _event,
       args: { scope: string; key: string } & AccountSettingsWriteOptions,
     ): Promise<AccountSettingsResult<null>> =>
-      await accountSettingsSyncService.remove(args.scope, args.key, { expectedAccountUserId: args.expectedAccountUserId }),
+      await accountSettingsSyncService.remove(args.scope, args.key, {
+        expectedAccountUserId: args.expectedAccountUserId, expectedValue: args.expectedValue,
+      }),
   );
 
   handle(
@@ -13970,6 +13997,27 @@ export function registerIpc({
   const cloudSavedChats = registerCloudSavedChatsIpc({ logger: getCtx().logger });
   // ADE with no computer: a tab bound to ADE Cloud, its account reads, and the chat message queue.
   registerAdeCloudReadIpc({ logger: getCtx().logger, bindRemoteProject });
+  const accountProjectConnections = createAccountProjectConnections({
+    vault: createAccountVaultBridge({ ...vaultBridgeOptions, machineFallback: true }),
+    accountUserId: signedInAccountUserId,
+    accountAccessToken: async () => (accountBridge.status().signedIn ? await accountBridge.getAccessToken().catch(() => null) : null),
+    settings: accountSettingsSyncService,
+    github: () => getCtx().githubService,
+    freeLinearCallbackPort: () => runtimeBridge.cancelLinearSignIn(),
+    logger: getMachineMainLogger(),
+  });
+  const accountProjectSettings = createAccountProjectSettings({
+    settings: accountSettingsSyncService,
+    accountUserId: signedInAccountUserId,
+    logger: getMachineMainLogger(),
+  });
+  handle(
+    IPC.adeCloudProjectConnection,
+    async (_event, call: AccountProjectConnectionCall): Promise<AccountProjectConnectionAnswer> => {
+      const answer = await accountProjectConnections.answer(call);
+      return answer.handled ? answer : await accountProjectSettings.answer(call);
+    },
+  );
 
   /**
    * One account-wide action on this computer's own brain, through a machine
@@ -14334,8 +14382,8 @@ export function registerIpc({
   });
   handle(
     IPC.mcpRegistryContext,
-    (_event, args?: { projectRoot?: string | null }): McpRegistryContext =>
-      mcpRegistryService.context(args?.projectRoot ?? null),
+    (_event, args?: { projectRoot?: string | null; remoteOrigin?: string | null }): McpRegistryContext =>
+      mcpRegistryService.context(args?.projectRoot ?? null, args?.remoteOrigin ?? null),
   );
   handle(
     IPC.mcpRegistryCheck,
@@ -14362,13 +14410,13 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySyncWhere,
-    async (_event, args: { server: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null),
+    async (_event, args: { server: string; connectionId?: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null, args?.connectionId),
   );
   handle(
     IPC.mcpRegistryPruneSecrets,
-    async (_event, args: { server: string; keep?: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.pruneSecrets(String(args?.server ?? ""), args?.keep ?? null),
+    async (_event, args: { server: string; connectionId?: string; keep?: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.pruneSecrets(String(args?.server ?? ""), args?.keep ?? null, args?.connectionId),
   );
   handle(
     IPC.mcpRegistryScan,
@@ -14379,12 +14427,12 @@ export function registerIpc({
     IPC.mcpRegistryImport,
     async (
       _event,
-      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null },
+      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string },
     ): Promise<McpRegistryImportResult> =>
       await mcpRegistryService.importServer(
         String(args?.name ?? ""),
         args?.projectRoot ?? null,
-        { where: args?.where, projects: args?.projects },
+        { where: args?.where, projects: args?.projects, expected: args?.expected, provider: args?.provider },
       ),
   );
   // The sign-in opens a browser and listens for its redirect on this
@@ -14408,8 +14456,8 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySignOut,
-    async (_event, args: { server?: string }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.signOut(String(args?.server ?? "")),
+    async (_event, args: { server?: string; connectionId?: string }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.signOut(String(args?.server ?? ""), args?.connectionId),
   );
 
   // All 7 "This Mac" native apps (Messages delegated to MessagesIntegrationService + Contacts, Notes, Reminders, Calendar, Mail, Location).
@@ -14817,6 +14865,8 @@ export function registerIpc({
     accountBridge.addAccountProject(typeof arg?.origin === "string" ? arg.origin.trim().slice(0, 2048) : ""));
   handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown } = {}): Promise<AccountProjectChangeResult> =>
     accountBridge.removeAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : ""));
+  handle(IPC.projectAccountPublish, async (_event, arg: { projectId?: unknown; input?: unknown } = {}): Promise<AccountProjectPublishAnswer> =>
+    accountBridge.publishAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : "", arg?.input));
 
   // Lane sharing, the guest's side: account calls from this computer to the
   // account directory, with this computer's own token (it stays in main). No
@@ -15897,6 +15947,12 @@ export function registerIpc({
         connection: await buildLinearConnectionStatus(ctx, tokenStored),
       };
     }
+  );
+
+  handle(
+    IPC.ctoCancelLinearOAuth,
+    (_event, arg: CtoGetLinearOAuthSessionArgs): Promise<CtoGetLinearOAuthSessionResult> =>
+      withLinearOAuthBridge(getCtx(), (service) => service.cancelSession(arg.sessionId)),
   );
 
   // -- W-UX: Onboarding & Identity --

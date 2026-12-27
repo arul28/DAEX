@@ -103,11 +103,11 @@ Pins: `apps/ade-cli/scripts/pins/<tool>.json`.
 
 | Provider | Pin | Older version checked | Verified scope | Date |
 |---|---|---|---|---|
-| grok | 1.0.92 | 1.0.46 | Handshake, live turns (image, write, delete), permissions (write and execute), Claude-settings kill switch, close | 2026-11-28 |
-| qwen | 0.29.1 | 0.28.7 | 0.29.1: handshake identical to 0.28.7 apart from the version (fixture re-captured), the same unauthenticated `session/new` error, no `session/close`, and the ACP extensions DAEX uses (`craft/drainMidTurnQueue`, rewind snapshots/rewind, goal/get, task status/cancel) present with byte-identical parsers; release notes for 0.29.0 and 0.29.1 list no breaking change. 0.28.7 (2026-11-28): config options, resume/load of a 0.25.0 session, cancel, close, fork, stdio MCP injection; no live turn | 2026-11-29 |
-| kimi | 2.8.1 | 2.3.1 | Handshake, config options, fork/close/resume/load across 2.3.1↔2.8.1 homes, stdio MCP injection (API-key provider on a dead loopback endpoint); no login, no live turn | 2026-11-28 |
-| devin | 3000.15.14 | 3000.11.3 | Handshake, methods without a prompt, set mode, unauthenticated prompt (auth error), signed-in session new/close/delete, each of the five chat modes set and read back, one Ask turn refusing an edit, terminal modes (`--permission-mode` footers, Normal asking before a write, `/ask`, `/plan`); no other signed-in chat turn | 2026-11-28 |
-| antigravity | 1.5.32 | 1.5.19 | 1.5.32: handshake identical to 1.5.30 apart from the version (fixture re-captured), signed-in edit, command, subagent, steer and `/usage`, resume/load of an empty session, the terminal's trust dialog. 1.5.19: handshake, signed-in turns (edit and command permissions, a subagent, a background and a daemon command, a large read, a stdio MCP tool, cancel, an API error), usage, terminal modes ([antigravity-provider.md](antigravity-provider.md)) | 2026-12-16 |
+| grok | 1.0.116 | 1.0.92 | 1.0.116 (Linux x64, signed in): handshake identical to 1.0.92 apart from the version, the per-run ids and the default model, `session/new`, an Ask turn that asked before `rm`, a model picked for a terminal or a chat leaving the saved default alone. 1.0.92 (2026-11-28): handshake, live turns (image, write, delete), permissions (write and execute), Claude-settings kill switch, close | 2026-12-26 |
+| qwen | 0.32.0 | 0.29.10 | 0.32.0 (linux-x64, no login): handshake as 0.29.10 plus session close, delete and fork and `_meta.automaticMemory` (fixture re-captured), the same unauthenticated `session/new` error, no npm registry request with DAEX's system-defaults file (a run without it made one), the `tools.executionSandbox` and `security.auth.enforcedType` refusals (the off-Linux one with a faked platform). With a stub model server: `session/new` with a stdio MCP server, mode change, turns with a shell command, resume and load of a 0.29.10 session, and a terminal launch; no turn on a real model. 0.28.7 (2026-11-28): config options, resume/load of a 0.25.0 session, cancel, close, fork, stdio MCP injection; no live turn | 2026-12-26 |
+| kimi | 2.10.0 | 2.8.1 | 2.10.0 (Linux x64, no login, stub model server): failed, cancelled, bad-key and normal turns, `--prompt=<text>`, the trust dialog; fixture captured from it. 2.8.1 (2026-11-28): handshake, config options, fork/close/resume/load across 2.3.1↔2.8.1 homes, stdio MCP injection (API-key provider on a dead loopback endpoint); no login, no live turn | 2026-12-26 |
+| devin | 3000.18.13 | 3000.15.14 | 3000.18.13 (Linux x64, signed in): `--version` and both help pages, handshake, live Bypass turns with the `computer` tool (ask, allow, deny, subagents), a terminal, `devin -p`. 3000.15.14 (2026-11-28): handshake, methods without a prompt, set mode, unauthenticated prompt (auth error), signed-in session new/close/delete, each of the five chat modes set and read back, one Ask turn refusing an edit, terminal modes (`--permission-mode` footers, Normal asking before a write, `/ask`, `/plan`); no other signed-in chat turn | 2026-12-26 |
+| antigravity | 1.6.4 | 1.5.32 | 1.6.4 (Linux x64, signed in): handshake identical to 1.5.32 apart from the version (fixture updated), `session/new`, the model list, an Ask turn that asked before a command, the update switch, the terminal's mode line without Auto; no terminal turn. 1.5.32 (2026-12-16): signed-in edit, command, subagent, steer and `/usage`, resume/load of an empty session, the terminal's trust dialog. 1.5.19: handshake, signed-in turns (edit and command permissions, a subagent, a background and a daemon command, a large read, a stdio MCP tool, cancel, an API error), usage, terminal modes ([antigravity-provider.md](antigravity-provider.md)) | 2026-12-26 |
 
 ## Architecture
 
@@ -122,9 +122,9 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   (`<root>/node/bin/node <root>/lib/cli-entry.js --acp`; the script rides
   `binaryArgs`). Never a `.cmd` shim or Electron-as-Node.
 - Caps: loadSession, list/resume, image **and audio**, MCP http/sse, slash via
-  `available_commands_update` (0.22.3 through 0.28.7 agree). **No
-  `session/close`** (`-32601`): DAEX ends the process (one process per
-  session), first sending Qwen's extension close
+  `available_commands_update` (0.22.3 through 0.32.0 agree). `session/close`
+  exists since 0.30.8 (`-32601` before) and is not used: DAEX ends the process
+  (one process per session), first sending Qwen's extension close
   `qwen/control/session/close { sessionId }` (0.29.1 `closeStoredSession`:
   flushes the session's recording, answers `{ sessionId, closed }`; 5 s bound,
   `closeBeforeKill`). `session/cancel` as a request is `-32601` on 0.22.3,
@@ -132,11 +132,15 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   (`cancelPendingPrompt`) aborts the pending prompt, which answers
   `cancelled`, so DAEX's interrupt-and-resend (cancel, then the message as the
   next turn) works as on Kimi.
-- Startup refusal: with `tools.executionSandbox` in Qwen's settings, 0.29.1
-  refuses `--acp`, `--mcp-config` and `-i` at startup and prints one line
-  ("tools.executionSandbox does not yet support …"). DAEX shows the fix
-  instead (`qwenExecutionSandboxRefusal`): in the chat card, the provider's
-  Settings status, and the terminal as Qwen exits.
+- Sandbox refusal: with `tools.executionSandbox` in Qwen's settings, 0.32.0
+  refuses `--mcp-config` and `-i` at startup with one line
+  ("tools.executionSandbox does not yet support …"; 0.29.x refuses `--acp` too),
+  `session/new` with MCP servers ("… does not support MCP servers in ACP
+  sessions.", `-32602`), and every start off Linux ("… requires Linux with …").
+  DAEX shows the fix instead (`qwenExecutionSandboxRefusal`): in the chat card,
+  the provider's Settings status, and the terminal as Qwen exits. The Settings
+  check opens a session without MCP servers, so on Linux it can still say ready
+  until a chat fails.
 - 0.28.7 (checked 2026-11-28 against 0.25.0 in scratch homes): `initialize` is
   the same apart from the version; it resumes and loads a 0.25.0 session in the
   same home (mode kept), and `settings.json` stays `"$version": 4`.
@@ -164,6 +168,25 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   (default marked in `_meta.qwenCode/reasoning.defaultEffort`); `default` is
   still accepted to clear. ACP model ids carry an auth-type suffix
   (`gpt-5.5(openai)`) that DAEX strips to match.
+- Plan mode (`ownPlanMode`, checked on 0.32.0): since 0.30.5 Qwen enters `plan`
+  by itself when the scope is unclear (tool `enter_plan_mode`, then
+  `current_mode_update`; in `yolo` only when the person asked). DAEX keeps the
+  person's own mode in the session and sets `acpAgentPlans` beside it, so every
+  client shows Plan and "Planning" until Qwen leaves. A client that sends that
+  "plan" back with another change does not change the person's mode; a mode the
+  person picks ends the planning. A runtime that reopens sets the person's mode
+  and then `plan`. `session/set_config_option` answers with the options and sends
+  no `current_mode_update`, so DAEX records the mode it set.
+- Leaving Plan: `exit_plan_mode` asks through `session/request_permission` with
+  the Markdown in `rawInput.plan`. DAEX shows the shared plan card, also in Full
+  access. The bridge drops options that switch the mode, but keeps them here
+  (`asksToLeavePlan`): Qwen's label is "Yes, restore previous mode (yolo)".
+  Implement answers `restore_previous` (the mode before Plan), or
+  `proceed_always` when the person put the chat in Plan: Qwen's own "previous"
+  there is its broader `auto`, and the chat then shows Edit, the lowest mode
+  above Plan that a Qwen chat offers. Keep planning answers `cancel`: Qwen ends
+  the turn and stays in Plan, so words typed on the card are queued as the next
+  message.
 - Usage: `usage_update { used, size }` is the context meter. Token totals come
   from Qwen's ledger `<runtime dir>/usage/token-usage-YYYY-MM.jsonl`: DAEX reads
   rows appended during the turn (size mark at start, bounded tail, both month
@@ -231,16 +254,18 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   mode list still calls `auto` "safe operations"; the engine's policy chain
   (`permissionPolicyService.ts`) is what DAEX reads. The terminal uses the
   same mapping (`permissionModeToKimiFlags`).
-- Failed turns: Kimi answers a rate limit, network or provider error with
-  `end_turn` and no error (`turnEndReasonToStopReason`). DAEX reads the
+- Failed turns: 2.10.0 rejects `session/prompt` with `-32603` and the reason in
+  `data.code` (`kimiPromptErrorFailure`; captured 2026-12-26 with a stub model
+  server, no login). `provider.rate_limit` is a usage limit, any other code
+  fails the turn with Kimi's reason. A sign-in error (`-32000`) and a prompt it
+  did not start (`-32600`: busy, held or changed session) stay errors. 2.8.1
+  answered a failed turn with `end_turn` and no error, so DAEX also reads the
   turn's `turn.ended` line from
-  `<KIMI_CODE_HOME>/sessions/<ws>/<id>/agents/main/wire.jsonl` once the prompt
-  answers (`watchKimiTurnOutcome`):
-  `provider.rate_limit` is a usage limit, any other failure fails the turn
-  with Kimi's reason.
+  `<KIMI_CODE_HOME>/sessions/<ws>/<id>/agents/main/wire.jsonl` after an
+  `end_turn` (`watchKimiTurnOutcome`).
 - Caps (the same on 0.39.1, 2.1.1, 2.3.1 and 2.8.1): loadSession, list, resume,
   `session/close`, delete, fork, additionalDirectories; images, no audio; MCP
-  http/sse. `fixtures/kimi.initialize.json` is from 2.8.1. With an API-key
+  http/sse. `fixtures/kimi.initialize.json` is from 2.10.0. With an API-key
   provider in a scratch home, `session/new`, the config options, fork, close,
   resume and load answer the same on 2.3.1 and 2.8.1, and each opens the
   other's sessions.
@@ -280,8 +305,8 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   `sessions/wd_<slug>_<hash12>/<id>/`; an aliased bucket is listed in Kimi's
   workspace registry, `projects.json` since 2.8 (migrated once from
   `workspaces.json`, which is left in place), and DAEX reads both.
-- Title tasks use `--prompt` with a temporary `--agent-file` whose `tools` list
-  is empty.
+- Title tasks use `--prompt=<text>` (one argument) with a temporary
+  `--agent-file` whose `tools` list is empty.
 - Windows needs Git for Windows (Git Bash is its shell): preflight and a clear
   error.
 
@@ -405,7 +430,8 @@ Checks:
 
 ## Devin (`devin acp`, preview)
 
-- Spawn: `devin acp --process-model in-process [--model <name>]` (`--model` is
+- Spawn: `devin --config <DAEX's copy> acp --process-model in-process
+  [--model <name>]` (`--config` goes before `acp`; `--model` is
   the server-wide default; the session `model` option overrides). `devin acp
   --cloud` is the separate `devinCloud.ts` dialect (options `repos`,
   `devin_version`, `platform`; load-only rejoin; unverified here).
@@ -416,6 +442,32 @@ Checks:
   closing a chat would not end its session. Chats, terminals (`cliLaunch.ts`,
   launch and resume) and `devin -p` tasks (`pinnedCliTaskRunners.ts`) all pass
   it. A signed-in account checked on 2026-11-28 defaulted to in-process.
+- **Control of the computer always asks.** Since 3000.18 Devin has a
+  `computer` tool that sees the person's screen and uses their mouse and
+  keyboard, and in Bypass it runs with no question. The ask rule `Computer(*)`
+  in the user layer of Devin's config stops that in every mode. `--config`
+  replaces the person's `config.json`, so `ai/devinAskFirstConfig.ts` writes a
+  private copy of it plus the rule
+  (`<machine ADE home>/devin-config/<hash>/config.json`, 0600) before each
+  launch, reads it back, and starts no Devin when that fails: with a missing or
+  broken file Devin would run the tool unasked. The person's file is only read;
+  a `deny` of theirs is kept, an `allow` for this tool is left out of the copy,
+  and settings that Devin saves into the copy (theme, setup done) stay.
+  - Chats: the request (`_meta["cognition.ai/computerUsePermission"]`) names
+    neither the tool nor what it does, so the session adds that from the
+    `tool_call` before it (`permissionCall`, `devinComputerUse.ts`). No
+    automatic allow answers it: not Full access, not a host policy, not the
+    reads of plan mode. Devin offers only a one-time allow; DAEX remembers
+    "Allow for this chat" for this tool (`acpSessionGrantFor`), until the chat
+    ends, the person restarts its agent, or DAEX restarts.
+  - Terminals (`withDevinAskFirst` in `cliLaunchArgs.ts`): Devin shows its own
+    question. A command with its own `--config` is refused, because Devin takes
+    only one. `devin auth`, `mcp`, `setup` and the like run without the copy, so
+    they save into the person's own files.
+  - `devin -p` tasks have no such tool (`disabled_tools: ["computer"]`).
+  - Not covered: a `PermissionRequest` hook of the person's own that approves
+    everything answers before Devin asks. Devin Cloud (`acp --cloud`) works on
+    its own computer.
 - Verified on 3000.15.14 (Windows x64, 2026-11-28; first on 3000.11.3, macOS
   arm64): `initialize` `agentInfo` is `affogato` 3000.15.14 (3000.11.3 said
   `0.0.0-dev`); `fixtures/devin.initialize.json` is that handshake. Beyond one
@@ -515,11 +567,11 @@ Checks:
 - A refused Plan or Ask fails the chat closed rather than running in
   `accept-edits`. Devin's Plan and Ask share one ladder level, so a switch
   between them still reopens the session with the new mode.
-- Downloads: `static.devin.ai` serves only the current release; older versions'
-  `manifest.json` and archives answer 403. A pin works only while it is the
-  newest build, which is why the pin has a fall-forward
+- Downloads: `static.devin.ai` still serves some older stable builds; the
+  `manifest.json` and archive of others answer 403. How long a build stays is
+  not known, which is why the pin has a fall-forward
   ([agent-tools-cache.md](../onboarding-and-settings/agent-tools-cache.md#devin-fall-forward-deleted-pin)),
-  and `tools:pin -- devin <v>` works only for the current `<v>`.
+  and `tools:pin -- devin <v>` works only for a `<v>` still served.
 - Auth: `devin auth login --force-manual-token-flow` in-app (link, then pasted
   code). Unauthenticated prompts answer "Please log in to use Devin…", which
   `isAcpAuthError` reads as auth. Config in `~/.config/devin`
@@ -643,8 +695,8 @@ the user's install.
   (`QWEN_CODE_SYSTEM_DEFAULTS_PATH`, `qwenSkillDefaults.ts`) with
   `general.enableAutoUpdate: false`; kimi `KIMI_CODE_NO_AUTO_UPDATE=1`; grok
   `GROK_DISABLE_AUTOUPDATER=1` + `--no-auto-update`; devin none; antigravity
-  `AGY_CLI_DISABLE_AUTO_UPDATE=true` (chats and terminals; only `true` works,
-  `1` is ignored; verified on 1.5.6 and 1.5.19).
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` (chats and terminals; before 1.6.2 any
+  value but `true` is ignored, so DAEX keeps `true` for the previous pin).
 - **Logins** stay in the default homes, shared with the user's CLI. Login
   terminals run the pinned binary (`acpProviderMetadata.ts`).
 - **Bumping:** `npm run tools:pin -- <tool>`, then a live check (handshake,

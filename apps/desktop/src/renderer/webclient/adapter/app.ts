@@ -18,6 +18,7 @@ import {
 import type { AdapterInfra, AdeNamespace } from "./types";
 import { requestDataUrl } from "./infra/fileBlob";
 import { onWebAppNavigation } from "./appNavigation";
+import { openLinearSignInPage } from "./linearSignIn";
 
 const WELCOME_VIDEO_ID = "ade-welcome";
 const WELCOME_VIDEO_VERSION = 1;
@@ -165,6 +166,8 @@ export function createAppNamespace(infra: AdapterInfra): AdeNamespace<"app"> {
       return { closed: false };
     },
     async openExternal(url: string) {
+      // Linear's sign-in page has its own tab already, opened in the click.
+      if (openLinearSignInPage(url)) return;
       if (typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
     },
     async revealPath() {

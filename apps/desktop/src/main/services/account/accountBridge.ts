@@ -35,6 +35,7 @@ import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/pro
 import { isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
 import { carryExpected, expectedErrorKind, markExpected, type ExpectedErrorKind } from "../../../shared/expectedError";
 import { createFileLogger, type Logger } from "../logging/logger";
+import { createAccountProjectPublish } from "./accountProjectPublish";
 import { logMachineEvent } from "../logging/machineLogger";
 import os from "node:os";
 import path from "node:path";
@@ -77,6 +78,7 @@ import {
   coerceAccountProjectView,
   type AccountProjectChangeResult,
 } from "../../../shared/accountProject";
+import type { AccountProjectPublishAnswer } from "../../../shared/accountProjectPublish";
 import type { LaneShareGuestBridge } from "../../../shared/types/laneShare";
 import { ACCOUNT_DELETE_PATH } from "../../../../../account-directory/src/clientMinimumContract";
 import {
@@ -523,6 +525,8 @@ export type AccountBridge = {
   projectRequest(path: string, body: object): Promise<unknown>;
   addAccountProject(origin: string): Promise<AccountProjectChangeResult>;
   removeAccountProject(projectId: string): Promise<AccountProjectChangeResult>;
+  /** Publishes a DAEX-hosted project to GitHub through the account server, with no computer (`accountProjectPublish.ts`). */
+  publishAccountProject(projectId: string, input: unknown): Promise<AccountProjectPublishAnswer>;
   directoryBaseUrl(): string | null;
   getAccessToken(): Promise<string | null>;
 };
@@ -698,6 +702,14 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
     if (!project) return { ok: false, code: "bad_answer", message: `Your account sent an answer ${BRAND.NAME} can't read.` };
     return { ok: true, project, created: body.created === true, revived: body.revived === true };
   };
+  const publishAccountProject = createAccountProjectPublish({
+    getUserId: () => {
+      const status = service().getStatus();
+      return status.signedIn ? status.userId : null;
+    },
+    getAccessToken: laneShareDirectoryAccess.getAccessToken,
+    getBaseUrl: () => resolveLaneShareDirectoryBase(laneShareDirectoryAccess),
+  });
   const directoryService = () => new AccountMachineDirectoryService(service(), {
     directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     deviceName: () => `${BRAND.NAME} Desktop on ${os.hostname()}`,
@@ -991,6 +1003,12 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
         return { ok: false, code: "not_found", message: "That project is not on your account." };
       }
       return await changeAccountProject({ method: "POST", path: accountProjectRemovePath(projectId) });
+    },
+
+    publishAccountProject: async (projectId, input) => {
+      const answer = await publishAccountProject(projectId, input);
+      if (!answer.ok) options.logger?.warn("account.project_publish_refused", { code: answer.code });
+      return answer;
     },
 
     listMachines: async (): Promise<AdeAccountMachinesResult> => {

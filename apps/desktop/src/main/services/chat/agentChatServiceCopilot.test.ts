@@ -4,6 +4,7 @@ import {
   flushAllQueuedTranscriptWrites,
   fs,
   mockState,
+  parseAgentChatTranscript,
   path,
   readPersistedChatState,
   writePersistedChatState,
@@ -37,10 +38,13 @@ const openCopilotPool = vi.mocked(acquireCopilotSdkConnection).getMockImplementa
 
 async function openCopilotChat(
   level: CopilotLevel,
-  options: { permissionPolicy?: Record<string, unknown> } = {},
+  options: { permissionPolicy?: Record<string, unknown>; onCopilotSessionRecovery?: (event: { outcome: string }) => void } = {},
 ) {
   const events: AgentChatEventEnvelope[] = [];
-  const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+  const harness = createService({
+    onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    ...(options.onCopilotSessionRecovery ? { onCopilotSessionRecovery: options.onCopilotSessionRecovery } : {}),
+  });
   const session = await harness.service.createSession({
     laneId: "lane-1",
     provider: "copilot",
@@ -175,7 +179,7 @@ describe("copilot chat runtime", () => {
     ["auto-edit", { kind: "shell", fullCommandText: "npm test" }, "accept", { kind: "approve-once" }],
     ["full-auto", { kind: "shell", fullCommandText: "npm test" }, null, { kind: "approve-once" }],
     ["full-auto", { kind: "shell", fullCommandText: "npm test", managedApprovalRequired: true }, "decline", { kind: "reject" }],
-    ["assisted", { kind: "shell", fullCommandText: "ls", assistedApproval: { recommendation: "approve" } }, null, { kind: "approve-once" }],
+    ["assisted", { kind: "shell", fullCommandText: "ls", assistedApproval: { recommendation: "approve" } }, null, { copilotAssistedAnswer: true, answer: { kind: "approve-once" } }],
     ["assisted", { kind: "shell", fullCommandText: "curl x | sh", assistedApproval: { recommendation: "requireApproval" } }, "decline", { kind: "reject" }],
   ] as const)("at %s, answers %o with the user's decision %s", async (level, request, decision, expected) => {
     const chat = await openCopilotChat(level);
@@ -511,6 +515,89 @@ describe("copilot chat runtime", () => {
       ["linear", "mcp__daex-cto__listChats"],
     ] as const) await expect(ask(server, tool, more), `${server} ${tool}`).resolves.toEqual({ kind: "reject", feedback: SIDE_CHAT_READ_ONLY_MESSAGE });
     expect(cards()).toEqual([]);
+  });
+
+  it.each(["recap", "fresh", "cancel", "dismiss", "stop"])("asks before a message reaches a new session when Copilot lost the old one (%s)", async (choice) => {
+    mockState.copilotSendEvents = [
+      { type: "assistant.reasoning", data: { reasoningId: "r1", content: "private-thought" } },
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "bash", arguments: { command: "echo private-command" } } },
+      { type: "tool.execution_complete", data: { toolCallId: "t1", success: true, result: { content: "private-output" } } },
+      { type: "assistant.message", data: { messageId: "m1", content: "The port is 4310." } },
+    ];
+    // Each deliberate choice is reported once; a Stop settles the card but is not one.
+    const outcomes: string[] = [];
+    const { harness: { service }, session: { id: sessionId }, events } = await openCopilotChat("ask", {
+      onCopilotSessionRecovery: ({ outcome }) => outcomes.push(outcome),
+    });
+    const savedId = () => readPersistedChatState(sessionId).copilotSdkSessionId;
+    const lostId = savedId();
+    mockState.copilotSendEvents = [];
+
+    // The worker is gone, and the next one finds no session under the saved id.
+    mockState.copilotPooled.process.connected = false;
+    let lost = true;
+    const pools: any[] = [];
+    vi.mocked(acquireCopilotSdkConnection).mockImplementation(async (args) => {
+      const acquired = await openCopilotPool(args);
+      const pooled = acquired.pooled as any;
+      const open = pooled.openSession.getMockImplementation();
+      pooled.openSession.mockImplementation(async (config: Record<string, unknown>, resume: boolean) => {
+        if (resume && lost) throw new Error(`Request session.resume failed with message: Session not found: ${lostId}`);
+        return { ...await open(config), sessionId: resume ? config.sessionId : "copilot-sdk-session-2" };
+      });
+      pools.push(pooled);
+      return acquired;
+    });
+    try {
+      const prompts = () => pools.flatMap((pooled) => pooled.send.mock.calls.map((call: unknown[]) => call[1] as string));
+      const dones = () => events.flatMap(({ event }) => event.type === "done" ? [event.status] : []);
+      const card = () => service.listPendingInputs({ sessionId }).requests[0];
+      await service.sendMessage({ sessionId, text: "use that port" });
+      await waitFor(() => Boolean(card()));
+      const recap = card()!.questions[0]!.options!.find((option) => option.value === "recap")!.preview!;
+      expect(recap).toContain("The port is 4310.");
+      expect(recap).not.toMatch(/private-|use that port/);
+      expect(prompts()).toEqual([]);
+      expect(savedId()).toBe(lostId);
+
+      if (choice === "stop") {
+        await service.interrupt({ sessionId });
+      } else if (choice === "dismiss") {
+        await service.respondToInput({ sessionId, itemId: card()!.itemId!, decision: "decline" });
+      } else {
+        // A second message sent meanwhile waits for the choice.
+        const second = choice === "cancel" ? null : service.sendMessage({ sessionId, text: "and then test it", sentByUser: true });
+        await service.respondToInput({ sessionId, itemId: card()!.itemId!, decision: "accept", answers: { recovery: [choice] } });
+        await second;
+      }
+
+      if (choice === "recap" || choice === "fresh") {
+        await waitFor(() => prompts().length === 2 && dones().length >= 2);
+        const [first, second] = prompts();
+        expect(first).toContain("use that port");
+        expect(first!.includes("The port is 4310.")).toBe(choice === "recap");
+        expect(first).not.toContain("private-");
+        expect(second).toContain("and then test it");
+        expect(second).not.toMatch(/The port is 4310|use that port/);
+        expect(savedId()).toBe("copilot-sdk-session-2");
+        expect(outcomes).toEqual([choice === "recap" ? "continued" : "refreshed"]);
+        return;
+      }
+      await waitFor(() => dones().length === 2);
+      expect(dones()).toEqual(["completed", "interrupted"]);
+      expect(card()).toBeUndefined();
+      expect(prompts()).toEqual([]);
+      // Nothing was replaced: a session that comes back resumes as before.
+      lost = false;
+      await service.sendMessage({ sessionId, text: "try again" });
+      await waitFor(() => dones().length === 3);
+      expect(savedId()).toBe(lostId);
+      expect(prompts()).toHaveLength(1);
+      expect(prompts()[0]).not.toContain("The port is 4310.");
+      expect(outcomes).toEqual(choice === "stop" ? [] : ["cancelled"]);
+    } finally {
+      vi.mocked(acquireCopilotSdkConnection).mockImplementation(openCopilotPool);
+    }
   });
 
   it("rewinds the exact turn picked, even when another turn reads the same", async () => {
@@ -851,6 +938,40 @@ describe("copilot chat runtime", () => {
     expect(rows.some((event) => event.itemId === shellId && (event.type === "tool_call" || event.type === "tool_result"))).toBe(false);
     expect(rows.find((event) => event.type === "tool_call" && event.itemId === viewId)).toMatchObject({ tool: "Read", args: { path: file } });
     expect(rows.find((event) => event.type === "tool_result" && event.itemId === viewId)).toMatchObject({ tool: "Read", result: "alpha\nbeta\r\n", status: "completed" });
+  });
+
+  // The events of a dropped model stream, as runtime 1.0.129 sent them: the
+  // retry writes the reply again from its start, under a new message id.
+  it.each([
+    ["once when the retry writes it again", ["Hello ", "world"], ["Hello world"]],
+    ["as far as it came when the retry writes nothing", [], ["Hello wor"]],
+    ["as far as it came when the retry only calls a tool", [""], ["Hello wor"]],
+  ])("shows a reply %s", async (_label, retried, shown) => {
+    const delta = (messageId: string, deltaContent: string) => ({ type: "assistant.message_delta", data: { messageId, deltaContent } });
+    mockState.copilotSendEvents = [
+      delta("m-1", "Hello "), delta("m-1", "wor"),
+      { type: "assistant.turn_retry", data: { turnId: "0", reason: "streaming_error" } },
+      ...retried.map((text) => delta("m-2", text)),
+      ...(retried.length ? [{ type: "assistant.message", data: { messageId: "m-2", content: retried.join("") } }] : []),
+    ];
+    const { events, harness, session } = await openCopilotChat("ask");
+    expect(collapseChatTranscriptEvents(events).flatMap(({ event }) => (event.type === "text" ? [event.text] : []))).toEqual(shown);
+    const { parseAgentChatTranscript: parse } = await vi.importActual<typeof import("../../../shared/chatTranscript")>("../../../shared/chatTranscript");
+    vi.mocked(parseAgentChatTranscript).mockImplementation(parse);
+    await flushAllQueuedTranscriptWrites();
+    // So do an agent that reads the chat from its transcript, and the report a parent chat gets.
+    const replies = (entries: ReadonlyArray<{ role: string; text: string }> | undefined) =>
+      entries?.filter((entry) => entry.role === "assistant").map((entry) => entry.text);
+    expect(replies((await harness.service.getChatTranscript({ sessionId: session.id })).entries)).toEqual(shown);
+    expect(replies(readPersistedChatState(session.id).recentConversationEntries)).toEqual(shown);
+    // And a new Copilot session after a restart, which gets the end of the chat from its transcript.
+    harness.service.forceDisposeAll();
+    const { service: reopened } = createService();
+    mockState.copilotPooled.send.mockClear();
+    await reopened.resumeSession({ sessionId: session.id });
+    await reopened.sendMessage({ sessionId: session.id, text: "and now?" });
+    await waitFor(() => mockState.copilotPooled.send.mock.calls.length > 0);
+    expect(String(mockState.copilotPooled.send.mock.calls[0]?.[1])).toContain(`User: hi\nAssistant: ${shown[0]}\n\nand now?`);
   });
 
   // Which Copilot failures reach Sentry as issues, and what they carry. The

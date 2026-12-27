@@ -55,10 +55,10 @@ Name an account by its verified email or its Clerk user id (`user_…`).
 | Command | What it does |
 |---|---|
 | `show <account>` | The real plan, active gift, never-expiring bonus credits, any test, what is in force now, and the last changes |
-| `comp <account> plus\|pro\|max\|off` | Gives the account a **real** paid plan everywhere (limits, monthly auto-renewing credits at $0, Revyl backup iPhone, signed App Store builds, 10-day idle cleanup, no ads, no GitHub lock, exempt from the free-use cap). No end date by default (optional `--days N` up to 3,650, `--note "why"`, `--force` to stack on an active Stripe subscription, `--no-email` to skip the welcome email). `off` takes it back like a normal downgrade. Subscribing via Stripe Checkout replaces the gift immediately. Clears any old `act-as` test |
+| `comp <account> plus\|pro\|max\|off` | Gives the account a **real** paid plan everywhere (limits, monthly auto-renewing credits at $0, Revyl backup iPhone and native Expo cloud-iPhone builds, that plan's monthly build allowance, 10-day idle cleanup, no ads, no GitHub lock, exempt from the free-use cap). No end date by default (optional `--days N` up to 3,650, `--note "why"`, `--force` to stack on an active Stripe subscription, `--no-email` to skip the welcome email). `off` takes it back like a normal downgrade. Subscribing via Stripe Checkout replaces the gift immediately. Clears any old `act-as` test |
 | `comp-list` | Lists every active gifted account (`comp_plan`) and every active `act-as` / `limits` test |
 | `bonus <account> <credits>` | Adds never-expiring bonus credits (`cloud_earned_hours`, reason `owner_bonus`) straight to the account's balance, in the account's shown credit scale (same bucket as promo codes and referrals; spent after monthly plan credits). Optional `--note "why"`, `--no-email` |
-| `act-as <account> free\|plus\|pro\|max` | Owner testing tool (max 90 days): the account acts as that plan for limits, hours and cards, while real-plan routes (Revyl, signed builds, idle cleanup) stay on the real plan |
+| `act-as <account> free\|plus\|pro\|max` | Owner testing tool (max 90 days): the account acts as that plan for limits, hours and cards, while real-plan routes (Revyl cloud iPhone, monthly build allowance, idle cleanup) stay on the real plan |
 | `limits <account> --computers N --credits N` | Its own computer limit and monthly credits this period, on top of the plan (`limits <account>` with no options clears both). `--credits` counts what the account's DAEX app shows: under Pricing v3 that is 10 per Medium-hour, so Plus reads 1,000. `--hours N` still works and counts old units, one Medium-hour each (`--hours 50` is 500 credits under Pricing v3). `show` prints credits in the account's scale and names it. The DAEX Cloud iPhone draws from those credits: there is no separate iPhone limit |
 | `phone <account> on\|off` | On the DAEX Cloud iPhone's beta list, or off it. Not a test: it stays until changed. While `CLOUD_PHONE_ACCESS` is `beta`, `off` stops a running phone (under `all`, the list doesn't decide access). A tester picks their own phones' provider (`auto`, NoMac or Revyl) in a DAEX beta build or with `daex cloud phone-provider` |
 | `tester <account> on\|off` | On or off the sponsored testers list |
@@ -129,6 +129,9 @@ real one, so:
 
 | Key | Values | Deploy ceiling | What it does |
 |---|---|---|---|
+| `free_github_gate` | `on`, `open` | none | Whether Free accounts without an older GitHub account or card are admitted automatically (`open`) or held for verification (`on`). The daily unverified spend backstop flips `open` back to `on` automatically; reopen manually with `node apps/account-directory/scripts/cloud-owner.mjs settings free_github_gate open` (or `node scripts/cloud-owner.mjs set free_github_gate open`) |
+| `unverified_daily_warn_usd` | `25`, `10`, `50`, `100` | none | Rolling 24-hour spend across all unverified Free accounts that emails the owner a warning |
+| `unverified_daily_cap_usd` | `50`, `25`, `100`, `200` | none | Rolling 24-hour spend across all unverified Free accounts that closes `free_github_gate` back to `on` |
 | `gravity_ads` | `off`, `testers`, `all` | `GRAVITY_ADS` | Sponsored cards, the Index and the Free rule: nobody, the testers list, or every Free account |
 | `gravity_live` | `off`, `on` | `GRAVITY_LIVE=1` | Real ads instead of Gravity's free test ads |
 | `gravity_inference` | `off`, `testers`, `all` | `GRAVITY_INFERENCE` (and both `GRAVITY_INFERENCE_KEY` and `GRAVITY_API_KEY` set) | DAEX Free Models on any plan: nobody, the testers list, or everyone; `all` reaches non-testers only while `gravity_live` is in force |
@@ -270,10 +273,12 @@ never came back: DAEX Cloud opened before the rule went (2026-12-23), the
 credits still waiting for a GitHub account (`free_github_hold` `no_github`), no
 paid or given plan, no block, no GitHub connected since, never a DAEX Cloud
 computer, and no computer of the account's own seen since that day. An account
-with GitHub linked in Clerk is skipped (`github_linked`): one under 30 days old
-still waits. While `free_github_gate` isn't `open` (the spend backstop can
-close it), or `CLOUD_CREATES_PAUSED` is on, the letter would be untrue, so
-nobody gets it and nothing is logged.
+with GitHub linked in Clerk is skipped (`github_linked`), because this letter
+is for people who never connected GitHub (under `free_github_gate` `open`,
+accounts with a GitHub account under 30 days old are admitted on their next
+visit without waiting 30 days). While `free_github_gate` isn't `open` (the
+spend backstop can close it), or `CLOUD_CREATES_PAUSED` is on, the letter would
+be untrue, so nobody gets it and nothing is logged.
 
 The day-1 nudges (`no_github_day1`, `no_computer_day1`, `no_chat_day1`,
 category `onboarding`) run from the cron, 18 to 36 hours after sign-up, for
@@ -309,9 +314,11 @@ web-only account gets the one with the browser link.
    one-time question (from the US: read the notice that cards are on).
    Gravity's test ads say "Sponsored · test".
 4. Optional: answer no to see the Free rule's notices.
-   DAEX Free Models: to see the GitHub lock, use a Free account whose GitHub
-   account is younger than 30 days (or has none); to see the no-ads
-   notices, `free-models-meter <you> slowed` or `paused`, then let an ad
+   DAEX Free Models: to see the GitHub lock, close `free_github_gate` (`set
+   free_github_gate on`) for a Free account with no GitHub or one under 30 days
+   old, or use a Free account with a `github_used` hold (while `free_github_gate`
+   is `open`, missing or <30-day GitHub accounts are not locked); to see the
+   no-ads notices, `free-models-meter <you> slowed` or `paused`, then let an ad
    show in one of those chats to reset it. On a paid account
    acting as Free, Small still uses no credits; to see it use credits, test
    on a real Free account.

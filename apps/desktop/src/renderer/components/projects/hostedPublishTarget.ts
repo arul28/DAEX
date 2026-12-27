@@ -8,7 +8,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { repoSlugFromProjectName } from "../../lib/projectActions";
 import { adeCloudProjectOf } from "../../state/adeCloudTabs";
 
-/** A DAEX-hosted project the account itself publishes (web client): no computer has to be on. */
+/** A DAEX-hosted project the account itself publishes, on the web or with no own computer online: no computer has to be on. */
 export type HostedPublishTarget = {
   accountProjectId: string;
   /** A repository name made from the project's name. */

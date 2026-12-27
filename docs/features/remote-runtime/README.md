@@ -29,6 +29,10 @@ See also [internal architecture](internal-architecture.md) and
   writes, fast redial and the reconnect hold.
 - `syncRuntimeTransport.ts`, `syncPortForwardClient.ts` — paired transport and
   preview port forwards.
+- `remoteSignIns.ts` (which runtime actions start a provider's browser sign-in),
+  `signInCallbackBridge.ts` (its callback port on this computer),
+  `main/services/shared/signInReturnPage.ts` (the page it answers the browser with),
+  `shared/signInReach.ts` (where a sign-in can be finished from).
 - `syncPairedMachineStore.ts` — paired credentials and endpoint history; only
   `forgetEndpoint` removes an address (one that answered as another host).
 - `pairedRuntimeRoutes.ts` — route order and failure classification
@@ -542,7 +546,10 @@ both trigger reconciliation, as does expiry while the chat remains open.
 A warm tab on another machine or on DAEX Cloud comes to the front at once from
 its cached view, with no veil; its open runs behind it
 (`preload/windowBindingChanges.ts`, the one owner of which tab is in front).
-When that open fails, the tab stays in front, readable, under a "Can't reach
+The open can answer with a new folder for the same copy (a computer that moved
+its data folder keeps the copy's id); the store then moves the project with its
+tab, because the app shows a project whose folder is not its tab's as a folder
+of this computer. When that open fails, the tab stays in front, readable, under a "Can't reach
 <machine>" banner with **Try again** (`useRemoteOpenFailureBanner.tsx`). The
 banner clears by itself when that machine's link comes back. Details:
 [Architecture › Typed preload](../../ARCHITECTURE.md#51-typed-preload).
@@ -565,6 +572,35 @@ The owning runtime detects dev servers (terminal output, shell output, a
 listener scan), publishes `dev_server_event`, and answers
 `work_tools.listDevServers` / `work_tools.probePort`. Clicking opens the page in
 this desktop's DAEX browser through the tunnel; nothing opens by itself.
+
+### Provider sign-ins on another machine
+
+Many browser sign-ins send the browser back to `http://localhost:<port>`, and
+the program that waits there runs on the project's machine. The desktop app
+listens on that port here and passes the one callback through a port forward.
+Linear (the person's own and the agent install) and every OpenCode sign-in use
+it. The pages call the same runtime actions for every machine; main sees the
+start in `remoteRuntimeCallAction`.
+
+- **The address comes from the sign-in link in the machine's own answer** (one
+  `redirect_uri` on `localhost`, `127.0.0.1` or `[::1]` with a port, and one
+  `state`). No window names a port or a path.
+- **Only the callback crosses**: `GET` on that path, with this exact `Host` and
+  the link's `state`. A wrong state is answered here, because most of
+  OpenCode's sign-ins end on one. No cookie goes either way, and the machine's
+  page runs no script here.
+- **DigitalOcean answers in the address's `#` part**, so its page may run its
+  script and post to `/auth/token`; the post needs the page's own `Origin` and
+  the state.
+- **Before the browser opens**, a check request must reach the machine's
+  listener. A port in use here or there, an old host and a dead link each give a
+  sentence that names the computer.
+- **One callback, then the port is free.** A cancel, a newer sign-in on the same
+  port, a disconnect, the machine's removal and ten minutes free it too, and
+  cancel on the machine. A callback lost to a dropped link can be reloaded.
+- **DAEX Web cannot listen on a port**: `signInFinishesHere` turns those methods
+  off there, with the reason. A new provider sign-in that returns to localhost
+  needs a row in `remoteSignIns.ts`.
 
 <a id="the-ade-browser-for-a-remote-chat"></a>
 

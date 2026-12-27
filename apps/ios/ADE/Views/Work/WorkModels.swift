@@ -303,6 +303,8 @@ struct WorkAgentCardModel: Hashable {
   /// `approve`: the exact subject (a command, a file) and the chat-wide answer, when offered.
   var subjectVerbatim: String? = nil
   var allowForChatLabel: String? = nil
+  /// That answer outlives the chat (Muse saves a project rule), so no line says it covers this chat.
+  var allowSavesRule = false
   /// `approve`: the subject's short form (the masked command, the file, the tool).
   var subjectLabel: String? = nil
   /// `approve`: the provider's other choices (ACP's reject always, Copilot's
@@ -316,6 +318,34 @@ struct WorkAgentCardModel: Hashable {
   /// `false` when no provider option fits a plain Allow (Droid's spec
   /// choices): the strip draws only the choices and Deny.
   var allow: Bool = true
+  /// `approve`: what the command does, in the provider's own words.
+  var summary: WorkAgentCardCommandSummary? = nil
+  /// The agent stops waiting after a while (`providerMetadata.timeLimit`).
+  var timeLimit: WorkAgentCardTimeLimit? = nil
+  /// `approve`: what the ask is about, for the drawing on the card. Nil from an
+  /// older host: the card shows who asks.
+  var about: WorkApprovalAbout? = nil
+}
+
+/// `ApprovalAbout` in approvalAbout.ts, where one reading of the request picks
+/// it for every provider.
+struct WorkApprovalAbout: Hashable {
+  /// `agent` also stands for a kind this app does not know yet.
+  enum Kind: String { case command, delete, edit, read, folder, web, app, screen, agent }
+  let kind: Kind
+  /// The one word the drawing carries: the program, the file's name, the site.
+  var label: String? = nil
+}
+
+/// `AgentCardCommandSummary` in agentCard.ts. The strip draws it first, then
+/// always the full command, and leaves out the request's description, which
+/// repeats the command.
+struct WorkAgentCardCommandSummary: Hashable {
+  /// Whose words these are: "Copilot's summary", "Claude's description".
+  let label: String
+  let text: String
+  /// The request's other words, such as why it asks.
+  var note: String? = nil
 }
 
 /// One of an approval's own choices (`AgentCardApproveChoice` in agentCard.ts).
@@ -349,7 +379,7 @@ enum WorkAgentCardLabels {
   static let planKeepPlanning = "Keep planning"
   static let planHeadline = "Plan ready for review"
   static func answerHeadline(_ asker: String) -> String { "\(asker) needs your input" }
-  static func approveHeadline(_ subject: String) -> String { "Allow \(subject)?" }
+  static func approveHeadline(_ agent: String, _ wants: String?) -> String { "\(agent) \(wants ?? "needs your OK")" }
   static let sending = "Sending…"
   static let restarting = "Restarting…"
   static let receiptWaiting = "Waiting on you"
@@ -359,6 +389,16 @@ enum WorkAgentCardLabels {
   static let receiptDeclined = "Declined"
   static let receiptCancelled = "Cancelled"
   static let receiptFailed = "Failed"
+  static func timeWaits(_ waits: TimeInterval) -> String { "Waits ~\(max(1, Int((waits / 60).rounded()))) min" }
+  static let timeEnding = "Expires in ~15 s"
+  static let timedOut = "Timed out"
+  static func stoppedWaiting(_ asker: String, _ waits: TimeInterval, _ without: String) -> String {
+    "\(asker) stopped waiting after \(Int(waits.rounded())) s and continued without \(without)."
+  }
+  static let withoutCommand = "running this command"
+  static let withoutAnswer = "this permission"
+  static let askToRetry = "Ask to retry"
+  static let dismiss = "Dismiss"
   static func answeredOn(_ device: String) -> String { "Answered on \(device)" }
   static let answeredElsewhere = "Answered elsewhere"
   static func waking(_ machine: String) -> String { "Waking \(machine)…" }
@@ -415,9 +455,19 @@ struct WorkCloudLaneApprovalCardModel: Hashable {
   var isIphone: Bool { os == "iphone" }
 }
 
+/// What a connect card says beside its questions.
+struct WorkConnectCardModel: Hashable {
+  /// The agent's one line on why it needs the integration.
+  let reason: String?
+  /// Linear, and the host takes Linear's own sign-in.
+  let offersLinearSignIn: Bool
+  /// The connection will stay on the chat's computer (`savedNote`).
+  let staysOnComputer: Bool
+}
+
 struct WorkPendingQuestionModel: Identifiable, Hashable {
   let id: String
-  let questions: [WorkPendingQuestion]
+  var questions: [WorkPendingQuestion]
   var title: String? = nil
   /// What the agent card says it asks (agentCard's `answer` headline), and
   /// the MCP server that asks, for the frame's header. Nil from an older host.
@@ -445,6 +495,8 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var applePlanCard: WorkApplePlanCardModel? = nil
   /// A scout's texting setup card (`providerMetadata.scoutTextingRequest`), when present.
   var scoutTextingCard: WorkScoutTextingCardModel? = nil
+  /// An integration's connect card (`providerMetadata.integrationConnectRequest`), when present.
+  var connectCard: WorkConnectCardModel? = nil
 
   var primary: WorkPendingQuestion { questions.first ?? WorkPendingQuestion(questionId: "response", question: "", options: [], allowsFreeform: true) }
   var questionId: String { primary.questionId }

@@ -357,7 +357,21 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   DAEX's word for Auto: it goes out as `on-request` plus
   `approvalsReviewer: "auto_review"`. Leaving Auto sets the thread's reviewer
   back to `user`, unless the person's Codex config chose `auto_review`
-  (`codexTurnReviewerArgs`).
+  (`codexTurnReviewerArgs`). Codex 0.180 makes that reviewer its default for
+  `on-request` + `workspace-write`, so outside Auto (in `config-toml` too) DAEX
+  also names `user` on `thread/start`, and passes `-c approvals_reviewer=user`
+  to terminals and background `codex exec` runs (`codexPersonReviewerArgs`),
+  again unless the config names another reviewer. Those two read only the
+  person's own `config.toml`: DAEX trusts every lane for a terminal, so a
+  repository's `.codex/config.toml` must not hand approvals away there.
+- Codex starts a goal's turns and its queued messages itself, so DAEX puts the
+  mode on the thread (`thread/settings/update`, `syncCodexThreadPolicy`) after
+  each resume and each mode change, and before it sets or resumes a goal. When
+  Codex refuses it, a running goal pauses. A turn in `config-toml` names no
+  mode, so the same update carries what Codex picks from the config: a
+  throwaway thread says it (`readCodexConfigModePolicy`), because `config/read`
+  answers null for a key nobody set. A `[permissions]` profile goes back by its
+  name (`permissions`), never as the `sandbox` next to it: that is a wider copy.
 - **Network** is on in every chat mode (`sandboxPolicy.networkAccess: true`,
   `codexTurnSandboxPolicy`) and in terminal Default/Edit; terminal Plan stays
   offline.
@@ -503,6 +517,25 @@ With `mcp` on, the worker adds `createMcpExtension()`,
 - Hook timeout: the gate entry states `timeout: 86400`, the script denies 15 s
   earlier; an abandoned hook retires the card
   (`agent_chat.cursor_permission_hook_abandoned`).
+- **Cursor's own question** (`cursorSdkToolApproval.ts`): in Agent mode Cursor
+  checks each call after the hook allowed it (Auto-review, team and project
+  rules, protected files such as `.vscode/`). A call it wants a person for comes
+  through `local.onToolApproval` and gets its own card, "Cursor asks before …",
+  with Cursor's reason, Allow and Deny. Without a handler Cursor refuses the call.
+  - **Agent mode only.** With Auto-review off the SDK reads a handler as "ask
+    about every call", so Full access, Ask and Plan pass none. A chat switched to
+    Full access in the middle of a run answers the rest of its questions itself.
+  - **A flagged call has two cards**, DAEX's and then Cursor's. DAEX must answer
+    its hook before Cursor checks, so the first card cannot hold Cursor's reason,
+    and "allow for this chat" on the first never answers the second.
+  - **A delete has one.** Cursor asks about every delete and gives no reason, so
+    an Allow on DAEX's card answers Cursor too, for that call and that file, once
+    (`sdkAllowedDeletes`).
+  - The end of the run, a Stop, or the worker's death closes an open card.
+- **Cursor's rules** (SDK 1.7.0): Auto-review reads `autoRun` in
+  `.cursor/permissions.json` (project and user); the team's dashboard
+  instructions replace them. A team that turns Auto-review off gets the first
+  mode it leaves on: Allowlist, Run Everything, or ask before every call.
 - **Fork is a replay** (no SDK fork); `providerForkReplaysTranscript` marks it
   and cross-machine fork excludes it.
 - **Sending during a turn:** inline via `Run.steer`, local or Cursor Cloud
@@ -531,8 +564,8 @@ With `mcp` on, the worker adds `createMcpExtension()`,
 ### Muse
 
 Muse approval modes map from the ladder (`MUSE_BY_LEVEL`): plan →
-`denyUnmatched` (plus DAEX plan guidance), ask → `promptUnmatched`, auto-edit
-and auto → `onRequest`, full-auto → `allowAll`.
+`denyUnmatched` (plus DAEX plan guidance and no write or shell tools), ask →
+`promptUnmatched`, auto-edit and auto → `onRequest`, full-auto → `allowAll`.
 
 Plan mode for Droid and Muse is read from the provider's own fields, not from
 the generic `permissionMode` beside them (`droidSessionInPlanMode`,
@@ -552,7 +585,66 @@ These rules live in `sessionPermissionControls.ts` and run on every create
 path: a launch, the phone, a DAEX Cloud computer and the renderer's direct
 create.
 
-#### Muse rewind (1.4.25 and 1.4.28)
+#### Muse approvals and session end (1.5.5)
+
+- Muse's reviewer can take back an approval it already handed over
+  (`approval/reviewing` for an open card). DAEX closes that card and keeps the
+  approval open. When Muse asks again, with a reason, the card gets a new id
+  (`muse-approval:<id>:2`), because clients keep the first request and the
+  first receipt of an id. The `approval/request` server request can arrive
+  before the older `approval/reviewing` event; that event takes nothing back.
+- `session/start` can warn `approval_mode_ceiling`: the permission profile in
+  the person's Muse settings does not allow the mode DAEX asked for. The chat
+  takes the mode Muse runs, says so once, and does not ask for the refused one
+  again. A refused `session/setApprovalMode` with that reason does the same.
+- `session/closed` ends every turn still open, because no `turn/completed`
+  follows. `journalError` means Muse could not save its log. The next turn
+  starts a fresh host, which resumes the session.
+- Since 1.5.4 every tool call also streams a `toolCallArguments` item, a draft
+  of its arguments. The event mapper hides it.
+- More actions reach Muse's reviewer in auto-edit and auto: forced
+  `git checkout`/`git switch`, `git push --mirror`/`--prune`, and commands that
+  print a credential. The reviewer allows, refuses or asks. No Muse setting
+  turns these checks off one by one. Full access never asks. Muse's "Always
+  allow in this workspace: git checkout ..." choice saves a rule that covers
+  the forced form too.
+- For a shell command that choice is the only lasting one, so the card's second
+  button sends it and says "Always allow git checkout in this project"
+  (`savesProjectRule` in `buildMuseApprovalCard`, read by
+  `sessionAllowButtonLabel`; "Always allow this in this project" when Muse's
+  preview names no command). MCP tools and network hosts also offer a choice for
+  the session: the button sends that one and keeps "for this chat". A command
+  Muse will not remember (a loop, `python3 -c`) gets no second button.
+
+#### Muse in Plan and Read-only (1.5.5)
+
+- `denyUnmatched` holds back only shell commands. `write_file`, `edit_file`, a
+  project memory note and a workflow helper's writes run in every approval mode
+  with no question, and a saved "always allow" rule lets a shell write through.
+  Muse has no way to ask for its file tools, so DAEX takes the tools away: the
+  chat host starts with `--disable-write --disable-shell`
+  (`museAccessServeArgs`). Reading and searching files need no question.
+- Muse cannot tell an always-allowed read (`git status`) from an always-allowed
+  write, so neither runs. An always-allowed MCP tool still runs.
+- The flags are part of the host's reuse key. Leaving Plan starts a new host at
+  the next turn, which resumes the same session and can write again. A mode
+  change during a turn sends the approval mode at once; the flags wait for the
+  next turn, so the running turn keeps its file tools and the chat says so.
+  Queued messages move to the new host. A message sent into that running turn
+  waits for the next one instead of joining it (`museHostKeepsTools`). What Muse
+  does by itself (a goal's turn, a background subagent or task) is stopped and
+  its host replaced at once, or when that turn ends (`endMuseOwnWorkWithTools`).
+- The chat's model wins over the one a resumed session last ran.
+- Each turn tells the agent that the tools are off (`museReadOnlyDirective`).
+- `--disable-shell` also refuses the person's own `!command`, so that command
+  gets a host with only `--disable-write`; the next message takes the shell
+  away again, and ends a `!command` that still runs.
+- A Muse terminal starts with `--permission-profile :read-only` instead: file
+  tools are refused and a shell command asks. A project memory note still runs
+  there. It keeps the profile because the mode can be changed inside Muse, and
+  the flags cannot.
+
+#### Muse rewind (1.4.25, 1.4.28 and 1.5.5)
 
 - Muse's rewind is MSP-experimental, so the chat host's `initialize` sends
   `experimentalApi: true`; without it every `session/rewind*` call answers
@@ -563,10 +655,13 @@ create.
   DAEX-minted `childSessionId`, a `session/rewindRead` poll to phase `ready`,
   then `session/rewindAttach`. The chat moves to the child session on the same
   host; a failure after admission restarts the host on the old session.
+- 1.5.x would rewind past an image that is gone and put a marker in its place.
+  DAEX sends `missingInputAssets: "fail"`, so the rewind is refused, as on
+  1.4.x.
 - Muse rewinds the conversation only; files go back through DAEX's Git restore,
   as for Codex. Muse's experimental `skillProvider` needs its internal
   `MUSE_EXPERIMENTAL_SKILL_PROVIDER` gate, so DAEX does not offer it.
-- On resume or rewind, 1.4.28 can include a checkpoint summary of older
+- On resume or rewind, Muse (since 1.4.28) can include a checkpoint summary of older
   subagents. DAEX fills gaps in the roster from terminal records and ended
   workflows, without starting tasks or granting control of those children.
 
@@ -634,7 +729,7 @@ every call.
 | Codex | `approvalPolicy: never`, `danger-full-access` (thread and turn) | `--dangerously-bypass-approvals-and-sandbox` |
 | Cursor | approval `never`, no lane path guard or `.ade/secrets` fence (`hardGuards: false`) | `--force --sandbox disabled --approve-mcps` |
 | Droid | `autonomyLevel: high`; DAEX allows each request Droid still raises, once (not plan or mission reviews) | `--auto high` through `--settings` |
-| OpenCode | `ade-full-auto` = `* allow`, no lane guard | same agent and session rules |
+| OpenCode | `ade-full-auto` = `* allow`, no lane guard; only OpenCode's tools for other chats are off | same agent and session rules |
 | Pi | every tool, MCP allowed, nothing gated | `--tools read,bash,edit,write,grep,find,ls` |
 | Muse | `allowAll` on a host started with `--disable-sandbox` | `--approval-mode never --disable-sandbox` |
 | Qwen | `mode` = `yolo`, `--sandbox false`; DAEX allows any request | `--approval-mode yolo --sandbox false` |

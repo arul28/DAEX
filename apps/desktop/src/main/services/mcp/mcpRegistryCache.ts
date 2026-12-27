@@ -14,13 +14,16 @@ import {
   normalizeMcpOffList,
   normalizeMcpRegistry,
 } from "../../../shared/mcpRegistry";
+import { readMcpProjectAccess, type McpProjectAccess } from "../../../shared/mcpProjectAccess";
+import { deriveProjectId } from "../projects/projectHome";
 import { normalizeLocalProjectKey } from "../../../shared/whereScope";
 import type { BotId } from "../../../shared/types/bots";
 import type { McpRegistryContext } from "../../../shared/types/mcpRegistry";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
-import { accountSettingsCacheValue, readAccountSettingsCache } from "../account/accountSettingsCacheFile";
-import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { readAccountSettingsLookup } from "../account/accountSettingsCacheFile";
+import { liveAccountProjectsOnThisComputer, repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { readGitOriginUrl } from "../projects/recentProjectSummary";
+import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { readMachineIdFile } from "../../../../../ade-cli/src/services/sync/machineIdFile";
 import { readRelayMachineKey } from "../../../../../ade-cli/src/services/sync/syncCloudRelayStore";
 
@@ -43,22 +46,48 @@ export function readLocalMachineKey(adeHome: string): string | null {
 }
 
 /**
+ * The addresses of a project whose checkout is on another computer. That
+ * computer proved them; this one has no checkout, so it never asked GitHub and
+ * `repositoryKeysOnThisComputer` knows only the origin's own address. The
+ * account's list names the current one, where that computer saves the list.
+ */
+function repositoryKeysOfRemoteCheckout(own: string, accountUserId: string | null): Pick<RepositoryKeys, "read" | "write" | "unproven"> {
+  const keys = repositoryKeysOnThisComputer(own, accountUserId);
+  if (keys.aliasesKnown) return keys;
+  const project = liveAccountProjectsOnThisComputer(accountUserId)?.find((row) => row.aliases.includes(own));
+  if (!project) return keys;
+  const read = [...new Set([project.repoKey, own])];
+  return { write: project.repoKey, read, unproven: project.aliases.filter((alias) => !read.includes(alias)) };
+}
+
+/**
  * Where this computer and this project file their "switched off here" lists,
  * and the servers and both lists as the settings cache holds them. `cached` is
- * null when there is no cache to read.
+ * null when there is no cache to read. `remoteOrigin` names a project whose
+ * checkout is on another computer, for a page that shows it: no folder is read,
+ * and a launch never passes it.
  */
-export function readCachedMcpRegistry(adeHome: string, projectRoot: string | null): McpRegistryContext {
+export function readCachedMcpRegistry(
+  adeHome: string,
+  projectRoot: string | null,
+  remoteOrigin: string | null = null,
+  cache = readAccountSettingsLookup(adeHome),
+): McpRegistryContext {
   const deviceOffKey = accountDeviceSettingKey(readLocalDeviceId(adeHome), MCP_OFF_SETTING_KEY);
   const machineKey = readLocalMachineKey(adeHome);
   const isCloud = isAdeCloudComputer();
-  const own = projectRoot ? accountRepoScopeKey(readGitOriginUrl(projectRoot)) : null;
-  const cache = readAccountSettingsCache(adeHome);
-  const rows = cache?.rows ?? null;
+  const own = accountRepoScopeKey(projectRoot ? readGitOriginUrl(projectRoot) : remoteOrigin);
   // The repository's keys: the list is saved to its current address and read
   // from every address this computer proved, the first holding one winning,
   // so a rename keeps the servers switched off here.
-  const keys = own ? repositoryKeysOnThisComputer(own, cache?.accountUserId ?? null) : null;
+  const keysOf = projectRoot ? repositoryKeysOnThisComputer : repositoryKeysOfRemoteCheckout;
+  const keys = own ? keysOf(own, cache?.accountUserId ?? null) : null;
   const localKey = !own && projectRoot ? normalizeLocalProjectKey(projectRoot) : null;
+  // Match the directory's computer + checkout identity first. Older local
+  // scopes stored only the path and still need to work on this computer.
+  const checkoutKey = localKey && machineKey && projectRoot
+    ? `local:${machineKey}:${deriveProjectId(projectRoot)}`.toLowerCase()
+    : null;
   // Only proved repository addresses (`keys.read`) may grant access under a
   // project scope. Unproved aliases (`keys.unproven`) can belong to a former
   // owner of a renamed URL and are only used below for off-lists (which narrow
@@ -68,13 +97,13 @@ export function readCachedMcpRegistry(adeHome: string, projectRoot: string | nul
     : own
       ? [own.trim().toLowerCase()]
       : localKey
-        ? [localKey]
+        ? (checkoutKey ? [checkoutKey, localKey] : [localKey])
         : [];
   const projectOff = (): unknown => {
     // An off-list only switches servers off, so the project's addresses this
     // computer has not proved count too, after the proved ones.
     for (const scope of [...(keys?.read ?? []), ...(keys?.unproven ?? [])]) {
-      const value = accountSettingsCacheValue(rows!, scope, MCP_OFF_SETTING_KEY);
+      const value = cache?.get(scope, MCP_OFF_SETTING_KEY);
       if (value !== undefined) return value;
     }
     return undefined;
@@ -85,10 +114,12 @@ export function readCachedMcpRegistry(adeHome: string, projectRoot: string | nul
     isCloud,
     repoScope: keys?.write ?? own ?? null,
     projectKeys,
-    cached: rows ? {
-      servers: normalizeMcpRegistry(accountSettingsCacheValue(rows, ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY)),
+    unprovenProjectKeys: keys?.unproven?.slice(),
+    projectAccess: cache ? readMcpProjectAccess(cache.get, projectKeys, keys?.unproven) : undefined,
+    cached: cache ? {
+      servers: normalizeMcpRegistry(cache.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY)),
       off: {
-        machine: deviceOffKey ? normalizeMcpOffList(accountSettingsCacheValue(rows, ACCOUNT_SCOPE_ALL, deviceOffKey)) : [],
+        machine: deviceOffKey ? normalizeMcpOffList(cache.get(ACCOUNT_SCOPE_ALL, deviceOffKey)) : [],
         project: keys ? normalizeMcpOffList(projectOff()) : [],
       },
     } : null,
@@ -104,14 +135,17 @@ export function readCachedMcpRegistry(adeHome: string, projectRoot: string | nul
  * scout's project note is intentionally not restricted because a scout may
  * already work across other projects of its person.
  */
-export function readScoutProjectScope(adeHome: string, scoutBotId: BotId): {
+export function readScoutProjectScope(
+  adeHome: string,
+  scoutBotId: BotId,
+  cache = readAccountSettingsLookup(adeHome),
+): {
+  projectAccess?: McpProjectAccess;
   isPersonalChat: boolean;
   projectKeys: string[];
   projectOff: string[];
 } {
-  const cache = readAccountSettingsCache(adeHome);
-  const rows = cache?.rows ?? null;
-  const raw = rows ? accountSettingsCacheValue(rows, ACCOUNT_SCOPE_ALL, botSettingKey("project", scoutBotId)) : undefined;
+  const raw = cache ? cache.get(ACCOUNT_SCOPE_ALL, botSettingKey("project", scoutBotId)) : undefined;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { isPersonalChat: true, projectKeys: [], projectOff: [] };
   }
@@ -127,9 +161,9 @@ export function readScoutProjectScope(adeHome: string, scoutBotId: BotId): {
   )];
   const offScopes = [...new Set([...(keys?.read ?? []), ...(keys?.unproven ?? []), ...(own ? [own] : []), ...addresses])];
   let projectOff: string[] = [];
-  if (rows) {
+  if (cache) {
     for (const scope of offScopes) {
-      const value = accountSettingsCacheValue(rows, scope, MCP_OFF_SETTING_KEY);
+      const value = cache.get(scope, MCP_OFF_SETTING_KEY);
       if (value !== undefined) {
         projectOff = normalizeMcpOffList(value);
         break;
@@ -139,5 +173,8 @@ export function readScoutProjectScope(adeHome: string, scoutBotId: BotId): {
   if (projectKeys.length === 0) {
     return { isPersonalChat: true, projectKeys: [], projectOff };
   }
-  return { isPersonalChat: false, projectKeys, projectOff };
+  const projectAccess = cache
+    ? readMcpProjectAccess(cache.get, projectKeys, offScopes.filter((key) => !projectKeys.includes(key)))
+    : undefined;
+  return { isPersonalChat: false, projectKeys, projectOff, projectAccess };
 }

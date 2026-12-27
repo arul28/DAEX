@@ -17,6 +17,8 @@ import {
   readTranscriptHistoryWindowAroundSequence,
   scanTranscriptPendingInputEnvelopesBeforeOffset,
 } from "./chatTranscriptHistoryPager";
+import { COMPACT_MIN_FILE_BYTES, compactTranscriptFile } from "./chatTranscriptCompaction";
+import { readTranscriptFileSync } from "./chatTranscriptFileRead";
 
 const SESSION_ID = "session-pager";
 
@@ -870,5 +872,61 @@ describe("anchored history window and newer pages", () => {
     expect(finalScan.complete).toBe(true);
     expect(finalScan.scannedUpTo).toBe(sizeAfterReceipt);
     expect(finalScan.envelopes).toEqual([]);
+  });
+});
+
+describe("taking superseded progress out of the file", () => {
+  const row = (sequence: number, event: Record<string, unknown>): string =>
+    `${JSON.stringify({ sessionId: SESSION_ID, timestamp: "2026-12-26T10:00:00.000Z", event, sequence })}\n`;
+  const progress = (sequence: number): string =>
+    row(sequence, { type: "subagent_progress", taskId: "task-1", summary: `Step ${sequence} ${"é".repeat(500)}` });
+
+  /** Progress over the size limit, with rows between that must stay: talk, a row no parser knows, a broken line. */
+  function writeLargeChat(): { kept: string[]; lastSequence: number } {
+    const kept: string[] = [];
+    const all: string[] = [];
+    const keep = (line: string) => { all.push(line); kept.push(line); };
+    keep(row(1, { type: "user_message", text: "Start “the audit”" }));
+    keep(progress(2));
+    let sequence = 3;
+    for (let bytes = 0; bytes < COMPACT_MIN_FILE_BYTES * 1.2; sequence += 1) {
+      const line = progress(sequence);
+      all.push(line);
+      bytes += Buffer.byteLength(line);
+      if (sequence % 1000 === 0) keep(row(++sequence, { type: "text", text: `Message ${sequence}` }));
+      // Only a parse shows that this is a message: the last of two equal keys counts.
+      if (sequence % 1700 === 0) keep(row(++sequence, { type: "subagent_progress", taskId: "task-1" }).replace('"taskId":"task-1"', '"taskId":"task-1","type":"text","text":"Keep"'));
+      if (sequence % 1500 === 0) keep(sequence % 3000 === 0 ? "{\"not\": \"a chat row\"}\n" : "{broken\n");
+    }
+    keep(progress(sequence));
+    fs.writeFileSync(transcriptPath, all.join(""));
+    return { kept, lastSequence: sequence };
+  }
+
+  it("takes only superseded progress out and keeps every other byte, also of rows added meanwhile", async () => {
+    const { kept, lastSequence } = writeLargeChat();
+    const late = row(lastSequence + 1, { type: "text", text: "Added while it copied" });
+    const later = row(lastSequence + 2, { type: "text", text: "Added while it saved the generation" });
+    const loadedBefore = readTranscriptFileSync(transcriptPath, SESSION_ID).envelopes;
+
+    const compacting = compactTranscriptFile(transcriptPath, SESSION_ID, async (replace) => {
+      fs.appendFileSync(transcriptPath, late);
+      return replace(() => fs.appendFileSync(transcriptPath, later));
+    });
+    expect(await compacting).not.toBeNull();
+
+    expect(fs.readFileSync(transcriptPath, "utf8")).toBe(kept.join("") + late + later);
+    const after = readTranscriptFileSync(transcriptPath, SESSION_ID);
+    expect(after.envelopes.slice(0, -2)).toEqual(loadedBefore);
+    expect(after.maxSequence).toBe(lastSequence + 2);
+    expect(fs.readdirSync(tmpRoot)).toEqual([path.basename(transcriptPath)]);
+  });
+
+  it("leaves the file alone when the chat started to work again", async () => {
+    writeLargeChat();
+    const before = fs.readFileSync(transcriptPath);
+    await expect(compactTranscriptFile(transcriptPath, SESSION_ID, async (replace) => replace(() => { throw new Error("busy"); }))).rejects.toThrow("busy");
+    expect(fs.readFileSync(transcriptPath).equals(before)).toBe(true);
+    expect(fs.readdirSync(tmpRoot)).toEqual([path.basename(transcriptPath)]);
   });
 });

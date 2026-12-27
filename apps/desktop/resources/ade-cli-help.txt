@@ -23,9 +23,10 @@ Agent-focused command-line interface for DAEX.
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
-    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"] [--recommend <machine|here|cloud>]
                                                     Ask the user where that work runs. Answers at once with their saved pick;
-                                                    --change asks for another place when that one can't do it
+                                                    --change asks for another place when that one can't do it;
+                                                    --recommend highlights the place you suggest
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a DAEX Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed DAEX desktop app
@@ -120,7 +121,7 @@ Agent-focused command-line interface for DAEX.
     $ daex scouts list | show | ask | create        DAEX Scouts: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -780,7 +781,7 @@ Work chats
                                                     Exit 1 when the host reports no live usage limit.
     $ daex chat continue-on-account <session>       Continue a usage-limited chat on another account that still has room
                                                     Exit 1 when no other account can take it.
-    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same thread
+    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same conversation
                                                     Accounts: daex providers accounts list. Exit 1 when refused.
     $ daex chat fallback show|set|clear [session]   The chat's fallback chain: backup models it moves down at a
                                                     usage limit (or other failures you turn on), same chat. set:
@@ -790,6 +791,7 @@ Work chats
     $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
     $ daex chat note --alert-parent "CI broke shared auth" # Managed chat only. Wake a DAEX Lead immediately on an intermediate turn (overrides milestone-only quiet mode).
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for 6 words or fewer; truncated past 72 characters)
+    $ daex chat lead                                 # Make your own chat a DAEX Lead. No approval needed. Only the user changes or ends a Lead.
     $ daex chat no-reply                             # DAEX Lead only. End a routine background wake silently: the whole turn is hidden from the user. Refused when the user wrote in the turn.
     $ daex chat lead-update --text "All 3 PRs merged; starting beta build" # DAEX Lead only. Post a visible user-facing milestone bubble in the middle of a turn (accepts --text-file <path|->). A normal reply needs no command.
     $ daex chat activity debugging                   Name what this turn is doing when DAEX's own detection (from tool calls) cannot tell; use clear to remove it
@@ -851,7 +853,7 @@ Work chats
                                                     Omit --dispatch to stage for the next turn.
                                                     Claude and Cursor take inline and interrupt; Codex and
                                                     OpenCode take inline only. Cursor's interrupt cancels
-                                                    and resends on the same thread, and a Cursor cloud run
+                                                    and resends in the same chat, and a Cursor cloud run
                                                     declines inline and stages instead. Other providers
                                                     reject the flag outright and nothing is sent; omit
                                                     --dispatch to stage the message.
@@ -1008,6 +1010,8 @@ Work chats
     --no-fast, --standard   Disable fast mode explicitly.
     --print-config          Print the createSession payload and permission mapping;
                             does not create a chat.
+    --lead                  Start the chat as a DAEX Lead, which runs its own crew.
+                            It keeps your access limits.
     --parent <sessionId>    Link the new chat as a child of that session.
                             Defaults to $ADE_CHAT_SESSION_ID in tracked agent shells.
     --no-parent             A separate top-level chat that does not report back.
@@ -1037,7 +1041,7 @@ Work chats
     a move with --to refuses both.
     Same-provider, same-lane forks use the provider's own native fork where
     available; switching provider or lane replays the transcript onto a fresh
-    thread in the target lane's worktree, dropping oldest turns only if the
+    chat in the target lane's worktree, dropping oldest turns only if the
     transcript exceeds the replay budget (a share of the target model's context
     window) or the provider input limit.
 
@@ -1069,9 +1073,10 @@ Agent-focused command-line interface for DAEX.
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
-    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"] [--recommend <machine|here|cloud>]
                                                     Ask the user where that work runs. Answers at once with their saved pick;
-                                                    --change asks for another place when that one can't do it
+                                                    --change asks for another place when that one can't do it;
+                                                    --recommend highlights the place you suggest
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a DAEX Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed DAEX desktop app
@@ -1166,7 +1171,7 @@ Agent-focused command-line interface for DAEX.
     $ daex scouts list | show | ask | create        DAEX Scouts: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -1408,9 +1413,10 @@ Agent-focused command-line interface for DAEX.
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
-    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"] [--recommend <machine|here|cloud>]
                                                     Ask the user where that work runs. Answers at once with their saved pick;
-                                                    --change asks for another place when that one can't do it
+                                                    --change asks for another place when that one can't do it;
+                                                    --recommend highlights the place you suggest
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a DAEX Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed DAEX desktop app
@@ -1505,7 +1511,7 @@ Agent-focused command-line interface for DAEX.
     $ daex scouts list | show | ask | create        DAEX Scouts: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -1851,9 +1857,9 @@ Apple Development
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
 
   Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
-    $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
-    $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
-    $ daex apple release --machine cloud         Paid plan, default account ASC team only
+    $ daex apple release --upload --text         Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
+    $ daex apple release --machine "<Mac>" --upload  Same on a paired Mac (syncs your checkout automatically)
+    $ daex apple release --machine cloud --upload  No Mac or credits needed. Uses your default ASC team.
     $ daex apple release --export-only --text    Export signed .ipa locally without uploading
     $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
 

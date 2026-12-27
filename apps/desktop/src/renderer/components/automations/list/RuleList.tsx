@@ -20,6 +20,8 @@ import type { MachineChipModel } from "../../../state/laneMachineRouting";
 export type RuleMachineView = {
   /** Null when the project is on one machine (no chips then). */
   chip: MachineChipModel | null;
+  /** The computer the row was read from, or null when it is this one (`ruleReadFrom`). */
+  readFrom: string | null;
   /** Non-null while that machine is unreachable. */
   offlineMessage: string | null;
   /**
@@ -264,6 +266,7 @@ export function RuleList({
                   delivery={machine && !machine.isActiveBinding ? null : delivery}
                   selected={key === selectedRuleId}
                   machineChip={machine?.chip ?? null}
+                  readFrom={machine?.readFrom ?? null}
                   offlineMessage={machine?.offlineMessage ?? null}
                   elsewhereReason={machine?.elsewhereReason ?? null}
                   onSelect={() => onSelect(key)}

@@ -1050,6 +1050,16 @@ async function tearDown(): Promise<void> {
   } catch {
     // ignore
   }
+  try {
+    // Pi 1.11+: no new OAuth refresh starts from here. Not awaited: it resolves
+    // with the credential writes, which the capped wait below covers.
+    const dispose = (runtime as Record<string, unknown> | null)?.dispose;
+    if (typeof dispose === "function") {
+      void Promise.resolve((dispose as Callable).call(runtime)).catch(() => undefined);
+    }
+  } catch {
+    // ignore
+  }
   // An OAuth refresh in flight may already have spent the old single-use
   // refresh token; exiting before Pi saves the new one loses the sign-in.
   const writes = await credentialWritesInFlight(runtime);

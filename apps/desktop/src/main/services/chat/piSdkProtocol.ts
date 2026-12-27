@@ -506,11 +506,14 @@ export function isPiSdkAccount(value: unknown): value is PiSdkAccount {
  */
 export type PiSdkSignInRefusal = { providerId: string; providerName: string };
 
-// pi-ai (1.4 and 1.7): `OAuth refresh failed for <provider id>: <the provider's own error>`.
-const PI_OAUTH_REFRESH_FAILURE = /\bOAuth refresh failed for ([A-Za-z0-9._-]+):\s*([^\n]*)/;
+// pi-ai: `OAuth refresh failed for <provider id>: <the provider's own error>`,
+// and since 1.11 the same after `OAuth auth derivation failed for`, when a
+// saved sign-in belongs to another Radius gateway.
+const PI_OAUTH_REFRESH_FAILURE = /\bOAuth (?:refresh|auth derivation) failed for ([A-Za-z0-9._-]+):\s*([^\n]*)/;
 // What a token endpoint answers when the saved sign-in is dead (RFC 6749 §5.2,
-// Kimi's "token refresh unauthorized", a revoked or reused refresh token).
-const PI_OAUTH_REFUSED_WORDS = /\b(?:invalid_grant|invalid_token|invalid_client|unauthorized_client|access_denied|expired_token|token_expired|refresh_token_reused|unauthori[sz]ed|revoked)\b/i;
+// Kimi's "token refresh unauthorized", a revoked or reused refresh token),
+// and the sentences Pi writes itself for Google AI Ultra and Radius (1.12).
+const PI_OAUTH_REFUSED_WORDS = /\b(?:invalid_grant|invalid_token|invalid_client|unauthorized_client|access_denied|expired_token|token_expired|refresh_token_reused|unauthori[sz]ed|revoked|sign-in is no longer valid|sign in to radius again)\b/i;
 // The status a refusal comes with, in each provider's wording: xAI `(HTTP 400)`,
 // Anthropic `status=400`, Kimi `(status 401)`, OpenAI `failed (400)`. A
 // timeout, a 429, a 5xx or no network carries neither, so it stays Pi's error.

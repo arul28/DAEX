@@ -7,9 +7,10 @@ import {
   type SetSessionLeadArgs,
 } from "../../../shared/lead";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
+import { crewWaitsForLine, leadWaitsForLine } from "../../../shared/leadRestLine";
 import { isSessionSnoozed } from "../../../shared/sessionCanonicalState";
 import { scheduledWakeState } from "../../../shared/sessionStatusPresentation";
-import { subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
+import { staysWithSpawner, subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type {
   LaneSummary,
   OpenProjectBinding,
@@ -22,20 +23,28 @@ import {
   canonicalInputFromSummary,
   sessionCanonicalUiState,
   sessionNeedsYou,
-  sessionStatusBucket,
 } from "../../lib/terminalAttention";
-import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import {
+  subscribeAdeCloudLaneComputers,
+  adeCloudLaneComputersNow,
+  useMachineLabelForBinding,
+} from "../../state/adeCloudLaneIndex";
 import {
   localProjectBindingForRoot,
   projectStateKeyForBinding,
   useAppStore,
 } from "../../state/appStore";
+import { isSavedChatsMachineId } from "../../state/cloudSavedChats";
+import { cloudComputerGone, machineOnline, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
+import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
 
 export type LeadCrossMachineSlice = {
   machineId: string;
   machineName: string;
   binding?: OpenProjectBinding | null;
+  online?: boolean;
+  computerGone?: boolean;
   lanes: readonly LaneSummary[];
   sessions: readonly TerminalSessionSummary[];
 };
@@ -354,14 +363,14 @@ export async function generateSessionLeadAvatar(
 
 /* ── How a Lead and its crew are doing ── */
 
-/** Every chat's managed children, by the chat they report to. Read once per list, not once per Lead. */
-export function managedChildrenByParent(
-  sessions: Iterable<TerminalSessionSummary>,
-): ReadonlyMap<string, readonly TerminalSessionSummary[]> {
+type ChildIndex = ReadonlyMap<string, readonly TerminalSessionSummary[]>;
+
+/** Every listed session still with the chat that started it, by that chat. Read once per list, not once per Lead. */
+export function managedChildrenByParent(sessions: Iterable<TerminalSessionSummary>): ChildIndex {
   const byParent = new Map<string, TerminalSessionSummary[]>();
   const seen = new Set<string>();
   for (const session of sessions) {
-    if (session.spawnKind !== "subagent" || session.archivedAt || seen.has(session.id)) continue;
+    if (!staysWithSpawner(session) || session.archivedAt || seen.has(session.id)) continue;
     const parentId = unwrapParentSessionId(session.orchestrationParentSessionId);
     if (!parentId || parentId === session.id) continue;
     seen.add(session.id);
@@ -372,13 +381,42 @@ export function managedChildrenByParent(
   return byParent;
 }
 
+/**
+ * Everything a Lead runs, across every list given: its threads, and what they
+ * started in turn, at any depth. The same crew Work files under it
+ * (`crewLeadIdOf`): a Lead in it keeps its own, and a list earlier in `indexes`
+ * wins when two name the same session. A chat that is no Lead (`isLead: false`)
+ * has only the subagents that report straight to it.
+ */
+export function crewOf(leadId: string | null | undefined, indexes: readonly ChildIndex[], isLead = true): readonly TerminalSessionSummary[] {
+  if (!leadId) return NO_CHILDREN;
+  const crew: TerminalSessionSummary[] = [];
+  const seen = new Set<string>([leadId]);
+  const parents = [leadId];
+  for (let next = 0; next < parents.length; next += 1) {
+    for (const index of indexes) {
+      for (const child of index.get(parents[next]!) ?? NO_CHILDREN) {
+        // A sleeping CLI is listed by its saved copy's id; what it started names its own.
+        const rawId = savedTerminalAddress(child.id)?.sessionId ?? child.id;
+        if (seen.has(child.id) || seen.has(rawId) || (!isLead && child.spawnKind !== "subagent")) continue;
+        seen.add(child.id).add(rawId);
+        crew.push(child);
+        if (isLead && !isEffectiveLeadSession(child)) parents.push(rawId);
+      }
+    }
+  }
+  return crew.length > 0 ? crew : NO_CHILDREN;
+}
+
+const NOOP_SUBSCRIBE = () => () => undefined;
+const ALWAYS_TRUE = () => true;
+const ALWAYS_FALSE = () => false;
+const ALWAYS_NULL = () => null;
+
 const NO_CHILDREN: readonly TerminalSessionSummary[] = [];
 const NO_LANES: readonly LaneSummary[] = [];
-const childrenBySessions = new WeakMap<
-  readonly TerminalSessionSummary[],
-  ReadonlyMap<string, readonly TerminalSessionSummary[]>
->();
-const childrenBySlices = new WeakMap<object, ReadonlyMap<string, readonly TerminalSessionSummary[]>>();
+const childrenBySessions = new WeakMap<readonly TerminalSessionSummary[], ChildIndex>();
+const childrenBySlices = new WeakMap<object, ChildIndex>();
 
 /**
  * The active tab's effective project binding and state key (`null` when `enabled` is false).
@@ -438,49 +476,61 @@ export function useActiveTabBoundMachineSlice(enabled: boolean): LeadCrossMachin
     };
   }));
   const machineName = useMachineLabelForBinding(binding);
+  const remoteTargetId = enabled && binding?.kind === "remote" ? binding.targetId : null;
+  const syncedOnline = useSyncExternalStore(
+    remoteTargetId ? subscribeCloudConnectionOnline : NOOP_SUBSCRIBE,
+    remoteTargetId ? () => machineOnline(remoteTargetId) : ALWAYS_TRUE,
+    remoteTargetId ? () => machineOnline(remoteTargetId) : ALWAYS_TRUE,
+  );
+  const syncedGone = useSyncExternalStore(
+    remoteTargetId ? subscribeCloudConnectionOnline : NOOP_SUBSCRIBE,
+    remoteTargetId && binding ? () => cloudComputerGone(binding) : ALWAYS_FALSE,
+    remoteTargetId && binding ? () => cloudComputerGone(binding) : ALWAYS_FALSE,
+  );
+  const cloudComputers = useSyncExternalStore(
+    remoteTargetId ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
+    remoteTargetId ? adeCloudLaneComputersNow : ALWAYS_NULL,
+    ALWAYS_NULL,
+  );
   return useMemo<LeadCrossMachineSlice | null>(() => {
     if (!enabled || !sessions?.length) return null;
+    const isRemote = binding?.kind === "remote";
+    const gone = isRemote ? (syncedGone || cloudComputerGone(binding)) : false;
+    const online = isRemote
+      ? (!gone && !isSavedChatsMachineId(binding.targetId) && syncedOnline)
+      : true;
     return {
       machineId: machineIdForBinding(binding),
       machineName,
       binding,
+      online,
+      computerGone: gone,
       lanes,
       sessions,
     };
-  }, [binding, enabled, lanes, machineName, sessions]);
+  }, [binding, cloudComputers, enabled, lanes, machineName, sessions, syncedGone, syncedOnline]);
 }
 
-/** A chat's managed children inside one session list, WeakMap-cached per list reference. */
-export function managedChildrenInSessions(
-  sessions: readonly TerminalSessionSummary[] | null | undefined,
-  parentSessionId: string | null | undefined,
-): readonly TerminalSessionSummary[] {
-  if (!parentSessionId || !sessions?.length) return NO_CHILDREN;
+const NO_INDEX: ChildIndex = new Map();
+
+/** {@link managedChildrenByParent} of one session list, cached per list reference. */
+export function childIndexOfSessions(sessions: readonly TerminalSessionSummary[] | null | undefined): ChildIndex {
+  if (!sessions?.length) return NO_INDEX;
   let index = childrenBySessions.get(sessions);
-  if (!index) {
-    index = managedChildrenByParent(sessions);
-    childrenBySessions.set(sessions, index);
-  }
-  return index.get(parentSessionId) ?? NO_CHILDREN;
+  if (!index) childrenBySessions.set(sessions, index = managedChildrenByParent(sessions));
+  return index;
 }
 
-/** A chat's managed children on other machines. Every open chat asks, so each store update is indexed once. */
-export function managedChildrenOnOtherMachines(
-  slices: Readonly<Record<string, Pick<LeadCrossMachineSlice, "sessions">>>,
-  parentSessionId: string | null | undefined,
-): readonly TerminalSessionSummary[] {
-  if (!parentSessionId) return NO_CHILDREN;
+/** The same over the other machines' lists. Every open chat asks, so each store update is indexed once. */
+export function childIndexOfMachines(slices: Readonly<Record<string, Pick<LeadCrossMachineSlice, "sessions">>>): ChildIndex {
   let index = childrenBySlices.get(slices);
-  if (!index) {
-    index = managedChildrenByParent(Object.values(slices).flatMap((slice) => slice.sessions));
-    childrenBySlices.set(slices, index);
-  }
-  return index.get(parentSessionId) ?? NO_CHILDREN;
+  if (!index) childrenBySlices.set(slices, index = managedChildrenByParent(Object.values(slices).flatMap((slice) => slice.sessions)));
+  return index;
 }
 
 export type LeadCrewSummary = {
   isLeadRunning: boolean;
-  /** Child chats at work, in any lane, and the subagents running inside the Lead's own session. */
+  /** Child chats at work, in any lane, and the subagents running inside the Lead's own session. One that only waits is not at work. */
   activeCrewCount: number;
   totalCrewCount: number;
   /** The child chats among the active crew. */
@@ -494,8 +544,10 @@ export type LeadCrewSummary = {
   hasFailed: boolean;
   /** At rest with nothing left to do. */
   isDone: boolean;
-  /** Snoozed, parked on a scheduled wake, or only watching a pull request or a monitor. */
+  /** It, or a child of it, is parked on a scheduled wake or only watches a pull request or a monitor. */
   isWaiting: boolean;
+  /** What it waits for then, in words; null when there is nothing to name. */
+  waitsFor: string | null;
 };
 
 /**
@@ -518,20 +570,24 @@ export function summarizeLeadCrew(
     ?? ((phase === "running" || phase === "starting") && !watching);
 
   const activeThreads: TerminalSessionSummary[] = [];
+  const restingThreads: TerminalSessionSummary[] = [];
   let waitingThread: TerminalSessionSummary | null = null;
   let waitingThreadCount = 0;
   let anyFailed = phase === "failed";
   for (const child of children) {
     const input = canonicalInputFromSummary(child, nowMs);
-    const childPhase = sessionCanonicalUiState(input).phase;
+    const { phase: childPhase, liveness } = sessionCanonicalUiState(input);
     if (childPhase === "needs_you" || sessionNeedsYou(input)) {
       waitingThread ??= child;
       waitingThreadCount += 1;
       continue;
     }
     if (childPhase === "failed") anyFailed = true;
-    if (subagentKeepsParentBusy(child, nowMs) || sessionStatusBucket(input) === "running") {
+    // `stale` is none: its turn or its background job has said nothing for hours.
+    if ((childPhase === "running" || childPhase === "starting") && liveness !== "pr_watch" && liveness !== "monitoring") {
       activeThreads.push(child);
+    } else if (subagentKeepsParentBusy(child, nowMs)) {
+      restingThreads.push(child);
     }
   }
 
@@ -543,7 +599,7 @@ export function summarizeLeadCrew(
     || Boolean(leadInput && sessionNeedsYou(leadInput));
   const hasFailed = anyFailed && !needsYou && !atWork;
   const isWaiting = lead != null && !isLeadRunning
-    && (watching || isSessionSnoozed(lead, nowMs) || scheduledWakeState(lead.nextWakeAt, nowMs) === "pending");
+    && (watching || restingThreads.length > 0 || isSessionSnoozed(lead, nowMs) || scheduledWakeState(lead.nextWakeAt, nowMs) === "pending");
   return {
     isLeadRunning,
     activeCrewCount,
@@ -556,6 +612,8 @@ export function summarizeLeadCrew(
     isDone: !atWork && !needsYou && !hasFailed && !isWaiting
       && (phase === "ready" || phase === "idle" || phase === "ended"),
     isWaiting,
+    waitsFor: (lead && leadWaitsForLine(lead, nowMs)) ?? crewWaitsForLine(restingThreads, nowMs)
+      ?? (leadState?.liveness === "monitoring" ? "Waiting for a background job" : null),
   };
 }
 
@@ -634,7 +692,7 @@ export function collectLeadManagedChildren(args: {
   );
 }
 
-/* ── "Show background activity": the parts of a Lead's thread it keeps quiet about, per chat ── */
+/* ── "Show every step": the parts of a Lead's thread it keeps quiet about, per chat ── */
 
 const BACKGROUND_ACTIVITY_KEY = "ade.lead.showBackgroundActivity.v1";
 const BACKGROUND_ACTIVITY_MAX = 100;

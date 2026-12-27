@@ -67,6 +67,7 @@ export type FeatureAnalyticsAction =
   | "turn_kept_waiting"
   | "turn_nudged"
   | "turn_retried"
+  | "copilot_session_recovery"
   | "new_lane_launch"
   | "voice_conversation_started"
   | "voice_conversation_ended"
@@ -127,6 +128,8 @@ export type FeatureAnalyticsOutcome =
   | "kept"
   | "re_asked"
   | "skipped_budget"
+  | "continued"
+  | "refreshed"
   | "player_apple"
   | "player_spotify";
 
@@ -612,6 +615,25 @@ export function captureTurnRecoveryAnalytics(args: {
     // One event per click: how often Restart is needed, and whether it works.
     dedupeSuffix: randomUUID(),
   });
+}
+
+/** What a person chose when Copilot lost a chat's conversation. */
+export type CopilotSessionRecoveryOutcome = Extract<FeatureAnalyticsOutcome, "continued" | "refreshed" | "cancelled">;
+
+/**
+ * Copilot lost a chat's conversation and the person chose how to go on: a new
+ * one with the recap (`continued`) or without (`refreshed`), both counted once
+ * it opened, or nothing sent (`cancelled`). Never the chat, the recap, its
+ * size, or the message. No provider: the action names it.
+ */
+export function captureCopilotSessionRecoveryAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  surface: ProductAnalyticsSurface;
+  outcome: CopilotSessionRecoveryOutcome;
+}): void {
+  // One event per answered card: the product question is the share of each
+  // choice, which an hourly dedupe would flatten. The suffix is local only.
+  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "copilot_session_recovery", dedupeSuffix: randomUUID() });
 }
 
 /**

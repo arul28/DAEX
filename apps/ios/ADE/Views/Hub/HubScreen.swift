@@ -494,7 +494,7 @@ struct HubRootView: View, Equatable {
         .adeAtmosphericBackground(.ambient)
         .navigationDestination(for: PhonePage.self) { page in
           switch page {
-          case .scouts: PersonalChatsScreen(place: scoutsPlace)
+          case .scouts: PersonalChatsScreen(place: scoutsPlace, onClose: { personalChatsPresented = false })
           case .step(let step): ScoutsStepPage(step: step, place: scoutsPlace)
           }
         }
@@ -1228,9 +1228,10 @@ struct HubRootView: View, Equatable {
       .repoOriginUrl
     let identity = gitHubIdentityByCard[project.id]
       ?? workRepoIdentity(owner: project.repoOwner, name: project.repoName)
+      ?? hostedRepoIdentity(originUrl: ownerOrigin)
       ?? workRepoIdentity(originUrl: ownerOrigin)
     if let identity,
-       let matched = AccountProjectStore.shared.liveProjects.first(where: { accountProjectGitHubIdentities($0).contains(identity) }) {
+       let matched = AccountProjectStore.shared.liveProjects.first(where: { accountProjectIdentities($0).contains(identity) }) {
       syncService.openAccountProjectScope(matched.id)
       return
     }
@@ -1503,9 +1504,9 @@ private struct HubRosterScroll<Rows: View>: View {
     }
     .onScrollGeometryChange(for: Frame.self) { geometry in
       Frame(
-        width: geometry.containerSize.width,
-        viewport: geometry.containerSize.height,
-        length: geometry.contentSize.height
+        width: geometry.containerSize.width.rounded(),
+        viewport: geometry.containerSize.height.rounded(),
+        length: geometry.contentSize.height.rounded()
       )
     } action: { _, frame in
       if abs(frame.width - page.frame.width) > 0.5 {

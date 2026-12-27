@@ -541,6 +541,7 @@ function SessionContextMenuPanel({
   const statusModel = sessionStatusChangeModel({
     session,
     waitingReason: statusWaitingReason ?? null,
+    isLead: Boolean(effectiveLead),
   });
   /** Every status entry is the same write as a board drop. */
   const changeStatus = (target: WorkBoardMoveTarget): void => {
@@ -747,9 +748,13 @@ function SessionContextMenuPanel({
         </>
       ) : null}
 
-      <MenuSeparator />
-      <MenuSectionLabel>Snooze</MenuSectionLabel>
-      {snoozeItems}
+      {isLead ? null : (
+        <>
+          <MenuSeparator />
+          <MenuSectionLabel>Snooze</MenuSectionLabel>
+          {snoozeItems}
+        </>
+      )}
     </>
   );
 
@@ -1215,7 +1220,7 @@ function SessionContextMenuPanel({
             {cloud.wake.label}
           </button>
         ) : null}
-        {isSettled ? (
+        {isLead ? null : isSettled ? (
           <button type="button" role="menuitem" className={MENU_ITEM_CLASS} onClick={() => { void unsettleSession(session, binding); onClose(); }}>
             <MenuRowIcon icon={ArrowCounterClockwise} />
             Unsettle
@@ -1226,15 +1231,17 @@ function SessionContextMenuPanel({
             Settle
           </button>
         )}
-        <MenuSubmenu
-          role="menuitem"
-          label="Snooze"
-          icon={<MenuRowIcon icon={ClockCountdown} />}
-          className={MENU_ITEM_CLASS}
-          onOpen={() => setSnoozePresets(resolveSnoozePresets())}
-        >
-          {snoozeItems}
-        </MenuSubmenu>
+        {isLead ? null : (
+          <MenuSubmenu
+            role="menuitem"
+            label="Snooze"
+            icon={<MenuRowIcon icon={ClockCountdown} />}
+            className={MENU_ITEM_CLASS}
+            onOpen={() => setSnoozePresets(resolveSnoozePresets())}
+          >
+            {snoozeItems}
+          </MenuSubmenu>
+        )}
         {workGroupItem}
         {renaming ? renameInput : canRename ? renameItem : null}
         {pinAndGridItems}
@@ -1551,7 +1558,7 @@ function SessionContextMenuPanel({
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-promote-lead"
-          title="Group spawned threads cleanly under this chat and track multi-agent work from one place."
+          title="Group spawned chats cleanly under this chat and track multi-agent work from one place."
           onClick={() => {
             onPromoteToLead(session, binding);
             onClose();
@@ -1577,14 +1584,14 @@ function SessionContextMenuPanel({
               role="menuitemcheckbox"
               aria-checked={leadBackgroundShown}
               data-testid="session-menu-lead-background"
-              title="Show what the Lead does by itself between your messages: reports from its threads and quiet turns."
+              title="Show everything in this chat: the Lead's steps and thoughts, and reports from its chats."
               onClick={() => {
                 setLeadBackgroundActivityShown(session.id, !leadBackgroundShown);
                 onClose();
               }}
             >
               <MenuRowIcon icon={leadBackgroundShown ? EyeSlash : Eye} />
-              {leadBackgroundShown ? "Hide background activity" : "Show background activity"}
+              {leadBackgroundShown ? "Hide the steps" : "Show every step"}
             </button>
             {onSaveLeadAsScout ? (
               <button
@@ -1607,7 +1614,7 @@ function SessionContextMenuPanel({
                 type="button"
                 className={MENU_ITEM_CLASS}
                 data-testid="session-menu-demote-lead"
-                title="Convert back to a regular Work chat and return its managed threads to Work"
+                title="Convert back to a regular Work chat and return its managed chats to Work"
                 onClick={() => {
                   onDemoteFromLead(session, binding);
                   onClose();

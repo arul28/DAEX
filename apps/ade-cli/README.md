@@ -172,7 +172,7 @@ ade init /path/to/project          # adds an explicit path
 
 - A folder on a drive that is not connected (an unplugged `/Volumes/…` disk, a missing drive letter or share, an unmounted `/mnt` point) is unknown, never gone, so `prune` keeps it.
 - `projects clone` without `--path` clones beside the other projects; a `--path` for another computer must be absolute there (a leading `~` is that computer's home).
-- The account's project list lives on the account server. A machine's copies join it after each heartbeat, but after the first fill a copy only links to a project already on the account: the server answers `not_on_account` for the rest. `projects add --account` (`projects.addToAccount`) asks the server to add the project (`POST /account/projects`, idempotent; a removed project comes back), then sends a heartbeat so this folder links as its copy. It needs a GitHub origin and `daex login`. `projects clone` does the same for what it clones, as the desktop's Add project does; signed out, the clone still succeeds with a note.
+- The account's project list lives on the account server. A machine's copies join it after each heartbeat, but after the first fill a copy only links to a project already on the account: the server answers `not_on_account` for the rest. `projects add --account` (`projects.addToAccount`) asks the server to add the project (`POST /account/projects`, idempotent; a removed project comes back), then sends a heartbeat so this folder links as its copy. It needs a GitHub or DAEX-hosted origin and `daex login`; a folder with no remote is only on this computer and never gets an account row. `projects clone` does the same for what it clones, as the desktop's Add project does; signed out, the clone still succeeds with a note.
 - `ade projects remove` removes only the entry. Deleting the folder is the person's act: the desktop **Remove project** dialog calls `projects.inspectRemoval` (changed files, unpushed commits, stashes, what runs), then `projects.removeCopy` with `deleteFolder` and the `stateToken` it saw. `projects.removeCopy` refuses agents and any role below cto, so no `ade` command wraps it.
 - A project with a git origin shows the account's shared name and icon (`project.name` / `project.icon` under `repo:<origin>` in account settings, or `project-record.json` in the project's folder in DAEX's home with sync off) on every machine.
 
@@ -481,7 +481,7 @@ ade devices --text                                                 # every devic
 ade devices use ios@"Mac mini"                                      # keep this chat's iPhone on that machine; device commands follow it as --machine does (use ios@here to undo)
 ade devices current                                                # this chat's choice per kind
 ade devices use ios@cloud                                          # the ADE Cloud iPhone (any machine; when the account has it), then ade apple … drives it
-ade apple release --machine cloud [--build-number N] [--team ID] # a signed App Store build sent to App Store Connect (TestFlight) with no Mac and no phone; paid plans; the account's App Store Connect key
+ade apple release --machine cloud --upload [--build-number N] [--team ID] # a signed App Store build sent to App Store Connect (TestFlight) with no Mac and no phone; Free and paid plans (monthly build limit); the account's default App Store Connect key (enabled for DAEX Cloud)
 ade terminal list --lane lane-id --text
 ade terminal resume --terminal session-id --text
 ade terminal write --terminal session-id --data "y" --submit   # type keys, then Enter; --data reads \n, \r, \t, \\ and \xNN (\x03 is Ctrl+C); --raw sends the text as given
@@ -504,7 +504,7 @@ ade chat read session-id --page --cursor 4096 --limit 20 --max-chars 8000 --text
 ade chat status session-id --text                            # live turn phase (exit 0 running or waiting on background work / 1 idle / 2 blocked; `phase` in --json says `waiting`); adds a `resume` line while a usage limit is live and a `pending` line while an effort/fast-mode change waits for background work
 ade chat goal session-id --objective "Ship it"               # set the chat's goal, for every provider that has goals; --status paused|active pauses or resumes, --clear clears; --status blocked|complete is Codex only
 ade chat resume-now session-id --text                        # alias `resume`: send the usage-limit continue prompt now instead of waiting for the reset
-ade chat switch-account session-id --account work --text     # move a Claude/Codex chat to another account; same thread; refused while a turn runs
+ade chat switch-account session-id --account work --text     # move a Claude/Codex chat to another account; same conversation; refused while a turn runs
                                                              # exit 1 when the host refuses (no live usage limit, or a resume already in flight); --json carries { ok, reason, message }
 ade actions run chat.updateSession --input-json '{"sessionId":"session-id","autoContinueAtUsageLimit":true}'   # the desktop pill's "Turn on" / "Try again": re-arm auto-resume after it was paused or opted out (false turns it off)
 ade chat message session-id --kind auto --text-file - <<'EOF'  # long or multi-line text from a file or stdin; also on send, steer and side; --prompt-file is the same flag, and both work on create. On Windows `daex.cmd` cuts an argument at its first line break, so never pass multi-line text as an argument
@@ -632,7 +632,7 @@ ade usage turns --group-by session --provider codex --days 7 --limit 10 --text  
 ade router routes --provider codex --limit 20 --text  # rated routes (harness × model × effort) with score, cost, and who bills it
 ade router pick "fix the parser bug" --provider codex --model gpt-6-sol --kind light_edit --text  # dry-run the route the router would pick for one task
 ade router shadow --days 7 --text                     # what the shadow router would have changed for recent subagents (changes no turn)
-ade router efficiency --days 7 --text                 # what it would have saved across every chat thread (turn-ledger replay) and subagent, at list prices
+ade router efficiency --days 7 --text                 # what it would have saved across every chat (turn-ledger replay) and subagent, at list prices
 ade router refresh --text                             # fetch the newest model registry (signed-in accounts)
 ade --role cto usage refresh --text                # live Claude/Codex quota only (same snapshot layout as `usage snapshot`)
 ade --role cto usage refresh --history --text      # local provider history + costs
@@ -672,7 +672,7 @@ ade --role cto actions run ai.piLoginStart --input-json '{"providerId":"anthropi
 ade actions call stream_events --arg category=runtime --json                                 # drain piAuthStatus prompts/notices raised by an in-flight sign-in
 ade --role cto actions run ai.piLoginSubmit --input-json "$(jq -n --arg v "$PI_API_KEY" '{providerId:"anthropic",requestId:"req-1",value:$v}')"  # answer a prompt; keep the value out of argv and shell history
 ade --role cto actions run ai.piLoginCancel --input-json '{"providerId":"anthropic"}'
-ade --role cto actions run cto_state.refreshContext --json          # give the CTO a fresh provider thread (CTO-only; the conversation, notes and open work carry over)
+ade --role cto actions run cto_state.refreshContext --json          # give the CTO a fresh provider session (CTO-only; the conversation, notes and open work carry over)
 ade --role cto actions run cto_memory.updateNotes --input-json '{"scope":"project","text":"- Deploys go through the release lane"}' --json
 ade --role cto actions run cto_memory.updateOpenWork --input-json '{"op":"add","text":"Land the login fix"}' --json
 ade actions run chat.setScheduledWorkItemPaused --input-json '{"sessionId":"chat-123","scheduleId":"cron-abc","paused":true}' --text
@@ -727,7 +727,7 @@ ade help --json                                     # the command catalog as JSO
 - **Provider keys** are not project secrets, so `ade secrets` does not cover them. `ai.storeApiKey` / `ai.deleteApiKey` / `ai.listApiKeys` act on the project's store (`<project>/.ade/secrets`). The writers are CTO-only; the list is not (it names providers, never keys). Build `--input-json` from an environment variable and never log the result.
 - **`computer_use_artifacts.ingestSceneSnapshot`** is not a second `ade proof attach`. It is CTO-only, takes no bytes, and accepts only a path inside the project's `.ade/artifacts/computer-use`: it lets the desktop's Proof button file bytes it already wrote when the broker runs in the runtime. Agents use `ade proof attach` and `ingest_computer_use_artifacts`, which check owner claims and the import root.
 - **CTO state.** There is no `ade cto`; use `ade actions run`.
-  - `cto_state.refreshContext` (CTO-only) gives the CTO a fresh provider thread: the chat stays, and the thread gets the doctrine, notes, open work, live project state and last 40 messages. A CTO mid-turn refreshes when the turn ends.
+  - `cto_state.refreshContext` (CTO-only) gives the CTO a fresh provider session: the chat stays, and the new session gets the doctrine, notes, open work, live project state and last 40 messages. A CTO mid-turn refreshes when the turn ends.
   - `cto_memory.updateNotes` replaces one notes file (`project`: `.ade/cto/MEMORY.md`, 4096 bytes; `user`: notes about the person for every project on this machine, 2048 bytes). Over the cap, the coldest project lines already in the file move to the archive; it refuses for `user` (those notes are shared by every project), when there is no archive, or when the added lines alone pass the cap. `cto_memory.updateOpenWork` adds, completes, reopens or removes one item. `cto_memory.searchArchive` searches the archive (notes that left the notes, fold facts, discoveries, story versions) and `cto_memory.recallArchived` pins an entry again. `getSnapshot` and `recordDiscovery` are open to every role; everything else is CTO-only.
   - `cto_state.dismissOnboarding` and `resetOnboarding` do not exist (an unknown-action error); `getOnboardingState` and `completeOnboardingStep` do.
 - **`ade tools`** is not a service action: the pinned-tool cache belongs to the machine's file system, so the command calls `src/services/tools/` in-process and works with no desktop or brain. The desktop's `agentToolsCacheService` is the same module behind an IPC feed for onboarding.

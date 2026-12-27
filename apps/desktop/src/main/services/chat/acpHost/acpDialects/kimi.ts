@@ -78,7 +78,7 @@ import {
   type AcpTurnFailure,
   type AcpTurnOutcomeCheck,
 } from "../acpHostTypes";
-import type { AcpPromptResponse } from "../acpProtocolTypes";
+import type { AcpPromptResponse, AcpRpcErrorPayload } from "../acpProtocolTypes";
 import { kimiCodeConfigHome } from "../../../shared/providerConfigHomes";
 import {
   ADE_CLIENT_INFO,
@@ -299,10 +299,11 @@ function boundedKimiText(text: string): string {
 }
 
 /**
- * The failure a `turn.ended` record describes, if any. Kimi's ACP server
- * answers a failed turn with `end_turn` and no error (2.8.1 `events-map.ts`
+ * The failure a `turn.ended` record describes, if any. Kimi 2.8.1's ACP server
+ * answers a failed turn with `end_turn` and no error (`events-map.ts`
  * `turnEndReasonToStopReason`), except a filtered reply (`refusal`) and a
  * sign-in error (rejected). Its error payload is `{ code, message, retryable }`.
+ * 2.10.0 rejects the prompt instead (`kimiPromptErrorFailure`).
  */
 function kimiTurnFailure(ended: KimiTurnEnded | null): AcpTurnFailure | null {
   if (ended?.reason !== "failed") return null;
@@ -326,6 +327,20 @@ function kimiTurnFailure(ended: KimiTurnEnded | null): AcpTurnFailure | null {
 }
 
 /**
+ * A failed turn as Kimi 2.10.0 and 2.11.0 report it (`events-map.ts`
+ * `answerForTurnEnd`; captured from both against a stub model server):
+ * `session/prompt` is rejected with -32603 and the turn error's code in
+ * `data.code` (`provider.rate_limit`). A sign-in error is -32000, and a prompt
+ * Kimi did not start (busy, held or changed session) is -32600 with its own
+ * `data.code`; both stay errors.
+ */
+function kimiPromptErrorFailure(error: AcpRpcErrorPayload): AcpTurnFailure | null {
+  const code = error.code === -32603 ? kimiText(kimiRecord(error.data)?.code) : null;
+  return code ? kimiTurnFailure({ reason: "failed", error: { code, message: error.message } }) : null;
+}
+
+/**
+ * For a build that answers a failed turn with `end_turn` (2.8.1).
  * Taken before a prompt: finds the session's main wire log and notes where it
  * ends. The check reads what the turn appended, once when the prompt answers
  * (and once more shortly after when the line is not there yet). No polling.
@@ -402,8 +417,10 @@ export const kimiDialect = defineAcpDialect({
   binaryNames: ["kimi"],
   buildSpawnPlan,
   nativeModeValue: kimiNativeModeValue,
-  // A rate limit, a network or a provider error arrives as `end_turn`; the
+  // A rate limit, a network or a provider error rejects the prompt
+  // (`kimiPromptErrorFailure`). 2.8.1 answers `end_turn` instead, and the
   // session's wire log says the turn failed (`watchKimiTurnOutcome`).
+  promptErrorFailure: kimiPromptErrorFailure,
   turnOutcome: watchKimiTurnOutcome,
 
   // 0.39.1, 2.1.1, 2.3.1 and 2.8.1 answer a `session/cancel` REQUEST with -32601:

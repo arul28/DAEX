@@ -62,7 +62,7 @@ async function claimedLane() {
   git("config", "core.untrackedCache", "false");
   write(root, ".gitignore", ".ade/\nnode_modules/\n");
   const a = { version: "1.0.0", resolved: "https://r.test/a.tgz", integrity: "sha512-a" };
-  for (const dir of ["", "apps/web/", "docs/"]) {
+  for (const dir of ["", `${path.posix.dirname(WEB)}/`, `${path.posix.dirname(DOCS)}/`]) {
     write(root, `${dir}package.json`, { dependencies: { a: "*" } });
     write(root, `${dir}package-lock.json`, { lockfileVersion: 3, packages: { "": { dependencies: { a: "*" } }, "node_modules/a": a } });
     write(root, `${dir}node_modules/a/index.js`, "a");

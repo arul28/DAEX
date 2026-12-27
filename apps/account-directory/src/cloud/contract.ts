@@ -641,9 +641,10 @@ export type CloudInstance = {
   /**
    * `restedAt`: when it began the rest its backups are from (any start
    * ends it); a delete that sends it back as `onlyIfRestedAt` goes only while
-   * that rest holds. Absent from an older server.
+   * that rest holds. Absent from an older server. `savedAt`: when it last
+   * reported its save, so what it read from then on is from this rest.
    */
-  backups?: { saved: boolean; problems: CloudBackupProblem[]; restedAt?: number | null } | null;
+  backups?: { saved: boolean; problems: CloudBackupProblem[]; restedAt?: number | null; savedAt?: number | null } | null;
   /** The files git ignores on it, as it last read them: no saved copy holds them. Null before its first read. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -879,7 +880,20 @@ export type CloudLaneWork = {
   checkedAt: number;
   unpushed: boolean;
   prState: "draft" | "open" | "merged" | "closed" | null;
+  /**
+   * The pull request of each lane's current branch, never of a branch the lane
+   * had before (at most `CLOUD_LANE_WORK_MAX_PRS`). Older computers and
+   * servers leave it out: `prState` then names no lane.
+   */
+  prs?: CloudLaneWorkPr[];
+  /**
+   * Docker on the computer holds containers or volumes, which no saved copy
+   * has. Left out when the computer couldn't say.
+   */
+  dockerData?: boolean;
 };
+export type CloudLaneWorkPr = { laneId: string; state: "draft" | "open" | "merged" | "closed"; number: number };
+export const CLOUD_LANE_WORK_MAX_PRS = 50;
 
 /** What a part of a computer's disk holds. `caches` and `docker` can be cleared from ADE. */
 export const CLOUD_DISK_USAGE_KINDS = ["repository", "dependencies", "docker", "android", "caches", "other"] as const;
@@ -1087,6 +1101,8 @@ export type CloudIdleCleanupEntry = {
   timersDontCount?: boolean;
   /** A scout's own computer: it holds no lane, and its memory, skills and routines stay in the account. */
   scout?: { name: string | null };
+  /** A borrowed computer, as a sentence names it: "the DAEX Cloud Mac used by \"Fix the login\"". Older servers leave it out. */
+  borrowed?: string | null;
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -1574,14 +1590,17 @@ export type CloudFreePlan = {
   github?: CloudFreePlanGithub;
 };
 
-/** Days a GitHub account must be old before its ADE account gets free hours (a card with no charge skips the wait). */
+/** Minimum age for a GitHub account to verify a Free account and raise its limits. */
 export const CLOUD_FREE_GITHUB_MIN_AGE_DAYS = 30;
 
 /**
  * The free plan's GitHub rules, on the free plan only (`ok` on a paid plan).
- * - `ok`: nothing is held (the account claimed its GitHub account, or used ADE Cloud before the rules).
- * - `no_github`: no GitHub account is connected (or the connection ended), so no free hours yet.
- * - `too_new`: the GitHub account is younger than 30 days; free hours start at `oldEnoughAt`, or now with a card (no charge).
+ * - `ok`: nothing is held. While admission is open this includes Free accounts
+ *   without GitHub or with a GitHub account younger than 30 days. They keep
+ *   their credits if admission closes.
+ * - `no_github`: admission is closed and there is no usable GitHub account.
+ * - `too_new`: admission is closed and the GitHub account is younger than 30 days.
+ *   Free credits start at `oldEnoughAt` or now with a card (no charge).
  * - `used`: that GitHub account already gives another ADE account its free plan.
  * - `checking`: GitHub couldn't be asked yet; ADE tries again in a few minutes.
  * While not `ok`, the free plan's hours are 0. Paid plans, earned hours and extra hours still work.
@@ -1592,7 +1611,11 @@ export type CloudFreePlanGithub = {
   state: CloudFreePlanGithubState;
   /** When a `too_new` GitHub account turns 30 days old (ms); null otherwise. */
   oldEnoughAt: number | null;
-  /** A card saved with no charge starts the free hours now (`POST /cloud/billing/free-unlock`): only for `too_new`. */
+  /**
+   * Offer a card at no charge (`POST /cloud/billing/free-unlock`). With `ok`
+   * this is optional verification to raise limits on Free. With `too_new`
+   * it also lifts the age hold. Use `state` to tell whether GitHub holds credits.
+   */
   canUnlockWithCard: boolean;
   /** The connected GitHub login, for `too_new` and `used`; null otherwise. */
   githubLogin: string | null;
@@ -1792,9 +1815,9 @@ export type CloudPlanCleanupDone = {
   at: number;
   planId: CloudPlanId;
   /** Freed: `pushed` (the name older apps read) is true when each lane's work was saved first. `laneKept` when the lane stays without a computer. */
-  freed: Array<{ name: string; branch: string | null; laneKept: boolean; pushed?: boolean }>;
+  freed: Array<{ name: string; branch: string | null; laneKept: boolean; pushed?: boolean; /** The chat that borrowed it, and its repository. */ runnerChatId?: string; runnerProjectOrigin?: string }>;
   /** Kept because its lanes' work couldn't all be saved; it stays until the person deletes it or picks again. */
-  kept: Array<{ name: string; reason: string }>;
+  kept: Array<{ name: string; reason: string; runnerChatId?: string; runnerProjectOrigin?: string }>;
 };
 
 /** `over_plan_disk` came from older servers only. At `out_of_hours` a Small computer's timed wake-ups stay (except on an account with no free plan). */
@@ -2020,11 +2043,13 @@ export type CloudIdleHeldWords = {
  * chats; it saves and pushes nothing.
  */
 export function idleHeldWords(
-  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "branch" | "idleDays" | "usualDays" | "ignoredFiles" | "deletesAt"> & { held: NonNullable<CloudIdleCleanupEntry["held"]> },
+  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "borrowed" | "branch" | "idleDays" | "usualDays" | "ignoredFiles" | "deletesAt"> & {
+    held: NonNullable<CloudIdleCleanupEntry["held"]>;
+  },
   now: number,
 ): CloudIdleHeldWords {
   const laneName = entry.laneName?.trim() || null;
-  const subject = laneName ? `${laneName}'s computer` : entry.name?.trim() || "a computer without a lane";
+  const subject = laneName ? `${laneName}'s computer` : entry.borrowed || entry.name?.trim() || "a computer without a lane";
   const kind = entry.held.kind ?? idleHeldKindOf(entry.held.reason);
   let reason = idleHeldReasonNow(entry.held.reason.trim());
   if (reason.startsWith(CLOUD_BACKUP_NOT_SAVED_SENTENCE) && reason.length > CLOUD_BACKUP_NOT_SAVED_SENTENCE.length) {
@@ -2273,6 +2298,11 @@ export type CloudChatRowInput = {
   /** True: the computer knows whom the chat reports to. Without it a null `parentChatId` or `spawnKind` says nothing. */
   parentKnown?: boolean;
   /**
+   * For a `peer`: whether a person took the chat over or moved it out by hand,
+   * so it leaves its Lead's crew. Left out by older computers.
+   */
+  reportingTakenOver?: boolean;
+  /**
    * The chat's settings as its composer shows them (thinking level, Fast,
    * preset, access mode), so a client shows the same ones while the computer
    * rests. Older computers leave it out; older servers drop it.
@@ -2304,6 +2334,18 @@ export type CloudChatRowInput = {
    * Left out: an older computer that says nothing about it (`cloudSessionLeadOf`).
    */
   lead?: SessionLeadConfig | null;
+  /**
+   * ISO time the chat started. Lists sort by it, so a resting chat keeps its
+   * place. Left out by older computers: a client then has only `lastActivityAt`.
+   */
+  startedAt?: string | null;
+  /** The chat's one-line status note, as the chat wrote it; null: none. Left out: an older computer that says nothing about it. */
+  statusNote?: string | null;
+  /**
+   * What a Lead waited for when its computer saved it ("Waiting for 2 threads", `leadRestLine`); it goes before its note.
+   * Null: nothing. Left out: no Lead, or an older computer.
+   */
+  restLine?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -3309,6 +3351,9 @@ export type CloudSessionRowInput = {
   snoozedUntil?: string | null;
   settledAt?: string | null;
   workGroup?: SessionWorkGroup | null;
+  /** When it started, and its status note, as on a chat's row. Older computers leave them out. */
+  startedAt?: string | null;
+  statusNote?: string | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {
@@ -3488,7 +3533,9 @@ export type CloudProjectOverview = {
   /** The first page of the project's saved chats (`GET /cloud/chats` reads the rest with `nextChatCursor`). */
   chats: CloudChatRow[];
   nextChatCursor: string | null;
+  /** The newest saved CLIs and shells. `nextSessionCursor`: there are more (`GET /cloud/sessions`); older servers leave it out. */
   sessions: CloudSessionRow[];
+  nextSessionCursor?: string | null;
   git: CloudGitSummaryCounts[];
   deletingSoon: Array<{ instanceId: string; laneId: string | null; deletesAt: number }>;
   checkedAt: number;
@@ -4297,6 +4344,20 @@ export type CloudLaunchRecord = {
    */
   computerInUse?: boolean;
   /**
+   * The launch ended because its computer was deleted. `cancelled`: nothing is
+   * left to do, its agent had started or the person deleted the lane.
+   * `failed`: neither, and a Retry makes a new computer unless the agent
+   * stage had begun. Absent otherwise, and from an older server.
+   */
+  computerDeleted?: boolean;
+  /**
+   * The computer that the lane of an ended launch was on last (after a move,
+   * the new one) is deleted, and by whom: the `person` (the lane or its
+   * project), or `other` (a cleanup, a free, a provider that lost it). Only on
+   * a launch read by its id. Absent while that computer is there.
+   */
+  computerDeletedBy?: "person" | "other";
+  /**
    * A cancelled launch whose computer someone had used, cancelled without the
    * person's confirm to delete that work (`CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER`):
    * the launch ended and its computer stays on the account, a plain computer,
@@ -4793,7 +4854,7 @@ export type CloudLaunchList = { launches: CloudLaunchSummary[] };
 export type CloudLaunchSummary = Pick<
   CloudLaunchRecord,
   "launchId" | "state" | "kind" | "projectOrigin" | "laneId" | "laneName" | "instanceId" | "approval" | "sessionId" | "error" | "createdAt" | "updatedAt"
-> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot" | "bot"> & {
+> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "computerDeleted" | "keptComputerId" | "snapshot" | "bot"> & {
   /** The stage running now, or the last one (`CloudLaunchStage.id`). */
   stage: CloudLaunchStage | null;
   signIn: CloudLaunchSignIn | null;
@@ -5599,6 +5660,8 @@ export const CLOUD_INTEGRATION_ERROR_CODES = {
   /** The server is renewing the project's Linear sign-in (`linearRenewal.ts`); try again in a minute. */
   linear_renewing: 409,
   jira_not_connected: 409,
+  /** Jira does not accept the saved API token (401, 403). */
+  jira_refused: 409,
   jira_site_unsupported: 409,
   integration_failed: 502,
 } as const;
@@ -5995,6 +6058,8 @@ export type CloudPhoneState = {
    * already-committed slot does not double-count itself). Absent from an older server.
    */
   usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number };
+  /** Signed App Store / TestFlight cloud builds (`build.release`) work on Free here. Absent from a server from before: Free is refused there (402). */
+  freeSignedRelease?: true;
 };
 
 /**
@@ -6385,9 +6450,9 @@ export type CloudFreeModelsState = {
  */
 export type CloudFreeModelsUsage = { leftPercent: number; resetsAt: number };
 /**
- * Why ADE Free Models are locked for this account, as `CloudFreeModelsState.locked`:
- * the Free plan's GitHub rule (`freePlanGithub.ts`). A card saved with no
- * charge (or a paid plan) unlocks them. The rows stay listed, shown locked.
+ * Why DAEX Free Models are locked for this account (`freePlanGithub.ts`).
+ * An admitted account with a smaller daily limit has no lock. A check retries
+ * on its own. A card (no charge) can lift the other locks.
  */
 export type CloudFreeModelsLock = {
   reason: "no_github" | "too_new" | "used" | "checking";
@@ -6434,8 +6499,8 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  * - `free_models_no_cards`: used too long with no card on screen (`CloudFreeModelsThrottle` `paused`).
  * - `free_models_no_ads`: Gravity had no ad for this account's last ten card requests, so the models only DAEX's own key
  *   runs wait for a real one. The other models go on. The turn's own ad request still goes: a real ad ends it.
- * - `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day on the models only
- *   DAEX's own key runs, or its network holds too many such accounts. Connecting GitHub lifts it.
+ * - `free_models_connect_github`: an unverified account reached its smaller daily limit on DAEX's own
+ *   key or its network's limit. A GitHub account at least 30 days old or a card raises these limits.
  */
 export type CloudFreeModelsErrorCode =
   | "free_models_off"

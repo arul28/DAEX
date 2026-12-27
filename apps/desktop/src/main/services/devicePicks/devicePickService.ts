@@ -10,6 +10,14 @@
  */
 import { randomUUID } from "node:crypto";
 import {
+  APPLE_PLAN_ALWAYS_ALLOW_DECLINE_VALUE,
+  APPLE_PLAN_ALWAYS_ALLOW_QUESTION_ID,
+  APPLE_PLAN_ALWAYS_ALLOW_VALUE,
+  evaluateSavedPeerPick,
+  parseSavedPickAtMs,
+  type PeerAutoChecksDecision,
+} from "../../../shared/machineChecksTrust";
+import {
   APPLE_PLAN_CARD_METADATA_KEY,
   APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
   APPLE_PLAN_OPTION_QUESTION_ID,
@@ -66,10 +74,12 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import type { PendingInputRequest } from "../../../shared/types/chat";
 import { simulatorModelQuestion } from "../apple/applePlanSimulatorLine";
 import { firstAnswer, type CardRequestChatInput } from "../chat/chatCardRequest";
+import type { ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import type { DevicePickHost } from "../chat/agentChatService";
 import type { DevicePickStore, DevicePickTarget } from "./devicePickStore";
 import {
   devicePickClosedMessage,
+  devicePickAutomationMessage,
   devicePickConflictMessage,
   devicePickMovedMessage,
   devicePickNoMessage,
@@ -145,6 +155,8 @@ export type DevicePickServiceDeps = {
   };
   /** Saves a simulator model chosen on a restored card after a restart. */
   saveSimulatorModel?: ((line: ApplePlanSimulatorModel, modelId: string) => void) | null;
+  /** Saves an explicit human opt-in to "Always allow checks on <computer> when it has room". */
+  onAlwaysAllowChecks?: ((machineKey: string) => Promise<void> | void) | null;
   track?: ((action: "asked" | "picked" | "no" | "closed" | "changed" | "blocked", kind: DevicePickKind) => void) | null;
   warn: (event: string, data: Record<string, unknown>) => void;
   now?: () => number;
@@ -292,6 +304,18 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
           ],
         }]
         : []),
+      ...(card.where?.kind !== "mac" && card.options.some((option) => option.canAlwaysAllowChecks === true && !option.unavailable)
+        ? [{
+          id: APPLE_PLAN_ALWAYS_ALLOW_QUESTION_ID,
+          header: "Always allow",
+          question: "Always allow checks on this computer when it has room",
+          allowsFreeform: false,
+          options: [
+            { label: "No, keep asking", value: APPLE_PLAN_ALWAYS_ALLOW_DECLINE_VALUE, recommended: true },
+            { label: "Always allow when it has room", value: APPLE_PLAN_ALWAYS_ALLOW_VALUE },
+          ],
+        }]
+        : []),
     ];
   };
 
@@ -300,6 +324,26 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const said = firstAnswer(answers, APPLE_PLAN_REMEMBER_QUESTION_ID).trim().toLowerCase();
     if (isDevicePickScope(said)) return said;
     return said === "once" ? "chat" : card.where!.defaultScope;
+  };
+
+  /**
+   * Explicit opt-in only: NEVER inferred from plain Yes or "Everywhere",
+   * NEVER allowed for Mac desktop/App Control or Cloud computers.
+   * Shared by both live card submission and post-restart card recovery.
+   */
+  const persistAlwaysAllowOptIn = async (
+    kind: DevicePickKind,
+    option: ApplePlanCardOption,
+    answers: Record<string, string[]>,
+  ): Promise<void> => {
+    if (
+      kind !== "mac"
+      && option.canAlwaysAllowChecks === true
+      && option.machineKey
+      && firstAnswer(answers, APPLE_PLAN_ALWAYS_ALLOW_QUESTION_ID).trim() === APPLE_PLAN_ALWAYS_ALLOW_VALUE
+    ) {
+      await deps.onAlwaysAllowChecks?.(option.machineKey);
+    }
   };
 
   /** One card after another until the person answers: a changed price, or Check again, shows a fresh one. */
@@ -360,6 +404,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
               }
               picked = same;
             } else picked = chosen;
+            await persistAlwaysAllowOptIn(ask.kind, picked.option, answers);
             ask.onAnswers?.(picked, answers);
           },
         });
@@ -484,13 +529,19 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
    */
   const authorize = async (input: DevicePickTarget & {
     target: DevicePlaceId;
+    /** Friendly name for `target` (e.g. "Mac Studio") so the chat line never shows raw `machine:<hexkey>`. */
+    targetLabel?: string | null;
     why?: string | null;
     /** The call starts something the person pays for. */
     paid?: boolean;
     /** What it uses is already running with the person's yes: only a pick of another place stops it. */
     approved?: boolean;
-    /** A saved "always allow" of the person covers it. */
-    alwaysAllowed?: (() => Promise<boolean>) | null;
+    /**
+     * A saved or default "always allow" check of the person covers it.
+     * Returning `{ allow: false, notice }` asks with that reason on the card
+     * (e.g. when the target computer is busy or tight on memory).
+     */
+    alwaysAllowed?: (() => Promise<boolean | PeerAutoChecksDecision>) | null;
   }): Promise<{ picked: boolean }> => {
     const { kind, chatSessionId } = input;
     // A person's own terminal, or DAEX itself.
@@ -504,10 +555,34 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const pick = store.resolve(input);
     // Expo Go on the person's phone is a preview; the work behind it stays where it is.
     const binding = pick && pick.place !== DEVICE_PLACE_EXPO_GO ? pick : null;
+    let cachedAlwaysAllowed: Awaited<ReturnType<NonNullable<typeof input.alwaysAllowed>>> | undefined;
+    let savedSuperseded = false;
+    let notice: string | null = null;
     if (!held && !activeAsk && !restoredCard) {
       if (binding && sameDevicePlace(binding.place, target) && !input.paid) {
-        noteUse(input, binding);
-        return { picked: true };
+        if (input.alwaysAllowed && !input.approved) {
+          const decision = await input.alwaysAllowed();
+          cachedAlwaysAllowed = decision;
+          const decisionObj: PeerAutoChecksDecision = typeof decision === "boolean"
+            ? { allow: decision }
+            : decision;
+          const savedEval = evaluateSavedPeerPick({
+            decision: decisionObj,
+            savedAtMs: parseSavedPickAtMs(binding.at),
+            nowMs: now(),
+            machineName: input.targetLabel?.trim() || binding.label || CLOUD_PLACE_LABEL[target] || target,
+          });
+          if (!savedEval.reuse) {
+            savedSuperseded = true;
+            if (savedEval.notice) notice = savedEval.notice;
+          } else {
+            noteUse(input, binding);
+            return { picked: true };
+          }
+        } else {
+          noteUse(input, binding);
+          return { picked: true };
+        }
       }
       if (!binding && (input.approved || sameDevicePlace(target, DEVICE_PLACE_HERE))) return { picked: false };
     }
@@ -518,14 +593,20 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       deps.track?.("blocked", kind);
       throw new DevicePickRefusal(devicePickConflictMessage(binding, kind, chats.canTell(chatSessionId)), "device_pick_elsewhere");
     }
-    if (!activeAsk && await input.alwaysAllowed?.()) {
-      noteUse(input, binding ?? { place: target, label: CLOUD_PLACE_LABEL[target] ?? target, scope: null });
-      return { picked: Boolean(binding) };
+    if (!activeAsk && input.alwaysAllowed) {
+      const decision = cachedAlwaysAllowed !== undefined ? cachedAlwaysAllowed : await input.alwaysAllowed();
+      const allowed = typeof decision === "boolean" ? decision : decision.allow === true;
+      if (allowed) {
+        noteUse(input, binding ?? { place: target, label: input.targetLabel?.trim() || CLOUD_PLACE_LABEL[target] || target, scope: null });
+        return { picked: Boolean(binding) };
+      }
+      if (typeof decision === "object" && decision.notice?.trim()) {
+        notice = decision.notice.trim();
+      }
     }
 
-    let notice: string | null = null;
     let places = activeAsk?.places ?? null;
-    if (!activeAsk && binding) {
+    if (!activeAsk && binding && !savedSuperseded) {
       // Its yes covers a restart, as long as the place is there at no higher price.
       places = await deps.places(input, { fresh: true });
       const current = places.find((entry) => sameDevicePlace(entry.place, target));
@@ -589,6 +670,20 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
   const highlighted = (places: readonly WherePlace[], target: DevicePlaceId | null): WherePlace[] => {
     const aimed = target ? places.find((entry) => sameDevicePlace(entry.place, target) && !entry.option.unavailable) : null;
     return aimed ? places.map((entry) => ({ ...entry, option: { ...entry.option, recommended: entry === aimed } })) : [...places];
+  };
+
+  /** The usable place an agent names in `--recommend`: by its name, by `here`, or by `cloud`. A wrong name is refused with the right ones. */
+  const recommendedPlace = (places: readonly WherePlace[], wanted: string): DevicePlaceId => {
+    const word = wanted.trim().toLowerCase();
+    const usable = places.filter((entry) => !entry.option.unavailable && entry.option.id !== "check-again");
+    const exact = usable.find((entry) => entry.place.toLowerCase() === word);
+    if (exact) return exact.place;
+    const named = usable.filter((entry) => entry.option.label.toLowerCase() === word);
+    if (named.length > 1) throw new AdeExpectedError(`More than one place is called ${named[0]!.option.label}. Use one of these with --recommend: ${named.map((entry) => entry.place).join(", ")}.`, "user");
+    const found = named[0] ?? (word === "cloud" ? usable.find((entry) => entry.place.startsWith("cloud-")) : undefined);
+    if (found) return found.place;
+    const names = usable.map((entry) => entry.option.label).join(", ");
+    throw new AdeExpectedError(`--recommend takes a place this work can run now${names ? `: ${names}` : ", and there is none"}.`, "user");
   };
 
   const lineOf = (chatSessionId: string, kind: DevicePickKind): AdeCardPayload | null => {
@@ -757,7 +852,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
   };
 
   /** `daex devices ask`: the saved pick, or a card. `change` asks for another place, once until the person writes. */
-  const askNow = async ({ sessionId, kind, change, why }: DevicePickAskArgs): Promise<DevicePickAskResult> => {
+  const askNow = async ({ sessionId, kind, change, why, recommend }: DevicePickAskArgs): Promise<DevicePickAskResult> => {
     const target = targetOf(sessionId, kind);
     const root = store.rootOf(sessionId);
     const key = keyOf(root, kind);
@@ -769,10 +864,12 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     if (before && !change) return answer(before, devicePickSavedMessage(before, kind, chats.canTell(sessionId)));
     if (before && !why?.trim()) throw new AdeExpectedError(`Say why ${before.label} can't do it: --why "<reason>".`, "user");
     if (before && settled.has(key)) return answer(before, devicePickSettledMessage(before, kind));
+    const places = await deps.places(target, { fresh: true });
+    const suggested = recommend ? recommendedPlace(places, recommend) : null;
     const outcome = await ask({
       ...target,
-      places: await deps.places(target, { fresh: true }),
-      reread: () => deps.places(target, { fresh: true }),
+      places: highlighted(places, suggested),
+      reread: async () => highlighted(await deps.places(target, { fresh: true }), suggested),
       reason: why ?? null,
       notice: before ? `${before.label} is your pick now.` : null,
     });
@@ -780,12 +877,36 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     return outcome.state === "picked" ? answer(outcome.pick, devicePickPickedMessage(outcome.pick, kind, null, chats.canTell(sessionId))) : outcome;
   };
 
+  /** The place a tool's choice of computer stands for. A machine with no key is no place: `setDeviceSource` refuses it. */
+  const placeOfSource = (kind: "ios" | "android", source: ChatSetDeviceSourceArgs["source"]): DevicePlaceId | null => {
+    if (source.kind === "here") return DEVICE_PLACE_HERE;
+    if (source.kind === "machine") return normalizeDevicePlace(machinePlace(source.machineKey ?? ""), store.selfKey());
+    if (source.os === "mac") return DEVICE_PLACE_CLOUD_MAC;
+    return kind === "ios" ? DEVICE_PLACE_CLOUD_IPHONE : DEVICE_PLACE_CLOUD_LINUX;
+  };
+
+  /**
+   * A No comes before the pick, as in `authorize`. An automation has nobody to
+   * say No, and one command of it may name any place, but a choice it saves
+   * would sit under the pick (`sourcesUnderPicks`), so that is refused too.
+   */
+  const refuseAgainstPick: DevicePickHost["refuseAgainstPick"] = async ({ sessionId, kind, source }) => {
+    if ((kind !== "ios" && kind !== "android") || !source) return;
+    const place = placeOfSource(kind, source);
+    if (!place) return;
+    const automation = await chats.isAutomationRun(sessionId).catch(() => false);
+    const held = automation ? null : heldAnswer(store.rootOf(sessionId), kind);
+    if (held) throw refusal(heldOutcome(kind, held.state));
+    const pick = store.resolve(targetOf(sessionId, kind));
+    // Expo Go on the person's phone is a preview; the work behind it stays where it is.
+    if (!pick || pick.place === DEVICE_PLACE_EXPO_GO || sameDevicePlace(pick.place, place)) return;
+    deps.track?.("blocked", kind);
+    throw new DevicePickRefusal(automation ? devicePickAutomationMessage(pick, kind) : devicePickConflictMessage(pick, kind, chats.canTell(sessionId)), "device_pick_elsewhere");
+  };
+
   const personChose: DevicePickHost["personChose"] = ({ sessionId, kind, source }) => {
     if (kind !== "ios" && kind !== "android") return;
-    const place = source.kind === "here" ? DEVICE_PLACE_HERE
-      : source.kind === "machine" ? normalizeDevicePlace(machinePlace(source.machineKey), store.selfKey())
-        : source.os === "mac" ? DEVICE_PLACE_CLOUD_MAC
-          : kind === "ios" ? DEVICE_PLACE_CLOUD_IPHONE : DEVICE_PLACE_CLOUD_LINUX;
+    const place = placeOfSource(kind, source);
     if (!place) return;
     const target = targetOf(sessionId, kind);
     const root = store.rootOf(sessionId);
@@ -935,6 +1056,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     if (card.simulatorModel?.optionIds.includes(option.id)) {
       deps.saveSimulatorModel?.(card.simulatorModel, firstAnswer(answers, APPLE_PLAN_SIM_MODEL_QUESTION_ID));
     }
+    await persistAlwaysAllowOptIn(where.kind, option, answers);
     const pick = savePick(target, { place: option.place, priceKey: option.priceKey ?? null, option }, scopeOf(answers, card));
     clearHold(root, where.kind);
     noteUse(target, pick, { fresh: true });
@@ -949,6 +1071,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     set,
     askNow,
     personChose,
+    refuseAgainstPick,
   };
 
   return { ask, authorize, askInstead, noteUse, host, priceHolds, resolve: store.resolve, isAutomationRun: chats.isAutomationRun };

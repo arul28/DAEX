@@ -2382,7 +2382,13 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cardAnswerErrorOpen = "card-answer-error-open"
   case cardAnswerErrorClosed = "card-answer-error-closed"
   case settingsIntegrationsMcp = "settings-integrations-mcp"
+  case settingsIntegrationsOffline = "settings-integrations-offline"
+  case settingsJiraConnect = "settings-jira-connect"
+  case settingsJiraConnected = "settings-jira-connected"
+  case settingsJiraBroken = "settings-jira-broken"
+  case settingsLinearUnchecked = "settings-linear-unchecked"
   case settingsMcpDetail = "settings-mcp-detail"
+  case settingsMcpProject = "settings-mcp-project"
   case settingsMcpAdd = "settings-mcp-add"
   /// Settings › Integrations › App Store Connect: a connected key, and no key.
   case settingsAppStore = "settings-appstore"
@@ -3069,6 +3075,24 @@ struct ADEPreviewScreenHost: View {
       .environmentObject(WorkPreviewData.dictationController)
     case .settingsIntegrationsMcp:
       SettingsMcpPreviewHost(kind: .integrations)
+    case .settingsIntegrationsOffline:
+      SettingsMcpPreviewHost(kind: .integrationsOffline)
+    case .settingsJiraConnect:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(connected: false)))
+    case .settingsJiraConnected:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(
+        connected: true, siteUrl: "https://acme.atlassian.net", email: "sam@example.com",
+        account: .init(displayName: "Sam Rivera"), credentialStorage: .init(storage: "account")
+      )))
+    case .settingsJiraBroken:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(
+        connected: false, siteUrl: "https://acme.atlassian.net", email: "sam@example.com",
+        error: .init(message: "Jira rejected the saved email or API token."), credentialStorage: .init(storage: "account")
+      )))
+    case .settingsLinearUnchecked:
+      SettingsMcpPreviewHost(kind: .linear(LinearConnectionStatus(connected: false, checkFailed: true)))
+    case .settingsMcpProject:
+      SettingsMcpPreviewHost(kind: .projectDetail)
     case .settingsMcpDetail:
       SettingsMcpPreviewHost(kind: .detail)
     case .settingsMcpAdd:
@@ -5865,52 +5889,124 @@ private struct WorkAgentCardPreviewGallery: View {
   )
   private let approve = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow create_issue?",
+    headline: "Codex wants to use create_issue in Linear",
     detail: "The agent wants to file an issue in Linear.",
     serverName: "linear",
     subjectVerbatim: "create_issue {\"title\": \"Fix login\", \"team\": \"ENG\"}",
-    allowForChatLabel: "Allow for this chat"
+    allowForChatLabel: "Allow for this chat",
+    about: WorkApprovalAbout(kind: .app)
   )
 
   private let command = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Bash?",
+    headline: "Claude wants to run a command that deletes files",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "npm test -- --watch=false\rrm -rf build",
     allowForChatLabel: "Allow this command for this chat",
-    subjectLabel: "npm test -- --watch=false rm -rf build"
+    subjectLabel: "npm test -- --watch=false rm -rf build",
+    about: WorkApprovalAbout(kind: .delete)
+  )
+
+  /// An Antigravity subagent waits 60 s (`WorkAgentCardTimeLimit`).
+  private func timed(elapsed: TimeInterval) -> WorkAgentCardModel {
+    WorkAgentCardModel(
+      kind: .approve,
+      headline: "Antigravity wants to run a command",
+      detail: nil,
+      serverName: nil,
+      subjectVerbatim: "npm run test -- --coverage",
+      allowForChatLabel: "Allow this command for this chat",
+      subjectLabel: "npm run test -- --coverage",
+      timeLimit: WorkAgentCardTimeLimit(askedAt: Date().addingTimeInterval(-elapsed), waits: 60, runsCommand: true),
+      about: WorkApprovalAbout(kind: .command, label: "npm")
+    )
+  }
+
+  /// Copilot explains a long command itself (`commandSummary`).
+  private let copilotSummary = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Copilot wants to run a command that deletes files",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "rm -rf dist coverage .turbo && npm ci --prefer-offline --no-audit && NODE_ENV=production npm run build -- --mode staging && find dist -name '*.map' -delete && aws s3 sync dist s3://acme-staging-web --delete",
+    allowForChatLabel: "Allow these commands for this chat",
+    choices: [],
+    denyNote: true,
+    summary: WorkAgentCardCommandSummary(
+      label: "Copilot's summary",
+      text: "Deletes the build and coverage folders, installs the packages again, then builds the app and uploads it to the staging bucket."
+    ),
+    about: WorkApprovalAbout(kind: .delete)
   )
 
   /// Claude's approval: Deny takes a typed reason.
   private let claudeDeny = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Bash?",
+    headline: "Claude wants to run a command that deletes files",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "rm -rf build",
     allowForChatLabel: "Allow this command for this chat",
     subjectLabel: "rm -rf build",
     choices: [],
-    denyNote: true
+    denyNote: true,
+    about: WorkApprovalAbout(kind: .delete)
   )
 
   /// An ACP agent's own extra choice (Reject always) beside the plain answers.
   private let acpChoices = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Write src/index.ts?",
+    headline: "Grok wants to change a file",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "src/index.ts",
     allowForChatLabel: "Allow edit for this chat",
     subjectLabel: "src/index.ts",
     choices: [WorkAgentCardChoice(label: "Reject always", value: "reject-always", decision: .decline)],
-    choiceQuestionId: "decision"
+    choiceQuestionId: "decision",
+    about: WorkApprovalAbout(kind: .edit, label: "index.ts")
   )
+
+  /// The other drawings, one short card each.
+  private static func short(_ headline: String, _ kind: WorkApprovalAbout.Kind, _ label: String? = nil, server: String? = nil, subject: String? = nil) -> WorkAgentCardModel {
+    WorkAgentCardModel(kind: .approve, headline: headline, detail: nil, serverName: server, subjectVerbatim: subject, about: WorkApprovalAbout(kind: kind, label: label))
+  }
+  private let shorts: [(provider: String, card: WorkAgentCardModel)] = [
+    ("copilot", short("Copilot wants to run a command", .command, "npm", subject: "npm test")),
+    ("claude", short("Claude wants to use create_issue in Linear", .app, server: "linear", subject: "Checkout fails on Safari")),
+    ("opencode", short("OpenCode wants to work in another folder", .folder, "Designs", subject: "/Users/sam/Designs")),
+    ("claude", short("Claude wants to open a web page", .web, "docs.stripe.com", subject: "https://docs.stripe.com/payments/checkout")),
+    ("cursor", short("Cursor wants to delete a file", .delete, "old-cart.ts", subject: "src/checkout/old-cart.ts")),
+    ("copilot", short("Copilot wants to read a file", .read, "notes.md", subject: "/Users/sam/notes.md")),
+    ("codex", short("Codex wants to control your computer", .screen, server: "computer_use", subject: "Click Save in Figma.")),
+    ("devin", short("Devin needs your OK", .agent, subject: "Restart the preview server")),
+  ]
 
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
+        WorkAgentCardStrip(itemId: "time-waits", card: timed(elapsed: 5), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
+        WorkAgentCardStrip(itemId: "time-ending", card: timed(elapsed: 46), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
+        WorkAgentCardStrip(
+          itemId: "timed-out",
+          card: timed(elapsed: 60),
+          subagentName: "Test Runner",
+          busy: false,
+          fallbackProvider: "antigravity",
+          timedOut: WorkAgentCardStrip.TimedOutActions(retry: {}, dismiss: {})
+        ) { _ in }
+        ForEach(Array(shorts.enumerated()), id: \.offset) { index, entry in
+          WorkAgentCardStrip(itemId: "short-\(index)", card: entry.card, busy: false, fallbackProvider: entry.provider) { _ in }
+        }
+        WorkAgentCardStrip(
+          itemId: "copilot-summary",
+          card: copilotSummary,
+          prose: "Allow Copilot to run:\n\(copilotSummary.subjectVerbatim ?? "")",
+          busy: false,
+          fallbackProvider: "copilot",
+          onAnswer: { _, _, _ in }
+        ) { _ in }
         WorkAgentCardStrip(
           itemId: "claude-deny",
           card: claudeDeny,
@@ -5947,16 +6043,17 @@ private struct WorkAgentCardPreviewGallery: View {
 #if DEBUG
 /// `-adePreviewScreen agent-cards-contrast`: one approve card per provider
 /// accent, in light then dark, so a pale or near-black accent's buttons are
-/// checked in both (`ADEColor.readableAccentFill`).
+/// checked in both (`WorkAgentCardColor`).
 private struct WorkAgentCardContrastGallery: View {
   private let card = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Bash?",
+    headline: "Codex wants to run a command",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "npm test",
     allowForChatLabel: "Allow this command for this chat",
-    subjectLabel: "npm test"
+    subjectLabel: "npm test",
+    about: WorkApprovalAbout(kind: .command, label: "npm")
   )
 
   private func cards(_ scheme: ColorScheme) -> some View {
@@ -6247,7 +6344,7 @@ struct WorkFreeModelErrorPreviewHarness: View {
   private var cards: [WorkEventCardModel] {
     [
       card(WorkAdeFreeHeldRefusal.noAds.rawValue, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
-      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."),
+      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to DeepSeek/GLM or your own provider."),
       card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "\(Brand.name) has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider."),
       card("free_models_limit", "You've used today's \(Brand.name) Free Models."),
     ].compactMap { $0 }

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   ACCOUNT_SCOPE_ALL,
   accountDeviceSettingKey,
@@ -47,9 +48,10 @@ import { getSharedAccountAuthService } from "../../../../../ade-cli/src/services
 import { isRecord } from "../../../shared/guards";
 
 /**
- * The repository's keys in the account (`repositoryKeys`): saved to its current
- * address, read from every address this computer proved (a rename). Null for a
- * project with no remote.
+ * The repository's keys in the account (`repositoryKeys`): read from every
+ * address this computer proved (a rename, a Publish), the current one first,
+ * and saved to them all, so a computer that can confirm only an old address
+ * sees the change too. Null for a project with no remote.
  */
 export function repositoryKeysOf(originUrl: string | null): RepositoryKeys | null {
   const own = accountRepoScopeKey(originUrl);
@@ -67,7 +69,7 @@ export type NewLaneAccountStore = {
   get(scope: string, key: string): unknown;
   set(scope: string, key: string, value: unknown): unknown;
   /** Only an account store has these: they hold what differs per computer. */
-  list?(scope: string): ReadonlyArray<{ key: string; value: unknown }>;
+  list?(scope: string): ReadonlyArray<{ key: string; value: unknown; updatedAt?: string }>;
   remove?(scope: string, key: string): unknown;
   /** What the account held last, without this computer's waiting change. */
   lastOnAccount?(scope: string, key: string): unknown;
@@ -190,6 +192,44 @@ export const PROJECT_NEW_LANE_KEYS = [
 ] as const;
 export { DEFAULTS_KEY as NEW_LANE_DEFAULTS_KEY };
 
+/**
+ * Brings a choice saved under another proved address of the repository to its
+ * current one, when it is the newer: a computer that could confirm only the
+ * old address (offline for a day, no GitHub access) saved it there, and reads
+ * take the current address first. The rows of a group move together. Templates
+ * join instead: that computer may never have seen the ones added since.
+ *
+ * Call after a sync. While a row still waits to go up, its time is this
+ * computer's clock, which can be hours off, so nothing is compared.
+ */
+export function settleNewLaneRows(store: NewLaneAccountStore, scopes: readonly string[]): void {
+  const { list, lastOnAccount } = store;
+  if (scopes.length < 2 || !list || !lastOnAccount) return;
+  const keys = new Set<string>(PROJECT_NEW_LANE_KEYS.flat());
+  const held = scopes.map((scope) => new Map(list(scope).filter((row) => keys.has(row.key)).map((row) => [row.key, row])));
+  const settled = held.every((rows, index) => [...rows.values()].every((row) =>
+    row.updatedAt && isDeepStrictEqual(lastOnAccount(scopes[index]!, row.key), row.value)));
+  if (!settled) return;
+  for (const group of PROJECT_NEW_LANE_KEYS) {
+    const times = held.map((rows) => Math.max(0, ...group.flatMap((key) => rows.get(key)?.updatedAt ?? []).map((at) => Date.parse(at))));
+    const newest = times.indexOf(Math.max(...times));
+    if (newest === 0) continue;
+    for (const key of group) {
+      // Through `get`: it adds the templates too large for the account, which only this computer has.
+      const ours = store.get(scopes[0]!, key) ?? null;
+      let next = store.get(scopes[newest]!, key) ?? null;
+      if (key === TEMPLATES_KEY) {
+        const [mine, theirs] = [asLaneTemplates(ours) ?? [], asLaneTemplates(next) ?? []];
+        next = [
+          ...mine.map((template) => theirs.find(({ id }) => id === template.id) ?? template),
+          ...theirs.filter(({ id }) => !mine.some((template) => template.id === id)),
+        ];
+      }
+      if (!isDeepStrictEqual(next, ours)) store.set(scopes[0]!, key, next);
+    }
+  }
+}
+
 /** The scopes of a store in a file on this computer: what a person saved here, then what the account said last. */
 export const HERE_SCOPE = "here";
 export const ACCOUNT_COPY_SCOPE = "account";
@@ -303,6 +343,11 @@ export function createNewLaneSettingsStore(args: {
   const save = (scope: string, key: string, value: unknown): void => {
     if (args.store.set(scope, key, value) === false) {
       throw new AdeExpectedError("This wasn't saved to your account. Check that you're signed in.", "user");
+    }
+    const where = location();
+    if (where.kind !== "account-repo" || scope !== where.scope) return;
+    for (const other of where.readScopes) {
+      if (other !== scope && !isDeepStrictEqual(args.store.get(other, key), value)) args.store.set(other, key, value);
     }
   };
 

@@ -3565,6 +3565,12 @@ struct AgentChatRunScheduledWorkNowResult: Codable, Hashable {
 /// Mirrors desktop `LinearConnectionStatus` (as returned by
 /// `cto.getLinearConnectionStatus`).
 struct LinearConnectionStatus: Codable, Hashable {
+  /// `IntegrationCredentialStorage` on the desktop.
+  struct CredentialStorage: Codable, Hashable {
+    /// `account`: all the person's computers. `device`: only the one that answered.
+    var storage: String?
+  }
+
   var tokenStored: Bool?
   var connected: Bool
   var viewerId: String?
@@ -3580,6 +3586,11 @@ struct LinearConnectionStatus: Codable, Hashable {
   var authMode: String?
   var oauthAvailable: Bool?
   var tokenExpiresAt: String?
+  /// Where the computer keeps the connection. Nil from an older one.
+  var credentialStorage: CredentialStorage?
+  /// Set on this phone when nobody answered, so `connected: false` is not an
+  /// answer. A computer never sends it.
+  var checkFailed: Bool?
 
   /// Convenience for the connection strip header.
   var lastSyncAt: String? { checkedAt }
@@ -6604,10 +6615,19 @@ struct AgentChatAdeCardNavTarget: Decodable, Equatable {
   var issueIdentifier: String?
 }
 
-/// DAEX closed this card for a newer one that asks the same (`APPLE_PLAN_REPLACED`),
-/// which is not the person closing it.
-private func agentChatCardWasReplaced(_ answers: [String: RemoteJSONValue]?) -> Bool {
-  answers?["__closed"] == .string("replaced")
+/// Why a cancelled card closed, when it was not the person closing it: a newer
+/// one asks the same (`APPLE_PLAN_REPLACED`), or its agent stopped waiting
+/// (`PENDING_INPUT_TIMED_OUT`).
+func agentChatCardResolution(_ resolution: String, closed: String?) -> String {
+  switch closed {
+  case "replaced", "timed_out": return closed ?? resolution
+  default: return resolution
+  }
+}
+
+private func agentChatCardClosed(_ answers: [String: RemoteJSONValue]?) -> String? {
+  if case .string(let closed)? = answers?["__closed"] { return closed }
+  return nil
 }
 
 extension AgentChatEvent {
@@ -6960,8 +6980,10 @@ extension AgentChatEvent {
     case "pending_input_resolved":
       self = .pendingInputResolved(
         itemId: try container.decode(String.self, forKey: .itemId),
-        resolution: agentChatCardWasReplaced(try? container.decodeIfPresent([String: RemoteJSONValue].self, forKey: .answers))
-          ? "replaced" : try container.decode(String.self, forKey: .resolution),
+        resolution: agentChatCardResolution(
+          try container.decode(String.self, forKey: .resolution),
+          closed: agentChatCardClosed(try? container.decodeIfPresent([String: RemoteJSONValue].self, forKey: .answers))
+        ),
         turnId: try container.decodeIfPresent(String.self, forKey: .turnId)
       )
     case "status":

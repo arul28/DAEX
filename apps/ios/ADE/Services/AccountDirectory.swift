@@ -261,6 +261,11 @@ enum AccountMachineInstallChannel: String, Codable, Equatable, Hashable, Sendabl
 /// The longest ADE home a row shows, as `MAX_ADE_HOME_DISPLAY_CHARS`.
 let accountMachineMaxAdeHomeChars = 120
 
+struct AccountMachineCloud: Codable, Equatable, Hashable {
+  let state: String?
+  let stateAt: Double?
+}
+
 /// One machine returned by `GET /account/machines`. Field names and types track
 /// the Worker's `MachineRecord` plus the computed `online` flag it appends to
 /// the list response. Timestamps are epoch-milliseconds (the Worker stores
@@ -297,6 +302,8 @@ struct AccountMachine: Codable, Equatable, Identifiable, Hashable {
   /// Epoch-milliseconds at which the server stamped `updateState`.
   let updateStateAt: Double?
   let inventory: AccountMachineInventorySummary?
+  /// Authoritative DAEX Cloud marker returned by `/account/machines` and `/cloud/bootstrap`.
+  let cloud: AccountMachineCloud?
   let lastSeenAt: Double?
   let createdAt: Double?
   let online: Bool
@@ -333,6 +340,7 @@ struct AccountMachine: Codable, Equatable, Identifiable, Hashable {
       .flatMap(nonEmptyTrimmed)
     updateStateAt = (try? container.decodeIfPresent(Double.self, forKey: .updateStateAt)) ?? nil
     inventory = (try? container.decodeIfPresent(AccountMachineInventorySummary.self, forKey: .inventory)) ?? nil
+    cloud = (try? container.decodeIfPresent(AccountMachineCloud.self, forKey: .cloud)) ?? nil
     lastSeenAt = try container.decodeIfPresent(Double.self, forKey: .lastSeenAt)
     createdAt = try container.decodeIfPresent(Double.self, forKey: .createdAt)
     online = try container.decodeIfPresent(Bool.self, forKey: .online) ?? false
@@ -341,7 +349,7 @@ struct AccountMachine: Codable, Equatable, Identifiable, Hashable {
   private enum CodingKeys: String, CodingKey {
     case machineKey, deviceId, name, customName, channel, adeHome, platform, deviceType, pubkey, reachableEndpoints
     case power, sleepState, sleepStateAt, updateState, updateTargetVersion, updateStateAt
-    case inventory, lastSeenAt, createdAt, online
+    case inventory, cloud, lastSeenAt, createdAt, online
   }
 
   /// Human display name — falls back to the platform or a generic label so a

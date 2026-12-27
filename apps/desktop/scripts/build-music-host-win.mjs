@@ -95,6 +95,7 @@ for (const file of [coreDll, winFormsDll, loaderDll]) {
   if (!fs.existsSync(file)) throw new Error(`[music-host-win] The WebView2 package has no ${path.relative(sdk, file)}.`);
 }
 
+fs.mkdirSync(path.dirname(outputDir), { recursive: true });
 const staging = fs.mkdtempSync(path.join(path.dirname(outputDir), "ade-music-host-"));
 try {
   const exe = path.join(staging, "ade-music-host.exe");

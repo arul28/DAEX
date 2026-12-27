@@ -17,9 +17,10 @@ asks what TestFlight would take, run the plan without `--ask` and answer in
 text. If `--ask` is still waiting, end your turn with "Waiting for your answer
 below." and pick nothing (see **daex-apple**). Confirm the app,
 team and destination before an upload, submission or change to tester access. Tell the person in
-plain words what TestFlight needs: a paid Apple Developer account, the app in App Store Connect, a build upload (15–30 minutes to show
-up), and Apple's review (often about a day) before people outside their team
-can install it. Offer to walk them through each step, one at a time.
+plain words what TestFlight needs: a paid Apple Developer account, the app in
+App Store Connect, a build (usually under 30 min in cloud, then ~5–30 min for
+Apple to process), and Apple's review (~1 day) before outside testers can
+install it. Offer to walk them through each step, one at a time.
 
 ## Connecting & keys
 
@@ -38,9 +39,9 @@ person's encrypted account vault. You never see the key and never need it.
   automatically picks the team bound to this project (Settings › Integrations ›
   App Store Connect), or the default team. Override for one command with
   `daex asc --team "<team name or issuer ID>" <args…>`.
-- **"Turned off on this computer"**: the person chose which computers receive
-  the key (Settings › Integrations › App Store Connect › Computers). Ask them to
-  enable this computer or run the step on an enabled computer.
+- **"Turned off on this computer" / `appstore_off_in_cloud`**: key limited to
+  chosen computers (Settings › Integrations › App Store Connect › Computers);
+  cloud releases read it as DAEX Cloud. Enable it there or use an enabled Mac.
 
 ## Run App Store Connect through `daex asc`
 
@@ -144,8 +145,7 @@ the Account Holder in App Store Connect on the web.
   (`false` if the app only uses standard HTTPS / Apple OS encryption) or run
   `daex asc builds update --uses-non-exempt-encryption false`, otherwise builds
   stall in `MISSING_EXPORT_COMPLIANCE`.
-- **Internal testers**: Available as soon as Apple finishes processing the build
-  (typically ~5–15 minutes).
+- **Internal testers**: Ready once Apple processes the build (~5–30 minutes).
 - **External groups & public TestFlight links**: The first build of a new version
   requires **Beta App Review** (typically ~24 hours) before external testers or
   the public link can install it.
@@ -167,11 +167,12 @@ the Account Holder in App Store Connect on the web.
   widgets and other extensions keep their own IDs. Apple wants an extension's
   ID to start with the app's, so for an app that has them change the IDs in the
   project instead.
-- `daex apple release --machine cloud` is the paid cloud builder for Xcode and
-  Expo apps. It uploads the checkout, signs with the default team from the
-  account vault and uploads to TestFlight. It accepts `--team-id` for Xcode
-  signing. Use a Mac for another bound team, device-only credentials,
-  preflight or export. No cloud phone or Cloud Mac needs to start.
+- `daex apple release --machine cloud --upload` builds Xcode and Expo apps on Free &
+  paid plans (no Mac, GitHub, card or credits; usually under 30 min; monthly
+  build limit shared with install links — wait, use a Mac, or Pro/Max at the
+  limit). Uses default vault team (enabled for DAEX Cloud, else
+  `appstore_off_in_cloud`); takes `--dry-run` and `--team-id`. Use a Mac for
+  another team or `--export-only`.
 - Use `--path apps/mobile` in a monorepo. Expo needs no Expo account or EAS
   Build. Check the processed build, export compliance and tester group before
   promising access. TestFlight upload and App Review submission are separate.

@@ -11,9 +11,9 @@ import { adeCloudLaunchProblem, adeCloudStartBranchReady, startAdeCloudLaunch } 
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { CreateLaneDialog, type CreateLaneMode } from "./CreateLaneDialog";
-import { DEFAULT_LANE_START, plainLaneStartBranch, type LaneStart } from "../../../shared/laneStart";
-import { startSourceBranch } from "./laneStartOptions";
-import { loadLaneStartMenuData } from "./useLaneStartMenuData";
+import { DEFAULT_LANE_START, type LaneStart } from "../../../shared/laneStart";
+import { startHasNoBranch } from "./laneStartOptions";
+import { githubLaneBranches, githubRepoOfOrigin, loadLaneStartMenuData } from "./useLaneStartMenuData";
 import { getNewLaneDefaultsCached, saveNewLaneDefaults } from "../../lib/newLaneDefaultsCache";
 import { linearIssueLaneName, resolveLinearIssueBranchName } from "../../../shared/linearIssueBranch";
 import { branchNameProblem } from "../../../shared/laneBranchName";
@@ -35,7 +35,6 @@ import {
 } from "./laneMachines";
 import { stripRemotePrefix, type LaneBranchOption } from "./laneUtils";
 import { useAccountGithubBranches } from "../../lib/useAccountGithubReads";
-import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
 import type {
   BranchPullRequest,
   ChatLaunchLaneConfig,
@@ -342,13 +341,6 @@ const NO_MACHINES: LaneMachineOption[] = [];
  * The ref a new ADE Cloud computer can check out: a fresh clone has only the
  * remote's branches, so a local branch goes by its remote copy's name.
  */
-/** The repository on GitHub for an origin; account origins come without a scheme (`github.com/owner/repo`). */
-function githubRepoOfOrigin(originUrl: string | null): { owner: string; name: string } | null {
-  const raw = originUrl?.trim() ?? "";
-  if (!raw) return null;
-  return githubRepoRefFromRemoteUrl(raw.includes("://") || /^[^/]*:/.test(raw) ? raw : `https://${raw}`);
-}
-
 function cloudBranchRef(branchName: string, branches: LaneBranchOption[]): string {
   const branch = branches.find((candidate) => candidate.name === branchName);
   if (!branch || branch.isRemote) return branchName;
@@ -788,14 +780,7 @@ export const CreateLaneDialogHost = memo(function CreateLaneDialogHost({
   const githubBranchRepo = useMemo(() => githubRepoOfOrigin(repoOriginUrl), [repoOriginUrl]);
   const githubBranches = useAccountGithubBranches(githubBranchesWanted ? githubBranchRepo : null);
   const githubBranchOptions = useMemo<LaneBranchOption[]>(
-    () => githubBranches.branches.map((branch) => ({
-      // As a copy lists its remote branches, so the launch names the pushed copy.
-      name: `origin/${branch.name}`,
-      isCurrent: false,
-      isRemote: true,
-      upstream: null,
-      lastCommitSha: branch.sha,
-    })),
+    () => githubLaneBranches(githubBranches.branches),
     [githubBranches.branches],
   );
   const formBranches = githubBranchesWanted ? githubBranchOptions : createBranches;
@@ -1000,10 +985,7 @@ export const CreateLaneDialogHost = memo(function CreateLaneDialogHost({
     const pin = selectedIsTab ? null : targetMachinePin;
     // A named branch must be picked. Default and Primary are the brain's to
     // resolve, so a failed defaults read does not block them.
-    const startBranchMissing = createStart.from === "branch"
-      ? !plainLaneStartBranch(createStart.branch)
-      : newLaneDefaults !== null && !startSourceBranch(createStart, newLaneDefaults);
-    if (createMode === "new" && startBranchMissing) {
+    if (createMode === "new" && startHasNoBranch(createStart, newLaneDefaults)) {
       setCreateError("Choose the branch this lane starts from.");
       return;
     }

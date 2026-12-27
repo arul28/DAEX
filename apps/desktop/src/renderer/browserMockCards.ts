@@ -1,5 +1,5 @@
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../shared/adeCloud";
-import { AGENT_CARD_METADATA_KEY, type AgentCardV1 } from "../shared/agentCard";
+import { AGENT_CARD_METADATA_KEY, attachAgentCard, buildToolApprovalAgentCard, type AgentCardV1 } from "../shared/agentCard";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY } from "../shared/cloudLaneApprovalCard";
 import { COMPOSIO_CONNECT_METADATA_KEY, CONNECTION_APPROVAL_METADATA_KEY } from "../shared/composioConnections";
 import { INTEGRATION_CONNECT_METADATA_KEY } from "../shared/integrationConnect";
@@ -8,6 +8,7 @@ import { MCP_SERVER_REQUEST_METADATA_KEY } from "../shared/mcpServerRequest";
 import { PASSWORD_LOGIN_REQUEST_METADATA_KEY } from "../shared/passwordLoginRequest";
 import { PROJECT_SECRET_REQUEST_METADATA_KEY } from "../shared/projectSecretRequest";
 import { PROJECT_PUBLISH_METADATA_KEY } from "../shared/publishToGithubRequest";
+import type { PendingInputRequest } from "../shared/types";
 
 type MockQuestion = Record<string, unknown> & { id: string; question: string };
 
@@ -62,6 +63,17 @@ const agentCard = (kind: string, card: Omit<AgentCardV1, "v">, description: stri
   request: { kind, source: "claude", description, questions: [] },
   metadata: { [AGENT_CARD_METADATA_KEY]: { v: 1, ...card } },
 });
+/** Cursor's own question, shaped as `cursorSdkToolApproval.ts` raises it. */
+const cursorAsks = (title: string, reason: string, metadata: Record<string, unknown>) => {
+  const request: PendingInputRequest = {
+    requestId: "mock", source: "cursor", kind: "permissions", title, description: reason, questions: [],
+    allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false,
+    options: [option("Allow", "allow_once"), option("Deny", "reject_once")], providerMetadata: metadata,
+  };
+  attachAgentCard(request, buildToolApprovalAgentCard({ request, offersAllowForChat: false }));
+  const { requestId: _requestId, providerMetadata, questions: _questions, ...rest } = request;
+  return { request: { ...rest, questions: [] }, metadata: providerMetadata };
+};
 
 const PLAN = `## Ship the new checkout
 
@@ -71,10 +83,31 @@ const PLAN = `## Ship the new checkout
 
 It touches **6 files** and changes no saved data.`;
 
+/** An approval as its provider sends it: its title and drawing come from the same reading as a real one. */
+const approval = (source: string, title: string | null, metadata: Record<string, unknown>, description: string | null = null) => ({
+  request: { kind: "approval", source, title, description, questions: [], allowsFreeform: true },
+  metadata,
+});
+
+const LONG_COMMAND_TEXT = "rm -rf dist coverage .turbo && npm ci --prefer-offline --no-audit && NODE_ENV=production npm run build -- --mode staging && find dist -name '*.map' -delete && aws s3 sync dist s3://acme-staging-web --delete --cache-control 'public,max-age=31536000' && aws cloudfront create-invalidation --distribution-id E2EXAMPLE --paths '/index.html' '/sw.js'";
+const LONG_COMMAND_ASK = `Allow Copilot to run:\n${LONG_COMMAND_TEXT}`;
+const LONG_COMMAND = {
+  request: { kind: "approval", source: "copilot", title: "Copilot shell permission", description: LONG_COMMAND_ASK },
+  metadata: { copilotSdk: true, input: { command: LONG_COMMAND_TEXT } },
+  questions: [{ id: "copilot-permission", question: LONG_COMMAND_ASK, options: [
+    option("Allow once", "approve-once"), option("Allow these commands for this chat", "approve-for-session"), option("Deny", "reject"),
+  ] }],
+};
+
 const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: MockQuestion[]; request?: Record<string, unknown> }> = {
   "connect-github": connect("github", { current: "Connected as release-bot" }),
   "connect-linear": connect("linear", { savedNote: "Saved on this computer only." }),
+  "connect-linear-saved": connect("linear"),
   "connect-jira": connect("jira"),
+  "connect-long": connect("linear", {
+    reason: "The launch checklist, the open bugs and the owner of each one are in Linear, and I need all three before I can write the release notes and tell the team what is still open for Friday.",
+    current: "Alexandria Montgomery-Featherstonehaugh reads only",
+  }),
   "connect-appstore": connect("appstore"),
   question: { questions: [
     { id: "first", header: "Release order", question: "Which one ships first?", options: [
@@ -221,10 +254,31 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
     source: "imported", providers: ["claude", "cursor"],
     secrets: [{ field: "env", name: "WAREHOUSE_TOKEN", questionId: "mcp_secret_0", copied: false }, { field: "env", name: "WAREHOUSE_URL", questionId: "mcp_secret_1", copied: true }],
   }),
-  command: agentCard("approval", {
-    headline: "Allow this command?",
-    body: { kind: "approve", subject: { label: "command", verbatim: "npm run db:migrate -- --env staging && npm run test:payments" }, allowForChat: { label: "Allow this command for this chat", scope: "command" }, choices: [], denyNote: true },
-  }, "Run the staging migration, then the payment tests."),
+  command: approval("codex", null, { command: "npm run db:migrate -- --env staging && npm run test:payments", reason: null }, "Run the staging migration, then the payment tests."),
+  "approve-short": approval("copilot", "Copilot shell permission", { input: { command: "npm test" } }),
+  "approve-delete": approval("claude", "Allow Bash?", { tool: "Bash", input: { command: "rm -rf ~/Projects/shop/uploads", description: "Clear the uploads folder" } }),
+  "approve-delete-file": approval("cursor", "Cursor SDK permission required", { toolName: "Delete", risk: "write", toolInput: { file_path: "src/checkout/old-cart.ts" } }),
+  "approve-edit": approval("cursor", "Cursor SDK permission required", { toolName: "Write", risk: "write", toolInput: { file_path: "src/checkout/cart.ts" } }, "Move the price rules into their own file."),
+  "approve-read": approval("copilot", "Copilot read permission", { request: { kind: "read", path: "/Users/sam/notes.md" }, input: { file_path: "/Users/sam/notes.md" } }, "Read the launch notes."),
+  "approve-folder": approval("opencode", null, { type: "external_directory", resources: ["/Users/sam/Designs/*"] }, "external_directory: /Users/sam/Designs/*"),
+  "approve-web": approval("claude", "Allow WebFetch?", { tool: "WebFetch", input: { url: "https://docs.stripe.com/payments/checkout" } }, "Read https://docs.stripe.com/payments/checkout"),
+  "approve-app": approval("claude", "Allow mcp__linear__create_issue?", { tool: "mcp__linear__create_issue", input: { title: "Checkout fails on Safari" } }, "Use tool: mcp__linear__create_issue"),
+  "approve-app-custom": approval("cursor", "Cursor SDK permission required", { toolName: "MCP:run_query", raw: { mcp_server_name: "warehouse" } }, "Run a query in warehouse."),
+  "approve-screen": approval("codex", null, { mcpElicitation: true, serverName: "computer_use", toolName: "click" }, "Click Save in Figma."),
+  "approve-other": approval("acp", "Devin needs permission", { toolKind: "other" }, "Restart the preview server"),
+  "cursor-command": cursorAsks("Cursor asks before running this command", "Not in allowlist: docker compose", { toolName: "Shell", input: { command: "docker compose down --volumes" } }),
+  "cursor-file": cursorAsks("Cursor asks before changing this file", "Protected config file: settings.json", {
+    toolName: "Write", input: { file_path: "/repo/acme/.vscode/settings.json" },
+    subjectText: '/repo/acme/.vscode/settings.json\n\n  {\n-   "editor.tabSize": 4\n+   "editor.tabSize": 2\n  }',
+  }),
+  // Copilot explains a long command itself (`commandSummary`).
+  "command-summary": { ...LONG_COMMAND, metadata: { ...LONG_COMMAND.metadata, commandSummary: "Deletes the build and coverage folders, installs the packages again, then builds the app and uploads it to the staging bucket." } },
+  // The same command from a host too old to send its summary.
+  "command-long": { ...LONG_COMMAND, metadata: { copilotSdk: true } },
+  "command-described": {
+    request: { kind: "approval", source: "claude", title: "Allow Bash?", description: "Run command: npm run db:migrate -- --env staging && npm run test:payments", questions: [] },
+    metadata: { tool: "Bash", input: { command: "npm run db:migrate -- --env staging && npm run test:payments", description: "Run the staging migration, then the payment tests" } },
+  },
   link: agentCard("approval", {
     headline: "Linear wants you to sign in",
     detail: "Sign in so I can read the launch issues.",
@@ -292,4 +346,18 @@ export function installBrowserMockCards(raise: (kind: string, event: Record<stri
     }, at?.sessionId);
     return [];
   };
+  raiseCardFromAddress();
+}
+
+/** Read at load: opening a chat changes the address. */
+const ADDRESS = typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
+
+/** `?mockCard=<kind>[&mockCardChat=<sessionId>]`: raises that card by itself, so a capture tool needs no console. */
+function raiseCardFromAddress(): void {
+  const kind = ADDRESS.get("mockCard");
+  if (!kind) return;
+  const sessionId = ADDRESS.get("mockCardChat") ?? undefined;
+  window.setTimeout(() => {
+    (window as unknown as { adeMockCard?: (kind: string, at?: { sessionId?: string }) => string[] }).adeMockCard?.(kind, { sessionId });
+  }, 2_500);
 }

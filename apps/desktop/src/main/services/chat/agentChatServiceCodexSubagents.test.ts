@@ -1354,18 +1354,17 @@ describe("createAgentChatService", () => {
       await vi.waitFor(() => {
         expect(replyTo("parent-cmd-1")).toMatchObject({ result: { decision: "acceptForSession" } });
       });
-      expect(events.some((event) =>
-        event.event.type === "approval_request" && event.event.itemId === "parent-cmd-1"
-      )).toBe(false);
+      expect(events.some(({ event }) => event.type === "approval_request" && event.itemId === "parent-cmd-1")).toBe(false);
 
-      // The same command in another folder is a different request: it asks again.
-      mockState.emitCodexPayload(commandRequest("parent-cmd-2", "thread-1", { cwd: path.join(tmpHomeRoot, "elsewhere") }));
-      await waitForEvent(
-        events,
-        (event): event is AgentChatEventEnvelope =>
-          event.event.type === "approval_request" && event.event.itemId === "parent-cmd-2",
-      );
-      expect(replyTo("parent-cmd-2")).toBeUndefined();
+      // The same command in another folder, or its retry without the sandbox (same item id), asks again on its own card.
+      for (const [id, card, extra] of [
+        ["parent-cmd-2", "parent-cmd-2", { cwd: path.join(tmpHomeRoot, "elsewhere") }],
+        ["retry", "parent-cmd-2:sandbox-retry:1", { itemId: "parent-cmd-2", approvalId: "sandbox-retry:1" }],
+      ] as const) {
+        mockState.emitCodexPayload(commandRequest(id, "thread-1", extra));
+        await vi.waitFor(() => expect(events.some(({ event }) => event.type === "approval_request" && event.itemId === card)).toBe(true));
+        expect(replyTo(id)).toBeUndefined();
+      }
 
       // The child asks again, then ends: only its own card closes.
       mockState.emitCodexPayload(commandRequest("child-cmd-2", "agent-thread-1", { command: "npm run lint" }));
@@ -1385,7 +1384,7 @@ describe("createAgentChatService", () => {
           event.event.type === "pending_input_resolved" && event.event.itemId === "child-cmd-2",
       );
       expect(service.listPendingInputs({ sessionId: session.id }).requests.map((request) => request.itemId))
-        .toEqual(["parent-cmd-2"]);
+        .toEqual(["parent-cmd-2", "parent-cmd-2:sandbox-retry:1"]);
       await service.respondToInput({ sessionId: session.id, itemId: "parent-cmd-2", decision: "decline" });
     });
 

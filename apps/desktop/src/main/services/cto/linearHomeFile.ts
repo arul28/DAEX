@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { decodeSharedConnectionState, type SharedConnection } from "../account/sharedConnection";
 import { findProjectHome } from "../projects/projectHome";
 import { isEnoentError, isRecord } from "../shared/utils";
 import { writeFileAtomic } from "../state/durableFile";
@@ -78,18 +79,19 @@ export function createLinearHomeFile<T extends object>(args: {
 
 type HomeFileArgs = { projectRoot: string; onFailure: LinearHomeFileFailure };
 
-/** A sign-in to Linear made in one store that the account has not taken yet. */
-export type LinearUnsharedSignIn = {
-  /** The account that it waits for, or null when nobody was known then. */
-  userId: string | null;
-  at: number;
-};
+/**
+ * How far a sign-in to Linear made in one store came on its way to the account
+ * (`SharedConnection`). `userId` is null when nobody was known at the sign-in.
+ */
+export type LinearSignInNote = Omit<SharedConnection, "userId"> & { userId: string | null };
 
-export function createLinearUnsharedSignIn(args: HomeFileArgs & { store: LinearStoreName }) {
-  return createLinearHomeFile<LinearUnsharedSignIn>({
+export function createLinearSignInNote(args: HomeFileArgs & { store: LinearStoreName }) {
+  return createLinearHomeFile<LinearSignInNote>({
     ...args,
     name: `linear-sign-in.${args.store}.json`,
-    decode: ({ userId, at }) => (typeof at === "number" && (userId === null || typeof userId === "string") ? { userId, at } : null),
+    decode: ({ userId, at, ...rest }) => (typeof at === "number" && (userId === null || typeof userId === "string")
+      ? { userId, at, ...decodeSharedConnectionState(rest) }
+      : null),
   });
 }
 

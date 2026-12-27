@@ -23,7 +23,9 @@
  * instead (Devin's "Yes, switch to bypass mode", `switch_bypass`) is dropped
  * before any card, chooser or automatic answer sees it, and `select` refuses
  * an id that was not offered, so no client, old or new, can pick it. Modes
- * change in the mode picker.
+ * change in the mode picker. The one exception is a request to leave the
+ * agent's own Plan mode (`asksToLeavePlan`): there a mode is the answer
+ * (Qwen's "Yes, restore previous mode (yolo)").
  */
 
 import type { PendingInputOption, PendingInputRequest } from "../../../../shared/types";
@@ -34,6 +36,7 @@ import type {
   AcpToolCallUpdate,
 } from "./acpProtocolTypes";
 import { normalizeAcpPermissionRequest } from "./acpProtocolTypes";
+import { asksForDevinComputer, devinComputerAction } from "./devinComputerUse";
 import { isModeSwitchOption } from "../../../../shared/providerOptionChooser";
 
 export type AcpNormalizedPermissionOption = {
@@ -145,6 +148,8 @@ export type AcpPendingPermission = {
   toolCall: AcpToolCallUpdate;
   options: AcpNormalizedPermissionOption[];
   turnId: string | null;
+  /** When the agent asked, by this computer's clock. */
+  askedAtMs: number;
   /** Optional vendor `_meta` on the `session/request_permission` params (e.g. Antigravity 1.5.25 `autoReview`). */
   meta?: Readonly<Record<string, unknown>>;
   /** Answer with one of the offered option ids. Safe to call twice. */
@@ -156,9 +161,15 @@ export type AcpPendingPermission = {
 export type AcpPermissionBridgeCallbacks = {
   /** Raise a card. The bridge is waiting for `select` or `cancel`. */
   onPermissionRequested: (pending: AcpPendingPermission) => void;
-  /** The request settled. Drop the card. */
-  onPermissionSettled: (requestId: string, outcome: "selected" | "cancelled" | "closed") => void;
+  /** The request settled. Drop the card. Request ids start again with each bridge. */
+  onPermissionSettled: (requestId: string, outcome: AcpPermissionOutcome) => void;
 };
+
+/**
+ * How a request ended. `timed_out` and `dropped`: the agent stopped waiting by
+ * itself (`stoppedWaiting`), so nobody's answer closed it.
+ */
+export type AcpPermissionOutcome = "selected" | "cancelled" | "closed" | "timed_out" | "dropped";
 
 export type AcpPermissionBridge = {
   /** Wire this into `connection.onRequest("session/request_permission", ...)`. */
@@ -167,6 +178,12 @@ export type AcpPermissionBridge = {
   cancelAll(reason: string): void;
   /** Reject every open request. Call this when the connection goes away. */
   rejectAll(reason: string): void;
+  /**
+   * The agent said something about this tool call. When it is about an open
+   * request, `readOutcome` says whether the agent no longer waits on it. Nothing is sent: the agent has moved on, and Antigravity reads a
+   * `cancelled` answer as a refusal, which stops the whole subagent.
+   */
+  stoppedWaiting(toolCallId: string, readOutcome: () => "timed_out" | "dropped" | null): void;
   /** Open request ids, oldest first. Diagnostics and tests. */
   openRequestIds(): string[];
   /** Current turn id stamped onto new requests. */
@@ -174,6 +191,7 @@ export type AcpPermissionBridge = {
 };
 
 type OpenRequest = {
+  toolCallId: string;
   settle: (response: AcpRequestPermissionResponse) => void;
   fail: (error: Error) => void;
   settled: boolean;
@@ -181,6 +199,8 @@ type OpenRequest = {
 
 export type CreateAcpPermissionBridgeArgs = {
   callbacks: AcpPermissionBridgeCallbacks;
+  /** Whether this call asks to leave the agent's own Plan mode (`AcpDialect.ownPlanMode`). */
+  asksToLeavePlan?: (toolCall: AcpToolCallUpdate) => boolean;
   /** Mints the ADE-facing request id. Overridable so tests stay deterministic. */
   generateRequestId?: () => string;
 };
@@ -221,6 +241,10 @@ function pickApprovalInput(rawInput: unknown): Record<string, string> | null {
     picked ??= {};
     picked[key] = value;
   }
+  // What the agent says its command does, which the card shows above it.
+  if (picked && (picked.command || picked.cmd || picked.CommandLine) && typeof input.description === "string" && input.description.trim()) {
+    picked.description = input.description;
+  }
   return picked;
 }
 
@@ -249,8 +273,9 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
           return;
         }
         const requestId = nextId();
-        open.set(requestId, { settle: resolve, fail: reject, settled: false });
-        const options = request.options.filter((option) => !isModeSwitchPermissionOption(option)).map(normalizePermissionOption);
+        open.set(requestId, { toolCallId: request.toolCall.toolCallId, settle: resolve, fail: reject, settled: false });
+        const modeAnswers = args.asksToLeavePlan?.(request.toolCall) === true;
+        const options = request.options.filter((option) => modeAnswers || !isModeSwitchPermissionOption(option)).map(normalizePermissionOption);
         const offered = new Set(options.map((option) => option.optionId));
         const requestMeta = asMetaRecord(request._meta);
         const pending: AcpPendingPermission = {
@@ -259,6 +284,7 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
           toolCall: request.toolCall,
           options,
           turnId,
+          askedAtMs: Date.now(),
           ...(requestMeta ? { meta: requestMeta } : {}),
           select: (optionId: string) => {
             // Only an offered option answers the agent: a mode switch, or any
@@ -294,6 +320,16 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
         open.delete(requestId);
         entry.fail(new Error(`ACP permission request abandoned: ${reason}`));
         args.callbacks.onPermissionSettled(requestId, "closed");
+      }
+    },
+    stoppedWaiting: (toolCallId, readOutcome) => {
+      for (const [requestId, entry] of [...open.entries()]) {
+        if (entry.toolCallId !== toolCallId || entry.settled) continue;
+        const outcome = readOutcome();
+        if (!outcome) return;
+        entry.settled = true;
+        open.delete(requestId);
+        args.callbacks.onPermissionSettled(requestId, outcome);
       }
     },
     openRequestIds: () => [...open.keys()],
@@ -339,7 +375,10 @@ export function pendingPermissionToInputRequest(args: {
   decisionReason?: { reason: string; metadata?: Record<string, unknown> } | null;
 }): PendingInputRequest {
   const { pending, providerLabel, decisionReason = null } = args;
-  const baseTitle = pending.toolCall.title ?? pending.toolCall.name ?? permissionSubject(pending.toolCall) ?? "Tool call";
+  const controlsComputer = asksForDevinComputer(pending.toolCall);
+  const baseTitle = controlsComputer
+    ? devinComputerAction(pending.toolCall) ?? "It can see the screen and use the mouse and keyboard."
+    : pending.toolCall.title ?? pending.toolCall.name ?? permissionSubject(pending.toolCall) ?? "Tool call";
   const title = decisionReason && !baseTitle.includes(decisionReason.reason)
     ? `${decisionReason.reason} — ${baseTitle}`
     : baseTitle;
@@ -362,7 +401,7 @@ export function pendingPermissionToInputRequest(args: {
     itemId: pending.toolCall.toolCallId,
     source: args.source,
     kind: "approval",
-    title: `${providerLabel} needs permission`,
+    title: controlsComputer ? `${providerLabel} wants to control apps on this computer` : `${providerLabel} needs permission`,
     description: title,
     questions: [
       {
@@ -379,6 +418,7 @@ export function pendingPermissionToInputRequest(args: {
     providerMetadata: {
       toolCallId: pending.toolCall.toolCallId,
       toolKind: pending.toolCall.kind ?? null,
+      ...(controlsComputer ? { tool: "computer control" } : {}),
       ...(safeInput ? { input: safeInput } : {}),
       ...(decisionReason ? { decisionReason: decisionReason.reason, ...decisionReason.metadata } : {}),
       optionKinds: pending.options.map((option) => ({

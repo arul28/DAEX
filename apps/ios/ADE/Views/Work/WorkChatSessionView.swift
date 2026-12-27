@@ -1718,6 +1718,8 @@ struct WorkChatSessionView: View, Equatable {
   /// Bumped when an idle chat's prompt-cache expiry timer fires so the pill row
   /// surfaces `WorkCompactFirstPill` even when `.equatable()` skips parent renders.
   @State private var compactFirstExpiryTick: UInt64 = 0
+  /// Bumped when the held-settings chip is hidden (`WorkHiddenPendingSettings`).
+  @State private var pendingSettingsHideTick: UInt64 = 0
   /// Bumped when a live CI card goes to rest by time alone (`nextCiCardRest`):
   /// no frame and no input changes then, so nothing else draws its row again.
   @State private var ciCardRestTick: UInt64 = 0
@@ -2944,7 +2946,9 @@ struct WorkChatSessionView: View, Equatable {
 
   /// A setting change the host holds until the chat's background work ends.
   var showsComposerPendingSettingsChip: Bool {
-    inputLockMessage == nil && chatSummaryContext.pendingSettings != nil
+    _ = pendingSettingsHideTick
+    guard inputLockMessage == nil, let pending = chatSummaryContext.pendingSettings else { return false }
+    return !WorkHiddenPendingSettings.isHidden(pending, sessionId: session.id)
   }
 
   /// The Side chat chip: only for a chat that has a side chat.
@@ -3006,7 +3010,10 @@ struct WorkChatSessionView: View, Equatable {
           }
         }
         if showsComposerPendingSettingsChip, let pendingSettings = chatSummaryContext.pendingSettings {
-          WorkPendingSettingsChip(model: pendingSettings)
+          WorkPendingSettingsChip(model: pendingSettings) {
+            WorkHiddenPendingSettings.hide(pendingSettings, sessionId: session.id)
+            pendingSettingsHideTick &+= 1
+          }
         }
         // Last: it is read from the machine after the chat opens, so it moves
         // no other pill when it comes.
@@ -4443,6 +4450,11 @@ struct WorkChatSessionView: View, Equatable {
     .task(id: adeCloudClaudeReadTaskKey) {
       await watchAdeCloudClaudeRead()
     }
+    // Applied: the same change held again later shows its chip again.
+    .task(id: "\(session.id):\(chatSummaryContext.isAvailable && chatSummaryContext.pendingSettings == nil)") {
+      guard chatSummaryContext.isAvailable, chatSummaryContext.pendingSettings == nil else { return }
+      WorkHiddenPendingSettings.forget(sessionId: session.id)
+    }
     .task(id: compactFirstOfferExpiryKey) {
       guard let offer = compactFirstOfferExpiryKey else { return }
       let expiresAt = offer.endedAt.addingTimeInterval(offer.idleSeconds)
@@ -4488,6 +4500,9 @@ struct WorkChatSessionView: View, Equatable {
       resolveMissing: onResolveMissingProof,
       savedProof: { [syncServiceReference, sessionId = session.id] id, fresh in
         await syncServiceReference.service?.savedCloudChatProof(sessionId: sessionId, artifactId: id, fresh: fresh)
+      },
+      helperProof: { [syncServiceReference, sessionId = session.id] id, fresh in
+        await syncServiceReference.service?.helperCloudChatProof(sessionId: sessionId, artifactId: id, fresh: fresh)
       },
       wakeComputer: { [syncServiceReference, sessionId = session.id] in
         await syncServiceReference.service?.wakeSavedCloudChatComputer(sessionId: sessionId, reason: .userButton)

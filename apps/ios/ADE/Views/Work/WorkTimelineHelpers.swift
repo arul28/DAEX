@@ -12,7 +12,9 @@ func buildWorkChatTimelineSnapshot(
   /// frame carried no 429.
   usageLimitTurnId: String? = nil,
   /// A Lead's thread leaves its crew's traffic out (`workLeadTimelineEntries`).
-  isLead: Bool = false
+  isLead: Bool = false,
+  /// True while older transcript pages exist above `transcript` (partial tail window).
+  hasOlderHistory: Bool = false
 ) -> WorkChatTimelineSnapshot {
   // Failures ADE fixed by itself draw nothing (a no-op pass for most chats).
   let transcript = workFoldSelfHealedFailures(transcript).transcript
@@ -22,7 +24,8 @@ func buildWorkChatTimelineSnapshot(
     artifacts: artifacts,
     localEchoMessages: localEchoMessages,
     usageLimitTurnId: usageLimitTurnId,
-    isLead: isLead
+    isLead: isLead,
+    hasOlderHistory: hasOlderHistory
   )
   // Raw derivation. `pendingInputs` is the transcript-only view of it and is
   // what suppresses the originating approval/tool envelopes below; the full
@@ -74,7 +77,8 @@ func buildWorkChatTimelineSnapshot(
     usageLimitTurnId: usageLimitTurnId,
     scheduledWorkSnapshots: scheduledWorkSnapshots,
     sourceCountsByTurn: sourceList.countsByTurn,
-    isLead: isLead
+    isLead: isLead,
+    hasOlderHistory: hasOlderHistory
   )
   return makeWorkChatTimelineSnapshot(
     signature: signature,
@@ -161,7 +165,8 @@ private func workChatTimelineSnapshotSignature(
   /// resume row would compare equal to the stale snapshot and the turn footer
   /// would never flip between "Failed" and the quiet pause.
   usageLimitTurnId: String?,
-  isLead: Bool
+  isLead: Bool,
+  hasOlderHistory: Bool = false
 ) -> Int {
   var fold = WorkTimelineSignatureFold()
   for envelope in transcript {
@@ -172,7 +177,8 @@ private func workChatTimelineSnapshotSignature(
     artifacts: artifacts,
     localEchoMessages: localEchoMessages,
     usageLimitTurnId: usageLimitTurnId,
-    isLead: isLead
+    isLead: isLead,
+    hasOlderHistory: hasOlderHistory
   )
 }
 
@@ -212,11 +218,13 @@ struct WorkTimelineSignatureFold {
     artifacts: [ComputerUseArtifactSummary],
     localEchoMessages: [WorkLocalEchoMessage],
     usageLimitTurnId: String?,
-    isLead: Bool
+    isLead: Bool,
+    hasOlderHistory: Bool = false
   ) -> Int {
     var hasher = self.hasher
     hasher.combine(count)
     hasher.combine(isLead)
+    hasher.combine(hasOlderHistory)
     combineOptional(usageLimitTurnId, into: &hasher)
 
     if count == 0 {
@@ -2016,7 +2024,8 @@ func buildWorkTimeline(
   usageLimitTurnId: String? = nil,
   scheduledWorkSnapshots: [WorkScheduledWorkSnapshot]? = nil,
   sourceCountsByTurn: [String: Int]? = nil,
-  isLead: Bool = false
+  isLead: Bool = false,
+  hasOlderHistory: Bool = false
 ) -> [WorkTimelineEntry] {
   let scheduledSnapshots = scheduledWorkSnapshots ?? buildWorkScheduledWorkSnapshots(from: transcript)
   let messages = transcript.isEmpty && !fallbackEntries.isEmpty
@@ -2030,7 +2039,7 @@ func buildWorkTimeline(
           itemId: nil
         )
       }
-    : buildWorkChatMessages(from: transcript)
+    : buildWorkChatMessages(from: transcript, hasOlderHistory: hasOlderHistory)
   let turnEndMarkers = workTurnEndMarkers(
     from: transcript,
     usageLimitTurnId: usageLimitTurnId,
@@ -6186,7 +6195,7 @@ func eventCard(
           icon: "hourglass",
           tint: .warning,
           timestamp: envelope.timestamp,
-          body: workAdeFreeLocalReset(message, at: workParsedDate(envelope.timestamp) ?? Date()),
+          body: workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: workParsedDate(envelope.timestamp) ?? Date()),
           bullets: [],
           metadata: [],
           technicalDetail: detail,

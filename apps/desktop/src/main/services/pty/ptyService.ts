@@ -214,7 +214,7 @@ import {
 import { claudeProjectSlugForCwd } from "../externalSessions/discoveryUtils";
 import { discoverPiSessions } from "../externalSessions/discoverPi";
 import { cursorCliChatIdsCreatedBetween } from "../externalSessions/discoverCursor";
-import { droidProjectSlugForCwd } from "../externalSessions/discoverDroid";
+import { droidProjectSlugForCwd, droidSessionAfterClears } from "../externalSessions/discoverDroid";
 import { readKimiWorkspaceRoots } from "../externalSessions/discoverKimi";
 import { adeHarnessConfigHomes, providerConfigHomeDirs, routeHomeLaunchEnv } from "../externalSessions/adeConfigHomes";
 import { resolveClaudeSdkTranscriptPath } from "../chat/claudeThinkingTranscriptRepair";
@@ -272,6 +272,7 @@ import {
   claudeHookSubtitle,
   buildCodexReplyHookConfigArgs,
   codexHookReplyIsStale,
+  cliHookConversation,
   hasVendorFirstRunPrompts,
   vendorFirstRunPromptOnScreen,
   codexHookTrustPreimage,
@@ -321,6 +322,8 @@ import {
   withClaudeMachineLaunchSettings,
   withCliFolderTrustArgs,
   withCodexDeveloperInstructions,
+  withCodexPersonReviewer,
+  withDevinAskFirst,
   type ProviderLaunchParts,
 } from "./cliLaunchArgs";
 import { readCliLaunchSignIn, signedOutScreenIn, SIGN_IN_REFUSALS, SIGNED_OUT_SCREENS } from "./cliSignInGate";
@@ -1271,6 +1274,8 @@ type PtyEntry = {
   cliTurnEnd: { at: number; inputGeneration: number; draftAtEnd: boolean } | null;
   /** The secret this launch's Claude, Copilot or Codex hooks send back (`CLI_TURN_HOOK_TOKEN_ENV`); null without hooks. */
   cliTurnHookToken: string | null;
+  /** The time (ms) of the newest hook report that named this CLI's conversation (`cliHookConversation`); an older one never moves it back. */
+  cliConversationAt: number | null;
   /**
    * Agents the CLI reported starting and not yet stopping (Claude's
    * SubagentStart / SubagentStop hooks), by agent id, with the time each
@@ -2866,7 +2871,7 @@ function hasProviderStorageBackfillEvidence(provider: TerminalResumeProvider, te
   }
   if (provider === "cursor") {
     // Cursor draws "ctrl+c to stop" only while a turn runs (2026.10.16 through
-    // 2026.12.04). A terminal that never sent a message has no chat to resume.
+    // 2026.12.23). A terminal that never sent a message has no chat to resume.
     return normalized.includes("ctrl+c to stop");
   }
   if (provider === "opencode") {
@@ -6204,6 +6209,7 @@ export function createPtyService({
       if (isClaudeTrackedCliToolType(effectiveToolType) && cwd) {
         scheduleClaudeRuntimeTitleCaptureBestEffort(sessionId, existingTargetId, cwd);
       }
+      if (effectiveToolType === "droid") followDroidClears(sessionId);
       return true;
     }
     const recentMissing = missingResumeTargetBackfillFailures.get(sessionId);
@@ -6234,6 +6240,7 @@ export function createPtyService({
       missingResumeTargetBackfillFailures.delete(sessionId);
       sessionService.setResumeCommand(sessionId, detected);
       logger.info("pty.resume_target_backfilled", { sessionId, toolType: effectiveToolType, reason, source: "transcript" });
+      if (effectiveToolType === "droid") followDroidClears(sessionId);
       return true;
     }
 
@@ -6294,6 +6301,7 @@ export function createPtyService({
         missingResumeTargetBackfillFailures.delete(sessionId);
         sessionService.setResumeCommand(sessionId, resumeCmd);
         logger.info("pty.resume_target_backfilled", { sessionId, toolType: effectiveToolType, reason, source: "droid-storage", droidSessionId });
+        followDroidClears(sessionId);
         return true;
       }
     }
@@ -6537,14 +6545,72 @@ export function createPtyService({
     void sessionId;
   };
 
-  const listOtherAdoptedCodexTargetIds = (sessionId: string): Set<string> => {
+  /** The conversations every other terminal row of this provider reopens. */
+  const listOtherAdoptedTargetIds = (sessionId: string, provider: TerminalResumeProvider): Set<string> => {
     const adoptedIds = new Set<string>();
     for (const candidate of sessionService.list({ limit: null })) {
       if (candidate.id === sessionId) continue;
-      const targetId = resumeTargetIdForProvider(candidate, "codex");
+      const targetId = resumeTargetIdForProvider(candidate, provider);
       if (targetId) adoptedIds.add(targetId);
     }
     return adoptedIds;
+  };
+
+  /**
+   * Claude and Codex: keep the stored conversation the one the terminal is in
+   * (`turnSignals/cliConversation.ts`), so a resume, a handoff, a move and the
+   * import list all name the conversation the person sees.
+   */
+  const followCliConversation = (entry: PtyEntry, provider: "claude" | "codex", payload: Record<string, unknown>): void => {
+    const conversation = cliHookConversation(payload);
+    if (!conversation || (entry.cliConversationAt != null && conversation.at < entry.cliConversationAt)) return;
+    try {
+      const session = sessionService.get(entry.sessionId);
+      if (!session) return;
+      const previousId = resumeTargetIdForProvider(session, provider);
+      entry.cliConversationAt = conversation.at;
+      // The hook is exact: a screen scan still waiting must not put an older id back.
+      clearResumeScanTimer(entry);
+      entry.resumeScanBuffer = "";
+      if (previousId === conversation.id) return;
+      entry.resumeCommand = provider === "codex" ? `codex resume ${conversation.id}` : `claude --resume ${conversation.id}`;
+      entry.resumeCommandIsFallback = false;
+      sessionService.setResumeCommand(entry.sessionId, entry.resumeCommand);
+      logger.info("pty.resume_target_followed", { sessionId: entry.sessionId, provider, previousId, conversationId: conversation.id });
+    } catch (error) {
+      logger.warn("pty.resume_target_follow_failed", {
+        sessionId: entry.sessionId,
+        provider,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  /**
+   * Droid has no hook here, so its `/clear` is read from its session files
+   * (`droidSessionAfterClears`) when the stored session is looked up: it moves
+   * to the one the person went on in.
+   */
+  const followDroidClears = (sessionId: string): void => {
+    try {
+      const session = sessionService.get(sessionId);
+      const storedId = session ? resumeTargetIdForProvider(session, "droid") : null;
+      if (!session || !storedId) return;
+      const nextId = droidSessionAfterClears({
+        sessionId: storedId,
+        endedAtMs: session.endedAt ? Date.parse(session.endedAt) : null,
+        excludedIds: listOtherAdoptedTargetIds(sessionId, "droid"),
+      });
+      if (nextId === storedId) return;
+      sessionService.setResumeCommand(sessionId, `droid --resume ${nextId}`);
+      logger.info("pty.resume_target_followed", { sessionId, provider: "droid", previousId: storedId, conversationId: nextId });
+    } catch (error) {
+      logger.warn("pty.resume_target_follow_failed", {
+        sessionId,
+        provider: "droid",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
 
   // Codex CLI has no pre-assigned session ID flag (unlike Claude's --session-id), so the
@@ -6600,7 +6666,7 @@ export function createPtyService({
       }
       let excludedIds: Set<string>;
       try {
-        excludedIds = listOtherAdoptedCodexTargetIds(sessionId);
+        excludedIds = listOtherAdoptedTargetIds(sessionId, "codex");
       } catch (err) {
         // Capturing no target is safer than assigning a thread when the
         // cross-session ownership check could not run.
@@ -6782,16 +6848,6 @@ export function createPtyService({
     });
   };
 
-  const listOtherAdoptedKimiTargetIds = (sessionId: string): Set<string> => {
-    const adoptedIds = new Set<string>();
-    for (const candidate of sessionService.list({ limit: null })) {
-      if (candidate.id === sessionId) continue;
-      const targetId = resumeTargetIdForProvider(candidate, "kimi");
-      if (targetId) adoptedIds.add(targetId);
-    }
-    return adoptedIds;
-  };
-
   /**
    * Adopt the session id Kimi minted for a tracked terminal launch.
    *
@@ -6838,7 +6894,7 @@ export function createPtyService({
       }
       let excludedIds: Set<string>;
       try {
-        excludedIds = listOtherAdoptedKimiTargetIds(sessionId);
+        excludedIds = listOtherAdoptedTargetIds(sessionId, "kimi");
       } catch (err) {
         // Capturing nothing is safer than adopting an id when the cross-session
         // ownership check could not run.
@@ -7020,8 +7076,8 @@ export function createPtyService({
     const initialInputExitNotice = entry.initialInputExitNotice;
     entry.initialInputExitNotice = null;
     initialInputExitNotice?.();
-    // Qwen's one-line refusal of `tools.executionSandbox` names ACP and LSP,
-    // not the settings fix, so the fix follows it in the terminal.
+    // Qwen's one-line refusal of `tools.executionSandbox` names the setting,
+    // not the fix, so the fix follows it in the terminal.
     if (entry.toolTypeHint === "qwen") {
       const sandboxRefusal = qwenExecutionSandboxRefusal(readRecentOutputTailSuffix(entry, 4_096), "terminal");
       if (sandboxRefusal) entry.processOutputData?.(`\r\n${BRAND.NAME}: ${sandboxRefusal}\r\n`);
@@ -8752,11 +8808,12 @@ export function createPtyService({
       return lastReadyIndex >= 0 && lastReadyIndex > lastBlockerIndex;
     }
     if (provider === "kimi") {
-      // Kimi 2.8.1: "Trust this folder?" in a new folder, then "Preparing Kimi
+      // Kimi 2.10.0: "Trust this project?" in a new folder (2.8.1: "Trust this
+      // folder?"), then "Preparing Kimi
       // Code…" under an empty `>` box, then the box with a "context: 0%"
       // footer. Signed out, its welcome box says "Model: not set, run /login".
       if (normalized.includes("model: not set")) return false;
-      const lastBlockerIndex = lastIndexOfAny(normalized, ["trust this folder?", "preparing kimi code"]);
+      const lastBlockerIndex = lastIndexOfAny(normalized, ["trust this project?", "trust this folder?", "preparing kimi code"]);
       const lastReadyIndex = normalized.lastIndexOf("context:");
       return lastReadyIndex >= 0 && lastReadyIndex > lastBlockerIndex;
     }
@@ -8841,7 +8898,7 @@ export function createPtyService({
   /**
    * Launch dialogs a person answers before the CLI's prompt opens, from the
    * same real screens as `providerLaunchReadyMarkerVisible` (Copilot 1.0.117,
-   * Kimi 2.8.1, Qwen 0.28.7) and Pi 1.7.0's trust dialog. Only dialogs: a
+   * Kimi 2.8.1 and 2.10.0, Qwen 0.28.7) and Pi 1.7.0's trust dialog. Only dialogs: a
    * loading screen ("Loading:", "Preparing Kimi Code…") already shows the
    * composer, so a key there is the person's own message.
    *
@@ -8863,7 +8920,7 @@ export function createPtyService({
     muse: ["do you trust this workspace?"],
     grok: ["do you trust the contents of this directory?"],
     copilot: ["confirm folder trust", "do you trust the files in this folder"],
-    kimi: ["trust this folder?"],
+    kimi: ["trust this project?", "trust this folder?"],
     qwen: ["do you trust this folder", "connect a provider"],
     pi: ["trust project folder?"],
     droid: ["trust this folder?", "exit without trusting"],
@@ -9357,7 +9414,8 @@ export function createPtyService({
     };
     let resolvedSession = session;
     let storedResumeTargetId = resumeTargetIdForProvider(resolvedSession, provider);
-    if (!storedResumeTargetId && isTrackedAgentCliToolType(resolvedSession.toolType)) {
+    // Droid with a stored id too: a crash skips the check at its exit.
+    if ((!storedResumeTargetId || provider === "droid") && isTrackedAgentCliToolType(resolvedSession.toolType)) {
       const cwd = resolveSessionRunCwd(resolvedSession);
       let sessionEnv: NodeJS.ProcessEnv | undefined;
       if (provider === "pi") {
@@ -9392,7 +9450,7 @@ export function createPtyService({
       const transcript = await sessionService.readTranscriptTail(resolvedSession.transcriptPath, 220_000);
       if (isCodexCliUpdateTranscript(transcript)) {
         throw ptySendPreDeliveryError(
-          `Codex updated and exited before ${BRAND.NAME} could create a resumable thread. Start a new Codex session.`,
+          `Codex updated and exited before ${BRAND.NAME} could create a resumable session. Start a new Codex session.`,
         );
       }
       return throwMissingResumeTarget();
@@ -10813,6 +10871,10 @@ export function createPtyService({
         // `AGY_CLI_OSC7501=on` is agy's switch for that case
         // (`antigravityOscTurnSignal`). The person's own value wins.
         if (!launchEnv.AGY_CLI_OSC7501?.trim()) launchEnv.AGY_CLI_OSC7501 = "on";
+        // Since 1.6.1 every report also carries the conversation title, and one
+        // longer than `agentCliStateFromChunk` carries over is lost when two
+        // reads split it. `brief` drops the title and details and keeps `kind`.
+        if (!launchEnv.AGY_CLI_OSC7501_MESSAGES?.trim()) launchEnv.AGY_CLI_OSC7501_MESSAGES = "brief";
       }
       // Kimi 2.8 and Pi 1.7 (both pi-tui) report their turn over OSC 7501 once
       // the probe is answered, or always with `PI_PROGRAM_STATUS=1`; the switch
@@ -11315,6 +11377,23 @@ export function createPtyService({
             });
           }
         }
+        // Every Codex launch, a spawned agent's (`codex-orchestrated`) too.
+        if (pinnedCliProvider === "codex") {
+          ({ directCommand, directArgs, startupCommand } = withCodexPersonReviewer(
+            { directCommand, directArgs, startupCommand },
+            pinnedCliBinaries(pinnedCliProvider),
+            launchEnv,
+          ));
+        }
+        // Every Devin launch: it asks before it controls this computer, or it
+        // does not start.
+        if (pinnedCliProvider === "devin") {
+          ({ directCommand, directArgs, startupCommand } = withDevinAskFirst(
+            { directCommand, directArgs, startupCommand },
+            pinnedCliBinaries(pinnedCliProvider),
+            launchEnv,
+          ));
+        }
         // DAEX's guidance for a Copilot terminal, out of view: a private
         // instructions file Copilot reads from `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`
         // (cliLaunch.ts `customInstructions`). A resume reuses the file its
@@ -11803,6 +11882,7 @@ export function createPtyService({
         cliGoalCheckTimer: null,
         cliSubagentRecheckTimer: null,
         cliTurnHookToken: launchEnv[CLI_TURN_HOOK_TOKEN_ENV] ?? copilotHookToken,
+        cliConversationAt: null,
         cliCopilotHome: toolTypeHint === "copilot" ? copilotConfigHome({ env: launchEnv }) : null,
         cliTurnEnd: null,
         cliSubagents: null,
@@ -15080,6 +15160,7 @@ export function createPtyService({
       // Codex's Stop hook: the reply's line only. Its turn is OSC 7501's.
       if (args.provider === "codex") {
         if (providerFromTool(entry.toolTypeHint) !== "codex") return true;
+        followCliConversation(entry, "codex", args.payload);
         const subtitle = claudeHookSubtitle(args.payload);
         // OSC 7501 announced Done before this hook ran.
         if (subtitle?.kind === "reply" && !codexHookReplyIsStale(args.payload, entry.cliTurn)) {
@@ -15088,6 +15169,8 @@ export function createPtyService({
         return true;
       }
       if (args.provider !== "claude" || !isClaudeTrackedCliToolType(entry.toolTypeHint)) return true;
+      // Before the turn moves: who listens for the turn reads the conversation.
+      followCliConversation(entry, "claude", args.payload);
       // The row's line, before the turn moves, so the change the turn
       // announces carries it. A UserPromptSubmit that lands after its own Stop
       // (each hook is its own process) never covers that turn's reply.

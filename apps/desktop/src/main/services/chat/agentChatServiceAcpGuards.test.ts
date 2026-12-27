@@ -318,7 +318,7 @@ describe("Antigravity chats", () => {
       await vi.waitFor(() => expect(ofType("done").length).toBe(before + 1), { timeout: 10_000 });
       return ofType("done").at(-1)!;
     };
-    return { service, ofType, prompts, turn };
+    return { agent, service, ofType, prompts, turn };
   }
 
   it("runs a call allowed for the chat without a card, and asks for every other call", async () => {
@@ -354,6 +354,101 @@ describe("Antigravity chats", () => {
     await send;
     expect(ofType("approval_request").map((event) => event.itemId)).toEqual(["call-0", "call-2", "call-3"]);
     expect(answers).toEqual(["allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+  });
+
+  // agy stops waiting on a subagent's question after a minute, sends no cancel, and ignores a later answer.
+  it("closes a subagent's question that agy stopped waiting on, and lets a late answer send and save nothing", async () => {
+    const childCall = "0f3c2a1b-1111-4222-8333-444455556666:call-1";
+    const rawInput = { CommandLine: "npm test" };
+    const options = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }];
+    const answered: string[] = [];
+    let timeOut = () => {};
+    let goOn = () => {};
+    const { service, ofType } = open(async (agent, sessionId) => {
+      const ask = (toolCallId: string) => agent.callClient("session/request_permission", {
+        sessionId, toolCall: { toolCallId, title: "run_command", kind: "execute", rawInput }, options,
+      }).then(() => { answered.push(toolCallId); });
+      timeOut = () => {
+        agent.emitUpdate(sessionId, { sessionUpdate: "tool_call_update", toolCallId: childCall, status: "in_progress" });
+        agent.emitUpdate(sessionId, {
+          sessionUpdate: "tool_call_update", toolCallId: childCall, status: "failed",
+          content: [{ type: "content", content: { type: "text", text: "Permission prompt timed out waiting for user response after 60s" } }],
+        });
+      };
+      goOn = () => {
+        for (let index = 0; index < 600; index += 1) {
+          agent.emitUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId: `later-${index}`, title: "view_file", kind: "read", status: "completed" });
+        }
+      };
+      void ask(childCall);
+      // The same command, asked by the main agent: "Allow for this chat" on the late card must not cover it.
+      await vi.waitFor(() => expect(ofType("pending_input_resolved")).toHaveLength(1));
+      await ask("main-call");
+    });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    const send = service.sendMessage({ sessionId, text: "test it" });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    timeOut();
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(2));
+    const [child, main] = ofType("approval_request").map((event) => event.detail.request);
+    expect(child).toMatchObject({ subagent: { key: childCall.split(":")[0] }, providerMetadata: { timeLimit: { waitsMs: 60_000 } } });
+    expect([main.subagent, main.providerMetadata?.timeLimit]).toEqual([undefined, undefined]);
+    // The late answer also finds the receipt once newer work has pushed it out of the short history window.
+    goOn();
+    await vi.waitFor(() => expect(ofType("tool_result").length).toBeGreaterThanOrEqual(600));
+
+    await expect(service.respondToInput({ sessionId, itemId: childCall, decision: "accept_for_session" })).rejects.toThrow("timed out");
+    await service.respondToInput({ sessionId, itemId: "main-call", decision: "decline" });
+    await vi.waitFor(() => expect(ofType("done")).toHaveLength(1));
+    await send;
+    expect(ofType("pending_input_resolved").filter((event) => event.itemId === childCall))
+      .toEqual([expect.objectContaining({ resolution: "cancelled", answers: { __closed: "timed_out" } })]);
+    expect(answered).toEqual(["main-call"]);
+  });
+
+  // The start that heard the question is replaced, so nothing hears agy stop waiting on it.
+  it("refuses a late answer on a question that a replaced start passed on, and saves no grant", async () => {
+    const childCall = "0f3c2a1b-1111-4222-8333-444455556666:call-1";
+    const ask = {
+      sessionId: "agy-1",
+      toolCall: { toolCallId: childCall, title: "run_command", kind: "execute", rawInput: { CommandLine: "npm test" } },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    };
+    const { agent, service, ofType, turn } = open();
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    await turn(sessionId, "one");
+    const reopened: Array<() => void> = [];
+    const answer = { result: { sessionId: "agy-1", configOptions: [modelOption] } };
+    for (const method of ["session/load", "session/resume"]) {
+      agent.on(method, () => new Promise((resolve) => { reopened.push(() => resolve(answer)); }));
+    }
+    await service.updateSession({ sessionId, acpPermissionMode: "auto-edit" });
+    const first = service.sendMessage({ sessionId, text: "two" }).catch(() => undefined);
+    await vi.waitFor(() => expect(reopened).toHaveLength(1));
+    let answered: unknown = null;
+    void agent.callClient("session/request_permission", ask).then((value) => { answered = value; });
+    await service.restartSession({ sessionId, stopFirst: true });
+    reopened[0]!();
+    await first;
+    // The next start gets the question. The message itself waits behind the card.
+    void service.sendMessage({ sessionId, text: "three" }).catch(() => undefined);
+    await vi.waitFor(() => expect(reopened).toHaveLength(2));
+    reopened[1]!();
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      await expect(service.respondToInput({ sessionId, itemId: childCall, decision: "accept_for_session" })).rejects.toThrow("timed out");
+    } finally { now.mockRestore(); }
+    expect(ofType("pending_input_resolved").map((event) => event.answers)).toEqual([{ __closed: "timed_out" }]);
+    await vi.waitFor(() => expect(answered).toEqual({ outcome: { outcome: "cancelled" } }));
+    // The same command asks again: no grant was saved.
+    void agent.callClient("session/request_permission", { ...ask, toolCall: { ...ask.toolCall, toolCallId: "main-call" } });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(2));
+    await service.respondToInput({ sessionId, itemId: "main-call", decision: "decline" });
   });
 
   it("runs a read in plan mode without a card, except when the host's policy asks", async () => {
@@ -792,6 +887,131 @@ describe("Antigravity chats", () => {
       }), { timeout: 10_000 });
       await message;
     });
+  });
+});
+
+describe("Qwen's own Plan mode", () => {
+  it.each([
+    // The plan waits for the person in every mode, Full access too, and
+    // approving it goes back to their mode.
+    ["Full access", "full-auto", "accept", "restore_previous", "yolo", "full-auto"],
+    // Qwen's own "previous mode" would be its broader Auto here.
+    ["Plan the person picked", "plan", "accept", "proceed_always", "auto-edit", "edit"],
+    ["Full access, keep planning", "full-auto", "decline", "cancel", null, "plan"],
+  ] as const)("shows the plan before it is approved: %s", async (_label, permissionMode, decision, optionId, nextMode, shownAfter) => {
+    const agent = createMockAcpAgent();
+    for (const method of ["session/new", "session/load", "session/resume"]) agent.on(method, () => ({ result: { sessionId: "qwen-1" } }));
+    for (const method of ["session/close", "session/set_config_option", "session/cancel"]) agent.on(method, () => ({ result: {} }));
+    const answers: unknown[] = [];
+    const setMode = (sessionId: string, currentModeId: string) =>
+      agent.emitUpdate(sessionId, { sessionUpdate: "current_mode_update", currentModeId });
+    agent.on("session/prompt", async (params) => {
+      const { sessionId } = params as { sessionId: string };
+      if (answers.length) return { result: { stopReason: "end_turn" } };
+      setMode(sessionId, "plan");
+      answers.push(await agent.callClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: "plan-1", title: "Plan:", kind: "switch_mode", rawInput: { plan: "# The plan" }, _meta: { toolName: "exit_plan_mode" } },
+        options: [
+          { optionId: "restore_previous", name: `Yes, restore previous mode (${permissionMode === "plan" ? "auto" : "yolo"})`, kind: "allow_once" },
+          { optionId: "proceed_always", name: "Yes, and auto-accept edits", kind: "allow_always" },
+          { optionId: "proceed_once", name: "Yes, and manually approve edits", kind: "allow_once" },
+          { optionId: "cancel", name: "No, keep planning", kind: "reject_once" },
+        ],
+      }));
+      if (nextMode) setMode(sessionId, nextMode);
+      return { result: { stopReason: "end_turn" } };
+    });
+    const pool = createAcpSessionPool();
+    const events: Array<Record<string, any>> = [];
+    const { service } = createService({
+      onEvent: ({ event }: AgentChatEventEnvelope) => events.push(event),
+      acpSpawnOverride: () => agent.child,
+      acpSessionPool: pool,
+    });
+    try {
+      const { id: sessionId } = await service.createSession({
+        laneId: "lane-1", provider: "qwen", model: "qwen3-coder-plus", modelId: "qwen/qwen3-coder-plus", permissionMode,
+      });
+      const shownMode = async () => (await service.getSessionSummary(sessionId))?.permissionMode;
+      const cards = () => events.filter((event) => event.type === "approval_request");
+      void service.sendMessage({ sessionId, text: "add a greeting" });
+      await vi.waitFor(() => expect(cards()).toHaveLength(1));
+      expect(cards()[0]!.detail.request).toMatchObject({ kind: "plan_approval", description: "# The plan" });
+      expect(await shownMode()).toBe("plan");
+      // A client that sends back the Plan it was shown does not change the person's mode.
+      await service.updateSession({ sessionId, permissionMode: "plan" });
+
+      await service.respondToInput({
+        sessionId, itemId: cards()[0]!.itemId, decision, ...(decision === "decline" ? { responseText: "Add tests first" } : {}),
+      });
+      await vi.waitFor(() => expect(answers).toEqual([{ outcome: { outcome: "selected", optionId } }]));
+      await vi.waitFor(async () => expect(await shownMode()).toBe(shownAfter));
+      if (decision === "decline") {
+        await vi.waitFor(() => expect(JSON.stringify(agent.received.filter((entry) => entry.method === "session/prompt")[1])).toContain("Add tests first"));
+      }
+    } finally {
+      await pool.disposeAll("test teardown");
+      void service.disposeAll();
+    }
+  });
+});
+
+describe("Devin controlling the person's computer", () => {
+  it("asks in Full access, and remembers Allow for this chat for that tool only", async () => {
+    const agent = createMockAcpAgent({ agentCapabilities: { loadSession: true } });
+    const mode = { id: "mode", name: "Mode", type: "select", currentValue: "bypass", options: [{ value: "bypass", name: "Bypass" }] };
+    agent.on("session/new", () => ({ result: { sessionId: "devin-1", configOptions: [mode] } }));
+    for (const method of ["session/close", "session/set_config_option", "session/set_mode", "session/cancel"]) {
+      agent.on(method, () => ({ result: { configOptions: [mode] } }));
+    }
+    const answers: unknown[] = [];
+    // As 3000.18.13 sends it: the request says neither the tool nor what it does; the call before it does.
+    const useComputer = async (sessionId: string, toolCallId: string, title: string, rawInput: Record<string, unknown>) => {
+      agent.emitUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId, title, kind: "execute", rawInput, _meta: { "cognition.ai/inferenceToolName": "computer" } });
+      answers.push(await agent.callClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId, _meta: { "cognition.ai/computerUsePermission": { access: "all_apps" } } },
+        options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }, { optionId: "reject_once", name: "Reject", kind: "reject_once" }],
+      }));
+    };
+    agent.on("session/prompt", async (params) => {
+      const { sessionId } = params as { sessionId: string };
+      await useComputer(sessionId, "c-1", "Type in Terminal", { action: "type", app: "Terminal", text: "Terminal" });
+      await useComputer(sessionId, "c-2", "Take screenshot", { action: "screenshot" });
+      await useComputer(sessionId, "c-3", "Left click in the screen", { action: "left_click", coordinate: [4, 5] });
+      return { result: { stopReason: "end_turn" } };
+    });
+    const pool = createAcpSessionPool();
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      acpSpawnOverride: () => agent.child,
+      acpSessionPool: pool,
+    });
+    try {
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "devin", model: "swe", devinPermissionMode: "bypass" });
+      const cards = () => events.map(({ event }) => event as Record<string, any>).filter((event) => event.type === "approval_request");
+      const answer = async (card: number, decision: "accept_for_session" | "decline") => {
+        await vi.waitFor(() => expect(cards()).toHaveLength(card), { timeout: 10_000 });
+        await service.respondToInput({ sessionId, itemId: cards()[card - 1]!.itemId, decision });
+      };
+      const send = service.sendMessage({ sessionId, text: "use my computer" });
+      await answer(1, "decline");
+      await answer(2, "accept_for_session");
+      await vi.waitFor(() => expect(answers).toHaveLength(3), { timeout: 10_000 });
+      await send;
+      expect(cards()).toHaveLength(2);
+      expect(cards()[0]!.detail.request).toMatchObject({
+        title: "Devin wants to control apps on this computer",
+        description: "Type in Terminal\nText: Terminal",
+        providerMetadata: { agentCard: { body: { kind: "approve", allowForChat: { label: "Allow for this chat" } } } },
+      });
+      expect(answers).toEqual(["reject_once", "allow_once", "allow_once"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+    } finally {
+      await service.disposeAll();
+      pool.disposeAll("test teardown");
+    }
   });
 });
 

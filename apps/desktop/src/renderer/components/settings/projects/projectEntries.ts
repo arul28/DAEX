@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { accountProjectOriginUrl, type AccountProjectView } from "../../../../shared/accountProject";
+import { accountProjectOriginUrl, resolveAccountProjectLink, type AccountProjectView } from "../../../../shared/accountProject";
 import { compareTextInsensitive } from "../../../../shared/formatting";
 import {
   buildRepositoryCopies,
@@ -30,7 +30,8 @@ export type ProjectListState = "reading" | "failed" | "signed_out" | "ready";
 export const retryProjectList = (): void => void refreshAccountProjectList({ force: true });
 
 /** Every project on the account with its copies on every computer, by name. `entries` is null until the list is read. */
-export function useProjectEntries(): {
+export function useProjectEntries(selected?: string | null): {
+  detail: ProjectEntry | null;
   state: ProjectListState;
   entries: ProjectEntry[] | null;
   sources: RepositoryCopySources;
@@ -52,7 +53,14 @@ export function useProjectEntries(): {
     return { project, name, repository, copies, text };
   }).sort((left, right) => compareTextInsensitive(left.name, right.name)) ?? null, [names, projects, sources]);
   const state = list.state !== "unknown" ? list.state : list.loadFailed ? "failed" : "reading";
-  return { state, entries, sources };
+  const detail = useMemo(() => {
+    if (!entries || !selected) return null;
+    const direct = entries.find((entry) => entry.project.id === selected);
+    if (direct) return direct;
+    const link = resolveAccountProjectLink(selected, null, list, [], () => false);
+    return "project" in link ? entries.find((entry) => entry.project.id === link.project.id) ?? null : null;
+  }, [entries, list, selected]);
+  return { state, entries, sources, detail };
 }
 
 /** How long a size read may take on another machine: a cold walk takes seconds. */

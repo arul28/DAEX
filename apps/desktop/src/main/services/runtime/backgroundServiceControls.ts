@@ -33,6 +33,7 @@ export type BackgroundServiceControlsDeps = {
   /** Chats with a live turn in projects open in ADE; null when ADE could not check. */
   collectLiveChats: () => Promise<UpdateInterruptedChat[] | null>;
   getRunningLaneDeleteLabels: () => Promise<string[]>;
+  hasDesktopRecording: () => boolean;
   /** A Repair or brain restart is running, from any surface. */
   isRepairing: () => boolean;
   isShuttingDown: () => boolean;
@@ -80,6 +81,7 @@ export function registerBackgroundServiceControls(deps: BackgroundServiceControl
     if (deps.isShuttingDown()) return `${BRAND.NAME} is already quitting.`;
     if (deps.isRepairing()) return "Wait for the background service repair to finish.";
     const deletes = await deps.getRunningLaneDeleteLabels();
+    if (deps.hasDesktopRecording()) return "Finish the recording and wait for the video to save before quitting.";
     // A lane delete runs in the service, so stopping it would cut the delete short.
     if (deletes.length > 0) return `Wait for the lane delete in ${deletes.join(", ")} to finish.`;
     return null;
@@ -135,6 +137,10 @@ export function registerBackgroundServiceControls(deps: BackgroundServiceControl
     try {
       // An install already running could put the service back after the stop.
       await deps.pool.waitForServiceInstall();
+      if (deps.hasDesktopRecording()) {
+        deps.pool.endUpdateWindow(`${STOP_REASON}_recording`);
+        return { ok: false, message: "Finish the recording and wait for the video to save before quitting." };
+      }
       // The person confirmed these agents stop: the next start must not
       // continue them on its own.
       deps.noteStopForGood?.(true);

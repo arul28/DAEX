@@ -795,7 +795,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       || metadata?.spawnDispatch
       || metadata?.sideChat
     ) {
-      return "[THREAD] Latest written message from another agent in this chat thread:";
+      return "[THREAD] Latest written message from another agent in this chat:";
     }
     if (
       metadata?.scheduledWake
@@ -808,11 +808,11 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       || metadata?.ctoReactionAction
       || metadata?.ctoResend
     ) {
-      return "[THREAD] Latest automated message in this chat thread:";
+      return "[THREAD] Latest automated message in this chat:";
     }
     return edited
-      ? "[THREAD] User edited a written message in this chat thread:"
-      : "[THREAD] Latest written user message in this chat thread:";
+      ? "[THREAD] User edited a written message in this chat:"
+      : "[THREAD] Latest written user message in this chat:";
   };
 
   const relayWrittenUserMessage = (
@@ -971,7 +971,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
         if (cleanedReply) {
           pushOutbound(session, {
             mode: "silent",
-            text: `[THREAD] Latest written reply in this chat thread: ${cleanedReply}`,
+            text: `[THREAD] Latest written reply in this chat: ${cleanedReply}`,
           });
         }
       }

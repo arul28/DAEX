@@ -1,3 +1,4 @@
+import { createCliChildReports } from "./cliChildReports";
 import {
   AgentChatEventEnvelope,
   claudeSdkCreateSessionCompat,
@@ -222,6 +223,59 @@ describe("createAgentChatService", () => {
         });
         expect((wake!.event as any).text).toContain("daex terminal read cli-child-ok");
       });
+    });
+
+    it("a CLI restored on another computer keeps its relation to its parent and never repeats a turn the parent heard", async () => {
+      const { service, sessionService, ptyService } = createCliHarness();
+      ptyService.create.mockImplementation(async (created: any) => {
+        sessionService.create({ sessionId: created.sessionId, laneId: "lane-1", toolType: "codex", title: "CLI", transcriptPath: "" });
+        Object.assign(mockState.sessions.get(created.sessionId)!, { orchestrationParentSessionId: created.spawnLineage?.parentChatSessionId, spawnKind: created.spawnLineage?.spawnKind });
+        return { ptyId: "pty-cli", sessionId: created.sessionId };
+      });
+      // As saved, also while the parent is not restored yet.
+      for (const spawnKind of ["subagent", "peer", null]) {
+        await service.restoreSavedCloudCli({ sessionId: `cli-${spawnKind}`, laneId: "lane-1", toolType: "codex", title: "CLI", capsule: null, prompt: "", clientMessageId: "m", parentChatId: "lead-later", spawnKind });
+        expect(ptyService.create.mock.lastCall?.[0].spawnLineage).toEqual({ parentChatSessionId: "lead-later", spawnKind });
+      }
+
+      const row = { id: "cli", toolType: "codex", status: "running", startedAt: CLI_ENDED_AT, exitCode: null } as any;
+      let message: string | null = "Old answer.";
+      const delivered: Array<[string, boolean]> = [];
+      const reports = createCliChildReports({
+        logger: { info: vi.fn(), warn: vi.fn() },
+        isClosed: () => false,
+        readTrackedCliRow: () => ({ row, lineage: { parentSessionId: "lead", spawnKind: "subagent", provider: "codex", model: null, reasoningEffort: null } }),
+        parentSessionReachableHere: () => true,
+        waitForResumeTargetBackfill: () => undefined,
+        readProviderMessage: async () => message,
+        readTerminalTail: async () => "Old screen",
+        childLabel: () => "CLI",
+        notifyParentOfSpawn: vi.fn(),
+        deliverChildCompletionToParent: (delivery) => { delivered.push([delivery.summary, delivery.routeQuietly === true]); },
+      });
+      const ended = (source: "heuristic" | "codex-osc") =>
+        reports.reportCliChildTurnEnded({ laneId: "lane-1", sessionId: "cli", turnStartedAt: null, endedAt: CLI_ENDED_AT, outcome: "done", source });
+
+      // The old conversation's redrawn screen settles: no turn. An answered start dialog, with the old answer: quiet.
+      reports.noteCliChildRestored("cli", message);
+      await ended("heuristic");
+      expect(delivered).toEqual([]);
+      reports.reopenCliChildCardOnTurnStart("cli");
+      await ended("heuristic");
+      expect(delivered.splice(0)).toEqual([["Old answer.", true]]);
+      // Its first real turn here reports, also in the same words, and so does every later one.
+      await ended("codex-osc");
+      message = "New answer.";
+      await ended("heuristic");
+      expect(delivered.splice(0)).toEqual([["Old answer.", false], ["New answer.", false]]);
+      // Closed before any turn here, with no answer to read: quiet. A crash still speaks.
+      for (const [status, quiet] of [["disposed", true], ["failed", false]] as const) {
+        message = null;
+        reports.noteCliChildRestored("cli", null);
+        Object.assign(row, { status, endedAt: CLI_ENDED_AT });
+        await reports.reportCliChildEnded("cli", "exit");
+        expect(delivered.splice(0).map(([, wasQuiet]) => wasQuiet)).toEqual([quiet]);
+      }
     });
 
     it("waits for the Codex resume target backfill before reading the child report", async () => {
@@ -829,6 +883,40 @@ describe("createAgentChatService", () => {
       ]);
       expect(service.hasActiveWorkloads()).toBe(false);
     });
+
+  it("cleans up after a restart only the Leads that live here now, not one that moved or is being moved", async () => {
+    const kv = new Map<string, unknown>();
+    const db = {
+      getJson: (key: string) => kv.get(key) ?? null,
+      setJson: (key: string, value: unknown) => { kv.set(key, value); },
+    };
+    const first = createService({ db });
+    const ids: Record<string, string> = {};
+    for (const state of ["none", "failed", "sending", "unknown", "continued"]) {
+      const { id } = await first.service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      ids[state] = id;
+      if (state === "none") continue;
+      const target = { handoffId: `handoff-${state}`, targetMachineName: "Studio", targetSessionId: state === "continued" ? "there" : null };
+      kv.set(`agent-chat-cross-machine-move:v1:${id}`, {
+        request: { handoffId: target.handoffId },
+        record: { ...target, state, ...(state === "continued" ? { continuedOn: target } : {}) },
+      });
+    }
+    first.service.forceDisposeAll();
+
+    ids["another machine's"] = "synced-row";
+    const seen: string[][] = [];
+    const clean = vi.fn((accepts: (sessionId: string) => boolean) => {
+      seen.push(Object.keys(ids).filter((state) => accepts(ids[state]!)));
+      return 0;
+    });
+    const again = createService({
+      db,
+      sessionService: { ...first.sessionService, reopenSettledLeads: clean, clearStaleLeadDrawings: clean },
+    });
+    expect(seen).toEqual([["none", "failed"], ["none", "failed"]]);
+    again.service.forceDisposeAll();
+  });
 
   it("carries Claude WebSearch/WebFetch hits as tool_result sources and text citations as a sources event", async () => {
     // WebSearchOutput / WebFetchOutput from claude-agent-sdk sdk-tools.d.ts;

@@ -29,7 +29,7 @@ const MESSAGES: Record<CloudFreeModelsErrorCode, string> = {
   free_models_unknown_model: "That isn't one of the DAEX Free Models.",
   free_models_too_large: "This request is too large for DAEX Free Models (8 MB of text at most).",
   free_models_unavailable: "DAEX Free Models couldn't answer just now. Try again soon.",
-  free_models_locked: "Add a card (no charge) in DAEX to unlock DAEX Free Models.",
+  free_models_locked: "DAEX Free Models are locked. Check your account in DAEX for details.",
   // Its opening words are how older apps know this refusal (`adeFreeModelsRefusal.ts`, the iPhone's `CloudSponsored.swift`): keep them.
   free_models_no_cards: "DAEX Free Models are paid for by the ads in your chats. They are paused because no ad was asked for during a long stretch of work. Send a message with this chat on screen in DAEX: the ad it asks for brings them back.",
   free_models_no_ads: ADE_FREE_MODELS_NO_ADS_REFUSAL,
@@ -101,9 +101,9 @@ export const FLEET_DAY_USED_MESSAGE = "DAEX has given out all of today's free us
 /** The same for a viewer in the UK or Australia, where every model runs on that key, so there is no DeepSeek or GLM to switch to. */
 export const FLEET_DAY_USED_ALL_MODELS_MESSAGE = "DAEX has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to an OpenCode Zen free model or your own provider.";
 /** `free_models_connect_github` where every model runs on DAEX's own key, so there is no DeepSeek or GLM to switch to. */
-export const CONNECT_GITHUB_ALL_MODELS_MESSAGE = "You've used today's free limit on these models. Connect GitHub in Settings to unlock the full daily allowance, or switch to an OpenCode Zen free model or your own provider.";
-/** Too many accounts, or calls an hour, with neither GitHub nor a card on one network (`unverifiedLimit`). */
-export const NETWORK_LIMIT_MESSAGE = "Too many people on this network use DAEX Free Models without GitHub. Connect GitHub in Settings to keep using this model, or switch to an OpenCode Zen free model or your own provider.";
+export const CONNECT_GITHUB_ALL_MODELS_MESSAGE = "You've used the smaller daily limit for these models. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to an OpenCode Zen free model or your own provider.";
+/** Too many unverified accounts or calls on one network (`unverifiedLimit`). */
+export const NETWORK_LIMIT_MESSAGE = "This network has reached its limit for unverified accounts. To keep using this model, connect a GitHub account at least 30 days old in Settings. Or switch to an OpenCode Zen free model or your own provider.";
 /** The turn's own ad request is still with Gravity: its answer decides a `free_models_no_ads`. */
 export const AD_CHECK_MESSAGE = "Checking for an ad to pay for this model.";
 export const AD_CHECK_WAIT_SECONDS = 3;

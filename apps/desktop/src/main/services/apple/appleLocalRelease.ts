@@ -7,6 +7,7 @@ import readline from "node:readline";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+import { provedRepositoryKeysHere } from "../projects/repoProjectResolver";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import {
   APP_STORE_CONNECT_OFF_HERE,
@@ -705,8 +706,10 @@ export async function resolveProjectKeysForRoot(root: string): Promise<string[]>
   ]);
   const origin = originResult?.stdout.trim();
   if (origin) {
+    // Under every proved address: Settings saves the project's team under the
+    // repository's current one, and a folder's remote can still name an old one.
     const repoKey = accountRepoScopeKey(origin)?.toLowerCase();
-    if (repoKey) keys.add(repoKey);
+    if (repoKey) for (const key of provedRepositoryKeysHere(repoKey)) keys.add(key.toLowerCase());
   }
   // If inside a git worktree, also include the owning primary repo root's local key.
   const commonDir = commonDirResult?.stdout.trim();

@@ -1,9 +1,10 @@
 /**
  * Qwen Code dialect. `qwen --acp`, npm package `@qwen-code/qwen-code`.
  *
- * Live handshakes on 0.29.1 and 0.29.10 are identical apart from the
- * version string: `loadSession`, session list/resume, image + audio prompts,
- * MCP http/sse, `session/set_config_option` for mode/model/reasoning_effort.
+ * Live handshakes on 0.29.1, 0.29.10 and 0.32.0 agree on `loadSession`,
+ * session list/resume, image + audio prompts, MCP http/sse and
+ * `session/set_config_option` for mode/model/reasoning_effort. 0.32.0 adds
+ * session close, delete and fork and `_meta.automaticMemory`; ADE uses none.
  * Slash via `available_commands_update`. The 0.24.0 handshake captured earlier
  * had the same shape. 0.28.7 resumes and loads a 0.25.0 session in the same
  * home, and its `session/new` adds a `workflow_mode` option and a
@@ -12,11 +13,10 @@
  * app host is not sent on purpose: ACP has no `ui://` resource read and app
  * tool calls need Qwen's private parent secret (`PROVIDER_MEDIA.qwen.mcpApps`).
  *
- * None of 0.22.3, 0.25.0 and 0.28.7 advertises `session/close`, and a dummy
- * `session/close` is -32601 on all. Ending a chat therefore ends the process
- * (one process per session), using the private-process posture required by
- * this dialect. Qwen follows the handshake so leaked agent sessions cannot pile
- * up in a pooled process. Before the kill DAEX sends Qwen's own extension
+ * `session/close` exists since 0.30.8; up to 0.29.10 a dummy one is -32601.
+ * Ending a chat ends the process on every build (one process per session),
+ * using the private-process posture required by this dialect. Qwen follows the
+ * handshake so leaked agent sessions cannot pile up in a pooled process. Before the kill DAEX sends Qwen's own extension
  * close, `qwen/control/session/close` (0.29.1), so the session is saved
  * (`closeBeforeKill`); a build without it answers -32601 and is killed anyway.
  *
@@ -59,10 +59,15 @@
  * advertises the `model` option with the suffixed ids of the models in Qwen's
  * settings. `session/set_config_option` takes the suffixed id and the bare id
  * (`gpt-5.5`) alike. A model that is not configured for the auth type is
- * -32603 `Model '<id>' not found for authType 'openai'`, and the session stays
- * on its model. The coordinator matches ADE's id against the advertised ids
+ * -32602 `Model '<id>' not found for authType 'openai'` (0.29.10 and 0.32.0),
+ * and the session stays on its model. The coordinator matches ADE's id against the advertised ids
  * with `qwenModelIdFromAgent`, sends the advertised id, and sends nothing for
  * a model Qwen does not offer. An unknown `reasoning_effort` value is -32602.
+ *
+ * ## Plan mode
+ *
+ * Since 0.30.5 Qwen enters its read-only Plan mode by itself when the scope is
+ * unclear (in Full access only when the person asks for it); see `qwenPlanMode`.
  */
 
 import {
@@ -72,6 +77,7 @@ import {
   type AcpBackgroundReportTurn,
   type AcpGoalControl,
   type AcpGoalStatus,
+  type AcpOwnPlanMode,
   type AcpRewind,
   type AcpStopAllBackground,
   type AcpSubagentStop,
@@ -226,8 +232,8 @@ export const QWEN_MID_TURN_SEND_NOW_METHOD = "craft/midTurnSendNow";
 /**
  * Qwen 0.29.1's own session close (`acpAgent.ts` `sessionClose`,
  * `closeStoredSession`): `{ sessionId }` flushes the session's recording and
- * disposes it, answering `{ sessionId, closed }`. It is an extension method;
- * Qwen still advertises no ACP `session/close`.
+ * disposes it, answering `{ sessionId, closed }`. It is an extension method,
+ * the same on 0.32.0, which also has ACP's own `session/close`.
  */
 export const QWEN_SESSION_CLOSE_METHOD = "qwen/control/session/close";
 
@@ -362,6 +368,33 @@ export const qwenBackgroundReportTurn: AcpBackgroundReportTurn = {
   },
 };
 
+/**
+ * Qwen's own Plan mode (captured live on 0.32.0). Its `enter_plan_mode` tool
+ * switches the session and sends `current_mode_update { currentModeId: "plan" }`.
+ * Its `exit_plan_mode` tool asks through `session/request_permission`: `kind`
+ * `switch_mode`, title "Plan:", `rawInput.plan` the plan in Markdown (`content`
+ * repeats it), `_meta.toolName` `exit_plan_mode`, and the options
+ * `restore_previous` (the mode before Plan), `proceed_always` (auto-edit),
+ * `proceed_once` (default) and `cancel`. An approval sends the next
+ * `current_mode_update`; `cancel` ends the turn and stays in Plan mode.
+ *
+ * A mode set by `session/set_config_option` sends no `current_mode_update`. The
+ * mode "before Plan" of a chat opened in Plan is Qwen's own start mode, `auto`,
+ * which the person never picked and which is broader than Edit.
+ */
+export const qwenPlanMode: AcpOwnPlanMode = {
+  modeId: "plan",
+  readPlanExit: (toolCall) => {
+    if (asRecord(toolCall._meta)?.toolName !== "exit_plan_mode") return null;
+    const block = Array.isArray(toolCall.content) ? asRecord(asRecord(toolCall.content[0])?.content) : null;
+    return toOptionalString(asRecord(toolCall.rawInput)?.plan)
+      ?? toOptionalString(block?.text)
+      // Still the person's to answer, in Full access too.
+      ?? "Qwen did not send the text of its plan.";
+  },
+  approveOptionIds: ({ pickedByPerson }) => (pickedByPerson ? ["proceed_always", "proceed_once"] : ["restore_previous", "proceed_once"]),
+};
+
 /** Extension notification Qwen sends after the session's model changes. */
 export const QWEN_MODEL_UPDATE_METHOD = "qwen/notify/session/model-update";
 
@@ -416,7 +449,8 @@ export const qwenDialect = defineAcpDialect({
   // `craft/drainMidTurnQueue { sessionId, promptId?, userInputOnly?,
   // todoStopGuardWatchQueuedPrompt? }` after each tool batch, answered with
   // `{ items: [{ content: ContentBlock[], displayText }] }` (or `{ messages:
-  // string[] }`) within 2 s, and it prefixes each one "[User message received
+  // string[] }`; 0.29.10 also reads `hasQueuedPrompt`, 0.32.0 does not)
+  // within 2 s, and it prefixes each one "[User message received
   // during tool execution]" (`parseMidTurnDrainResponse`, acpAgent chunk). A
   // -32601, which DAEX used to answer, turns the drain off for the session. A
   // message typed after the turn's last tool call is not asked for, so it goes
@@ -444,6 +478,7 @@ export const qwenDialect = defineAcpDialect({
   rewind: qwenRewind,
   goalStatus: qwenGoalStatus,
   goalControl: qwenGoalControl,
+  ownPlanMode: qwenPlanMode,
   subagentTracker: createQwenSubagentTracker,
   subagentStop: qwenSubagentStop,
   stopAllBackground: qwenStopAllBackground,
@@ -462,7 +497,7 @@ export const qwenDialect = defineAcpDialect({
     "OPENAI_API_KEY",
     "DASHSCOPE_API_KEY",
   ],
-  // 0.22.3/0.24.0/0.25.0/0.28.7 have no `session/close`. A process may never be shared.
+  // Builds before 0.30.8 have no `session/close`. A process may never be shared.
   oneProcessPerSession: true,
   // 0.29.1's own close saves the session before the process is killed.
   closeBeforeKill: ({ sessionId }) => ({ method: QWEN_SESSION_CLOSE_METHOD, params: { sessionId } }),

@@ -655,29 +655,70 @@ func workPendingSettingsAfterBackgroundShortLabel(_ settings: [String]?) -> Stri
 /// A setting change the host holds until the chat's background work ends
 /// (desktop's "Effort pending" composer chip). Read-only status in the pill row
 /// above the prompt box, in the Compact first pill's style, so the narrow
-/// control strip never scrolls it out of view.
+/// control strip never scrolls it out of view. Its × hides it, as the desktop's.
 struct WorkPendingSettingsChip: View {
   let model: WorkPendingSettingsChipModel
+  let onHide: () -> Void
 
   var body: some View {
-    HStack(spacing: 6) {
-      Image(systemName: "clock")
-        .font(.system(size: 10, weight: .bold))
-      Text(model.label)
-        .font(.caption2.weight(.semibold))
-        .lineLimit(1)
+    HStack(spacing: 2) {
+      HStack(spacing: 6) {
+        Image(systemName: "clock")
+          .font(.system(size: 10, weight: .bold))
+        Text(model.label)
+          .font(.caption2.weight(.semibold))
+          .lineLimit(1)
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(model.spoken)
+      Button(action: onHide) {
+        Image(systemName: "xmark")
+          .font(.system(size: 9, weight: .bold))
+          .foregroundStyle(ADEColor.textMuted)
+          .frame(width: 24, height: 24)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Hide")
     }
     .foregroundStyle(ADEColor.textSecondary)
-    .padding(.horizontal, 10)
+    .padding(.leading, 10)
+    .padding(.trailing, 4)
     .frame(minHeight: workChatComposerChipRowHeight)
     .workChatGlass(in: Capsule(style: .continuous))
     .overlay(
       Capsule(style: .continuous)
         .stroke(ADEColor.textSecondary.opacity(0.22), lineWidth: 0.75)
     )
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(model.spoken)
+    .accessibilityElement(children: .contain)
     .accessibilityIdentifier("Work.Chat.Composer.PendingSettingsChip")
+  }
+}
+
+/// The held-settings chips hidden on this device, one label per chat (the
+/// desktop's `chipHideKey`): another change shows, and so does the same one
+/// after this one applied (`forget`).
+enum WorkHiddenPendingSettings {
+  private static let key = "ade.chat.hiddenPendingSettings.v1"
+
+  private static var hidden: [String: String] {
+    UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+  }
+
+  static func isHidden(_ model: WorkPendingSettingsChipModel, sessionId: String) -> Bool {
+    hidden[sessionId] == model.label
+  }
+
+  static func hide(_ model: WorkPendingSettingsChipModel, sessionId: String) {
+    var next = hidden
+    next[sessionId] = model.label
+    UserDefaults.standard.set(next, forKey: key)
+  }
+
+  static func forget(sessionId: String) {
+    var next = hidden
+    guard next.removeValue(forKey: sessionId) != nil else { return }
+    UserDefaults.standard.set(next, forKey: key)
   }
 }
 
@@ -1412,6 +1453,14 @@ struct WorkStructuredQuestionCard: View {
   var onRefreshApplePlan: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil
   /// Closes a "where should it run" card with no answer, which is not a No.
   var onCloseApplePlan: (@MainActor () async -> Bool)? = nil
+  /// The chat whose project a Linear connect card connects. Nil: no sign-in.
+  var linearSignInChatId: String? = nil
+  /// Why the last try did not work, over the choices.
+  var problem: String? = nil
+  /// Goes back to the choices before this question.
+  var onBack: (() -> Void)? = nil
+  /// A tapped choice that was not taken is no longer marked.
+  var clearsRefusedPick = false
 
   @State private var showingAlwaysAllowed = false
 
@@ -1556,6 +1605,8 @@ struct WorkStructuredQuestionCard: View {
         )
       } else if let textingCard = question.scoutTextingCard {
         WorkScoutTextingCard(card: textingCard, busy: busy, onDecline: { _ = await onDecline() })
+      } else if question.connectCard?.offersLinearSignIn == true, let linearSignInChatId {
+        WorkLinearConnectCard(card: self, chatId: linearSignInChatId)
       } else {
         standardQuestionBody
       }
@@ -1774,13 +1825,14 @@ struct WorkStructuredQuestionCard: View {
           .frame(maxWidth: .infinity, alignment: .leading)
       }
       if !factsOnBanner { ForEach(facts, id: \.self) { WorkQuestionFact(text: $0) } }
+      if let problem { WorkQuestionFact(text: problem, isProblem: true) }
       questionPage(activeQuestion)
     }
   }
 
   private var hasScrollableBody: Bool {
     let q = activeQuestion
-    return !asksOnBanner || !q.options.isEmpty || (!factsOnBanner && !facts.isEmpty)
+    return !asksOnBanner || !q.options.isEmpty || problem != nil || (!factsOnBanner && !facts.isEmpty)
   }
 
   /// The request's own words, what a yes does or where it runs, and what
@@ -1796,7 +1848,14 @@ struct WorkStructuredQuestionCard: View {
     said.insert(normalizedText(question.title ?? ""))
     said.insert(normalizedText(askerLine))
     said.formUnion(question.questions.compactMap(\.impact).map(normalizedText))
-    return [scoutAvatar == nil ? question.cardHeadline : nil, isPaged ? nil : question.body].compactMap { words in
+    // Why an integration is needed is what the person decides on: a card with
+    // pages says it on the first one.
+    let body: String? = if let connect = question.connectCard {
+      currentPage == 0 ? connect.reason : nil
+    } else {
+      isPaged ? nil : question.body
+    }
+    return [scoutAvatar == nil ? question.cardHeadline : nil, body].compactMap { words in
       guard let words, !words.isEmpty, !Self.saysOnlyThatItAsks(words), said.insert(normalizedText(words)).inserted else { return nil }
       return words
     }
@@ -2039,15 +2098,15 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private func submitButton(wide: Bool) -> some View {
     HStack(spacing: 8) {
-      if isPaged {
-        Button { show(currentPage - 1) } label: {
+      if isPaged || onBack != nil {
+        Button { if let onBack { onBack() } else { show(currentPage - 1) } } label: {
           HStack(spacing: 5) {
             Image(systemName: "chevron.left").font(.footnote.weight(.bold))
             Text("Back")
           }
         }
         .buttonStyle(WorkPromptButtonStyle())
-        .disabled(busy || currentPage == 0)
+        .disabled(busy || (onBack == nil && currentPage == 0))
         .accessibilityLabel("Previous question")
       }
       if isPaged, currentPage < question.questions.count - 1 {
@@ -2228,6 +2287,8 @@ struct WorkStructuredQuestionCard: View {
       Task { @MainActor in
         if await onSelectOption(option, freeform.isEmpty ? nil : freeform) {
           clearQuestionDrafts()
+        } else if clearsRefusedPick {
+          selections[q.questionId] = nil
         }
       }
     }

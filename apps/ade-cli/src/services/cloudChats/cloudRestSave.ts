@@ -28,7 +28,7 @@
  *    restores the chat from it with the same chat id. Every other provider
  *    needs none: the restore replays the saved transcript.
  *
- * 4c. The proof each saved chat cites (`cloudProofSave.ts`): a picture as
+ * 4c. The proof each saved chat cites or posted to a PR (`cloudProofSave.ts`): a picture as
  *    WebP, a video as one still, once per file, at most
  *    `PROOF_TRIES_PER_SAVE` a save (`buildChatProofTasks`). A client shows it with no wake.
  *
@@ -1271,6 +1271,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const rowChatSessionId = row.chatSessionId?.trim() || null;
         const rowParentChatId = row.orchestrationParentSessionId?.trim() || null;
         const workGroup = redactedWorkGroup(row.workGroup, redactSecrets);
+        const statusNote = row.statusNote ? redactSecrets(row.statusNote) : null;
         const set = JSON.stringify({
           pinned: row.pinned || undefined,
           snoozedUntil: row.snoozedUntil || undefined,
@@ -1282,6 +1283,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           chatSessionId: rowChatSessionId || undefined,
           parentChatId: rowParentChatId || undefined,
           workGroup: workGroup || undefined,
+          statusNote: statusNote || undefined,
           editedAt: deps.sessionEditedAt?.(row.id),
         });
         const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
@@ -1339,6 +1341,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           snoozedUntil: row.snoozedUntil ?? null,
           settledAt: row.settledAt ?? null,
           workGroup,
+          startedAt: row.startedAt || null,
+          statusNote,
         };
         // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
         const deleted = () => !runtime.sessionService.get(row.id);

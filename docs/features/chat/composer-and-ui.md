@@ -35,12 +35,12 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `components/shared/ModelPicker/`, `components/shared/PermissionModePicker.tsx`, `components/shared/BlockedAction.tsx` | Model picker, permission pill, blocked-action reasons. |
 | `shared/composerMessageActions.ts`, `components/shared/ModelPicker/MessageActionChips.tsx`, `apps/desktop/scripts/generate-ios-message-actions.mjs` | Message actions under the effort levels (Swarm, Workflow, Review, Goal…) and the iPhone's generated copy. |
 | `AskQuestionComposer.tsx`, `QuestionReceipts.tsx`, `PendingInputStack.tsx`, `ApprovalText.tsx`, `shared/approvalText.ts`, `shared/pendingInputAnswers.ts`, `pendingInput.ts` | Pending input and visible hidden-Unicode rendering on approval cards. `pendingInput.ts` is the **only** pending-input derivation. |
-| `ChatSubagentsPanel.tsx`, `ChatActionsDrawerPanel.tsx`, `ChatSourcesPanel.tsx`, `ChatTaskListCard.tsx`, `shared/chatScheduledWork.ts` | Chat Info, actions drawer, sources, task list, schedules. |
+| `ChatSubagentsPanel.tsx`, `ChatActionsDrawerPanel.tsx`, `chatActionsCloudState.ts`, `ChatSourcesPanel.tsx`, `ChatTaskListCard.tsx`, `shared/chatScheduledWork.ts` | Chat Info, actions drawer (including last-known saved state, paused-on-sleep display, per-child cross-machine liveness, and wake-on-action coordination), sources, task list, schedules. |
 | `ChatFileChangesPanel.tsx`, `RewindFilesConfirmDialog.tsx`, `rewindFilesPreview.ts` | File changes and rewind. |
 | `ChatTerminalDrawer.tsx`, `ChatCodeBlockRun.tsx`, `ChatGitToolbar.tsx`, `ChatPrPane.tsx`, `ChatPrInlineCreator.tsx` | Terminal drawer, run-code-block, git strip, PR tool. |
 | `ChatComputerUsePanel.tsx`, `ChatAppControlPanel.tsx`, `ChatIosSimulatorPanel.tsx`, `ChatBuiltInBrowserPanel.tsx` | Proof drawer and Work tool panels; every call uses the chat's `runtimePin`. |
 | `chatSessionRetention.ts`, `chatCompanionUiState.ts`, `chatPromptHistory.ts`, `ChatUserMinimap.tsx` | Retained subscriptions, per-chat pane state, prompt history, minimap. |
-| `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx`, `ChatRenderBoundary.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths, render-error containment. |
+| `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `chatImageDimensions.ts`, `ChatInlineMedia.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx`, `ChatRenderBoundary.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), inline media and remembered image aspect-ratio reservation, hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths, render-error containment. |
 | `CodexVoice.tsx`, `voiceCallConnection.ts`, `VoiceCallBar.tsx`, `geminiVoiceTransport.ts`, `VoiceSessionCard.tsx`, `main/services/voice/daexVoiceMainService.ts`, `main/services/chat/codexVoice*.ts`, `main/services/chat/geminiVoice*.ts`, `main/services/chat/voiceLiveTrace.ts`, `shared/codexVoice.ts`, `shared/daexVoiceProtocol.ts` | Live voice conversations (DAEX Voice via Gemini Live 1 and Codex Voice). |
 | `VoiceDictationButton.tsx`, `renderer/services/globalVoiceRecorder.ts`, `main/services/transcription/*` | Dictation (local Parakeet model). |
 | `chatSurfaceTheme.ts` | `chatAccentForRenderedChat`. |
@@ -224,6 +224,38 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   first text shows (`settleSendHandoff`).
 
 ## Composer
+
+### The status row
+
+One `StatusStrip` of `StatusChip`s sits on the prompt box's top edge
+(`composerStatusStrip` in `AgentChatPane.tsx`). A chip that only informs has an
+X (`hide`): it hides the chip for this chat, on this device, across reloads,
+until it says something else, or until what it said ended and happens again
+(`useChipHideReset`). The hides live in `renderer/lib/bannerDismiss.ts` under
+`chip:` keys, which do not expire (newest 500 kept).
+
+| Chip | X |
+|---|---|
+| Settled, Snoozed; Reconnects on send; New integration added / Integration changed; an effort or fast-mode change that waits (`PendingSettingsChips.tsx`); Setup failed | Hidden for this chat |
+| Lines changed (`+12 -3`) | Hidden for this chat for good: the count moves with every edit |
+| `<server> needs sign-in` | Hidden for that server in every chat, until it is signed in and needs a sign-in again |
+| Plugin didn't load | Hidden in every chat on that computer, per plugin and reason |
+| Compact first, Slow connection, Now on `<branch>` | Their own X, with their own rule |
+| Usage limit, On another branch, Send is off, Setup running | None: something runs, or the person must decide |
+
+**Plugin X didn't load · Details** (`ClaudePluginErrorsChip.tsx`): Claude Code
+names the plugins it left out in `plugin_errors` of the `init` that opens each
+turn. `readClaudePluginErrors` (`shared/claudeAgentSdkFields.ts`) keeps up to 20
+as plain text, without a plugin that loaded but lost one part, and the brain
+carries them as `claudePluginErrors` on the session summary and
+`session_meta_updated` (live only). Claude Code 2.1.354 names a missing or
+disabled dependency and a plugin folder that would not load. It says nothing in
+`init` about an installed marketplace plugin whose manifest is broken or whose
+folder is gone (`claude plugin list` does). A running chat keeps its answer
+until its agent restarts.
+
+The iPhone draws the waiting effort / fast-mode change with the same X
+(`WorkPendingSettingsChip`); it has no plugin or integration pill.
 
 ### Turns, failures and limits
 
@@ -723,9 +755,13 @@ it.
   - **Watched only.** `useFreeModelViewer` reports the open chat
     (`POST /cloud/free-models/seen`) at once and every 4 minutes while
     visible; a send reports first when the last report is over 8 minutes old.
-  - **Locked (GitHub rule).** While `freeModels.locked` is set (no GitHub,
-    too new, already used, or checking; a card saved with no charge or a
-    paid plan unlocks them), the rows stay listed with a lock. A pick opens
+  - **Locked (GitHub rule).** While `free_github_gate` is `open`, Free accounts
+    with no GitHub or a GitHub account under 30 days old are not locked (they
+    run with the smaller daily limit on DAEX's own key, lifted by connecting an
+    older GitHub account or adding a card with no charge). When
+    `freeModels.locked` is set (a real hold: `used`, `checking`, or `no_github`
+    / `too_new` while the safety switch is closed; a card saved with no charge
+    or a paid plan unlocks them), the rows stay listed with a lock. A pick opens
     `AdeFreeModelsUnlockDialog.tsx` (the shared `CloudFreeGithubHold`):
     **Add a card (no charge)**, **Connect GitHub** when none is connected,
     **Not now**; `checking` offers only **Check again**. It waits for the
@@ -738,7 +774,7 @@ it.
     asks for its ad so the chat can run again (`lastFinishedTurn`).
     `free_models_no_ads` (Terra and Sol on a connection that gets no ads) has
     a **Switch model** button on its row, and `free_models_connect_github`
-    (the smaller day without GitHub) **Connect GitHub** and **Switch model**
+    (the smaller daily limit on an unverified Free account) **Connect GitHub** and **Switch model**
     (`failureActions` in `AgentChatMessageList.tsx`). The
     brain keeps the server's refusal (`adeFreeModelsRefusalOfError` in
     `classifyOpenCodeError`): its sentence is the error event's message and
@@ -1170,6 +1206,12 @@ behind it declines it like any card.
 
 ### Private secret card
 
+In the composer, **Add secret** checks the name again on the computer saving
+the secret. **Save** can only create a new entry. For a name already in use,
+**Use existing** inserts just the name into the draft. **Replace value** needs
+an explicit click. If the computer cannot check the name, retry the check or
+choose **Save or replace** to allow an overwrite.
+
 Agents never ask for a secret in chat. `daex secrets request NAME --reason "…"
 [--generate] [--timeout 30m]` (`project_secret.request`) shows a card with a
 password field; the value saves to the project's secrets and the agent sees only
@@ -1189,11 +1231,27 @@ the name.
 `daex integrations connect <provider> --reason "…"`
 (`integration_connect.request`) for GitHub, Linear, Jira or App Store Connect
 ([app-store-connect.md](../onboarding-and-settings/app-store-connect.md)). Methods in
-`shared/integrationConnect.ts`; browser sign-in only when the chat's machine is
-the computer in front of the person. Keys are verified with the provider first
-(`integrationConnectAdapters.ts`) and saved in `beforeAccept`
-(`requestIntegrationConnect`). User-only. `daex integrations status` lists
-connections, never credentials.
+`shared/integrationConnect.ts`; browser sign-in in the desktop app, also for a
+chat on another computer, and in DAEX Web (`linearBrowserSignInAvailable`).
+
+The card wears the integration's color (`.ade-icc-connect`, `promptCard.css`).
+While a sign-in runs it shows only that: what to do on the page, GitHub's code,
+**Open again**, **Copy link** (not for Linear in DAEX Web, whose answer comes
+back to the same browser) and **Cancel**; Escape cancels first, then says not now.
+A sign-in that ends never takes the focus from another part of the app. The last
+line says where the credential goes: the host's `savedNote` when it stays on one
+computer, else `savedWhere`.
+
+Apple ID sign-in runs on the
+computer in front of the person and saves to the account, so a chat on another
+computer offers it when both have the same account (`signInAccount`); that
+computer then reads the account again for up to 10 s before it answers. Local
+asc login only when the chat runs on the computer in front of the person. Keys are verified
+with the provider first (`integrationConnectAdapters.ts`) and saved in
+`beforeAccept` (`requestIntegrationConnect`). User-only. `daex integrations
+status` lists connections, never credentials. The iPhone shows the reason and the
+key form for every provider, and for Linear also **Sign in with Linear**
+(`WorkLinearConnectCard`) when the chat's computer can take a phone sign-in.
 
 ### Approval vs question
 

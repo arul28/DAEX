@@ -490,7 +490,7 @@ describe("explicit provider-thread continuity recovery", () => {
     const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
 
     await expect(service.sendMessage({ sessionId: session.id, text: "Continue." }, { awaitDispatch: true }))
-      .rejects.toThrow("Could not resume the original Codex thread");
+      .rejects.toThrow("Could not resume the original Codex chat");
     await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done" && entry.event.status === "failed")).toBe(true));
 
     expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(false);
@@ -573,7 +573,7 @@ describe("explicit provider-thread continuity recovery", () => {
       const receipt = events.filter((entry) => entry.event.type === "system_notice"
         && typeof entry.event.detail === "object"
         && entry.event.detail?.kind === "continuity_recovery").at(-1)?.event as { message: string; detail?: unknown } | undefined;
-      expect(receipt?.message).not.toBe("Reconnected to the original thread.");
+      expect(receipt?.message).not.toBe("Reconnected to the original chat.");
       expect(receipt?.detail).toMatchObject({ state: "reconstructed", originalThreadId: "thread-1", reconstructedThreadId: "thread-fork" });
     } else {
       await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true));
@@ -632,7 +632,7 @@ describe("explicit provider-thread continuity recovery", () => {
       .rejects.toMatchObject({ code: "continuity_recovery_required" });
 
     expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start" || payload.method === "thread/resume")).toBe(false);
-    expect(events.some((entry) => entry.event.type === "system_notice" && entry.event.message.includes("original AI thread"))).toBe(true);
+    expect(events.some((entry) => entry.event.type === "system_notice" && entry.event.message.includes("original AI session"))).toBe(true);
   });
 
   it.each([
@@ -713,7 +713,7 @@ describe("explicit provider-thread continuity recovery", () => {
     expect(readPersistedChatState(session.id).continuityRecovery).toBeUndefined();
     // Tagged so a reopened transcript settles the failure notice for this thread,
     // and keeps the failed turn's Retry because nothing resent that message.
-    const receipt = events.find((entry) => entry.event.type === "system_notice" && entry.event.message === "Reconnected to the original thread.")?.event;
+    const receipt = events.find((entry) => entry.event.type === "system_notice" && entry.event.message === "Reconnected to the original chat.")?.event;
     expect(receipt).toMatchObject({
       detail: { kind: "continuity_recovery", state: "reconstructed", originalThreadId: "thread-1", originalThreadResumed: true },
     });
@@ -812,7 +812,7 @@ describe("explicit provider-thread continuity recovery", () => {
       );
       // The per-request deadline is the only signal the process gives.
       await vi.advanceTimersByTimeAsync(30_001);
-      await expect(firstSend).rejects.toThrow(/Could not resume the original Codex thread/);
+      await expect(firstSend).rejects.toThrow(/Could not resume the original Codex chat/);
       const initializesBefore = mockState.codexRequestPayloads
         .filter((payload) => payload.method === "initialize").length;
       expect(initializesBefore).toBe(1);
@@ -995,7 +995,7 @@ describe("explicit provider-thread continuity recovery", () => {
       reconstructedThreadId: "thread-2",
     });
     expect(events.some((entry) => entry.event.type === "user_message"
-      && entry.event.displayText === "Rebuilt this chat's AI thread from DAEX history."
+      && entry.event.displayText === "Rebuilt this chat from DAEX history."
       && entry.event.metadata?.hideFullPrompt === true)).toBe(true);
     expect(readThreadPointerLedger(path.dirname(metadataPath(session.id))).get(session.id)).toMatchObject({
       pointer: "thread-2",

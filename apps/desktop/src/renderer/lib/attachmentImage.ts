@@ -23,6 +23,41 @@ import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
  * - A file kept on this device while its chat's computer rests (an `ade-held:`
  *   stand-in, `heldChatAttachments.ts`) is read from here, never from a machine.
  */
+function imageDataUrlCacheKey(
+  path: string,
+  pin: OpenProjectBinding | null | undefined,
+  options?: {
+    version?: string | null;
+    reader?: ((path: string) => Promise<{ dataUrl: string }>) | null;
+  },
+): string {
+  const version = options?.version ? `\u0000${options.version}` : "";
+  if (options?.reader) return `chat-reader\u0000${pin?.key ?? "this-computer"}\u0000${path}${version}`;
+  const owner = effectiveRuntimeBinding(pin, useAppStore.getState().projectBinding);
+  return `${owner?.key ?? "this-computer"}\u0000${path}${version}`;
+}
+
+/**
+ * Synchronous lookup for a previously resolved attachment image data URL so
+ * remounted thumbnails paint on frame 0 without flashing a placeholder icon.
+ */
+export function peekAttachmentImageDataUrl(
+  path: string,
+  pin: OpenProjectBinding | null | undefined,
+  options?: {
+    version?: string | null;
+    reader?: ((path: string) => Promise<{ dataUrl: string }>) | null;
+  },
+): string | null {
+  if (!path || isHeldAttachmentPath(path)) return null;
+  const key = imageDataUrlCacheKey(path, pin, options);
+  const cached = imageDataUrlCache.get(key);
+  if (!cached?.dataUrl) return null;
+  imageDataUrlCache.delete(key);
+  imageDataUrlCache.set(key, cached);
+  return cached.dataUrl;
+}
+
 export async function readAttachmentImageDataUrl(
   path: string,
   pin: OpenProjectBinding | null | undefined,
@@ -44,17 +79,16 @@ export async function readAttachmentImageDataUrl(
   },
 ): Promise<{ dataUrl: string }> {
   if (isHeldAttachmentPath(path)) return heldAttachmentImageDataUrl(path);
-  const version = options?.version ? `\u0000${options.version}` : "";
   const reader = options?.reader;
+  const key = imageDataUrlCacheKey(path, pin, options);
   // The pin names the machine a personal chat lives on: the same path on two
   // machines is two files.
-  if (reader) return cachedRead(`chat-reader\u0000${pin?.key ?? "this-computer"}\u0000${path}${version}`, () => reader(path));
+  if (reader) return cachedRead(key, () => reader(path));
   const owner = effectiveRuntimeBinding(pin, useAppStore.getState().projectBinding);
   // One read per owner and path serves every chip that shows the attachment.
   // A virtualized transcript remounts a thumbnail each time its row scrolls
   // back into view, and each uncached read is a multi-megabyte base64 reply on
   // the runtime socket that holds up the transcript pages queued behind it.
-  const key = `${owner?.key ?? "this-computer"}\u0000${path}${version}`;
   return cachedRead(key, () => readUncached(path, pin, owner?.kind !== "remote"));
 }
 
@@ -65,11 +99,12 @@ function cachedRead(key: string, read: () => Promise<{ dataUrl: string }>): Prom
     imageDataUrlCache.set(key, cached);
     return cached.read;
   }
-  const entry: ImageDataUrlCacheEntry = { read: read(), chars: null };
+  const entry: ImageDataUrlCacheEntry = { read: read(), chars: null, dataUrl: null };
   imageDataUrlCache.set(key, entry);
   entry.read.then(
     (result) => {
       if (imageDataUrlCache.get(key) !== entry) return;
+      entry.dataUrl = result.dataUrl;
       entry.chars = result.dataUrl.length;
       imageDataUrlCacheChars += entry.chars;
       trimImageDataUrlCache();
@@ -83,15 +118,15 @@ function cachedRead(key: string, read: () => Promise<{ dataUrl: string }>): Prom
 }
 
 /** Most data-URL characters kept across cached images (base64 is one byte per char). */
-const IMAGE_DATA_URL_CACHE_MAX_CHARS = 16 * 1024 * 1024;
+const IMAGE_DATA_URL_CACHE_MAX_CHARS = 32 * 1024 * 1024;
 /** `chars` stays null while the read is in flight. */
-type ImageDataUrlCacheEntry = { read: Promise<{ dataUrl: string }>; chars: number | null };
+type ImageDataUrlCacheEntry = { read: Promise<{ dataUrl: string }>; chars: number | null; dataUrl: string | null };
 /** Insertion order is LRU order: a hit re-inserts at the tail. */
 const imageDataUrlCache = new Map<string, ImageDataUrlCacheEntry>();
 /** Sum of `chars` over the settled entries. */
 let imageDataUrlCacheChars = 0;
 
-registerChatCacheCompactor(() => trimImageDataUrlCache(4 * 1024 * 1024));
+registerChatCacheCompactor(() => trimImageDataUrlCache(16 * 1024 * 1024));
 
 function trimImageDataUrlCache(limit = IMAGE_DATA_URL_CACHE_MAX_CHARS): void {
   for (const [key, entry] of imageDataUrlCache) {

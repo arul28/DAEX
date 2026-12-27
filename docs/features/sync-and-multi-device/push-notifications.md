@@ -296,7 +296,11 @@ desktop-first delay).
   identity), and machine overrides, merged per event
   (`resolveScopedDeliveryPreferences` on the relay, `resolveAttentionScope` on
   the desktop). Scope patches (`AttentionScopePatch`) take `null` to drop an
-  override. Settings › Notifications › Events edits them.
+  override. Settings › Notifications › Events edits them. After a rename or
+  Publish to GitHub, the brain whose folder has the current address copies the
+  project's choice once from the old address (`projectSettingsCarry.ts`). It never
+  replaces a choice that the current address has, and the old entry stays, for a
+  computer that still publishes under it.
 - **Quiet hours** per scope, each with its saved time zone.
 - **Desktop-first** (default on, `desktopFirstDelaySeconds` 120): while a
   non-phone client reported foreground presence in the last 45 s, the phone waits

@@ -1,10 +1,11 @@
 /**
  * Devin fall-forward, when Devin deleted the pinned build.
  *
- * Devin's CDN (`static.devin.ai`) keeps only its current release: an older
- * build's archive and its `manifest.json` start answering HTTP 403, so a
- * machine that never downloaded the pin can never run Devin, while a machine
- * that did keeps its copy. When the pinned archive answers 403 or 404 (never a
+ * Devin's CDN (`static.devin.ai`) can stop serving a build: on 2026-12-26 it
+ * still served several older stable builds (back to 3000.13.4), while the
+ * archives and `manifest.json` of older ones answered HTTP 403. A machine that
+ * never downloaded such a pin can never run Devin, while a machine that did
+ * keeps its copy. When the pinned archive answers 403 or 404 (never a
  * network error, a 5xx or anything else; `isDeletedPinFailure`), ADE:
  *
  *   - reads `static.devin.ai/cli/current/manifest.json`, the same host and the
@@ -15,8 +16,10 @@
  *     refuses a host other than Devin's and checks the sha256 and size before
  *     it unpacks a single file;
  *   - checks `devin --version` names that build and that `devin --help` and
- *     `devin acp --help` still list `--process-model in-process`, which every
- *     ADE launch passes, and records the override
+ *     `devin acp --help` still list `--process-model in-process`, and
+ *     `devin --help` still lists `--config` (the ask-first rule for the
+ *     `computer` tool, `devinAskFirstConfig.ts`), which every ADE launch
+ *     passes, and records the override
  *     (reason `vendor_pin_deleted`) that stands in for the pin until an ADE
  *     update moves it (`tools/overrides.ts`).
  *
@@ -41,6 +44,7 @@ import { detectToolTarget, type ToolTarget } from "../../../../../ade-cli/src/se
 import { DEVIN_IN_PROCESS_ARGS } from "../../../shared/cliLaunch";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { getMachineMainLogger } from "../logging/machineLogger";
+import { DEVIN_CONFIG_FLAG } from "./devinAskFirstConfig";
 import { fetchVendorJson, runProbeProcess, type FallForwardLogger, type ProbeRun } from "./providerFallForward";
 
 const DEVIN_TOOL = "devin";
@@ -55,8 +59,9 @@ const DEVIN_VERSION_OUTPUT = /^devin (\S+)/m;
  * ADE launches every Devin chat (`devin acp ...`) and CLI (`devin ...`) with
  * {@link DEVIN_IN_PROCESS_ARGS}; a build whose help does not list that flag and
  * value would fail each of them, so it is never taken. Both help pages list it
- * on 3000.15.14 (`--process-model <PROCESS_MODEL>`, possible value
- * `in-process`); 3000.11.3 lists neither. Help runs no session and needs no login.
+ * on 3000.15.14, 3000.17.16 (`--help`: `[possible values: daemon, in-process]`)
+ * and 3000.18.13 (`--help`: `Where local agents run: daemon, in-process`);
+ * 3000.11.3 lists neither. Help runs no session and needs no login.
  */
 const IN_PROCESS_HELP_ARGS: readonly (readonly string[])[] = [["--help"], ["acp", "--help"]];
 
@@ -64,7 +69,7 @@ function listsInProcessModel(help: ProbeRun): boolean {
   if (help.exitCode !== 0) return false;
   const [flag, value] = DEVIN_IN_PROCESS_ARGS;
   const text = `${help.stdout}\n${help.stderr}`;
-  return new RegExp(`(^|\\s)${flag}(\\s|=|$)`, "m").test(text) && new RegExp(`(^|[\\s\`'"])${value}([\\s:,\`'"]|$)`, "m").test(text);
+  return new RegExp(`(^|\\s)${flag}(\\s|=|$)`, "m").test(text) && new RegExp(`(^|[\\s\`'"])${value}([\\s:,\`'"\\]]|$)`, "m").test(text);
 }
 
 /**
@@ -190,12 +195,15 @@ async function fallForward(pin: { package: string; version: string }, target: To
   ]);
   const reported = probe.exitCode === 0 ? DEVIN_VERSION_OUTPUT.exec(probe.stdout)?.[1] ?? null : null;
   const missingFlagAt = helpProbes.findIndex((help) => !listsInProcessModel(help));
-  if (reported !== build.version || missingFlagAt !== -1) {
+  const takesConfig = new RegExp(`(^|\\s)${DEVIN_CONFIG_FLAG}\\s`, "m").test(helpProbes[0]!.stdout);
+  if (reported !== build.version || missingFlagAt !== -1 || !takesConfig) {
     // A build that failed its check must never run; its unchecked record kept every other caller off it.
     fs.rmSync(installedDir, { recursive: true, force: true });
     const detail = reported !== build.version
       ? (reported ? `it reported ${reported}` : "it did not report its version")
-      : `\`devin ${IN_PROCESS_HELP_ARGS[missingFlagAt]!.join(" ")}\` does not list ${DEVIN_IN_PROCESS_ARGS.join(" ")}`;
+      : missingFlagAt !== -1
+        ? `\`devin ${IN_PROCESS_HELP_ARGS[missingFlagAt]!.join(" ")}\` does not list ${DEVIN_IN_PROCESS_ARGS.join(" ")}`
+        : `\`devin --help\` does not list ${DEVIN_CONFIG_FLAG}`;
     return failed("probe-failed", detail);
   }
   try {

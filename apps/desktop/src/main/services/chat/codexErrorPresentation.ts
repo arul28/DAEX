@@ -130,6 +130,14 @@ export function presentCodexTurnError(args: {
         ...detail,
       };
     }
+    // 0.178. Not a usage limit either; the gateway's own instructions are in the detail.
+    case "gatewayspendlimitexceeded":
+      return {
+        title: "Gateway spend limit reached",
+        body: "The gateway this chat uses has reached its spend limit.",
+        nextAction: "Ask whoever runs the gateway to raise the limit, or choose another account.",
+        ...detail,
+      };
     case "cyberpolicy":
       return {
         title: "Blocked by OpenAI's security safeguards",

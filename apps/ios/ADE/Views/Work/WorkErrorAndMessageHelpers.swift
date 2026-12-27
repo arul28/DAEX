@@ -266,8 +266,14 @@ func workTurnErrorAuthAction(
   return nil
 }
 
-func buildWorkChatMessages(from transcript: [WorkChatEnvelope]) -> [WorkChatMessage] {
-  var fold = WorkChatMessageFold(hiddenSteerIds: workSteerIdsWithLatestQueuedRow(from: transcript))
+func buildWorkChatMessages(
+  from transcript: [WorkChatEnvelope],
+  hasOlderHistory: Bool = false
+) -> [WorkChatMessage] {
+  var fold = WorkChatMessageFold(
+    hiddenSteerIds: workSteerIdsWithLatestQueuedRow(from: transcript),
+    hasOlderHistory: hasOlderHistory
+  )
   for envelope in transcript {
     fold.consume(envelope)
   }
@@ -441,6 +447,7 @@ func workUserMessageResolutionsBySteerId(
 /// otherwise the caller refolds the messages from index 0.
 struct WorkChatMessageFold {
   private(set) var hiddenSteerIds: Set<String>
+  let hasOlderHistory: Bool
   /// Steer ids of every non-queued user row consumed so far (hidden or not).
   private var consumedSettledSteerIds: Set<String> = []
   private(set) var messages: [WorkChatMessage] = []
@@ -523,8 +530,9 @@ struct WorkChatMessageFold {
     return false
   }
 
-  init(hiddenSteerIds: Set<String> = []) {
+  init(hiddenSteerIds: Set<String> = [], hasOlderHistory: Bool = false) {
     self.hiddenSteerIds = hiddenSteerIds
+    self.hasOlderHistory = hasOlderHistory
   }
 
   /// Whether the prefix folded so far is exactly what a fold started with
@@ -645,6 +653,20 @@ struct WorkChatMessageFold {
         addReactionKey(envelope.userMessageReactionKey, to: duplicateIndex)
         targetMessageId = messages[duplicateIndex].id
       } else {
+        // Partial tail window: a Codex turn-end or resume can append a late
+        // `processed`/`unprocessed` steer status row whose original `accepted`
+        // bubble sits above the loaded tail window. Suppress that orphan status
+        // transition until its original row loads so it does not materialize as
+        // a ghost bubble at the bottom of the thread (matches desktop
+        // `chatTranscriptRows.ts`). Unread opening prompts use `steerId == turnId`
+        // and stay visible.
+        if hasOlderHistory,
+           let trimmedSteerId = steerId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedSteerId.isEmpty,
+           trimmedSteerId != turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           (deliveryState == "processed" || deliveryState == "unprocessed") {
+          return
+        }
         metadataTurnKeys.append([])
         reactionKeys.append(envelope.userMessageReactionKey.map { [$0] } ?? [])
         messages.append(WorkChatMessage(
@@ -2320,7 +2342,8 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     kind: kind,
     headline: headline,
     detail: optionalString(card["detail"]),
-    serverName: optionalString(asker?["serverName"])
+    serverName: optionalString(asker?["serverName"]),
+    timeLimit: workReadAgentCardTimeLimit(metadata)
   )
   switch kind {
   case .link:
@@ -2334,7 +2357,9 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     let subject = body["subject"] as? [String: Any]
     model.subjectLabel = optionalString(subject?["label"])
     model.subjectVerbatim = optionalString(subject?["verbatim"])
-    model.allowForChatLabel = optionalString((body["allowForChat"] as? [String: Any])?["label"])
+    let allowForChat = body["allowForChat"] as? [String: Any]
+    model.allowForChatLabel = optionalString(allowForChat?["label"])
+    model.allowSavesRule = workBoolValue(allowForChat?["savesRule"]) == true
     if let rawChoices = body["choices"] as? [Any] {
       model.choices = rawChoices.compactMap { entry -> WorkAgentCardChoice? in
         guard let choice = entry as? [String: Any],
@@ -2355,6 +2380,23 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
       model.choiceQuestionId = optionalString(body["choiceQuestionId"])
     }
     model.denyNote = workBoolValue(body["denyNote"]) == true
+    if let about = body["about"] as? [String: Any], let kind = optionalString(about["kind"]) {
+      model.about = WorkApprovalAbout(kind: WorkApprovalAbout.Kind(rawValue: kind) ?? .agent, label: optionalString(about["label"]))
+    }
+    if let summary = body["summary"] as? [String: Any],
+       let label = optionalString(summary["label"]),
+       let text = optionalString(summary["text"]) {
+      model.summary = WorkAgentCardCommandSummary(label: label, text: text, note: optionalString(summary["note"]))
+      // The descriptor's copy of a very long command is cut; the request's is whole.
+      let input = metadata["input"] as? [String: Any]
+      var commands: [String] = []
+      for key in ["command", "cmd", "CommandLine"] {
+        guard let command = input?[key] as? String, command.contains(where: { !$0.isWhitespace }),
+              !commands.contains(command) else { continue }
+        commands.append(command)
+      }
+      if !commands.isEmpty { model.subjectVerbatim = commands.joined(separator: "\n") }
+    }
     if workBoolValue(body["allow"]) == false {
       model.allow = false
       model.allowForChatLabel = nil
@@ -2549,6 +2591,23 @@ func workReadCloudLaneApproval(_ request: [String: Any]) -> WorkCloudLaneApprova
   )
 }
 
+/// A connect card (`IntegrationConnectRequestCard` in
+/// apps/desktop/src/shared/integrationConnect.ts). The host's questions ask
+/// only for keys: a sign-in is not a question, the card runs it and answers
+/// with the method alone.
+func workReadConnectCard(_ request: [String: Any]) -> WorkConnectCardModel? {
+  guard let metadata = request["providerMetadata"] as? [String: Any],
+        let card = metadata["integrationConnectRequest"] as? [String: Any],
+        let provider = optionalString(card["provider"]) else { return nil }
+  // No list: every method.
+  let methods = card["methods"] as? [String]
+  return WorkConnectCardModel(
+    reason: optionalString(card["reason"]),
+    offersLinearSignIn: provider == "linear" && methods?.contains("oauth") != false,
+    staysOnComputer: optionalString(card["savedNote"]) != nil
+  )
+}
+
 func pendingWorkQuestionFromApproval(
   description: String,
   detail: String?,
@@ -2605,7 +2664,8 @@ func pendingWorkQuestionFromApproval(
       isCloudApproval: workReadIsCloudApproval(request),
       cloudLaneApproval: workReadCloudLaneApproval(request),
       applePlanCard: workReadApplePlanCard(request),
-      scoutTextingCard: workReadScoutTextingCard(request)
+      scoutTextingCard: workReadScoutTextingCard(request),
+      connectCard: workReadConnectCard(request)
     )
   }
 
@@ -2863,6 +2923,8 @@ struct WorkPendingInputQueue: Equatable {
   /// The provider-native subagent that raised each card (`detail.request.subagent`),
   /// by item id. A card missing here is the chat's own agent's.
   var subagentByItemId: [String: WorkPendingSubagent] = [:]
+  /// Closed cards that still say "Timed out" (`WorkTimedOutCardFold`). Never answerable.
+  var timedOut: [WorkPendingInputItem] = []
 
   static let empty = WorkPendingInputQueue(items: [], sweptItemIds: [])
 
@@ -2901,7 +2963,10 @@ func derivePendingWorkInputs(from transcript: [WorkChatEnvelope]) -> [WorkPendin
 
 func deriveWorkPendingInputQueue(from transcript: [WorkChatEnvelope]) -> WorkPendingInputQueue {
   let sweepState = workPendingInputSweepState(from: transcript)
-  let openIds = sweepState.allItemIds
+  var timedOutCards = WorkTimedOutCardFold()
+  for envelope in sortedWorkChatEnvelopes(transcript) { timedOutCards.consume(envelope) }
+  let timedOutIds = timedOutCards.itemIds
+  let openIds = sweepState.allItemIds.union(timedOutIds)
   var seen = Set<String>()
   var results: [WorkPendingInputItem] = []
   // Question text of every gate that arrived wrapped in an `approval_request` /
@@ -2966,6 +3031,8 @@ func deriveWorkPendingInputQueue(from transcript: [WorkChatEnvelope]) -> WorkPen
       continue
     }
   }
+  let timedOut = timedOutIds.compactMap { itemId in results.first { $0.itemId == itemId } }
+  if !timedOut.isEmpty { results.removeAll { timedOutIds.contains($0.itemId) } }
   let items: [WorkPendingInputItem]
   if rawToolCallQuestionTexts.isEmpty || wrappedQuestionTexts.isEmpty {
     items = results
@@ -2980,12 +3047,13 @@ func deriveWorkPendingInputQueue(from transcript: [WorkChatEnvelope]) -> WorkPen
     }
   }
   guard !sweepState.sweptItemIds.isEmpty else {
-    return WorkPendingInputQueue(items: items, sweptItemIds: [], subagentByItemId: subagentByItemId)
+    return WorkPendingInputQueue(items: items, sweptItemIds: [], subagentByItemId: subagentByItemId, timedOut: timedOut)
   }
   return WorkPendingInputQueue(
     items: items,
     sweptItemIds: sweepState.sweptItemIds.intersection(items.map(\.itemId)),
-    subagentByItemId: subagentByItemId
+    subagentByItemId: subagentByItemId,
+    timedOut: timedOut
   )
 }
 

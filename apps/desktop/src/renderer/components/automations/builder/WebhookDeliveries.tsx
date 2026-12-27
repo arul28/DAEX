@@ -216,12 +216,15 @@ function DeliveryDetail({
 export function WebhookDeliveries({
   deliveries,
   runtimePin = null,
+  machineName = null,
   readOnly = false,
   onChanged,
 }: {
   hookId: string;
   deliveries: AutomationWebhookDeliverySummary[];
   runtimePin?: OpenProjectBinding | null;
+  /** The computer that keeps these, when it is not this one. */
+  machineName?: string | null;
   /** Surfaces that can only look (the web client) hide "Run it again". */
   readOnly?: boolean;
   onChanged: () => void;
@@ -232,7 +235,7 @@ export function WebhookDeliveries({
     <div className={panelCls}>
       <div className={cn("flex h-9 items-center justify-between border-b px-3", ruleCls)}>
         <span className={eyebrowCls}>Deliveries</span>
-        <span className="font-mono text-[10.5px] tabular-nums text-muted-fg">{Math.min(deliveries.length, 20)} · kept on this computer</span>
+        <span className="font-mono text-[10.5px] tabular-nums text-muted-fg">{Math.min(deliveries.length, 20)} · kept on {machineName ?? "this computer"}</span>
       </div>
       {deliveries.length === 0 ? (
         <div className="flex items-center gap-2 px-3 py-4 text-[11.5px] text-muted-fg">

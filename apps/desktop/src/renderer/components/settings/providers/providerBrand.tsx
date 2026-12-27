@@ -190,8 +190,11 @@ const BRANDS: Record<string, ProviderBrand> = {
   },
 };
 
+/** A maker with no color here keeps the theme's accent. */
+export const THEME_ACCENT = "var(--color-accent)";
+
 const FALLBACK: ProviderBrand = {
-  accent: "var(--color-accent)",
+  accent: THEME_ACCENT,
   banner: { background: "linear-gradient(135deg, color-mix(in srgb, var(--color-accent) 40%, #111), #0B0B0D)" },
   logo: tile("linear-gradient(145deg, #2A2A2F, #111114)", "#F2F2F3"),
 };
@@ -205,6 +208,8 @@ export function providerBrand(providerId: string): ProviderBrand {
  * page's root element; nothing outside it changes.
  */
 export function providerThemeVars(brand: ProviderBrand): CSSProperties {
+  // The theme's accent already is `--color-accent`; naming it as itself would unset it.
+  if (brand.accent === THEME_ACCENT) return {};
   const accent = brand.neutral
     ? `color-mix(in srgb, ${brand.accent} 55%, var(--color-fg) 45%)`
     : brand.accent;

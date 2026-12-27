@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowSquareOut, CaretRight, CircleNotch, Copy, CopySimple, DownloadSimple, FloppyDisk, PushPin, SplitHorizontal, X, XCircle } from "@phosphor-icons/react";
+import { ArrowSquareOut, CaretRight, CircleNotch, Clipboard, Copy, CopySimple, DownloadSimple, FloppyDisk, PushPin, SplitHorizontal, X, XCircle } from "@phosphor-icons/react";
 import type { LaneSummary } from "../../../../shared/types";
 import { modifierKeyLabel, revealLabel } from "../../../lib/platform";
 import { getLaneAccent } from "../../lanes/laneColorPalette";
@@ -23,7 +23,9 @@ import { BRAND } from "../../../../shared/brand";
 import { openCopyToResourceDialog } from "./copyToResourceStore";
 import {
   basenameOfPath,
+  canCopyFile,
   formatTransferSourceLabel,
+  runFileCopy,
   runWorkspaceDownload,
 } from "./fileTransfer";
 
@@ -137,6 +139,9 @@ export function EditorGroup(props: EditorGroupProps) {
     [downloadingTabId, props.files],
   );
 
+  const copyFile = (tab: EditorTab, ctx: TabWorkspaceContext) =>
+    void runFileCopy({ files: props.files, workspaceId: ctx.workspaceId, path: tab.path });
+
   const openCopyForTab = useCallback(
     (tab: EditorTab, ctx: TabWorkspaceContext) => {
       openCopyToResourceDialog({
@@ -164,6 +169,7 @@ export function EditorGroup(props: EditorGroupProps) {
       { type: "item", label: "Split right", icon: <SplitHorizontal size={13} />, onClick: () => props.onSplitTab(group.id, tabId), disabled: group.tabs.length <= 1 },
       { type: "separator" },
       { type: "item", label: "Download…", icon: <DownloadSimple size={13} />, onClick: () => void downloadTab(tab, ctx), disabled: downloadingTabId !== null },
+      ...(canCopyFile() ? [{ type: "item" as const, label: "Copy file", icon: <Clipboard size={13} />, onClick: () => copyFile(tab, ctx) }] : []),
       { type: "item", label: "Copy to…", icon: <CopySimple size={13} />, onClick: () => openCopyForTab(tab, ctx) },
       { type: "separator" },
       { type: "item", label: "Copy path", icon: <Copy size={13} />, onClick: () => void window.ade.app.writeClipboardText?.(joinDisplayPath(ctx.rootPath, tab.path)) },
@@ -300,6 +306,18 @@ export function EditorGroup(props: EditorGroupProps) {
                 <DownloadSimple size={14} />
               )}
             </button>
+            {canCopyFile() && (
+              <button
+                type="button"
+                onClick={() => copyFile(activeTab, activeContext)}
+                title="Copy saved file to clipboard"
+                aria-label="Copy file"
+                className="rounded p-1 hover:bg-fg/5"
+                style={{ color: COLORS.textMuted }}
+              >
+                <Clipboard size={14} />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => openCopyForTab(activeTab, activeContext)}

@@ -50,7 +50,6 @@ let windowRuntimeBinding: OpenProjectBinding | null = null;
 
 export function setWindowRuntimeBinding(binding: OpenProjectBinding | null): void {
   windowRuntimeBinding = binding;
-  followLinkOpenModeProject(binding?.key ?? null);
 }
 
 /**
@@ -283,8 +282,12 @@ export function navigateUrlInAdeBrowser(
  */
 let linkOpenMode: BrowserLinkOpenMode = "in-app";
 let linkOpenModeLoad: Promise<void> | null = null;
-/** The open project, which the preference is saved in (from the window's binding). */
-let linkOpenModeProjectKey: string | null = null;
+/**
+ * This computer's copy of the open project, which the preference is saved in
+ * (Settings saves it there, also from a tab on another computer). `App` keeps
+ * it current.
+ */
+let linkOpenModePin: OpenProjectBinding | null = null;
 
 export function getLinkOpenMode(): BrowserLinkOpenMode {
   return linkOpenMode;
@@ -294,13 +297,19 @@ export function setLinkOpenMode(mode: BrowserLinkOpenMode): void {
   linkOpenMode = mode;
 }
 
+/** The copy the preference is read from, for a control that saves it. Null: this computer has none open. */
+export function getLinkOpenModePin(): OpenProjectBinding | null {
+  return linkOpenModePin;
+}
+
 /**
- * The link-open preference is saved in the open project, so a change of
- * project reloads it, and with no project open the default holds.
+ * Names the copy the preference is read from. Another copy reloads it; with no
+ * project open, or no copy of it on this computer, the default holds.
  */
-function followLinkOpenModeProject(projectKey: string | null): void {
-  if (projectKey === linkOpenModeProjectKey) return;
-  linkOpenModeProjectKey = projectKey;
+export function setLinkOpenModePin(pin: OpenProjectBinding | null): void {
+  const changed = pin?.key !== linkOpenModePin?.key;
+  linkOpenModePin = pin;
+  if (!changed) return;
   linkOpenModeLoad = null;
   linkOpenMode = "in-app";
   void refreshLinkOpenMode();
@@ -308,20 +317,16 @@ function followLinkOpenModeProject(projectKey: string | null): void {
 
 /** Loads the open project's preference once. Safe to call from anywhere, repeatedly. */
 export function refreshLinkOpenMode(force = false): Promise<void> {
-  const projectKey = linkOpenModeProjectKey;
-  if (!projectKey) return Promise.resolve();
-  if (linkOpenModeLoad && !force) return linkOpenModeLoad;
-  // How links open is a setting of this computer's copy (Settings saves it
-  // there). A tab on another computer keeps the default and reads nothing.
-  const pin = windowRuntimeBinding?.kind === "local" ? windowRuntimeBinding : null;
+  const pin = linkOpenModePin;
   if (!pin) return Promise.resolve();
+  if (linkOpenModeLoad && !force) return linkOpenModeLoad;
   const config = typeof window !== "undefined" ? window.ade?.projectConfig : undefined;
   if (!config) return Promise.resolve();
   linkOpenModeLoad = config
     .get(pin)
     .then((snapshot) => {
       // A project switched while this read ran: its answer is not this one's.
-      if (linkOpenModeProjectKey !== projectKey) return;
+      if (linkOpenModePin?.key !== pin.key) return;
       setLinkOpenMode(snapshot.effective.browser?.linkOpenMode ?? "in-app");
     })
     .catch(() => {

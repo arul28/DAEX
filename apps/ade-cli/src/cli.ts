@@ -95,7 +95,9 @@ import {
   FREE_TEXT_VALUE_FLAGS,
   flagNamesOutsideFreeText,
   wordIndexOutsideFreeText,
+  formatMachineChecksCell,
   formatMachineFanOut,
+  formatMachineLoadCell,
   formatMachinesRoster,
   cloudSizeWordArg,
   isCloudLaneMachineSelector,
@@ -584,7 +586,7 @@ import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services
 import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "../../desktop/src/shared/integrationConnect";
 import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../desktop/src/shared/mcpCatalogueIndex";
-import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
+import { isValidMcpFieldName, MCP_REGISTRY_LABEL_MAX_LENGTH } from "../../desktop/src/shared/mcpRegistry";
 import { createProjectCopyService } from "./services/projects/projectCopyService";
 import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
@@ -911,6 +913,7 @@ import {
   parseSnoozeDuration,
   resolveSnoozeUntil,
 } from "./sessionSnoozeDuration";
+import { createDefaultLeadConfig, type SessionLeadConfig } from "../../desktop/src/shared/lead";
 import { snoozeWakeLabel } from "../../desktop/src/renderer/lib/sessionSnooze";
 import type { AdeRuntime } from "./bootstrap";
 import {
@@ -2031,9 +2034,10 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
-    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"] [--recommend <machine|here|cloud>]
                                                     Ask the user where that work runs. Answers at once with their saved pick;
-                                                    --change asks for another place when that one can't do it
+                                                    --change asks for another place when that one can't do it;
+                                                    --recommend highlights the place you suggest
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a ${BRAND.NAME} Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed ${BRAND.NAME} desktop app
@@ -2128,7 +2132,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex scouts list | show | ask | create        ${BRAND.BOTS_NAME}: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -3048,7 +3052,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex projects add /path/to/project --display-name Clicker
                                                     Rename a project in place: its folder, id and lanes stay.
                                                     With a git origin, every computer on your account shows the name
-    $ daex projects add <path|project-id> --account Put this computer's project on your ${BRAND.NAME} account (GitHub origin needed).
+    $ daex projects add <path|project-id> --account Put this computer's project on your ${BRAND.NAME} account (GitHub or ${BRAND.NAME}-hosted origin needed).
                                                     Safe to repeat; a removed project comes back. Needs \`daex login\` on this computer
     $ daex projects clone owner/repo [--path <folder>] [--name <dir>] [--display-name <name>] [--no-account]
                                                     Clone a GitHub repository or DAEX private URL with the target computer's sign-in
@@ -3153,6 +3157,8 @@ ${NEW_CLOUD_HELP}    --reasoning-effort <v> Reasoning tier. Alias: --effort.
   reports back to it. --no-report: it does not report back. --no-parent: a
   separate chat, only when the user asks. --parent <sessionId> names a
   different parent.
+  --lead starts the chat as a DAEX Lead, which runs its own crew. It keeps your
+  access limits.
   Without --permissions, both modes start where a chat would: an Auto
   or full-auto parent's subagent runs as its parent does, otherwise the
   project's default (full access unless configured), never above the agent
@@ -3593,7 +3599,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   that work is finished is the user's call. A row leaves the active list when
   the user settles it in ${BRAND.NAME} or when its PR merges. Snooze is the agent-safe
   way to quiet a row you are waiting on — it hides the row without claiming
-  the work is done, and a hand-raise wakes it early.
+  the work is done, and a hand-raise wakes it early. A Lead can't be snoozed.
 
     $ daex session show <id> --text                 Print what the session is doing (status + elapsed), the agent
                                                     processes it is holding open, settle/snooze state, and the wake reason
@@ -3700,7 +3706,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Exit 1 when the host reports no live usage limit.
     $ daex chat continue-on-account <session>       Continue a usage-limited chat on another account that still has room
                                                     Exit 1 when no other account can take it.
-    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same thread
+    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same conversation
                                                     Accounts: daex providers accounts list. Exit 1 when refused.
     $ daex chat fallback show|set|clear [session]   The chat's fallback chain: backup models it moves down at a
                                                     usage limit (or other failures you turn on), same chat. set:
@@ -3710,6 +3716,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
     $ daex chat note --alert-parent "CI broke shared auth" # Managed chat only. Wake a DAEX Lead immediately on an intermediate turn (overrides milestone-only quiet mode).
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for ${STATUS_NOTE_GUIDELINE_WORDS} words or fewer; truncated past ${MAX_STATUS_NOTE_CHARACTERS} characters)
+    $ daex chat lead                                 # Make your own chat a DAEX Lead. No approval needed. Only the user changes or ends a Lead.
     $ daex chat no-reply                             # DAEX Lead only. End a routine background wake silently: the whole turn is hidden from the user. Refused when the user wrote in the turn.
     $ daex chat lead-update --text "All 3 PRs merged; starting beta build" # DAEX Lead only. Post a visible user-facing milestone bubble in the middle of a turn (accepts --text-file <path|->). A normal reply needs no command.
     $ daex chat activity debugging                   Name what this turn is doing when ${BRAND.NAME}'s own detection (from tool calls) cannot tell; use clear to remove it
@@ -3771,7 +3778,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Omit --dispatch to stage for the next turn.
                                                     Claude and Cursor take inline and interrupt; Codex and
                                                     OpenCode take inline only. Cursor's interrupt cancels
-                                                    and resends on the same thread, and a Cursor cloud run
+                                                    and resends in the same chat, and a Cursor cloud run
                                                     declines inline and stages instead. Other providers
                                                     reject the flag outright and nothing is sent; omit
                                                     --dispatch to stage the message.
@@ -3928,6 +3935,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --no-fast, --standard   Disable fast mode explicitly.
     --print-config          Print the createSession payload and permission mapping;
                             does not create a chat.
+    --lead                  Start the chat as a DAEX Lead, which runs its own crew.
+                            It keeps your access limits.
     --parent <sessionId>    Link the new chat as a child of that session.
                             Defaults to $ADE_CHAT_SESSION_ID in tracked agent shells.
     --no-parent             A separate top-level chat that does not report back.
@@ -3957,7 +3966,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     a move with --to refuses both.
     Same-provider, same-lane forks use the provider's own native fork where
     available; switching provider or lane replays the transcript onto a fresh
-    thread in the target lane's worktree, dropping oldest turns only if the
+    chat in the target lane's worktree, dropping oldest turns only if the
     transcript exceeds the replay budget (a share of the target model's context
     window) or the provider input limit.
 
@@ -4121,7 +4130,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     wait    Keep the current turn alive and restart its stalled-turn watchdog.
     nudge   Ask the current provider turn for a short status update.
     retry   Interrupt, then retry on the same provider runtime.
-    resume  Restart the provider runtime, resume its thread, then retry.
+    resume  Restart the provider runtime, resume the chat, then retry.
     resume-turn
             Continue a stopped, failed or crashed Cursor turn (local chats)
             from its last saved step; --turn is that turn. When Cursor can't,
@@ -4479,9 +4488,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
 
   Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
-    $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
-    $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
-    $ daex apple release --machine cloud         Paid plan, default account ASC team only
+    $ daex apple release --upload --text         Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
+    $ daex apple release --machine "<Mac>" --upload  Same on a paired Mac (syncs your checkout automatically)
+    $ daex apple release --machine cloud --upload  No Mac or credits needed. Uses your default ASC team.
     $ daex apple release --export-only --text    Export signed .ipa locally without uploading
     $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
 
@@ -4729,6 +4738,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Drag inside a window (--real: onto another app)
     $ daex screen present main | display --text     Show the lane's windows on the user's screen, and back (Mac)
     $ daex screen wait --label "Done" --timeout 8000 --text
+    $ daex screen wait --window 42 --gone "Saving" --text
     $ daex screen watch --pattern "Build succeeded" --text
                                                     Watch for a settled screen change (also watches, unwatch, settle)
 
@@ -5736,7 +5746,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   window near its limit blocks the plan. The router runs in shadow mode: it
   logs the route it would have picked for each subagent and changes nothing.
   Registry data is based on Artificial Analysis (artificialanalysis.ai). The
-  efficiency report replays every chat thread from the turn ledger — history
+  efficiency report replays every chat from the turn ledger — history
   from day one — and the shadow-logged subagents; dollars are list prices.
 
     $ daex router routes --text                     Every route with score, cost, time, and billing
@@ -5745,7 +5755,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     The route it would pick for one task (dry run)
     $ daex router pick "fix the flaky test" --provider codex --model gpt-6-sol --kind light_edit
     $ daex router shadow --days 7 --text            What it would have changed for recent subagents
-    $ daex router efficiency --days 7 --text        What it would have saved across every chat thread and subagent
+    $ daex router efficiency --days 7 --text        What it would have saved across every chat and subagent
     $ daex router refresh --text                    Fetch the newest registry (signed-in accounts)
 
   Env: ADE_MODEL_ROUTER_SHADOW=0 stops the shadow log; ADE_MODEL_REGISTRY_FILE=<path>
@@ -6242,8 +6252,9 @@ ${ASC_HELP}`,
   A friend's invite or a promo code is entered at the top of Settings, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
   An account takes one of either; a promo code's credits arrive when it first uses ${BRAND.CLOUD_NAME}.
   Credits from invites and promo codes never expire; they are used after the plan's credits and before
-  extra credits. The free plan is given once per computer and once per GitHub
-  account, which must be at least 30 days old (or add a card, no charge).
+  extra credits. Free needs only a ${BRAND.NAME} account. One free plan per computer
+  and per GitHub account. For a higher daily limit on Free Models, connect a
+  GitHub account at least 30 days old or add a card in Settings (no charge).
 
   Plans: Free, Plus, Pro and Max. \`daex cloud status\` lists each with its price,
   cloud computers and credits, from ${BRAND.CLOUD_NAME} itself. Change it in Settings › ${BRAND.CLOUD_NAME} › Plans.
@@ -6269,17 +6280,16 @@ ${ASC_HELP}`,
   "mcp servers": `${ADE_BANNER}
   ${BRAND.NAME} MCP servers (daex://settings/mcp.servers)
 
-  The MCP servers every agent ${BRAND.NAME} launches gets, defined once for the
-  person's account. Values (tokens, keys) live in the account vault and are
-  never shown: the list says only whether each one is set.
+  The list shows what this project and computer can use. The account vault
+  holds credentials. The list shows only whether each one is set.
 
-    $ daex mcp servers --text                        Every server in ${BRAND.NAME}, where it is on, what is set;
-                                                     and servers other tools' configs here have that ${BRAND.NAME} does not
+    $ daex mcp servers --text                        Every server in ${BRAND.NAME}, its state for this computer and project,
+                                                     what is set, and servers other tools' configs here have that ${BRAND.NAME} does not
 
-  Asking the person to add one (agents: use this, never ask them to paste a
-  key into chat). The chat shows an MCP server card with exactly what runs;
-  the person approves it, in every permission mode, and types any values.
-  ${BRAND.NAME} saves the server to their account, on all their machines:
+  The person approves each request on a card, chooses access, and enters any
+  keys there. Never ask for a key in chat. A first connection defaults to all
+  current and future projects and computers, including ${BRAND.CLOUD_NAME}.
+  Individual project and computer restrictions still apply.
 
     $ daex mcp servers add notion --reason "To read the spec page"
       A quick setup from ${BRAND.NAME}'s catalogue: the vendor's own address. Names:
@@ -6288,12 +6298,19 @@ ${ASC_HELP}`,
     $ daex mcp servers add sentry --import --reason "To read the crash"
       A server another tool here already has (see the list); its values are copied.
     $ daex mcp servers add team-db --reason "To query the staging data" --env DB_TOKEN -- npx -y @example/db-mcp
-      A local server: the command line after --. --env NAME for each value it reads.
+      A local server: the command line after -- (every argument after -- is passed through untouched). --env NAME for each value it reads.
     $ daex mcp servers add team-wiki --reason "To read the runbook" --url https://mcp.example.com/mcp [--sse] [--header Authorization]
       A remote server.
-      --timeout 30m (default, 2h at most). Returns at once if ${BRAND.NAME} already has that name, URL, or command line.
+    $ daex mcp servers add sentry --another "Work" --reason "To read issues for this client"
+      Request a separate account with a distinct label (up to ${MCP_REGISTRY_LABEL_MAX_LENGTH} characters).
+      The card offers to use just this account in the current project or keep both.
+      --timeout 30m (default, 2h at most). An active match normally returns immediately.
       Prints {name, added: true, missing, next} | {name, already: true, existing, next} | {name, declined: true}
         | {name, integration, connected, next} (github, linear, atlassian)
+
+  If the server is off here, respect that choice. Link daex://settings/projects.list
+  to change accounts for a project or daex://settings/mcp.servers to review access.
+  Use --another only when the person wants a separate account.
 
   Never guess a server's address. If you do not know the server, say so and
   ask the person for its link, or offer to search for it; raise the card only
@@ -10830,6 +10847,21 @@ function readFastTierFlag(args: string[]): "ultrafast" | undefined {
   return readFlag(args, ["--ultrafast"]) ? "ultrafast" : undefined;
 }
 
+/** What makes a chat a DAEX Lead from here: the plain role, with a look picked at random. */
+function newLeadArgs(): { lead: SessionLeadConfig } {
+  return { lead: createDefaultLeadConfig({ seed: randomUUID() }) };
+}
+
+/** `--lead` on a new chat, to spread into its create args. */
+function readNewLeadFlag(args: string[]): { lead?: SessionLeadConfig } {
+  const end = firstTerminatorIndex(args);
+  // Not the words of a prompt: after `--`, or the value of another flag.
+  const index = args.findIndex((arg, at) => arg === "--lead" && (end < 0 || at < end) && !VALUE_CARRIER_FLAGS.has(args[at - 1] ?? ""));
+  if (index < 0) return {};
+  args.splice(index, 1);
+  return newLeadArgs();
+}
+
 /**
  * A merged call's provider, read as the flag is: `--arg provider=` and
  * `--input-json` land here too. A blank one is left out: the call's default applies.
@@ -11063,6 +11095,8 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
   const droidPermissionMode = readDroidPermissionMode(args);
   const fastMode = readFastModeFlag(args);
   const title = readValue(args, ["--title"]);
+  const lead = readNewLeadFlag(args);
+  if (lead.lead && mode !== "chat") throw new CliUsageError("--lead applies to chat mode only.");
   const printConfig = readFlag(args, ["--print-config"]);
 
   // One options object per surface, so the profile the flag is checked against
@@ -11123,6 +11157,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
         ...(droidPermissionMode ? { droidPermissionMode } : {}),
         ...devinPermissionArgs,
         ...copilotFlags,
+        ...lead,
         title,
         surface: readValue(args, ["--surface"]) ?? "work",
         ...(instanceId ? { instanceId } : {}),
@@ -14663,6 +14698,7 @@ const CHAT_LAUNCH_TERMINAL_PHASES = new Set(["completed", "failed", "cancelled"]
  */
 function buildChatLaunchPlan(args: string[]): CliPlan {
   refuseRemovedFlags(args, REMOVED_LAUNCH_FLAGS);
+  const lead = readNewLeadFlag(args);
   const modelArg = readValue(args, ["--model"]);
   const reasoningEffort = readValue(args, ["--reasoning-effort", "--effort"]);
   const permissionMode = readValue(args, ["--permission-mode", "--permissions"]);
@@ -14724,6 +14760,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   if (fastMode !== undefined) create.fastMode = fastMode;
   if (readFastTierFlag(args)) create.fastTier = "ultrafast";
   if (noParent) create.noParent = true;
+  Object.assign(create, lead);
   const launchArgs: JsonObject = {
     kind: "chat",
     // Nothing on this side opens the chat; "foreground" is for a client that does.
@@ -15429,7 +15466,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // the caller's own $ADE_CHAT_SESSION_ID and accept --session <id>.
   // `generate-names` takes no text, so a bare id names the session to rename
   // (otherwise it renamed the caller's own chat and lane by surprise).
-  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group" || sub === "lead-update" || sub === "no-reply";
+  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group" || sub === "lead-update" || sub === "no-reply" || sub === "lead";
   // New-lane launches take a prompt (`launch`) or a launch id (`launch-status`,
   // `launch-cancel`), never a session positional; they read their own.
   const launchSub = sub === "launch" || sub === "launches"
@@ -15509,6 +15546,20 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
           "chat",
           "leadSilent",
           collectGenericObjectArgs(args, targetSessionId ? { sessionId: targetSessionId } : {}),
+        ),
+      ],
+    };
+  }
+  if (sub === "lead") {
+    return {
+      kind: "execute",
+      label: "chat lead",
+      steps: [
+        actionStep(
+          "result",
+          "session",
+          "setLead",
+          withSession({ ...(sessionId ? {} : { sessionId: envChatSessionId() }), ...newLeadArgs() }),
         ),
       ],
     };
@@ -15955,6 +16006,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   }
   if (sub === "create") {
     refuseRemovedFlags(args, REMOVED_LAUNCH_FLAGS);
+    const lead = readNewLeadFlag(args);
     const modelArg = readValue(args, ["--model"]);
     const reasoningEffort = readValue(args, ["--reasoning-effort", "--effort"]);
     const fastMode = readFastModeFlag(args);
@@ -16037,6 +16089,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
       ]),
       droidPermissionMode: readDroidPermissionMode(args),
       ...readCopilotLaunchFlags(args, provider ?? ""),
+      ...lead,
       title: readValue(args, ["--title"]),
       surface: readValue(args, ["--surface"]) ?? "work",
       // Which of this machine's provider accounts the session signs in as.
@@ -27085,6 +27138,45 @@ function formatCloudResult(value: unknown): string {
   return JSON.stringify(raw, null, 2);
 }
 
+const MCP_SERVERS_FENCE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--reason", "--why", "--message", "--timeout", "--session", "--session-id",
+  "--command", "--url", "--transport", "--name", "--arg", "--env", "--header",
+]);
+
+/** Keep --arg and other literal field values distinct from MCP flags when
+ * the shared value readers subsequently consume the options in any order. */
+function mcpAddOptions(args: string[]): string[] {
+  const options: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!;
+    if (ANYWHERE_OUTPUT_SWITCHES.has(flag)) continue;
+    if (flag !== "--another" && !MCP_SERVERS_FENCE_VALUE_FLAGS.has(flag)) {
+      options.push(flag);
+      continue;
+    }
+    const value = args[++i];
+    if (value == null || (flag === "--another" && value.startsWith("-"))) {
+      throw new CliUsageError(`${flag} requires a value.`);
+    }
+    options.push(`${flag}=${value}`);
+  }
+  return options;
+}
+
+function validateMcpAnotherLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new CliUsageError("--another requires a non-empty account label (for example, --another \"Work\").");
+  }
+  if (Array.from(trimmed).some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) {
+    throw new CliUsageError("--another label must be a single line with no control characters.");
+  }
+  if (trimmed.length > MCP_REGISTRY_LABEL_MAX_LENGTH) {
+    throw new CliUsageError(`--another label must be at most ${MCP_REGISTRY_LABEL_MAX_LENGTH} characters.`);
+  }
+  return trimmed;
+}
+
 /** `ade mcp servers …`: the MCP registry. `args` are the words after `servers`. */
 function buildMcpServersPlan(args: string[]): CliPlan {
   if (hasHelpFlag(args)) {
@@ -27092,10 +27184,16 @@ function buildMcpServersPlan(args: string[]): CliPlan {
   }
   // The command line of a local server is everything after `--`, split off
   // before any flag reader can take a token from it.
-  const fence = args.indexOf("--");
+  const fence = terminatorIndex(args, MCP_SERVERS_FENCE_VALUE_FLAGS);
   const commandLine = fence >= 0 ? args.splice(fence).slice(1) : [];
   const sub = firstPositional(args) ?? "list";
+  if (sub === "help") {
+    return { kind: "help", text: HELP_BY_COMMAND["mcp servers"] ?? topLevelHelpText() };
+  }
   if (sub === "list" || sub === "ls" || sub === "status") {
+    if (args.some((arg) => arg === "--another" || arg.startsWith("--another="))) {
+      throw new CliUsageError("--another is only for `daex mcp servers add <name> --another <label> --reason \"…\"`.");
+    }
     return {
       kind: "execute",
       label: "mcp servers",
@@ -27104,6 +27202,10 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "add" || sub === "request") {
+    args = mcpAddOptions(args);
+    const labels = readRepeatedValues(args, ["--another"]);
+    if (labels.length > 1) throw new CliUsageError("Pass --another once with a single account label.");
+    const another = labels.length ? validateMcpAnotherLabel(labels[0]!) : null;
     const reason = readValue(args, ["--reason", "--why", "--message"]);
     const timeoutValue = readValue(args, ["--timeout"]);
     const sessionId = readValue(args, ["--session", "--session-id"]);
@@ -27123,6 +27225,9 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     const envNames = fieldNames("--env");
     const headerNames = fieldNames("--header");
     const name = (readValue(args, ["--name"]) ?? firstPositional(args) ?? "").trim();
+    if (args.length) {
+      throw new CliUsageError("Unexpected MCP server option. Choose project and computer access on the card. Put command arguments after --.");
+    }
     if (!name) throw new CliUsageError("Name the server: daex mcp servers add <name> --reason \"…\" …");
     if (!reason?.trim()) {
       throw new CliUsageError("mcp servers add needs --reason \"…\": one line telling the person why you want it.");
@@ -27145,6 +27250,7 @@ function buildMcpServersPlan(args: string[]): CliPlan {
         // A bare name: ADE's catalogue entry when there is one, else another
         // tool's server. The host decides; --import forces the other tool's.
         ...(describes ? { source: "agent" } : imported ? { source: "imported" } : {}),
+        ...(another ? { another } : {}),
         ...(command ? { command, args: commandArgs } : {}),
         ...(url?.trim() ? { url: url.trim(), transport: sse ? "sse" : (transport?.trim() || "http") } : {}),
         ...(envNames.length ? { envNames } : {}),
@@ -27155,7 +27261,9 @@ function buildMcpServersPlan(args: string[]): CliPlan {
       // The wait for the person is the point of the command; the transport
       // must outlive it.
       minTimeoutMs: timeoutMs + 30_000,
-      progressNotice: `Asked the user to add the MCP server ${name} in the chat. Waiting for them to add it or decline…`,
+      progressNotice: another
+        ? `Requesting approval in chat to add ${name} (${another}) as a separate MCP account…`
+        : `Requesting approval in chat to add the MCP server ${name}…`,
     };
   }
   if (sub === "remove" || sub === "rm" || sub === "delete") {
@@ -27163,6 +27271,9 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     const timeoutValue = readValue(args, ["--timeout"]);
     const sessionId = readValue(args, ["--session", "--session-id"]);
     const name = (readValue(args, ["--name"]) ?? firstPositional(args) ?? "").trim();
+    if (args.some((arg) => arg === "--another" || arg.startsWith("--another="))) {
+      throw new CliUsageError("--another is only for `daex mcp servers add <name> --another <label> --reason \"…\"`.");
+    }
     if (!name) throw new CliUsageError("Name the server: daex mcp servers remove <name>");
     const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
     return {
@@ -27176,7 +27287,7 @@ function buildMcpServersPlan(args: string[]): CliPlan {
         ...(sessionId ? { chatSessionId: sessionId } : {}),
       })],
       minTimeoutMs: timeoutMs + 30_000,
-      progressNotice: `Asked the user to remove the MCP server ${name} in the chat. Waiting for them to answer…`,
+      progressNotice: `Requesting approval in chat to remove the MCP server ${name}…`,
     };
   }
   throw new CliUsageError(`Unknown 'daex mcp servers' command "${sub}". Use list, add or remove.`);
@@ -32532,10 +32643,44 @@ function buildMachinesPlan(args: string[]): CliPlan {
       const raw = values.result;
       const list = isRecord(raw) && isRecord(raw.result) && asString(raw.domain) && asString(raw.action) ? raw.result : raw;
       if (!isRecord(list) || !Array.isArray(list.machines)) return list;
+      const cloudKnown = isRecord(values.cloud);
+      const cloudKeys = cloudComputerKeysOf(values.cloud);
       const canRun = cloudCanRunOf(values.cloud);
+      const rosterRaw = isRecord(values.roster) && Array.isArray(values.roster.machines)
+        ? values.roster.machines.filter(isRecord)
+        : [];
+      const rosterByKey = new Map<string, JsonObject>();
+      for (const row of rosterRaw) {
+        const key = asString(row.machineKey)?.toLowerCase();
+        if (key) rosterByKey.set(key, row);
+      }
+      const markedRaw = markCloudComputers(list.machines, cloudKeys);
+      const marked = Array.isArray(markedRaw)
+        ? markedRaw.map((entry: unknown) => {
+            if (!isRecord(entry)) return entry;
+            const key = asString(entry.machineKey)?.toLowerCase();
+            const extra = key ? rosterByKey.get(key) : undefined;
+            const merged: JsonObject = extra
+              ? {
+                  ...entry,
+                  ...(extra.isThisMachine === true ? { isThisMachine: true } : {}),
+                  ...(extra.cloud === true ? { cloud: true } : {}),
+                  ...(asString(extra.loadStatus) && !asString(entry.loadStatus) ? { loadStatus: extra.loadStatus, loadSummary: extra.loadSummary ?? null } : {}),
+                  ...(asString(extra.healthStatus) && !asString(entry.healthStatus) ? { healthStatus: extra.healthStatus } : {}),
+                  ...(entry.checksAllowed === undefined && extra.checksAllowed !== undefined ? { checksAllowed: extra.checksAllowed } : {}),
+                  ...(extra.checksAllowedExplicit === true ? { checksAllowedExplicit: true } : {}),
+                }
+              : entry;
+            const isCloudEntry = merged.cloud === true || isRecord(merged.cloud);
+            if (isCloudEntry) return { ...merged, cloud: true, checksAllowed: false };
+            // Fail closed when Cloud computer list could not be read: never report `checksAllowed: true`.
+            if (!cloudKnown && merged.checksAllowed === true) return { ...merged, checksAllowed: null };
+            return merged;
+          })
+        : markedRaw;
       return {
         ...list,
-        machines: markCloudComputers(list.machines, cloudComputerKeysOf(values.cloud)),
+        machines: marked,
         // What DAEX Cloud can start when none of these machines fits.
         ...(canRun.length ? { cloudCanRun: canRun } : {}),
       };
@@ -32547,7 +32692,7 @@ function buildMachinesPlan(args: string[]): CliPlan {
         formatter: "machines-roster",
         machineOnly: true,
         machineAutoStart: true,
-        steps: [{ key: "result", method: "machines.list", params: { includeProjects } }, cloudStep],
+        steps: [{ key: "result", method: "machines.list", params: { includeProjects, includeHealth: true } }, cloudStep],
         shapeResult: withCloudMarks,
       };
     }
@@ -32558,7 +32703,11 @@ function buildMachinesPlan(args: string[]): CliPlan {
       machineOnly: true,
       machineAutoStart: true,
       connectRole: "cto",
-      steps: [accountActionStep("result", "listMachines"), cloudStep],
+      steps: [
+        accountActionStep("result", "listMachines"),
+        { key: "roster", method: "machines.list", params: { includeProjects: false, includeHealth: true }, optional: true, timeoutMs: 3_500 },
+        cloudStep,
+      ],
       shapeResult: withCloudMarks,
     };
   }
@@ -39591,13 +39740,25 @@ async function runServe(
     );
     return agentMachineBridge;
   };
-  if (!embedded) scoutsLate.bridge = getAgentMachineBridge;
+  if (!embedded) {
+    scoutsLate.bridge = getAgentMachineBridge;
+    void import("../../desktop/src/main/services/adeActions/registry")
+      .then(({ registerPeerHealthReader }) => {
+        registerPeerHealthReader(async (machineKey, timeoutMs) => (await getAgentMachineBridge()).readMachineHealth(machineKey, timeoutMs));
+      })
+      .catch((error: unknown) => {
+        headlessProjectLogger.warn("machine_health.reader_registration_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
   const agentMachineBridgeProxy: import("./multiProjectRpcServer").MultiProjectRpcHandlerOptions["agentMachineBridge"] = embedded
     ? null
     : {
       call: async (input) => (await getAgentMachineBridge()).call(input),
       listMachines: async (input) => (await getAgentMachineBridge()).listMachines(input),
       listAccountMachines: async () => (await getAgentMachineBridge()).listAccountMachines(),
+      readMachineHealth: async (machineKey, timeoutMs) => (await getAgentMachineBridge()).readMachineHealth(machineKey, timeoutMs),
       localMachineKey: async () => (await getAgentMachineBridge()).localMachineKey(),
     };
 
@@ -39943,14 +40104,15 @@ async function runServe(
     // start and then hourly deletes copies unused for a week and copies whose
     // chat its own machine says is deleted or archived.
     const sweepWorkCopies = async (): Promise<void> => {
-      const [{ sweepMachineRemoteWork, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
+      const [{ sweepMachineRemoteWork, sweepRemoteWorkBundles, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
         import("../../desktop/src/main/services/remoteWork/remoteWorkCopyService"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkScratch"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkFolders"),
         import("../../desktop/src/shared/runtimeClientNames"),
       ]);
-      // `--scratch` folders a restart left behind.
+      // `--scratch` folders and stale unpushed bundle temp dirs a restart left behind.
       sweepRemoteWorkScratch(undefined, headlessProjectLogger);
+      sweepRemoteWorkBundles(undefined, headlessProjectLogger);
       // People's own app folders from other machines, unused for a week; never one whose simulator is in use.
       sweepRemoteFolderCopies({ logger: headlessProjectLogger, inUse: remoteWorkLaneDrivesDevice });
       await sweepMachineRemoteWork({
@@ -41200,6 +41362,11 @@ async function runServe(
             stores.passwords.startPeriodicSync();
             return { settings: stores.settings, passwords: stores.passwords };
           }
+        : null,
+      getMachineAccountSettingsStore: syncEnabled || devAccountStoresDir
+        ? () => (devAccountStoresDir
+            ? getMachineAccountStores(headlessProjectLogger, { adeDir: devAccountStoresDir })
+            : machineAccountStoresForRecords()).settings
         : null,
       // Settings › Simulators › Android emulators with no project: the same machine settings
       // file every project's emulator service reads.
@@ -44244,7 +44411,7 @@ function formatRouterEfficiency(value: unknown): string {
           num(registry.agents) != null ? `${count(registry.agents)} agents` : "",
         ].filter(Boolean).join(", "),
       ],
-      ["threads", `${count(threads.threads)}${num(threads.childThreads) ? ` (${count(threads.childThreads)} child)` : ""}`],
+      ["chats", `${count(threads.threads)}${num(threads.childThreads) ? ` (${count(threads.childThreads)} child)` : ""}`],
       ["turns", `${count(threads.turns)} (${count(threads.pricedTurns)} priced)`],
       ["segments", count(threads.segments)],
       ["actual", usd(threads.actualUsd)],
@@ -44255,7 +44422,7 @@ function formatRouterEfficiency(value: unknown): string {
     ]),
     "",
     renderKeyValues("Segments by start", [
-      ["thread start", count(byStart.thread_start)],
+      ["chat start", count(byStart.thread_start)],
       ["compaction", count(byStart.compaction)],
       ["cache expired", count(byStart.cache_expired)],
       ["route changed", count(byStart.route_changed)],
@@ -44337,7 +44504,7 @@ function formatRouterEfficiency(value: unknown): string {
   if (topThreads.length) {
     sections.push(
       "",
-      "Top threads by cost",
+      "Top chats by cost",
       renderTable(
         ["session", "route", "turns", "segments", "actual", "same model", "same harness", "any harness"],
         topThreads.map((thread) => [
@@ -44350,7 +44517,7 @@ function formatRouterEfficiency(value: unknown): string {
           usd(thread.sameHarnessUsd),
           usd(thread.anyHarnessUsd),
         ]),
-        "No threads.",
+        "No chats.",
       ),
     );
   }
@@ -48530,12 +48697,15 @@ function formatMcpServers(value: unknown): string {
     const lines: string[] = [];
     if (typeof record.notice === "string" && record.notice) lines.push(record.notice, "");
     const servers = record.servers.filter(isRecord);
-    lines.push(servers.length ? `In ${BRAND.NAME} (every agent ${BRAND.NAME} launches gets these):` : `${BRAND.NAME}'s MCP registry is empty.`);
+    lines.push(servers.length ? `In ${BRAND.NAME} (state shown for this computer and project):` : `${BRAND.NAME}'s MCP registry is empty.`);
     for (const server of servers) {
       const where = server.state === "on" ? "on"
         : server.state === "off-account" ? "off everywhere"
           : server.state === "off-machine" ? "off on this machine" : "off in this project";
-      lines.push(`  ${cell(server.name)}  ${cell(server.transport)}  ${where}`);
+      const label = typeof server.label === "string" && server.label.trim() && server.label.trim() !== String(server.name ?? "")
+        ? ` (${server.label.trim()})`
+        : "";
+      lines.push(`  ${cell(server.name)}${label}  ${cell(server.transport)}  ${where}`);
       lines.push(`    ${server.transport === "stdio" ? "runs" : "url"}: ${cell(server.runs)}`);
       const secrets = Array.isArray(server.secrets) ? server.secrets.filter(isRecord) : [];
       if (secrets.length) {
@@ -48993,7 +49163,7 @@ function formatAppControlSelection(value: unknown): string {
   ]);
 }
 
-function formatAccountMachines(value: unknown): string {
+export function formatAccountMachines(value: unknown): string {
   const result = isRecord(value) ? value : {};
   const state = asString(result.state) ?? "unavailable";
   if (state === "signed_out") {
@@ -49010,10 +49180,13 @@ function formatAccountMachines(value: unknown): string {
   const machines = Array.isArray(result.machines)
     ? result.machines.flatMap((entry) => {
         const machine = parseAccountMachine(entry);
-        // `cloud`: an ADE Cloud computer (`markCloudComputers`).
-        return machine ? [{ machine, cloud: isRecord(entry) && entry.cloud === true }] : [];
+        // `cloud`: either literal `true` (`markCloudComputers`) or a directory cloud object.
+        return machine && isRecord(entry)
+          ? [{ machine, entry, cloud: entry.cloud === true || isRecord(entry.cloud) || machine.cloud != null }]
+          : [];
       })
     : [];
+  const showLoad = machines.some(({ entry }) => asString(entry.loadStatus) != null || entry.checksAllowed !== undefined);
   // `status` answers "can this be dialled"; `presence` answers "is it awake,
   // and on what power" — the same second line the desktop machine row and the
   // iOS roster render, from the same shared helper, so the three cannot
@@ -49021,27 +49194,38 @@ function formatAccountMachines(value: unknown): string {
   // `connected` is deliberately not passed: this table marks no row as holding
   // a live channel, and a surface that renders no such mark must not claim one.
   let anyAsleep = false;
-  const rows = machines.map(({ machine, cloud }) => {
+  const rows = machines.map(({ machine, entry, cloud }) => {
     const connectionState = accountMachineConnectionState(machine);
     if (accountMachinePresence(machine) === "asleep") anyAsleep = true;
     const lastSeenAt = typeof machine.lastSeenAt === "number" && Number.isFinite(machine.lastSeenAt)
       ? new Date(machine.lastSeenAt).toLocaleString()
       : "never";
-    return [
+    const base = [
       asString(machine.machineKey) ?? "—",
       // With the install ("MacBook Pro · ADE Alpha"), so two installs on one
       // Mac do not look like a duplicate to remove.
       machineListLabel(accountMachineRowLabel(machine) ?? asString(machine.deviceId) ?? "Unnamed machine", cloud),
       connectionState,
       machineStatusLine(machine) ?? "—",
+    ];
+    if (!showLoad) return [...base, lastSeenAt];
+    const rowForCell: JsonObject = { ...entry, cloud, online: machine.online === true };
+    return [
+      ...base,
+      formatMachineLoadCell(rowForCell) || "—",
+      formatMachineChecksCell(rowForCell),
       lastSeenAt,
     ];
   });
+  const headers = showLoad
+    ? ["machine key", "name", "status", "presence", "load", "checks", "last seen"]
+    : ["machine key", "name", "status", "presence", "last seen"];
   return [
     renderTable(
-      ["machine key", "name", "status", "presence", "last seen"],
+      headers,
       rows,
       `No machines are registered to this ${BRAND.NAME} account.`,
+      showLoad ? { fullColumns: ["load", "checks"] } : undefined,
     ),
     "",
     "Connect with: daex machines connect <machine-key>",

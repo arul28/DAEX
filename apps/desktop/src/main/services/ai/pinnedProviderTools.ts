@@ -323,9 +323,11 @@ export type PinnedCursorAgentCli = { command: string; leadingArgs: string[]; env
 
 /**
  * ADE's pinned Cursor CLI (`cursor-cli`): Cursor's own bundled Node running
- * `index.js`, exactly as its `cursor-agent` launcher does (`--use-system-ca`
- * on POSIX, `CURSOR_INVOKED_AS`), with its self-update off. Null when it is
- * not on this machine. Never a `cursor-agent` from the PATH, never a download.
+ * `index.js`, exactly as its `cursor-agent` launcher does (`--disable-sigusr1`
+ * and `--use-system-ca` on POSIX, `CURSOR_INVOKED_AS`), with its self-update
+ * off. `--disable-sigusr1` keeps the user's other processes from opening
+ * Node's debugger while the CLI loads. Null when it is not on this machine.
+ * Never a `cursor-agent` from the PATH, never a download.
  */
 export function resolvePinnedCursorAgentCli(platform: NodeJS.Platform = process.platform): PinnedCursorAgentCli | null {
   const pinned = resolvePinnedTool(PINNED_PROVIDER_TOOLS.cursor.tool, { platform });
@@ -333,7 +335,7 @@ export function resolvePinnedCursorAgentCli(platform: NodeJS.Platform = process.
   if (!pinned || !script) return null;
   return {
     command: pinned.entryPath,
-    leadingArgs: [...(platform === "win32" ? [] : ["--use-system-ca"]), script, "--disable-auto-update"],
+    leadingArgs: [...(platform === "win32" ? [] : ["--disable-sigusr1", "--use-system-ca"]), script, "--disable-auto-update"],
     env: { CURSOR_INVOKED_AS: "cursor-agent" },
   };
 }

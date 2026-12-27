@@ -8,11 +8,9 @@ name: Cache cleanup
 # (refs/heads/<branch>); entries of a fork's branch are not in this
 # repository.
 #
-# A pins/* branch loses its entries earlier: when its CI run ends. Each SDK
-# bump changes a lockfile, so its run saves a fresh 1.9 GB copy of the core
-# node_modules that only that run reads. Four of those in one night filled the
-# 10 GB. The entry is gone after the run, so "Re-run failed jobs" on a pins/*
-# run finds no node_modules; use "Re-run all jobs" there.
+# A pins/* branch loses its entries earlier, when its CI run ends.
+# Filter at the trigger as well as in the job so ordinary CI runs don't
+# start a cleanup workflow just to skip it.
 #
 # The close uses pull_request, not pull_request_target: GitHub blocks
 # pull_request_target on public repositories unless an Actions policy allows
@@ -30,6 +28,7 @@ on:
     types: [closed]
   workflow_run:
     workflows: [CI]
+    branches: ['pins/**']
     types: [completed]
 
 permissions:

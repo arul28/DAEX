@@ -9,7 +9,9 @@
  *   (`linearIssueNormalize.ts`, `jiraIssueMapping.ts`) turn it into the
  *   shapes the desktop's own Linear and Jira clients answer.
  * - Reads only. A write (an edit, a comment, a state change) is not handled:
- *   it needs a computer, and the caller refuses it with its sentence.
+ *   it needs a computer, and the caller refuses it with its sentence. The
+ *   connection itself is the exception: the desktop app changes it in the
+ *   account vault (`projectConnections.ts`).
  * - A refusal comes back as an expected error with the server's sentence
  *   (`linear_needs_renewal`, `linear_renewing`, `rate_limited`, ...). An older
  *   server without the routes answers 404 (a null result): the read is not
@@ -41,7 +43,8 @@ import type {
   LinearConnectionStatus,
   NormalizedLinearIssue,
 } from "../types";
-import type { JiraConnectionStatus, JiraIssueDetail, JiraIssuePage, JiraListIssuesArgs } from "../types/jira";
+import type { IntegrationCredentialStorage } from "../types/integrationCredentialStorage";
+import type { JiraConnectionStatus, JiraErrorReason, JiraIssueDetail, JiraIssuePage, JiraListIssuesArgs } from "../types/jira";
 import type { CloudLinearOp } from "../../../../account-directory/src/cloud/contract";
 import type { AdeCloudAccountCallFn } from "./accountCalls";
 import { BRAND } from "../brand";
@@ -79,7 +82,9 @@ export type AdeCloudIntegrationError = Error & { code: string; status: number };
 
 /** Codes that mean "not connected" for a connection status, not a failure. */
 const LINEAR_NOT_CONNECTED = new Set(["linear_not_connected", "linear_needs_renewal", "linear_renewing"]);
-const JIRA_NOT_CONNECTED = new Set(["jira_not_connected", "jira_site_unsupported"]);
+const JIRA_NOT_CONNECTED = new Set(["jira_not_connected", "jira_refused", "jira_site_unsupported"]);
+/** Of these, the ones with a saved connection that does not work here, so the status says why. */
+const JIRA_PROBLEM: Readonly<Record<string, JiraErrorReason>> = { jira_refused: "unauthenticated", jira_site_unsupported: "invalid" };
 
 /** The server has no integration routes (an older server): keep today's behavior. */
 class NoRoute extends Error {}
@@ -122,7 +127,10 @@ function andFilters(...parts: Array<Data | null | undefined>): Data | null {
   return kept.length === 1 ? kept[0]! : { and: kept };
 }
 
-export function createAdeCloudIntegrationReads(accountCall: () => AdeCloudAccountCallFn | null) {
+/** The account server read the connection from the account vault, so it is there. */
+const IN_ACCOUNT: IntegrationCredentialStorage = { storage: "account", reason: null, message: null };
+
+export function createAdeCloudIntegrationReads(accountCall: () => AdeCloudAccountCallFn | null, takesLinearSignIn = false) {
   const linear = async (origin: string, op: CloudLinearOp, vars?: Data): Promise<{ data: Data; authMode: "manual" | "oauth" }> => {
     const call = accountCall();
     if (!call) throw new NoRoute();
@@ -177,8 +185,8 @@ export function createAdeCloudIntegrationReads(accountCall: () => AdeCloudAccoun
           checkedAt,
           message: null,
           authMode,
-          // A sign-in starts on a computer, not from a tab with no computer.
-          oauthAvailable: false,
+          oauthAvailable: takesLinearSignIn,
+          credentialStorage: IN_ACCOUNT,
         },
       };
     } catch (error) {
@@ -193,7 +201,7 @@ export function createAdeCloudIntegrationReads(accountCall: () => AdeCloudAccoun
           viewerName: null,
           checkedAt,
           message: (error as Error).message,
-          oauthAvailable: false,
+          oauthAvailable: takesLinearSignIn,
         },
       };
     }
@@ -375,8 +383,8 @@ export function createAdeCloudIntegrationReads(accountCall: () => AdeCloudAccoun
     const checkedAt = new Date().toISOString();
     try {
       // One small search: it proves the project's Jira sign-in works and names the site.
-      const page = await jiraSearch(origin, { jql: "ORDER BY updated DESC", maxResults: 1, fields: ["summary"] });
-      return { connected: true, siteUrl: page.siteUrl, email: null, account: null, error: null, checkedAt };
+      const page = await jiraSearch(origin, { jql: buildJiraIssueJql({ state: "all" }), maxResults: 1, fields: ["summary"] });
+      return { connected: true, siteUrl: page.siteUrl, email: null, account: null, error: null, checkedAt, credentialStorage: IN_ACCOUNT };
     } catch (error) {
       const code = (error as Partial<AdeCloudIntegrationError>).code;
       if (!code || !JIRA_NOT_CONNECTED.has(code)) throw error;
@@ -385,7 +393,7 @@ export function createAdeCloudIntegrationReads(accountCall: () => AdeCloudAccoun
         siteUrl: null,
         email: null,
         account: null,
-        error: code === "jira_site_unsupported" ? { reason: "invalid", message: (error as Error).message } : null,
+        error: JIRA_PROBLEM[code] ? { reason: JIRA_PROBLEM[code], message: (error as Error).message } : null,
         checkedAt,
       };
     }

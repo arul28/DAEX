@@ -35,7 +35,7 @@ import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
 import { refreshAccountProjectList } from "../../state/accountProjectListClient";
-import { useAddProjectRequest, type AddProjectIntent } from "../../state/addProjectRequest";
+import { useAddProjectRequest, type AddProjectIntent, type AddProjectRequest } from "../../state/addProjectRequest";
 import { useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
@@ -214,11 +214,12 @@ export function ProjectWelcomePage() {
   );
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
-  const [projectIntent, setProjectIntent] = useState<AddProjectIntent | null>(null);
+  const [projectRequest, setProjectRequest] = useState<AddProjectRequest | null>(null);
   const webTwilight = useAppearanceStore((s) => webMode && !s.interfacePreferences.scene?.choiceMade);
   const [composerReady, setComposerReady] = useState(false);
-  const openAddProject = useCallback(() => setProjectIntent("project-add"), []);
-  useAddProjectRequest(setProjectIntent);
+  const openProjectWindow = useCallback((intent: AddProjectIntent) => setProjectRequest({ intent }), []);
+  const openAddProject = useCallback(() => openProjectWindow("project-add"), [openProjectWindow]);
+  useAddProjectRequest(setProjectRequest);
   const [remoteSnapshot, setRemoteSnapshot] =
     useState<RemoteRuntimeConnectionSnapshot | null>(null);
   const applyRemoteSnapshot = useCallback(
@@ -889,7 +890,7 @@ export function ProjectWelcomePage() {
         return;
       }
       if (target.kind === "new") {
-        setProjectIntent("project-create");
+        setProjectRequest({ intent: "project-create" });
         return;
       }
       if (target.kind === "local-folder") {
@@ -1406,7 +1407,7 @@ export function ProjectWelcomePage() {
                   webMode={webMode}
                   hasOwnComputer={hasOwnComputer}
                   showChatWithoutProject={showChatWithoutProject}
-                  onProjectAction={setProjectIntent}
+                  onProjectAction={openProjectWindow}
                   onSubmit={handleHomeComposerSubmit}
                   draft={composerDraft}
                   onDraftChange={setComposerDraft}
@@ -1614,7 +1615,7 @@ export function ProjectWelcomePage() {
                     webMode={webMode}
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}
-                      onProjectAction={setProjectIntent}
+                      onProjectAction={openProjectWindow}
                     onSubmit={handleHomeComposerSubmit}
                     draft={composerDraft}
                     onDraftChange={setComposerDraft}
@@ -1677,12 +1678,13 @@ export function ProjectWelcomePage() {
         </Suspense>
       ) : null}
 
-      {projectIntent ? (
+      {projectRequest ? (
         <Suspense fallback={null}>
           <CommandPalette
             open
-            onOpenChange={(open) => { if (!open) setProjectIntent(null); }}
-            intent={projectIntent}
+            onOpenChange={(open) => { if (!open) setProjectRequest(null); }}
+            intent={projectRequest.intent}
+            repoUrl={projectRequest.repoUrl}
           />
         </Suspense>
       ) : null}

@@ -797,6 +797,38 @@ describe("Pi follows the chat's effort and names another provider's route", () =
     service.forceDisposeAll();
   });
 
+  // Since 1.11 Pi writes `@src/x.ts` to a new `@src` folder, so a mentioned
+  // file reaches it without the `@`, and a rewind still finds the message.
+  it("names a mentioned file by its real path to Pi, in a turn, a steer and a rewind", async () => {
+    for (const file of ["src/x.ts", "@types/g.d.ts", "types/g.d.ts"]) {
+      fs.mkdirSync(path.dirname(path.join(tmpRoot, file)), { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, file), "");
+    }
+    const text = "Fix @src/x.ts (see @src/x.ts), not @types/g.d.ts or @chat:abc-1.";
+    const plain = "Fix src/x.ts (see src/x.ts), not @types/g.d.ts or @chat:abc-1.";
+    let turnEnds = (): void => {};
+    const pooled = installFakePiWorker(() => new Promise<unknown>((resolve) => { turnEnds = () => resolve({}); }));
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await createPiSession(service);
+
+    void service.sendMessage({ sessionId, text });
+    await vi.waitFor(() => expect(pooled.sendPrompt).toHaveBeenCalledTimes(1));
+    const prompt: string = pooled.sendPrompt.mock.calls[0][0].prompt;
+    expect(prompt).toContain(plain);
+    await service.steer({ sessionId, text, dispatchMode: "inline" });
+    expect(pooled.steer.mock.calls[0][0]).toContain(plain);
+    turnEnds();
+    await vi.waitFor(() => expect(events.some(({ event }) => event.type === "done")).toBe(true));
+
+    const sent = events.find(({ event }) => event.type === "user_message")!.event as { messageId: string; text: string };
+    expect(sent.text).toContain(text);
+    pooled.rewindPoints = vi.fn(async () => [{ entryId: "entry-1", at: Date.now(), text: prompt }]);
+    await expect(service.rewindFiles({ sessionId, userMessageId: sent.messageId, dryRun: true }))
+      .resolves.toMatchObject({ canRewind: true, conversationRollback: true });
+    service.forceDisposeAll();
+  });
+
   // A message sent while the first message's Pi worker starts: that turn
   // shows as working but holds no runtime yet. The message once ran its own
   // start and was refused behind the first turn, its text gone. It waits for

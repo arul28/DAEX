@@ -27,6 +27,7 @@ import {
   captureFeatureUsedAnalytics,
   captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
+  captureCopilotSessionRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
   captureSecretRequestedAnalytics,
   captureAgentCardAnalytics,
@@ -319,6 +320,8 @@ describe("webhook, secret-card, provider CLI update, and custom notification ana
     ["custom notification sent", (analytics: FeatureAnalytics) => captureNotificationSentAnalytics({ analytics, surface: "api", outcome: "completed" }), "attention", "notification_sent", "completed"],
     ["custom notification over the hourly cap", (analytics: FeatureAnalytics) => captureNotificationSentAnalytics({ analytics, surface: "api", outcome: "skipped_budget" }), "attention", "notification_sent", "skipped_budget"],
     ["custom notification failed", (analytics: FeatureAnalytics) => captureNotificationSentAnalytics({ analytics, surface: "api", outcome: "failed" }), "attention", "notification_sent", "failed"],
+    ["MCP account created", (analytics: FeatureAnalytics) => captureFeatureUsedAnalytics({ analytics, surface: "desktop", feature: "mcp_servers", action: "account_created", outcome: "completed" }), "mcp_servers", "account_created", "completed"],
+    ["MCP access changed", (analytics: FeatureAnalytics) => captureFeatureUsedAnalytics({ analytics, surface: "desktop", feature: "mcp_servers", action: "run_on_changed", outcome: "completed" }), "mcp_servers", "run_on_changed", "completed"],
     ["MCP server signed in", (analytics: FeatureAnalytics) => captureMcpServerSignInAnalytics({ analytics, surface: "desktop", outcome: "completed" }), "mcp_servers", "sign_in", "completed"],
     ["MCP server sign-in cancelled", (analytics: FeatureAnalytics) => captureMcpServerSignInAnalytics({ analytics, surface: "desktop", outcome: "cancelled" }), "mcp_servers", "sign_in", "cancelled"],
     ["Passwords turned on", (analytics: FeatureAnalytics) => capturePasswordsAnalytics({ analytics, surface: "api", action: "passwords_switched", outcome: "enabled" }), "passwords", "passwords_switched", "enabled"],
@@ -336,6 +339,9 @@ describe("webhook, secret-card, provider CLI update, and custom notification ana
     ["T3 Code import completed", (analytics: FeatureAnalytics) => captureT3ImportAnalytics({ analytics, outcome: "completed", copied: 40 }), "projects", "t3_import", "completed", undefined, { count_bucket: "6_plus" }],
     ["T3 Code import failed", (analytics: FeatureAnalytics) => captureT3ImportAnalytics({ analytics, outcome: "failed", copied: 0 }), "projects", "t3_import", "failed", undefined, { count_bucket: "0" }],
     ["stalled Codex turn retried", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "retry_same_runtime", outcome: "completed", provider: "codex" }), "chat", "turn_retried", "completed", "codex"],
+    ["lost Copilot chat continued with a recap", (analytics: FeatureAnalytics) => captureCopilotSessionRecoveryAnalytics({ analytics, surface: "api", outcome: "continued" }), "chat", "copilot_session_recovery", "continued"],
+    ["lost Copilot chat started fresh", (analytics: FeatureAnalytics) => captureCopilotSessionRecoveryAnalytics({ analytics, surface: "api", outcome: "refreshed" }), "chat", "copilot_session_recovery", "refreshed"],
+    ["lost Copilot chat cancelled", (analytics: FeatureAnalytics) => captureCopilotSessionRecoveryAnalytics({ analytics, surface: "api", outcome: "cancelled" }), "chat", "copilot_session_recovery", "cancelled"],
   ] as const)("%s survives the allowlist with only closed values", (_label, capture, feature, action, outcome, provider?: string, extra?: Record<string, string>) => {
     const { analytics, captured } = recorder();
     capture(analytics);

@@ -136,6 +136,7 @@ export function LinearIssueBrowser({
   refreshKey = 0,
   onIssueAction,
   onOpenLinearSettings,
+  onLeave,
   onConnectionVisibilityChange,
   onQuickViewChange,
   onLoadingChange,
@@ -154,6 +155,8 @@ export function LinearIssueBrowser({
   refreshKey?: number;
   onIssueAction: (issue: BrowserIssue) => void | Promise<void>;
   onOpenLinearSettings?: () => void;
+  /** Closes the window around the browser, before a link opens another page. */
+  onLeave?: () => void;
   onConnectionVisibilityChange?: (visible: boolean) => void;
   onQuickViewChange?: (quickView: CtoLinearQuickView | null) => void;
   onLoadingChange?: (loading: boolean) => void;
@@ -740,6 +743,7 @@ export function LinearIssueBrowser({
           onEdit={details.canEditIssues ? (issue, edit) => void details.editIssue(issue, edit) : undefined}
           editPending={selectedIssue ? details.pendingEditIds.has(selectedIssue.id) : false}
           onOpenIssue={(ref) => void handleOpenRelatedIssue(ref)}
+          onLeave={onLeave}
           loadingIssueId={details.loadingRelationId}
         />
       )}

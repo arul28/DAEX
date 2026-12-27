@@ -10,6 +10,7 @@ import { generateSitePassword } from "../../../../desktop/src/main/services/shar
 import { openPasswordItem, parsePasswordEnvelope, sealPasswordItem, type PasswordEnvelope } from "./passwordCrypto";
 import { normalizeTotpInput, parseTotp, totpCode } from "./passwordTotp";
 import { matchLoginsForOrigin, normalizeLoginOrigin } from "./passwordMatching";
+import { projectSecretCreateRefusal } from "../../../../desktop/src/shared/types/projectSecrets";
 import { MAX_PASSWORD_CSV_BYTES, dedupeImportedLogins, parsePasswordCsv, type ImportedLogin, type PasswordCsvFormat } from "./passwordCsvImport";
 
 /**
@@ -322,6 +323,80 @@ describe("password service", () => {
     expect((await mac.secretsForProject("repo:acme/app")).size).toBe(0);
     await mac.setEnabled(true);
     expect((await mac.secretsForProject("repo:acme/app")).get("DEPLOY_TOKEN")?.value).toBe("local-value-456");
+  });
+
+  const SCOPES = ["repo:acme/new", "repo:acme/old"];
+  type Machine = Awaited<ReturnType<typeof machine>>;
+  const createToken = (on: Machine, value: string, options: { projectScope?: string; deviceOnly?: boolean } = {}) =>
+    on.createSecret({ name: "TOKEN", value, projectScope: SCOPES[0]!, readScopes: SCOPES, ...options })
+      .then(() => "saved", (error: Error) => projectSecretCreateRefusal(error.message, "TOKEN"));
+  const tokenValues = async (on: Machine) => {
+    await on.sync();
+    return (await on.allSecretEntries()).map((entry) => [entry.value, entry.deviceOnly]);
+  };
+
+  it("of two creates of one name under two addresses, both on the relay before either reads back, exactly one stays", async () => {
+    const { relay } = fakeRelay();
+    let waiting = 2;
+    let bothTaken = () => {};
+    const taken = new Promise<void>((resolve) => { bothTaken = resolve; });
+    const together: PasswordsRelay = {
+      ...relay,
+      async putPasswordItems(items, deviceId) {
+        const answer = await relay.putPasswordItems(items, deviceId);
+        if ((waiting -= 1) <= 0) bothTaken();
+        await taken;
+        return answer;
+      },
+    };
+    const mac = await machine(together, "mac");
+    const laptop = await machine(together, "laptop");
+    const results = await Promise.all([createToken(mac, "one"), createToken(laptop, "two", { projectScope: SCOPES[1] })]);
+    expect([...results].sort()).toEqual(["exists", "saved"]);
+    const winner = results[0] === "saved" ? "one" : "two";
+    for (const on of [mac, laptop, mac]) await on.sync();
+    for (const on of [mac, laptop]) expect(await tokenValues(on)).toEqual([[winner, false]]);
+  });
+
+  it("a this-computer-only create never hides an account secret saved after its first check", async () => {
+    const { relay } = fakeRelay();
+    const mac = await machine(relay, "mac");
+    let pulls = Number.NEGATIVE_INFINITY;
+    const laptop = await machine({
+      ...relay,
+      async getPasswordItems(options) {
+        if ((pulls += 1) === 2) expect(await createToken(mac, "theirs")).toBe("saved");
+        return await relay.getPasswordItems(options);
+      },
+    }, "laptop");
+    pulls = 0;
+    expect(await createToken(laptop, "typed", { deviceOnly: true })).toBe("exists");
+    expect(await tokenValues(laptop)).toEqual([["theirs", false]]);
+  });
+
+  it.each(["before the write lands", "after it lands"])("a create whose relay goes away %s is not saved, and never comes back over a later value", async (when) => {
+    const { relay } = fakeRelay();
+    let reachable = true;
+    let cutsOff = true;
+    const laptop = await machine({
+      ...relay,
+      getPasswordItems: async (options) => (reachable ? await relay.getPasswordItems(options) : null),
+      async putPasswordItems(items, deviceId) {
+        if (!cutsOff) return await relay.putPasswordItems(items, deviceId);
+        reachable = false;
+        return when === "after it lands" ? await relay.putPasswordItems(items, deviceId) : null;
+      },
+    }, "laptop");
+    expect(await createToken(laptop, "typed")).toBe("unconfirmed");
+    expect(await laptop.allSecretEntries()).toEqual([]);
+
+    reachable = true;
+    cutsOff = false;
+    const mac = await machine(relay, "mac");
+    await mac.saveSecret({ name: "TOKEN", value: "theirs", projectScope: SCOPES[0]! });
+    await mac.sync();
+    expect(await tokenValues(laptop)).toEqual([["theirs", false]]);
+    expect(await tokenValues(mac)).toEqual([["theirs", false]]);
   });
 });
 

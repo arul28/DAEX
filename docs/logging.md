@@ -230,6 +230,22 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   (`runtime_action.agent.<action>`), an IPC timeout that spanned a sleep, and
   repeated timeouts of one stall after the first.
 
+**Server log lines.** The account server (DAEX Cloud, billing, sign-in) sends
+each structured console line to Sentry Logs as its event name, for example
+`cloud.phone_release_failed.signing`. `safeWorkerLog`
+(`apps/worker-common/src/sentryLogs.ts`) keeps only counts, yes/no values and
+the closed-code fields it lists: never an account, computer or repository, an
+email, or error text. The full line stays in Cloudflare. One line per request
+(`request_completed`) goes to PostHog Logs instead. PostHog says which route
+failed and how often; Sentry says what the server was doing, next to the error,
+since both carry the same trace id.
+
+**When Sentry is full.** The Team plan takes 50,000 errors a month and then drops
+the rest, with no charge. Sentry emails the organization's owners at 80% and at
+100% (Settings › Subscription › Manage Spend Notifications). The account server
+also emails the owner, once a week while it lasts, when Sentry refuses one of its
+own errors for that reason (`cloud/sentryFull.ts`).
+
 **Release-health lines.** A few info lines (for example `app.started`) go to
 Sentry Logs so a release shows that it ran and updated cleanly.
 
@@ -490,6 +506,16 @@ SDK. One event per outcome per installation per UTC day, under the existing
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
 
+**Direct MCP settings.** After a successful desktop settings write,
+`ade_feature_used` records `mcp_servers` with `account_created` for a new
+connection or `run_on_changed` for an access change and outcome `completed`.
+Reservations, reads and previews generate neither action. One per action
+per hour gives at most 48 per day within the existing feature budget.
+A successful settings write on iPhone records `ade_mobile_feature_used` with
+`mcp_servers` and `completed` once per foreground, within the shared seven
+feature events a day. Neither path sends service, project, computer or
+account details, server configuration or credentials.
+
 **Device picks.** `ade_feature_used` with `feature: "connections"`, `action:
 "device_pick_ios"`, `"device_pick_android"`, `"device_pick_mac"`, or
 `"device_pick_changed"` (`devicePickRuntime.ts`, from the brain): outcomes
@@ -562,6 +588,18 @@ person's click, under the existing `ade_feature_used` daily budget.
 coarse provider family only, never the chat, the turn or the message; Resume
 reports as `turn_resumed` instead. The card shows at most once per silence, so
 the volume stays far under the `ade_feature_used` daily budget.
+
+**Copilot session recovery.** A person answering the card shown when Copilot
+lost a chat's conversation is `ade_feature_used` with `feature: "chat"`,
+`action: "copilot_session_recovery"` and `outcome` `continued` (a new
+conversation with the recap), `refreshed` (a new one without it) or
+`cancelled` (the Cancel option, or the card dismissed). The first two are
+captured once the new conversation is open, so a start that fails is not
+counted; a Stop, a chat that closes and an unattended run are not either.
+Captured in the chat service (`openCopilotRuntimeForTurn`, through
+`onCopilotSessionRecovery`), never the chat, the recap, its size or the
+message. One event per answered card (a local-only per-attempt dedupe key),
+under the existing `ade_feature_used` daily budget.
 
 **Compaction.** A chat's compaction ending is `ade_feature_used` with
 `feature: "chat"`, `action` `compaction` (or `compact_first`, the Compact

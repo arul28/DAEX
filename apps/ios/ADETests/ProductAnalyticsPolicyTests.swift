@@ -260,6 +260,13 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
       "error",
     ])
     XCTAssertTrue(forbiddenKeys.isDisjoint(with: event.properties.keys))
+
+    analytics.captureFeature(.mcpServers, outcome: .completed)
+    analytics.captureFeature(.mcpServers, outcome: .completed)
+    XCTAssertEqual(sink.events.count, 2)
+    let saved = try XCTUnwrap(sink.events.last)
+    XCTAssertEqual(saved.properties["feature"] as? String, "mcp_servers")
+    XCTAssertEqual(Set(saved.properties.keys), Set(event.properties.keys).subtracting(["source"]))
   }
 
   func testOutcomeEventsUseClosedCoarseEnumsOnly() {

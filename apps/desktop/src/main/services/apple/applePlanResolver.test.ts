@@ -25,7 +25,8 @@ import {
   type RawPeerMacFact,
 } from "./applePlanResolver";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
-import { buildCloudAccountStatus } from "../adeCloud/cloudAccountStatus";
+import { computeCloudPhoneEligibility } from "../adeCloud/cloudPhoneEligibility";
+import { buildCloudAccountStatus, type CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { applicationTargets, iosBuildSetting, iphoneApplicationTargets, parseXcodeProject, releaseConfiguration } from "./xcodeProjectFile";
 import { buildApplePlanRuntime, measureCloudIphoneMinutesTodayUtc } from "./applePlanRuntime";
 
@@ -212,9 +213,9 @@ describe("applePlanResolver topologies & safety contracts", () => {
     const release = resolveMobilePlan({ intent: "ship", facts, laneId: "mine" });
     expect(release.chosen?.optionId).toBe("stop");
     expect(release.options.filter((option) => !option.unavailable).map((option) => option.steps[0]?.argv)).toEqual([
+      ["daex", "apple", "release", "--upload", "--machine", "cloud", "--text"],
       ["daex", "apple", "release", "--upload", "--lane", "mine", "--team", "TEAM1", "--text"],
       ["daex", "apple", "release", "--upload", "--machine", "studio", "--team", "TEAM1", "--text"],
-      ["daex", "apple", "release", "--upload", "--machine", "cloud", "--text"],
       ["daex", "apple", "release", "--upload", "--lane", "mine", "--team", "TEAM2", "--text"],
       ["daex", "apple", "release", "--upload", "--machine", "studio", "--team", "TEAM2", "--text"],
     ]);
@@ -233,6 +234,29 @@ describe("applePlanResolver topologies & safety contracts", () => {
       // Nobody to ask: nothing publishes, and nothing is picked for them.
       expect(delivery.chosen?.optionId).toBe("stop");
     }
+  });
+
+  it("offers Free releases with server support and charges credits only for the active Cloud Mac", () => {
+    const facts = baseFacts();
+    facts.app.bundleIdentifier = "com.acme.app";
+    facts.cloudIphone.planRulesId = "free";
+    facts.cloudIphone.kindB = "plan-refused";
+    facts.host.readiness = "cloud-mac";
+    facts.fleet.peers = rankPeerMacs([{ machineKey: "studio", name: "Studio", online: true }], null);
+    const ship = () => resolveMobilePlan({ intent: "ship", facts });
+    expect(ship().options.some((o) => o.id === "release-cloud")).toBe(false);
+    const eligibility = computeCloudPhoneEligibility(
+      { access: "on", supported: true, freeSignedRelease: true, reason: null, minutes: null, phone: null, capabilities: [] },
+      { plan: { rulesId: "free" } } as CloudAccountStatus,
+    );
+    const release = () => resolveMobilePlan({ intent: "ship", facts, eligibility });
+    expect(release().options.map((o) => [o.id, o.cost.kind, o.cost.requiresSpendConsent])).toEqual([
+      ["release-cloud", "free", false],
+      ["release-peer-mac:studio", "free", false],
+      ["release-local-mac", "credits", true],
+    ]);
+    facts.asc.cloudAllowed = false;
+    expect(release().options.filter((o) => !o.unavailable).map((o) => o.id)).toEqual(["release-peer-mac:studio"]);
   });
 
   it("only routes XCTest to verified XcodeGen targets within the selected app", async () => {
@@ -1405,7 +1429,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--lane", "lane-wt", "--install", "--open-drawer", "--text"]);
 
       const laneShip = await laneResolver.plan({ intent: "ship", laneId: "lane-wt" });
-      expect(laneShip.options[0]?.steps[0]?.argv).toEqual([
+      expect(laneShip.options.find((option) => option.id === "release-local-mac")?.steps[0]?.argv).toEqual([
         "daex",
         "apple",
         "release",

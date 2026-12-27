@@ -60,6 +60,7 @@ import {
   AcpConnectionClosedError,
   AcpRequestTimeoutError,
   AcpRpcError,
+  acpAgentErrorText,
   type AcpConnection,
 } from "./acpConnection";
 import {
@@ -78,6 +79,7 @@ import {
   createAcpPermissionBridge,
   type AcpPendingPermission,
   type AcpPermissionBridge,
+  type AcpPermissionOutcome,
 } from "./acpPermissionBridge";
 import {
   createAcpSupervisionGuard,
@@ -101,6 +103,7 @@ import {
   type AcpPromptUsage,
   type AcpSessionConfigOption,
   type AcpStopReason,
+  type AcpToolCall,
 } from "./acpProtocolTypes";
 import { acpSessionIdHeldByAnother, holdAcpSessionId } from "./acpSessionIdHolders";
 import { acpSessionPool, type AcpPooledConnection, type AcpSessionPool } from "./acpSessionPool";
@@ -209,7 +212,8 @@ export type AcpTurnOutcome = {
   usage: AcpUsageSample | null;
   /**
    * Set when the agent answered the turn as finished but it failed upstream
-   * (`dialect.turnOutcome`). Never set on an interrupted turn.
+   * (`dialect.turnOutcome`), or it rejected the prompt because the turn failed
+   * (`dialect.promptErrorFailure`). Never set on an interrupted turn.
    */
   failure?: AcpTurnFailure | null;
   /** Events derived from the prompt result. Publish them after the stream. */
@@ -227,7 +231,7 @@ export type AcpSessionCallbacks = {
   /** Raise a permission card. Answer through `pending.select` or `.cancel`. */
   onPermissionRequested: (pending: AcpPendingPermission) => void;
   /** The permission request settled. Drop the card. */
-  onPermissionSettled: (requestId: string, outcome: "selected" | "cancelled" | "closed") => void;
+  onPermissionSettled: (requestId: string, outcome: AcpPermissionOutcome) => void;
   /**
    * The agent asked for a form or a link (`elicitation/create`). Resolve with
    * the person's answer. `signal` aborts when the agent process exits or the
@@ -757,19 +761,25 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   };
 
   /** This session's recent tool calls, so a session-less ask (`userQuestion`) finds its owner. */
-  const seenToolCallIds = new Set<string>();
-  const rememberToolCall = (toolCallId: string): void => {
-    seenToolCallIds.add(toolCallId);
-    if (seenToolCallIds.size > 256) seenToolCallIds.delete(seenToolCallIds.values().next().value as string);
+  const seenToolCalls = new Map<string, AcpToolCall | null>();
+  const rememberToolCall = (call: AcpToolCall): void => {
+    // The call itself only when its permission request needs it: its input can be large.
+    seenToolCalls.set(call.toolCallId, dialect.permissionCall?.reads(call) ? call : null);
+    if (seenToolCalls.size > 256) seenToolCalls.delete(seenToolCalls.keys().next().value as string);
   };
 
+  const ownPlanMode = dialect.ownPlanMode;
   const permissionBridge: AcpPermissionBridge = createAcpPermissionBridge({
+    ...(ownPlanMode ? { asksToLeavePlan: (toolCall) => ownPlanMode.readPlanExit(toolCall) !== null } : {}),
     callbacks: {
       onPermissionRequested: (pending) => {
         // Counted before the card is raised. Whether the user answers is the
         // user's business; what matters is that the agent asked at all.
         supervision.notePermissionRequest();
-        callbacks.onPermissionRequested(pending);
+        const { toolCall } = pending;
+        callbacks.onPermissionRequested(dialect.permissionCall
+          ? { ...pending, toolCall: dialect.permissionCall.complete(toolCall, seenToolCalls.get(toolCall.toolCallId) ?? null) }
+          : pending);
       },
       onPermissionSettled: callbacks.onPermissionSettled,
     },
@@ -783,7 +793,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       // onto the parent `session/update` stream while keeping approval cards on the
       // independent `session/request_permission` RPC. Drop them before translation
       // so child commands never bloat or fragment the parent's streaming reply.
+      // The one thing they say about a card: its subagent no longer waits on it.
       if (dialect.providerId === "antigravity" && isAntigravityChildToolCallUpdate(notification.update, sessionId || rejoiningSessionId)) {
+        const child = notification.update;
+        if ("toolCallId" in child) permissionBridge.stoppedWaiting(child.toolCallId, () => dialect.childQuestions?.readEnd(child) ?? null);
         return;
       }
       if (turnPhase === "prompting") notePromptTaken?.();
@@ -795,7 +808,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         : notification.update;
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         supervision.noteToolCall(update.kind);
-        if (update.sessionUpdate === "tool_call" && update.toolCallId) rememberToolCall(update.toolCallId);
+        if (update.sessionUpdate === "tool_call" && update.toolCallId) rememberToolCall(update);
       }
       const events = translator.translate(update);
       if (events.length) callbacks.onEvents(events);
@@ -869,7 +882,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
             if (typeof requestSessionId === "string") return requestSessionId === (sessionId || rejoiningSessionId);
             // No session named (a pooled process carries several): the
             // session whose tool call is asking is the one that answers.
-            return typeof toolCallId === "string" && seenToolCallIds.has(toolCallId);
+            return typeof toolCallId === "string" && seenToolCalls.has(toolCallId);
           },
         },
       ),
@@ -1204,6 +1217,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         // so its notice waits for the first turn to have a live event path.
         publishSupervision(supervision.drainQueued(turnId));
         let response: AcpPromptResponse | null = null;
+        /** The failed turn a rejected prompt describes (`dialect.promptErrorFailure`). */
+        let promptFailure: AcpTurnFailure | null = null;
         let interrupted = false;
         // A Stop while the dialect prepares its outcome check is kept, and
         // the prompt is then never sent.
@@ -1236,7 +1251,20 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
                 await sendSessionCancel().catch(() => undefined);
                 await midTurn.drainSteers();
               }
-              throw primaryError;
+              // The hook is asked for first: without one, nothing else is read.
+              if (
+                dialect.promptErrorFailure
+                && primaryError instanceof AcpRpcError
+                && !cancelRequested
+                && isInterrupted?.() !== true
+              ) {
+                promptFailure = dialect.promptErrorFailure({
+                  code: primaryError.code,
+                  message: acpAgentErrorText(primaryError),
+                  data: primaryError.data,
+                });
+              }
+              if (!promptFailure) throw primaryError;
             }
             turnPhase = "answered";
             // The verdict, taken once, the moment the agent answered. Client-side
@@ -1256,9 +1284,9 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           publishSupervision(supervision.endTurn(turnId));
         }
 
-        let failure = outcomeCheck && !interrupted
+        let failure = promptFailure ?? (outcomeCheck && !interrupted
           ? await outcomeCheck(response).catch(() => null)
-          : null;
+          : null);
         // One resume on the same native session. Antigravity reports a
         // transient edge 404 after the model answered; the agent's own
         // `continue` prompt gets the turn back without the user retyping.
@@ -1434,7 +1462,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         leased.release();
         return;
       }
-      // No `session/close` was advertised by this agent. A shared process must
+      // DAEX sends this agent no `session/close`. A shared process must
       // stay alive for its other sessions; only a private process is safe to
       // evict here, after the agent's own close when it has one.
       const isPrivateProcess = dialect.oneProcessPerSession || args.privateProcess === true;

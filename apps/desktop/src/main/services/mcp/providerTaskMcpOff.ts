@@ -35,6 +35,7 @@ import { ensurePrivateDirectory, writePrivateFile } from "../../../../../ade-cli
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { captureError } from "../../../shared/sentry/capture";
 import { parseJsonc } from "../../../shared/theme/jsonc";
+import { parseDevinConfig, withoutDevinComputerTool } from "../ai/devinAskFirstConfig";
 import {
   devinConfigDir,
   factoryConfigHome,
@@ -206,17 +207,20 @@ function providerFolder(provider: ProviderTaskMcpProvider, env: NodeJS.ProcessEn
       // Always: Devin imports other tools' servers unless `read_config_from` says not to.
       const devinDir = devinConfigDir({ env });
       const configText = readText(path.join(devinDir, "config.json"));
-      const userConfig = jsonObject(configText);
-      const userImports = userConfig?.read_config_from;
-      const config = withoutMcpServers(configText, {
+      const userConfig = configText == null ? {} : parseDevinConfig(configText);
+      if (!userConfig) return null;
+      const { mcpServers: _dropped, read_config_from: userImports, ...userSettings } = userConfig;
+      // No one can answer a background job, so it has no tool to control the computer with.
+      const config = `${JSON.stringify(withoutDevinComputerTool({
+        ...userSettings,
         read_config_from: { ...(userImports && typeof userImports === "object" ? userImports : {}), ...DEVIN_IMPORTS_OFF },
-      });
+      }), null, 2)}\n`;
       // Older Devins keep servers in `config.local.json` too, and newer ones
       // move them from there into the dedicated files at startup.
       const localPath = path.join(devinDir, "config.local.json");
       const localText = readText(localPath);
       const local = localText == null ? null : withoutMcpServers(localText);
-      if (config == null || (localText != null && local == null)) return null;
+      if (localText != null && local == null) return null;
       if (localText == null && fs.existsSync(localPath)) return null;
       return {
         envKey: process.platform === "win32" ? "APPDATA" : "XDG_CONFIG_HOME",

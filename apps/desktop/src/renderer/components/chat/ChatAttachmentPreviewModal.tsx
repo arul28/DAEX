@@ -1,5 +1,5 @@
 import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { CircleNotch, CopySimple, DownloadSimple, PencilSimple, X } from "@phosphor-icons/react";
+import { CircleNotch, Clipboard, CopySimple, DownloadSimple, PencilSimple, X } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { createMonacoModelRegistry } from "../files/monacoModelRegistry";
 import { EditorSaveProvider } from "../files/v2/EditorSaveProvider";
@@ -15,12 +15,14 @@ import {
 } from "./attachmentViewerTarget";
 import { Dialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
-import { saveMediaAs } from "../ui/MediaLightbox";
+import { dataUrlBytes, saveMediaAs } from "../ui/MediaLightbox";
 import { openCopyToResourceDialog } from "../files/v2/copyToResourceStore";
 import {
   basenameOfPath,
+  canCopyFile,
   downloadRawBytes,
   formatTransferSourceLabel,
+  runFileCopy,
   runWorkspaceDownload,
   showDownloadErrorToast,
   showDownloadSavedToast,
@@ -371,6 +373,35 @@ export function ChatAttachmentPreviewModal({
     }
   };
 
+  // The same file Download saves, in the same order of preference.
+  const handleCopyFile = () => {
+    const fileName = basenameOfPath(attachmentPath, title || "download");
+    void runFileCopy(async () => {
+      if (editedImageUrl) {
+        return { bytes: dataUrlBytes(editedImageUrl), fileName: annotatedFilename(fileName) };
+      }
+      if (isHeldAttachmentPath(attachmentPath)) {
+        const entry = await hydrateHeldAttachment(attachmentPath);
+        if (!entry) throw new Error("The staged file bytes are no longer available on this device.");
+        return { bytes: base64ToBytes(entry.data), fileName: entry.filename || fileName };
+      }
+      if (state.status === "ready" && files) {
+        return {
+          files,
+          workspaceId: state.target.workspaceId,
+          path: state.target.relativePath,
+          fileName,
+        };
+      }
+      // A just-staged image previews from a `blob:` URL, which the CSP keeps
+      // unreadable here: read the staged file on its own machine instead.
+      const dataUrl = fallbackImageDataUrl?.startsWith("data:")
+        ? fallbackImageDataUrl
+        : (await readAttachmentImageDataUrl(attachmentPath, pin, { reader: chatImageReader })).dataUrl;
+      return { bytes: dataUrlBytes(dataUrl), fileName };
+    });
+  };
+
   const handleCopyToResource = () => {
     if (state.status !== "ready" || !files) return;
     openCopyToResourceDialog({
@@ -443,6 +474,18 @@ export function ChatAttachmentPreviewModal({
               onClick={() => void handleDownload()}
             >
               {downloading ? <CircleNotch size={13} className="animate-spin" /> : <DownloadSimple size={13} weight="bold" />}
+            </button>
+          ) : null}
+          {canDownloadAttachment && !annotating && canCopyFile() ? (
+            <button
+              type="button"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-fg/10 bg-black/40 text-white/75 transition-colors hover:bg-black hover:text-white"
+              title="Copy file"
+              aria-label="Copy file"
+              data-testid="chat-attachment-copy-file"
+              onClick={handleCopyFile}
+            >
+              <Clipboard size={13} weight="bold" />
             </button>
           ) : null}
           {canCopyToResource && !annotating ? (

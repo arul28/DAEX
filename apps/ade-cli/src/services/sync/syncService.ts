@@ -1863,9 +1863,9 @@ export function createSyncService(args: SyncServiceArgs) {
         blockers.push({
           kind: "chat_runtime",
           id: session.id,
-          label: chat?.title || (isCto ? "CTO thread" : session.title),
+          label: chat?.title || (isCto ? "CTO chat" : session.title),
           detail: isCto
-            ? "A running CTO turn must stop before handoff. CTO history and idle threads still transfer."
+            ? "A running CTO turn must stop before handoff. CTO history and idle chats still transfer."
             : "Live chat sessions do not hot-transfer. Let the turn finish or interrupt it first.",
         });
         continue;
@@ -1883,7 +1883,7 @@ export function createSyncService(args: SyncServiceArgs) {
       ready: blockers.length === 0,
       blockers,
       survivableState: [
-        "CTO history and idle threads remain available on the new host.",
+        "CTO history and idle chats remain available on the new host.",
         "Idle and ended agent chats remain available and resumable on the new host.",
       ],
     };

@@ -2608,6 +2608,9 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
      * empty.
      */
     hasPreviewWatchers: (tabId: string): boolean => previewStreams.hasWatchers(tabId),
+    // A stopped tab has already cleared its recording while the encoder and
+    // writer drain. The window still owns the capture until this promise ends.
+    hasSavingRecording: (): boolean => stoppingRecordings.size > 0,
     /**
      * Teardown for everything this module owns, called when the window service
      * disposes. Two named methods rather than handing the service the whole

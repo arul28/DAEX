@@ -8,6 +8,7 @@ import { sceneThreePlugin } from "./vite.sceneThree";
 import { startupReport } from "./vite.startupReport";
 import { phosphorPrunePlugin } from "./vite.phosphorPrune";
 import { webclientBootChunks } from "./vite.webclientBootChunks";
+import { brandDocument } from "../account-directory/src/brandPage";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appBootChunks = webclientBootChunks();
@@ -33,6 +34,22 @@ function cloudflarePagesOutput(): Plugin {
         if (fs.existsSync(source)) fs.copyFileSync(source, path.join(outDir, name));
       }
     }
+  };
+}
+
+/** `linear-return.html` is the same card as DAEX's other sign-in pages, and works with no network. */
+function linearReturnPage(): Plugin {
+  return {
+    name: "ade-linear-return-page",
+    transformIndexHtml: {
+      order: "pre",
+      handler: (html, { filename }) => path.basename(filename) !== "linear-return.html" ? html : brandDocument({
+        title: "Linear sign-in",
+        heading: "Finishing your Linear sign-in…",
+        head: '<link rel="icon" href="data:,"><script type="module" src="/webclient/linearReturn/main.ts"></script>',
+        card: '<p class="sub" role="status"></p>',
+      }),
+    },
   };
 }
 
@@ -136,8 +153,9 @@ function webClientDevEntry(): Plugin {
         // The scene frame is a real page of its own (public/scene-frame.html).
         // So is the link page's status frame, which Pages serves at
         // `/link-status` from link-status.html.
-        if (pathname === "/link-status") {
-          req.url = "/link-status.html";
+        // And the page Linear's sign-in comes back to, at `/linear-return`.
+        if (pathname === "/link-status" || pathname === "/linear-return") {
+          req.url = `${pathname}.html`;
           next();
           return;
         }
@@ -147,6 +165,7 @@ function webClientDevEntry(): Plugin {
           && pathname !== "/webclient.html"
           && pathname !== "/scene-frame.html"
           && pathname !== "/link-status.html"
+          && pathname !== "/linear-return.html"
         ) {
           req.url = "/webclient.html";
         }
@@ -267,6 +286,7 @@ export default defineConfig(({ command }) => ({
   plugins: [
     ...adeReactPlugins(command),
     webClientDevEntry(),
+    linearReturnPage(),
     devTestSession(),
     cloudflarePagesOutput(),
     sceneThreePlugin(),
@@ -333,6 +353,8 @@ export default defineConfig(({ command }) => ({
         index: path.resolve(__dirname, "src/renderer/webclient.html"),
         // Framed by ade-app.dev/open; its own small entry (see webclient/linkStatus).
         "link-status": path.resolve(__dirname, "src/renderer/link-status.html"),
+        // Linear's sign-in for DAEX Web comes back here (see webclient/linearReturn).
+        "linear-return": path.resolve(__dirname, "src/renderer/linear-return.html"),
       },
       output: {
         // Coalesce micro-chunks by layer without pulling lazy workspace code

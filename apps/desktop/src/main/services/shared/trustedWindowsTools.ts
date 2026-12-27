@@ -1,7 +1,8 @@
-import { spawnSync as nodeSpawnSync } from "node:child_process";
+import { execFile, spawnSync as nodeSpawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 
 import { pathKey } from "./pathCompare";
 
@@ -149,6 +150,12 @@ function resolveCurrentWindowsUser(): string {
   return domain && !username.includes("\\") ? `${domain}\\${username}` : username;
 }
 
+function ownerOnlyAclArgs(targetPath: string, options: { currentUser?: string; inheritToChildren?: boolean }): string[] {
+  const currentUser = options.currentUser?.trim() || resolveCurrentWindowsUser();
+  const grant = options.inheritToChildren ? "(OI)(CI)F" : "F";
+  return [targetPath, "/inheritance:r", "/grant:r", `${currentUser}:${grant}`];
+}
+
 /**
  * Remove inherited access and grant the current Windows user full control.
  * Callers inject `aclRunner` in tests; production always resolves icacls from
@@ -163,10 +170,8 @@ export function applyWindowsOwnerOnlyAcl(
   targetPath: string,
   options: WindowsOwnerOnlyAclOptions & { inheritToChildren?: boolean } = {},
 ): void {
-  const currentUser = options.currentUser?.trim() || resolveCurrentWindowsUser();
   const command = resolveTrustedWindowsTool("icacls");
-  const grant = options.inheritToChildren ? "(OI)(CI)F" : "F";
-  const args = [targetPath, "/inheritance:r", "/grant:r", `${currentUser}:${grant}`];
+  const args = ownerOnlyAclArgs(targetPath, options);
   const result = options.aclRunner
     ? options.aclRunner(command, args)
     : (() => {
@@ -252,6 +257,29 @@ export function ensurePrivateDirectory(
   if (created === undefined && securedPrivatePaths.has(key)) return;
   applyWindowsOwnerOnlyAcl(directoryPath, { ...options, inheritToChildren: true });
   securedPrivatePaths.add(key);
+}
+
+/**
+ * Create a new, uniquely named directory only its owner can read, starting with
+ * `prefix` (a full path). For the desktop main process: `icacls` can take
+ * hundreds of milliseconds, and this never holds the thread for it.
+ */
+export async function createPrivateTempDirectory(prefix: string): Promise<string> {
+  // mkdtemp makes it 0700 on POSIX.
+  const directoryPath = await fs.promises.mkdtemp(prefix);
+  if (process.platform !== "win32") return directoryPath;
+  try {
+    const icacls = resolveTrustedWindowsTool("icacls");
+    // Entries copied from the parent are not always marked inherited, and
+    // `/inheritance:r` keeps the unmarked ones. A reset marks them all.
+    for (const args of [[directoryPath, "/reset"], ownerOnlyAclArgs(directoryPath, { inheritToChildren: true })]) {
+      await promisify(execFile)(icacls, args, { windowsHide: true });
+    }
+  } catch (cause) {
+    await fs.promises.rm(directoryPath, { recursive: true, force: true }).catch(() => undefined);
+    throw new Error("Unable to secure a private Windows folder with icacls.", { cause });
+  }
+  return directoryPath;
 }
 
 /**

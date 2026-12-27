@@ -22,9 +22,9 @@ import {
   collectNewestSessions,
   compact,
   createSessionReader,
+  isAdeChatOpeningPrompt,
   neutralRecord,
   safeLookupId,
-  startsWithAdeGuidance,
   type NeutralSessionRecord,
   type SessionHistoryFile,
 } from "./discoverAcpShared";
@@ -101,7 +101,7 @@ const readGrokSession = createSessionReader({
       updatedAt: asEpochMs(summary?.last_active_at) ?? asEpochMs(summary?.updated_at),
       messageCount: typeof counted === "number" && counted > 0 ? counted : null,
       launch: model ? { model, ...(reasoningEffort ? { reasoningEffort } : {}) } : null,
-      ownChat: startsWithAdeGuidance(openingPrompt),
+      ownChat: isAdeChatOpeningPrompt(openingPrompt),
     };
   },
 });

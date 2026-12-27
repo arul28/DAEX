@@ -24,9 +24,8 @@
 # limit at all. A failed request warns and stops; it never fails the job.
 #
 # It also writes `save=true|false` to $GITHUB_OUTPUT (when set): the caller
-# saves only on true. On main only the newest commit's run saves, so an older,
-# slower run can neither delete a newer lockfile's entry nor write its own old
-# one back next to it.
+# saves only on true. On main a stale key must never replace a newer lockfile's
+# entry. An earlier core install can save if its inputs still match main.
 set -uo pipefail
 
 decide_save() {
@@ -44,11 +43,24 @@ case "$keep" in
   *) echo "::warning::$keep does not start with $prefix; nothing deleted."; decide_save true; exit 0 ;;
 esac
 
-# Runs on main overlap (a push does not cancel the run before it), so an older
-# commit's slower run could delete the entry a newer lockfile just saved, or
-# save its old entry back after the newer run pruned it. Only the run of
-# main's newest commit prunes and saves. A pull request needs no check: its
-# newer push cancels the older run.
+# An unrelated merge during npm ci should not make every subsequent job
+# reinstall the same dependencies. Compare both trees without downloading
+# file contents. Any Git error leaves the newer run in charge.
+same_core_inputs() {
+  case "$prefix" in
+    nm-core-v4-Linux-|nm-core-v4-Windows-) ;;
+    *) return 1 ;;
+  esac
+  [[ "$tip" =~ ^[a-f0-9]{40}$ && -n "${GITHUB_SHA:-}" ]] || return 1
+  git fetch --quiet --no-tags --depth=1 --no-write-fetch-head --filter=blob:none origin "$tip" || return 1
+  git diff --quiet --no-renames "$GITHUB_SHA" "$tip" -- \
+    .github scripts/ci package.json package-lock.json .nvmrc \
+    ':(glob)**/.gitattributes' ':(glob)**/.npmrc' \
+    apps/{desktop,ade-cli}/{package.json,package-lock.json,scripts}
+}
+
+# An older run must never prune a newer key or save an obsolete entry.
+# Only the core node_modules cache can prove its inputs still match main.
 if [ "$GITHUB_REF" = "refs/heads/main" ]; then
   if ! tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"; then
     echo "::warning::Could not read main's newest commit; nothing deleted."
@@ -56,9 +68,12 @@ if [ "$GITHUB_REF" = "refs/heads/main" ]; then
     exit 0
   fi
   if [ "$tip" != "${GITHUB_SHA:-}" ]; then
-    echo "main has moved on to ${tip:0:9}; its run prunes and saves. Nothing deleted, nothing saved."
-    decide_save false
-    exit 0
+    if ! same_core_inputs; then
+      echo "main has moved on to ${tip:0:9}; its run prunes and saves. Nothing deleted, nothing saved."
+      decide_save false
+      exit 0
+    fi
+    echo "main advanced to ${tip:0:9} with the same core cache inputs."
   fi
 fi
 decide_save true

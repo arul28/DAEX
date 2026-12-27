@@ -1896,7 +1896,7 @@ function PendingSteerItem({
               content={{
                 label: interruptCopy.label,
                 description: capability.interruptContinues
-                  ? `Stop the current ${capability.agentLabel} turn and continue this thread with this message.`
+                  ? `Stop the current ${capability.agentLabel} turn and continue this chat with this message.`
                   : `Stop ${capability.agentLabel}'s current model step and redirect it to this message now.`,
               }}
             >
@@ -2673,6 +2673,10 @@ function AgentChatComposerImpl({
   allowAttachmentOnlySubmit = false,
   pinnedLinearIssue = null,
   pendingInput,
+  timedOutInput,
+  timedOutError,
+  onRetryTimedOut,
+  onDismissTimedOut,
   pendingInputQueue,
   onSelectPendingInput,
   pendingInputLoading = null,
@@ -3019,6 +3023,15 @@ function AgentChatComposerImpl({
    * its history ("partial").
    */
   pendingInputLoading?: "unread" | "partial" | null;
+  /**
+   * A card whose agent stopped waiting before anyone answered (`timedOutCard.ts`).
+   * It only says so: nothing waits on it, and the prompt box stays free. An open
+   * card is shown first.
+   */
+  timedOutInput?: PendingInputRequest | null;
+  timedOutError?: string | null;
+  onRetryTimedOut?: () => void;
+  onDismissTimedOut?: () => void;
   approvalResponding?: boolean;
   /**
    * Why the open card's last answer did not go through, when the card shows
@@ -3253,7 +3266,6 @@ function AgentChatComposerImpl({
     laneId: string | null;
     laneName: string | null;
     lanes: Array<{ id: string; name: string }>;
-    machineName: string | null;
   } | null;
   parallelChatMode?: boolean;
   /**
@@ -9272,9 +9284,12 @@ function AgentChatComposerImpl({
     // which is right for the machine the composer is already bound to. Only a
     // surface that knows a real account machine key (the phone) targets one.
     machineKey: null,
-    machineName: scheduledSendContext?.machineName ?? composerMachineBinding?.displayName ?? null,
+    // The computer's name: a binding's `displayName` is the project's.
+    machineName: composerMachineBinding?.kind === "remote"
+      ? adeCloudLane ? ADE_CLOUD_NAME : composerMachineLabel ?? composerMachineBinding.runtimeName
+      : null,
     runsHere: composerMachineBinding?.kind !== "remote",
-  }), [composerMachineBinding?.displayName, composerMachineBinding?.kind, scheduledSendContext, sessionId]);
+  }), [adeCloudLane, composerMachineBinding, composerMachineLabel, scheduledSendContext, sessionId]);
 
   const scheduleConfig = useMemo((): DraftScheduleConfig => ({
     // Not `sp`: that carries the composer's display default ("opencode") when
@@ -9506,7 +9521,9 @@ function AgentChatComposerImpl({
    */
   const askQuestionRequest = askQuestionActive && pendingInput ? pendingInput : null;
   // With its chat: two chats can have a card of one id (`openAnswersKey`), and one pane shows both in turn.
-  const pendingCardKey = pendingInput ? `${sessionId ?? ""}:${pendingInput.itemId ?? pendingInput.requestId}` : undefined;
+  // The open card, or the one just timed out: the same key, so it changes in place.
+  const shownCard = pendingInput ?? timedOutInput ?? null;
+  const pendingCardKey = shownCard ? `${sessionId ?? ""}:${shownCard.itemId ?? shownCard.requestId}` : undefined;
   const selectedIosContext = iosElementContextItems.find((item) => item.id === selectedIosContextId) ?? null;
   const selectedAppControlContext = appControlContextItems.find((item) => item.id === selectedAppControlContextId) ?? null;
   const selectedBuiltInBrowserContext = builtInBrowserContextItems.find((item) => item.id === selectedBuiltInBrowserContextId) ?? null;
@@ -9781,9 +9798,9 @@ function AgentChatComposerImpl({
   )?.issue ?? null;
   // The provider's ask on the agent card frame: the host's descriptor, or
   // the same one derived here for a host too old to send it.
-  const pendingAgentCard = !pendingInput || pendingInput.kind === "plan_approval"
+  const pendingAgentCard = !shownCard || shownCard.kind === "plan_approval"
     ? null
-    : agentCardForRequest(pendingInput, sessionProvider) ?? fallbackAgentCard(pendingInput);
+    : agentCardForRequest(shownCard, sessionProvider) ?? fallbackAgentCard(shownCard);
 
   // The composer renders on every keystroke (the draft is a prop). Everything
   // below reads no draft text, or only a fact about it, so each block keeps its
@@ -9806,6 +9823,10 @@ function AgentChatComposerImpl({
       title: `${name} saved to this project`,
       message: "The value stays hidden. A note naming it is in your draft.",
     });
+  });
+  const handleProjectSecretUseExisting = useLatestCallback((name: string) => {
+    const currentDraft = getComposerDraft();
+    onDraftChange(currentDraft.trim().length ? `${currentDraft.replace(/\s+$/, "")} ${name}` : name);
   });
   const commandMenuSlashCommands = useMemo(() => effectiveSlashCommands.map((c) => ({
     name: c.command.replace(/^\//, ""),
@@ -10436,6 +10457,7 @@ function AgentChatComposerImpl({
         open={addSecretOpen}
         onOpenChange={setAddSecretOpen}
         onSaved={handleProjectSecretSaved}
+        onUseExisting={handleProjectSecretUseExisting}
         pin={chatRuntimePin}
       />
 
@@ -10469,7 +10491,7 @@ function AgentChatComposerImpl({
         ) : null
       ) : null}
     </>
-  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
+  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, handleProjectSecretUseExisting, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
   // The recording's check mark is the only way to commit speech here.
   // Keep Stop available for a running agent, but never send a partial draft.
   const sendControls = useMemo(() => (turnActive ? (
@@ -10694,16 +10716,16 @@ function AgentChatComposerImpl({
           ? "border-0 bg-transparent shadow-none"
           : "mx-auto w-full max-w-[var(--chat-column,52rem)]",
       )}
-      pendingBanner={pendingInput && (!askQuestionRequest || (pendingInputQueue?.length ?? 0) > 1) ? (
+      pendingBanner={shownCard && (!askQuestionRequest || (pendingInputQueue?.length ?? 0) > 1) ? (
         <>
-        {pendingInputQueue && onSelectPendingInput ? (
+        {pendingInput && pendingInputQueue && onSelectPendingInput ? (
           <PendingInputStack
             entries={pendingInputQueue}
             activeItemId={pendingInput.itemId ?? pendingInput.requestId}
             onSelect={onSelectPendingInput}
           />
         ) : null}
-        {askQuestionRequest ? null : pendingInput.kind === "plan_approval" ? (
+        {askQuestionRequest ? null : pendingInput?.kind === "plan_approval" ? (
           <ChatProposedPlanCard
             key={pendingCardKey}
             source={pendingInput.source}
@@ -10735,14 +10757,16 @@ function AgentChatComposerImpl({
           // derived here (`agentCardForRequest`).
           <AgentCardComposer
             key={pendingCardKey}
-            request={pendingInput}
+            request={shownCard}
+            sessionId={sessionId}
+            timedOut={pendingInput ? null : { onRetry: () => onRetryTimedOut?.(), onDismiss: () => onDismissTimedOut?.() }}
             card={pendingAgentCard}
             chatProvider={sessionProvider}
             runtimePin={chatRuntimePin ?? null}
             responding={approvalResponding ?? false}
-            error={pendingInputError ?? null}
+            error={(pendingInput ? pendingInputError : timedOutError) ?? null}
             restoredNote={pendingInputRestoredDraft?.decision === "decline" ? pendingInputRestoredDraft.responseText ?? null : null}
-            onAnswer={(decision, answers, note) => onApproval(decision, note ?? null, answers, undefined, pendingInput.itemId ?? pendingInput.requestId)}
+            onAnswer={(decision, answers, note) => onApproval(decision, note ?? null, answers, undefined, shownCard.itemId ?? shownCard.requestId)}
           />
         ) : null}
         </>
@@ -11729,7 +11753,7 @@ function AgentChatComposerImpl({
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
               chatProvider={sessionProvider}
-              onAdd={(answers) => { void onApproval("accept", null, answers); }}
+              onAdd={(answers) => onApproval("accept", null, answers, undefined, askQuestionRequest.itemId)}
               onDecline={() => { void onApproval("decline"); }}
             />
           );

@@ -271,7 +271,7 @@ export async function saveLinearImages(args: {
     authorization = await args.getAuthorization();
   } catch (error) {
     args.logger?.warn("linear.image_credential_failed", { error: getErrorMessage(error) });
-    result.notes.push("Pictures not downloaded: Linear is not connected on this machine.");
+    result.notes.push("Pictures not downloaded: Linear is not connected.");
     return result;
   }
   // `<root>/.ade/cache/linear`: only a folder in the project's own cache is cleaned.

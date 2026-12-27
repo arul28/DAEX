@@ -25,6 +25,7 @@ import type { AdeCardPayload } from "../adeCard";
 import type { ChatErrorPresentation } from "../chatErrorPresentation";
 import type { ChatThreadComment, ChatThreadCommentSelection } from "../threadComments";
 import type { ClaudePromptCache } from "../claudePromptCache";
+import type { ClaudePluginLoadError } from "../claudeAgentSdkFields";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
 import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
@@ -863,7 +864,7 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_follow: "News from chats it follows",
   cto_reaction_action: "Acted on your reaction",
   cto_reaction_wake: "Noted your reaction",
-  continuity_recovery: `Rebuilt this chat's thread from ${BRAND.NAME} history`,
+  continuity_recovery: `Rebuilt this chat from ${BRAND.NAME} history`,
   plan_followup: "Sent your plan decision",
   background_work_ended: "A background job it was waiting on finished",
   background_work_lost: "Background work it was waiting on was lost",
@@ -1772,6 +1773,8 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
   botReply?: AgentChatBotReplyMetadata;
   /** Marks a synthetic unattended turn started by ADE's durable scheduler. */
   scheduledWake?: AgentChatScheduledWakeMetadata;
+  /** Set only by the host on the queued row of a scheduled wake, which has not started its turn yet (`scheduledWake` marks the turn). */
+  queuedWake?: true;
   /** Rides a `subagent` completion delivery so the renderer can render its
    * typed completion divider whether it steers an active turn or wakes an idle chat. */
   spawnCompletion?: AgentChatSpawnCompletion;
@@ -2151,6 +2154,11 @@ export type AgentChatEvent =
       parentItemId?: string;
       turnId?: string;
       status?: "running" | "completed" | "failed" | "interrupted";
+      /**
+       * `result` says how far a tool that still runs is ("Exported 120 of
+       * 400"); it is not the tool's result. Sent live only, never stored.
+       */
+      progress?: true;
       structured?: unknown;
       toolResultMeta?: unknown;
       /** Web results/pages this tool returned (provider web tools). Bounded by the adapter. */
@@ -2862,6 +2870,8 @@ export type AgentChatEvent =
         text: string;
         attachments?: AgentChatFileRef[];
         contextAttachments?: AgentChatContextAttachment[];
+        /** DAEX or another agent wrote it, not the person. */
+        automatic?: true;
       }>;
       turnId?: string;
     }
@@ -3216,6 +3226,8 @@ export type AgentChatEvent =
       claudeTag?: string | null;
       /** What Claude mods draw for this chat right now, whole. Never stored. */
       claudePluginUi?: ClaudePluginUiSnapshot;
+      /** The plugins Claude left out of this chat, whole; empty when all loaded. Never stored. */
+      claudePluginErrors?: ClaudePluginLoadError[];
       /**
        * The shell password prompts open on this chat right now (what asked,
        * never an answer), whole. Never stored or sent to sync clients.
@@ -3481,6 +3493,11 @@ export type AgentChatEventHistorySnapshot = {
    */
   unavailable?: boolean;
   /**
+   * The host's clock when it read this. A client whose clock differs counts a
+   * card's time limit against it (`hostClock.ts`). Older hosts omit it.
+   */
+  capturedAt?: string;
+  /**
    * Byte offset in the transcript file where the hydrated tail window began.
    * Pass it as `beforeOffset` to `getChatEventHistoryPage` to page older
    * history. Null/undefined when the session had no transcript file or the
@@ -3543,8 +3560,8 @@ export type AgentChatEventHistoryPage = {
   /**
    * The chat's `historyGeneration` when this page was read. A page whose
    * generation differs from the client's cached one belongs to a rewritten
-   * history. Omitted by hosts that predate it and for scopes that do not track
-   * one (personal and cross-project quick looks).
+   * history. Omitted by hosts that predate it, and by the quick look at another
+   * project's chat.
    */
   historyGeneration?: number;
   /**
@@ -3684,6 +3701,8 @@ export type SpawnLineageSessionFields = {
   subagentTakeoverPromptShownAt?: string | null;
   /** True only for an explicit takeover. Older peers lack this distinction. */
   reportingTakenOver?: boolean;
+  /** Restored from a copy that didn't say whether the person took it over; `reportingTakenOver` ends it. */
+  takeoverUnknown?: boolean;
   /**
    * False when the parent is gone, or is neither a chat nor a tracked agent
    * CLI (a CLI parent is woken at its prompt). Renderers hide
@@ -4081,6 +4100,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
+  /** Plugins the running Claude left out. Live only: each turn's `init` names them again. */
+  claudePluginErrors?: ClaudePluginLoadError[];
   runtimeMode?: AgentChatRuntimeMode;
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; live-only and cleared when idle. */
@@ -4357,6 +4378,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
+  /** Plugins the running Claude left out. Live only: each turn's `init` names them again. */
+  claudePluginErrors?: ClaudePluginLoadError[];
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; null when no turn is running. */
   currentTurnStartedAt?: string | null;
@@ -7204,6 +7227,13 @@ export const CTO_CONTEXT_REFRESHED_STATUS = "cto_context_refreshed";
  */
 export const CLAUDE_ROOT_FULL_ACCESS_NOTICE_STATUS = "claude_root_full_access";
 
+/**
+ * `system_notice.status` of the line that says a Muse chat's switch to Plan or
+ * Read-only waits for the next message. It stays out of the turn's work log,
+ * because the person can still stop the running turn.
+ */
+export const MUSE_ACCESS_NEXT_TURN_NOTICE_STATUS = "muse_access_next_turn";
+
 /** Whether Claude can run with Full access as root on a machine (`chat.getRootFullAccess`). */
 export type AgentChatRootFullAccessState = {
   /** ADE runs as root there, outside a sandbox, so Claude needs the opt-in. */
@@ -7761,9 +7791,14 @@ export type AgentChatArmUpdateResumeResult = {
   settled?: Array<{ sessionId: string; reason: AgentChatUpdateResumeSettledReason }>;
 };
 
+/** What tells one schedule from another that has the same id. */
+export type AgentChatScheduledWorkIdentity = Pick<AgentChatScheduledWorkItem, "kind" | "createdAt" | "cron" | "nextRunAt">;
+
 export type AgentChatCancelScheduledWorkArgs = {
   sessionId: string;
   scheduleId: string;
+  /** The schedule as the person saw it: the cancel is refused when the current one is another. Older hosts ignore it. */
+  ifUnchanged?: AgentChatScheduledWorkIdentity;
 };
 
 export type AgentChatResumeUsageLimitNowArgs = {
@@ -7918,6 +7953,11 @@ export type AgentChatMoveSteerArgs = {
   steerId: string;
   /** Destination position in the queue, 0 = delivered next. Clamped to the queue. */
   toIndex: number;
+  /**
+   * The queued message whose place it takes. It wins over `toIndex` when the
+   * queue has it: a client may not show, or know, every message in the queue.
+   */
+  inPlaceOfSteerId?: string;
 };
 
 export type AgentChatDispatchSteerArgs = {

@@ -73,6 +73,7 @@ describe("Clerk sign-up webhook", () => {
 
   it("writes nothing under the ID of an account that is deleted, also for a delivery that comes after the list of deletions forgot it", async () => {
     const data = sqliteD1();
+    const background: Promise<unknown>[] = [];
     const now = NOW_SECONDS * 1000;
     let clerk = 404;
     let key: string | undefined = "sk_test_clerk";
@@ -84,7 +85,7 @@ describe("Clerk sign-up webhook", () => {
     const send = async (type: "user.created" | "user.updated", id: string, at: number) => (await handleSignupAnalyticsRequest(delivery({
       type, timestamp: at, event_attributes: { http_request: { client_ip: "203.0.113.90" } },
       data: { ...userCreated.data, id, created_at: id === "user_undated" ? undefined : at, first_name: "Ada", unsafe_metadata: { daex_signup_code: "SHIPIOS", daex_signup_campaign: "launch" } },
-    }), { ...ENV, CLERK_SECRET_KEY: key, CLOUD_CHAT_MASTER_KEY: "key", DB: data.DB } as SignupAnalyticsEnv)).status;
+    }), { ...ENV, CLERK_SECRET_KEY: key, CLOUD_CHAT_MASTER_KEY: "key", DB: data.DB } as SignupAnalyticsEnv, (work) => background.push(work))).status;
     const tables = data.rows("select name from sqlite_master where type = 'table'").map((row) => String(row.name));
     const naming = (id: string) => tables.filter((table) => JSON.stringify(data.rows(`select * from "${table}"`)).includes(id));
     const late = now - 25 * 3_600_000;
@@ -108,6 +109,8 @@ describe("Clerk sign-up webhook", () => {
     // As late, but the account is there: written as ever.
     [clerk, key] = [200, "sk_test_clerk"];
     expect(await send("user.created", "user_here", late)).toBe(200);
+    // The live account's promo capture must finish before the next test replaces fetch.
+    await Promise.all(background);
     expect(naming("user_here")).toEqual(expect.arrayContaining(["lane_share_clerk_cache", "welcome_emails", "cloud_promo_redemptions"]));
   });
 

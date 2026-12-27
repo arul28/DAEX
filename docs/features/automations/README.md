@@ -128,7 +128,7 @@ account sync runs `migrateAutomationRulesToAccount` and
 - **Stale writers.** Only `saveAutomationRule` / `deleteAutomationRule` edit or delete an account rule; a generic `projectConfigService.save` may only add one, and a tombstoned rule does not come back.
 - **Signed out**, the state file's copy keeps rules showing and running; edits wait in `local.yaml` and move on sign-in under the same account only.
 - **Newer DAEX.** A rule this build cannot read back exactly is shown paused with `needsNewerAde`, never run, and refuses edits.
-- **Machine-local gaps** (a lane, suite, folder, webhook URL or secret only another computer has) are listed in `homeGaps`. Secrets never move.
+- **Machine-local gaps** (a lane, suite, folder, webhook URL or `secretRef` secret only another computer has) are listed in `homeGaps`. A webhook's signing secret is a project secret, so it follows the account; a `secretRef` secret stays in the `local.secret.yaml` of its computer. The lines name no computer: the banner title does, because a rule can be read from any computer.
 
 ### Availability
 
@@ -217,7 +217,7 @@ editor.
 `lane.merged` fires when a PR transitions to merged, carrying lane and PR
 context, deduped across restarts by a kv marker. `delete-lane` resolves only an
 explicit target, a lane made by this run, or the trigger lane, and fails rather
-than guessing. With `afterMinutes > 0` it writes an
+than guessing. It fails and keeps a lane with an open Lead. With `afterMinutes > 0` it writes an
 `automation_scheduled_cleanups` row; the sweeper (startup, then every 60 s)
 appends the result to the originating run. A lane already gone is a no-op
 success.

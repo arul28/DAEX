@@ -65,6 +65,8 @@ export type ChatProofReader = {
   get(artifactId: string): Promise<ComputerUseArtifactView | null>;
   /** Its file. `stop` is asked between slices; true ends the read with null. */
   read(artifact: ComputerUseArtifactView, stop: () => boolean): Promise<Blob | null>;
+  /** Its file, one slice at a time as the reader asks, for a copy that must not hold it whole. */
+  stream(artifact: ComputerUseArtifactView): ReadableStream<Uint8Array>;
 };
 
 /**

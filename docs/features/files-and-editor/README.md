@@ -274,14 +274,30 @@ show the open-externally card. What a preview cannot draw is counted.
 Every file in Files (including PDFs, Office documents, media, binaries, and code), the chat attachment preview modal, changed-file rows, sent file chips, and inline chat file links can be downloaded to the current device or copied directly to another connected computer/lane:
 
 - **Desktop:** `main/services/files/localFileSaveIpc.ts` opens the native Save As dialog (defaulting to `Downloads`) and streams `files.readFileRange` chunks directly into an atomic staged temp file beside the target (`beginLocalSave` / `writeLocalSaveChunk` / `finishLocalSave` / `abortLocalSave`), then offers a sender-scoped `revealLocalPath` action in the completion toast. Folders stream into a `.zip` archive via `fflate.Zip`.
+- **Copy file** puts a file on the desktop clipboard from Files, chat, stored proof or a PR's head commit. Local and remote workspace files stream into a private temporary folder on this computer. Cancel stops staging, and the clipboard changes only after the whole file arrives. DAEX removes copies older than a day on startup and at the next copy, keeping the current session's latest copy. PR files use the connected GitHub account and its content limit. For Git LFS, download the original from GitHub.
 - **Web:** Streams chunks into a `Blob` and triggers a browser download (both single files and `.zip` folders).
-- **Copy to another computer or lane:** `v2/CopyToResourceDialog.tsx` and `v2/fileTransfer.ts` stream binary chunks (`readFileRange` -> `writeText` with `encoding: "base64"` and byte `offset`) between any two connected workspaces, preserving the source relative path by default with conflict resolution (**Replace** / **Keep both** / **Cancel**).
+- **Copy to another computer or lane:** `v2/CopyToResourceDialog.tsx` and `v2/fileTransfer.ts` stream binary chunks (`readFileRange` -> `writeText` with `encoding: "base64"` and byte `offset`) between any two connected workspaces, preserving the source relative path by default with conflict resolution (**Replace** / **Keep both** / **Cancel**; for a folder, **Merge and replace files** / **Keep both** / **Cancel**).
 - **Sleeping DAEX Cloud lanes:** `shared/adeCloud/accountReader.ts` serves `file.readFileRange` from GitHub so files on resting cloud lanes can stream and download without waking the computer.
 - **iOS:** `FilesDetailScreen` streams any file (including PDFs and binaries) through `SyncService.readFileRange` to a temporary file and opens the native iOS Share / Save to Files sheet.
 
 Folder copies and ZIP downloads skip Git metadata. A backslash in a POSIX
 filename can become a directory separator at the destination. If a folder
 contains such an entry, the transfer stops before writing any entries.
+
+A folder copy never deletes what is already at the destination. Merging
+replaces files that have the same path and leaves all others; **Keep both**
+copies into a new numbered folder. Files are copied one at a time, each put in
+place whole, and a copy that stops is not rolled back:
+
+- **Cancel** waits for the write in flight, then shows how many files were
+  copied and their names. If that write was the last one, the copy is reported
+  as complete.
+- **A failure** shows the same list as *confirmed* files. The file in flight may
+  also have arrived if only its reply was lost.
+- **Try again** starts from the conflict check and asks before it replaces
+  anything, including files the stopped copy left there. It does not resume.
+- **Closing the dialog** (× or Esc) cancels too, and a toast gives the count and
+  the first file names. A click outside the dialog does not close it mid-copy.
 
 ## Trust boundary
 

@@ -27,7 +27,7 @@ import { SessionTranscriptPane } from "../terminals/importSessions/ImportSession
 import { sessionDateGroup } from "../terminals/importSessions/sessionPresentation";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
 import { MetaLine } from "./MetaLine";
-import { NoProjectCopyNotice } from "./ProjectCopyScope";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
 import { SettingsColumn } from "./primitives";
 import { useDeletedChatTranscript } from "./useDeletedChatTranscript";
 import "../terminals/importSessions/importSessions.css";
@@ -747,7 +747,7 @@ export function RecentlyDeletedSection() {
           ))}
 
           {noCopy ? (
-            <NoProjectCopyNotice />
+            <NoProjectCopyNotice what="Deleted lanes and chats" />
           ) : !anyDone ? (
             <p className="ade-modern-muted">Looking for deleted lanes and chats…</p>
           ) : counts.all === 0 && allDone ? (

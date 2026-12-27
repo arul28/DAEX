@@ -1,5 +1,5 @@
 import type { CloudflareOptions } from "@sentry/cloudflare";
-import { admitEvent, scrubBreadcrumb, scrubEvent, scrubSpan, workerSentryEnabled } from "./sentryScrub";
+import { admitEvent, scrubBreadcrumb, scrubEvent, scrubSpan, titleMessageEvent, workerSentryEnabled } from "./sentryScrub";
 
 // Sentry for every Worker. The DSN is public (wrangler.jsonc vars). SENTRY_RELEASE
 // is injected by the deploy workflow. Nothing a Worker sends may carry request or
@@ -52,7 +52,7 @@ export function workerSentryOptions(env: SentryEnv, { worker, ...tracing }: Work
     // query that follows a path.
     beforeSend: (event) => {
       if (event.request) delete event.request.query_string;
-      return admitEvent(event) ? scrubEvent(event) : null;
+      return admitEvent(event) ? titleMessageEvent(scrubEvent(event)) : null;
     },
     beforeSendSpan: (span) => scrubSpan(span),
     beforeBreadcrumb: (breadcrumb) => scrubBreadcrumb(breadcrumb),

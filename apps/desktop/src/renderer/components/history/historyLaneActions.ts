@@ -5,6 +5,10 @@ import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import { BRAND } from "../../../shared/brand";
 import { borrowedRunnersWarningForLanes, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 import { borrowedLead } from "../cloudLane/borrowedLead";
+import { cloudLaneComputerOfLane } from "../cloudLane/cloudLaneActions";
+import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
+import { adeCloudLaneComputersNow } from "../../state/adeCloudLaneIndex";
+import { laneTabPath } from "../../lib/laneNavigation";
 
 export type HistoryLaneActionId =
   | "fetch"
@@ -22,6 +26,7 @@ export type HistoryLaneActionId =
   | "copy_pr_link"
   | "rename_lane"
   | "archive_lane"
+  | "delete_cloud_lane"
   | "delete_lane_worktree"
   | "delete_lane_branch"
   | "merge_upstream"
@@ -76,7 +81,7 @@ const laneActionGroups: Array<{
   {
     id: "lane",
     label: "Lane",
-    actionIds: ["rename_lane", "archive_lane", "delete_lane_worktree", "delete_lane_branch"],
+    actionIds: ["rename_lane", "archive_lane", "delete_cloud_lane", "delete_lane_worktree", "delete_lane_branch"],
   },
   {
     id: "integrate",
@@ -113,6 +118,8 @@ export function buildHistoryLaneActions(args: {
   conflictState?: GitConflictState | null;
   /** False when the project has no GitHub remote (hides dead-end GitHub links). */
   hasGithubOrigin?: boolean;
+  /** The lane has its own DAEX Cloud computer: one delete removes both. */
+  onCloudLaneComputer?: boolean;
 }): HistoryLaneAction[] {
   const disabled = !args.hasLane;
   const disabledReason = disabled ? "Select a lane first" : undefined;
@@ -259,18 +266,29 @@ export function buildHistoryLaneActions(args: {
       description: "Hide this lane without deleting its worktree",
       destructive: true,
     }),
-    laneAction({
-      id: "delete_lane_worktree",
-      label: "Delete lane worktree",
-      description: `Remove the ${BRAND.NAME} lane and worktree, keep the local branch`,
-      destructive: true,
-    }),
-    laneAction({
-      id: "delete_lane_branch",
-      label: "Delete lane + branch",
-      description: `Remove the ${BRAND.NAME} lane, worktree, and local branch`,
-      destructive: true,
-    }),
+    ...(args.onCloudLaneComputer
+      ? [
+          laneAction({
+            id: "delete_cloud_lane",
+            label: "Delete lane",
+            description: `Remove the lane and its ${BRAND.CLOUD_NAME} computer`,
+            destructive: true,
+          }),
+        ]
+      : [
+          laneAction({
+            id: "delete_lane_worktree",
+            label: "Delete lane worktree",
+            description: `Remove the ${BRAND.NAME} lane and worktree, keep the local branch`,
+            destructive: true,
+          }),
+          laneAction({
+            id: "delete_lane_branch",
+            label: "Delete lane + branch",
+            description: `Remove the ${BRAND.NAME} lane, worktree, and local branch`,
+            destructive: true,
+          }),
+        ]),
     laneAction({
       id: "merge_upstream",
       label: "Merge base",
@@ -375,13 +393,15 @@ export async function runHistoryLaneAction(args: {
   laneId: string;
   /** The lane's machine: every git call of the action goes there. */
   pin: OpenProjectBinding;
+  /** That machine in a lane link, when it is not the tab's own. */
+  machineId?: string | null;
   laneName?: string | null;
   onNotice?: (message: string) => void;
   onError?: (message: string) => void;
   onComplete?: () => void;
   navigate?: (path: string) => void;
 }): Promise<void> {
-  const { actionId, laneId, pin, laneName, onNotice, onError, onComplete, navigate } =
+  const { actionId, laneId, pin, machineId = null, laneName, onNotice, onError, onComplete, navigate } =
     args;
   const target = laneName ? ` for ${laneName}` : "";
   const laneLabel = laneName?.trim() || laneId;
@@ -525,6 +545,16 @@ export async function runHistoryLaneAction(args: {
         onComplete?.();
         return;
       }
+      case "delete_cloud_lane": {
+        const computer = cloudLaneComputerOfLane(pin, laneId, adeCloudLaneComputersNow());
+        if (!computer) {
+          onError?.(`${BRAND.NAME} couldn't find this lane's ${BRAND.CLOUD_NAME} computer. Try again in a moment.`);
+          return;
+        }
+        // It asks, checks for work that isn't on GitHub, and says how it went.
+        await deleteCloudLaneWithCheck({ instanceId: computer.instanceId, laneName: laneLabel, askFirst: true, onDeleted: onComplete });
+        return;
+      }
       case "delete_lane_worktree": {
         const currentName = laneName?.trim() || "this lane";
         if (!(await readBorrowersOnce(pin))) return;
@@ -656,7 +686,7 @@ export async function runHistoryLaneAction(args: {
         onComplete?.();
         return;
       case "open_lane_git":
-        navigate?.(`/lanes?laneId=${encodeURIComponent(laneId)}`);
+        navigate?.(laneTabPath(laneId, machineId));
         return;
     }
   } catch (err) {

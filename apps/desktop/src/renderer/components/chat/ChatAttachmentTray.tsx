@@ -1,9 +1,9 @@
 import { Suspense, forwardRef, useEffect, useRef, useState, type MouseEvent } from "react";
-import { ArrowClockwise, Check, CircleNotch, Copy, DownloadSimple, GithubLogo, Globe, Image, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowClockwise, Check, CircleNotch, Clipboard, Copy, DownloadSimple, GithubLogo, Globe, Image, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
 import type { AgentChatContextAttachment, AgentChatFileRef, ChatSurfaceMode } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { chatContextAttachmentKey } from "../../../shared/chatContextAttachments";
-import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { peekAttachmentImageDataUrl, readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { attachmentMachine } from "./draftAttachmentSources";
 import { useChatImageReader } from "./agentChatApi";
 import { attachmentMedia } from "../../../shared/attachmentMedia";
@@ -23,7 +23,9 @@ import { resolveChatTransferTarget, useChatWorkspacePaths } from "./chatWorkspac
 import { hydrateHeldAttachment, isHeldAttachmentPath } from "./heldChatAttachments";
 import { base64ToBytes } from "../../lib/base64";
 import {
+  canCopyFile,
   downloadRawBytes,
+  runFileCopy,
   runWorkspaceDownload,
   showDownloadErrorToast,
   showDownloadSavedToast,
@@ -333,7 +335,15 @@ function ImageAttachmentPreview({
   onRemove?: (path: string) => void;
   onFocusPrompt?: () => void;
 } & LinkedHoverProps) {
-  const [dataUrl, setDataUrl] = useState<string | null>(initialPreviewUrl ?? null);
+  // A personal chat's attachments live in its own store, which only its own
+  // API can read; a project runtime would refuse the path.
+  const personalReader = useChatImageReader();
+  const personalReaderRef = useRef(personalReader);
+  personalReaderRef.current = personalReader;
+  const [dataUrl, setDataUrl] = useState<string | null>(() => (
+    initialPreviewUrl
+    ?? peekAttachmentImageDataUrl(attachment.path, machinePin, { reader: personalReader })
+  ));
   const [previewFailed, setPreviewFailed] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const name = attachmentName(attachment.path);
@@ -349,21 +359,18 @@ function ImageAttachmentPreview({
   // pin for the same machine does not read the image again.
   const machinePinRef = useRef(machinePin);
   machinePinRef.current = machinePin;
-  // A personal chat's attachments live in its own store, which only its own
-  // API can read; a project runtime would refuse the path.
-  const personalReader = useChatImageReader();
-  const personalReaderRef = useRef(personalReader);
-  personalReaderRef.current = personalReader;
   useEffect(() => {
     let cancelled = false;
-    setDataUrl(initialPreviewUrl ?? null);
+    const reader = personalReaderRef.current;
+    const cached = initialPreviewUrl
+      ?? peekAttachmentImageDataUrl(attachment.path, machinePinRef.current, { reader });
+    setDataUrl(cached);
     setPreviewFailed(false);
-    if (initialPreviewUrl) {
+    if (cached) {
       return () => {
         cancelled = true;
       };
     }
-    const reader = personalReaderRef.current;
     readAttachmentImageDataUrl(attachment.path, machinePinRef.current, { reader })
       .then((result) => {
         if (!cancelled) setDataUrl(result.dataUrl);
@@ -628,15 +635,27 @@ function FileAttachmentChip({
   const chatWorkspacePaths = useChatWorkspacePaths();
   const laneId = chatScope.laneId;
   const [downloading, setDownloading] = useState(false);
+  const readHeldFile = async () => {
+    const entry = await hydrateHeldAttachment(attachment.path);
+    if (!entry) {
+      throw new Error("The staged file bytes are no longer available on this device.");
+    }
+    return entry;
+  };
+  const resolveTransferTarget = () => resolveChatTransferTarget({
+    target: attachment.path,
+    resolveWorkspacePath: chatWorkspacePaths?.resolveWorkspacePath,
+    laneId,
+    pin: machinePin,
+    fallbackPin: chatScope.binding,
+    allowLocalExternalFallback: (machinePin ?? chatScope.binding)?.kind === "local",
+  });
   const handleQuickDownload = async () => {
     if (downloading) return;
     setDownloading(true);
     try {
       if (isHeldAttachmentPath(attachment.path)) {
-        const entry = await hydrateHeldAttachment(attachment.path);
-        if (!entry) {
-          throw new Error("The staged file bytes are no longer available on this device.");
-        }
+        const entry = await readHeldFile();
         const result = await downloadRawBytes({
           bytes: base64ToBytes(entry.data),
           fileName: entry.filename || name,
@@ -645,14 +664,7 @@ function FileAttachmentChip({
         if (!result.canceled) showDownloadSavedToast(result);
         return;
       }
-      const target = await resolveChatTransferTarget({
-        target: attachment.path,
-        resolveWorkspacePath: chatWorkspacePaths?.resolveWorkspacePath,
-        laneId,
-        pin: machinePin,
-        fallbackPin: chatScope.binding,
-        allowLocalExternalFallback: (machinePin ?? chatScope.binding)?.kind === "local",
-      });
+      const target = await resolveTransferTarget();
       if (!target) return;
       await runWorkspaceDownload({
         files: target.files,
@@ -666,6 +678,23 @@ function FileAttachmentChip({
     } finally {
       setDownloading(false);
     }
+  };
+  const handleCopyFile = () => {
+    void runFileCopy(async () => {
+      if (isHeldAttachmentPath(attachment.path)) {
+        const entry = await readHeldFile();
+        return { bytes: base64ToBytes(entry.data), fileName: entry.filename || name };
+      }
+      const target = await resolveTransferTarget();
+      if (!target) return null;
+      return {
+        files: target.files,
+        workspaceId: target.resolved.workspaceId,
+        path: target.resolved.path,
+        isDirectory: target.resolved.pathType === "directory",
+        fileName: name,
+      };
+    });
   };
   const mimeType = attachment.type === "image-url" ? undefined : attachment.mimeType;
   if (!onRemove && isInlineAudioAttachment(attachment.path, mimeType)) {
@@ -739,22 +768,38 @@ function FileAttachmentChip({
           <X size={10} weight="bold" />
         </button>
       ) : (
-        <button
-          type="button"
-          disabled={downloading}
-          className={cn(
-            "shrink-0 rounded-full p-0.5 text-current/55 transition-opacity hover:bg-fg/[0.08] hover:text-current disabled:opacity-45",
-            downloading ? "opacity-100" : "opacity-0 focus-visible:opacity-100 group-hover:opacity-100",
-          )}
-          title={`Download ${name}`}
-          aria-label={`Download ${name}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            void handleQuickDownload();
-          }}
-        >
-          {downloading ? <CircleNotch size={11} className="animate-spin" /> : <DownloadSimple size={11} weight="bold" />}
-        </button>
+        <span className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            disabled={downloading}
+            className={cn(
+              "shrink-0 rounded-full p-0.5 text-current/55 transition-opacity hover:bg-fg/[0.08] hover:text-current disabled:opacity-45",
+              downloading ? "opacity-100" : "opacity-0 focus-visible:opacity-100 group-hover:opacity-100",
+            )}
+            title={`Download ${name}`}
+            aria-label={`Download ${name}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              void handleQuickDownload();
+            }}
+          >
+            {downloading ? <CircleNotch size={11} className="animate-spin" /> : <DownloadSimple size={11} weight="bold" />}
+          </button>
+          {canCopyFile() ? (
+            <button
+              type="button"
+              className="shrink-0 rounded-full p-0.5 text-current/55 opacity-0 transition-opacity hover:bg-fg/[0.08] hover:text-current focus-visible:opacity-100 group-hover:opacity-100"
+              title={`Copy file ${name}`}
+              aria-label={`Copy file ${name}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                handleCopyFile();
+              }}
+            >
+              <Clipboard size={11} weight="bold" />
+            </button>
+          ) : null}
+        </span>
       )}
     </span>
     {preview.element}

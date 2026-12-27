@@ -20,6 +20,7 @@ import {
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { resolveCodexExecutable } from "../ai/codexExecutable";
+import { codexPersonReviewerArgs } from "../ai/codexPersonReviewer";
 import { resolveCliSpawnInvocation, terminateProcessTree } from "../shared/processExecution";
 import {
   BACKGROUND_UTILITY_CLAUDE_CLI_MODEL,
@@ -177,7 +178,7 @@ export function createWindowAutoStartScheduler({
       // MCP off: a one-word ping must not boot the user's configured servers.
       // `--json` prints the JSONL events whose `turn.completed` carries usage.
       args: (model, env, cwd) => ["exec", "-m", model, "-c", `model_reasoning_effort=${BACKGROUND_UTILITY_CODEX_REASONING_EFFORT}`,
-        ...codexStandardSpeedFlags(), ...codexDisableConfiguredMcpArgs(env, cwd),
+        ...codexStandardSpeedFlags(), ...codexDisableConfiguredMcpArgs(env, cwd), ...codexPersonReviewerArgs(env),
         "--ephemeral", "--skip-git-repo-check", "--json", "Reply with OK."],
     },
   };

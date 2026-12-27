@@ -24,6 +24,7 @@ export type DraftScheduleTargets = {
   laneId: string | null;
   laneName: string | null;
   machineKey: string | null;
+  /** The computer that sends it, when it is not this one. */
   machineName: string | null;
   /**
    * Whether the send runs on this computer. The form reads its time in this
@@ -151,11 +152,9 @@ export function DraftSchedulePopover({
     >
       <div className="font-sans text-[11px] font-semibold text-fg/82">Scheduled send</div>
       <div className="mt-0.5 font-sans text-[9.5px] text-muted-fg/42">
-        {targets.runsHere === false && targets.machineName
-          ? `Time is this computer's; ${targets.machineName} sends it`
-          : targets.machineName
-            ? `Sent by ${targets.machineName} at that machine's local time`
-            : "Sent at the target machine's local time"}
+        {targets.runsHere === false
+          ? `Time is this computer's; ${targets.machineName ?? "another computer"} sends it`
+          : "Sent at this computer's local time"}
       </div>
 
       <div className="mt-2.5 space-y-2.5">

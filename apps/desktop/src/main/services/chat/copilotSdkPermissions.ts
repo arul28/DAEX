@@ -175,6 +175,25 @@ function copilotShellFolder(request: Record<string, unknown>, chatFolder: string
   return { cwd: text(request.resolvedWorkingDirectory) ?? chatFolder, root: chatFolder };
 }
 
+/**
+ * A shell request's command as the approval card reads it (`agentCard.ts`):
+ * the full command, Copilot's own `commandSummary` of a long one (SDK 2.0.16),
+ * and else the `intention` the agent wrote for it. The summary is for the
+ * person only: Copilot says it may be incomplete and is no safety verdict, so
+ * nothing here decides on it.
+ */
+export function copilotCommandCardMetadata(request: Record<string, unknown>): Record<string, unknown> {
+  // The command exactly as it runs: `text` would trim it.
+  const command = request.fullCommandText;
+  if (request.kind !== "shell" || typeof command !== "string" || !command.trim()) return {};
+  const commandSummary = text(request.commandSummary);
+  const intention = text(request.intention);
+  return {
+    input: { command, ...(intention ? { description: intention } : {}) },
+    ...(commandSummary ? { commandSummary } : {}),
+  };
+}
+
 function isAbsoluteAnyPlatform(candidate: string): boolean {
   return candidate.startsWith("/") || candidate.startsWith("\\\\") || /^[A-Za-z]:[\\/]/.test(candidate);
 }

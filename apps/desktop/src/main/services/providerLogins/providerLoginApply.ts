@@ -47,7 +47,7 @@ import type { ProviderLoginProvider } from "../../../shared/types/providerLogins
 import { writeFileAtomic } from "../state/durableFile";
 import { captureError } from "../../../shared/sentry/capture";
 import { isRecord } from "../shared/utils";
-import { readOpenCodeCarryMark, readOpenCodeCredentialValue, type OpenCodeCarryCredential } from "../opencode/openCodeCredentials";
+import { isDetachedOpenCodeCredential, readOpenCodeCarryMark, readOpenCodeCredentialValue, type OpenCodeCarryCredential } from "../opencode/openCodeCredentials";
 import {
   OPENCODE_DB_REL,
   accessOnlyFile,
@@ -258,12 +258,12 @@ export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
   if (entry.openCode) {
     const current = readOpenCodeCredentialValue(entry.openCode.dbPath, entry.openCode.id);
     if (current === "unreadable") return "unreadable";
-    if (current && shortHash(JSON.stringify(current)) !== entry.openCode.valueHash) return "changed";
+    if (current && !openCodeRowIsDaexs(current, entry.openCode)) return "changed";
     // A sign-in made here after apply is another row, and OpenCode uses it: the copy is no longer the one in use.
     const inUse = readOpenCodeCarryMark(entry.openCode.dbPath);
     if (inUse === "unreadable") return "unreadable";
     if (inUse && inUse.id !== entry.openCode.id) return "changed";
-    if (!current || !inUse) missing = true;
+    if (!current || isDetachedOpenCodeCredential(current) || !inUse) missing = true;
   }
   return missing ? "missing" : "present";
 }
@@ -451,6 +451,11 @@ function openCodeLoginHashes(row: OpenCodeCarryCredential, ctx: CarryContext): s
 
 type OpenCodeAppliedRow = { dbPath: string; id: string; valueHash: string };
 
+/** Still what apply wrote, or a removal of DAEX's own that stopped halfway. Anything else is the person's. */
+function openCodeRowIsDaexs(value: Record<string, unknown>, row: OpenCodeAppliedRow): boolean {
+  return isDetachedOpenCodeCredential(value) || shortHash(JSON.stringify(value)) === row.valueHash;
+}
+
 /**
  * Take ADE's own earlier OpenCode rows out: a row that is gone or that
  * someone changed is left alone. Answers the rows a failure kept, to try again.
@@ -459,7 +464,7 @@ async function removeOpenCodeRows(rows: readonly OpenCodeAppliedRow[]): Promise<
   const left: OpenCodeAppliedRow[] = [];
   for (const row of rows) {
     const current = readOpenCodeCredentialValue(row.dbPath, row.id);
-    if (current === null || (current !== "unreadable" && shortHash(JSON.stringify(current)) !== row.valueHash)) continue;
+    if (current === null || (current !== "unreadable" && !openCodeRowIsDaexs(current, row))) continue;
     try {
       if (current === "unreadable") throw Object.assign(new Error("OpenCode's store is busy."), { code: "EBUSY" });
       if (!openCodeWriter) throw Object.assign(new Error("OpenCode is not available here."), { code: "ENOWRITER" });
@@ -1005,7 +1010,7 @@ export async function removeApplied(entry: AppliedEntry): Promise<{ kept: number
   if (entry.openCode) {
     const current = readOpenCodeCredentialValue(entry.openCode.dbPath, entry.openCode.id);
     if (current === "unreadable") throw Object.assign(new Error("OpenCode's store is busy."), { code: "EBUSY" });
-    if (current && shortHash(JSON.stringify(current)) !== entry.openCode.valueHash) {
+    if (current && !openCodeRowIsDaexs(current, entry.openCode)) {
       // Changed since apply wrote it (the person renewed or replaced it there): it stays.
       kept += 1;
     } else if (current) {

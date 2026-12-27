@@ -164,6 +164,43 @@ describe("the saved copy of a cloud chat", () => {
     uploader.dispose();
   });
 
+  it("starts over after the transcript was rewritten in place, also when the new file is longer than what was sent", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-uploader-"));
+    dirs.push(root);
+    const transcripts = path.join(root, "transcripts");
+    fs.mkdirSync(transcripts);
+    const sessionId = "chat-1";
+    const file = path.join(transcripts, `${sessionId}.jsonl`);
+    const line = (text: string) => `${JSON.stringify({ sessionId, timestamp: "2026-12-26T00:00:00.000Z", event: { type: "text", text } })}\n`;
+    fs.writeFileSync(file, line("progress".repeat(40)));
+    let copy = "";
+    let generation = 1;
+    const uploader = createCloudChatUploader({
+      env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
+      adeDir: path.join(root, ".ade"),
+      chatTranscriptsDir: transcripts,
+      directoryBaseUrl: () => "https://account.test",
+      getAccessToken: async () => "token",
+      getMachineKey: () => "machine1",
+      historyGeneration: () => generation,
+      readChatRow: async () => ({ title: "Chat", laneId: "lane1", laneName: "lane", status: "idle" } as CloudSavedChatRowInput),
+      flushTranscript: async () => {},
+      redactSecrets: (text) => text,
+      fetch: (async (_url: string, init?: RequestInit) => {
+        copy = init?.method === "DELETE" ? "" : copy + (JSON.parse(String(init?.body)) as { text: string }).text;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+    uploader.noteTurnEnded(sessionId, "completed");
+    await uploader.uploadPending(5_000);
+
+    const rewritten = line("one") + line("two".repeat(60)) + line("three".repeat(60));
+    fs.writeFileSync(file, rewritten);
+    generation = 2;
+    await uploader.uploadPending(5_000);
+    expect(copy).toBe(rewritten);
+  });
+
   it("sends a line written after the turn ended (a diff summary, a notice) before the computer rests, and counts it until it is sent", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-uploader-"));
     dirs.push(root);

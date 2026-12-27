@@ -217,7 +217,7 @@ export function buildClaudeSessionQuotaCard(args: {
         icon: "info",
         text: args.isScout
           ? "Usually a payment past due or no API credits left. Waiting does not lift it."
-          : "Usually a payment past due or no API credits left. Waiting does not lift it. Fork keeps this thread's history.",
+          : "Usually a payment past due or no API credits left. Waiting does not lift it. Fork keeps this chat's history.",
       }],
       ...(args.isScout
         ? {}
@@ -255,7 +255,7 @@ export function buildClaudeSessionQuotaCard(args: {
     title,
     subtitle: args.isScout
       ? "Send again after reset, or switch this scout's brain in Settings."
-      : "Send again after reset, or fork this thread.",
+      : "Send again after reset, or fork this chat.",
     ...(percent != null
       ? { metrics: [{ label: "used", value: `${percent}%`, tone: "warning" as const }] }
       : {}),
@@ -264,7 +264,7 @@ export function buildClaudeSessionQuotaCard(args: {
       icon: "info",
       text: args.isScout
         ? "Same Claude login after reset, or pick another brain in this scout's settings."
-        : "Same Claude login after reset. Fork keeps this thread's history.",
+        : "Same Claude login after reset. Fork keeps this chat's history.",
     }],
     ...(args.isScout
       ? {}
@@ -280,8 +280,8 @@ export function buildClaudeSessionQuotaCard(args: {
           ? `${limitLabel} · resets ${resetLabel}. Send again after reset, or switch this scout's brain in Settings.`
           : `${limitLabel}. Send again after reset, or switch this scout's brain in Settings.`)
       : (resetLabel
-          ? `${limitLabel} · resets ${resetLabel}. Send again after reset, or fork this thread.`
-          : `${limitLabel}. Send again after reset, or fork this thread.`),
+          ? `${limitLabel} · resets ${resetLabel}. Send again after reset, or fork this chat.`
+          : `${limitLabel}. Send again after reset, or fork this chat.`),
     ...(args.turnId ? { turnId: args.turnId } : {}),
   };
 }
@@ -300,15 +300,15 @@ export function sanitizeClaudeSessionQuotaCardForScout<T extends AdeCardPayload>
   const filteredActions = actions.filter((action) => action.id !== CLAUDE_SESSION_QUOTA_CARD_ACTION);
   const nextSubtitle = typeof card.subtitle === "string"
     ? card.subtitle
-        .replace(/or fork this thread\.?$/i, "or switch this scout's brain in Settings.")
+        .replace(/or fork this (?:chat|thread)\.?$/i, "or switch this scout's brain in Settings.")
         .replace(/or move this chat to another account\.?$/i, "or switch this scout's brain in Settings.")
     : card.subtitle;
   const nextRows = Array.isArray(card.rows)
     ? card.rows.map((row) => ({
         ...row,
         text: row.text
-          .replace("Same Claude login after reset. Fork keeps this thread's history.", "Same Claude login after reset, or pick another brain in this scout's settings.")
-          .replace(/\s*Fork keeps this thread's history\.?$/, ""),
+          .replace(/Same Claude login after reset\. Fork keeps this (?:chat|thread)'s history\./, "Same Claude login after reset, or pick another brain in this scout's settings.")
+          .replace(/\s*Fork keeps this (?:chat|thread)'s history\.?$/, ""),
       }))
     : card.rows;
   return {

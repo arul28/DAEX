@@ -18,6 +18,7 @@ import {
   evaluateRemoteCommandPolicy,
   SyncRemoteCommandResultTooLargeError,
 } from "./syncRemoteCommandService";
+import { createBrainRoutedCommandHandler } from "./brainRoutedCommands";
 import { isLaneShareGuestCommand, LANE_SHARE_GUEST_COMMANDS } from "./laneShareGuestPolicy";
 import {
   ATTACHMENT_UPLOAD_PATH,
@@ -64,6 +65,7 @@ function createService(options?: {
   laneEnvironmentService?: Record<string, unknown>;
   portAllocationService?: Record<string, unknown>;
   getLinearIssueTracker?: () => Record<string, unknown> | null;
+  getJiraService?: () => Record<string, unknown> | null;
   usageTrackingService?: Record<string, unknown>;
   productAnalyticsService?: Record<string, unknown>;
   accountSettingsStore?: Record<string, unknown>;
@@ -135,6 +137,7 @@ function createService(options?: {
     ...(options?.laneEnvironmentService ? { laneEnvironmentService: options.laneEnvironmentService } : {}),
     ...(options?.portAllocationService ? { portAllocationService: options.portAllocationService } : {}),
     ...(options?.getLinearIssueTracker ? { getLinearIssueTracker: options.getLinearIssueTracker } : {}),
+    ...(options?.getJiraService ? { getJiraService: options.getJiraService } : {}),
     ...(options?.usageTrackingService ? { usageTrackingService: options.usageTrackingService } : {}),
     ...(options?.productAnalyticsService ? { productAnalyticsService: options.productAnalyticsService } : {}),
     ...(options?.accountSettingsStore ? { accountSettingsStore: options.accountSettingsStore } : {}),
@@ -493,17 +496,13 @@ describe("createSyncRemoteCommandService", () => {
       linearOAuthService: { startExternalSession, completeExternalSession },
       getLinearIssueTracker: () => ({ getConnectionStatus }),
     });
-    // The interactive OAuth pair stays open to paired viewers; the two direct
-    // credential-store writers are host-local only (C12-sec).
+    // The interactive OAuth pair stays open to paired viewers. Who may save a
+    // key or disconnect is in the test below.
     const viewerMutationActions = [
       "cto.startLinearMobileOAuth",
+      "cto.startLinearWebOAuth",
       "cto.completeLinearMobileOAuth",
     ] as const;
-    const credentialWriteActions = [
-      "cto.setLinearToken",
-      "cto.clearLinearToken",
-    ] as const;
-
     for (const action of viewerMutationActions) {
       expect(service.getDescriptor(action)).toEqual({
         action,
@@ -511,14 +510,6 @@ describe("createSyncRemoteCommandService", () => {
         policy: { viewerAllowed: true },
       });
     }
-    for (const action of credentialWriteActions) {
-      expect(service.getDescriptor(action)).toEqual({
-        action,
-        scope: "project",
-        policy: { viewerAllowed: false },
-      });
-    }
-
     await expect(service.execute(makePayload("cto.startLinearMobileOAuth"))).resolves.toEqual({
       sessionId: "linear-oauth-mobile-1",
       authorizeUrl: "https://linear.app/oauth/authorize?state=state-1",
@@ -527,6 +518,16 @@ describe("createSyncRemoteCommandService", () => {
     expect(startExternalSession).toHaveBeenCalledWith({
       redirectUri: "https://ade-github-webhook-relay.arulsharma1028.workers.dev/linear/oauth/callback",
     });
+
+    // DAEX Web says which address it runs on; only its own addresses get a state that returns there.
+    await service.execute(makePayload("cto.startLinearWebOAuth", { returnOrigin: "https://app.daex.dev" }));
+    expect(startExternalSession).toHaveBeenLastCalledWith({
+      redirectUri: "https://ade-github-webhook-relay.arulsharma1028.workers.dev/linear/oauth/callback",
+      stateMark: "web-daex",
+    });
+    await expect(service.execute(makePayload("cto.startLinearWebOAuth", { returnOrigin: "https://app.daex.dev.example" })))
+      .rejects.toThrow("can't come back");
+    expect(startExternalSession).toHaveBeenCalledTimes(2);
 
     await expect(service.execute(makePayload("cto.completeLinearMobileOAuth", {
       sessionId: "linear-oauth-mobile-1",
@@ -570,6 +571,96 @@ describe("createSyncRemoteCommandService", () => {
       message: "Linear token not configured.",
     });
     expect(linearCredentialService.clearToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets only the person's own phone or browser change a connection or a Jira issue, and keeps no copy of a key", async () => {
+    const connect = vi.fn(async (_key: { apiToken: string }) => ({ connected: true }));
+    const addComment = vi.fn(async () => ({ id: "comment-1" }));
+    const setToken = vi.fn();
+    const { service, logger } = createService({
+      getJiraService: () => ({ connect, addComment }),
+      linearCredentialService: { setToken, getStatus: () => ({ tokenStored: true, authMode: "manual", tokenExpiresAt: null, oauthConfigured: true }) },
+    });
+    const personOnly = [
+      "cto.setLinearToken", "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+      "jira.addComment", "jira.updateIssue", "jira.transitionIssue", "jira.createIssue",
+    ];
+    for (const action of personOnly) {
+      expect(service.getDescriptor(action)).toEqual({
+        action,
+        scope: "project",
+        policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
+      });
+    }
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-connection-writes-"));
+    const ledgerPath = path.join(dir, "ledger.json");
+    const sent: string[] = [];
+    // The brain with no project host open. The project host asks the same gate (`evaluateRemoteCommandPolicy`).
+    const ingress = createBrainRoutedCommandHandler({
+      router: {
+        resolveProjectId: () => "project-1",
+        listDescriptors: async () => [],
+        getDescriptor: async (_projectId, action) => service.getDescriptor(action),
+        execute: (payload) => service.execute(payload),
+      },
+      send: (_ws, type, payload) => sent.push(`${type} ${JSON.stringify(payload)}`) > 0,
+      onRosterDirty: () => {},
+      ledgerPath,
+      logger,
+    });
+    const run = async (device: string, record: object | null, commandId: string, action: string) => {
+      sent.length = 0;
+      const peer = { ws: {} as never, metadata: { deviceId: device } as never, pairingRecord: record as never };
+      const args = {
+        "jira.connect": { siteUrl: "https://a.atlassian.net", email: "a@example.test", apiToken: "secret-key" },
+        "cto.setLinearToken": { token: "secret-key" },
+        "jira.addComment": { key: "A-1", body: "Hello" },
+      }[action] ?? {};
+      await ingress.handle(peer, commandId, { commandId, projectId: "project-1", action, args }, null, () => true);
+      return sent.at(-1);
+    };
+    try {
+      for (const action of personOnly) {
+        // Another desktop, a VPS, a peer with the computer's own token, and a guest of a shared lane.
+        for (const [index, record] of [{ peerDeviceType: "desktop" }, { peerDeviceType: "vps" }, null].entries()) {
+          expect(await run(`other-${index}`, record, `${action}-${index}`, action)).toContain("forbidden_command");
+        }
+        expect(evaluateRemoteCommandPolicy({
+          action,
+          descriptor: service.getDescriptor(action),
+          peer: { pairingRecord: { peerDeviceType: "browser" } as never, laneShareGuest: {} },
+          requestedProjectId: "project-1",
+          hostProjectId: "project-1",
+        })?.code).toBe("forbidden_command");
+      }
+      for (const write of [connect, addComment, setToken]) expect(write).not.toHaveBeenCalled();
+
+      const answers = [];
+      for (const [device, record] of [["phone", { peerPlatform: "iOS", peerDeviceType: "phone" }], ["browser", { peerDeviceType: "browser" }]] as const) {
+        // The second one is the same command after a lost answer: it runs once.
+        answers.push(await run(device, record, "connect-1", "jira.connect"), await run(device, record, "connect-1", "jira.connect"));
+      }
+      expect(answers.every((answer) => answer?.includes('"connected":true'))).toBe(true);
+      expect(connect).toHaveBeenCalledTimes(2);
+      for (const action of ["cto.setLinearToken", "jira.addComment"]) {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const answer = await run("browser", { peerDeviceType: "browser" }, `${action}-1`, action);
+          expect(answer).toContain('"ok":true');
+          answers.push(answer);
+        }
+      }
+      expect(setToken.mock.calls).toEqual([["secret-key"]]);
+      expect(addComment).toHaveBeenCalledTimes(1);
+      connect.mockRejectedValueOnce(new Error("Jira refused this key."));
+      const refused = await run("browser", { peerDeviceType: "browser" }, "connect-2", "jira.connect");
+      expect(refused).toContain("Jira refused this key.");
+      expect([...answers, refused].join()).not.toContain("secret-key");
+      expect(fs.existsSync(ledgerPath)).toBe(false);
+      expect(JSON.stringify([logger.debug, logger.info, logger.warn, logger.error].map((log) => log.mock.calls))).not.toContain("secret-key");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("keeps the existing Linear connection when a mobile OAuth reconnect fails", async () => {

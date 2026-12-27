@@ -4,8 +4,10 @@ DAEX runs Google's Antigravity CLI, `agy`, two ways: chats run `agy acp` on the
 shared ACP host ([acp-providers-spec.md](acp-providers-spec.md)); terminals run
 the `agy` TUI. ACP lives in the CLI since 1.5.0 (the old standalone
 `agy_acp_server` is gone), so DAEX pins the CLI (tool `antigravity`, currently
-1.5.32, checked signed in on Windows on 2026-12-16: edit and command approvals,
-a subagent, a steer, usage, limits and the terminal's trust dialog). On
+1.6.4, checked signed in on Linux x64 on 2026-12-26: `initialize`,
+`session/new`, the model list and one command approval; no terminal turn).
+1.5.32 was checked signed in on Windows on 2026-12-16: edit and command approvals,
+a subagent, a steer, usage, limits and the terminal's trust dialog. On
 Windows, 1.5.30 reported matching token counts in the turn
 update and the prompt result during a personal-account chat. Earlier checks
 covered 1.5.6 and 1.5.19
@@ -29,7 +31,7 @@ groups on 2026-12-11. Re-verify when the pin moves.
 | `…/acpDialects/antigravitySwarmBoard.ts` | The chat's `/swarm` (board, roster, plan) for the team board (`chat.getTeamBoard`). |
 | `apps/desktop/src/main/services/chat/teamBoard/` | The team board's shared tail reader and the Claude agent team reader. |
 | `apps/desktop/src/renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board on desktop, web and iPhone. |
-| `apps/desktop/src/main/services/chat/acpHost/fixtures/antigravity.initialize.json` | Captured `initialize` (1.5.32). |
+| `apps/desktop/src/main/services/chat/acpHost/fixtures/antigravity.initialize.json` | Captured `initialize` (1.6.4). |
 | `…/acpHost/acpProbeSession.ts` | The one saved session that model list reads and sign-in checks reuse. |
 | `apps/desktop/src/main/services/chat/acpHost/acpScratchDirs.ts` | Per-launch temp dirs. |
 | `apps/desktop/src/main/services/externalSessions/discoverAntigravity.ts`, `externalSessions/events/antigravity.ts` | Import of past agy conversations. |
@@ -108,9 +110,9 @@ groups on 2026-12-11. Re-verify when the pin moves.
   downloads. Status and Download/Retry use `ai.pinnedToolStatus` /
   `ai.pinnedToolDownload`.
 - Every spawn gets `AGY_CLI_DISABLE_AUTO_UPDATE=true` (`pinnedToolSpawnEnv.ts`).
-  Only the exact value `true` stops the updater; `1` is ignored (1.5.6 and
-  1.5.19). Only the TUI runs it (`agy acp` never does). Left running, it
-  replaces the running binary in its own folder, which is DAEX's tools cache,
+  `true` stops the updater; before 1.6.2 any other value (`1`) is ignored, so
+  DAEX keeps `true` for the previous pin. Only the TUI runs it (`agy acp` never
+  does). Left running, it replaces the running binary in its own folder, which is DAEX's tools cache,
   and keeps the old one as `antigravity.exe.<n>.old` (seen live: a 1.5.6 copy
   became 1.5.19).
 - Chat command: `acp --disable-telemetry`. `TMPDIR`/`TEMP`/`TMP` point at a
@@ -402,6 +404,14 @@ own log. What comes over ACP (verified 1.5.19, Windows):
 - Refusing a subagent's call, with "deny" or a `cancelled` answer, makes agy
   cancel that whole subagent at once (`CancelCascadeInvocation`, 1.5.20). It
   never reports back.
+- The main agent's permission question waits without a limit. A subagent's runs
+  out after 60 seconds (1.6.4): agy sends no cancel, only a `tool_call_update`
+  for that id that goes to `failed`, with "timed out waiting for user response".
+  The subagent goes on, and a later answer is ignored without an error.
+  `antigravityChildQuestions` reads that frame, and the card says "Timed out"
+  ([agent cards](agent-cards.md#a-question-its-agent-stops-waiting-on)).
+- A subagent's card carries its name while the turn is still open: DAEX reads
+  the launch from the parent's log (`backgroundWork.subagentName`).
 - Work after a turn (a daemon command, `IsDaemon`, that wakes agy when it
   finishes) comes over ACP as it happens (1.5.10): the tool's update and agy's
   reply, outside any turn.
@@ -594,7 +604,10 @@ The `antigravity` profile runs the TUI from the same pin. DAEX adds
 `--add-dir <lane skill shim>` for its bundled skills (`pty/cliNativeSkills.ts`)
 and `AGY_CLI_OSC7501=on`, so agy reports its turn state over OSC 7501 without
 the support probe DAEX's PTY cannot answer (`antigravityOscTurnSignal`; the
-person's own value wins). Permission →
+person's own value wins). `AGY_CLI_OSC7501_MESSAGES=brief` keeps those reports
+short: since 1.6.1 each one also carries the conversation title. `--no-server`
+keeps the terminal in its own process whatever agy's `Shared Server` setting
+(1.6.0) says. Permission →
 `--mode plan|accept-edits|auto` or `--dangerously-skip-permissions`. Ask
 (Default) has no `--mode` value (`--mode default` is ignored with a warning),
 and since 1.5.7 a TUI with no saved mode starts in Auto, so DAEX passes
@@ -644,7 +657,9 @@ rail), on the machine the page shows. Actions `ai.antigravitySignInStatus`,
 `…Start`, `…Complete`, `…Cancel` are remote-reachable; preload takes `pin` via
 `callPinnedOrBoundRuntimeActionOr`; the panel passes
 `useSettingsMachineScope().pin`. Every method ends by opening the probe session,
-which proves the login; a flow times out after 5 min.
+which proves the login; a flow times out after 5 min. The panel lists the
+methods as rows (`providers/SignInMethodRows.tsx`), Google account first; a
+method this screen or machine cannot finish stays, dimmed, with the reason.
 
 | Method | What DAEX does |
 |---|---|

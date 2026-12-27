@@ -611,6 +611,8 @@ struct CloudPhoneAccount: Decodable, Equatable {
     }
     let instanceId: String
     let name: String?
+    /// A computer a chat borrowed, as a sentence names it. An older server leaves it out.
+    let borrowed: String?
     let deletesAt: Double
     let laneName: String?
     let branch: String?
@@ -630,7 +632,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let held: Held?
 
     private enum CodingKeys: String, CodingKey {
-      case instanceId, name, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
+      case instanceId, name, borrowed, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
     }
 
     init(from decoder: Decoder) throws {
@@ -638,6 +640,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       instanceId = try c.decode(String.self, forKey: .instanceId)
       deletesAt = try c.decode(Double.self, forKey: .deletesAt)
       name = c.lenient(String.self, forKey: .name)
+      borrowed = c.lenient(String.self, forKey: .borrowed)
       laneName = c.lenient(String.self, forKey: .laneName)
       branch = c.lenient(String.self, forKey: .branch)
       idleDays = c.lenient(Int.self, forKey: .idleDays)
@@ -651,6 +654,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
 
     var displayName: String {
       if let laneName, !laneName.isEmpty { return laneName }
+      if let borrowed, !borrowed.isEmpty { return borrowed }
       if let name, !name.isEmpty { return name }
       return "Computer \(instanceId.prefix(6))"
     }
@@ -2146,7 +2150,9 @@ extension SyncService {
       }
     }
     if let activeProject,
-       let activeIdentity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName),
+       // A project DAEX hosts has no owner and name, only its address.
+       let activeIdentity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName)
+         ?? workRepoIdentity(originUrl: rosterProject(for: activeProject)?.repoOriginUrl),
        identities.contains(activeIdentity) {
       out.append(contentsOf: (try? await fetchLanes()) ?? [])
     }
@@ -2965,6 +2971,33 @@ func cloudSavedChatFamily(_ chatId: String, chats: [CloudSavedChatRow]) -> Set<S
     }
   }
   return family
+}
+
+/// The saved copies of every chat under `chatId` (the chats it started, and
+/// those they started): the newest of each project first, since the server also
+/// looks in a project's other chats for a proof, then the rest.
+/// The desktop's `savedHelperCopies` (`savedChatHelpers.ts`).
+func cloudSavedHelperCopies(_ chatId: String, chats: [CloudSavedChatRow]) -> [CloudSavedChatRow] {
+  let childrenOf = Dictionary(grouping: chats) { workParentChatRowId($0.parentChatId) ?? "" }
+  var seen: Set<String> = [chatId]
+  var next = [chatId]
+  var found: [CloudSavedChatRow] = []
+  while let id = next.popLast() {
+    for row in childrenOf[id] ?? [] where row.chatId != chatId {
+      // A chat that moved can have a copy under two computers: both are asked.
+      if seen.insert(row.chatId).inserted { next.append(row.chatId) }
+      // A native subagent files its proof in its parent's chat.
+      if !row.isNativeSubagentCopy { found.append(row) }
+    }
+  }
+  found.sort { $0.updatedAt > $1.updatedAt }
+  var projects = Set<String>()
+  var first: [CloudSavedChatRow] = []
+  var rest: [CloudSavedChatRow] = []
+  for row in found {
+    if projects.insert(row.projectKey ?? "").inserted { first.append(row) } else { rest.append(row) }
+  }
+  return first + rest
 }
 
 extension SyncService {

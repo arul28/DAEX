@@ -789,6 +789,7 @@ enum ADECrashScrubber {
     #"lin_(?:api|oauth)_[A-Za-z0-9]{20,}"#,
     #"sntrys_[A-Za-z0-9_=-]{20,}"#,
     #"(?:xai-|gsk_|hf_|npm_|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,}"#,
+    #"\b(?:crsr|grok)_[A-Za-z0-9]{24,}"#,
     #"ya29\.[A-Za-z0-9._-]{20,}"#,
     #"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
     #"(?i)(?:Bearer|Basic)\s+\S+"#,

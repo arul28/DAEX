@@ -1,6 +1,7 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
+import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
 import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../../desktop/src/shared/lead";
-import { unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
+import { spawnTakeoverMark, unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
   assertVoicePayloadSize,
   parseCodexRealtimeStateArgs,
@@ -44,6 +45,7 @@ import { buildProviderLoginsDomainService } from "../../../../desktop/src/main/s
 import { PROVIDER_LOGIN_ACCOUNT_WRITES } from "../../../../desktop/src/shared/types/providerLogins";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../../desktop/src/shared/laneGitHubIssue";
 import { parseLaneLinearIssueValue } from "../../../../desktop/src/shared/laneLinearIssue";
+import { linearWebStateMark } from "../../../../desktop/src/shared/linearWebSignIn";
 import { laneSetupFailure } from "../../../../desktop/src/shared/laneSetupBackground";
 import { isSideChatReuse } from "../../../../desktop/src/shared/sideChat";
 import { normalizeSessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
@@ -1356,31 +1358,17 @@ async function getConnectedLinearIssueTracker(
   return status?.connected ? linearIssueTracker : null;
 }
 
-function buildDisconnectedLinearConnectionStatus(
-  args: SyncRemoteCommandServiceArgs,
-  message: string,
-): LinearConnectionStatus {
-  const credentialStatus = args.linearCredentialService?.getStatus() ?? {
-    tokenStored: false,
-    authMode: null,
-    tokenExpiresAt: null,
-    oauthConfigured: false,
-  };
-  return {
-    tokenStored: Boolean(credentialStatus.tokenStored),
-    connected: false,
-    viewerId: null,
-    viewerName: null,
-    organizationId: null,
-    organizationName: null,
-    organizationUrlKey: null,
-    organizationLogoUrl: null,
-    checkedAt: new Date().toISOString(),
-    authMode: credentialStatus.authMode,
-    oauthAvailable: credentialStatus.oauthConfigured,
-    tokenExpiresAt: credentialStatus.tokenExpiresAt,
-    message,
-  };
+/**
+ * The person reads this on a phone or on the web, so it names no "this
+ * machine". It also must not say "not connected": DAEX Web reads those words
+ * as a lost connection to the computer (`isTransportFailure`).
+ */
+async function requireConnectedLinearIssueTracker(
+  args: Parameters<typeof getConnectedLinearIssueTracker>[0],
+): Promise<NonNullable<Awaited<ReturnType<typeof getConnectedLinearIssueTracker>>>> {
+  const linearIssueTracker = await getConnectedLinearIssueTracker(args);
+  if (!linearIssueTracker) throw new Error("Connect Linear to this project first.");
+  return linearIssueTracker;
 }
 
 async function buildLinearConnectionStatus(
@@ -1392,6 +1380,7 @@ async function buildLinearConnectionStatus(
     authMode: null,
     tokenExpiresAt: null,
     oauthConfigured: false,
+    credentialStorage: null,
   };
   const tokenStored = Boolean(credentialStatus.tokenStored);
   const checkedAt = new Date().toISOString();
@@ -1406,6 +1395,7 @@ async function buildLinearConnectionStatus(
       authMode: credentialStatus.authMode,
       oauthAvailable: credentialStatus.oauthConfigured,
       tokenExpiresAt: credentialStatus.tokenExpiresAt,
+      credentialStorage: credentialStatus.credentialStorage,
       message: messageOverride ?? (tokenStored ? "Linear tracker service unavailable." : "Linear token not configured."),
     };
   }
@@ -1424,6 +1414,7 @@ async function buildLinearConnectionStatus(
     authMode: credentialStatus.authMode,
     oauthAvailable: credentialStatus.oauthConfigured,
     tokenExpiresAt: credentialStatus.tokenExpiresAt,
+    credentialStorage: credentialStatus.credentialStorage,
     message: messageOverride ?? status.message,
   };
 }
@@ -2868,6 +2859,7 @@ function projectChatLineage(
       : {}),
     ...(chat.launchedBySessionId ? { launchedBySessionId: chat.launchedBySessionId } : {}),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
+    ...spawnTakeoverMark(chat),
     // A chat the CTO or a scout started links to that page, never to a chat row.
     ...(chat.parentIdentityKey ? { parentIdentityKey: chat.parentIdentityKey } : {}),
     ...(chat.parentBotId ? { parentBotId: chat.parentBotId } : {}),
@@ -3238,6 +3230,7 @@ function parseAgentChatMoveSteerArgs(value: Record<string, unknown>): AgentChatM
     sessionId: requireString(value.sessionId, "chat.moveSteer requires sessionId."),
     steerId: requireString(value.steerId, "chat.moveSteer requires steerId."),
     toIndex,
+    ...(typeof value.inPlaceOfSteerId === "string" && value.inPlaceOfSteerId.trim() ? { inPlaceOfSteerId: value.inPlaceOfSteerId.trim() } : {}),
   };
 }
 
@@ -5436,6 +5429,8 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       : await resolveTrackedCliUserMcp({
         provider,
         cwd: resolveLaneWorktreePathForSync(args, parsed.laneId),
+        projectRoot: args.projectRoot,
+        primaryRoot: () => args.laneService?.getPrimaryLane?.()?.worktreePath,
         instance: resolvedInstance,
         presetEnv: remotePreset?.env ?? null,
       });
@@ -6091,6 +6086,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
       laneService: args.laneService,
       ptyService: args.ptyService,
+      projectRoot: args.projectRoot ?? null,
       sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
       logger: args.logger,
       ...(agentChatService
@@ -6197,6 +6193,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").cancelScheduledWork({
       sessionId: requireString(payload.sessionId, "chat.cancelScheduledWork requires sessionId."),
       scheduleId: requireString(payload.scheduleId, "chat.cancelScheduledWork requires scheduleId."),
+      ifUnchanged: readScheduledWorkIdentity(payload.ifUnchanged),
     }));
   // Owner-only: unlike cancelling a row, resuming now spends a provider turn.
   register("chat.resumeUsageLimitNow", { viewerAllowed: false, queueable: false }, async (payload) =>
@@ -8589,6 +8586,20 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI,
     });
   });
+  // DAEX Web's start: the same sign-in, with a state that sends the browser back
+  // to the web page. Finished by `completeLinearMobileOAuth`, like the phone's.
+  register("cto.startLinearWebOAuth", { viewerAllowed: true }, async (payload) => {
+    const linearOAuthService = requireService(
+      args.linearOAuthService,
+      "Linear OAuth service not available.",
+    );
+    const stateMark = linearWebStateMark(payload.returnOrigin);
+    if (!stateMark) throw new Error(`Linear can't come back to this ${BRAND.NAME} Web address.`);
+    return linearOAuthService.startExternalSession({
+      redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI,
+      stateMark,
+    });
+  });
   register("cto.completeLinearMobileOAuth", { viewerAllowed: true }, async (payload) => {
     const linearOAuthService = requireService(
       args.linearOAuthService,
@@ -8609,12 +8620,12 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       ? buildLinearConnectionStatus(args)
       : buildLinearConnectionStatus(args, result.message);
   });
-  // Direct credential-store writes. Paired viewers (phones, browsers) get the
-  // interactive `*LinearMobileOAuth` pair instead: that token is minted by
-  // Linear against a host-issued session, whereas these two accept an arbitrary
-  // secret — or wipe the owner's — from whatever device is on the socket. The
-  // registry is the gate here, not the absence of client wiring.
-  register("cto.setLinearToken", { viewerAllowed: false }, async (payload) => {
+  // Direct credential-store writes. The registry is the gate here, not the
+  // absence of client wiring: the person's own phone or browser may save a key
+  // or end the connection, a viewer or a lane-share guest never. Not queueable:
+  // a key never waits in an outbox, and a late disconnect could remove a newer
+  // connection.
+  register("cto.setLinearToken", ctoPersonWrite, async (payload) => {
     const linearCredentialService = requireService(
       args.linearCredentialService,
       "Linear credential service not available.",
@@ -8624,13 +8635,14 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
     );
     return buildLinearConnectionStatus(args);
   });
-  register("cto.clearLinearToken", { viewerAllowed: false }, async () => {
+  register("cto.clearLinearToken", ctoPersonWrite, async () => {
     const linearCredentialService = requireService(
       args.linearCredentialService,
       "Linear credential service not available.",
     );
     linearCredentialService.clearToken();
-    return buildDisconnectedLinearConnectionStatus(args, "Linear token not configured.");
+    // The status as it is now: a token from the environment still connects.
+    return buildLinearConnectionStatus(args);
   });
   register("cto.getLinearQuickView", { viewerAllowed: true }, async () => {
     const credentialStatus = args.linearCredentialService?.getStatus() ?? {
@@ -8746,8 +8758,7 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
   });
   register("cto.updateLinearIssue", { viewerAllowed: true }, async (payload) => {
     const issueId = requireString(payload.issueId, "cto.updateLinearIssue requires issueId.");
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     const stateId = asTrimmedString(payload.stateId);
     const priority = asOptionalNumber(payload.priority);
     const addedLabelIds = asStringArray(payload.addedLabelIds);
@@ -8766,14 +8777,12 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
     });
   });
   register("cto.createLinearIssue", { viewerAllowed: true }, async (payload) => {
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     // The tracker reads the request (`parseLinearIssueCreateInput`).
     return linearIssueTracker.createIssue(payload as unknown as LinearIssueCreateInput);
   });
   register("cto.getLinearIssueCreateOptions", { viewerAllowed: true }, async (payload) => {
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     return linearIssueTracker.getIssueCreateOptions(requireString(payload.teamKey, "cto.getLinearIssueCreateOptions requires teamKey."));
   });
   register("cto.listLinearProjectMilestones", { viewerAllowed: true }, async (payload) => {
@@ -8789,8 +8798,7 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
     if (dataBase64.length > LINEAR_REMOTE_UPLOAD_MAX_BASE64) {
       throw new Error("That file is over the 10 MB limit for uploads from another device.");
     }
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     return linearIssueTracker.uploadFile({
       filename: asTrimmedString(payload.filename) ?? "upload",
       contentType: asTrimmedString(payload.contentType) ?? "application/octet-stream",
@@ -8800,8 +8808,7 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
   register("cto.createLinearIssueComment", { viewerAllowed: true }, async (payload) => {
     const issueId = requireString(payload.issueId, "cto.createLinearIssueComment requires issueId.");
     const body = requireString(payload.body, "cto.createLinearIssueComment requires body.");
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     return linearIssueTracker.createComment(issueId, body);
   });
   register("cto.getLinearIssueComments", { viewerAllowed: true }, async (payload) => {
@@ -9119,28 +9126,33 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   }, "project");
   const jira = () => requireService(args.getJiraService?.(), "Jira service not available on this machine.");
   register("jira.getConnectionStatus", { viewerAllowed: true, observesAbort: true }, async () => jira().getConnectionStatus());
-  register("jira.connect", { viewerAllowed: false }, async (payload) => jira().connect({
+  // A project's Jira connection, its Jira issues and the account's App Store
+  // Connect key are changed by the person's own phone or browser, never by a
+  // viewer or a lane-share guest. Not queueable: a key never waits in an outbox,
+  // a late disconnect could remove a newer connection, and a late edit could
+  // undo a newer one on the issue.
+  const personWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
+  register("jira.connect", personWrite, async (payload) => jira().connect({
     siteUrl: requireString(payload.siteUrl, "jira.connect requires siteUrl."),
     email: requireString(payload.email, "jira.connect requires email."),
     apiToken: requireString(payload.apiToken, "jira.connect requires apiToken."),
   }));
-  register("jira.disconnect", { viewerAllowed: false }, async () => jira().disconnect());
+  register("jira.disconnect", personWrite, async () => jira().disconnect());
   // The account's App Store Connect key: account-wide, so no project. The
   // .p8 key arrives once with `connect` and goes to Apple's check, then the vault.
   const appStoreConnect = () => requireService(args.getAppStoreConnectService?.(), "App Store Connect is not available on this machine.");
-  const appStoreWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
-  const appStoreCheck = { ...appStoreWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
+  const appStoreCheck = { ...personWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
   register("appStoreConnect.connect", appStoreCheck, async (payload) => {
     const { migrateDeviceKeys: _ignoreMigrate, pendingKeyId: _ignorePendingKey, ...safePayload } = payload;
     return appStoreConnect().connect(safePayload);
   }, "runtime");
   register("appStoreConnect.verify", appStoreCheck, async (payload) => appStoreConnect().verify(payload), "runtime");
-  register("appStoreConnect.disconnect", appStoreWrite, async () => appStoreConnect().disconnect(), "runtime");
-  register("appStoreConnect.setWhere", appStoreWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
-  register("appStoreConnect.setDefaultTeam", appStoreWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
-  register("appStoreConnect.removeTeam", appStoreWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
-  register("appStoreConnect.setProjectTeam", appStoreWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
+  register("appStoreConnect.disconnect", personWrite, async () => appStoreConnect().disconnect(), "runtime");
+  register("appStoreConnect.setWhere", personWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
+  register("appStoreConnect.setDefaultTeam", personWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
+  register("appStoreConnect.removeTeam", personWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
+  register("appStoreConnect.setProjectTeam", personWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
   // The App Store Connect home: reads only (asc runs with ASC_READ_ONLY=1).
   const appStoreRead = { viewerAllowed: true, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.listApps", appStoreRead, async (payload) => appStoreConnect().listApps(payload), "runtime");
@@ -9183,11 +9195,11 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     jira().listLabels({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.getCreateMeta", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().getCreateMeta({ projectKey: requireString(payload.projectKey, "jira.getCreateMeta requires projectKey.") }));
-  register("jira.addComment", { viewerAllowed: false }, async (payload) => jira().addComment({
+  register("jira.addComment", personWrite, async (payload) => jira().addComment({
     key: requireString(payload.key, "jira.addComment requires key."),
     body: requireString(payload.body, "jira.addComment requires body."),
   }));
-  register("jira.updateIssue", { viewerAllowed: false }, async (payload) => jira().updateIssue({
+  register("jira.updateIssue", personWrite, async (payload) => jira().updateIssue({
     key: requireString(payload.key, "jira.updateIssue requires key."),
     ...(typeof payload.title === "string" ? { title: payload.title } : {}),
     ...(typeof payload.description === "string" ? { description: payload.description } : {}),
@@ -9200,11 +9212,11 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       ? { dueDate: typeof payload.dueDate === "string" ? payload.dueDate : null }
       : {}),
   }));
-  register("jira.transitionIssue", { viewerAllowed: false }, async (payload) => jira().transitionIssue({
+  register("jira.transitionIssue", personWrite, async (payload) => jira().transitionIssue({
     key: requireString(payload.key, "jira.transitionIssue requires key."),
     transitionId: requireString(payload.transitionId, "jira.transitionIssue requires transitionId."),
   }));
-  register("jira.createIssue", { viewerAllowed: false }, async (payload) => jira().createIssue({
+  register("jira.createIssue", personWrite, async (payload) => jira().createIssue({
     projectKey: requireString(payload.projectKey, "jira.createIssue requires projectKey."),
     issueTypeId: requireString(payload.issueTypeId, "jira.createIssue requires issueTypeId."),
     title: requireString(payload.title, "jira.createIssue requires title."),

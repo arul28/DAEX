@@ -26,6 +26,7 @@ import { notifyLinearTopic, postLinearAgentAcknowledgement } from "./linearAgent
 import { linearAgentMemberAccountMatches, routeLinearAgentSessionEvent, subscribeLinearTopic } from "./linearAgent";
 import { linearEventFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
 import { pruneEventsAfterDelivery } from "./eventRetention";
+import { linearWebReturnPage } from "../../desktop/src/shared/linearWebSignIn";
 
 type LinearEventRow = {
   event_seq: number;
@@ -208,7 +209,8 @@ export async function handleLinearOrganizationRegister(request: Request, env: Re
 
 /**
  * Bounces Linear's OAuth redirect (an https URL Linear accepts) to the ADE app's
- * custom scheme so `ASWebAuthenticationSession` can capture it. Stateless: the
+ * custom scheme so `ASWebAuthenticationSession` can capture it, or to DAEX Web's
+ * own page when the computer marked the `state` as a web sign-in. Stateless: the
  * PKCE `state` is validated on the desktop, never here. The authorization `code`
  * is PKCE-bound and useless in transit, but MUST NOT be logged regardless.
  */
@@ -224,15 +226,18 @@ export function handleLinearOAuthCallback(request: Request): Response {
   } else {
     callback.set("code", params.get("code") ?? "");
   }
-  callback.set("state", params.get("state") ?? "");
+  const state = params.get("state") ?? "";
+  callback.set("state", state);
   // URLSearchParams serializes spaces as "+", but the iOS callback parser reads
   // the custom-scheme URL with URLComponents, which does NOT turn "+" back into
   // a space — so an error like "User declined" would render as "User+declined".
   // Emit %20 for spaces to keep Linear's user-facing error text readable.
   const query = callback.toString().replace(/\+/g, "%20");
+  // In the fragment, the code reaches no server and no referrer.
+  const webPage = linearWebReturnPage(state);
   return new Response(null, {
     status: 302,
-    headers: { location: `ade://linear-oauth?${query}` },
+    headers: { location: webPage ? `${webPage}#${query}` : `ade://linear-oauth?${query}` },
   });
 }
 

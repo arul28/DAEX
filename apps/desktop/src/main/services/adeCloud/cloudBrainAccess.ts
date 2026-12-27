@@ -5,6 +5,7 @@
  */
 
 import { BRAND } from "../../../shared/brand";
+import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { CloudProvider } from "./cloudProvider";
@@ -124,18 +125,23 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
      * `apple`, `android`, `files`): refuses borrowing another DAEX Cloud lane's
      * computer (failing closed if the cloud list cannot be verified), while
      * allowing this chat's own borrowed runner (with automatic `--clone`).
+     *
+     * `verifiedOwn`: true ONLY when Cloud verification succeeded and proved
+     * `machine` is a non-Cloud local computer owned by the signed-in account.
+     * Signed-out and borrowed-runner paths always return `verifiedOwn: false`
+     * so signed-out can never look identical to a verified local computer.
      */
     async checkRemoteWorkTarget(
       machine: Pick<AdeAccountMachine, "machineKey" | "name" | "cloud">,
       callerChatSessionId: string | null,
-    ): Promise<{ allowAutoClone: boolean; forbidWake?: boolean }> {
+    ): Promise<{ allowAutoClone: boolean; forbidWake?: boolean; verifiedOwn: boolean }> {
       const label = machine.name?.trim() || machine.machineKey;
       const unverifiableError = () => new AdeExpectedError(
         `Couldn't verify whether "${label}" is a private ${BRAND.CLOUD_NAME} lane computer right now. Try again in a moment.`,
         "user",
       );
       const privateLaneError = (instanceName?: string | null) => new AdeExpectedError(
-        `${machine.name?.trim() || instanceName?.trim() || machine.machineKey} is a ${BRAND.CLOUD_NAME} lane's own computer. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (this chat's own runner), not inside another cloud lane's computer.`,
+        `${machine.name?.trim() || instanceName?.trim() || machine.machineKey} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane, or to the chat that borrowed it. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the computer this chat borrows).`,
         "user",
       );
       const access = await readCloudAccess(credentials).catch((error: unknown) => {
@@ -144,7 +150,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         });
         return { state: "unreadable" as const };
       });
-      if (access.state === "signed_out") return { allowAutoClone: false };
+      if (access.state === "signed_out") return { allowAutoClone: false, verifiedOwn: false };
       if (access.state === "no_access") {
         // `no_access` includes blocked accounts that still retain DAEX Cloud
         // computers (read-only). Never skip the guard: check directory cloud
@@ -170,7 +176,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         );
         if (!cloudKeys) throw unverifiableError();
         if (cloudKeys.has(machine.machineKey.trim().toLowerCase())) throw privateLaneError();
-        return { allowAutoClone: false };
+        return { allowAutoClone: false, verifiedOwn: true };
       }
       if (access.state !== "ready") {
         throw unverifiableError();
@@ -209,16 +215,70 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
           throw privateLaneError();
         }
       }
-      if (!instance) return { allowAutoClone: false };
+      if (!instance) return { allowAutoClone: false, verifiedOwn: machine.cloud == null };
       // Require the authoritative server-side runner link (`cloud_chat_runners`),
       // never untrusted provider metadata.
       const runnerChat = instance.runnerChatId?.trim() || null;
       if (runnerChat && callerChatSessionId && runnerChat === callerChatSessionId) {
         // Borrowed runner wakes must go through approval-gated `cloud.runner_ensure`,
         // never silently via the generic `machines.call` wake fallback.
-        return { allowAutoClone: true, forbidWake: true };
+        return { allowAutoClone: true, forbidWake: true, verifiedOwn: false };
       }
       throw privateLaneError(instance.name);
+    },
+    /**
+     * Authoritative fail-closed cloud machine key set for verifying that a
+     * machine key is NOT a DAEX Cloud computer. Returns null when signed out
+     * or unreadable (callers MUST fail closed when null).
+     */
+    async readVerifiedCloudMachineKeys(): Promise<ReadonlySet<string> | null> {
+      const access = await readCloudAccess(credentials).catch((error: unknown) => {
+        credentials.logger?.warn("cloud.verified_keys_access_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return { state: "unreadable" as const };
+      });
+      if (access.state === "signed_out") return null;
+      if (access.state === "no_access") {
+        const direct = server();
+        if (!direct?.listCloudMachineKeys) return null;
+        return await readWithBoundedRetry(
+          (overdue) => direct.listCloudMachineKeys!({ overdue }),
+          {
+            timeoutMs: ASLEEP_READ_TIMEOUT_MS,
+            maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
+            retryDelayMs: REMOTE_WORK_VERIFY_RETRY_DELAY_MS,
+            onError: (error, attempt) => {
+              credentials.logger?.warn("cloud.verified_keys_blocked_failed", {
+                attempt,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            },
+          },
+        );
+      }
+      if (access.state !== "ready") return null;
+      const instances = await readWithBoundedRetry(
+        (overdue) => access.provider.listInstances({ maxAgeMs: REMOTE_WORK_LIST_CACHE_MAX_AGE_MS, overdue }),
+        {
+          timeoutMs: ASLEEP_READ_TIMEOUT_MS,
+          maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
+          retryDelayMs: REMOTE_WORK_VERIFY_RETRY_DELAY_MS,
+          onError: (error, attempt) => {
+            credentials.logger?.warn("cloud.verified_keys_list_failed", {
+              attempt,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          },
+        },
+      );
+      if (!instances) return null;
+      const keys = new Set<string>();
+      for (const inst of instances) {
+        const key = inst.metadata?.[CLOUD_MACHINE_KEY_METADATA];
+        if (typeof key === "string" && key.trim()) keys.add(key.trim().toLowerCase());
+      }
+      return keys;
     },
   };
 }

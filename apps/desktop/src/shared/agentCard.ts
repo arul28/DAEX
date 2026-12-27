@@ -16,10 +16,13 @@
  * DAEX's own cards (secret, connect, mcp-server, ...) stay in
  * `nativeInputCards.ts`; agentCard covers provider-raised cards only.
  */
+import { APPROVAL_ABOUT_KINDS, approvalSubject, type ApprovalAbout, type ApprovalAboutKind } from "./approvalAbout";
 import { BRAND } from "./brand";
+import { cutTextAtCodePoint } from "./codePointText";
 import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
+import { mcpCatalogueEntry } from "./mcpCatalogue";
 import { readNativeInputCard } from "./nativeInputCards";
-import { readAcpSessionGrantScope, sessionAllowButtonLabel } from "./sessionAllowLabel";
+import { readAcpSessionGrantScope, readSavedProjectRule, sessionAllowButtonLabel } from "./sessionAllowLabel";
 import { cardAskerFamily, providerDisplayName } from "./pendingInputLabels";
 import { redactCommandLine } from "./secretRedaction";
 import { chooseProviderOption, decisionForOptionKind, isModeSwitchOption, requestProviderOptions } from "./providerOptionChooser";
@@ -40,11 +43,20 @@ export type AgentCardApproveChoice = {
   decision: "accept" | "accept_for_session" | "decline";
 };
 
+export type AgentCardCommandSummary = {
+  /** Whose words these are: "Copilot's summary", "Claude's description". */
+  label: string;
+  text: string;
+  /** The request's other words, such as why it asks. Never the command. */
+  note?: string | null;
+};
+
 export type AgentCardBody =
   | {
       kind: "approve";
       subject?: { label: string; verbatim?: string | null } | null;
-      allowForChat?: { label: string; scope: AgentCardAllowScope } | null;
+      /** `savesRule`: the answer outlives the chat (Muse saves a project rule). */
+      allowForChat?: { label: string; scope: AgentCardAllowScope; savesRule?: true } | null;
       /**
        * The provider's other choices. Always an array from a host that knows
        * them (maybe empty); absent from an older host, whose clients keep
@@ -62,6 +74,15 @@ export type AgentCardBody =
        * be sent as a cancel.
        */
       allow?: false;
+      /**
+       * What the command does, in the provider's own words. Shown first, as
+       * normal text under its label, with the exact command always below it.
+       * A card with one draws `summary`, `summary.note` and the subject, and
+       * not the request's description, which repeats the command.
+       */
+      summary?: AgentCardCommandSummary | null;
+      /** What the ask is about, for the drawing in the card's window (`approvalAbout.ts`). Absent from an older host. */
+      about?: ApprovalAbout;
     }
   /** The fields are `request.questions`, unchanged. */
   | { kind: "answer" }
@@ -113,13 +134,18 @@ export const AGENT_CARD_LABELS = {
   allowCommandForChat: "Allow this command for this chat",
   allowToolForChat: (tool: string) => `Allow ${tool} for this chat`,
   allowServerForChat: "Allow for this chat",
+  /** The provider's own reading of the command (Copilot's `commandSummary`). */
+  commandSummary: (asker: string) => `${asker}'s summary`,
+  /** What the agent wrote about its own command. */
+  commandDescription: (asker: string) => `${asker}'s description`,
   allowServerAlways: "Always allow",
   submit: "Send",
   planImplement: "Implement",
   planKeepPlanning: "Keep planning",
   planHeadline: "Plan ready for review",
   answerHeadline: (asker: string) => `${asker} needs your input`,
-  approveHeadline: (subject: string) => `Allow ${subject}?`,
+  /** `wants` is what `approvalAbout.ts` reads from the ask: "wants to run a command". */
+  approveHeadline: (agent: string, wants: string | null) => `${agent} ${wants ?? "needs your OK"}`,
   sending: "Sending…",
   restarting: "Restarting…",
   receiptWaiting: "Waiting on you",
@@ -129,6 +155,16 @@ export const AGENT_CARD_LABELS = {
   receiptDeclined: "Declined",
   receiptCancelled: "Cancelled",
   receiptFailed: "Failed",
+  // A question its agent stops waiting on (`providerMetadata.timeLimit`).
+  timeWaits: (waitsMs: number) => `Waits ~${Math.max(1, Math.round(waitsMs / 60_000))} min`,
+  timeEnding: "Expires in ~15 s",
+  timedOut: "Timed out",
+  stoppedWaiting: (asker: string, waitsMs: number, without: string) =>
+    `${asker} stopped waiting after ${Math.round(waitsMs / 1000)} s and continued without ${without}.`,
+  withoutCommand: "running this command",
+  withoutAnswer: "this permission",
+  askToRetry: "Ask to retry",
+  dismiss: "Dismiss",
   answeredOn: (device: string) => `Answered on ${device}`,
   answeredElsewhere: "Answered elsewhere",
   waking: (machine: string) => `Waking ${machine}…`,
@@ -172,6 +208,8 @@ function readText(value: unknown): string | null {
   return typeof value === "string" && value.trim().length ? value.trim() : null;
 }
 
+const ABOUT_KINDS: ReadonlySet<string> = new Set(APPROVAL_ABOUT_KINDS);
+
 const ALLOW_SCOPES: ReadonlySet<string> = new Set(["command", "tool", "server_session", "server_always"]);
 
 function readBody(value: unknown): AgentCardBody | null {
@@ -183,6 +221,10 @@ function readBody(value: unknown): AgentCardBody | null {
       const allow = readRecord(record.allowForChat);
       const allowLabel = readText(allow?.label);
       const allowScope = typeof allow?.scope === "string" && ALLOW_SCOPES.has(allow.scope) ? allow.scope as AgentCardAllowScope : null;
+      const summary = readRecord(record.summary);
+      const summaryLabel = readText(summary?.label);
+      const summaryText = readText(summary?.text);
+      const about = readRecord(record.about);
       const choices = Array.isArray(record.choices)
         ? record.choices.flatMap((entry): AgentCardApproveChoice[] => {
             const choice = readRecord(entry);
@@ -197,10 +239,17 @@ function readBody(value: unknown): AgentCardBody | null {
       return {
         kind: "approve",
         subject: subjectLabel ? { label: subjectLabel, verbatim: readText(subject?.verbatim) } : null,
-        allowForChat: allowLabel && allowScope ? { label: allowLabel, scope: allowScope } : null,
+        allowForChat: allowLabel && allowScope
+          ? { label: allowLabel, scope: allowScope, ...(allow?.savesRule === true ? { savesRule: true as const } : {}) }
+          : null,
         ...(choices ? { choices, choiceQuestionId: readText(record.choiceQuestionId) } : {}),
         ...(record.denyNote === true ? { denyNote: true } : {}),
         ...(record.allow === false ? { allow: false as const } : {}),
+        ...(summaryLabel && summaryText ? { summary: { label: summaryLabel, text: summaryText, note: readText(summary?.note) } } : {}),
+        // A drawing this client does not know yet: the agent's own mark.
+        ...(typeof about?.kind === "string"
+          ? { about: { kind: ABOUT_KINDS.has(about.kind) ? about.kind as ApprovalAboutKind : "agent" as const, label: readText(about.label) } }
+          : {}),
       };
     }
     case "answer":
@@ -290,6 +339,8 @@ export function buildLinkCardBody(url: string, options: { retriesOnAccept?: bool
 
 export type McpElicitationAgentCardInput = {
   serverName: string;
+  /** The agent that runs the tool, for an approval's title. */
+  agentName?: string | null;
   /** A tool the server is running, when known. */
   toolName?: string | null;
   mode: "link" | "answer" | "approve";
@@ -314,6 +365,7 @@ export function buildMcpElicitationAgentCard(input: McpElicitationAgentCardInput
     };
   }
   if (input.mode === "approve") {
+    const { about, wants } = approvalSubject({ serverName: input.serverName, toolName: input.toolName }, { command: null, paths: [], tool: input.toolName ?? null });
     const subject = input.toolName ? { label: input.toolName, verbatim: null } : { label: input.serverName, verbatim: null };
     return {
       v: 1,
@@ -325,9 +377,13 @@ export function buildMcpElicitationAgentCard(input: McpElicitationAgentCardInput
           : input.persistScope === "always"
             ? { label: AGENT_CARD_LABELS.allowServerAlways, scope: "server_always" }
             : null,
+        about,
       },
       asker,
-      headline: AGENT_CARD_LABELS.approveHeadline(subject.label),
+      // With no tool named, the server itself asks.
+      headline: input.toolName && input.agentName
+        ? AGENT_CARD_LABELS.approveHeadline(input.agentName, wants)
+        : AGENT_CARD_LABELS.approveHeadline(mcpCatalogueEntry(input.serverName)?.name ?? input.serverName, null),
       detail,
     };
   }
@@ -359,7 +415,7 @@ export const PLAN_REJECT_VALUE = "reject";
 
 /**
  * The one plan card, for Claude (ExitPlanMode), Codex (its plan item or plan
- * text) and Copilot (exit plan mode). Each provider reads the same answer:
+ * text), Copilot (exit plan mode) and Qwen (`exit_plan_mode`). Each provider reads the same answer:
  * accept with `plan_decision: approve`, or a decline / `reject`.
  */
 export function buildPlanApprovalRequest(input: PlanApprovalRequestInput): PendingInputRequest {
@@ -442,6 +498,57 @@ function toolOf(meta: Record<string, unknown> | undefined): string | null {
   return readText(meta?.tool) ?? readText(meta?.toolName);
 }
 
+/** A summary is a few lines; a longer one is cut, never the command. */
+const COMMAND_SUMMARY_MAX_CHARS = 1_000;
+
+/** The words DAEX or an agent puts straight before a command it repeats ("Run command: npm test", "Allow Copilot to run:"). */
+const COMMAND_LEAD_IN = /^(?:(?:run command|run|command|execute|bash|shell|allow copilot to run):?\s*)?[`"']?$/i;
+
+/**
+ * True when the request's words are only the command, whole or cut with an
+ * ellipsis, after a plain lead-in. The command has its own box. Any other word
+ * is a reason or a warning the card must show.
+ */
+function onlyRepeatsCommand(words: string, command: string, summary: string): boolean {
+  // The words may be masked, and the command is not.
+  return [command, redactCommandLine(command)].some((form) => {
+    const at = words.indexOf(form.slice(0, 100));
+    if (at < 0 || !COMMAND_LEAD_IN.test(words.slice(0, at))) return false;
+    const rest = words.slice(at);
+    if (rest.startsWith(form)) return !/[\p{L}\p{N}]/u.test(rest.slice(form.length).replace(summary, ""));
+    const cut = rest.match(/^(.*?)(?:…|\.\.\.)$/s)?.[1];
+    return cut != null && form.startsWith(cut);
+  });
+}
+
+/**
+ * What a command does in the provider's own words: Copilot's `commandSummary`,
+ * or the `description` an agent sent with its command (Claude, Qwen and
+ * others). Null for a request with neither, or with no command.
+ */
+function commandSummaryOf(request: ToolApprovalAgentCardInput["request"], command: string | null, asker: string): AgentCardCommandSummary | null {
+  const meta = request.providerMetadata;
+  const own = readText(meta?.commandSummary);
+  const text = own ?? readText(readRecord(meta?.input)?.description);
+  if (!command || !text || text === command) return null;
+  const words = readText(request.description);
+  const reason = readText(meta?.decisionReason);
+  const blockedPath = readText(meta?.blockedPath);
+  const note = reason
+    ? [reason, blockedPath ? `Path: ${blockedPath}` : null].filter(Boolean).join("\n")
+    : words && words !== text && !onlyRepeatsCommand(words, command, text) ? words : null;
+  return {
+    label: own ? AGENT_CARD_LABELS.commandSummary(asker) : AGENT_CARD_LABELS.commandDescription(asker),
+    text: text.length > COMMAND_SUMMARY_MAX_CHARS ? `${cutTextAtCodePoint(text, COMMAND_SUMMARY_MAX_CHARS)}…` : text,
+    note: note === text ? null : note,
+  };
+}
+
+/** Whether one of the provider's own options is an allow it remembers. */
+function offersRememberedAllow(request: Parameters<typeof requestProviderOptions>[0]): boolean {
+  return requestProviderOptions(request).options.some((option) => option.kind === "allow_always");
+}
+
 export type ToolApprovalAgentCardInput = {
   request: Pick<PendingInputRequest, "source" | "title" | "description" | "providerMetadata" | "questions" | "options" | "allowsFreeform">;
   /**
@@ -458,7 +565,21 @@ export type ToolApprovalAgentCardInput = {
   detail?: string | null;
   /** The provider's own words for its chat-wide option, when it names one. */
   allowForChatLabel?: string | null;
+  /** Who asks, as the summary's label names them ("Copilot", as its other card words say). The request's source by default. */
+  askerName?: string | null;
 };
+
+/** The agent as a card's words name it: the short "Copilot". */
+export function approvalAgentName(family: string | null | undefined): string {
+  const name = providerDisplayName(family);
+  return name === "GitHub Copilot" ? "Copilot" : name;
+}
+
+/** DAEX's own titles that say only that an approval is asked for. */
+const EMPTY_TITLE = /^(?:copilot [\w-]+ permission|(?:cursor|cursor sdk|droid) permission required|additional permissions requested)$/i;
+const EMPTY_ACP_TITLE = /^.+ needs permission$/i;
+/** DAEX's own titles that say no more than the plain one: "Allow Bash?", "Run bash?", "Muse wants to run a command", "Cursor asks before changing this file". */
+const PLAIN_TITLE = /^(?:(?:allow|run) \S+(?: once)?\?|muse wants .+|cursor asks before .+|.+ wants to control apps on this computer)$/i;
 
 /** The verbatim subject is for Copy and a scrolling body; cap what rides every event. */
 const VERBATIM_SUBJECT_MAX_CHARS = 4_000;
@@ -476,36 +597,49 @@ function capVerbatim(text: string): string {
 export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): AgentCardV1 {
   const meta = input.request.providerMetadata;
   const command = commandOf(meta);
+  const title = readText(input.request.title);
   const tool = toolOf(meta);
   const paths = pathsOf(meta);
+  // The whole subject when it is more than a path or a tool's name: a file
+  // with its diff, a tool with its arguments.
+  const subjectText = readText(meta?.subjectText);
   const subject = command
     // What the card shows is masked, as every approval headline is; the
     // exact command is what "Allow this command" covers.
     ? { label: shortCommand(redactCommandLine(command)), verbatim: capVerbatim(command) }
     : paths.length
-      ? { label: paths.length === 1 ? paths[0]! : `${paths.length} files`, verbatim: capVerbatim(paths.join("\n")) }
+      ? { label: paths.length === 1 ? paths[0]! : `${paths.length} files`, verbatim: capVerbatim(subjectText ?? paths.join("\n")) }
       : tool
-        ? { label: tool, verbatim: null }
+        ? { label: tool, verbatim: subjectText ? capVerbatim(subjectText) : null }
         : null;
   // The grant code's own words for what it remembers (`sessionAllowButtonLabel`),
   // so the card never claims less than "Allow for this chat" allows.
   const grantLabel = input.allowForChatLabel ?? sessionAllowButtonLabel(input.request);
+  const savesRule = readSavedProjectRule(meta) ? { savesRule: true as const } : {};
   const allowForChat = !input.offersAllowForChat
     ? null
     : command
-      ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
-      : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const };
-  // A provider's own title can quote what it runs (a Pi extension's confirm
-  // sets any title): masked like every approval line on screen.
-  const title = readText(input.request.title);
-  const headline = (title ? redactCommandLine(title) : null)
-    ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
+      ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const, ...savesRule }
+      : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const, ...savesRule };
+  const agent = input.askerName ?? approvalAgentName(input.request.source);
+  const { about, wants, serverName } = approvalSubject(meta, { command, paths, tool, words: input.request.description });
+  // The asker's own title can quote what it runs (a Pi extension's confirm sets
+  // any title): masked like every approval line on screen. It is the title when
+  // the ask says nothing else, and else a line of its own.
+  const empty = title && (EMPTY_TITLE.test(title) || (input.request.source === "acp" && EMPTY_ACP_TITLE.test(title)));
+  const ownTitle = title && !empty && !(wants && PLAIN_TITLE.test(title)) ? redactCommandLine(title) : null;
+  const headline = wants || !ownTitle ? AGENT_CARD_LABELS.approveHeadline(agent, wants) : ownTitle;
+  const explained = commandSummaryOf(input.request, command, agent);
+  // A summary takes the place of the other words, so it carries that line too.
+  const summary = explained && wants && ownTitle && ownTitle !== explained.text && !explained.note?.includes(ownTitle)
+    ? { ...explained, note: [ownTitle, explained.note].filter(Boolean).join("\n") }
+    : explained;
   return {
     v: 1,
-    body: withApproveChoices({ kind: "approve", subject, allowForChat }, input.request),
-    ...(tool ? { asker: { toolName: tool } } : {}),
+    body: withApproveChoices({ kind: "approve", subject, allowForChat, ...(summary ? { summary } : {}), about }, input.request),
+    ...(tool || serverName ? { asker: { ...(serverName ? { serverName } : {}), ...(tool ? { toolName: tool } : {}) } } : {}),
     headline,
-    detail: readText(input.detail),
+    detail: readText(input.detail) ?? (wants ? ownTitle : null),
   };
 }
 
@@ -600,7 +734,8 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
       // Claude offers the chat-wide answer only when its ask does; Copilot
       // only when it can remember the answer (its `approve-for-session`
       // option); OpenCode and MCP only when the provider honours a scope; an
-      // ACP agent only when it or DAEX remembers the answer; the rest always.
+      // ACP agent only when it or DAEX remembers the answer; Muse only when one
+      // of its choices is remembered; the rest always.
       const copilotSessionOption = request.source === "copilot"
         ? request.questions[0]?.options?.find((option) => option.value === "approve-for-session") ?? null
         : null;
@@ -610,9 +745,11 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
           ? copilotSessionOption !== null
           : request.source === "acp"
             ? readAcpSessionGrantScope(meta) !== null
-              || requestProviderOptions(request).options.some((option) => option.kind === "allow_always")
-            : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
-      return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null });
+              || offersRememberedAllow(request)
+            : request.source === "muse"
+              ? offersRememberedAllow(request)
+              : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
+      return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null, askerName: approvalAgentName(cardAskerFamily(request.source, chatProvider)) });
     }
     default:
       return {
@@ -636,14 +773,62 @@ export function agentCardForRequest(
 ): AgentCardV1 | null {
   if (!request) return null;
   const card = readAgentCard(request) ?? deriveAgentCard(request, chatProvider);
+  if (card?.body.kind !== "approve") return card;
+  const body = { ...card.body };
+  let { headline, asker, detail } = card;
+  const mcpAsk = request.providerMetadata?.mcpElicitation === true;
   // An older host's approve descriptor names no choices: they are read from
   // the request here, so every choice it offers is still on the card.
-  if (card?.body.kind === "approve" && card.body.choices === undefined && request.providerMetadata?.mcpElicitation !== true) {
-    return { ...card, body: withApproveChoices(card.body, request) };
-  }
+  if (body.choices === undefined && !mcpAsk) Object.assign(body, withApproveChoices(body, request));
   // A mode switch an older host already put on the card is never drawn.
-  if (card?.body.kind === "approve" && card.body.choices?.some((choice) => isModeSwitchOption(choice.value, choice.label))) {
-    return { ...card, body: { ...card.body, choices: card.body.choices.filter((choice) => !isModeSwitchOption(choice.value, choice.label)) } };
+  if (body.choices) body.choices = body.choices.filter((choice) => !isModeSwitchOption(choice.value, choice.label));
+  // Nor does it say what the ask is about: the plain title and the drawing are read here.
+  if (!body.about) {
+    const { providerMetadata: { [AGENT_CARD_METADATA_KEY]: _old, ...providerMetadata } = {}, ...rest } = request;
+    const now = deriveAgentCard({ ...rest, providerMetadata }, chatProvider);
+    if (now?.body.kind === "approve") {
+      body.about = now.body.about;
+      body.summary = now.body.summary ?? body.summary;
+      headline = now.headline;
+      detail = detail ?? now.detail;
+      asker = { ...now.asker, ...asker };
+    }
   }
-  return card;
+  return { ...card, body, headline, detail, ...(asker ? { asker } : {}) };
+}
+
+/**
+ * Where the keyboard starts on an approval. On Allow, Enter allows. On a
+ * delete it starts on the card itself, where Enter does nothing: the person
+ * clicks Allow, or moves to it on purpose. Null: it stays where it was, for a
+ * Claude ask whose own choices do not recommend yes, also from an older host.
+ */
+export function approvalKeyboardStart(request: Pick<PendingInputRequest, "source" | "questions">, card: AgentCardV1): "allow" | "card" | null {
+  if (card.body.kind !== "approve") return null;
+  if (card.body.about?.kind === "delete") return "card";
+  if (request.source === "claude" && !request.questions[0]?.options?.some((option) => option.value === "allow" && option.recommended === true)) return null;
+  return "allow";
+}
+
+/** Who asked on a timed-out card, short enough for a sentence. */
+function timedOutAsker(request: Pick<PendingInputRequest, "subagent">): string {
+  const name = request.subagent?.name.replace(/\s+/g, " ").trim();
+  if (!name || name === "Subagent") return "The subagent";
+  return name.length > 40 ? `${cutTextAtCodePoint(name, 39).trimEnd()}…` : name;
+}
+
+/** What happened while nobody answered: the line on a timed-out card. */
+export function stoppedWaitingText(request: PendingInputRequest, waitsMs: number): string {
+  return AGENT_CARD_LABELS.stoppedWaiting(
+    timedOutAsker(request),
+    waitsMs,
+    commandOf(request.providerMetadata) ? AGENT_CARD_LABELS.withoutCommand : AGENT_CARD_LABELS.withoutAnswer,
+  );
+}
+
+/** The message "Ask to retry" sends in the chat, as the person's own. The iPhone sends the same words. */
+export function askToRetryMessage(request: PendingInputRequest, card: AgentCardV1 | null): string {
+  const asker = timedOutAsker(request);
+  const subject = card?.body.kind === "approve" ? readText(card.body.subject?.label) : null;
+  return `${asker} asked for permission${subject ? ` (${redactCommandLine(shortCommand(subject))})` : ""}, but the question timed out before I answered. Please request that permission again.`;
 }

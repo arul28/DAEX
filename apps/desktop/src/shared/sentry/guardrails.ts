@@ -1,7 +1,7 @@
 /**
  * Client-side quota protection for Sentry.
  *
- * The Developer plan has 5,000 errors a month for the whole organization and
+ * The Team plan has 50,000 errors a month for the whole organization and
  * no server-side rate limits, so one broken provider or a crash loop on a
  * single machine could spend the month in an afternoon. Every process keeps
  * its own budget: a few events per fingerprint per hour, and a hard total per

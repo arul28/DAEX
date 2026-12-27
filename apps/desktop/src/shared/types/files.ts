@@ -244,6 +244,13 @@ export type FilesOpenExternalPathResult = {
 export type FilesBeginLocalSaveArgs = {
   defaultFileName: string;
   title?: string;
+  /**
+   * Copy the file instead of saving it: no dialog opens, the bytes go to a
+   * private temporary file, and finishing puts that file on this computer's
+   * clipboard. Finishing rejects when it could not, or when a newer copy
+   * already did.
+   */
+  clipboard?: boolean;
 };
 
 export type FilesBeginLocalSaveResult =
@@ -258,6 +265,8 @@ export type FilesWriteLocalSaveChunkArgs = {
 
 export type FilesFinishLocalSaveArgs = {
   saveId: string;
+  /** A copy can start before its name is known. Ignored for a native Save As. */
+  clipboardFileName?: string;
 };
 
 export type FilesFinishLocalSaveResult = {

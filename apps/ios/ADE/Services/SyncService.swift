@@ -15805,7 +15805,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     } catch {
       // Older hosts, offline, or a queued command all mean "can't confirm a
       // connection right now" — treat as not connected without logging noise.
-      linearConnectionStatus = LinearConnectionStatus(connected: false)
+      linearConnectionStatus = LinearConnectionStatus(connected: false, checkFailed: true)
     }
   }
 
@@ -16206,67 +16206,108 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   // MARK: - Linear credential mutations (mobile connect / manage)
   //
-  // These four commands are CTO-only credential mutations gated on the host
-  // (a read-only/viewer controller cannot invoke them — see Unit A). The token
-  // itself never crosses the wire: OAuth exchange and storage happen on the
-  // desktop; the phone only starts a PKCE-bound session and forwards the
-  // authorization code back. Each command that returns a fresh
-  // `LinearConnectionStatus` also updates the published property so the Work
-  // top-bar entry point and any open pane reflect the change immediately.
+  // The computer lets only the owner's own phone or browser make these four
+  // changes, never a viewer. No token comes to the phone: the exchange of a
+  // sign-in and the storage are on the computer, and a typed API key goes there
+  // once. Each command that returns a fresh `LinearConnectionStatus` also
+  // updates the published property, so that the Work top bar and an open pane
+  // show the change immediately.
 
   /// Begins a worker-bounce OAuth session on the connected desktop and returns
-  /// the Linear authorize URL to open in `ASWebAuthenticationSession`.
-  func startLinearMobileOAuth() async throws -> LinearMobileOAuthSession {
-    try await sendDecodableCommand(
+  /// the Linear authorize URL to open in `ASWebAuthenticationSession`. For a
+  /// chat, it runs on that chat's computer and connects that chat's project.
+  func startLinearMobileOAuth(chatSessionId: String? = nil) async throws -> LinearMobileOAuthSession {
+    let target = linearSignInTarget(chatSessionId: chatSessionId)
+    return try await sendDecodableCommand(
       action: "cto.startLinearMobileOAuth",
+      targetProjectId: target.projectId,
+      targetProjectRootPath: target.rootPath,
       as: LinearMobileOAuthSession.self
     )
+  }
+
+  /// (nil, nil) is the open project.
+  private func linearSignInTarget(chatSessionId: String?) -> (projectId: String?, rootPath: String?) {
+    chatSessionId.map(chatCommandScope(for:)) ?? (nil, nil)
+  }
+
+  /// The computer of a chat can take a Linear sign-in for the chat's project
+  /// now. A projectless chat and a scout's have no project to connect.
+  func canSignInToLinear(forChat sessionId: String) -> Bool {
+    !isPersonalChatScope(sessionId: sessionId) && botChatId(for: sessionId) == nil
+      && canInvokeChatRemoteAction("cto.startLinearMobileOAuth", sessionId: sessionId)
   }
 
   /// Forwards the captured authorization `code` + `state` to the desktop, which
   /// exchanges them (with its stored PKCE verifier) and stores the OAuth token.
   @MainActor
-  func completeLinearMobileOAuth(sessionId: String, code: String, state: String) async throws -> LinearConnectionStatus {
+  func completeLinearMobileOAuth(
+    sessionId: String, code: String, state: String, chatSessionId: String? = nil
+  ) async throws -> LinearConnectionStatus {
+    let target = linearSignInTarget(chatSessionId: chatSessionId)
+    let project = openProject
     let status = try await sendDecodableCommand(
       action: "cto.completeLinearMobileOAuth",
       args: ["sessionId": sessionId, "code": code, "state": state],
+      targetProjectId: target.projectId,
+      targetProjectRootPath: target.rootPath,
       as: LinearConnectionStatus.self
     )
+    guard target.projectId == nil else {
+      // The chat's project can be another one than the open one: ask again.
+      AccountLinearCache.shared.reset()
+      Task { await refreshLinearConnection() }
+      return status
+    }
+    linearConnectionChanged(to: status, of: project)
+    return status
+  }
+
+  /// `project`: the open project when the change was asked for.
+  @MainActor
+  private func linearConnectionChanged(to status: LinearConnectionStatus, of project: OpenProject) {
+    // The account's answers of the last minute are about the old connection.
+    AccountLinearCache.shared.reset()
+    guard isSameProject(project, shared: connectionIsShared(status.credentialStorage)) else {
+      // Another project opened meanwhile, and this answer is not about it.
+      Task { await refreshLinearConnection() }
+      return
+    }
     linearConnectionStatus = status
     Task { await refreshLinearWorkspaceTeamKeys(force: true) }
-    return status
   }
 
   /// Stores a manually-entered Linear API key on the desktop (authMode `manual`)
   /// and returns the recomputed, viewer-validated connection status.
   @MainActor
   func setLinearToken(_ token: String) async throws -> LinearConnectionStatus {
-    // Host-local only on current brains (viewerAllowed: false). Fail here rather
-    // than round-tripping a request the host will reject; older brains that
-    // advertise no policy still pass, keeping limited mode working.
+    // Fail here instead of a request that the computer refuses: for a time,
+    // computers took no key from a phone. One that sends no policy still passes.
     try requireInvokableRemoteAction("cto.setLinearToken")
+    let project = openProject
     let status = try await sendDecodableCommand(
       action: "cto.setLinearToken",
       args: ["token": token],
       as: LinearConnectionStatus.self
     )
-    linearConnectionStatus = status
-    Task { await refreshLinearWorkspaceTeamKeys(force: true) }
+    linearConnectionChanged(to: status, of: project)
     return status
   }
 
-  /// Clears the stored Linear credential on the desktop (affects the whole
-  /// machine) and returns the resulting disconnected status.
+  /// Disconnects Linear for the open project (on all its computers, when the
+  /// account keeps the connection) and returns the status after it: a key that
+  /// the computer has outside ADE still connects.
   @MainActor
   func clearLinearToken() async throws -> LinearConnectionStatus {
-    // Same viewer-denied contract as `setLinearToken` above.
+    // The owner's own phone may (`controllerAllowed`), and only live: a late
+    // disconnect could remove a newer connection. Older computers refuse it.
     try requireInvokableRemoteAction("cto.clearLinearToken")
+    let project = openProject
     let status = try await sendDecodableCommand(
       action: "cto.clearLinearToken",
       as: LinearConnectionStatus.self
     )
-    linearConnectionStatus = status
-    Task { await refreshLinearWorkspaceTeamKeys(force: true) }
+    linearConnectionChanged(to: status, of: project)
     return status
   }
 
@@ -38383,6 +38424,12 @@ extension SyncService: ChatThreadTransport {
     guard let key = chatThreadKey(for: sessionId), isCloudFleetKey(key.machineKey),
           let accountKey = cloudAccountMachineKey(fleetKey: key.machineKey) else { return nil }
     return await AccountCloudStore.shared.savedProof(accountMachineKey: accountKey, chatId: key.sessionId, artifactId: artifactId, fresh: fresh, using: self)
+  }
+
+  /// The same picture from the copy one of the chat's helpers saved, for a
+  /// proof this chat's own places don't have. On any machine the chat runs on.
+  func helperCloudChatProof(sessionId: String, artifactId: String, fresh: Bool = false) async -> CloudSavedChatProof? {
+    await AccountCloudStore.shared.helperSavedProof(chatId: chatThreadKey(for: sessionId)?.sessionId ?? sessionId, artifactId: artifactId, fresh: fresh, using: self)
   }
 
   /// Wakes the chat's own computer (a saved video's "Wake to play").

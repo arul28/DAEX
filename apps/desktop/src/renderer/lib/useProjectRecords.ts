@@ -9,6 +9,9 @@ import {
   PROJECT_RECORD_ICON_KEY,
   PROJECT_RECORD_NAME_KEY,
 } from "../../shared/projectRecord";
+import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
+import { basenameCrossPlatform } from "../../shared/pathDisplay";
+import type { OpenProjectBinding } from "../../shared/types";
 import type { ProjectDisplayNames } from "../../shared/types/projectDisplayName";
 
 /** Window event a display-name change fires, so every surface that shows names reads them again. */
@@ -16,6 +19,18 @@ export const PROJECT_DISPLAY_NAME_CHANGED_EVENT = "ade:project-display-name-chan
 
 export function announceProjectDisplayNameChanged(): void {
   window.dispatchEvent(new Event(PROJECT_DISPLAY_NAME_CHANGED_EVENT));
+}
+
+/**
+ * What a project shows once its display name is removed: its folder's name, or
+ * the repository's for a DAEX Cloud tab, whose `rootPath` names no folder.
+ */
+export function unnamedProjectName(
+  rootPath: string | null | undefined,
+  binding: OpenProjectBinding | null | undefined,
+): string | null {
+  const from = isAdeCloudBinding(binding) ? binding.gitOriginUrl?.replace(/\.git$/u, "") : rootPath;
+  return basenameCrossPlatform(from ?? "") || null;
 }
 
 export type ProjectRecordNames = {

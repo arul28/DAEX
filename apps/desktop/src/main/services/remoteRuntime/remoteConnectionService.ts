@@ -2235,6 +2235,14 @@ export class RemoteConnectionService {
     }
   }
 
+  /** Stops one forward `ensurePortForward` made. Never connects the machine. */
+  async closePortForward(
+    targetId: string,
+    request: Pick<RemoteRuntimePortForwardRequest, "remoteHost" | "remotePort">,
+  ): Promise<void> {
+    await this.pool.closeLocalPortForward(targetId, request);
+  }
+
   async browseDirectories(
     targetId: string,
     input: ProjectBrowseInput,

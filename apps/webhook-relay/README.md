@@ -55,7 +55,7 @@ and [D1](https://developers.cloudflare.com/d1/platform/pricing/) pricing before 
 | POST | `/linear/orgs/register` | Linear token | Store an organization's webhook signing secret. |
 | GET | `/linear/orgs/:organizationId/events` | Linear token or account token | Stored Linear events after a cursor. |
 | WebSocket | `/linear/orgs/:organizationId/subscribe` | same | Wake-up frames for one organization. |
-| GET | `/linear/oauth/callback` | none | Sends a Linear OAuth code on to `ade://linear-oauth`. |
+| GET | `/linear/oauth/callback` | none | Sends a Linear OAuth code on to `ade://linear-oauth`, or to DAEX Web's `/linear-return#…` when the computer marked the `state` for it (`shared/linearWebSignIn.ts`). |
 | various | `/linear/agent/(install\|status\|members/register\|settings\|subscribe)`, `/linear/agent/sessions/:id/(claim\|activities\|update\|start)` | account token | The Linear agent (see "Linear agent"). |
 | POST | `/cursor/register` | none | Register a Cursor webhook signing secret. |
 | POST | `/cursor/webhook` | Cursor HMAC | Cursor `statusChange` deliveries. |

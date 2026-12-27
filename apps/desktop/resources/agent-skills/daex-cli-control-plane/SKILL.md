@@ -32,15 +32,22 @@ window behaviour from Windows, a Windows installer from a Mac, an iPhone build
 with no Mac), do not stop at "cannot be verified from here". Look first:
 
 ```bash
-daex machines list --projects --capabilities --text  # online machines, projects, and read-only desktop capabilities
-daex devices --text                                  # simulators, emulators, screens and per-machine capabilities
+daex machines list --projects --capabilities --text  # online machines, live load, checks policy, projects & capabilities
+daex devices --text                                  # simulators, emulators, screens, live load & per-machine capabilities
 ```
 
-If one fits, ask the person once with `daex chat ask` ("Your Mac Studio is
-online. Run the Mac check there?"). Asking is the next step, not the end:
-once they say yes, run it there yourself with `--machine "<name>"`. How:
-**Other machines on the account** below and `references/machines.md`; devices
-and their limits: daex-computer-use `references/other-machines.md`.
+When one of the person's own local computers already has this project, is
+`healthy`, and the work is a normal, non-invasive check (tests/builds via
+`daex shell start --machine "<name>"`, or iOS/Android checks with `checks: auto`),
+run it directly without nagging first — unpushed commits sync automatically up
+to 16 MiB — and briefly state what ran where. Ask the person first (with
+`daex chat ask` for shells, or via DAEX's picker card for devices so you don't
+double-ask, quoting the live load or trade-off) if that computer is `busy` / low
+on memory / low battery, has `checks: ask`, does not have this project checked
+out yet (needs `--clone`), the job is heavy or opens windows on their desktop
+(App Control), or you need paid DAEX Cloud. How: **Other machines on the
+account** below and `references/machines.md`; devices and their limits:
+daex-computer-use `references/other-machines.md`.
 
 If none fits, the lists end with what this account can run on DAEX Cloud
 (Windows, for example, with a free 90-day trial). Read **daex-cloud**, then ask
@@ -159,13 +166,18 @@ Two launch options apply only when the user asks:
   to you when it finishes.
 - `--no-parent`: a separate top-level chat that does not report back.
 
+`--lead` starts the chat as a DAEX Lead, for a mission with its own crew; it
+keeps your access limits. `daex chat lead` makes your own chat one. Neither
+needs an approval. Only the user changes or ends a Lead, and a Lead can't be
+settled or snoozed.
+
 A DAEX Free Model (`opencode/ade-free/<alias>`) runs only in a chat of its own:
 a chat you start under yourself on one is refused at creation (with or
 without `--no-report`), and so is your message to such a chat linked to you.
 Use `--no-parent` for one, and only when the user asks. They share one daily
 allowance: `daex cloud hours --text` says what is left and when it resets; at
 0% none of them runs until then. GPT-6.2 Sol and GPT-6.1 Terra can stop sooner
-(no ad to show, or no GitHub connected): tell the user what the refusal says.
+(no ad, or unverified Free's smaller daily limit): pass on the refusal.
 
 DAEX is a mesh. You can read, message, interrupt, or stop any chat, whoever
 started it, but act on a chat that is not yours only when the user asks.
@@ -317,7 +329,7 @@ cross-project message or mutation routing.
 
 In a Claude chat, run another Claude model (Opus, Sonnet, Haiku) with the
 native `Agent` tool and its `model` override. It is a subagent in the same
-thread. Use a DAEX subagent chat for a model from another provider.
+chat. Use a DAEX subagent chat for a model from another provider.
 
 A raw background CLI (`codex exec` in a shell) is not tracked by DAEX. Prefer
 a DAEX subagent chat. If you must, close its stdin (`</dev/null`), capture the
@@ -575,6 +587,14 @@ user approves it in every permission mode. Never ask for a key in chat.
   link, or offer to search for it. Raise the card only with a real URL or
   command.
 
+The first account starts on all projects and all computers including DAEX
+Cloud. The person can change access on the card. If the account is off here,
+respect that choice. To request a separate account when the person asks,
+use `daex mcp servers add sentry --another "Personal" --reason "…"` with
+the actual server and account label. They can choose which accounts this
+project uses in Settings › Your projects. If more than one tool has the same
+import name, let them choose the source in Settings › Integrations.
+
 When the user named the server, raise the card at once. When it was your own
 idea, ask in words first. A server the user adds reaches this chat only after
 they press **Refresh chat** above the composer; ask them to. If a server says it
@@ -644,8 +664,10 @@ daex files push --machine "Windows PC" ./fixture.bin test/   # one file into you
 
 - A command refused because it needs another OS (macOS, Windows) names your
   online machines that can run it, with the `--machine "<name>"` to add, or the
-  DAEX Cloud option when none fits. Ask the person once, then run it there;
-  never call the check unverifiable.
+  DAEX Cloud option when none fits. Check `daex machines list --projects --text`:
+  run normal checks directly on a `healthy` own local computer without nagging,
+  or ask once (quoting the live load/cost) when busy, invasive, `checks: ask`,
+  or needing DAEX Cloud; never call the check unverifiable.
 
 - Put all the steps of a task in one `--machine` call (`-- sh -c "npm ci && npm test"`,
   or a script you run once). Each call opens a new shell there and syncs
@@ -662,10 +684,15 @@ daex files push --machine "Windows PC" ./fixture.bin test/   # one file into you
   with "· on <machine>" and the `daex chat read … --machine` command.
 - `--machine "a,b"` on `chat create` starts one child per machine.
 - An offline machine fails at once and nothing is queued; retry later.
-- Ask the user before you use another machine, and say which one and why
-  ("Your Windows PC is online. Run the Windows tests there?"). Do not spread
-  work across machines on your own. Asking is not a reason to stop: once they
-  say yes, do the work there.
+- Do not spread unrelated work across machines on your own. For normal
+  verification on a `healthy` own local computer that already has this project
+  (wrong OS/hardware here, tests, or `checks: auto` simulators/emulators), run
+  it directly without nagging and state briefly what ran where. Ask first
+  (quoting live load or trade-offs; let DAEX's picker card handle device asks
+  instead of double-asking) if the target is `busy` / low-memory / low-battery,
+  `checks: ask`, missing this project checkout (needs `--clone`), heavy or
+  invasive (App Control desktop windows), or paid DAEX Cloud. Asking is not a
+  reason to stop: once they say yes, do the work there.
 - Running a command there (tests on Windows) and moving this chat to another
   machine ("continue this on the Mac mini"): `references/machines.md`.
 

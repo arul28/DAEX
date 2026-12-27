@@ -45,6 +45,7 @@ const TOKEN_SHAPES: ReadonlyArray<RegExp> = [
   /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}/, // OpenAI
   /\bAIza[0-9A-Za-z_-]{35}\b/, // Google
   /\bnpm_[A-Za-z0-9]{36}\b/,
+  /\b(?:crsr|grok)_[A-Za-z0-9]{24,}/, // Cursor
 ];
 
 /** `.env` and `.env.<anything>` but the usual templates, ssh keys, `.netrc`, certificate bundles with their key. */

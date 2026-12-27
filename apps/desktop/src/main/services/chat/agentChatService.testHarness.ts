@@ -411,7 +411,7 @@ vi.mock("node:child_process", () => ({
       proc.stdin = null;
       proc.stdout = stdout;
       proc.stderr = stderr;
-      proc.pid = 99998;
+      proc.pid = undefined;
       proc.exitCode = null;
       proc.signalCode = null;
       proc.kill = vi.fn();
@@ -553,7 +553,12 @@ vi.mock("node:child_process", () => ({
         return proc;
       }),
       kill: vi.fn(),
-      pid: 99999,
+      // Only the tree-signal tests stub process.kill. A bare spy still calls
+      // the OS, and the exit hook can run after the stub has been restored.
+      get pid() {
+        const kill = process.kill;
+        return vi.isMockFunction(kill) && kill.getMockImplementation() ? 99999 : undefined;
+      },
     };
     return proc;
   }),
@@ -990,6 +995,32 @@ vi.mock("../../../shared/chatTranscript", async (importOriginal) => {
     parseAgentChatTranscript: parse,
     parseAgentChatTranscriptAsync: async (raw: string, options?: unknown) => parse(raw, options),
   };
+});
+
+// A whole-file read goes through the parser stand-in above, which holds the
+// rows a test gives it (none by default). The newest-bytes read never used it.
+vi.mock("./chatTranscriptFileRead", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./chatTranscriptFileRead")>();
+  const { parseAgentChatTranscript: parse } = await import("../../../shared/chatTranscript");
+  const { readHistoryFile, readHistoryFileSync } = await import("../storage/historyCompression");
+  const readThroughStandIn = (file: Buffer, sessionId: string) => {
+    let malformed = false;
+    const envelopes = parse(file.toString("utf8"), {
+      sessionIdFilter: sessionId,
+      onMalformedLine: () => { malformed = true; },
+    }).filter((entry) => entry.sessionId === sessionId);
+    const maxSequence = Math.max(0, ...envelopes.map((entry) => entry.sequence ?? 0));
+    return { envelopes, maxSequence, endsInProgress: false, malformed, tooLarge: false };
+  };
+  const readTranscriptFileSync: typeof actual.readTranscriptFileSync = (transcriptPath, sessionId) =>
+    readThroughStandIn(readHistoryFileSync(transcriptPath), sessionId);
+  const readTranscriptFile: typeof actual.readTranscriptFile = async (transcriptPath, sessionId, options) => {
+    options?.signal?.throwIfAborted();
+    return options?.newestBytes == null
+      ? readThroughStandIn(await readHistoryFile(transcriptPath), sessionId)
+      : actual.readTranscriptFile(transcriptPath, sessionId, options);
+  };
+  return { ...actual, readTranscriptFileSync, readTranscriptFile };
 });
 
 vi.mock("./cursorSdkPool", () => ({

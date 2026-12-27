@@ -29,7 +29,7 @@ import {
   openCodeMethodFormAnswer,
 } from "./openCodeAuthMethods";
 import { buildOpenCodeConfig, sharedOpenCodeProfileFor } from "./openCodeConfig";
-import { bumpOpenCodeCredentialsGeneration, readOpenCodeCredentials } from "./openCodeCredentials";
+import { bumpOpenCodeCredentialsGeneration, readOpenCodeCredentials, removeOpenCodeCredentialHere } from "./openCodeCredentials";
 import { forgetSyncedCloudLoginsFor } from "./openCodeCloudLoginSync";
 import { forgetRouteSecretsForSource } from "../chat/harnessPresetConfigHomes";
 import {
@@ -377,7 +377,7 @@ export async function setProviderKey(
 
 async function removeCredentials(client: OpenCodeClient, credentialIds: readonly string[]): Promise<void> {
   for (const credentialID of credentialIds) {
-    await client.credential.remove({ credentialID });
+    await removeOpenCodeCredentialHere(client, credentialID);
   }
 }
 

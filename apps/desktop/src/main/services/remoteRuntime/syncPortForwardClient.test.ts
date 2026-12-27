@@ -194,6 +194,27 @@ describe("SyncPortForwardClient", () => {
     expect(socket.destroyed).toBe(true);
   });
 
+  it("stops one forward's listener and lets the connection on it end by itself", async () => {
+    const servers: FakeServer[] = [];
+    const createServer = ((callback: (socket: net.Socket) => void) => {
+      servers.push(new FakeServer(callback));
+      return servers.at(-1) as unknown as net.Server;
+    }) as typeof net.createServer;
+    const client = new SyncPortForwardClient(createLoopbackConnection(), { createServer });
+    await client.ensureForward("127.0.0.1", 19836);
+    await client.ensureForward("127.0.0.1", 3000);
+    const socket = servers[0]!.accept();
+
+    await client.closeForward("127.0.0.1", 19836);
+
+    expect(servers.map((server) => server.address() === null)).toEqual([true, false]);
+    expect(socket.destroyed).toBe(false);
+    // Asked for again, the port gets a new listener, not the closed one.
+    await client.ensureForward("127.0.0.1", 19836);
+    expect(servers).toHaveLength(3);
+    client.dispose();
+  });
+
   it("carries the driver's loopback stream port over the account relay", async () => {
     // The Mac Desktop live view names loopback on the Mac that owns the
     // display. When the paired route is the relay (both machines signed in to

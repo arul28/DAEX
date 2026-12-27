@@ -170,7 +170,7 @@ function windowsSandboxSetupNotice(state: MuseEventMapperState, output: string, 
 const MUSE_REFUSAL_CATEGORY = /^[a-z][a-z0-9_-]{0,39}$/i;
 
 /**
- * Muse 1.4.28 serves `session/tokenUsage.refusal` when the provider's safety
+ * Since 1.4.28 Muse serves `session/tokenUsage.refusal` when the provider's safety
  * filter stopped a completion (`finishReason: content_filter`). Word it the way
  * the person saw it, once per turn, from metadata only: the policy category and
  * whether the reply was cut short. An older host serves no `refusal`, so a bare
@@ -507,8 +507,16 @@ function mapSettledOnlyItem(
   }
 }
 
+/**
+ * The draft of a tool call's arguments, streamed as its own item beside every
+ * call since 1.5.4 (experimental, so the SDK does not type it). The call's own
+ * item carries the arguments, so the draft is never drawn, on any fallback.
+ */
+const MUSE_DRAFT_ARGUMENTS_KIND = "toolCallArguments";
+
 function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMapperState): AgentChatEvent[] {
   noteItemFacts(item, state);
+  if (item.kind === MUSE_DRAFT_ARGUMENTS_KIND) return [];
   if (MUSE_SETTLED_ONLY_KINDS.has(item.kind)) return [];
   const turnId = itemTurnId(item, context, state);
   const itemId = item.itemId;
@@ -621,6 +629,7 @@ function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMap
  */
 export function mapItemCompleted(item: Item, context: MuseMapContext, state: MuseEventMapperState): AgentChatEvent[] {
   noteItemFacts(item, state);
+  if (item.kind === MUSE_DRAFT_ARGUMENTS_KIND) return [];
   const turnId = itemTurnId(item, context, state);
   const itemId = item.itemId;
   const settled = mapSettledOnlyItem(item, context, state, turnId);
@@ -795,6 +804,7 @@ function mapDelta(params: ItemDeltaParams, context: MuseMapContext, state: MuseE
   const field = params.field ?? "text";
   const kind = state.kindByItemId.get(itemId);
   const key = `${itemId}:${field}`;
+  if (kind === MUSE_DRAFT_ARGUMENTS_KIND) return [];
   state.streamedByItemField.set(key, `${state.streamedByItemField.get(key) ?? ""}${params.delta}`);
   const turnId = state.turnByItemId.get(itemId) ?? context.activeTurnId ?? undefined;
   if (!params.delta) return [];

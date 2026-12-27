@@ -556,6 +556,7 @@ export function LinearQuickViewButton({
               onIssueAction={async () => undefined}
               onConnectionVisibilityChange={setVisible}
               onOpenLinearSettings={openLinearSettings}
+              onLeave={close}
               onQuickViewChange={(data) => {
                 cachedQuickViewRef.current = data;
                 setQuickView(data);

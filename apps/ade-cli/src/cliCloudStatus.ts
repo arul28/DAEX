@@ -258,8 +258,10 @@ export function formatCloudStatus(value: unknown): string {
     const rate = boxMac
       ? typeof box.ratePerMinute === "number" ? `${words.count(box.ratePerMinute)} a minute` : "—"
       : cloudRateText(box.hoursRate, words);
+    const borrower = isRecord(box.borrowedBy) ? box.borrowedBy : null;
+    const usedBy = borrower ? ` used by ${typeof borrower.title === "string" ? `"${borrower.title}"` : `chat ${String(borrower.chatId ?? "")}`.trimEnd()}` : "";
     return [
-      lane ? boxName(box) : `(no lane) ${boxName(box)}`,
+      lane ? boxName(box) : usedBy ? `(borrowed) ${boxName(box)}${usedBy}` : `(no lane) ${boxName(box)}`,
       boxMac ? (size || String(box.sizeLabel ?? "Mac")) : size,
       computerPrices.has(String(box.instanceId)) ? priceNowText(computerPrices.get(String(box.instanceId))!) : rate,
       notJoined && !boxMac ? `${state}, not joined to ${BRAND.NAME} yet` : state,

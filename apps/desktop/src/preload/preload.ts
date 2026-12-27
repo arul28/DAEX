@@ -55,6 +55,7 @@ import type {
 } from "../shared/composioConnections";
 import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowserLoginCapture";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
+import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
 import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
@@ -178,8 +179,14 @@ import { createMacDesktopBridge } from "./macDesktopPreload";
 import { createAndroidEmulatorBridge } from "./androidEmulatorPreload";
 import type { AndroidEmulatorEvent } from "../shared/types/androidEmulator";
 import { createRemoteTargetGate, type RemoteTargetGate } from "./remoteTargetGate";
-import { adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../shared/adeCloud/binding";
+import { adeCloudAccountProjectId, adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../shared/adeCloud/binding";
 import { ADE_CLOUD_NEEDS_LANE_SENTENCE, createAdeCloudAccountReader, type AdeCloudAccountReaderDeps } from "../shared/adeCloud/accountReader";
+import {
+  isAccountProjectConnectionCall,
+  type AccountProjectConnectionAnswer,
+  type AccountProjectConnectionCall,
+} from "../shared/adeCloud/projectConnections";
+import type { AccountProjectSettingChange, AccountProjectSettingValues } from "../shared/adeCloud/projectSettings";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { AdeCloudAccountCallFn } from "../shared/adeCloud/accountCalls";
 import { markExpected } from "../shared/expectedError";
@@ -564,6 +571,8 @@ import type {
   AgentCliLoginStatus,
   AgentCliLoginSubmitCodeArgs,
   AiApiKeyVerificationResult,
+  AiProviderModelListArgs,
+  AiProviderModelListResult,
   AiProviderSignInCheck,
   AiVerifyProviderSignInArgs,
   AiConfig,
@@ -2641,6 +2650,7 @@ const adeCloudAccountReader = createAdeCloudAccountReader({
   }) as ReturnType<AdeCloudAccountReaderDeps["cloud"]>,
   github: () => ((request, options) => ipcRenderer.invoke(IPC.githubDirectRequest, request, options ?? {})) as ReturnType<AdeCloudAccountReaderDeps["github"]>,
   accountCall: () => ((call) => ipcRenderer.invoke(IPC.adeCloudAccountCall, call)) as AdeCloudAccountCallFn,
+  takesLinearSignIn: true,
 });
 
 /**
@@ -2677,6 +2687,10 @@ function adeCloudRefusal(): Error {
 /** Listing reads a resting connection still asks its computer for: the account has no list of its own for them. */
 const RESTING_CONNECTION_OWN_READS = new Set(["lane.list", "session.list", "chat.listSessions"]);
 
+/** A change of the project's own Linear or Jira connection: main makes it in the account vault, with no computer. */
+const callProjectConnection = (projectId: string, request: Omit<AccountProjectConnectionCall, "projectId">): Promise<AccountProjectConnectionAnswer> =>
+  ipcRenderer.invoke(IPC.adeCloudProjectConnection, { ...request, projectId: adeCloudAccountProjectId(projectId) } satisfies AccountProjectConnectionCall);
+
 /**
  * The machine gate, with ADE Cloud reads answered here. For ADE Cloud as a
  * machine, every call is answered or refused here. For a resting cloud
@@ -2692,9 +2706,15 @@ function withAdeCloudAccountReads(gate: RemoteTargetGate): RemoteTargetGate {
       const restingConnection = tabOnAdeCloud || savedKey ? null : restingCloudTargets.get(targetId) ?? null;
       const restingPin = savedKey != null || restingConnection != null;
       if (!tabOnAdeCloud && !restingPin) return gate.invoke<T>(channel, targetId, payload);
+      const projectId = typeof payload.projectId === "string" ? payload.projectId : "";
       if (channel === IPC.remoteRuntimeCallAction) {
-        const projectId = typeof payload.projectId === "string" ? payload.projectId : "";
         const request = (payload.request ?? {}) as { domain?: string; action?: string; args?: unknown; arg?: unknown };
+        if (tabOnAdeCloud && isAccountProjectConnectionCall(request.domain, request.action)) {
+          const changed = await callProjectConnection(projectId, {
+            domain: String(request.domain), action: String(request.action), args: request.args, arg: request.arg,
+          });
+          if (changed.handled) return { domain: request.domain, action: request.action, result: changed.result, statusHints: {} } as T;
+        }
         if (restingConnection && RESTING_CONNECTION_OWN_READS.has(`${String(request.domain ?? "")}.${String(request.action ?? "")}`)) {
           return gate.invoke<T>(channel, targetId, payload);
         }
@@ -2975,6 +2995,13 @@ async function localizeRemoteLanePreviewInfo(
   };
 }
 
+const invokeLocalRuntime = <T>(
+  channel: string,
+  rootPath: string | null | undefined,
+  payload: unknown,
+  options?: { isCancelled?: () => boolean; signal?: AbortSignal },
+): Promise<T> => windowBindingChanges.invokeLocalRuntime<T>(channel, rootPath, payload, options);
+
 async function callLocalProjectActionIfBound<T>(
   domain: string,
   action: string,
@@ -2989,10 +3016,14 @@ async function callLocalProjectActionIfBound<T>(
   checkBeforeBind();
   if (!binding) return { handled: false };
   const checkAfterInvoke = captureProjectBinding(guardBinding);
-  const response = (await ipcRenderer.invoke(IPC.localRuntimeCallAction, {
-    rootPath: binding.rootPath,
-    request: { domain, action, ...request },
-  })) as RemoteRuntimeActionResult;
+  const response = await invokeLocalRuntime<RemoteRuntimeActionResult>(
+    IPC.localRuntimeCallAction,
+    binding.rootPath,
+    {
+      rootPath: binding.rootPath,
+      request: { domain, action, ...request },
+    },
+  );
   checkAfterInvoke();
   return { handled: true, result: response.result as T };
 }
@@ -3009,10 +3040,14 @@ async function callLocalProjectActionStrictIfBound<T>(
   checkBeforeBind();
   if (!binding) return { handled: false };
   const checkAfterInvoke = captureProjectBinding();
-  const response = (await ipcRenderer.invoke(IPC.localRuntimeCallAction, {
-    rootPath: binding.rootPath,
-    request: { domain, action, ...request },
-  })) as RemoteRuntimeActionResult;
+  const response = await invokeLocalRuntime<RemoteRuntimeActionResult>(
+    IPC.localRuntimeCallAction,
+    binding.rootPath,
+    {
+      rootPath: binding.rootPath,
+      request: { domain, action, ...request },
+    },
+  );
   checkAfterInvoke();
   return { handled: true, result: response.result as T };
 }
@@ -3298,10 +3333,14 @@ async function callPinnedRuntimeAction<T>(
     });
     return response.result as T;
   }
-  const response = (await ipcRenderer.invoke(IPC.localRuntimeCallAction, {
-    rootPath: pin.rootPath,
-    request: { domain, action, ...request },
-  })) as RemoteRuntimeActionResult;
+  const response = await invokeLocalRuntime<RemoteRuntimeActionResult>(
+    IPC.localRuntimeCallAction,
+    pin.rootPath,
+    {
+      rootPath: pin.rootPath,
+      request: { domain, action, ...request },
+    },
+  );
   return response.result as T;
 }
 
@@ -3395,11 +3434,11 @@ async function callPinnedRuntimeSync<T>(
       params,
     });
   }
-  return (await ipcRenderer.invoke(IPC.localRuntimeCallSync, {
+  return invokeLocalRuntime<T>(IPC.localRuntimeCallSync, pin.rootPath, {
     rootPath: pin.rootPath,
     method,
     params,
-  })) as T;
+  });
 }
 
 /**
@@ -3470,13 +3509,24 @@ function callCloudPhone<T>(action: string, args: Record<string, unknown>, pin: O
  */
 async function callProviderLogins<T>(action: string, args: Record<string, unknown>, pin: OpenProjectBinding | null | undefined): Promise<T> {
   const thisComputer = () => ipcRenderer.invoke(IPC.providerLoginsCall, { action, args: { ...args } }) as Promise<T>;
-  if (unpinnedProviderLoginsGoHere(pin)) return await thisComputer();
+  if (unpinnedAccountCallsGoHere(pin)) return await thisComputer();
   return await callPinnedOrBoundRuntimeActionOr<T>(pin, "provider_logins", action, { args: { ...args } }, thisComputer);
 }
 
-/** An unpinned `provider_logins` call on a tab bound to ADE Cloud: this computer answers it (`callProviderLogins`). */
-function unpinnedProviderLoginsGoHere(pin: OpenProjectBinding | null | undefined): boolean {
+/** An unpinned call about the person's AI accounts on a tab bound to ADE Cloud: this computer answers it (`callProviderLogins`, `callAccountUsage`). */
+function unpinnedAccountCallsGoHere(pin: OpenProjectBinding | null | undefined): boolean {
   return !pin && isAdeCloudBinding(currentProjectBinding);
+}
+
+/**
+ * The limits and usage of the person's AI accounts, as `callProviderLogins`:
+ * a tab bound to ADE Cloud has no computer to ask, so this computer answers,
+ * as in a window with no project.
+ */
+async function callAccountUsage<T>(action: string, channel: string, args: Record<string, unknown> | null, pin: OpenProjectBinding | null | undefined): Promise<T> {
+  const thisComputer = () => (args ? ipcRenderer.invoke(channel, args) : ipcRenderer.invoke(channel)) as Promise<T>;
+  if (unpinnedAccountCallsGoHere(pin)) return await thisComputer();
+  return await callPinnedOrBoundRuntimeActionOr<T>(pin, "usage", action, args ? { args } : {}, thisComputer);
 }
 
 /**
@@ -4116,11 +4166,11 @@ async function callLocalProjectSyncIfBound<T>(
   checkBeforeBind();
   if (!binding) return { handled: false };
   const checkAfterInvoke = captureProjectBinding();
-  const result = (await ipcRenderer.invoke(IPC.localRuntimeCallSync, {
+  const result = await invokeLocalRuntime<T>(IPC.localRuntimeCallSync, binding.rootPath, {
     rootPath: binding.rootPath,
     method,
     params,
-  })) as T;
+  });
   checkAfterInvoke();
   return { handled: true, result };
 }
@@ -4644,6 +4694,7 @@ function repollActiveRemoteRuntimeEventsNow(): void {
 // subsystem; the active-binding pump below stays here and shares its helpers.
 const pinnedRuntimeEvents = createPinnedRuntimeEvents({
   ipcRenderer,
+  invokeLocalRuntime,
   toWrappedEvent,
   syncPtyDataSubscriptions: (settleBindingKey) => syncPtyDataSubscriptions(settleBindingKey),
   isPtyDataFilteringConfigured: () => ptyDataSubscriptionsConfigured,
@@ -4664,6 +4715,7 @@ const startPinnedRuntimeEventPump =
 // list then instead of waiting for the window to become visible again.
 const activeRuntimeEventResyncListeners = new Set<() => void>();
 let remoteRuntimeEventPollFailed = false;
+let activeRuntimeEventPollAbort: AbortController | null = null;
 
 function notifyActiveRuntimeEventResync(): void {
   for (const listener of [...activeRuntimeEventResyncListeners]) {
@@ -4683,6 +4735,8 @@ function subscribeActiveRuntimeEventResync(listener: () => void): () => void {
 }
 
 function clearPendingRemoteRuntimeEventPoll(): void {
+  activeRuntimeEventPollAbort?.abort();
+  activeRuntimeEventPollAbort = null;
   if (!remoteRuntimeEventTimer) return;
   clearTimeout(remoteRuntimeEventTimer);
   remoteRuntimeEventTimer = null;
@@ -4826,6 +4880,7 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
   let nextDelayMs: number | null = null;
   let pollingBindingKey: string | null = null;
   let pollingGeneration = projectBindingGeneration;
+  let pollAbort: AbortController | null = null;
   try {
     const binding = await getProjectRuntimeBinding();
     if (!binding) {
@@ -4882,23 +4937,39 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
     } satisfies RemoteRuntimeStreamEventsRequest;
     const suppressingInitialRemoteReplay =
       binding.kind === "remote" && request.replay === false;
-    const batch =
-      binding.kind === "remote"
-        ? ((await ipcRenderer.invoke(IPC.remoteRuntimeStreamEvents, {
-            id: binding.targetId,
-            projectId: binding.projectId,
-            request,
-            ...(remoteRuntimeEventCatchUpInProgress ? { forceResync: true } : {}),
-          })) as RemoteRuntimeStreamEventsResult)
-        : ((await ipcRenderer.invoke(IPC.localRuntimeStreamEvents, {
-            rootPath: binding.rootPath,
-            request,
-          })) as RemoteRuntimeStreamEventsResult);
-
-    if (
+    const isStaleActivePoll = (): boolean =>
       currentProjectBinding?.key !== pollingBindingKey ||
-      projectBindingGeneration !== pollingGeneration
-    ) {
+      projectBindingGeneration !== pollingGeneration;
+    let batch: RemoteRuntimeStreamEventsResult;
+    if (binding.kind === "remote") {
+      batch = (await ipcRenderer.invoke(IPC.remoteRuntimeStreamEvents, {
+        id: binding.targetId,
+        projectId: binding.projectId,
+        request,
+        ...(remoteRuntimeEventCatchUpInProgress ? { forceResync: true } : {}),
+      })) as RemoteRuntimeStreamEventsResult;
+    } else {
+      pollAbort = new AbortController();
+      activeRuntimeEventPollAbort = pollAbort;
+      if (isStaleActivePoll()) pollAbort.abort();
+      batch = await invokeLocalRuntime<RemoteRuntimeStreamEventsResult>(
+        IPC.localRuntimeStreamEvents,
+        binding.rootPath,
+        {
+          rootPath: binding.rootPath,
+          request,
+        },
+        {
+          isCancelled: isStaleActivePoll,
+          signal: pollAbort.signal,
+        },
+      );
+    }
+
+    if (isStaleActivePoll()) {
+      if (binding.kind === "local" && currentProjectBinding?.key !== binding.key) {
+        pinnedRuntimeEvents.releaseRuntimeEventSubscriptionIfUnpinned(binding);
+      }
       nextDelayMs = 0;
       return;
     }
@@ -4979,6 +5050,9 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
       nextDelayMs = 2_000;
     }
   } finally {
+    if (pollAbort && activeRuntimeEventPollAbort === pollAbort) {
+      activeRuntimeEventPollAbort = null;
+    }
     remoteRuntimeEventInFlight = false;
     if (remoteRuntimeEventRepollWhenDone) {
       remoteRuntimeEventRepollWhenDone = false;
@@ -5588,8 +5662,9 @@ function subscribeUsageUpdateEvents(
 ): () => void {
   const removePinned = subscribePinnedFanoutEvents(pin, remoteUsageUpdateEventFanout, cb, "usage.onUpdate");
   if (removePinned) return removePinned;
+  // Where the reads go (`callAccountUsage`): this computer with no project, or on ADE Cloud.
   const removeLocal = subscribeLocalUsageUpdateEvents((payload) => {
-    if (!currentProjectBinding) cb(payload);
+    if (!currentProjectBinding || unpinnedAccountCallsGoHere(null)) cb(payload);
   });
   const removeRemote = subscribeRemoteUsageUpdateEvents((payload) => {
     if (currentProjectBinding) cb(payload);
@@ -7236,6 +7311,9 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.projectAccountAdd, { origin }),
     accountRemove: async (projectId: string): Promise<AccountProjectChangeResult> =>
       ipcRenderer.invoke(IPC.projectAccountRemove, { projectId }),
+    // The account server publishes the project: no computer, so no pin.
+    accountPublish: async (projectId: string, input: PublishProjectInput): Promise<AccountProjectPublishAnswer> =>
+      ipcRenderer.invoke(IPC.projectAccountPublish, { projectId, input }),
     findForRepo: bindInvokeWithArg<{
       repoOwner: string;
       repoName: string;
@@ -7267,17 +7345,20 @@ const adeBridge = {
         // not wait for them (`abandonPendingRemoteChanges`).
         windowBindingChanges.supersedePendingRemoteOpen();
         windowBindingChanges.abandonPendingRemoteChanges();
-        // Binding listeners run synchronously. Guard mutations before
-        // publishing the optimistic target, through success or rollback.
-        rememberProjectBinding(nextBinding);
-        return windowBindingChanges.queue(
+        const trackedSwitch = windowBindingChanges.trackLocalSwitch(normalizedRootPath);
+        // Queue (and synchronously dispatch when idle) BEFORE notifying
+        // binding listeners so IPC.projectSwitchToPath is ahead of any local
+        // runtime reads triggered synchronously by `rememberProjectBinding`.
+        const queued = windowBindingChanges.queue(
           "local",
           (binding) => binding.kind === "local" && binding.rootPath === normalizedRootPath,
           async (isLatest) => {
             try {
               // No clear around the switch: the read caches are per copy, and
               // none keeps an answer read while this change is on its way.
-              const project = await ipcRenderer.invoke(IPC.projectSwitchToPath, { rootPath: normalizedRootPath }) as ProjectInfo;
+              const invokePromise = ipcRenderer.invoke(IPC.projectSwitchToPath, { rootPath: normalizedRootPath }) as Promise<ProjectInfo>;
+              trackedSwitch.markDispatched();
+              const project = await invokePromise;
               // A later press owns the binding now; this answer is only its project.
               if (isLatest()) {
                 rememberProjectBinding(
@@ -7286,15 +7367,22 @@ const adeBridge = {
                     : localProjectBindingForRoot(project?.rootPath ?? normalizedRootPath),
                 );
               }
+              trackedSwitch.finish("succeeded");
               return project;
             } catch (error) {
+              trackedSwitch.markDispatched();
               // Exactly what main holds, never this switch's optimistic binding
               // (or an earlier one's that nobody confirmed).
               if (isLatest()) await windowBindingChanges.adoptMainBinding(isLatest, previousBinding);
+              trackedSwitch.finish("failed");
               throw error;
             }
           },
         );
+        // Binding listeners run synchronously. Guard mutations before
+        // publishing the optimistic target, through success or rollback.
+        rememberProjectBinding(nextBinding);
+        return queued;
       });
     },
     inspectRemoval: async (rootPath: string): Promise<ProjectRemovalReport> =>
@@ -7988,6 +8076,12 @@ const adeBridge = {
             () => ipcRenderer.invoke(IPC.aiVerifyApiKey, { provider }),
           ),
       ),
+    // Asked by the machine that runs the chats, so its own network is the one that counts.
+    loadProviderModels: (
+      args: AiProviderModelListArgs, pin?: OpenProjectBinding | null
+    ): Promise<AiProviderModelListResult> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "ai", "loadProviderModels", { args }, () =>
+        ipcRenderer.invoke(IPC.aiLoadProviderModels, args)),
     // Runs the provider's own sign-in check on the pinned machine (up to
     // 20 s), so the status cache is stale on both sides of it.
     verifyProviderSignIn: async (
@@ -8771,7 +8865,11 @@ const adeBridge = {
         });
       }
       if (pin) {
-        return ipcRenderer.invoke(IPC.localRuntimeListActionRegistry, { rootPath: pin.rootPath });
+        return invokeLocalRuntime<AdeActionRegistryEntry[]>(
+          IPC.localRuntimeListActionRegistry,
+          pin.rootPath,
+          { rootPath: pin.rootPath },
+        );
       }
       noteDefaultMachineRoute("actions", "listRegistry", "actions.listRegistry");
       const binding = await getRemoteProjectBinding({ fresh: true });
@@ -8783,9 +8881,13 @@ const adeBridge = {
       }
       const localBinding = await getLocalProjectBinding({ fresh: true });
       if (localBinding) {
-        return ipcRenderer.invoke(IPC.localRuntimeListActionRegistry, {
-          rootPath: localBinding.rootPath,
-        });
+        return invokeLocalRuntime<AdeActionRegistryEntry[]>(
+          IPC.localRuntimeListActionRegistry,
+          localBinding.rootPath,
+          {
+            rootPath: localBinding.rootPath,
+          },
+        );
       }
       return ipcRenderer.invoke(IPC.adeActionsListRegistry);
     },
@@ -9022,16 +9124,17 @@ const adeBridge = {
     // without it, the tab's own binding answers.
     getAdeStats: async (args: GetAdeUsageStatsArgs = {}, pin?: OpenProjectBinding | null): Promise<AdeUsageStats | null> => {
       const normalizedArgs: GetAdeUsageStatsArgs = { ...args, scope: args.scope ?? "machine" };
+      if (normalizedArgs.scope !== "project") return callAccountUsage<AdeUsageStats | null>("getAdeUsageStats", IPC.usageGetAdeStats, normalizedArgs, pin);
       return callPinnedOrBoundRuntimeActionOr<AdeUsageStats | null>(pin, "usage", "getAdeUsageStats", { args: normalizedArgs }, () =>
         ipcRenderer.invoke(IPC.usageGetAdeStats, normalizedArgs),
       );
     },
     // `pin` reads one machine's snapshot (a Settings page for that machine);
     // without it, the tab's own binding answers.
-    getSnapshot: bindScopedInvokeWithoutArgs<UsageSnapshot | null>("usage", "getUsageSnapshot", IPC.usageGetSnapshot),
-    refresh: bindScopedInvokeWithoutArgs<UsageSnapshot | null>("usage", "forceRefresh", IPC.usageRefresh),
-    refreshHistory: bindScopedInvokeWithoutArgs<UsageSnapshot | null>("usage", "refreshHistory", IPC.usageRefreshHistory),
-    noteDemand: bindScopedInvokeWithoutArgs<UsageSnapshot | null>("usage", "noteQuotaDemand", IPC.usageNoteDemand),
+    getSnapshot: (pin?: OpenProjectBinding | null) => callAccountUsage<UsageSnapshot | null>("getUsageSnapshot", IPC.usageGetSnapshot, null, pin),
+    refresh: (pin?: OpenProjectBinding | null) => callAccountUsage<UsageSnapshot | null>("forceRefresh", IPC.usageRefresh, null, pin),
+    refreshHistory: (pin?: OpenProjectBinding | null) => callAccountUsage<UsageSnapshot | null>("refreshHistory", IPC.usageRefreshHistory, null, pin),
+    noteDemand: (pin?: OpenProjectBinding | null) => callAccountUsage<UsageSnapshot | null>("noteQuotaDemand", IPC.usageNoteDemand, null, pin),
     // `pin` spends on the machine whose snapshot showed the credit (a Settings
     // page or chat on another machine); without it, the tab's binding answers.
     consumeResetCredit: async (args: {
@@ -9039,9 +9142,7 @@ const adeBridge = {
       /** The kind the person confirmed; the host spends nothing if its next differs. */
       kind?: UsageResetCreditKind;
     }, pin?: OpenProjectBinding | null): Promise<UsageResetCreditResult> =>
-      callPinnedOrBoundRuntimeActionOr(pin, "usage", "consumeResetCredit", { args }, () =>
-        ipcRenderer.invoke(IPC.usageConsumeResetCredit, args),
-      ),
+      callAccountUsage("consumeResetCredit", IPC.usageConsumeResetCredit, args, pin),
     getCostBreakdown: bindScopedInvoke<GetAdeUsageCostBreakdownArgs, AdeUsageCostBreakdown | null>("usage", "getCostBreakdown", IPC.usageGetCostBreakdown),
     getModelDetail: bindScopedInvoke<GetAdeUsageModelDetailArgs, AdeUsageModelDetail | null>("usage", "getModelDetail", IPC.usageGetModelDetail),
     // The models the machine `pin` names can run, with their registry
@@ -11664,6 +11765,7 @@ const adeBridge = {
     getOwnerSnapshot: async (
       args: ComputerUseOwnerSnapshotArgs,
       pin?: OpenProjectBinding | null,
+      options?: { fresh?: boolean },
     ): Promise<ComputerUseOwnerSnapshot> =>
       pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<ComputerUseOwnerSnapshot>(
@@ -11674,7 +11776,10 @@ const adeBridge = {
           )
         : computerUseOwnerSnapshotCache.get(
             serializeIpcCacheArgs(args),
-            boundCopyCacheLoad(pin, "computer_use_artifacts", "getOwnerSnapshot", { args }),
+            {
+              ...boundCopyCacheLoad<ComputerUseOwnerSnapshot>(pin, "computer_use_artifacts", "getOwnerSnapshot", { args }),
+              force: options?.fresh === true,
+            },
           ),
     deleteArtifacts: async (
       args: ComputerUseArtifactDeleteArgs,
@@ -11749,6 +11854,13 @@ const adeBridge = {
         { args },
         () => ipcRenderer.invoke(IPC.computerUseReadArtifactPreview, args),
       ),
+    // One bounded slice of a stored proof's original file. The computer the pin
+    // names keeps the read inside its own artifacts folder. There is no unpinned route.
+    readArtifactRange: (
+      args: { uri: string; offset: number; length: number },
+      pin: OpenProjectBinding,
+    ): Promise<{ totalSize: number; offset: number; data: string }> =>
+      callPinnedRuntimeAction(pin, "computer_use_artifacts", "readArtifactRange", { args }),
     // The loopback server proof videos play from. One per app launch, so the
     // first answer is kept; a failed ask is not, so the next one retries.
     mediaBaseUrl: (): Promise<string | null> => {
@@ -13667,7 +13779,7 @@ const adeBridge = {
      * keyring and its prompt belong to that computer.
      */
     allowKeychain: async (args: { provider: "antigravity"; slot?: "personal" | "business" | null }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> => {
-      if (pin?.kind === "remote" || (!pin && !unpinnedProviderLoginsGoHere(pin) && await getRemoteProjectBinding())) {
+      if (pin?.kind === "remote" || (!pin && !unpinnedAccountCallsGoHere(pin) && await getRemoteProjectBinding())) {
         throw new Error(thisDesktopOnlyRefusal("provider_logins", "allowKeychain") ?? "Run this on that computer.");
       }
       return await ipcRenderer.invoke(IPC.providerLoginsCall, { action: "allowKeychain", args: { ...args } }) as ProviderLoginSyncStatus;
@@ -15728,7 +15840,7 @@ const adeBridge = {
    * rejecting when no brain is reachable.
    */
   mcpRegistry: {
-    context: (args: { projectRoot: string | null }): Promise<McpRegistryContext> =>
+    context: (args: { projectRoot: string | null; remoteOrigin?: string | null }): Promise<McpRegistryContext> =>
       ipcRenderer.invoke(IPC.mcpRegistryContext, args),
     check: (args: { servers: McpRegistryServer[] }): Promise<McpRegistryResult<McpRegistryCheck>> =>
       ipcRenderer.invoke(IPC.mcpRegistryCheck, args),
@@ -15739,19 +15851,19 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.mcpRegistrySetSecret, args),
     removeSecret: (args: McpRegistrySecretRef): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryRemoveSecret, args),
-    syncWhere: (args: { server: string; where: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+    syncWhere: (args: { server: string; connectionId?: string; where: WhereScope | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistrySyncWhere, args),
-    pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
+    pruneSecrets: (args: { server: string; connectionId?: string; keep: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryPruneSecrets, args),
     scan: (args: { projectRoot: string | null }): Promise<McpRegistryScan> =>
       ipcRenderer.invoke(IPC.mcpRegistryScan, args),
-    import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }): Promise<McpRegistryImportResult> =>
+    import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string }): Promise<McpRegistryImportResult> =>
       ipcRenderer.invoke(IPC.mcpRegistryImport, args),
     signIn: (args: { server: McpRegistryServer }): Promise<McpRegistrySignInResult> =>
       ipcRenderer.invoke(IPC.mcpRegistrySignIn, args),
     cancelSignIn: (args: { server: string }): Promise<boolean> =>
       ipcRenderer.invoke(IPC.mcpRegistryCancelSignIn, args),
-    signOut: (args: { server: string }): Promise<McpRegistryResult<null>> =>
+    signOut: (args: { server: string; connectionId?: string }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistrySignOut, args),
     /**
      * Registry servers a chat's running agent lacks or still has after a removal, read on the
@@ -16763,6 +16875,10 @@ const adeBridge = {
         projectConfigSnapshotCache.clear();
       }
     },
+    getAccountValues: async (pin: OpenProjectBinding): Promise<AccountProjectSettingValues> =>
+      callPinnedRuntimeAction(pin, "account_project_settings", "get"),
+    setAccountValue: async (args: AccountProjectSettingChange, pin: OpenProjectBinding): Promise<AccountProjectSettingValues> =>
+      callPinnedRuntimeAction(pin, "account_project_settings", "set", { args }),
   },
   zoom: {
     getLevel: (): number => webFrame.getZoomLevel(),
@@ -17051,7 +17167,8 @@ const adeBridge = {
       }
       return ipcRenderer.invoke(IPC.ctoClearLinearOAuthClient);
     },
-    startLinearOAuth: bindScopedInvokeWithoutArgs<CtoStartLinearOAuthResult>("linear_oauth", "startSession", IPC.ctoStartLinearOAuth),
+    startLinearOAuth: async (pin?: OpenProjectBinding | null): Promise<CtoStartLinearOAuthResult> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "linear_oauth", "startSession", {}, () => ipcRenderer.invoke(IPC.ctoStartLinearOAuth)),
     getLinearOAuthSession: async (
       args: CtoGetLinearOAuthSessionArgs,
       pin?: OpenProjectBinding | null,
@@ -17062,6 +17179,17 @@ const adeBridge = {
         "getSession",
         { arg: args.sessionId },
         () => ipcRenderer.invoke(IPC.ctoGetLinearOAuthSession, args),
+      ),
+    cancelLinearOAuth: async (
+      args: CtoGetLinearOAuthSessionArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<CtoGetLinearOAuthSessionResult> =>
+      callPinnedOrBoundRuntimeActionOr(
+        pin,
+        "linear_oauth",
+        "cancelSession",
+        { args },
+        () => ipcRenderer.invoke(IPC.ctoCancelLinearOAuth, args),
       ),
     runProjectScan: bindScopedInvokeWithoutArgs<CtoRunProjectScanResult>("cto_state", "runProjectScan", IPC.ctoRunProjectScan),
     getAttention: bindScopedInvokeWithoutArgs<CtoAttentionState>("cto_state", "getAttention", IPC.ctoGetAttention),

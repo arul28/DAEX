@@ -31,9 +31,11 @@ import type {
   AcpPromptCapabilities,
   AcpPromptResponse,
   AcpPromptUsage,
+  AcpRpcErrorPayload,
   AcpSessionConfigOption,
   AcpSessionId,
   AcpSessionUpdate,
+  AcpToolCall,
   AcpToolCallUpdate,
   AcpUsageUpdate,
 } from "./acpProtocolTypes";
@@ -98,10 +100,10 @@ export type AcpCancelStyle = "request" | "notification";
 /**
  * How to end a session.
  *
- * `kill_process` means the agent has no `session/close`. Qwen 0.22.3/0.24.0/
- * 0.25.0 is in that group: it does not advertise close and answers -32601.
- * Each such chat owns its own process and the host ends the chat by ending the
- * process.
+ * `kill_process` means DAEX ends the chat by ending its own private process,
+ * because the agent has no `session/close` or DAEX does not use it. Qwen is in
+ * that group: builds before 0.30.8 answer -32601, and later ones have it but
+ * still get one process per session.
  * Kimi advertises and implements close on 0.39.1 and 2.1.1, so it is
  * `close_request`.
  */
@@ -505,6 +507,8 @@ export type AcpBackgroundWork = {
   runningCount(): number;
   /** What it says of one swarm worker, for the Team panel; null for one it does not watch. */
   swarmWorkerState?(conversationId: string): "working" | "parked" | "stopped" | null;
+  /** What a subagent is called, also before its row is in the chat; null for one it does not know. */
+  subagentName?(conversationId: string): string | null;
   /**
    * What the agent's own records say about a turn that has shown nothing since
    * `sinceMs`. Read when the quiet watch fires, and while its card is up.
@@ -524,6 +528,34 @@ export type AcpAsyncQuestion = {
 
 /** Reads one turn's real outcome after `session/prompt` answers. Never throws. */
 export type AcpTurnOutcomeCheck = (response: AcpPromptResponse | null) => Promise<AcpTurnFailure | null>;
+
+/** See `AcpDialect.childQuestions`. */
+export type AcpChildQuestions = {
+  /** The subagent's own session id, or null when the main agent asks. */
+  askedBy(toolCallId: string, sessionId: string): string | null;
+  /** How long the agent keeps a subagent's question open. */
+  waitsMs: number;
+  /**
+   * What an update of a subagent's tool call says of its open question: the
+   * agent stopped waiting for an answer, or the call ended some other way.
+   * Null while it still waits.
+   */
+  readEnd(update: AcpSessionUpdate): "timed_out" | "dropped" | null;
+};
+
+/** See `AcpDialect.ownPlanMode`. */
+export type AcpOwnPlanMode = {
+  /** The `mode` value of the agent's Plan mode. */
+  modeId: string;
+  /** The plan (Markdown) in a request to leave Plan mode, or a line that says it has none; null for any other request. */
+  readPlanExit(toolCall: AcpToolCallUpdate): string | null;
+  /**
+   * The options that approve the plan, the best one first. `pickedByPerson`: the
+   * chat itself is in Plan, so there is no other mode of the person's to go back
+   * to. It continues in Edit, the lowest mode above Plan that a chat offers.
+   */
+  approveOptionIds(args: { pickedByPerson: boolean }): readonly string[];
+};
 
 /** See `AcpDialect.autoEditAllowOption`. `cwd` is the folder the agent session opened in. */
 export type AcpAutoEditAllowOption = (
@@ -920,6 +952,20 @@ export type AcpDialectBase = {
   }) => { reason: string; metadata?: Record<string, unknown> } | null;
 
   /**
+   * Permission questions of a subagent that arrive on the chat's own session,
+   * for an agent that stops waiting on them after a while. The card then names
+   * the subagent and shows the time (`providerMetadata.timeLimit`).
+   */
+  readonly childQuestions?: AcpChildQuestions;
+
+  /**
+   * The agent's own Plan mode, for an agent that enters it by itself and asks
+   * to leave it with a plan. DAEX then shows the shared plan card, and the
+   * chat's mode reads Plan while the agent plans (`syncAcpOwnPlanMode`).
+   */
+  readonly ownPlanMode?: AcpOwnPlanMode;
+
+  /**
    * Accept edits done by DAEX, for an agent whose own accept-edits spawn flag
    * cannot be used: the option id DAEX selects on this request in an `auto-edit`
    * chat, or null to show the card. Only an allow that is limited to edits
@@ -953,6 +999,18 @@ export type AcpDialectBase = {
     /** The spawn env, for an agent whose log lives under a configurable home (`KIMI_CODE_HOME`). */
     env?: NodeJS.ProcessEnv;
   }) => Promise<AcpTurnOutcomeCheck | null>;
+
+  /**
+   * For an agent that rejects `session/prompt` when the turn it ran failed
+   * (Kimi 2.10): the failure that error describes, or `null` when the error is
+   * something else (a refused prompt, a sign-in), which then fails the turn as
+   * before. `message` is the agent's own text. Never asked about a turn the
+   * person stopped. Only for an agent that keeps the failed prompt in its
+   * session (Kimi 2.10.0 does, checked with a stub model server): DAEX does not
+   * send that prompt's earlier-conversation text again.
+   * Absent: every rejected prompt fails the turn as an error.
+   */
+  readonly promptErrorFailure?: (error: AcpRpcErrorPayload) => AcpTurnFailure | null;
 
   /**
    * Correct an agent's known protocol quirks in one `session/update` before
@@ -1088,8 +1146,7 @@ export type AcpDialectBase = {
   readonly oneProcessPerSession: boolean;
 
   /**
-   * For an agent with no `session/close` whose process ends with the chat: the
-   * request that closes the session first, so the agent saves it before the
+   * For a `kill_process` agent: the request that closes the session first, so the agent saves it before the
    * kill (Qwen's `qwen/control/session/close`). Bounded; a failure still kills.
    */
   readonly closeBeforeKill?: (args: { sessionId: AcpSessionId }) => { method: string; params: Record<string, unknown> };
@@ -1142,6 +1199,16 @@ export type AcpDialectBase = {
    * which is how Grok's spinner hint on the same method stays silent.
    */
   readonly extensionNotifications: Readonly<Record<string, AcpExtensionNotificationReader>>;
+
+  /**
+   * Fills in a permission request from the `tool_call` that opened its call,
+   * for an agent whose request carries only the call's id. `reads` picks the
+   * calls the host keeps for it. Absent: every request is used as sent.
+   */
+  readonly permissionCall?: {
+    readonly reads: (opened: AcpToolCall) => boolean;
+    readonly complete: (asked: AcpToolCallUpdate, opened: AcpToolCall | null) => AcpToolCallUpdate;
+  };
 
   /**
    * The agent's own ask-the-user request (Grok's `_x.ai/ask_user_question`),

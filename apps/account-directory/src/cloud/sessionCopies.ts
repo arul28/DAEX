@@ -1,3 +1,4 @@
+import { normalizeSessionStatusNote } from "../../../desktop/src/shared/sessionStatusNote";
 import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_INSTANCE_HEADER,
@@ -176,6 +177,9 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
     snoozedUntil: time("snoozedUntil"),
     settledAt: time("settledAt"),
     workGroup: cloudWorkGroupOf(record.workGroup),
+    // Left out by an older computer: undefined, so the save keeps what the copy has.
+    startedAt: time("startedAt") ?? undefined,
+    statusNote: record.statusNote === undefined ? undefined : normalizeSessionStatusNote(record.statusNote),
   };
 }
 
@@ -246,6 +250,8 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
   const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
   const chatSessionId = text("chatSessionId");
   const workGroup = cloudWorkGroupOf(record.workGroup);
+  const startedAt = text("startedAt");
+  const statusNote = text("statusNote");
   return {
     machineKey: row.machine_key,
     sessionId: row.session_id,
@@ -267,6 +273,8 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
     snoozedUntil: text("snoozedUntil"),
     settledAt: text("settledAt"),
     ...(workGroup !== undefined ? { workGroup } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    ...(statusNote ? { statusNote } : {}),
     lineCount: row.line_count,
     bytes: row.bytes,
     updatedAt: row.updated_at,
@@ -299,7 +307,7 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
   const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity, saysGroup: input.workGroup !== undefined }, now);
   const aad = summaryAad(userId, machineKey, sessionId);
-  const sealSummary = (workGroup: CloudSessionRow["workGroup"]) => sealJson(keys, aad, {
+  const sealSummary = ({ workGroup, startedAt, statusNote }: Pick<CloudSessionRow, "workGroup" | "startedAt" | "statusNote">) => sealJson(keys, aad, {
     title: input.title,
     laneName: input.laneName,
     toolType: input.toolType,
@@ -313,6 +321,8 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
     ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
     ...(input.settledAt ? { settledAt: input.settledAt } : {}),
     ...(workGroup !== undefined ? { workGroup } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    ...(statusNote ? { statusNote } : {}),
     ...pending.values,
   });
   const sealed = await sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text })));
@@ -339,9 +349,16 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       logCloud("cloud.session_account_full", { userId, limitBytes: CLOUD_SESSION_MAX_ACCOUNT_BYTES });
       return fail("account_full", "This account's saved sessions are full. Delete some to save new ones.", 413);
     }
-    // An older computer says nothing about the group: the copy keeps the one it has now.
-    const held = input.workGroup === undefined && existing && !pending.groupEnded ? await openJson(keys, aad, existing.summary_sealed) as Record<string, unknown> | null | undefined : null;
-    summary = await sealSummary(input.workGroup !== undefined ? input.workGroup : cloudWorkGroupOf(held?.workGroup));
+    // An older computer says nothing about the group, the start or the note: the copy keeps what it has now.
+    const keepsGroup = input.workGroup === undefined && !pending.groupEnded;
+    const held = existing && (keepsGroup || input.startedAt === undefined || input.statusNote === undefined)
+      ? await openJson(keys, aad, existing.summary_sealed) as Record<string, unknown> | null | undefined
+      : null;
+    summary = await sealSummary({
+      workGroup: keepsGroup ? cloudWorkGroupOf(held?.workGroup) : input.workGroup,
+      startedAt: input.startedAt ?? (typeof held?.startedAt === "string" ? held.startedAt : null),
+      statusNote: input.statusNote === undefined ? normalizeSessionStatusNote(held?.statusNote) : input.statusNote,
+    });
     if (attempt === 0) {
       // Recorded before the upload: a save that dies before it publishes leaves no object no sweep finds.
       await sweepStatement(env, userId, objectOf(key), now).run();

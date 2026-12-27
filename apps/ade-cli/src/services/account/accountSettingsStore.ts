@@ -63,6 +63,8 @@ export const ACCOUNT_SCOUTS_LIMIT_REASON = "scouts_limit";
 
 /** Separator for the composite cache key. NUL cannot occur in either half. */
 const KEY_SEPARATOR = "\u0000";
+/** Internal sentinel used to abort `cache.mutate` before persistence on a CAS mismatch. */
+const EXPECTED_VALUE_MISMATCH = new Error("account_settings_expected_value_mismatch");
 
 export type AccountSettingsLogger = AccountCacheLogger;
 
@@ -421,6 +423,29 @@ export function createAccountSettingsStore(args: {
     }
   };
 
+  // A rollback can need to delete a row that didn't exist before the edit.
+  // Apply the same comparison to sets and tombstones, inside the mutation.
+  function changeSetting(
+    scope: string, key: string, options: AccountSettingsWriteOptions | undefined,
+    mutate: Parameters<typeof cache.mutate>[0],
+  ): boolean {
+    try {
+      const written = cache.mutate((current, queue) => {
+        if (options?.expectedValue !== undefined) {
+          const before = current.rows[cacheKey(scope, key)];
+          const previous = before?.deleted ? null : before?.value ?? null;
+          if (JSON.stringify(previous) !== JSON.stringify(options.expectedValue)) throw EXPECTED_VALUE_MISMATCH;
+        }
+        mutate(current, queue);
+      }, { expectedAccountUserId: options?.expectedAccountUserId });
+      if (written) noteLocalChange(scope, key);
+      return written;
+    } catch (error) {
+      if (error === EXPECTED_VALUE_MISMATCH) return false;
+      throw error;
+    }
+  }
+
   return {
     /** The whole cached view, optionally narrowed to one scope. */
     list(scope?: string): AccountSettingRecord[] {
@@ -474,16 +499,17 @@ export function createAccountSettingsStore(args: {
       value: unknown,
       options?: AccountSettingsWriteOptions,
     ): boolean {
-      const changedAt = new Date(now()).toISOString();
-      const written = cache.mutate((current, queue) => {
-        const before = current.rows[cacheKey(scope, key)];
+      const composite = cacheKey(scope, key);
+      return changeSetting(scope, key, options, (current, queue) => {
+        const before = current.rows[composite];
+        const changedAt = new Date(now()).toISOString();
         const last: LastOnAccount = key === LANE_TEMPLATES_KEY
           ? {
               ...lastOnAccount(current, scope, key),
               times: editedLaneTemplateTimes(value, before, changedAt),
             }
           : {};
-        current.rows[cacheKey(scope, key)] = {
+        current.rows[composite] = {
           value,
           // Provisional until the relay stamps it. Marked with the local clock so
           // a later pull, whose stamps come from the Worker, always wins a tie.
@@ -493,13 +519,11 @@ export function createAccountSettingsStore(args: {
           ...(last.times ? { times: last.times } : {}),
         };
         queue({ scope, key, value, deleted: false, changedAt, ...last });
-      }, { expectedAccountUserId: options?.expectedAccountUserId });
-      if (written) noteLocalChange(scope, key);
-      return written;
+      });
     },
 
     remove(scope: string, key: string, options?: AccountSettingsWriteOptions): boolean {
-      const removed = cache.mutate((current, queue) => {
+      return changeSetting(scope, key, options, (current, queue) => {
         // Keep a tombstone rather than dropping the row, for the same reason the
         // vault store does: a dropped row leaves nothing for a stale page from a
         // pre-delete cursor to lose against, so the key comes back.
@@ -518,9 +542,7 @@ export function createAccountSettingsStore(args: {
           deleted: true,
           changedAt: new Date(now()).toISOString(),
         });
-      }, { expectedAccountUserId: options?.expectedAccountUserId });
-      if (removed) noteLocalChange(scope, key);
-      return removed;
+      });
     },
 
     /**

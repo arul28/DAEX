@@ -30,7 +30,7 @@ const SAMPLE_USER_FOLLOWUP =
 
 /** Markdown facets real transcripts use: headings, lists, inline paths, GFM table, fenced code. */
 const SAMPLE_ASSISTANT_MARKDOWN = [
-  "Here’s a **representative** reply so you can compare how the same thread reads under each provider accent.",
+  "Here’s a **representative** reply so you can compare how the same chat reads under each provider accent.",
   "",
   "### Files in scope",
   "- `chat/chatAppearance.ts` — density vars",

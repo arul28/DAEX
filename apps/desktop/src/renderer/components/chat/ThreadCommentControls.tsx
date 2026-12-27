@@ -266,7 +266,7 @@ export function ThreadCommentListItem({
         </div>
         <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/comment:opacity-100 focus-within:opacity-100">
           {onJump ? (
-            <button type="button" aria-label="Show in thread" title="Show in thread" onClick={onJump} className="rounded p-1 text-fg/45 hover:bg-fg/[0.06] hover:text-fg/85">
+            <button type="button" aria-label="Show in chat" title="Show in chat" onClick={onJump} className="rounded p-1 text-fg/45 hover:bg-fg/[0.06] hover:text-fg/85">
               <ArrowSquareOut size={12} />
             </button>
           ) : null}
@@ -508,7 +508,7 @@ export function ComposerThreadCommentsButton({
             <div
               ref={menuRef}
               role="dialog"
-              aria-label="Thread comments"
+              aria-label="Chat comments"
               data-testid="composer-thread-comments-menu"
               className={cn("pointer-events-auto absolute flex max-h-[min(60vh,520px)] flex-col overflow-hidden", POPOVER_SURFACE_CLASS)}
               style={menuStyleAbove(menuRect)}

@@ -24,7 +24,7 @@ import { WebSettingsSection } from "./WebScopePill";
 import type { IntegrationsPageId } from "./integrations/IntegrationsHome";
 import { useComposioConnections } from "./integrations/useComposioConnections";
 import { useAllMacApps } from "./integrations/useAllMacApps";
-import { useIntegrationScopes } from "./integrations/useIntegrationScopes";
+import { mcpIntegrationScopes, useIntegrationScopes } from "./integrations/useIntegrationScopes";
 import { MAC_APP_IDS, type MacAppId } from "../../../shared/types/macAppsIntegration";
 import { isIntegrationId } from "./integrations/integrationBrand";
 
@@ -59,8 +59,10 @@ const PasswordsSection = React.lazy(() => import("./passwords/PasswordsSection")
 const MachinesPage = React.lazy(() => import("./machines/MachinesPage").then((m) => ({ default: m.MachinesPage })));
 const DeletedArchivedPage = React.lazy(() => import("./lanes/DeletedArchivedPage").then((m) => ({ default: m.DeletedArchivedPage })));
 const LanesPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesPage })));
+const LanesAccountPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesAccountPage })));
 const DiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DiskSpacePage })));
 const LocationPage = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationPage })));
+const LocationAccountRows = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationAccountRows })));
 const IntegrationsHome = React.lazy(() => import("./integrations/IntegrationsHome").then((m) => ({ default: m.IntegrationsHome })));
 const ComposioAppPage = React.lazy(() => import("./integrations/ComposioAppPage").then((m) => ({ default: m.ComposioAppPage })));
 const VendorMcpAppPageById = React.lazy(() => import("./integrations/VendorMcpAppPage").then((m) => ({ default: m.VendorMcpAppPageById })));
@@ -70,7 +72,8 @@ const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltIn
 const AppStoreConnectSection = React.lazy(() => import("./AppStoreConnectSection").then((m) => ({ default: m.AppStoreConnectSection })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
 import { PROVIDER_COMPUTER_PARAM, openProviderOn, useProvidersPlace } from "./SettingsMachineScope";
-import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "./ProjectCopyScope";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
+import { ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useProjectCopyPage } from "./ProjectCopyScope";
 import {
   SETTINGS_ENTRIES,
   SETTINGS_TAB_IDS,
@@ -83,7 +86,6 @@ import {
 import { isWebClientMode } from "../../lib/webClientMode";
 import { decodeSettingsHash } from "./settingsHash";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
-import { BRAND } from "../../../shared/brand";
 import "./integrations/integrationStyles";
 
 /**
@@ -290,8 +292,12 @@ function isIntegrationsPageId(value: string | null | undefined): value is Integr
  */
 export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(anchorOrHash);
-  if (isIntegrationsPageId(decoded)) return decoded;
-  const head = decoded.split("-")[0] ?? "";
+  if (/^custom-.+/i.test(decoded)) {
+    return `${CUSTOM_PAGE_PREFIX}${decoded.slice(CUSTOM_PAGE_PREFIX.length)}`;
+  }
+  const lower = decoded.toLowerCase();
+  if (isIntegrationsPageId(lower)) return lower;
+  const head = lower.split("-")[0] ?? "";
   return isIntegrationsPageId(head) ? head : null;
 }
 
@@ -302,11 +308,10 @@ export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPage
  */
 export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(hash);
-  const catalogueId = mcpCatalogueIdFromAnchor(decoded);
+  if (decoded.toLowerCase() === "connect-apps") return null;
+  const catalogueId = mcpCatalogueIdFromAnchor(decoded)?.toLowerCase() ?? null;
   if (catalogueId) {
-    const entry = MCP_CATALOGUE_SETTINGS_INDEX.find(([id]) => id === catalogueId);
-    if (entry) return `vendor-${entry[0]}`;
-    return null;
+    return VENDOR_MCP_IDS.has(catalogueId) ? `${VENDOR_PAGE_PREFIX}${catalogueId}` : null;
   }
   const fromHash = integrationPageForAnchor(hash);
   if (fromHash) return fromHash;
@@ -316,6 +321,16 @@ export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: stri
   }
   const param = rawParam.toLowerCase();
   return isIntegrationsPageId(param) ? param : null;
+}
+
+/** Load each set of connections on the first page that uses it. Keeping the
+ * state while navigating back avoids restarting catalog sync and Mac probes. */
+function useVisitedIntegrationPage(active: boolean) {
+  const [visited, setVisited] = React.useState(active);
+  useEffect(() => {
+    if (active) setVisited(true);
+  }, [active]);
+  return active || visited;
 }
 
 /**
@@ -331,12 +346,21 @@ function IntegrationsTabContent({
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const copy = useProjectCopyPage(settingsCopyScope("integrations"), !standalone);
-  const composio = useComposioConnections();
-  const scopes = useIntegrationScopes();
-  const macApps = useAllMacApps(scopes.machines);
-  const registry = useMcpRegistry();
   const requested = openIntegrationFromUrl(searchParams, location.hash);
+  const home = requested == null;
+  const mcpPage = home || requested === "mcp" || isVendorMcpPageId(requested) || isCustomMcpPageId(requested);
+  const needsApps = useVisitedIntegrationPage(home || isComposioAppPageId(requested));
+  const needsMacs = useVisitedIntegrationPage(home || isMacAppPageId(requested));
+  const copy = useProjectCopyPage(settingsCopyScope("integrations"), home && !standalone);
+  const accountPage = useAccountProjectPage(home && !standalone && !copy.page);
+  const connectionsPage = copy.page ?? accountPage;
+  const composio = useComposioConnections(needsApps);
+  const directory = useIntegrationScopes({ enabled: mcpPage || needsApps || needsMacs });
+  const macApps = useAllMacApps(directory.machines, needsMacs);
+  const registry = useMcpRegistry(requested, directory.currentProjectKeys, mcpPage);
+  const scopes = React.useMemo(() => mcpPage
+    ? mcpIntegrationScopes(directory, registry.context.projectKeys ?? [])
+    : directory, [directory, mcpPage, registry.context.projectKeys]);
 
   const open = useCallback((next: IntegrationsPageId | null, server?: string) => {
     const nextParams = new URLSearchParams(searchParams);
@@ -359,29 +383,30 @@ function IntegrationsTabContent({
 
   if (requested && isVendorMcpPageId(requested)) {
     const entryId = requested.slice(VENDOR_PAGE_PREFIX.length);
-    if (MCP_CATALOGUE_SETTINGS_INDEX.some(([id]) => id === entryId)) {
-      return (
-        <IntegrationRoute onBack={onBack}>
-          <VendorMcpAppPageById
-            entryId={entryId}
-            registry={registry}
-            scopes={scopes}
-            onOpenAdvanced={() => open("mcp")}
-          />
-        </IntegrationRoute>
-      );
-    }
+    return (
+      <IntegrationRoute onBack={onBack}>
+        <VendorMcpAppPageById
+          key={entryId}
+          entryId={entryId}
+          registry={registry}
+          scopes={scopes}
+          onOpenAdvanced={() => open("mcp")}
+        />
+      </IntegrationRoute>
+    );
   }
 
   if (requested && isCustomMcpPageId(requested)) {
     return (
       <IntegrationRoute onBack={onBack}>
         <CustomMcpAppPage
+          key={requested}
           serverName={requested.slice(CUSTOM_PAGE_PREFIX.length)}
           registry={registry}
           scopes={scopes}
           onRemoved={onBack}
           onOpenAllMcp={() => open("mcp")}
+          onOpenAccount={(name) => open(`custom-${name}`)}
         />
       </IntegrationRoute>
     );
@@ -404,10 +429,10 @@ function IntegrationsTabContent({
       : builtInSection.entryIds;
     return (
       <IntegrationRoute onBack={onBack}>
-        <WebSettingsSection entryIds={entryIds}>
+        <WebSettingsSection entryIds={builtInSection.noWebScope ? [] : entryIds}>
           {builtInSection.render({
             standalone,
-            mcp: { registry, scopes, onOpenServer: open },
+            mcp: requested === "mcp" ? { registry, scopes, onOpenServer: open } : undefined,
           })}
         </WebSettingsSection>
       </IntegrationRoute>
@@ -417,8 +442,8 @@ function IntegrationsTabContent({
   return (
     <SettingsColumn wide>
       <IntegrationsHome
-        pin={copy.page?.pin ?? null}
-        machineOnline={standalone || Boolean(copy.page?.online)}
+        pin={connectionsPage?.pin ?? null}
+        machineOnline={standalone || Boolean(connectionsPage?.online)}
         integrations={standalone ? ["github"] : undefined}
         composio={composio}
         macApps={macApps}
@@ -466,7 +491,7 @@ type TabSection = {
     mcp?: {
       registry: ReturnType<typeof useMcpRegistry>;
       scopes: ReturnType<typeof useIntegrationScopes>;
-      onOpenServer: (page: IntegrationsPageId) => void;
+      onOpenServer: (page: IntegrationsPageId, server?: string) => void;
     };
   }) => React.ReactNode;
   /** For pages under Machines: how the section reaches its machine. */
@@ -481,7 +506,7 @@ type TabSection = {
   title?: string;
   /** The Integrations page it is (`?integration=`). */
   page?: IntegrationsPageId;
-  /** A page where each part saves somewhere else: no single scope line fits. */
+  /** A page where each part saves somewhere else, or that says itself where it saves: no scope line. */
   noWebScope?: true;
 };
 
@@ -552,8 +577,8 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   // kept in `TAB_SECTIONS` so `STANDALONE_TAB_IDS` and search entries resolve.
   integrations: [
     { entryIds: ["integrations.github", "integrations.github-issues-top-bar"], render: () => <UnifiedGitHubPage />, title: "GitHub", page: "github" },
-    { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", page: "linear" },
-    { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", page: "jira" },
+    { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", page: "linear", noWebScope: true },
+    { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", page: "jira", noWebScope: true },
     // Account-wide: always this computer's brain, with or without a project.
     { entryIds: ["integrations.appstore"], render: () => <AppStoreConnectSection />, title: "App Store Connect", page: "appstore" },
     {
@@ -653,12 +678,39 @@ export function TabContent({
 /**
  * Settings › Project: the page names the computer whose copy it reads and
  * offers the other online copies. Every section reads the copy's pin. With no
- * copy online the page says so and calls nothing.
+ * copy online the page says so, calls no computer, and keeps the rows that the
+ * account holds.
  */
 function ProjectCopyTabContent({ tab }: { tab: SettingsTabId }) {
   const copy = useProjectCopyPage(settingsCopyScope(tab));
+  // On the web the account answers the project's reads, not its settings.
+  const accountRows = tab === "location" || (tab === "lanes-git" && !isWebClientMode());
+  const accountPage = useAccountProjectPage(accountRows && !copy.page);
   if (!copy.page) {
-    return <SettingsColumn wide><NoProjectCopyNotice /></SettingsColumn>;
+    if (tab === "lanes-git" && accountPage) {
+      return (
+        <ProjectCopyScopeProvider page={accountPage}>
+          <SettingsColumn wide><LanesAccountPage /></SettingsColumn>
+        </ProjectCopyScopeProvider>
+      );
+    }
+    if (tab !== "location") {
+      return (
+        <SettingsColumn wide>
+          <NoProjectCopyNotice what={tab === "storage" ? "The sizes of its lanes, chats and files" : undefined} />
+        </SettingsColumn>
+      );
+    }
+    return (
+      <SettingsColumn wide>
+        <div className="ade-settings-stack">
+          <NoProjectCopyNotice what="The project's checks, folder and files" />
+          <WebSettingsSection entryIds={["location.project-name", "location.copies"]}>
+            <LocationAccountRows page={accountPage} />
+          </WebSettingsSection>
+        </div>
+      </SettingsColumn>
+    );
   }
   return (
     <ProjectCopyScopeProvider page={copy.page}>

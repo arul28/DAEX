@@ -37,3 +37,14 @@
   ! Content-Security-Policy
   ! X-Frame-Options
   Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src https:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; frame-ancestors https://ade-app.dev https://www.ade-app.dev https://daex.dev https://www.daex.dev
+
+# Linear's sign-in comes back here with a one-time code in the fragment
+# (webclient/linearReturn/main.ts). The page reaches no server, and no site may
+# frame it (X-Frame-Options above).
+/linear-return.html
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+
+/linear-return
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'

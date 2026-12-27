@@ -12,7 +12,8 @@ import type {
   DeletedChatReopenResult,
 } from "../../../shared/types/deletedChats";
 import type { RestoredLaneChats, RestoredLaneChatsArgs } from "../../../shared/types/lanes";
-import type { AgentChatImportExternalSessionArgs, AgentChatImportExternalSessionResult } from "../../../shared/types/chat";
+import type { AgentChatEventEnvelope, AgentChatImportExternalSessionArgs, AgentChatImportExternalSessionResult } from "../../../shared/types/chat";
+import { retractedMessageIds } from "../../../shared/chatTranscript";
 import type { TerminalResumeMetadata } from "../../../shared/types/sessions";
 import type { ExternalSessionDetail } from "../../../shared/types/externalSessionDetail";
 import { importProviderLabel } from "../../../shared/externalSessionPolicy";
@@ -660,15 +661,21 @@ function keptTranscriptDetail(row: DeletedChatRow, transcriptPath: string): Exte
   try {
     const raw = fs.readFileSync(transcriptPath);
     const text = transcriptPath.endsWith(".gz") ? zlib.gunzipSync(raw).toString("utf8") : raw.toString("utf8");
+    const envelopes: Array<{ sessionId?: unknown; timestamp?: unknown; event?: { type?: unknown; text?: unknown; messageId?: unknown } }> = [];
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;
-      let envelope: { sessionId?: unknown; timestamp?: unknown; event?: { type?: unknown; text?: unknown } };
       try {
-        envelope = JSON.parse(line) as typeof envelope;
+        const envelope = JSON.parse(line) as (typeof envelopes)[number] | null;
+        // Only what is read below: a chat's tool output can be large.
+        if (typeof envelope?.event?.text === "string" || envelope?.event?.type === "transcript_retraction") envelopes.push(envelope);
       } catch {
-        continue;
+        // A line cut short.
       }
+    }
+    const retracted = retractedMessageIds(envelopes as AgentChatEventEnvelope[]);
+    for (const envelope of envelopes) {
       if (envelope.sessionId !== row.id || typeof envelope.event?.text !== "string") continue;
+      if (typeof envelope.event.messageId === "string" && retracted.has(envelope.event.messageId.trim())) continue;
       const at = typeof envelope.timestamp === "string" ? Date.parse(envelope.timestamp) : NaN;
       const role = envelope.event.type === "user_message" ? "user" : envelope.event.type === "text" ? "assistant" : null;
       if (!role) continue;

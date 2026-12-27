@@ -74,6 +74,53 @@ final class WorkPendingInputRescueTests: XCTestCase {
     )
   }
 
+  // MARK: - A card whose agent stopped waiting
+
+  /// It says so until the person writes, and it is never answerable: an answer
+  /// would allow a command that no agent waits for. Both derivations agree.
+  func testTimedOutCardIsShownButNeverAnswerableAndLeavesWithTheNextMessage() {
+    let detail = """
+    {"request":{"itemId":"child:1","kind":"approval","subagent":{"key":"child","name":"Test Runner"},"providerMetadata":{"timeLimit":{"askedAtMs":1000,"waitsMs":60000}}}}
+    """
+    var transcript = [
+      approvalRequest(itemId: "child:1", detail: detail, turnId: "t-1", sequence: 1),
+      resolved(itemId: "child:1", resolution: "timed_out", turnId: "t-1", sequence: 2),
+    ]
+    func queues() -> [WorkPendingInputQueue] {
+      var fold = ChatThreadTimelineFold()
+      let folded = fold.snapshot(
+        transcript: transcript,
+        artifacts: [],
+        localEchoMessages: [],
+        usageLimitTurnId: nil
+      )
+      return [deriveWorkPendingInputQueue(from: transcript), folded.pendingInputQueue]
+    }
+    for queue in queues() {
+      XCTAssertEqual(queue.timedOut.map(\.itemId), ["child:1"])
+      XCTAssertEqual(queue.subagentByItemId["child:1"]?.name, "Test Runner")
+      XCTAssertEqual(queue.resolved(hostPendingInputItemId: "child:1"), [])
+    }
+
+    func message(_ text: String, sequence: Int) -> WorkChatEnvelope {
+      WorkChatEnvelope(
+        sessionId: "chat-1",
+        timestamp: "2026-08-25T00:00:0\(sequence).000Z",
+        sequence: sequence,
+        event: .userMessage(text: text, attachments: nil, turnId: "t-1", steerId: nil, deliveryState: nil, processed: nil)
+      )
+    }
+    // Another agent's message is not the person's: the card stays.
+    var fromScout = message("How far are you?", sequence: 3)
+    fromScout.userMessageProvenance = WorkChatProvenance(metadata: ["sentBy": ["kind": "bot", "botId": "bot-1"]])
+    XCTAssertNotNil(fromScout.userMessageProvenance)
+    transcript.append(fromScout)
+    for queue in queues() { XCTAssertEqual(queue.timedOut.map(\.itemId), ["child:1"]) }
+
+    transcript.append(message("Go on", sequence: 4))
+    for queue in queues() { XCTAssertEqual(queue.timedOut, []) }
+  }
+
   // MARK: - Turn-boundary sweep is evidence, not proof
 
   func testCompletedTurnSweepsApprovalWithoutReceiptButKeepsItRescuable() {
@@ -482,7 +529,15 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     )
     XCTAssertEqual(
       cloudPhoneWords("Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings."),
-      "Connect GitHub in Settings."
+      "Cloud builds aren’t available here right now. Try again later or build on a Mac."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("You've reached this month's free build limit. It resets on January 1. You can build on a Mac until then. You can also switch to Pro or Max."),
+      "You've reached this month's free build limit. It resets on January 1. You can build on a Mac until then."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. You can also add a card in Settings (no charge). Or switch to DeepSeek/GLM or your own provider."),
+      "You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to DeepSeek/GLM or your own provider."
     )
     XCTAssertNil(cloudPhoneWords("Move to Plus to run bigger computers."))
     XCTAssertNil(cloudPhoneWords("Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry."))

@@ -18,7 +18,10 @@ one-shots, terminals):
 - **Logins stay in the default config homes** (`~/.claude`, `~/.codex`,
   `~/.copilot`, `~/.factory`, `~/.grok`, `~/.qwen`, `~/.kimi-code`, `~/.gemini`,
   `~/.pi/agent`, `~/.config/muse`, Devin's XDG dirs). DAEX's copy reads the same
-  login as the user's own CLI and never writes the user's config files.
+  login as the user's own CLI and never writes the user's config files. Devin
+  starts on a private copy of its `config.json` with one rule added, so it asks
+  before it controls the computer
+  ([acp-providers-spec.md](../chat/acp-providers-spec.md#devin-devin-acp-preview)).
 
 ## Source file map
 
@@ -121,7 +124,7 @@ with the same atomic rename. The disk preflight uses the pinned size plus
 fingerprint differs from the SDK's (read from the SDK's
 `fingerprint.stamped.js`, or `fingerprint.js` on older SDKs). Settings › Providers › Muse Code can
 start the download on the page's machine (`ai.ensureMuseBinary`, returns at
-once) and poll it (`ai.museBinaryStatus`), because 350+ MB must not hold a
+once) and poll it (`ai.museBinaryStatus`), because a 400-600 MB download must not hold a
 remote action open.
 
 ## Cache layout on disk
@@ -228,7 +231,7 @@ or a flag where the tool has no env switch: Codex
 `-c check_for_update_on_startup=false`, Cursor `--disable-auto-update`). Qwen's
 switch lives in DAEX's own system-defaults file; the user's
 `~/.qwen/settings.json` is never written. Devin and Muse have none (Devin
-3000.15.14 has a user-config `auto_update` key and no env var, and its docs say
+3000.18.13 has a user-config `auto_update` key and no env var, and its docs say
 the background updater runs only for its own curl install, a `current` symlink
 swap). A pin bump must re-check that the switch still exists.
 
@@ -281,7 +284,9 @@ otherwise the status line asks the user to update DAEX.
 
 ### Devin fall-forward (deleted pin)
 
-Devin's CDN keeps only its current release; an older archive answers HTTP 403.
+Devin's CDN can stop serving a build: its archive then answers HTTP 403. On
+2026-12-26 stable builds back to 3000.13.4 were still served and 3000.12.57 was
+not; whether that is a rolling window is not known.
 When a tracked download of the pin (`trackPinnedToolFetch` in `onDemand.ts`:
 a chat, a CLI, a Retry, and the launch and `daex serve` prefetches) fails
 with HTTP 403 or 404, and only then (never a
@@ -289,7 +294,8 @@ network error or a 5xx; `isDeletedPinFailure`), the registered
 `DeletedPinFallback` (`ai/devinFallForward.ts`) reads
 `static.devin.ai/cli/current/manifest.json` (the pin's own source), takes this
 target's URL and sha256, installs it through the tools cache (Devin's host
-only; sha256 and size checked before unpacking), checks `devin --version`, and
+only; sha256 and size checked before unpacking), checks `devin --version` and
+that the help still lists the flags DAEX passes, and
 records an `archive` override with `reason: "vendor_pin_deleted"`. Before the
 install it records the same override as `vendor_pin_deleted_unchecked`: a
 recorded override is never taken as a previous pin, so no other chat or
@@ -489,17 +495,19 @@ A bump is a product change: run the new version in DAEX before it merges.
   `@muse-code/sdk` in both apps, then `npm run tools:muse-pin`.
 - **Vendor pins**: `npm run tools:pin -- <tool> [version]` (newest stable by
   default; `--latest-version` prints it). Set `GITHUB_TOKEN` for `qwen` and
-  `kimi`. `tools:pin -- devin <v>` works only for Devin's current `<v>`
-  (`static.devin.ai` answers 403 for every older build; checked 2026-11-28 for
-  3000.11.3 and 3000.12.0 to 3000.15.13), so a Devin pin on `main` relies on
-  the [fall-forward](#devin-fall-forward-deleted-pin) once Devin ships again.
+  `kimi`. `tools:pin -- devin <v>` works only for a `<v>` that
+  `static.devin.ai` still serves (see
+  [the fall-forward](#devin-fall-forward-deleted-pin), which a Devin pin on
+  `main` relies on once its build answers 403).
   A Pi bump also re-checks its CLI path and the SDK surface `piSdkWorker.ts`
-  uses. DAEX is built against Pi 1.10; two changes since 1.4 needed worker code:
+  uses. DAEX is built against Pi 1.12; three changes since 1.4 needed DAEX code:
   Pi 1.5.1 made `cacheWarming` default to `"idle"` (billed cache refreshes
   between turns), and DAEX keeps `"streaming"` unless the user's own
-  `settings.json` names a mode (`keepPiCacheWarmingDuringRuns`); Pi 1.5.1 also
+  `settings.json` names a mode (`withPiSettingsOverlay`); Pi 1.5.1 also
   waits for OAuth refreshes on exit, so the worker awaits
-  `ModelRuntime.settleCredentialWrites()` before it exits.
+  `ModelRuntime.settleCredentialWrites()` before it exits; Pi 1.11 takes a
+  tool's path as written, so a Pi chat gets a mentioned `@path` without its
+  `@` (`piFileMentions.ts`); a Pi terminal's first prompt keeps it.
 - **Daily workflow** `.github/workflows/agent-tool-pins.yml` (Bucket 1) opens
   one `pins/<item>` PR per pinned tool (`apps/ade-cli/scripts/pins/*.json`,
   including `ffmpeg` month-end builds), pinned skills repo (`expo-skills`,

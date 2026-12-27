@@ -37,6 +37,9 @@ export type {
   AccountProjectView,
 } from "../../../account-directory/src/accountProjects/contract";
 
+/** The largest answer of the account's project list that a client reads: the rows carry the projects' icons. */
+export const ACCOUNT_PROJECT_LIST_MAX_BYTES = 24 * 1024 * 1024;
+
 /**
  * The account's projects, as every client names them (the account directory
  * keeps them, `apps/account-directory/src/accountProjects`).

@@ -316,7 +316,7 @@ it("never reads the shell's folder with --all-machines while its disk does not a
   fs.writeFileSync(path.join(home, "projects.json"), JSON.stringify({ version: 2, projects: [{ projectId: secondId, rootPath: second }] }));
   const cwd = vi.spyOn(process, "cwd").mockReturnValue(path.join(second, "src"));
   vi.stubEnv("ADE_PROJECT_ROOT", "");
-  const spies = (["existsSync", "statSync", "lstatSync", "readFileSync", "readdirSync"] as const).map((name) => vi.spyOn(fs, name));
+  const spies = (["existsSync", "statSync", "lstatSync", "readFileSync", "readdirSync", "readlinkSync", "realpathSync"] as const).map((name) => vi.spyOn(fs, name));
   const firstOf = async (...project: string[]) => (await list(...project))[0]?.[2];
   expect(await firstOf("--project-root", "example/box-only")).toBe("box-only");
   expect(await firstOf("--machine-project", "other")).toBe("box-other");
@@ -329,7 +329,7 @@ it("never reads the shell's folder with --all-machines while its disk does not a
   cwd.mockReturnValue(unlisted);
   expect(await firstOf("--project-root", "example/box-only")).toBe("box-only");
   vi.stubEnv("ADE_PROJECT_ROOT", "");
-  for (const command of [["projects", "list"], ["usage", "limits"]]) await run(...command, "--project-root", "example/repo");
+  for (const command of [["projects", "list"], ["usage", "limits"]]) { await run(...command, "--project-root", "example/repo"); await run(...command); }
   const reads = spies.flatMap((spy) => (spy.mock.calls as unknown[][]).map(([target]) => String(target)));
   expect(reads.filter((target) => [second, unlisted].some((dead) => target.startsWith(dead)))).toEqual([]);
 });
@@ -1045,11 +1045,11 @@ describe("refuses borrowing another DAEX Cloud lane's computer for remote work",
       await expect(connection.request("ade/actions/call", {
         name: "run_ade_action",
         arguments: { domain: "app_control", action: "status", args: {} },
-      })).rejects.toThrow(/DAEX Cloud lane's own computer/);
+      })).rejects.toThrow(/private DAEX Cloud computer/);
       await expect(connection.request("ade/actions/call", {
         name: "run_ade_action",
         arguments: { domain: "pty", action: "create", args: { command: "echo hi" } },
-      })).rejects.toThrow(/DAEX Cloud lane's own computer/);
+      })).rejects.toThrow(/private DAEX Cloud computer/);
       await expect(connection.request("ade/actions/call", {
         name: "run_ade_action",
         arguments: { domain: "chat", action: "listSessions", args: {} },
@@ -1282,9 +1282,9 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
     const MACHINE_B = "bbbbbbbbbbbbbbbb";
     const MACHINE_C = "cccccccccccccccc";
     const reached: string[] = [];
-    const bridgeCall = vi.fn(async (req: { machine: string; authorize?: (t: { machineKey: string; onMac: boolean; ownRunner: boolean }) => Promise<void> }) => {
+    const bridgeCall = vi.fn(async (req: { machine: string; authorize?: (t: { machineKey: string; onMac: boolean; ownRunner: boolean; verifiedOwn?: boolean; isCloud?: boolean }) => Promise<void> }) => {
       const key = req.machine === "Linux Box B" ? MACHINE_B : MACHINE_C;
-      await req.authorize?.({ machineKey: key, onMac: false, ownRunner: false });
+      await req.authorize?.({ machineKey: key, onMac: false, ownRunner: false, verifiedOwn: true, isCloud: false });
       reached.push(key);
       return { machine: { machineKey: key, name: req.machine }, project: null, result: { ok: true, ranOn: key } };
     });

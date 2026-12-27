@@ -549,3 +549,18 @@ export function canonicalSteerRows(
   }
   return plan;
 }
+
+/**
+ * The replies a transcript took back (`transcript_retraction`: a reply Copilot
+ * starts again). A reader of the text skips them; the retraction can come after
+ * the text. Claude's retractions match no text yet: they name the SDK's own
+ * uuids, and the text is stored under the API's message id.
+ */
+export function retractedMessageIds(envelopes: readonly AgentChatEventEnvelope[]): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const envelope of envelopes) {
+    if (envelope?.event?.type !== "transcript_retraction") continue;
+    for (const id of envelope.event.messageIds ?? []) if (typeof id === "string" && id.trim()) ids.add(id.trim());
+  }
+  return ids;
+}

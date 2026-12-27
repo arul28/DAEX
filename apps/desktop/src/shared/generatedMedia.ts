@@ -13,7 +13,7 @@ import type { AgentChatEvent, GeneratedMediaKind } from "./types/chat";
 
 export type GeneratedMediaEvent = Extract<AgentChatEvent, { type: "generated_media" }>;
 
-const IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp"] as const;
+const IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "heic", "heif", "tif", "tiff"] as const;
 const VIDEO_EXTS = ["mp4", "mov", "webm", "m4v", "mkv", "ogv"] as const;
 /** 3D model files. Which of them DAEX can draw is the viewer's call (`model3dFormat`). */
 export const MODEL_3D_EXTS = ["glb", "gltf", "fbx", "usdz", "usd", "usda", "usdc"] as const;
@@ -57,11 +57,12 @@ export function mediaGenerationToolKind(tool: string | null | undefined): Genera
 const MEDIA_EXT_GROUP = [...KIND_BY_EXT.keys()].join("|");
 // An absolute path (POSIX or a Windows drive) ending in a media file,
 // stopped by white space, quotes, brackets or a list separator. A path with a
-// space in it is cut short, and then names no file this card shows. The
+// space in it is cut short, and then names no file this card shows; one that
+// goes on after the extension (`cat.png.backup`) is another file. The
 // lookbehind keeps the tail of a relative path (`out/cat.png`) or a URL from
 // reading as a path of its own.
 const MEDIA_PATH = new RegExp(
-  String.raw`(?<![A-Za-z0-9_.~\\/-])(?:[A-Za-z]:[\\/]|/)[^\s"'\x60<>|()\[\]{},;]*\.(?:${MEDIA_EXT_GROUP})(?![A-Za-z0-9])`,
+  String.raw`(?<![A-Za-z0-9_.~\\/-])(?:[A-Za-z]:[\\/]|/)[^\s"'\x60<>|()\[\]{},;]*\.(?:${MEDIA_EXT_GROUP})(?!\.?[A-Za-z0-9])`,
   "gi",
 );
 const MAX_SCANNED_CHARS = 64_000;

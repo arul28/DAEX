@@ -62,6 +62,7 @@ function fakeAdapter(label: string) {
       lanes: { onChanged: onLanesChanged },
       git: { stageFile },
       diff: { getChanges },
+      appStoreConnect: { getStatus: async () => ({ answeredBy: label }) },
       terminal: { list: terminalList },
       agentChat: {
         onEvent: onAgentChatEvent,
@@ -1067,6 +1068,12 @@ describe("createFederatedWebAdapter", () => {
       expect(restored).toBe("project");
       expect(fixture.manager.openProject).not.toHaveBeenCalled();
       expect(reloaded.getActiveBinding()).toMatchObject({ targetId: ADE_CLOUD_MACHINE_ID, gitOriginUrl: "https://github.com/acme/app" });
+      // The account's App Store Connect key does not need this tab's computer: another one answers.
+      await expect(reloaded.ade.appStoreConnect!.getStatus()).rejects.toThrow("needs one of your computers online");
+      fixture.manager.getConnectionSnapshot = vi.fn(() => ({
+        connections: [{ target: { id: "machine-b" }, state: "connected" }], connectedCount: 1, updatedAt: 0,
+      })) as unknown as typeof fixture.manager.getConnectionSnapshot;
+      await expect(reloaded.ade.appStoreConnect!.getStatus()).resolves.toMatchObject({ answeredBy: "machine-b" });
       reloaded.dispose();
     } finally {
       cloudWake.wake.mockReset();
@@ -1316,11 +1323,15 @@ describe("createFederatedWebAdapter", () => {
     const fixture = managerFixture();
     Object.assign(fixture.manager.getClient("machine-a")!, {
       getStatus: () => ({ state: "connected", readiness: "ready", hostName: "Old MacBook" }),
-      getCommandDescriptors: () => [{ action: "chat.send" }],
+      // It keeps the Linear key for itself: listed, but not for a browser.
+      getCommandDescriptors: () => [{ action: "chat.send", policy: { viewerAllowed: true } }, { action: "cto.setLinearToken", policy: { viewerAllowed: false } }],
     });
     Object.assign(fixture.manager.getClient("machine-b")!, {
       getStatus: () => ({ state: "connected", readiness: "ready", hostName: "New Mac Studio" }),
-      getCommandDescriptors: () => [{ action: "chat.send" }, { action: "ai.pinnedToolDownload" }],
+      getCommandDescriptors: () => [
+        { action: "chat.send", policy: { viewerAllowed: true } },
+        ...["ai.pinnedToolDownload", "cto.setLinearToken"].map((action) => ({ action, policy: { viewerAllowed: false, controllerAllowed: true } })),
+      ],
     });
     const federated = createFederatedWebAdapter({
       manager: fixture.manager,
@@ -1353,14 +1364,10 @@ describe("createFederatedWebAdapter", () => {
       runtimeName: "Sleeping Box",
     };
 
-    expect(capabilities!.checkAction("ai.pinnedToolDownload", oldPin)).toEqual({
-      supported: false,
-      machineName: "Old MacBook",
-    });
-    expect(capabilities!.checkAction("ai.pinnedToolDownload", newPin)).toEqual({
-      supported: true,
-      machineName: "New Mac Studio",
-    });
+    for (const action of ["ai.pinnedToolDownload", "cto.setLinearToken"]) {
+      expect(capabilities!.checkAction(action, oldPin)).toEqual({ supported: false, machineName: "Old MacBook" });
+      expect(capabilities!.checkAction(action, newPin)).toEqual({ supported: true, machineName: "New Mac Studio" });
+    }
     expect(capabilities!.checkAction("ai.pinnedToolDownload", offlinePin)).toEqual({
       supported: null,
       machineName: "Sleeping Box",

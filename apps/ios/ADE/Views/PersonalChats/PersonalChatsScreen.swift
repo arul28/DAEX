@@ -24,9 +24,8 @@ struct PersonalChatsScreen: View {
   /// What is open, and the list's search. The page around the list shows it:
   /// pushed over the list, or beside it.
   @ObservedObject var place: ScoutsPlace
-  /// Back to the Hub from the Duo's Chats window; nil when the list is
-  /// pushed (the ‹ then pops it).
-  var onClose: (() -> Void)? = nil
+  /// Leaves the Scouts page back to the Hub.
+  var onClose: () -> Void
   /// The scouts are read from the account on appear, after this phone's
   /// writes, when the app comes to the front and when a connected machine
   /// says they changed (`bots_event`); never on a timer.
@@ -231,13 +230,12 @@ struct PersonalChatsList: View, Equatable {
   let fleet: MachineFleet
   let place: ScoutsPlace
   @ObservedObject var listState: ScoutsListState
-  let onClose: (() -> Void)?
+  let onClose: () -> Void
 
   @ObservedObject private var bots = BotsStore.shared
   @StateObject private var scoutRows = ScoutsRestingRows<BotsListSection.ListEntry>()
   @StateObject private var chatRows = ScoutsRestingRows<PersonalChatsModel.Row>()
   @Environment(\.duoLayout) private var duo
-  @State private var dismiss = SteadyDismiss()
   @FocusState private var scoutSearchFocused: Bool
   @State private var actionError: String?
   @State private var deleteBorrowedConfirmRow: PersonalChatsModel.Row?
@@ -270,7 +268,6 @@ struct PersonalChatsList: View, Equatable {
 
   var body: some View {
     sections
-    .fills(dismiss)
     .adeAtmosphericBackground(.subtle)
     // A refresh must not drop a row (or swap in the empty state) while
     // that row's menu is open; the list catches up when the menu closes.
@@ -288,19 +285,8 @@ struct PersonalChatsList: View, Equatable {
     .toolbar {
       if inputs.isColumn {
         ToolbarItem(placement: .topBarLeading) {
-          HStack(spacing: 6) {
-            WorkHeaderProjectButton(iconDataUrl: nil) {
-              if let onClose { onClose() } else { dismiss() }
-            }
-            .accessibilityLabel("Back to all projects")
-            Text(Brand.botsTabLabel)
-              .font(.system(size: 22, weight: .heavy, design: .rounded))
-              .foregroundStyle(ADEColor.textPrimary)
-              .lineLimit(1)
-              .fixedSize()
-              .accessibilityAddTraits(.isHeader)
-          }
-          .padding(.horizontal, 4)
+          scoutsTitle
+            .padding(.horizontal, 4)
         }
         .sharedBackgroundVisibility(.hidden)
       }
@@ -308,11 +294,7 @@ struct PersonalChatsList: View, Equatable {
     .safeAreaInset(edge: .top, spacing: 0) {
       if inputs.isColumn {
         HStack(spacing: 8) {
-          LaneHeaderSearchField(searchText: $listState.searchText, prompt: "Search", filterLabel: "Chat filters") {
-            Toggle("Show archived", isOn: $listState.showsArchived)
-          } filterActive: {
-            listState.showsArchived
-          }
+          scoutsSearchField
           newMenu
         }
         .padding(.horizontal, 16)
@@ -404,26 +386,11 @@ struct PersonalChatsList: View, Equatable {
         .font(.subheadline.weight(.medium))
         .fixedSize()
       } else {
-        HStack(spacing: 6) {
-          WorkHeaderProjectButton(iconDataUrl: nil) {
-            if let onClose { onClose() } else { dismiss() }
-          }
-          .accessibilityLabel("Back to all projects")
-          Text(Brand.botsTabLabel)
-            .font(.system(size: 22, weight: .heavy, design: .rounded))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-            .fixedSize()
-            .accessibilityAddTraits(.isHeader)
-        }
+        scoutsTitle
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 4) {
-            LaneHeaderSearchField(searchText: $listState.searchText, prompt: "Search", filterLabel: "Chat filters") {
-              Toggle("Show archived", isOn: $listState.showsArchived)
-            } filterActive: {
-              listState.showsArchived
-            }
-            .frame(minWidth: 140)
+            scoutsSearchField
+              .frame(minWidth: 140)
             newMenu
           }
           HStack(spacing: 0) {
@@ -462,6 +429,28 @@ struct PersonalChatsList: View, Equatable {
     .padding(.top, duo.hasEdgeRail ? 10 : 0)
     .padding(.bottom, 6)
     .background(ADEColor.pageBackground.opacity(0.94))
+  }
+
+  /// ‹ DAEX and the Scouts title, shared between the phone row and the column toolbar.
+  private var scoutsTitle: some View {
+    HStack(spacing: 6) {
+      WorkHeaderProjectButton(iconDataUrl: nil, action: onClose)
+        .accessibilityLabel("Back to all projects")
+      Text(Brand.botsTabLabel)
+        .font(.system(size: 22, weight: .heavy, design: .rounded))
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineLimit(1)
+        .fixedSize()
+        .accessibilityAddTraits(.isHeader)
+    }
+  }
+
+  private var scoutsSearchField: some View {
+    LaneHeaderSearchField(searchText: $listState.searchText, prompt: "Search", filterLabel: "Chat filters") {
+      Toggle("Show archived", isOn: $listState.showsArchived)
+    } filterActive: {
+      listState.showsArchived
+    }
   }
 
   /// One button for both, as on desktop: a new scout or a new chat.

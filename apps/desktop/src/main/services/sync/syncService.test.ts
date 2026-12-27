@@ -388,7 +388,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
     );
     expect(readiness.survivableState).toEqual(
       expect.arrayContaining([
-        "CTO history and idle threads remain available on the new host.",
+        "CTO history and idle chats remain available on the new host.",
         "Idle and ended agent chats remain available and resumable on the new host.",
       ]),
     );
