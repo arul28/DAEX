@@ -618,9 +618,14 @@ describe("createSyncRemoteCommandService", () => {
       }))).rejects.toThrow(/valid session IDs/);
       expect(laneService.delete).toHaveBeenCalledTimes(2);
 
+      // A list can remove vanished lanes before the host checks the confirmed roster.
+      laneService.list.mockClear();
+      laneService.getSummary.mockResolvedValue(lane);
       await withRuntimeCleanup.execute(makePayload("lanes.delete", {
         checkedLeadLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: [], keepChats: true,
       }));
+      expect(laneService.list).not.toHaveBeenCalled();
+      expect(laneService.getSummary).toHaveBeenCalledWith("lane-1", { includeStatus: false });
       expect(laneService.delete).toHaveBeenCalledTimes(3);
       expect(laneService.delete).toHaveBeenLastCalledWith(
         expect.objectContaining({ laneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: [], keepChats: true }),

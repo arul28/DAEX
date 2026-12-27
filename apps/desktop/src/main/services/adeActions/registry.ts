@@ -3507,7 +3507,10 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
       const { automatic: automaticFlag, ...decoded } = decodeDeleteLaneRequest(args);
       const { laneId } = decoded;
       const automatic = automaticFlag === true ? { automatic: true } : {};
-      const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, { includeArchived: true });
+      const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, {
+        includeArchived: true,
+        skipReconciliation: decoded.expectedSessionIds !== undefined,
+      });
       const release = () => releaseLaneRuntimeResources(runtime, laneId);
       // A background delete answers before it is done: release when it is.
       if (decoded.background === true) {
