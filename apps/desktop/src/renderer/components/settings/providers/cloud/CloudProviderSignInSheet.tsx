@@ -190,6 +190,18 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, a
     setSending(true);
     setCodeError(null);
     try {
+      // Confirm a credit-using computer is still awake via the non-waking status read
+      // before posting the code, since `POST .../code` wakes a sleeping computer.
+      if (usesCredits) {
+        const read = window.ade?.cloudLaunches?.signInStatus;
+        if (!read) throw new Error(`${BRAND.NAME} couldn't check whether ${name} is still awake. Try again.`);
+        const live = await read(instanceId, jobId);
+        if (!mountedRef.current || mine !== attempt.current) return;
+        if (live.state !== "pending") {
+          apply(live);
+          return;
+        }
+      }
       const answer = await send({ instanceId, jobId, code: value });
       if (!mountedRef.current || mine !== attempt.current) return;
       if (answer.state === "failed" || answer.state === "done") {

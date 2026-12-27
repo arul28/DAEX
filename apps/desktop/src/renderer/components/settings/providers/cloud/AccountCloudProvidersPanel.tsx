@@ -190,11 +190,12 @@ export function AccountCloudProvidersPanel() {
     const on = signIns.carriedOn;
     return !on || (on.enabled && on.providers[provider] === true);
   };
+  const sharingOff = signIns?.carriedOn?.enabled === false;
   const tiles = availableProviderDescriptors().flatMap((descriptor) => {
     const provider = catalog?.providers.find((entry) => entry.provider === descriptor.id);
     if (!provider) return [];
     const saved = signInFor(provider.provider);
-    return [{ descriptor, provider, signIn: saved, tile: accountTile(provider, { signIn: saved, carried: carried(provider.provider), signedInOn: signedInOn[provider.provider]?.machine ?? null, read: signIns !== null, vaultUnknown: signIns?.unknown === true }) }];
+    return [{ descriptor, provider, signIn: saved, tile: accountTile(provider, { signIn: saved, carried: carried(provider.provider), signedInOn: signedInOn[provider.provider]?.machine ?? null, read: signIns !== null, vaultUnknown: signIns?.unknown === true, sharingOff }) }];
   });
   const active = tiles.find(({ descriptor }) => descriptor.id === signingIn?.provider);
   const edited = tiles.find(({ descriptor }) => descriptor.id === editing);
@@ -204,7 +205,9 @@ export function AccountCloudProvidersPanel() {
       <section className="ade-pvl" id="ai-providers" data-settings-anchor="ai-providers" data-place="ade-cloud">
         <header className="ade-pvl-head">
           <span className="ade-pvl-summary">
-            Sign in once here, or when you start a chat. Your next cloud chats use the same account.
+            {sharingOff
+              ? `Sign-in sharing with ${BRAND.CLOUD_NAME} is off, so provider sign-ins stay on each computer. Saved API keys still work.`
+              : "Sign in once here, or when you start a chat. Your next cloud chats use the same account."}
           </span>
         </header>
         {catalogError ? (
@@ -309,18 +312,20 @@ type AccountTile = { state: string; chipLabel: string | null; chipTone: "ok" | "
 /** What a provider's tile says, for how it signs in on ADE Cloud. `key`: it takes an API key here. `signsIn`: its own sign-in runs from here. */
 function accountTile(
   provider: CloudCatalogProvider,
-  facts: { signIn: CloudAccountSignIn | null; carried: boolean; signedInOn: string | null; read: boolean; vaultUnknown: boolean },
+  facts: { signIn: CloudAccountSignIn | null; carried: boolean; signedInOn: string | null; read: boolean; vaultUnknown: boolean; sharingOff: boolean },
 ): AccountTile {
   const kind = provider.remoteSignIn;
   const key = kind === "api_key";
-  if (facts.signIn?.saved) {
+  if (facts.signIn?.saved && (key || !facts.sharingOff)) {
     return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
   }
   if (facts.carried) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: "Sign-in saved to your account", key, signsIn: false };
-  if (facts.signedInOn) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: `Signed in on ${facts.signedInOn}`, key, signsIn: false };
+  if (facts.signedInOn && !facts.sharingOff) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: `Signed in on ${facts.signedInOn}`, key, signsIn: false };
   if (kind === "desktop") return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: `Sign in from the ${BRAND.NAME} desktop app`, key, signsIn: false };
   if (!key) {
-    if (STAYS_ON_ITS_COMPUTER.has(provider.provider)) return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: "Asks you to sign in when you start a chat", key, signsIn: false };
+    if (STAYS_ON_ITS_COMPUTER.has(provider.provider) || facts.sharingOff) {
+      return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: "Asks you to sign in when you start a chat", key, signsIn: false };
+    }
     if (!facts.read) return { state: "checking", chipLabel: null, chipTone: undefined, fact: "Uses your own account", key, signsIn: false };
     return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: "Uses your own account", key, signsIn: true };
   }
