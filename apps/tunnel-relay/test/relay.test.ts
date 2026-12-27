@@ -1664,16 +1664,24 @@ describe("durable socket lifecycle", () => {
 it("reports repeated guest and membership failures without exposing socket or request data", async () => {
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (p: Promise<unknown>) => void pending.push(p), passThroughOnException() {} } as unknown as ExecutionContext;
+  let attachments = 0;
   const events: Array<{ message: string; tags: Record<string, string>; fingerprint: string[] }> = [];
   vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) => {
     const raw = typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array);
     const parts = raw.trim().split("\n");
-    for (let i = 1; i < parts.length; i += 2) if (JSON.parse(parts[i]!).type === "event") events.push(JSON.parse(parts[i + 1]!));
+    for (let i = 1; i < parts.length; i += 2) {
+      const { type } = JSON.parse(parts[i]!);
+      if (type === "attachment") attachments++;
+      if (type === "event") events.push(JSON.parse(parts[i + 1]!));
+    }
     return Response.json({});
   });
   const env = { SENTRY_ENVIRONMENT: "production", SENTRY_RELEASE: "test", SENTRY_DSN: "https://key@ingest.example/1" };
   const wrapped = Sentry.withSentry((settings: typeof env) => ({ ...sentryOptions(settings), cacheClient: false }), {
     async fetch(_request: Request, _env: typeof env, _ctx: ExecutionContext) {
+      const scope = Sentry.getCurrentScope();
+      scope.setUser({ id: "ambient-user" });
+      scope.addAttachment({ filename: "ambient-file", data: "ambient-content" });
       const relay = {
         TUNNEL: {
           idFromName: (name: string) => name,
@@ -1703,6 +1711,8 @@ it("reports repeated guest and membership failures without exposing socket or re
   try {
     await (await wrapped.fetch!(new Request("https://relay.test/" + MACHINE_KEY), env, ctx)).text();
     for (const p of pending) await p;
+    expect(attachments).toBe(0);
+    expect(JSON.stringify(events)).not.toContain("ambient-");
     expect(events.map(e => e.tags.reason).sort()).toEqual(["guest_unconfigured", "unavailable"]);
     expect(events.find(e => e.tags.operation === "membership")?.tags).toMatchObject({ stage: "join", retry: "retry_pending" });
     for (const e of events) expect(e.fingerprint).toEqual([e.message]);

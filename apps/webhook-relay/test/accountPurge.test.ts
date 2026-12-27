@@ -145,11 +145,16 @@ describe("deleted account purge", () => {
 });
 
 it("isolates production purge and wake failures from dev, recovered waits, and already reported drops", async () => {
+  let attachments = 0;
   const events: Array<{ message: string; tags: Record<string, string>; fingerprint: string[] }> = [];
   vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) => {
     const raw = typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array);
     const parts = raw.trim().split("\n");
-    for (let i = 1; i < parts.length; i += 2) if (JSON.parse(parts[i]!).type === "event") events.push(JSON.parse(parts[i + 1]!));
+    for (let i = 1; i < parts.length; i += 2) {
+      const { type } = JSON.parse(parts[i]!);
+      if (type === "attachment") attachments++;
+      if (type === "event") events.push(JSON.parse(parts[i + 1]!));
+    }
     return Response.json({});
   });
   const pending: Promise<unknown>[] = [];
@@ -180,6 +185,9 @@ it("isolates production purge and wake failures from dev, recovered waits, and a
   expect(data.rows("select account_id from deleted_account_purges")).toHaveLength(1);
   const wrapped = Sentry.withSentry(sentryOptions, {
     async fetch(_request: Request, _env: typeof env, _ctx: ExecutionContext) {
+      const scope = Sentry.getCurrentScope();
+      scope.setUser({ id: "ambient-user" });
+      scope.addAttachment({ filename: "ambient-file", data: "ambient-content" });
       const relay = env as unknown as RelayEnv;
       env.ACCOUNT_DIRECTORY_PRODUCTION.fetch = async () => new Response(null, { status: 404 });
       for (const suffix of ["one", "two"]) await wakeCloudComputersForTopics(relay, ["github-repo:private-" + suffix]);
@@ -208,6 +216,8 @@ it("isolates production purge and wake failures from dev, recovered waits, and a
   });
   await (await wrapped.fetch!(new Request("https://relay.test/private-repo"), env, ctx)).text();
   for (const p of pending) await p;
+  expect(attachments).toBe(0);
+  expect(JSON.stringify(events)).not.toContain("ambient-");
   expect(events.filter(e => e.message === "hook_forward_dropped")).toHaveLength(1);
   const added = events.filter(e => e.message.startsWith("webhook_relay."));
   expect(added.map(e => [e.tags.operation, e.tags.stage, e.tags.reason, e.tags.retry]).sort()).toEqual([

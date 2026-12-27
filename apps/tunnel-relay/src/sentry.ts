@@ -33,11 +33,15 @@ export function tunnelFailure(reason: "guest_unconfigured" | "refused" | "unavai
     const issue = guest ? "tunnel_relay.guest_admission_failed" : "tunnel_relay.mcp_account_sync_failed";
     lastMessage = lastMessage === key ? key + ":repeat" : key;
     Sentry.withScope(scope => {
-      scope.addEventProcessor(({ event_id, timestamp, platform, release, dist, environment }) => ({
-        event_id, timestamp, platform, release, dist, environment, message: issue, level: "warning", fingerprint: [issue],
-        tags: { worker: "ade-tunnel-relay", operation: guest ? "guest" : "membership", stage: guest ? "admission" : step ?? "sync",
-          reason, outcome: guest ? "unavailable" : "unsettled", retry: guest || reason === "queue_failed" ? "none" : "retry_pending" },
-      }));
+      scope.addEventProcessor(({ event_id, timestamp, platform, release, dist, environment }, hint) => {
+        // The SDK adds attachments as separate envelope items, outside the event.
+        hint.attachments = [];
+        return {
+          event_id, timestamp, platform, release, dist, environment, message: issue, level: "warning", fingerprint: [issue],
+          tags: { worker: "ade-tunnel-relay", operation: guest ? "guest" : "membership", stage: guest ? "admission" : step ?? "sync",
+            reason, outcome: guest ? "unavailable" : "unsettled", retry: guest || reason === "queue_failed" ? "none" : "retry_pending" },
+        };
+      });
       Sentry.captureMessage(lastMessage, "warning");
     });
   } catch {

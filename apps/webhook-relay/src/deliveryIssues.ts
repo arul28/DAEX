@@ -25,10 +25,14 @@ export function deliveryFailed(operation: Operation, stage: Stage, reason: Reaso
     // Dedupe runs before the scope processor and ignores tags and elapsed time.
     lastMessage = lastMessage === key ? key + ":repeat" : key;
     Sentry.withScope(scope => {
-      scope.addEventProcessor(({ event_id, timestamp, platform, release, dist, environment }) => ({
-        event_id, timestamp, platform, release, dist, environment, message: issue, level: "warning", fingerprint: [issue],
-        tags: { worker: "ade-github-webhook-relay", operation, stage, reason, retry, outcome: sustained ? "repeated" : "failed" },
-      }));
+      scope.addEventProcessor(({ event_id, timestamp, platform, release, dist, environment }, hint) => {
+        // The SDK adds attachments as separate envelope items, outside the event.
+        hint.attachments = [];
+        return {
+          event_id, timestamp, platform, release, dist, environment, message: issue, level: "warning", fingerprint: [issue],
+          tags: { worker: "ade-github-webhook-relay", operation, stage, reason, retry, outcome: sustained ? "repeated" : "failed" },
+        };
+      });
       Sentry.captureMessage(lastMessage, "warning");
     });
   } catch {

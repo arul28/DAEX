@@ -424,3 +424,26 @@ it("keeps messages queued when a running computer refuses the drain and reports 
   }]);
   expect(JSON.stringify(events)).not.toMatch(/private-|user_owner|abcde12345/);
 });
+
+it("keeps attachments off recurring delivery alerts without clearing the caller's scope", async () => {
+  const { items } = await request(async h => {
+    const start = Date.now() + 12 * HOUR;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      const scope = Sentry.getCurrentScope();
+      scope.setUser({ id: "ambient-user" });
+      scope.setTag("origin", "ambient-tag");
+      scope.addAttachment({ filename: "ambient-file", data: '"ambient-bytes"' });
+      const invite = { to: "private-person@person.test", giverLabel: "private-name", link: "https://private-link.test" };
+      for (const hour of [0, 0, 1, 2]) {
+        clock.mockReturnValue(start + hour * HOUR);
+        expect(await sendLaneShareInviteEmail({ ...h.env, RESEND_API_KEY: "test" }, invite)).toBe("failed");
+      }
+      expect(scope.getScopeData().attachments).toHaveLength(1);
+    } finally { clock.mockRestore(); }
+  }, () => Response.json({}), { path: "/cloud/ambient-path", resend: () => new Response(null, { status: 401 }) });
+  const events = items.filter(x => x.type === "event").map(x => x.body);
+  expect(events.map(event => event.message)).toEqual(Array(3).fill("cloud.email_delivery_failed"));
+  expect(items.filter(x => x.type === "attachment")).toHaveLength(0);
+  expect(JSON.stringify(events)).not.toContain("ambient-");
+});

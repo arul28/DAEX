@@ -18,11 +18,15 @@ function report(issue: Issue, component: string, code: string, context: { operat
     // Give it two bounded forms, then send only the fixed title and explicitly allowed event fields.
     lastMessage = lastMessage === key ? key + ":repeat" : key;
     Sentry.withScope(scope => {
-      scope.addEventProcessor(({ event_id, timestamp, platform, release, dist, environment }) => ({
-        event_id, timestamp, platform, release, dist, environment,
-        message: issue, level: "warning", fingerprint: [issue],
-        tags: { worker: "ade-account-directory", area: issue.startsWith("scheduled") ? "scheduled" : "cloud", component, failure_code: code, ...context },
-      }));
+      scope.addEventProcessor(({ event_id, timestamp, platform, release, dist, environment }, hint) => {
+        // The SDK adds attachments as separate envelope items, outside the event.
+        hint.attachments = [];
+        return {
+          event_id, timestamp, platform, release, dist, environment,
+          message: issue, level: "warning", fingerprint: [issue],
+          tags: { worker: "ade-account-directory", area: issue.startsWith("scheduled") ? "scheduled" : "cloud", component, failure_code: code, ...context },
+        };
+      });
       Sentry.captureMessage(lastMessage, "warning");
     });
   } catch {
