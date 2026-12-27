@@ -847,6 +847,7 @@ import {
   publishRecentChatHistoryEvents,
   readChatHistoryWithRemoteOpenBundle,
   registerPendingChatHistoryRead,
+  savedChatHistoryConnectionMark,
 } from "./remoteChatOpenBundle";
 import {
   buildOptimisticChatLaunchSnapshot,
@@ -1846,9 +1847,30 @@ const MAX_SELECTED_CHAT_SESSION_EVENTS = 20_000;
 // Budgeting below the pane's own resident cap only guaranteed that real chats
 // were never cached at all (every switch paid a full transcript re-read).
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_PER_SESSION = MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES;
-const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 24 * 1024 * 1024;
-const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 12 * 1024 * 1024;
-const IDLE_VIEW_CACHE_RECLAIM_DELAY_MS = 20_000;
+const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 64 * 1024 * 1024;
+const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 32 * 1024 * 1024;
+const IDLE_VIEW_CACHE_RECLAIM_DELAY_MS = 60_000;
+
+/**
+ * Stable freshness token for a remote or resting DAEX Cloud chat. Live
+ * connections use their transport `connectedAt` stamp; sleeping saved-copy
+ * chats encode `(readMachineKey, lastSeq, updatedAt)` so switching away and
+ * back doesn't re-fetch an unchanged resting copy, while waking or a newer
+ * saved upload immediately changes the mark.
+ */
+function chatHistoryConnectionMark(
+  pin: OpenProjectBinding | null | undefined,
+  sessionId: string,
+): string {
+  if (pin?.kind !== "remote") return "";
+  const liveMark = remoteConnectionMarkNow(pin.targetId);
+  if (liveMark) return liveMark;
+  const saved = savedChatLocation(pin, sessionId, machineOnline);
+  if (!saved) return "";
+  const lastSeq = typeof saved.row.lastSeq === "number" ? saved.row.lastSeq : 0;
+  const updatedAt = typeof saved.row.updatedAt === "number" ? saved.row.updatedAt : 0;
+  return savedChatHistoryConnectionMark(saved.readMachineKey, lastSeq, updatedAt);
+}
 /**
  * The base wait before the active-turn loop re-reads a transcript when NOTHING
  * is arriving; quiet reads back off from it (caps below). The live
@@ -12293,7 +12315,7 @@ function AgentChatPaneContent({
       ? options.pin ?? null
       : chatRuntimePinRef.current;
     const historyRouteKey = historyPin?.key ?? activeProjectBindingKeyRef.current;
-    const connectionMark = historyPin?.kind === "remote" ? remoteConnectionMarkNow(historyPin.targetId) : "";
+    const connectionMark = chatHistoryConnectionMark(historyPin, sessionId);
     const account = historyPin?.kind === "remote" ? accountReadStamp() : null;
     const stillCurrent = () => !account || isAccountReadCurrent(account);
     // Dedupe concurrent non-forced history reads (and deferred mount reconcile
@@ -14043,12 +14065,12 @@ function AgentChatPaneContent({
         || cachedMeta?.diskSource === "prefetch"
         || hasClippedLeadingAssistantMessage(heldForFreshCheck, { allowStreamingUnclosedTail: true });
       const remaining = () => remoteHistoryFreshMs(
-        pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
+        pin.key, readableSessionId, chatHistoryConnectionMark(pin, readableSessionId), eventsBySessionRef.current[readableSessionId] ?? [],
       );
       const freshMs = cacheNeedsImmediateReconcile ? 0 : remaining();
       if (freshMs > 0) {
         historyReadDueRef.current = false;
-        markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${remoteConnectionMarkNow(pin.targetId)}`);
+        markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${chatHistoryConnectionMark(pin, readableSessionId)}`);
         // A silent pump gap leaves the tail unchanged. If the chat stays
         // open until expiry and no newer read landed, reconcile it once.
         const timer = window.setTimeout(() => {

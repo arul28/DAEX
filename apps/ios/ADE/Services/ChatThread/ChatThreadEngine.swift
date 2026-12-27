@@ -880,7 +880,8 @@ actor ChatThreadEngine {
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
         usageLimitTurnId: overlays.summary.usageLimitTurnId,
-        isLead: overlays.summary.isLead
+        isLead: overlays.summary.isLead,
+        hasOlderHistory: hasOlderHistory || diskHoldsOlderRows
       )
     } else {
       let healed = workFoldSelfHealedFailures(transcript)
@@ -893,7 +894,8 @@ actor ChatThreadEngine {
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
         usageLimitTurnId: overlays.summary.usageLimitTurnId,
-        isLead: overlays.summary.isLead
+        isLead: overlays.summary.isLead,
+        hasOlderHistory: hasOlderHistory || diskHoldsOlderRows
       )
     }
   }

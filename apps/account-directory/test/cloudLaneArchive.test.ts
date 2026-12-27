@@ -45,6 +45,10 @@ const rest = async (reportId: string) => {
 };
 const tick = (at = NOW) => runLaneArchives(env, provider, at);
 const kept = async () => (await listLanesWithoutComputer(env, "user-1")).map((lane) => [lane.laneId, lane.archivedAt]);
+/** The lane's launch, whose setup failed before its agent started. */
+const failedLaunch = () => exec(`insert into cloud_launches (launch_id, user_id, kind, state, error, lane_id, instance_id, created_at, updated_at, expires_at)
+  values ('launch-1', 'user-1', 'chat', 'failed', 'The clone failed.', 'lane-1', 'abcde12345', 1, 1, ?)`, NOW * 2);
+const launchState = async () => (await env.DB.prepare("select state from cloud_launches").first<{ state: string }>())!.state;
 /** Why the last archive left the computer there. */
 let stays: string | undefined;
 const archive = async (laneId: string, archived: boolean) => {
@@ -68,12 +72,14 @@ beforeEach(() => {
 });
 
 it("frees an archived lane's computer once it rests with everything saved, and keeps the lane as archived", async () => {
+  failedLaunch();
   await report(REPORT, NOW - 5);
   await tick();
   expect(deleted).toEqual([]);
   await rest(REPORT);
   await tick();
   expect(deleted).toEqual(["abcde12345"]);
+  expect(await launchState(), "no failure with a Retry stays behind").toBe("cancelled");
   expect(await kept()).toEqual([["lane-1", NOW - 5]]);
   expect(await archive("lane-1", false)).toBe(200);
   expect(await kept()).toEqual([["lane-1", undefined]]);
@@ -378,9 +384,11 @@ it("closes a delete that died after the provider did it with all that was left t
 
 it("a delete the provider never answered holds the computer, gone for the person, until the provider confirms", async () => {
   const noAnswer = async () => { throw new CloudProviderError("network", "No answer.", 504); };
+  failedLaunch();
   expect((await deleteLane({ box: { deleteInstance: noAnswer, stopInstance: noAnswer } as Partial<CloudProvider> }, {}, [])).code).toBe("deleted");
   const row = async () => (await env.DB.prepare("select idle_deleting_at, mac_delete_after_save_at is not null as owed, deleted_at is not null as gone from cloud_computers").first())!;
   expect(await row()).toEqual({ idle_deleting_at: NOW, owed: 1, gone: 0 });
+  expect(await launchState()).toBe("cancelled");
   expect(await env.DB.prepare("select 1 from cloud_delete_asks").first(), "nobody hears that it stays").toBeNull();
   await failUnjoinedLaunches(env, { provider: { ...provider, getInstance: async () => { throw new CloudProviderError("not_found", "Gone.", 404); } } as CloudProvider, now: NOW + 60_000 });
   expect(await row()).toMatchObject({ gone: 1 });

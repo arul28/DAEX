@@ -45,7 +45,7 @@ export async function oweDelete(env: CloudEnv, provider: CloudProvider, pass: De
       update cloud_computers set mac_delete_after_save_at = coalesce(mac_delete_after_save_at, ?), mac_delete_after_save_json = ?
       where instance_id = ? and user_id = ? and deleted_at is null
     `).bind(now, JSON.stringify(owed), computer.instance_id, computer.user_id),
-    endLaunchOfComputerStatement(env, computer.instance_id, now),
+    endLaunchOfComputerStatement(env, computer.instance_id, now, why),
     forgetAskStatement(env, computer.instance_id),
   ]);
   logCloud("cloud.delete_owed", { instanceId: computer.instance_id, reason: why.reason, code });

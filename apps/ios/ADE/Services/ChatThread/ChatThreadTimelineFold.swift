@@ -336,7 +336,8 @@ struct ChatThreadTimelineFold {
     artifacts: [ComputerUseArtifactSummary],
     localEchoMessages: [WorkLocalEchoMessage],
     usageLimitTurnId: String?,
-    isLead: Bool = false
+    isLead: Bool = false,
+    hasOlderHistory: Bool = false
   ) -> WorkChatTimelineSnapshot {
     let count = transcript.count
     var resume = checkpoint
@@ -364,7 +365,8 @@ struct ChatThreadTimelineFold {
         artifacts: artifacts,
         localEchoMessages: localEchoMessages,
         usageLimitTurnId: usageLimitTurnId,
-        isLead: isLead
+        isLead: isLead,
+        hasOlderHistory: hasOlderHistory
       )
     }
 
@@ -413,16 +415,23 @@ struct ChatThreadTimelineFold {
         ? .full(reason: dropReason ?? "no checkpoint")
         : .resumed(from: start, refolded: componentRefolds)
     }
-    var messages = resume?.messages ?? WorkChatMessageFold(hiddenSteerIds: hiddenSteerIds)
+    var messages = resume?.messages ?? WorkChatMessageFold(
+      hiddenSteerIds: hiddenSteerIds,
+      hasOlderHistory: hasOlderHistory
+    )
     var tools = resume?.tools ?? WorkToolCardFold(suppressedPendingItemIds: suppressedItemIds)
     var turnEnds = resume?.turnEnds ?? WorkTurnEndMarkerFold(usageLimitTurnId: usageLimitTurnId)
     // A component whose whole-transcript input changed refolds the prefix on
     // its own; the others keep their checkpointed state.
-    if messages.hiddenSteerIds != hiddenSteerIds {
+    if messages.hasOlderHistory != hasOlderHistory {
+      messages = WorkChatMessageFold(hiddenSteerIds: hiddenSteerIds, hasOlderHistory: hasOlderHistory)
+      for index in 0..<start { messages.consume(transcript[index]) }
+      componentRefolds.append("messages")
+    } else if messages.hiddenSteerIds != hiddenSteerIds {
       if messages.canAdopt(hiddenSteerIds: hiddenSteerIds) {
         messages.adopt(hiddenSteerIds: hiddenSteerIds)
       } else {
-        messages = WorkChatMessageFold(hiddenSteerIds: hiddenSteerIds)
+        messages = WorkChatMessageFold(hiddenSteerIds: hiddenSteerIds, hasOlderHistory: hasOlderHistory)
         for index in 0..<start { messages.consume(transcript[index]) }
         componentRefolds.append("messages")
       }
@@ -569,7 +578,8 @@ struct ChatThreadTimelineFold {
         artifacts: artifacts,
         localEchoMessages: localEchoMessages,
         usageLimitTurnId: usageLimitTurnId,
-        isLead: isLead
+        isLead: isLead,
+        hasOlderHistory: hasOlderHistory
       ),
       pendingInputQueue: pendingInputQueue,
       pendingSteers: pendingSteers,
