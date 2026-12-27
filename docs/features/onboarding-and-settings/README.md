@@ -596,13 +596,14 @@ is lit (`*like this*`), one or two sentences, a button that runs a DAEX Tip's
 "Try it" (or rings a settings card), and either a screen recording (an `.mp4`
 with a still for reduce motion) or one picture of the app's real screens
 (1600x1120 by default) floating on a tilt. Up to three callouts (each one thing
-the feature does) land on the picture's edges, and a scout can peek over it.
+the feature does) land on the picture's edges, and a scout can peek over it, or
+a live character float at its corner (the Leads page's own avatar).
 Never draw a screen: show the real feature, and use made-up data only inside
 it. A feature that is a number, spans several computers or apps, or lives
 outside the window draws a scene instead (`pages/whatsNewScenes.tsx`: DAEX
 against other apps on a published benchmark with each app's own mark, a grid
-of small features, an app going from any computer onto an iPhone, one chat's
-run across your computers, the AI apps that sign in to DAEX MCP, the MacBook
+of small features, a text thread with a scout, an app going from any computer
+onto an iPhone, one chat's run across your computers, the AI apps that sign in to DAEX MCP, the MacBook
 notch). Numbers come from real measurements only, and logos are the makers'
 own.
 
@@ -613,11 +614,15 @@ stepped transforms only and stop while the window is behind others.
 - **Once per page per account**, keyed by `id`: a local copy and the account
   setting `announcements.seen` merge across devices
   (`shared/announcementsSeen.ts`). Use a new `id` to reshow.
-- **When**: inside a project, a few seconds after it opens, with no dialog,
-  setup or tour, after onboarding ended on an earlier launch, and only when the
-  unasked budget allows. A page older than the account or than 21 days never
-  shows by itself. After an update this computer installed, up to two unseen
-  pages then the release notes show after the splash. Only a showing with
+- **When**: once per update, at most two of the pages it brought. After an
+  update the person installed here, they show after the splash, then the release
+  notes. After an automatic one, they show inside a project, a few seconds after
+  it opens, with no dialog, setup or tour, after onboarding ended on an earlier
+  launch, and only when the unasked budget allows; an automatic update without
+  new pages opens nothing. Any window that opened since a page arrived (Help and
+  the update pill too) was its one chance: a page left over stays in Help >
+  What's new. A page older than the account or than 21 days never shows by
+  itself. Only a showing with
   pages spends the unasked budget, when it opens; the release notes alone do
   not. While it waits for a quiet moment it holds the budget in memory
   (`holdUnasked`), so no tip takes the day first and a quit spends nothing.

@@ -137,6 +137,9 @@ export type AppBannerAnalyticsAction = (typeof APP_BANNER_ANALYTICS_ACTIONS)[num
  * release notes page. A page that leaves the catalogue leaves this list too.
  */
 export const WHATS_NEW_CATALOGUE_PAGE_IDS = [
+  "leads",
+  "text-your-scout",
+  "everyday-things",
   "daex-voice",
   "screen-control",
   "ademark",
@@ -145,7 +148,6 @@ export const WHATS_NEW_CATALOGUE_PAGE_IDS = [
   "agents-together",
   "share-a-lane",
   "issue-to-pr",
-  "ways-to-chat",
   "own-screen",
   "daex-cloud",
   "agent-tools",

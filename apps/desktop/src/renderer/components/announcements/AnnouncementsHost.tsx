@@ -8,14 +8,13 @@ import { bundledReleaseNotes } from "../../../shared/bundledReleaseNotes";
 import { shippedVersionOrNull } from "../../../shared/updateTrack";
 import type { UpdateInterruptedChat } from "../../../shared/types";
 import { onboardingSettledBeforeThisLaunch } from "../../onboarding/onboardingProgress";
-import { holdUnasked, lastUnaskedAt, unaskedAllowed } from "../../onboarding/unaskedBudget";
+import { holdUnasked, unaskedAllowed } from "../../onboarding/unaskedBudget";
 import { editingTextNow, floatingLayerBusy, launchGateOpen, terminalFocused } from "../ui/overlayState";
 import type { AnnouncementPageDef } from "./announcementPages";
 import {
   allAnnouncements,
   decideAfterUpdateAnnouncement,
   dueAnnouncements,
-  inProjectShowingAllowed,
   markAfterUpdateAnnounced,
   markAnnouncementSeen,
   markShowing,
@@ -42,6 +41,7 @@ import {
 } from "./whatsNewEvents";
 import { BRAND } from "../../../shared/brand";
 import { WhatsNewSky } from "./WhatsNewSky";
+import { scoutTextsOfferReady, useScoutTextsOffer } from "./scoutTextsOffer";
 import { trackWhatsNewPageViewed, type WhatsNewPageEnd } from "./whatsNewAnalytics";
 import type { WhatsNewTrigger } from "../../../shared/types/productAnalytics";
 
@@ -59,11 +59,12 @@ import type { WhatsNewTrigger } from "../../../shared/types/productAnalytics";
  *   field with text, a terminal they typed in lately, an IME composition), it
  *   waits for a quiet moment like the in-project showing, and the logo then
  *   rises in the middle of the window instead. Only a showing with catalogue
- *   pages spends the week's gap and the unasked budget; the release notes
- *   alone spend neither, so an update does not cost the day's tip.
+ *   pages spends the unasked budget; the release notes alone do not, so an
+ *   update does not cost the day's tip.
  *   The other two ways open with the plain dialog fade.
- * - **Inside a project**, by itself: up to two unseen catalogue pages, at
- *   most once a week (an after-update showing counts), never in a new
+ * - **Inside a project**, by itself: up to two of the unseen catalogue pages
+ *   an update brought, once per update (a window that already opened since
+ *   counts, so after an automatic update this is the one), never in a new
  *   account's first three days or on a day something else unasked showed
  *   (`unaskedBudget.ts`), and only when nothing
  *   else wants the user's attention — onboarding finished or was skipped
@@ -133,6 +134,7 @@ export function AnnouncementsHost() {
   const firstAvailable = useFirstAvailableAnnouncements();
   // Some pages are only for accounts that have the feature: what is due changes when the account is read.
   useCloudAccount();
+  useScoutTextsOffer();
   const anyDue = dueAnnouncements(seen, undefined, undefined, firstAvailable).length > 0;
   const inProject = useAppStore((state) => Boolean(state.project) && !state.showWelcome);
   const [showing, setShowing] = useState<Showing | null>(null);
@@ -156,6 +158,7 @@ export function AnnouncementsHost() {
       const digest = releaseNotesDigest(version);
       // Asked for, so it opens at once: a page still loading shows its placeholder, and has no arrival to wait out.
       // The after-update showing stays: replacing it would drop its onClose, and the next launch would show it again.
+      markShowing({ unasked: false });
       setShowing((current) => current?.onClose ? current : {
         pages: allAnnouncements(),
         notes: digest ? { digest, resumedChats: [], changelogUrl: null, githubReleaseUrl: null } : null,
@@ -172,6 +175,7 @@ export function AnnouncementsHost() {
         cancelArrival();
         markAfterUpdateAnnounced(detail.version);
         const pages = dueAnnouncements();
+        markShowing({ unasked: false });
         setShowing({
           pages,
           notes: {
@@ -203,40 +207,30 @@ export function AnnouncementsHost() {
         return;
       }
       const effectiveFromVersion = decision.effectiveFromVersion;
-      // The release notes always come after an update; the feature pages only within the unasked budget,
-      // with the account's quiet days once known. Only a showing with pages spends it, when it opens: the
-      // first pick that finds pages holds it, so nothing else unasked takes the day while the showing waits,
-      // and a quit before it opens spends nothing.
+      // The release notes always come after an update, so the window opens anyway: the update's pages come
+      // with them, whatever else showed today, or it would open a second time for them. Only a showing with
+      // pages spends the unasked budget, when it opens: the first pick that finds pages holds it, so nothing
+      // else unasked takes the day while the showing waits, and a quit before it opens spends nothing.
       setShownThisLaunch(true);
       cancelArrival();
       const inputWatch = watchInput();
       // The account's copy is read while the splash plays, and the pages are
       // picked once it is in (or given up on), like the in-project showing.
-      const accountRead = Promise.all([reconcileSeenAnnouncements(), cloudAccountReady(ACCOUNT_WAIT_MS)]);
+      const accountRead = accountReadForPages();
       // The page likely to show first loads while the splash plays too.
       const loader = firstPageLoader();
       void loader.prepare(dueAnnouncements());
       let release: (() => void) | null = null;
-      let heldFrom = 0;
       const pick = () => {
-        // A suggestion is not held back by the budget; one that spent it while this waited takes the day.
-        if (release && lastUnaskedAt() > heldFrom) {
-          release();
-          return [];
-        }
-        if (!release && !unaskedAllowed()) return [];
         const pages = dueAnnouncements();
-        if (pages.length > 0 && !release) {
-          release = holdUnasked();
-          heldFrom = lastUnaskedAt();
-        }
+        if (pages.length > 0) release ??= holdUnasked();
         return pages;
       };
       let cancelled = false;
       let quietTimer: number | null = null;
       const show = (pages: readonly AnnouncementPageDef[], fromSplash: boolean) => {
         inputWatch.stop();
-        if (pages.length > 0) markShowing();
+        if (pages.length > 0) markShowing({ unasked: true });
         markAfterUpdateAnnounced(detail.version);
         release?.();
         // Read now, not when the splash went: after a long wait the box is stale, and the logo rises in the middle.
@@ -316,7 +310,7 @@ export function AnnouncementsHost() {
     };
   }, []);
 
-  // Wait for a quiet moment inside a project, once per launch and once a week.
+  // Wait for a quiet moment inside a project, once per launch and once per update with new pages.
   const waiting = !showing && !shownThisLaunch && inProject && anyDue
     && !(typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && window.ade?.app?.devHarness);
   useEffect(() => {
@@ -326,7 +320,7 @@ export function AnnouncementsHost() {
     // Pages seen on another computer or in ADE Web are not due here: the
     // account's copy is read (or given up on) before anything shows.
     let accountRead = false;
-    void Promise.all([reconcileSeenAnnouncements(), cloudAccountReady(ACCOUNT_WAIT_MS)]).then(() => {
+    void accountReadForPages().then(() => {
       accountRead = true;
     });
     // The first page loads while the project settles (`firstPageLoader`).
@@ -342,14 +336,14 @@ export function AnnouncementsHost() {
         return;
       }
       if (launchGateOpen()) return;
-      const pages = inProjectShowingAllowed() ? dueAnnouncements() : [];
+      const pages = unaskedAllowed() ? dueAnnouncements() : [];
       if (!loader.ready(pages)) {
         void loader.prepare(pages);
         return;
       }
       setShownThisLaunch(true);
       if (pages.length === 0) return;
-      markShowing();
+      markShowing({ unasked: true });
       setShowing({ pages, notes: null, unasked: true, trigger: "whats_new_in_project" });
     };
     const interval = window.setInterval(check, CHECK_INTERVAL_MS);
@@ -376,6 +370,11 @@ export function AnnouncementsHost() {
       onClose={close}
     />
   );
+}
+
+/** What the account has, before pages are picked: the ones seen elsewhere, its plan, and whether it may text a scout. */
+function accountReadForPages(): Promise<unknown> {
+  return Promise.all([reconcileSeenAnnouncements(), cloudAccountReady(ACCOUNT_WAIT_MS), scoutTextsOfferReady(ACCOUNT_WAIT_MS)]);
 }
 
 type FirstPageLoader = {

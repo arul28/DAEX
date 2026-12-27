@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { ANNOUNCEMENT_PAGES, type AnnouncementPageDef } from "./announcementPages";
 import { createLocalStore, finiteNumber, storedRecord } from "../../onboarding/localStore";
-import { markUnaskedShown, unaskedAllowed } from "../../onboarding/unaskedBudget";
+import { markUnaskedShown } from "../../onboarding/unaskedBudget";
 import { isWebClientMode } from "../../lib/webClientMode";
 import {
   mergeSeenAnnouncements,
@@ -42,8 +42,6 @@ const LAST_ANNOUNCED_VERSION_STORAGE_KEY = "ade.announcements.lastAnnouncedVersi
 export const FRESH_MS = 21 * 24 * 60 * 60 * 1000;
 /** Pages per showing. */
 export const PAGES_PER_SHOWING = 2;
-/** Inside a project, one showing a week. A little under 7 days, so a weekly habit is not missed by hours. */
-const IN_PROJECT_GAP_MS = (6 * 24 + 12) * 60 * 60 * 1000;
 /** On Beta, show after-update What's New at most once every 24 hours. */
 export const BETA_AFTER_UPDATE_GAP_MS = 24 * 60 * 60 * 1000;
 
@@ -128,9 +126,10 @@ function newestFirst(pages: readonly AnnouncementPageDef[]): AnnouncementPageDef
  * Pure update of the per-machine `firstAvailableAt` table.
  * - First run on a machine seeds existing catalogue entries to their static
  *   `added` date so already-expired historical pages never suddenly revive.
- * - Subsequent builds record newly arriving page ids at `Math.max(now, added)`
- *   so users on slower rollout rings get the full 21-day freshness window from
- *   when their machine actually received the build.
+ * - Subsequent builds record newly arriving page ids at `now`, so users on
+ *   slower rollout rings get the full 21-day freshness window from when their
+ *   machine actually received the build, and a showing opened later counts as
+ *   this update's (`dueAnnouncements`).
  */
 export function syncFirstAvailableState(
   existing: FirstAvailableState | null,
@@ -140,7 +139,7 @@ export function syncFirstAvailableState(
   if (!existing) {
     const seededPages: Record<string, number> = {};
     for (const page of pages) {
-      seededPages[page.id] = announcementAddedAt(page);
+      seededPages[page.id] = Math.min(now, announcementAddedAt(page));
     }
     return { state: { seededAt: now, pages: seededPages }, changed: true };
   }
@@ -148,7 +147,7 @@ export function syncFirstAvailableState(
   const nextPages: Record<string, number> = { ...existing.pages };
   for (const page of pages) {
     if (nextPages[page.id] === undefined) {
-      nextPages[page.id] = Math.max(now, announcementAddedAt(page));
+      nextPages[page.id] = now;
       changed = true;
     }
   }
@@ -182,12 +181,17 @@ export function useFirstAvailableAnnouncements(): Record<string, number> {
  * The next pages to show by themselves: unseen, still fresh (anchored to when
  * this machine first ran a build containing each page, falling back to `added`),
  * added after the account was created, newest first, at most two.
+ *
+ * Once per update: a page has its one chance in the first window that opens
+ * after it arrived here. One left over then waits in Help › What's new, so
+ * the window never opens again until an update brings new pages.
  */
 export function dueAnnouncements(
   seen: SeenMap = seenStore.get(),
   now = Date.now(),
   createdAt: number | null = accountCreatedAt,
   firstAvailable: Readonly<Record<string, number>> = readFirstAvailableAnnouncements(),
+  lastShownAt = announcementsLastShownStore.get(),
 ): AnnouncementPageDef[] {
   return newestFirst(ANNOUNCEMENT_PAGES)
     .filter((page) => {
@@ -195,7 +199,7 @@ export function dueAnnouncements(
       const added = announcementAddedAt(page);
       if (createdAt != null && added < createdAt) return false;
       const anchor = firstAvailable[page.id] ?? added;
-      return now - anchor <= FRESH_MS;
+      return anchor > lastShownAt && now - anchor <= FRESH_MS;
     })
     .slice(0, PAGES_PER_SHOWING);
 }
@@ -203,12 +207,6 @@ export function dueAnnouncements(
 /** Every page, newest first, for Help › What's new. */
 export function allAnnouncements(): AnnouncementPageDef[] {
   return newestFirst(ANNOUNCEMENT_PAGES).filter(availableHere);
-}
-
-/** Whether a project may show pages now: none were shown in the last day (after an update counts). */
-export function inProjectShowingAllowed(now = Date.now()): boolean {
-  // The shared budget too: nothing else unasked showed today, and the account is past its quiet first days.
-  return now - announcementsLastShownStore.get() >= IN_PROJECT_GAP_MS && unaskedAllowed(now);
 }
 
 export type AfterUpdateAnnouncementDecision = {
@@ -348,10 +346,13 @@ export function markAnnouncementSeen(page: AnnouncementPageDef, now = Date.now()
   seenStore.set({ ...current, [page.id]: now });
 }
 
-/** Called when a showing opens by itself (not from Help): the next one waits a week, and it spends the day's unasked budget. */
-export function markShowing(now = Date.now()): void {
+/**
+ * Called when a window with pages opens: every page that has arrived so far had
+ * its chance. One that opened by itself also spends the day's unasked budget.
+ */
+export function markShowing({ unasked }: { unasked: boolean }, now = Date.now()): void {
   announcementsLastShownStore.set(now);
-  markUnaskedShown(now);
+  if (unasked) markUnaskedShown(now);
 }
 
 /** This computer's seen pages, for the account sync. */

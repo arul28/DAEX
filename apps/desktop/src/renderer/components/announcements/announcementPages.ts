@@ -4,6 +4,7 @@ import { BRAND } from "../../../shared/brand";
 import type { WhatsNewCataloguePageId } from "../../../shared/types/productAnalytics";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { isMacRuntimeTarget } from "../../lib/platform";
+import { scoutTextsOffered } from "./scoutTextsOffer";
 
 /**
  * The "What's new" catalogue: one entry per feature page. Add an entry when a
@@ -14,10 +15,11 @@ import { isMacRuntimeTarget } from "../../lib/platform";
  * - a page shows by itself for 21 days after its `added` date, then only in
  *   Help › What's new;
  * - a computer never shows the same page twice, wherever it showed first;
- * - at most 2 pages at a time, newest first: after an update (with the
- *   release notes as an "And more" page) or, at most once a week, inside a
- *   project, within the shared unasked budget (`unaskedBudget.ts`). Pages
- *   left over show on a later week.
+ * - once per update, at most 2 of the pages it brought, newest first: after
+ *   an update the person installed (with the release notes as an "And more"
+ *   page), or after an automatic one at a quiet moment inside a project, within
+ *   the shared unasked budget (`unaskedBudget.ts`). An update without new pages
+ *   opens nothing in a project. Pages left over stay in Help › What's new.
  *
  * Pages load lazily, so an entry costs nothing until it is shown. A showing
  * that opens by itself waits for its first page's code (`load`): the page's
@@ -106,13 +108,32 @@ function freeGptOffered(): boolean {
  *   `free-models` (now `free-gpt-models`), `start-from-home`,
  *   `updates-on-their-own`, `agent-cards` and `usage-at-a-glance` (removed)
  *   (all 2026-12-18).
+ * - `ways-to-chat` (now `everyday-things`, 2026-12-26).
  */
 export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
+  {
+    id: "leads",
+    added: "2026-12-26",
+    title: "Leads",
+    ...lazyPage(() => import("./pages/LeadsAnnouncement")),
+  },
+  {
+    id: "text-your-scout",
+    added: "2026-12-26",
+    title: `Text your ${BRAND.BOT_NOUN}`,
+    available: scoutTextsOffered,
+    ...lazyPage(() => import("./pages/TextYourScoutAnnouncement")),
+  },
+  {
+    id: "everyday-things",
+    added: "2026-12-26",
+    title: "Small things, every day",
+    ...lazyPage(() => import("./pages/EverydayThingsAnnouncement")),
+  },
   {
     id: "daex-voice",
     added: "2026-12-18",
     title: "Talk to your agents",
-    desktopOnly: true,
     ...lazyPage(() => import("./pages/DaexVoiceAnnouncement")),
   },
   {
@@ -158,12 +179,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     added: "2026-12-14",
     title: "From issue to merged PR",
     ...lazyPage(() => import("./pages/IssueToPrAnnouncement")),
-  },
-  {
-    id: "ways-to-chat",
-    added: "2026-12-14",
-    title: "More ways to work in a chat",
-    ...lazyPage(() => import("./pages/WaysToChatAnnouncement")),
   },
   {
     id: "own-screen",
