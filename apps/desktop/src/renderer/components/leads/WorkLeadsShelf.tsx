@@ -28,7 +28,8 @@ function leadPreviewStatusLine(item: WorkLeadShelfItem): string {
     return item.activeCrewCount > 0 ? `Needs you · ${item.activeCrewCount} still working` : "Needs you";
   }
   if (item.isLeadRunning) {
-    return item.activeCrewCount > 0 ? `Coordinating… · ${item.activeCrewCount} active` : "Coordinating…";
+    const activity = item.session.activityStatus?.value === "compacting" ? "Compacting…" : "Coordinating…";
+    return item.activeCrewCount > 0 ? `${activity} · ${item.activeCrewCount} active` : activity;
   }
   if (item.activeCrewCount > 0) return `Monitoring · ${item.activeCrewCount} active${prs}`;
   if (item.hasFailed) return "Attention needed · Failed";

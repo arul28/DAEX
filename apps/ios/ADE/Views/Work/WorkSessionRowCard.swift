@@ -46,7 +46,8 @@ func workSessionRowPreviewSource(
      let message = inlineText(session.attentionMessage) {
     return WorkSessionPreviewLine(text: message, linkify: true, source: .ask)
   }
-  if let note = inlineText(session.statusNote) {
+  let statusNote = session.isLead ? workLeadRowLine(session: session, summary: chatSummary) : session.statusNote
+  if let note = inlineText(statusNote) {
     return WorkSessionPreviewLine(
       text: isSettled ? "Done: \(note)" : note,
       linkify: true,
@@ -413,7 +414,7 @@ private struct WorkSessionRowRenderSignature: Equatable {
       && (chatSummary?.sideChatAnswering ?? session.sideChatAnswering ?? false)
     self.showsLaneIdentity = showsLaneIdentity
     self.settledAt = session.settledAt
-    self.statusNote = session.statusNote
+    self.statusNote = session.savedLeadLine ?? session.statusNote
     self.attentionRequestedAt = session.attentionRequestedAt
     self.attentionMessage = session.attentionMessage
     self.lastTurnFailedAt = session.lastTurnFailedAt
