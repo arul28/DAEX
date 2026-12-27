@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
+import { ISOLATED_FAILURES } from "./isolatedFailures";
 import { enableSentryDiagnostics, recordLogTailLine, registerSentryDiagnosticAttachment, type DiagnosticHint } from "./diagnostics";
 import {
   createSentryEventHooks,
+  setSentryEventMirror,
+  setSentryMachineIdResolver,
   setSentryUpdateGateResolver,
   setSentryUserResolver,
   type SentryUpdateGateReading,
@@ -18,6 +22,8 @@ function errorEvent(value: string, extra: Partial<TestEvent> = {}): TestEvent {
 }
 
 afterEach(() => {
+  setSentryEventMirror(null);
+  setSentryMachineIdResolver(null);
   setSentryUserResolver(null);
   setSentryUpdateGateResolver(null);
 });
@@ -274,6 +280,77 @@ describe("createSentryEventHooks", () => {
   });
 
   // Keep diagnostics tests last: they turn diagnostics on for the rest of this process.
+  it("delivers each admitted fixed problem without ambient SDK scope or attachments, preserving ordinary diagnostics", async () => {
+    enableSentryDiagnostics();
+    recordLogTailLine("ambient-log");
+    setSentryUserResolver(() => "ambient-user");
+    setSentryMachineIdResolver(() => "0123456789abcdef");
+    const mirrored: unknown[] = [];
+    setSentryEventMirror((event) => mirrored.push(event));
+    const sent: string[] = [];
+    const hooks = createSentryEventHooks({ perFingerprintPerHour: 1, totalPerHour: 500 });
+    const client = new BrowserClient({
+      dsn: "https://public@example.invalid/1",
+      release: "ade@1.2.154", dist: "win-x64", environment: "production",
+      // The SDK otherwise emits a separate aggregate client report for the
+      // deliberately over-budget duplicates when we flush.
+      integrations: [], stackParser: defaultStackParser, sendClientReports: false,
+      beforeSend: hooks.beforeSend,
+      transport: () => ({
+        send: async (envelope) => { sent.push(JSON.stringify(envelope)); return { statusCode: 200 }; },
+        flush: async () => true,
+      }),
+    });
+    const scope = new Scope();
+    scope.setClient(client);
+    scope.setUser({ id: "ambient-id" });
+    scope.setContext("machine", { name: "ambient-host" });
+    scope.setExtra("path", "/ambient-folder/file");
+    scope.setTags({ shell_version: "1.2.154", layer_applied: "true", custom: "ambient-tag", retry: "ambient-value" });
+    scope.addBreadcrumb({ message: "ambient-crumb" });
+    scope.addAttachment({ filename: "ambient.txt", data: "ambient-attachment" });
+    const capture = (title: string) => scope.captureException(Object.assign(new Error(title), { name: "AdeProblem" }),
+      { mechanism: { type: "ade", handled: true } });
+    const expected = new Map<string, string[]>();
+    for (const [marker, stages] of Object.entries(ISOLATED_FAILURES)) {
+      const child = marker === "child_failure";
+      const area = child ? "brain" : marker.split("_")[0]!;
+      for (const [stage, kinds] of Object.entries(stages)) {
+        for (const kind of kinds) {
+          const fingerprint = [area, stage, kind];
+          scope.setTags({ daex_isolated: marker, area, stage, failure_kind: kind });
+          scope.setFingerprint(fingerprint);
+          const title = child ? "DAEX child process exited unexpectedly" : "DAEX operation failed";
+          expected.set(capture(title), fingerprint);
+          capture(title); // Still subject to the same budget.
+        }
+      }
+    }
+    await client.flush();
+    expect(sent).toHaveLength(expected.size);
+    expect(mirrored).toHaveLength(0);
+    for (const envelope of sent) {
+      expect(envelope).not.toMatch(/ambient|attachment|breadcrumbs|contexts|stacktrace|debug_meta|transaction|user"|machine_id|0123456789abcdef/);
+      const [header, items] = JSON.parse(envelope);
+      expect(items).toHaveLength(1);
+      expect(items[0][1]).toMatchObject({
+        event_id: header.event_id, fingerprint: expected.get(header.event_id), release: "ade@1.2.154",
+        dist: "win-x64", environment: "production", tags: { shell_version: "1.2.154", layer_applied: "true" },
+      });
+      expect(expected.delete(header.event_id)).toBe(true);
+    }
+    // A near match is an ordinary event even when its title and marker match.
+    scope.setFingerprint(["renderer", "saved_chats_sync", "apply_failed", "other"]);
+    capture("DAEX operation failed");
+    await client.close();
+    expect(mirrored).toHaveLength(1);
+    expect(sent.at(-1)).toContain("0123456789abcdef");
+    expect(sent.at(-1)).toContain("ambient-user");
+    expect(sent.at(-1)).toContain("ambient-crumb");
+    expect(sent.at(-1)).toContain("ambient.txt");
+    expect(sent.at(-1)).toContain("ade-log-tail");
+  });
+
   it("attaches the log tail without its secrets, once per issue", () => {
     enableSentryDiagnostics();
     const pushToken = "pt_9f8e7d6c5b4a39281706f5e4"; // gitleaks:allow (a fake token the scrub must remove)
