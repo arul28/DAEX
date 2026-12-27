@@ -1,0 +1,41 @@
+/* The one form for deleting lanes (LaneDeleteForm). Surface kit tokens; no motion. */
+.lane-del { display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; color: var(--color-fg); }
+.lane-del input[type="checkbox"] { flex: none; margin: 2px 0 0; accent-color: var(--kit-crit); }
+.lane-del input[type="checkbox"]:disabled { accent-color: var(--kit-text-3); }
+
+.lane-del-choices { padding: 4px; }
+.lane-del-choice, .lane-del-take { display: flex; align-items: flex-start; gap: 9px; padding: 7px 8px; border-radius: var(--radius-md); cursor: pointer; }
+.lane-del-choice:hover:not([data-fixed]) { background: var(--kit-hover); }
+.lane-del-choice[data-fixed] { cursor: default; }
+/* Dimmed, but its reason still reads at 4.5:1. */
+.lane-del-choice[data-fixed] .lane-del-title, .lane-del-choice[data-fixed] .lane-del-icon { color: var(--kit-text-3); }
+/* What stays is set apart from what goes. */
+.lane-del-choice[data-choice="keepChats"]:not(:first-child) { margin-top: 5px; position: relative; }
+.lane-del-choice[data-choice="keepChats"]:not(:first-child)::before { content: ""; position: absolute; inset: -3px 8px auto; height: 1px; background: var(--kit-rule); }
+
+.lane-del-icon { flex: none; display: inline-flex; width: 16px; margin-top: 1px; justify-content: center; color: var(--kit-text-2); }
+.lane-del-words { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.lane-del-title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.lane-del-hint { font-size: 11.5px; font-weight: 400; line-height: 1.4; color: var(--kit-text-3); overflow-wrap: anywhere; }
+.lane-del-hint[data-warn] { color: var(--kit-warn); }
+
+.lane-del-lanes { margin: 0; padding: 4px; list-style: none; max-height: min(38vh, 300px); overflow-y: auto; }
+.lane-del-lane { border-radius: var(--radius-md); }
+.lane-del-lane + .lane-del-lane { border-top: 1px solid var(--kit-rule); }
+.lane-del-lane-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px; }
+.lane-del-lane-main { display: flex; align-items: flex-start; gap: 9px; flex: 1; min-width: 0; cursor: pointer; }
+.lane-del-lane:not([data-ticked]) .lane-del-title { color: var(--kit-text-2); }
+.lane-del-own { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 0 8px 8px 33px; }
+.lane-del-own .lane-del-choices { align-self: stretch; }
+
+.lane-del-work {
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--kit-warn) 34%, transparent);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--kit-warn) 7%, transparent);
+}
+.lane-del-work-title { margin: 0; font-weight: 600; }
+.lane-del-work ul { margin: 4px 0 6px; padding-left: 16px; list-style: disc; line-height: 1.5; color: var(--kit-text-2); overflow-wrap: anywhere; }
+.lane-del-check { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.lane-del-take { margin: 0 -8px -4px; }
+.lane-del-note { margin: 0; font-size: 11.5px; color: var(--kit-text-3); }

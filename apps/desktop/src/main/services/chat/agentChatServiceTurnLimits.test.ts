@@ -454,6 +454,7 @@ describe("createAgentChatService", () => {
           expect(await service.listScheduledWork({ sessionId: session.id })).toHaveLength(1);
         });
 
+        mockState.codexResponseOverrides.set("thread/turns/list", { data: [{ id: "turn-1", status: "interrupted", items: [] }] });
         await service.resolveUnprocessedMessage({
           sessionId: session.id,
           steerId: staged.steerId,

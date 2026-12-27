@@ -9,6 +9,7 @@ import { isChatLaunchLane } from "../../../state/chatLaunchStore";
 import { localProjectBindingForRoot } from "../../../state/appStore";
 import { arePathsEqual } from "../../../lib/pathUtils";
 import { useTabCopyPin } from "../../../state/repositoryScope";
+import { isLaneDeleteHere } from "./laneDeletesHere";
 import { READABLE_TOAST_DURATION_MS, showToast } from "./toastStore";
 
 /**
@@ -44,6 +45,7 @@ export function useLaneEventToasts(navigate: NavigateFunction): void {
         const dot = event.color ?? undefined;
         // A new-lane launch shows its own lane's birth and cancellation.
         if ((event.type === "lane-created" || event.type === "lane-deleted") && isChatLaunchLane(event.laneId)) return;
+        if (event.type === "lane-deleted" && isLaneDeleteHere(event.laneId)) return;
         if (event.type === "lane-created") {
           showToast({
             id: `lane-${event.type}-${event.laneId}`,
