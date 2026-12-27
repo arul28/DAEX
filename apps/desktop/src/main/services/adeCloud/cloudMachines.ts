@@ -34,8 +34,9 @@ import { wakeThroughTransition } from "./cloudInstanceOps";
 import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../shared/wokenMachine";
 import { getErrorMessage } from "../shared/utils";
 import { withDeadline } from "../shared/withTimeout";
-import { pushWorkCommand } from "../../../../../account-directory/src/cloud/computerCommands";
-import type { CloudRunnerChatMoveRequest, CloudRunnerChatMoveResponse } from "../../../../../account-directory/src/cloud/contract";
+import { cloudWorkLanesOf, type CloudLaneWorkLane } from "../../../shared/cloudLaneLife";
+import { pushWorkCommand, readPushWorkTally } from "../../../../../account-directory/src/cloud/computerCommands";
+import { CLOUD_WORK_NOT_SAVED_CODE, type CloudRunnerChatMoveRequest, type CloudRunnerChatMoveResponse } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 
 type Logger = {
@@ -144,58 +145,11 @@ const PUSH_WORK_CHECK_COMMAND = pushWorkCommand(true);
 const WORK_CHECK_UNKNOWN = /unknown (cloud )?command|method not found|can't read this computer's work/i;
 const WORK_CHECK_TOO_OLD = `This computer's ${BRAND.NAME} is too old to say what isn't pushed.`;
 
-/** One lane as `ade cloud push-work` left it (`CloudPushWorkLane` in the CLI). Older computers leave the list out. */
-export type CloudPushWorkLane = {
-  laneId: string;
-  laneName: string;
-  branchRef: string;
-  primary: boolean;
-  dirty: boolean;
-  ahead: number;
-  state: "clean" | "pushed" | "failed" | "unpushed";
-  /** Why GitHub stopped a failed lane (`pushWorkGithubProblem`); null when it didn't. */
-  reason: string | null;
-};
-
-export type CloudPushWorkTally = { pushed: number; failed: number; skipped: number; lanes: CloudPushWorkLane[] | null };
-
-const PUSH_WORK_LANE_STATES = new Set<CloudPushWorkLane["state"]>(["clean", "pushed", "failed", "unpushed"]);
-
-function readPushWorkLanes(raw: unknown): CloudPushWorkLane[] | null {
-  if (!Array.isArray(raw)) return null;
-  const lanes: CloudPushWorkLane[] = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== "object") continue;
-    const lane = entry as Record<string, unknown>;
-    if (typeof lane.laneId !== "string") continue;
-    const state = PUSH_WORK_LANE_STATES.has(lane.state as CloudPushWorkLane["state"]) ? lane.state as CloudPushWorkLane["state"] : "unpushed";
-    lanes.push({
-      laneId: lane.laneId,
-      laneName: typeof lane.laneName === "string" ? lane.laneName : "",
-      branchRef: typeof lane.branchRef === "string" ? lane.branchRef : "",
-      primary: lane.primary === true,
-      dirty: lane.dirty === true,
-      ahead: Number(lane.ahead) || 0,
-      state,
-      reason: typeof lane.reason === "string" ? lane.reason : null,
-    });
-  }
-  return lanes;
-}
+export type CloudPushWorkTally = { pushed: number; failed: number; skipped: number; lanes: CloudLaneWorkLane[] | null };
 
 function readPushAllTally(stdout: string): CloudPushWorkTally | null {
-  try {
-    const parsed = JSON.parse(stdout.trim()) as { result?: Record<string, unknown> } & Record<string, unknown>;
-    const tally = parsed.result ?? parsed;
-    return {
-      pushed: Number(tally.pushed) || 0,
-      failed: Number(tally.failed) || 0,
-      skipped: Number(tally.skipped) || 0,
-      lanes: readPushWorkLanes(tally.lanes),
-    };
-  } catch {
-    return null;
-  }
+  const tally = readPushWorkTally(stdout);
+  return tally ? { ...tally, lanes: tally.lanes && cloudWorkLanesOf(tally.lanes) } : null;
 }
 
 function pushAllWorkResult(exitCode: number, tally: { pushed: number; failed: number; skipped: number } | null): CloudMachineActionResult {
@@ -552,12 +506,14 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
             const keepLane = args.keepLane ? { branchRef: args.keepLane.branchRef ?? null } : null;
             await client.deleteInstance(instanceId, {
               who: args.who ?? null,
-              reason: keepLane ? "freed" : "user",
+              reason: keepLane ? "freed" : args.moved ? "moved" : "user",
               ...(keepLane ? { keepLane } : {}),
               ...(args.keepChats ? { keepChats: true } : {}),
               ...(typeof args.onlyIfRestedAt === "number" ? { onlyIfRestedAt: args.onlyIfRestedAt } : {}),
+              ...(args.withoutCopy ? { withoutCopy: true } : {}),
             });
           } catch (error) {
+            if (error instanceof CloudProviderError && error.code === CLOUD_WORK_NOT_SAVED_CODE) return { ok: false, blocker: null, notSaved: true, message: getErrorMessage(error) };
             // A box already gone is what a delete wants.
             if (!(error instanceof CloudProviderError && error.status === 404)) throw error;
           }
@@ -614,6 +570,10 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       const client = await deps.client();
       if (!client) throw new Error((await deps.whyNoClient?.()) ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.`);
       return await client.moveRunnerChat(ask);
+    },
+    /** What these archived chats borrowed may go once it rests with nothing to lose; `archived` false: they came back. */
+    runnerChatsArchived: async (chatIds: readonly string[], archived: boolean): Promise<void> => {
+      await (await deps.client())?.runnerChatsArchived(chatIds, archived);
     },
     /**
      * One computer's live status (`GET .../status`): never a wake. Null when

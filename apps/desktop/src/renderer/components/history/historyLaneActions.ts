@@ -3,6 +3,7 @@ import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import { BRAND } from "../../../shared/brand";
+import { archiveLane } from "../cloudLane/archiveLane";
 import { borrowedRunnersWarningForLanes, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 import { borrowedLead } from "../cloudLane/borrowedLead";
 import { cloudLaneComputerOfLane } from "../cloudLane/cloudLaneActions";
@@ -540,7 +541,7 @@ export async function runHistoryLaneAction(args: {
         if (!await confirmOrCancel(`Archive ${currentName}? The worktree and branch stay on disk.`)) {
           return;
         }
-        await window.ade.lanes.archive({ laneId }, pin);
+        await archiveLane(laneId, pin);
         onNotice?.("Archived lane");
         onComplete?.();
         return;

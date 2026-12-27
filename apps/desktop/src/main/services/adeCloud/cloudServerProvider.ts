@@ -18,9 +18,11 @@ import {
   CLOUD_COMPUTER_PLATFORM_HEADER,
   CLOUD_PATHS,
   CLOUD_PHONE_PROVIDERS,
+  CLOUD_SAVE_FIRST_TIMEOUT_MS,
   cloudInstanceMacViewPath,
   type CloudCheckoutResult,
   type CloudInviteRedeemResult,
+  type CloudDeletedLane,
   type CloudLaneWithoutComputer,
   type CloudMacViewLink,
   type CloudCopyRecord,
@@ -50,6 +52,7 @@ import {
   type CloudSurveyRewardStatus,
   type CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudLaneArchiveAnswer } from "../../../shared/cloudLaneLife";
 import type { CloudSignInAsk } from "../../../shared/cloudMachineActions";
 import {
   CLOUD_ACCESS_REFUSED,
@@ -119,6 +122,8 @@ export type CloudDeleteContext = {
   keepChats?: boolean;
   /** Delete only while the computer still rests from this rest (`backups.restedAt`); else 409 and nothing goes. */
   onlyIfRestedAt?: number;
+  /** With no new copy of the lane's work. Without it a person's delete saves it first; else 409 `work_not_saved` and nothing goes. */
+  withoutCopy?: boolean;
 };
 
 const BAD_RESPONSE = `${BRAND.CLOUD_NAME} answered with something ${BRAND.NAME} could not read.`;
@@ -454,14 +459,19 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async deleteInstance(id: string, context?: CloudDeleteContext): Promise<void> {
+      const reason = context?.reason ?? "user";
+      const saves = reason !== "moved" && !context?.withoutCopy;
       await request("DELETE", instancePath(id), {
         body: {
           who: context?.who ?? deps.deviceName?.() ?? null,
-          reason: context?.reason ?? "user",
+          reason,
           ...(context?.keepLane ? { keepLane: { branchRef: context.keepLane.branchRef } } : {}),
           ...(context?.keepChats ? { keepChats: true } : {}),
           ...(typeof context?.onlyIfRestedAt === "number" ? { onlyIfRestedAt: context.onlyIfRestedAt } : {}),
+          // `saveFirst`: this app asks the person itself when the server couldn't save the lane's work.
+          ...(saves ? { saveFirst: true } : context?.withoutCopy ? { withoutCopy: true } : {}),
         },
+        ...(saves ? { timeoutMs: CLOUD_SAVE_FIRST_TIMEOUT_MS } : {}),
       });
     },
 
@@ -469,6 +479,15 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       const moved = record(await request("POST", CLOUD_PATHS.runnerChat, { body: ask }))?.moved;
       if (typeof moved !== "number") throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
       return { ok: true, moved };
+    },
+
+    async runnerChatsArchived(chatIds: readonly string[], archived: boolean): Promise<void> {
+      try {
+        await request("POST", CLOUD_PATHS.runnerChatsArchived, { body: { chatIds, archived } });
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return;
+        throw error;
+      }
     },
 
     async listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]> {
@@ -486,6 +505,35 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     async forgetLaneWithoutComputer(laneId: string): Promise<boolean> {
       const body = record(await request("DELETE", `${CLOUD_PATHS.lanesWithoutComputer}/${encodeURIComponent(laneId)}`));
       return body?.forgotten === true;
+    },
+
+    async archiveLane(laneId: string, archived: boolean): Promise<CloudLaneArchiveAnswer> {
+      try {
+        await request("POST", `${CLOUD_PATHS.laneArchive}/${encodeURIComponent(laneId)}`, { body: { archived }, timeoutMs: LIFECYCLE_TIMEOUT_MS });
+        return "ok";
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return "unsupported";
+        if (error instanceof CloudProviderError && error.code === "computer_awake") return "awake";
+        throw error;
+      }
+    },
+
+    async listDeletedLanes(): Promise<CloudDeletedLane[] | null> {
+      try {
+        const lanes = record(await request("GET", CLOUD_PATHS.deletedLanes))?.lanes;
+        return Array.isArray(lanes) ? lanes as CloudDeletedLane[] : [];
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return null;
+        throw error;
+      }
+    },
+
+    async restoreDeletedLane(laneId: string): Promise<void> {
+      await request("POST", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}/restore`, { body: {} });
+    },
+
+    async removeDeletedLane(laneId: string): Promise<void> {
+      await request("DELETE", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}`);
     },
 
     async sleepInstance(id: string): Promise<string> {
