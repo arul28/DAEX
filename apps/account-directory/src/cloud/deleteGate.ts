@@ -229,10 +229,15 @@ async function holdsClaim(env: CloudEnv, instanceId: string, at: number): Promis
   return !row || row.idle_deleting_at === at;
 }
 
-/** Nothing was deleted: the freeze of this delete ends first, while its claim still keeps every other delete away, then the claim, with what was asked. */
-async function giveBack(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, at: number, frozen: boolean): Promise<void> {
-  if (frozen) await unfreezeComputer(env, provider, computer.instance_id, at);
-  await unclaimComputerDelete(env, computer.instance_id, at, dropAskStatements(env, computer.instance_id, at));
+/**
+ * Nothing was deleted: the freeze of this delete ends first, while its claim still keeps every other delete away, then the
+ * claim, with what was asked. Not a claim the caller took, of a computer the provider doesn't have or didn't tell of
+ * (`there` false): an earlier delete may have done it, and the claim ties what it left to do to the close.
+ */
+async function giveBack(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, ask: DeleteAsk, frozen: boolean, there: boolean): Promise<void> {
+  if (ask.heldByCaller && !there) return;
+  if (frozen) await unfreezeComputer(env, provider, computer.instance_id, ask.at);
+  await unclaimComputerDelete(env, computer.instance_id, ask.at, dropAskStatements(env, computer.instance_id, ask.at));
 }
 
 /** Passes one delete, or says why the computer stays. The claim and the freeze hold from here until the row closes; a refusal or a throw gives them back. */
@@ -249,8 +254,10 @@ async function passDeleteGate(env: CloudEnv, provider: CloudProvider, computer: 
     }
   }
   let frozen = false;
+  let there = false;
   try {
     const instance = await readInstance(provider, computer.instance_id);
+    there = instance != null;
     // Before the proof: a rest counts only with them, and the log of the delete keeps them.
     const events = instance && await readEvents(provider, computer);
     const found = await findProof(env, provider, computer, instance, events, ask, reason, () => { frozen = true; });
@@ -263,11 +270,11 @@ async function passDeleteGate(env: CloudEnv, provider: CloudProvider, computer: 
       logCloud("cloud.delete_gate_passed", { instanceId: computer.instance_id, reason, proof: found.proof });
       return { ok: true, pass: makePass(computer, found.proof === "gone" ? null : instance, found.proof, events), frozen };
     }
-    await giveBack(env, provider, computer, ask.at, frozen);
+    await giveBack(env, provider, computer, ask, frozen, there);
     logCloud("cloud.delete_gate_refused", { instanceId: computer.instance_id, reason, code: refused!.code });
     return { ok: false, ...refused! };
   } catch (error) {
-    await giveBack(env, provider, computer, ask.at, frozen);
+    await giveBack(env, provider, computer, ask, frozen, there);
     throw error;
   }
 }
@@ -327,7 +334,7 @@ export async function deleteThroughGate(
       await unmarkKeepLaneStatement(env, computer.instance_id).run().catch((error: unknown) =>
         reportCloudFailure("cloud.keep_lane_unmark_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" }));
     }
-    await giveBack(env, provider, computer, ask.at, frozen);
+    await giveBack(env, provider, computer, ask, frozen, pass.proof !== "gone");
   };
   if (keepLane?.required && !laneKept) {
     await stays();
@@ -348,7 +355,7 @@ export async function deleteThroughGate(
     // Its rows are being erased with the account, whose own delete and tick try again: nothing is left to mark or to give back.
     if (pass.proof === "account_deleted") throw error;
     if (pass.proof === "gone") {
-      await giveBack(env, provider, computer, ask.at, frozen);
+      await giveBack(env, provider, computer, ask, frozen, false);
       throw error;
     }
     const closeLeft = error instanceof ComputerCloseError;

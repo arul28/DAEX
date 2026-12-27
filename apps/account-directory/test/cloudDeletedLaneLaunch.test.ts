@@ -63,6 +63,28 @@ const retry = async () => (await harness.send(OWNER, "POST", "/cloud/launches", 
 const computersMade = () => providerCalls(harness, /POST .*\/instances$/).length;
 
 it.each([
+  ["before DAEX joined", "joining", null, {}],
+  ["while it waits for the sign-in, by an app that wakes nothing", "waiting_for_sign_in", "key-new", { onlyIfRunning: true }],
+])("no command runs before its use is written, and then a cancel keeps the computer: %s", async (_label, state, machineKey, how) => {
+  harness.exec("update cloud_launches set state = ? where launch_id = ?", state, LAUNCH);
+  harness.exec("update cloud_computers set machine_key = ? where instance_id = ?", machineKey, MADE);
+  const command = async () => [
+    (await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/exec`, { command: "touch notes", ...how })).status,
+    providerCalls(harness, /POST .*\/exec$/).filter((call) => call.body?.command === "touch notes").length,
+  ];
+  harness.exec("create trigger use_down before update of computer_used_at on cloud_launches begin select raise(abort, 'D1 is down'); end");
+  expect(await command()).toEqual([503, 0]);
+  harness.exec("drop trigger use_down");
+  // A delete that claimed it first may have read "unused" already.
+  harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", clock, MADE);
+  expect(await command()).toEqual([409, 0]);
+  harness.exec("update cloud_computers set idle_deleting_at = null where instance_id = ?", MADE);
+  expect(await command()).toEqual([200, 1]);
+  expect((await harness.send(OWNER, "DELETE", `/cloud/launches/${LAUNCH}`)).status).toBe(200);
+  expect([(await record()).state, computer(harness, MADE).deleted_at]).toEqual(["cancelled", null]);
+});
+
+it.each([
   ["the person deletes the lane", personDeletes],
   ["the provider loses the computer", providerLoses],
   ["the lane moves", laneMoves],

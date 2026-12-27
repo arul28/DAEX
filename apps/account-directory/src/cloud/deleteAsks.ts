@@ -71,8 +71,15 @@ export async function runDeleteAsks(env: CloudEnv, provider: CloudProvider, now:
 
 /** The person left believing that it goes, so it says that it stays, on whichever app they use. One key for one ask, so they hear it once. */
 async function notDeleted(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, at: number, tries: number): Promise<void> {
-  // Gone after all, with only its row left to close: that takes the ask along.
+  // Gone after all, with only its row left to close: that takes the ask along, matched by its claim.
   if (await readInstance(provider, computer.instance_id) == null) return;
+  // There for sure, so the claim is given back, whatever the delete ended with. Without its ask it is no failure: the
+  // delete is owed (`oweDelete`, a Mac's save), and a later step of it threw.
+  const [ask] = await env.DB.batch([
+    env.DB.prepare("select 1 from cloud_delete_asks where instance_id = ? and asked_at = ?").bind(computer.instance_id, at),
+    env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ? and mac_delete_after_save_at is null").bind(computer.instance_id, at),
+  ]);
+  if (!ask?.results?.length) return;
   const name = computer.lane_name?.trim() || computer.name?.trim() || "your computer";
   logCloud("cloud.delete_not_finished", { instanceId: computer.instance_id });
   const sent = await sendCloudEmail(env, {
@@ -92,8 +99,10 @@ async function notDeleted(env: CloudEnv, provider: CloudProvider, computer: Comp
  */
 async function takeOver(env: CloudEnv, provider: CloudProvider, row: AskRow, askedAt: number, body: Record<string, unknown>, tries: number): Promise<MayRun | null> {
   const at = Date.now();
+  // Throws when the provider doesn't say: nothing changes, and the next tick asks again.
+  const gone = await readInstance(provider, row.instance_id) == null;
   // Once only. Without a copy, only one that is gone already still ends: its row is left to close.
-  const mayDo = tries === 1 && (row.without_copy !== 1 || await readInstance(provider, row.instance_id) == null);
+  const mayDo = tries === 1 && (row.without_copy !== 1 || gone);
   const tried = "without_copy = 0, body_json = json_set(body_json, '$.tries', ?), next_at = ?";
   const [taken] = !mayDo ? [] : await env.DB.batch([
     env.DB.prepare("update cloud_computers set idle_deleting_at = ? where instance_id = ? and idle_deleting_at = ? and idle_deleting_at >= ? and deleted_at is null and mac_delete_after_save_at is null")
@@ -101,6 +110,11 @@ async function takeOver(env: CloudEnv, provider: CloudProvider, row: AskRow, ask
     env.DB.prepare(`update cloud_delete_asks set asked_at = ?, ${tried} where instance_id = ? and asked_at = ? and changes() = 1`)
       .bind(at, tries, at + RELEASED_RETRY_MS, row.instance_id, askedAt),
   ]);
+  if (taken?.meta.changes !== 1 && gone) {
+    // That delete did it and died. Its claim stays, however old: by it the close (`confirmGone`) finds this ask, and what is left to do.
+    await env.DB.prepare("update cloud_delete_asks set next_at = ? where instance_id = ? and asked_at = ? and next_at = ?").bind(at + RELEASED_RETRY_MS, row.instance_id, askedAt, row.next_at).run();
+    return null;
+  }
   if (taken?.meta.changes !== 1) {
     // Without a copy, or its claim ran out and someone may have used the computer since, or only the email is left.
     const [, ended] = await env.DB.batch([

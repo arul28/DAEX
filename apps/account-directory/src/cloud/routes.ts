@@ -30,7 +30,7 @@ import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { matchTrustedWebClientOrigin, trustedHttpsOrigin } from "../trustedOrigin";
 import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, startServerLaunch, SWITCH_FREE_MODEL, type LaunchRouteDeps } from "./launches";
-import { COMMAND_NOTED_STATES, noteLaunchComputerUse } from "./launchComputerUse";
+import { noteCommandUse, noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { botMoveRefusal, handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
@@ -509,6 +509,8 @@ const COMPUTER_GOING_MESSAGE = "DAEX Cloud is deleting this computer. If its lan
 const computerDeleting = (computer: ComputerRow): Response =>
   fail("computer_deleting", computer.idle_claimed_at == null ? COMPUTER_GOING_MESSAGE : COMPUTER_DELETING_MESSAGE, 409);
 
+const useNotRecorded = (): Response => fail("unavailable", "DAEX Cloud couldn't record that you're using this computer, so it didn't run that. Try again in a moment.", 503);
+
 /**
  * Marks real use for the idle cleanup before the person's request runs
  * (`recordIdleUse`). A response when the request must not run: the cleanup
@@ -519,7 +521,7 @@ const computerDeleting = (computer: ComputerRow): Response =>
 async function idleMarkRefusal(env: CloudEnv, computer: ComputerRow, now: number, person = true, report = false): Promise<Response | null> {
   const use = await recordIdleUse(env, computer, now, person);
   if (use === "deleting") return computerDeleting(computer);
-  if (use === "unrecorded" || (report && use === "unmarked")) return fail("unavailable", "DAEX Cloud couldn't record that you're using this computer, so it didn't run that. Try again in a moment.", 503);
+  if (use === "unrecorded" || (report && use === "unmarked")) return useNotRecorded();
   return null;
 }
 
@@ -2836,8 +2838,10 @@ export async function deleteComputerAsAsked(
     if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user");
   };
   // Only a person's own delete is the minute tick's to finish, and to email about. The others have their own next try
-  // (a server job, an app's clean-up), or leave the computer in the person's list.
-  const persons = origin == null && (reason === "user" || reason === "freed");
+  // (a server job, an app's clean-up), or leave the computer in the person's list. Apps already out delete what a deleted
+  // chat had borrowed as `user` too, by themselves, again and again (`cloudRunnerRelease.ts`): only `who` tells, that very chat.
+  const borrowersOwn = computer.runner_chat_id != null && who === `chat ${computer.runner_chat_id}`;
+  const persons = origin == null && !borrowersOwn && (reason === "user" || reason === "freed");
   // The person was told what they lose, and said to delete this computer anyway. A move from the saved copy never says it.
   const withoutCopy = (body.withoutCopy === true && (!onlyIfSaved || restedAt != null)) || deletesHeld;
   const gone = await deleteThroughGate(env, provider, computer, { who, reason }, {
@@ -2901,9 +2905,11 @@ async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow
   const macRefusal = isMacRow(computer) ? macExecRefusal(computer) : null;
   if (macRefusal) return fail("try_again", macRefusal, 409);
   const onlyIfRunning = body.onlyIfRunning === true;
-  // It can write files, on a computer whose DAEX never joined too: its launch may not take it away as unused. What the
-  // apps read from one that joined (`onlyIfRunning`) is no use.
-  if (!onlyIfRunning || computer.machine_key == null) await noteLaunchComputerUse(env, computer.instance_id, now, COMMAND_NOTED_STATES);
+  // Before every command, whatever it is for: its launch may not take the computer away as unused after it.
+  const useRefusal = async (): Promise<Response | null> => {
+    const use = await noteCommandUse(env, computer.instance_id, now);
+    return use === "noted" ? null : use === "deleting" ? computerDeleting(computer) : useNotRecorded();
+  };
   if (onlyIfRunning) {
     // Check live provider status so a box that just slept is never woken by a read-only/cleanup exec.
     let live: { status: string };
@@ -2922,6 +2928,8 @@ async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow
     if (!isMeteredStatus(live.status)) {
       return fail("computer_asleep", "This computer is asleep.", 409);
     }
+    const refused = await useRefusal();
+    if (refused) return refused;
     return json(await provider.exec(computer.instance_id, command, timeoutMs));
   }
   const asleep = !isMeteredStatus(computer.status);
@@ -2933,8 +2941,8 @@ async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow
     const capped = await awakeRoom(env, computer, now, AWAKE_CAP_WAIT_MS);
     if (capped) return capped.response;
   }
-  // A person's command during an idle cleanup's save calls its delete off.
-  const refused = await idleUseRefusal(env, computer, now);
+  // A person's command during an idle cleanup's save calls its delete off. Not run unless both are recorded.
+  const refused = await useRefusal() ?? await idleUseRefusal(env, computer, now, true, true);
   if (refused) return refused;
   if (computer.status === "sleeping" || computer.status === "stopped") {
     // A command wakes a sleeping computer: woken here and its status saved, so the awake cap counts it.

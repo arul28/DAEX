@@ -1002,7 +1002,10 @@ for the current branch tips.
   without a copy": cut off, that delete ends. A delete that ends with the
   computer still there gives everything back, and the person gets one email that
   the lane was not deleted: its row stays until the mail service took it, five
-  tries at most. A server job's or an app's own delete has no row there. What runs
+  tries at most. A server job's or an app's own delete has no row there, nor the
+  one that an installed app does for a deleted chat's borrowed computer (it names
+  that chat as `who`). While the provider says that the computer is gone, or
+  doesn't say, the claim stays, however old: the close finds the row by it. What runs
   after a delete (the undo's copies, the saved chats) is written in the batch that
   closes the row, also when the minute cron finds the computer gone because the
   delete's request died right after the provider did it. The same table and
@@ -2966,7 +2969,9 @@ and cloud automations send it with no computer. Routes:
   used before the chat started (`launchComputerUse.ts`): a terminal or work
   named by its brain (`/use`, the activity report), another chat's copy or ad
   proof on it, an outside agent's message, an automation run, or a command that an
-  app ran there (`/exec`), also before it joined. The server
+  app ran there (`/exec`), also before it joined, and also one sent with
+  `onlyIfRunning`. No command runs before that use is written (503 when it can't
+  be) or while a delete holds the computer (409). The server
   keeps such a computer, and a Retry makes the new one beside it, within the
   computer limit. The launch record's `computerInUse` says so (on the active
   list too). A cancel keeps such a computer as well: the launch ends, and the

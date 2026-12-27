@@ -9,7 +9,7 @@ import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackup
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
 import { CloudProviderError, type CloudEvent, type CloudProvider } from "../src/cloud/provider";
 import { deleteComputerAsAsked } from "../src/cloud/routes";
-import { goneFromProviderStatements, type CloudEnv, type ComputerRow } from "../src/cloud/store";
+import { goneFromProviderStatements, ownedComputer, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -309,7 +309,7 @@ it("deletes a computer that never joined only on the person's word, and one it c
 
 it("finishes a delete whose request was cut off in its save, once and with the same rules", async () => {
   const askedFor = async (save: (command: string) => Promise<unknown>, body: Record<string, unknown> = {}) => {
-    const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
+    const computer = (await ownedComputer(env, "user-1", "abcde12345"))!;
     return await deleteComputerAsAsked(env, computer, { ...provider, exec: async (_id: string, command: string) => await save(command) } as unknown as CloudProvider, body, { now: Date.now(), waitUntil: undefined });
   };
   const cutOff = async (body: Record<string, unknown> = { keepLane: { branchRef: "fix-login" } }) => {
@@ -318,7 +318,7 @@ it("finishes a delete whose request was cut off in its save, once and with the s
       return new Promise(() => undefined);
     }, body));
   };
-  const later = (ignoredSaved: boolean, minutes = 11) => runDeleteAsks(env, { ...provider, exec: async (_id: string, command: string) => {
+  const later = (ignoredSaved: boolean, minutes = 11, box: Partial<CloudProvider> = {}) => runDeleteAsks(env, { ...provider, ...box, exec: async (_id: string, command: string) => {
     if (command.includes("save-for-rest")) await report(REPORT, null, { ignoredSaved });
     return { exitCode: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, backups: { reportId: REPORT } } }), stderr: "" };
   } } as unknown as CloudProvider, Date.now() + minutes * 60_000);
@@ -358,13 +358,29 @@ it("finishes a delete whose request was cut off in its save, once and with the s
   exec("update cloud_computers set idle_deleting_at = 1");
   exec("update cloud_delete_asks set asked_at = 1");
   expect(await later(true)).toBe(0);
-  vi.unstubAllGlobals();
   expect([deleted, emails, await left()]).toEqual([[], ["Fix login was not deleted", "Fix login was not deleted"], { asks: 0, claims: 0 }]);
 
-  // A server's or an app's own delete has its own next try: the tick neither does it nor writes about it.
-  await cutOff({ reason: "create_failed" });
-  expect(await left()).toEqual({ asks: 0, claims: 1 });
-  exec("update cloud_computers set idle_deleting_at = null");
+  // The provider didn't answer, so the delete is owed and goes on; that a later step fails is no "nothing was deleted".
+  await cutOff({});
+  expect(await later(true, 11, { deleteInstance: async () => {
+    exec("alter table cloud_accounts rename to cloud_accounts_away");
+    throw new CloudProviderError("No answer.", "network", 504);
+  } })).toBe(0);
+  exec("alter table cloud_accounts_away rename to cloud_accounts");
+  vi.unstubAllGlobals();
+  expect([emails.length, await env.DB.prepare("select mac_delete_after_save_at is not null as owed from cloud_computers").first()]).toEqual([2, { owed: 1 }]);
+  exec("update cloud_computers set mac_delete_after_save_at = null, mac_delete_after_save_json = null, idle_deleting_at = null");
+
+  // A server's or an app's own delete has its own next try: the tick neither does it nor writes about it. Nor one an
+  // older app does by itself for a chat that is deleted, which only names that chat; a person's own delete of it counts.
+  exec("insert into cloud_chat_runners (instance_id, user_id, chat_id, created_at) values ('abcde12345', 'user-1', 'chat-1', 1)");
+  for (const [body, asks] of [[{ reason: "create_failed" }, 0], [{ reason: "user", who: "chat chat-1" }, 0], [{ reason: "user", who: "MacBook" }, 1]] as const) {
+    await cutOff(body);
+    expect(await left(), JSON.stringify(body)).toEqual({ asks, claims: 1 });
+    exec("update cloud_computers set idle_deleting_at = null");
+    exec("delete from cloud_delete_asks");
+  }
+  exec("delete from cloud_chat_runners");
 
   await cutOff();
   expect(await later(true)).toBe(1);
@@ -376,6 +392,16 @@ it("closes a delete that died after the provider did it with all that was left t
     deleting();
     return new Promise(() => undefined);
   } } }));
+  // The tick comes back to it more than once before the close, also after the claim is too old to delete with.
+  exec("update cloud_computers set idle_deleting_at = 1");
+  exec("update cloud_delete_asks set asked_at = 1");
+  const claim = async () => (await env.DB.prepare("select idle_deleting_at as at from cloud_computers").first<{ at: number | null }>())!.at;
+  const NO_ANSWER = async () => { throw new CloudProviderError("No answer.", "network", 504); };
+  for (const getInstance of [NO_ANSWER, GONE, NO_ANSWER, GONE]) {
+    exec("update cloud_delete_asks set next_at = 0");
+    expect(await runDeleteAsks(env, { ...provider, getInstance } as CloudProvider, Date.now())).toBe(0);
+    expect(await claim()).toBe(1);
+  }
   const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
   await env.DB.batch(goneFromProviderStatements(env, computer, NOW + 60_000));
   const { json } = (await env.DB.prepare("select mac_delete_after_save_json as json from cloud_computers where deleted_at is not null and mac_delete_after_save_at is not null").first<{ json: string }>())!;
