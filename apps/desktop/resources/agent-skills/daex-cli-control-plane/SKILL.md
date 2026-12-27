@@ -314,7 +314,9 @@ on DAEX Cloud. What the user says about where wins. Before you make one, run
    it there), has the right system, is not busy or low on memory, and will stay
    on for the work (not a laptop on a low battery). `checks` says
    `ask (setting off)`: ask the user first. No load shown: that computer has an older DAEX,
-   so read it with `daex shell start --machine "<name>" --no-code --wait -c "<its load command>"`.
+   so read it with `daex shell start --machine "<name>" --no-code --wait -c "<command>"`:
+   Mac `uptime; memory_pressure | tail -1`, Linux `uptime; free -m`, Windows
+   `(Get-CimInstance Win32_Processor).LoadPercentage; (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory`.
 2. **DAEX Cloud**, when none of them fits, at the smallest size that does
    (**daex-cloud**). DAEX asks the user on a card, so don't ask in chat first.
    A cloud computer holds one lane: a second never goes on the one you run on.
@@ -323,8 +325,10 @@ on DAEX Cloud. What the user says about where wins. Before you make one, run
 daex new chat --machine "Mac mini" --lane auto --lane-name fix-login --provider <p> --model <id> --prompt "<task>"   # no --machine: this computer
 ```
 
-It starts from pushed code (push what the part needs) and returns after the
-lane's setup there, often minutes: run it in the background.
+It starts from the project's saved start, normally the pushed default branch.
+For a part that needs your branch, push it and add `--from <branch> --on remote`
+(DAEX Cloud takes those on `daex lanes create`, not on `new chat`). It returns
+after the lane's setup there, often minutes: run it in the background.
 
 When the new work must carry the current lane's unmerged commits, use
 `daex lanes create --name <n> --from <your branch> --on local` to continue unmerged work. Use `--on uncommitted` to copy uncommitted changes too.
