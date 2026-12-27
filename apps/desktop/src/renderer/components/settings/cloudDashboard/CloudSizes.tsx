@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AppleLogo, Cpu } from "@phosphor-icons/react";
+import { AppleLogo, CaretRight, Clock, Coins, Cpu, Desktop, HardDrive, Lightning, LinuxLogo, Memory, Moon, DeviceMobile, Timer } from "@phosphor-icons/react";
 import { cloudCatalogOf, cloudHoursShownMilli, type CloudAccountState } from "../../../../shared/adeCloud";
-import { cloudKindRuns, cloudOfferedSize, cloudSizeKinds, cloudSizeShortLabel, cloudTierFacts, cloudTierHoursAt, cloudTiers, type CloudSizeId, type CloudTier } from "../../../../shared/cloudTiers";
+import { CLOUD_KIND_LABELS, cloudKindRuns, cloudOfferedSize, cloudSizeKinds, cloudSizeInKind, cloudSizeShortLabel, cloudTierFacts, cloudTierHoursAt, cloudTiers, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
-import { cloudAdsViewOf, cloudPricingOf, cloudRateNumber, cloudTierRatePair, type CloudRatePair } from "../../../../shared/cloudAdPriceWords";
-import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacRatePair, cloudMacShapeText, cloudMacTimeAt } from "../../../../shared/cloudMac";
+import { cloudAdsViewOf, cloudPricingOf, cloudRateCompactCounted, cloudRateNumber, cloudTierRatePair, type CloudRatePair } from "../../../../shared/cloudAdPriceWords";
+import { CLOUD_MAC_NAME, CLOUD_MAC_START_WORDS, cloudMacOfferOf, cloudMacRatePair, cloudMacShapeText, cloudMacTimeAt } from "../../../../shared/cloudMac";
 import { pickCloudDefaultTier } from "../../../lib/cloudDefaultTier";
 import { rootAppStoreApi, useRootAppStore } from "../../../state/appStore";
 import { onAccountScopeChange } from "../../../state/accountScopedStorage";
-import { cloudMacKind } from "../../cloudLane/CloudMacKindFacts";
-import { CloudSizeStepper, type CloudSizesByKind } from "../../cloudLane/CloudSizeStepper";
+import type { CloudSizesByKind } from "../../cloudLane/CloudSizeStepper";
+import { CloudArt } from "../art/CloudArt";
 import { useCloudSizePreview } from "../../cloudLane/useCloudSizePreview";
 import { CloudSizeIcon } from "../../remoteTargets/cloudBrand";
 import { BRAND } from "../../../../shared/brand";
@@ -28,29 +28,30 @@ type Row = {
   left: string;
   /** New lanes start on it. */
   picked: boolean;
-  /** Its mark: a Linux size's fill, the Mac's apple, none for the iPhone. */
+  /** Its mark: a Linux size's fill, the Mac's apple, a phone for the iPhone. */
   mark: CloudSizeId | "mac" | null;
 };
 
 /** Rows under one heading; the Mac and the iPhone need none. */
-type Group = { key: string; label: string | null; runs: string | null; rows: Row[] };
+type Group = { key: string; label: string | null; rows: Row[] };
 
-/** The sizes last picked here, kept while the page is closed. Another account's are not this one's. */
+/** One of the catalog's choices: Linux Standard, Linux Full, or the Mac where it is offered. */
+type Family = { key: string; os: "linux" | "mac"; label: string; runs: string; from: string; on: boolean; show: () => void };
+
+/** "Linux Standard · Medium", "Linux Full 16 GB": a size with its family, away from the family's card. */
+const sizeName = (tier: CloudTier) => (isCloudTierId(tier.id) ? `Linux ${CLOUD_KIND_LABELS[tier.type]} · ${tier.label}` : `Linux ${cloudSizeShortLabel(tier)}`);
+
+// As in CloudSizeStepper, returning to a kind restores the last size viewed.
 const sizesByKind: CloudSizesByKind = new Map();
 onAccountScopeChange(() => sizesByKind.clear());
 
 /**
- * Settings › DAEX Cloud's "Sizes and prices": the size new lanes start on (an
- * account setting), picked with the size picker every surface uses (a Mac is
- * its third kind while the catalog offers one: the synced "new lanes start on
- * a Mac" setting), then one table with every size under its kind, each price,
- * and how long the credits left last at it. The one home of every rate on the
- * page; the iPhone is listed for an account that has it.
+ * The computers a new cloud lane can start on: a family, then its
+ * configurations at the price paid now. Looking changes nothing; only "Set as
+ * default" saves. Every price side by side, the iPhone's too, waits in
+ * "Compare all configurations".
  *
- * A step in the picker only shows a size and its price: its button (or Enter)
- * saves it, Escape goes back.
- *
- * Under Pricing v3 with ads offered, two price columns: the price the person
+ * There, under Pricing v3 with ads offered, two price columns: the price the person
  * pays now comes first and bright, under a header that says so; the other
  * stays labelled. Turning the ads switch swaps them with a short highlight
  * and a polite announcement, never a silent reorder. Without ads (or without
@@ -72,7 +73,13 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
   });
   const macShown = macOffer != null && preview.shown.mac;
   const shownTier = tiers.find((tier) => tier.id === preview.shown.sizeId) ?? null;
-  const nameOf = (mac: boolean, tier: CloudTier | null) => (mac ? "a Mac" : tier ? cloudSizeShortLabel(tier) : "the size it has");
+  // The account can lose an offer while its preview is open.
+  const unavailable = preview.shown.mac ? !macOffer : !shownTier;
+  const { discard } = preview;
+  useEffect(() => {
+    if (unavailable && preview.changed) discard();
+  }, [unavailable, preview.changed, discard]);
+  const nameOf = (mac: boolean, tier: CloudTier | null) => (mac ? "Mac" : tier ? sizeName(tier) : null);
   // No GitHub yet: the time the free credits give once it's connected, never "0 h".
   const leftMilli = cloudHoursShownMilli(account);
   const words = cloudUnitWords(account);
@@ -126,9 +133,61 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
       mark: null,
     });
   }
+  const kinds = cloudSizeKinds(tiers);
+  const activeKind = kinds.find((kind) => kind.type === shownTier?.type);
+  useEffect(() => {
+    if (shownTier) sizesByKind.set(shownTier.type, shownTier.id);
+  }, [shownTier]);
+  // The price now, and whether it is the one with ads.
+  const withAds = (pair: CloudRatePair) => rateNow(pair) !== pair.fullMilli;
+  /** "From 25 credits/h", or "Free, then from 10 credits/h" where the smallest size is free. */
+  const startingRate = (sizes: readonly CloudTier[]) => {
+    const pairs = sizes.map(cloudTierRatePair);
+    const paid = pairs.map(rateNow).filter((rate) => rate > 0);
+    const ads = pairs.some(withAds) ? " with ads" : "";
+    if (!paid.length) return `Free${ads}`;
+    const from = `${paid.length < pairs.length ? "Free, then from" : "From"} ${cloudRateCompactCounted({ fullMilli: Math.min(...paid), adMilli: null }, null, words)}${ads}`;
+    return from;
+  };
+  const macRow = others.find((row) => row.key === "mac") ?? null;
+  const families: Family[] = kinds.map((kind) => ({
+    key: kind.type,
+    os: "linux",
+    label: `Linux ${kind.label}`,
+    runs: cloudKindRuns(kind),
+    from: startingRate(kind.sizes),
+    on: !macShown && activeKind === kind,
+    show: () => {
+      const remembered = kind.sizes.find((size) => size.id === sizesByKind.get(kind.type));
+      preview.show({ sizeId: (remembered ?? cloudSizeInKind(kind, shownTier)).id, mac: false });
+    },
+  }));
+  if (macOffer && macRow) {
+    families.push({
+      key: "mac",
+      os: "mac",
+      label: "Mac",
+      runs: "Xcode and the iOS Simulator",
+      from: `${cloudRateCompactCounted({ fullMilli: rateNow(macRow.pair), adMilli: null }, null, words, "minute")}${withAds(macRow.pair) ? " with ads" : ""}`,
+      on: macShown,
+      show: () => preview.show({ ...preview.shown, mac: true }),
+    });
+  }
+  // Saving or dropping a choice removes the button that did it: the focus goes to the family then shown.
+  const shownFamily = useRef<HTMLButtonElement | null>(null);
+  const refocus = useRef(false);
+  useEffect(() => {
+    if (!refocus.current) return;
+    refocus.current = false;
+    shownFamily.current?.focus({ preventScroll: true });
+  });
+  const settle = (end: () => void) => {
+    refocus.current = true;
+    end();
+  };
   const groups: Group[] = [
-    ...cloudSizeKinds(tiers).map((kind): Group => ({ key: kind.type, label: kind.label, runs: cloudKindRuns(kind), rows: kind.sizes.map(sizeRow) })),
-    ...(others.length ? [{ key: "others", label: null, runs: null, rows: others }] : []),
+    ...kinds.map((kind): Group => ({ key: kind.type, label: `Linux ${kind.label}`, rows: kind.sizes.map(sizeRow) })),
+    ...(others.length ? [{ key: "others", label: null, rows: others }] : []),
   ];
   // Two price columns only where ads are offered and some row's two prices differ.
   const two = view?.available === true && groups.some((group) => group.rows.some((row) => row.pair.adMilli != null && row.pair.adMilli !== row.pair.fullMilli));
@@ -141,7 +200,7 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
     : account.sponsored?.smallNeedsCards ? "Sponsored cards make Small unlimited."
     : null;
 
-  // The swap is shown, not silent: a highlight on the new lead column and one polite line.
+  // The swap is shown, not silent: one polite line, and in the table a highlight on the new lead column.
   const previousLead = useRef(lead);
   const [swapped, setSwapped] = useState<{ lead: Column; at: number } | null>(null);
   useEffect(() => {
@@ -161,109 +220,165 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
   };
   const head = (column: Column) => (column === "ad" ? "With ads" : column === "full" ? "No ads" : "Price");
 
+  const defaultName = nameOf(onMac, current);
+
   return (
-    <section id="cloud-sizes" className="kit-card adecd-card" aria-label="Sizes and prices">
+    <section id="cloud-sizes" className="kit-card adecd-card" aria-label="Available computers">
       <header className="kit-card-head">
-        <Cpu size={14} />
-        Sizes and prices
-        {/* Wraps: the only place that says agents start on Linux, so it is never cut. */}
-        <span className="adecd-head-note" data-wrap="true">
-          {onMac
-            ? "New cloud lanes you start begin on a Mac. Agents and automations start on Linux unless they ask for a Mac."
-            : "New cloud lanes start on the size you pick; each can change size later. Every size has a desktop screen the agent can use."}
-        </span>
+        <Desktop size={14} />
+        Available computers
+        <span className="adecd-head-note" data-wrap="true">Each includes a desktop the agent can use.</span>
       </header>
       <div className="kit-card-body" data-flush="true">
         <div
           className="adecd-sizepick"
           role="group"
-          aria-label="New cloud lanes start on"
+          aria-label="Browse computers for new cloud lanes"
           onKeyDown={(event) => {
             if (!preview.changed) return;
-            const onSize = (event.target as HTMLElement).getAttribute("role") === "spinbutton";
-            if (event.key === "Escape") preview.discard();
-            else if (event.key === "Enter" && onSize) preview.commit();
-            else return;
+            if (event.key !== "Escape") return;
+            settle(preview.discard);
             // This key was the picker's: Settings itself stays open.
             event.preventDefault();
             event.stopPropagation();
           }}
         >
-          <CloudSizeStepper
-            byKind={sizesByKind}
-            tiers={tiers}
-            value={preview.shown.sizeId}
-            onPick={(id) => preview.show({ sizeId: id, mac: false })}
-            markId={onMac ? null : current?.id ?? null}
-            markLabel="Default"
-            leftMilli={leftMilli}
-            words={words}
-            priced={view ? { view } : null}
-            extraKind={macOffer ? cloudMacKind({
-              offer: macOffer,
-              on: macShown,
-              onPick: () => preview.show({ ...preview.shown, mac: true }),
-              leftMilli,
-              words,
-              view,
-            }) : null}
-          />
-          <div className="adecd-sizepick-save">
-            {preview.changed ? (
+          <div className="adecd-kinds" role="group" aria-label="Computer">
+            {families.map((family) => (
+              <button type="button" className="adecd-kind" key={family.key} ref={family.on ? shownFamily : undefined} aria-pressed={family.on} onClick={family.show}>
+                <span className="adecd-kind-art" aria-hidden="true"><CloudArt width={66} on os={family.os} /></span>
+                <span className="adecd-kind-text">
+                  <b>{family.label}</b>
+                  <span>{family.runs}</span>
+                  <span className="adecd-kind-rate kit-num" data-face="ui">{family.from}</span>
+                </span>
+
+              </button>
+            ))}
+          </div>
+          <div className="adecd-configs" role="group" aria-label={macShown ? "Mac configuration" : `Linux ${activeKind?.label} configurations`}>
+            <div className="adecd-config-grid adecd-config-labels" aria-hidden>
+              <span>Size</span>
+              <span><Cpu />CPU</span>
+              <span><Memory />Memory</span>
+              <span><HardDrive />{macShown ? "Drive" : "Max disk"}</span>
+              <span><Coins />Rate</span>
+              <span><Clock />Time left</span>
+            </div>
+            {macShown && macOffer && macRow ? (
               <>
-                <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={preview.discard}>Keep {nameOf(onMac, current)}</button>
-                <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={preview.commit}>Start new lanes on {nameOf(macShown, shownTier)}</button>
+                <div className="adecd-config-grid adecd-config">
+                  <ConfigFacts row={macRow} shape={macOffer} disk={macOffer.driveGb} price={cloudRateCompactCounted(macRow.pair, view, words, "minute")} />
+                </div>
+                <div className="adecd-mac-life">
+                  <span><Moon />Stops after {macOffer.stopAfterIdleMinutes} min idle</span>
+                  <span><HardDrive />Only the drive is saved</span>
+                  <span><Timer />Restarts {CLOUD_MAC_START_WORDS}</span>
+                </div>
+                <details className="adecd-mac-more">
+                  <summary>How Cloud Macs work</summary>
+                  <p>{macOffer.keeps}</p>
+                  <p>Your next message starts a new Mac with the same drive. Waiting for a Mac is free.</p>
+                  <p>Agents and automations start on Linux unless they ask for a Mac.</p>
+                </details>
               </>
-            ) : (
-              <span>New cloud lanes start on {nameOf(onMac, current)}.</span>
-            )}
+            ) : activeKind?.sizes.map((tier) => {
+              const row = sizeRow(tier);
+              const on = tier.id === shownTier?.id;
+              return (
+                <button type="button" className="adecd-config-grid adecd-config" key={tier.id} data-on={on || undefined} aria-pressed={on}
+                  onClick={() => preview.show({ sizeId: tier.id, mac: false })}>
+                  <ConfigFacts row={row} shape={tier} disk={tier.diskMaxGb} price={cloudRateCompactCounted(row.pair, view, words)} />
+                </button>
+              );
+            })}
+            {!macShown && shownTier ? (
+              <div className="adecd-config-use"><Lightning weight="fill" />{cloudTierFacts(shownTier, words).runs}</div>
+            ) : null}
+            {!macShown && legacySmallNote && activeKind?.type === "default" ? <p className="adecd-config-note">{legacySmallNote}</p> : null}
+          </div>
+          <div className="adecd-sizepick-save">
+            {defaultName ? <span role="status">New cloud lanes start on <b>{defaultName}</b>.</span> : null}
+            {preview.changed && !unavailable ? (
+              <span className="adecd-sizepick-actions">
+                <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={() => settle(preview.discard)}>Cancel</button>
+                <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => settle(preview.commit)}>
+                  Set as default<span className="sr-only">: {nameOf(macShown, shownTier)}</span>
+                </button>
+              </span>
+            ) : null}
           </div>
         </div>
-        <table className="adecd-sizetable" data-two={two || undefined} data-swap={swapped ? swapped.lead : undefined} key={swapped?.at ?? 0}>
-          <thead>
-            <tr>
-              <th scope="col">Size</th>
-              {columns.map((column) => (
-                <th key={column} scope="col" className="adecd-sizetable-num" data-lead={column === lead && two ? "" : undefined}>
-                  {head(column)}
-                  {two && column === lead ? <span className="kit-tag adecd-sizetable-now" data-tone="accent">You pay</span> : null}
-                </th>
-              ))}
-              <th scope="col" className="adecd-sizetable-num">Left at this size</th>
-            </tr>
-          </thead>
-          {groups.map((group) => (
-            <tbody key={group.key}>
-              {group.label ? (
-                <tr className="adecd-sizetable-kind">
-                  <th scope="rowgroup" colSpan={columns.length + 2}><b>{group.label}</b>{group.runs}</th>
-                </tr>
-              ) : null}
-              {group.rows.map((row) => (
-                <tr key={row.key} data-picked={row.picked || undefined} title={row.title}>
-                  <th scope="row">
-                    <span className="adecd-sizetable-name">
-                      {row.mark === "mac" ? <AppleLogo size={15} weight="fill" className="adecd-mac-mark" aria-hidden />
-                        : row.mark ? <CloudSizeIcon tier={row.mark} size={16} /> : null}
-                      <b>{row.label}</b>
-                      {row.picked ? <span className="kit-tag" data-tone="accent">Default</span> : null}
-                    </span>
-                    <span className="adecd-sizetable-specs">{row.specs}</span>
+        <details className="adecd-compare">
+          <summary><CaretRight size={11} weight="bold" aria-hidden />Compare all configurations</summary>
+          <table className="adecd-sizetable" data-two={two || undefined} data-swap={swapped ? swapped.lead : undefined} key={swapped?.at ?? 0}>
+            <thead>
+              <tr>
+                <th scope="col">Computer</th>
+                {columns.map((column) => (
+                  <th key={column} scope="col" className="adecd-sizetable-num" data-lead={column === lead && two ? "" : undefined}>
+                    {head(column)}
+                    {two && column === lead ? <span className="kit-tag adecd-sizetable-now" data-tone="accent">You pay</span> : null}
                   </th>
-                  {columns.map((column) => (
-                    <td key={column} className="adecd-sizetable-num kit-num" data-face="ui" data-lead={column === lead && two ? "" : undefined}>{cell(row, column)}</td>
-                  ))}
-                  <td className="adecd-sizetable-num kit-num" data-face="ui">{row.left}</td>
-                </tr>
-              ))}
-            </tbody>
-          ))}
-        </table>
-        {legacySmallNote ? <p className="adecd-sizetable-note">{legacySmallNote}</p> : null}
+                ))}
+                <th scope="col" className="adecd-sizetable-num">Left at this size</th>
+              </tr>
+            </thead>
+            {groups.map((group) => (
+              <tbody key={group.key}>
+                {group.label ? (
+                  <tr className="adecd-sizetable-kind">
+                    <th scope="rowgroup" colSpan={columns.length + 2}><LinuxLogo size={13} weight="fill" aria-hidden /><b>{group.label}</b></th>
+                  </tr>
+                ) : null}
+                {group.rows.map((row) => (
+                  <tr key={row.key} data-picked={row.picked || undefined} title={row.title}>
+                    <th scope="row">
+                      <span className="adecd-sizetable-name">
+                        {row.mark === "mac" ? <AppleLogo size={15} weight="fill" className="adecd-mac-mark" aria-hidden />
+                          : row.mark ? <CloudSizeIcon tier={row.mark} size={16} /> : <DeviceMobile size={16} weight="duotone" aria-hidden />}
+                        <b>{row.label}</b>
+                        {row.picked ? <span className="kit-tag" data-tone="accent">Default</span> : null}
+                      </span>
+                      <span className="adecd-sizetable-specs">{row.specs}</span>
+                    </th>
+                    {columns.map((column) => (
+                      <td key={column} className="adecd-sizetable-num kit-num" data-face="ui" data-lead={column === lead && two ? "" : undefined}>{cell(row, column)}</td>
+                    ))}
+                    <td className="adecd-sizetable-num kit-num" data-face="ui">{row.left}</td>
+                  </tr>
+                ))}
+              </tbody>
+            ))}
+          </table>
+        </details>
         <p className="sr-only" aria-live="polite">
-          {swapped ? (swapped.lead === "ad" ? "Ads are on: the with-ads prices come first." : "Ads are off: the no-ads prices come first.") : ""}
+          {swapped ? (swapped.lead === "ad" ? "Ads are on: prices are with ads." : "Ads are off: prices are with no ads.") : ""}
         </p>
       </div>
     </section>
+  );
+}
+
+function ConfigFacts({ row, shape, disk, price }: {
+  row: Row;
+  shape: { cpu: number; memoryGb: number };
+  disk?: number | null;
+  price: string;
+}) {
+  const mac = row.mark === "mac";
+  return (
+    <>
+      <span className="adecd-config-name">
+        {row.mark === "mac" ? <AppleLogo size={17} weight="fill" aria-hidden /> : row.mark ? <CloudSizeIcon tier={row.mark} size={18} /> : null}
+        <b>{mac ? "Mac" : row.label}</b>
+        {row.picked ? <span className="kit-tag" data-tone="accent">Default</span> : null}
+      </span>
+      <span><Cpu aria-hidden />{shape.cpu}<span className="adecd-narrow-unit">CPU</span></span>
+      <span><Memory aria-hidden />{shape.memoryGb} GB<span className="adecd-narrow-unit">RAM</span></span>
+      <span><HardDrive aria-hidden />{disk == null ? "—" : `${disk} GB`}<span className="adecd-narrow-unit">{mac ? "drive" : "max disk"}</span></span>
+      <span className="adecd-config-rate">{price}</span>
+      <span><Clock aria-hidden />{row.left}{row.left !== "Unlimited" ? <span className="adecd-narrow-unit">left</span> : null}</span>
+    </>
   );
 }

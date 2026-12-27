@@ -730,7 +730,7 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
   const left = Math.max(0, includedMilli - used);
   const percent = includedMilli > 0 ? Math.round((used / includedMilli) * 100) : 100;
   const period = fix.freshPeriod ? { start: now - HOUR, end: now - HOUR + 30 * DAY } : periodBounds(now);
-  const diskUsed = machines.reduce((total, box) => total + (box.resources?.diskGb ?? 0), 0);
+  const diskUsed = machines.reduce((total, box) => total + (box.os === "mac" ? 0 : box.resources?.diskGb ?? 0), 0);
   const extra: Record<string, unknown> = {};
   if (fix.earnedMilli != null) extra.earnedHours = { leftMilli: fix.earnedMilli, usedThisPeriodMilli: 0, grantedMilli: fix.earnedMilli };
   extra.freePlan = fix.blocked

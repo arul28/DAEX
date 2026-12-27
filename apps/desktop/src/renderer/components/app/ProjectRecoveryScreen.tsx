@@ -14,7 +14,7 @@ import {
 } from "../../../shared/types/recovery";
 import { useAppStore } from "../../state/appStore";
 import { isWindowsPlatform } from "../../lib/platform";
-import { settingsRouteFor } from "../settings/settingsManifest";
+import { localDiskRoute } from "../settings/storage/localDisk";
 import { confirmDialog } from "../ui/dialog";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { showToast } from "./toast/toastStore";
@@ -783,14 +783,14 @@ export function ProjectRecoveryScreen() {
                           // while it is set this screen keeps rendering and the
                           // route change alone would never reveal Settings.
                           clearProjectTransitionError();
-                          navigate(settingsRouteFor("storage.usage"));
+                          navigate(localDiskRoute());
                         }}
                         className={ERROR_SECONDARY_BUTTON}
                       >
                         See what uses space
                       </button>
                     )}
-                    hint={`Opens ${BRAND.NAME}'s storage settings.`}
+                    hint="Opens disk space on this computer."
                   />
                 ) : null}
                 {restartAvailable ? (

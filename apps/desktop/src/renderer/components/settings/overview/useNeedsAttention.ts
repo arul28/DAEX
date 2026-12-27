@@ -35,6 +35,10 @@ import { watchedCloudMachines } from "../../remoteTargets/useCloudMachines";
 import { machineUpdatingVerdictNow } from "../../remoteTargets/useMachineUpdatingState";
 import { missingMcpSecrets } from "../mcp/useMcpRegistry";
 import { settingsRouteFor } from "../settingsManifest";
+import { formatStorageBytes } from "../../../../shared/formatting";
+import { rendererRuntimeTarget } from "../../../lib/platform";
+import { useSettingsMachines } from "../machines/settingsMachinesContext";
+import { localDiskRoute } from "../storage/localDisk";
 import { accountBalanceIssueRoute } from "../../app/AccountBalanceIndicator";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { isDegradedSyncSnapshot } from "../../../lib/localSyncStatusReader";
@@ -378,17 +382,17 @@ function updateItems(update: AutoUpdateSnapshot | null): AttentionItem[] {
   return [];
 }
 
-function pressureItems(pressure: DiskPressureSnapshot | null): AttentionItem[] {
+function pressureItems(pressure: DiskPressureSnapshot | null, name: string | null, hasProject: boolean): AttentionItem[] {
   if (!pressure || (pressure.state !== "warning" && pressure.state !== "critical" && pressure.state !== "exhausted")) return [];
   const urgent = pressure.state !== "warning";
-  const gb = pressure.freeBytes / 1024 ** 3;
+  const free = formatStorageBytes(pressure.freeBytes, rendererRuntimeTarget().platform);
   return [{
     id: "disk-pressure",
     severity: urgent ? "problem" : "warning",
     title: urgent ? "The disk is almost full" : "The disk is getting full",
-    detail: `${gb < 10 ? gb.toFixed(1) : Math.round(gb)} GB free.${urgent ? ` ${BRAND.NAME} is pausing heavy work.` : ""}`,
-    where: THIS_MACHINE_NAME,
-    route: settingsRouteFor("storage.usage"),
+    detail: `${free} free.${urgent ? ` ${BRAND.NAME} is pausing heavy work here.` : ""}`,
+    where: name ?? THIS_MACHINE_NAME,
+    route: hasProject ? localDiskRoute() : settingsRouteFor("machines.list", THIS_MACHINE_ID),
     // Hidden while the disk stays in this state, however the free space moves.
     hideFingerprint: `disk-pressure:${pressure.state}`,
   }];
@@ -808,6 +812,7 @@ export function attentionAgentPrompt(items: readonly AttentionItem[], projectRoo
  * computer's copy when it has one, the machine General is about.
  */
 export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
+  const { thisMachineName } = useSettingsMachines();
   // Only a copy whose computer is online: an offline one is not called.
   const locationPin = onlineCopyPin(useProjectCopyPage(settingsCopyScope("location"), hasProject));
   const integrationsCopyPin = onlineCopyPin(useProjectCopyPage(settingsCopyScope("integrations"), hasProject));
@@ -1025,7 +1030,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
       ...projectItems(values.report),
       ...serviceItems(values.info, values.runtimeHealth),
       ...updateItems(values.update),
-      ...pressureItems(values.pressure),
+      ...pressureItems(values.pressure, thisMachineName, hasProject),
       ...cliItems(values.cli),
       ...(providersIn ? providerItems(connectedProviders(values.ai), values.projectConfig?.effective.ai, values.usage, values.providerAccounts ?? []) : []),
       ...usageItems(values.usage),
@@ -1037,7 +1042,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
     ];
     const failed = READ_KEYS.flatMap((key) => (reads.failed[key] ? [reads.failed[key]!] : []));
     return sortAttention([...rows, ...readFailureItem(failed, () => load({ force: true }))]);
-  }, [copyKey, load, machineUpdates, reads, resting, selfUpdatingKeys]);
+  }, [copyKey, hasProject, load, machineUpdates, reads, resting, selfUpdatingKeys, thisMachineName]);
 
   const [hidden, setHidden] = React.useState<HiddenAttention[]>(readHidden);
   // A hidden row that now reads differently shows again, and its entry goes.

@@ -59,6 +59,7 @@ const DeletedArchivedPage = React.lazy(() => import("./lanes/DeletedArchivedPage
 const LanesPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesPage })));
 const LanesAccountPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesAccountPage })));
 const DiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DiskSpacePage })));
+const DesktopDiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DesktopDiskSpacePage })));
 const LocationPage = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationPage })));
 const LocationAccountRows = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationAccountRows })));
 const IntegrationsHome = React.lazy(() => import("./integrations/IntegrationsHome").then((m) => ({ default: m.IntegrationsHome })));
@@ -657,6 +658,10 @@ export function TabContent({
   /** Standalone Settings (no project) also drops sections with nothing to show. */
   standalone?: boolean;
 }) {
+  // Disk space can also show this computer when it has no project copy.
+  if (tab === "storage" && !isWebClientMode()) {
+    return <SettingsColumn wide><DesktopDiskSpacePage /></SettingsColumn>;
+  }
   // Deleted & Archived reads every online copy itself: no picker, no one copy.
   if (!standalone && isEveryCopySettingsTab(tab)) return <MachineTabContent tab={tab} machine={null} standalone={false} />;
   // A project page reads one copy of the project, picked on the page.

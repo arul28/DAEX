@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { localDiskRoute } from "../storage/localDisk";
 import type { KeepAwakeLevel, KeepAwakeSnapshot } from "../../../../shared/types";
 import type { RemoteMcpStatus } from "../../../../shared/types/remoteMcp";
 import { isAnswering, machineState } from "../adeMcp/adeMcpState";
@@ -62,6 +64,7 @@ export function MachineSettings({
   local: ReturnType<typeof useThisComputerFacts>;
 }) {
   const { openMachine, openTab } = useSettingsMachines();
+  const navigate = useNavigate();
   const isThis = scope.isThisMachine;
   const computers = useAdeCloudLaneComputers();
   const web = isWebClientMode();
@@ -162,7 +165,7 @@ export function MachineSettings({
                 control={local.error.pressure
                   ? <OpenButton word="Try again" label="Read the disk again" onClick={local.retry} />
                   : hasProject
-                    ? <OpenButton label="Open disk space" onClick={() => openTab("storage")} />
+                    ? <OpenButton label="Open disk space" onClick={() => navigate(localDiskRoute())} />
                     : <span className="ade-modern-muted">No project open</span>}
               />
             ) : null}

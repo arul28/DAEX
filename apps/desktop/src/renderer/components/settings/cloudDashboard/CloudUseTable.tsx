@@ -1,12 +1,14 @@
 import { useCallback, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import { AppleLogo, SignIn } from "@phosphor-icons/react";
-import { cloudAccountComputers, formatCloudGb, type CloudAccountState } from "../../../../shared/adeCloud";
+import { SignIn } from "@phosphor-icons/react";
+import { FREE_PLAN_DISK_GB } from "../../../../../../account-directory/src/cloud/plans";
+import { cloudAccountComputers, formatCloudGb, percentOf, type CloudAccountState } from "../../../../shared/adeCloud";
 import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_COMPUTER_SIGNED_OUT_LABEL, CLOUD_COMPUTER_SIGNED_OUT_SENTENCE, CLOUD_COMPUTER_UNAVAILABLE_LABEL, cloudMacIdlePriceText } from "../../../../shared/cloudMac";
 import { cloudSizeShortLabel } from "../../../../shared/cloudTiers";
 import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { cloudLanePendingPower } from "../../cloudLane/cloudLanePendingPower";
 import { LeadAvatar } from "../../leads/LeadAvatar";
-import { CloudMark, CloudSizeIcon } from "../../remoteTargets/cloudBrand";
+import { CloudArt } from "../art/CloudArt";
+import { CloudMark } from "../../remoteTargets/cloudBrand";
 import { MachineActionsMenu, type MachineAction } from "../../remoteTargets/MachineActionsMenu";
 import { CloudMacRowNote } from "./CloudMacRowNote";
 import { STATE_LABEL, lastRunText, prefersReducedMotion, removedReasonText, type DashLane } from "./cloudDashboardModel";
@@ -71,7 +73,6 @@ export function CloudUseTable({
   const total = Math.max(0, counted.total - hidden);
   const places = useMemo(() => cloudPlaces(groups, total, counted.limit, account.computers.awake), [account.computers.awake, counted.limit, groups, total]);
   const lanes = groups.flatMap((group) => group.rows).flatMap((row) => (row.lane ? [row.lane] : []));
-  const running = places.filter((place) => place.state === "running").length;
   // What uses credits is the computer's own status, not what the row says of its size change, restart or update.
   const charged = lanes.filter(laneCharged);
   const costMilli = charged.reduce((sum, lane) => sum + (lane.rateMilli ?? 0), 0);
@@ -95,23 +96,17 @@ export function CloudUseTable({
 
   return (
     <div className="adecu">
-      <div className="adecu-sum">
-        <p className="adecu-count">
-          <b>{counted.limit > 0 ? `${total} of ${counted.limit}` : total}</b> computers in use
-        </p>
-        {due.length ? (
-          <button type="button" className="adecu-due" onClick={() => revealCloudRow(due[0]!.key)}>
-            {due.length === 1 ? "1 needs a decision" : `${due.length} need a decision`}
-          </button>
-        ) : null}
-        {total > 0 ? (
-          <p className="adecu-now">
-            {running ? `${running} running` : charged.length ? null : "None running"}
-            {costKnown ? <span>{costMilli > 0 ? `${words.count(costMilli / 1000)} an hour` : "no credits used"}</span> : null}
-          </p>
-        ) : null}
-      </div>
-      {places.length ? <PlaceStrip places={places} hotKey={hotKey} onHot={setHotKey} /> : null}
+      {places.length || due.length || costKnown ? (
+        <div className="adecu-sum">
+          {places.length ? <PlaceStrip places={places} hotKey={hotKey} onHot={setHotKey} /> : null}
+          {due.length ? (
+            <button type="button" className="adecu-due" onClick={() => revealCloudRow(due[0]!.key)}>
+              {due.length === 1 ? "1 needs a decision" : `${due.length} need a decision`}
+            </button>
+          ) : null}
+          {costKnown ? <p className="adecu-now">{costMilli > 0 ? `${words.count(costMilli / 1000)} an hour` : "No credits used"}</p> : null}
+        </div>
+      ) : null}
 
       {groups.length ? (
         <div className="adecu-groups" ref={listRef} onKeyDown={onKeyDown}>
@@ -152,6 +147,33 @@ export function CloudUseTable({
       ) : computersUnread ? null : (
         <p className="adecu-empty">Each cloud lane gets its own computer. Start one, and it shows here with a link to its work.</p>
       )}
+    </div>
+  );
+}
+
+/** The account counts allocated Linux disks, including sleeping computers.
+ * The legacy disk.limitGb is null even on Free. Follow the purchased plan,
+ * like accountDiskLimitOf, even while a paid account has Free credit rules. */
+export function DiskAllocation({ account }: { account: CloudAccountState }) {
+  const allocated = account.disk.usedGb;
+  const free = account.plan === "free";
+  const full = free && allocated >= FREE_PLAN_DISK_GB;
+  return (
+    <div className="adecu-disk">
+      <span className="adecd-label">Linux disk allocation</span>
+      <p className="adecu-count">
+        <b>{free ? `${allocated} of ${formatCloudGb(FREE_PLAN_DISK_GB)}` : formatCloudGb(allocated)}</b>
+      </p>
+      {free ? (
+        <span className="kit-meter" data-level={full ? "warn" : undefined} aria-hidden="true">
+          <span style={{ width: `${percentOf(allocated, FREE_PLAN_DISK_GB)}%` }} />
+        </span>
+      ) : null}
+      <p className="adecd-lead">
+        {full ? "Free a Linux computer before adding more disk space. Sleeping computers still count."
+          : free ? "Sleeping computers count toward the Free limit. Mac drives are separate."
+          : "Each computer has a disk limit based on its size. Your plan has no combined limit."}
+      </p>
     </div>
   );
 }
@@ -227,13 +249,14 @@ function UseRow({
     >
       <div className="adecu-line">
         <span className="adecu-mark" title={lane ? sizeText(lane) ?? undefined : undefined}>
-          {lane?.isMac ? <AppleLogo size={16} weight="fill" className="adecd-mac-mark" />
-            : lane?.tier ? <CloudSizeIcon tier={lane.tier.id} size={17} /> : <CloudMark size={17} brand />}
+          {lane?.instanceId ? <CloudArt width={64} os={lane.isMac ? "mac" : "linux"} on={lane.state !== "asleep"} live={lane.state === "awake"} />
+            : <CloudMark size={20} brand />}
         </span>
         <span className="adecu-main">
           {target ? (
             <button type="button" className="adecu-link adecu-name" data-cell="name" title={row.name} onClick={() => onOpen(target)}><span>{row.name}</span></button>
           ) : <span className="adecu-name" title={row.name}>{row.name}</span>}
+          {lane?.instanceId ? <span className="adecu-spec">{sizeText(lane)}</span> : null}
           <span className="adecu-what">
             {row.what}
             {row.work ? <>{", "}<span data-tone={row.work.tone ?? undefined}>{row.work.text}</span></> : null}
@@ -294,7 +317,7 @@ function runStateOf(row: CloudUseRow, status: RowStatus | null, words: CloudUnit
 
 /** "Medium · 8 GB disk", for the size mark's title and the menu. */
 function sizeText(lane: DashLane): string | null {
-  const size = lane.isMac ? "Mac" : lane.tier ? cloudSizeShortLabel(lane.tier) : null;
+  const size = lane.isMac ? "Mac" : lane.tier ? `Linux · ${cloudSizeShortLabel(lane.tier)}` : "Linux";
   const disk = lane.mac?.drive ? `drive ${lane.mac.drive}` : lane.diskGb > 0 ? `${formatCloudGb(lane.diskGb)} disk` : null;
   return [size, disk].filter(Boolean).join(" · ") || null;
 }

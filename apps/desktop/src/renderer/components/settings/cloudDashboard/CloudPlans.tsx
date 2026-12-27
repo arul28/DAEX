@@ -384,7 +384,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
           })}
         </PlanCardGrid>
 
-        {/* Every rate lives in "Sizes and prices"; the plans keep what is true of every plan. */}
+        {/* Every rate lives in "Available computers"; the plans keep what is true of every plan. */}
         <div className="adecd-plans-fine" aria-label="What every plan includes">
           <p>
             <MoonStars size={12} aria-hidden />
