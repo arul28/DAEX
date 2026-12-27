@@ -1,11 +1,10 @@
 import { ChartBar, Fire, Gauge } from "@phosphor-icons/react";
-import { useNavigate } from "react-router-dom";
 import { BRAND } from "../../../shared/brand";
 import { navigateToAppTarget } from "../../lib/openExternal";
-import { useAppStore } from "../../state/appStore";
 import { providerColor } from "../usage/providerColors";
 import { SettingsEmptyPage, type SettingsEmptyPoint } from "./primitives/SettingsEmptyPage";
 import { useProvidersReachable } from "./useAccountProviders";
+import { useLeaveSettingsForHome } from "./useLeaveSettingsForHome";
 
 const POINTS: readonly SettingsEmptyPoint[] = [
   { icon: <ChartBar size={18} weight="duotone" />, title: "Tokens and cost", text: "What you used each day, and which models used it." },
@@ -50,13 +49,8 @@ function UsagePreview() {
 
 /** Settings › Usage before anyone has used anything: what the page is for, and how it fills. */
 export function UsageFirstTime() {
-  const navigate = useNavigate();
-  const setStandaloneSettingsOpen = useAppStore((state) => state.setStandaloneSettingsOpen);
+  const goHome = useLeaveSettingsForHome();
   const providersReachable = useProvidersReachable();
-  const goHome = () => {
-    setStandaloneSettingsOpen(false);
-    navigate("/work");
-  };
   return (
     <SettingsEmptyPage
       art={<UsagePreview />}

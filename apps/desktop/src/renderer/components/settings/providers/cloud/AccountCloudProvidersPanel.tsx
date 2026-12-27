@@ -5,7 +5,10 @@ import type {
   CloudAccountSignIns,
   CloudCatalogProvider,
 } from "../../../../../shared/accountCloudLaunches";
+import type { CloudMachine } from "../../../../../shared/adeCloud";
 import { useCloudModelCatalog } from "../../../../state/cloudModelCatalog";
+import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
+import { useAppStore } from "../../../../state/appStore";
 import { openExternalUrl } from "../../../../lib/openExternal";
 import { extractError } from "../../../../lib/format";
 import { Banner } from "../../../ui/notice";
@@ -13,9 +16,19 @@ import { Dialog, confirmDialog } from "../../../ui/dialog";
 import { availableProviderDescriptors } from "../descriptors";
 import { providerBrand } from "../providerBrand";
 import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "../providerSignInView";
-import { ProviderTileView } from "../ProviderTileView";
+import { ProviderTileView, type ProviderTileAction } from "../ProviderTileView";
+import { refreshCloudMachines, useCloudMachines, watchedCloudMachines, watchedCloudMachinesError } from "../../../remoteTargets/useCloudMachines";
+import { useHomeComposerDraftStore } from "../../../home/homeLayout";
+import { useLeaveSettingsForHome } from "../../useLeaveSettingsForHome";
+import { cloudComputerForSignIn, CloudProviderSignInSheet, SignInAtFirstChatDialog } from "./CloudProviderSignInSheet";
 import { BRAND } from "../../../../../shared/brand";
 import "../../ProvidersSection.css";
+
+/** These logins stay on the computer they were made on, so one made here would not reach the next chat. */
+const STAYS_ON_ITS_COMPUTER: ReadonlySet<string> = new Set(["copilot", "muse"]);
+/** After a sign-in, when to read the account again: the computer saves the login there within a minute. */
+const SAVED_READS_MS = [3_000, 12_000, 30_000, 60_000];
+const SAVED_WINDOW_MS = SAVED_READS_MS[SAVED_READS_MS.length - 1]!;
 
 /** The list, plus which providers' own sign-ins the account carries to ADE Cloud. */
 type AccountSignIns = Awaited<ReturnType<AccountCloudLaunchesBridge["signIns"]>>;
@@ -26,26 +39,62 @@ type AccountSignIns = Awaited<ReturnType<AccountCloudLaunchesBridge["signIns"]>>
  * Providers page of a computer, filled from the account server
  * (`GET /cloud/models`, `GET /cloud/sign-ins`). API keys save to the account
  * vault (`PUT /cloud/sign-ins/:id`) and every later cloud computer reads them.
- * A provider that signs in on the computer does that at the first chat (the
- * setup card); one that signs in only in ADE desktop says so.
+ * A provider with its own sign-in runs it on one of the account's cloud
+ * computers (`CloudProviderSignInSheet`), or at the first chat while there is
+ * none; one that signs in only in ADE desktop says so.
  */
 export function AccountCloudProvidersPanel() {
   const { catalog, error: catalogError, loading, retry } = useCloudModelCatalog(true);
   const [signIns, setSignIns] = useState<AccountSignIns | null>(null);
   const [signInsError, setSignInsError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
   // A change that settles makes reads still out stale: their list predates it.
   const readGeneration = useRef(0);
   const reload = useCallback(() => {
     const api = window.ade?.cloudLaunches;
     if (!api) return;
     const generation = readGeneration.current;
+    const stamp = accountReadStamp();
     setSignInsError(null);
     void api.signIns().then(
-      (list) => { if (generation === readGeneration.current) setSignIns(list); },
-      (error: unknown) => { if (generation === readGeneration.current) setSignInsError(extractError(error)); },
+      (list) => {
+        if (!mountedRef.current || generation !== readGeneration.current || !isAccountReadCurrent(stamp)) return;
+        setSignIns(list);
+        if (!list.unknown) {
+          const now = Date.now();
+          setSignedInOn((current) => {
+            let changed = false;
+            const next: Record<string, { machine: string; at: number }> = {};
+            for (const [provider, entry] of Object.entries(current)) {
+              const saved = list.signIns.some((item) => item.providers.includes(provider) && item.saved);
+              const carriedOn = list.carried?.[provider] === true
+                && (!list.carriedOn || (list.carriedOn.enabled && list.carriedOn.providers[provider] === true));
+              // Confirmed in the account, or still missing after the save window: let the account's own state show.
+              if (saved || carriedOn || now - entry.at >= SAVED_WINDOW_MS - 1_000) {
+                changed = true;
+              } else {
+                next[provider] = entry;
+              }
+            }
+            return changed ? next : current;
+          });
+        }
+      },
+      (error: unknown) => {
+        if (mountedRef.current && generation === readGeneration.current && isAccountReadCurrent(stamp)) {
+          setSignInsError(extractError(error));
+        }
+      },
     );
   }, []);
-  useEffect(() => reload(), [reload]);
+  useEffect(() => {
+    mountedRef.current = true;
+    reload();
+    return () => {
+      mountedRef.current = false;
+      readGeneration.current += 1;
+    };
+  }, [reload]);
   // Each answer is the whole list as the server had it then, and two rows can
   // save at once: answers can arrive out of order. One change alone applies its
   // answer; when changes overlapped, the list is read again after the last one.
@@ -54,13 +103,14 @@ export function AccountCloudProvidersPanel() {
   const beginChange = useCallback(() => {
     changesInFlight.current += 1;
     if (changesInFlight.current > 1) changesOverlapped.current = true;
+    const stamp = accountReadStamp();
     let settled = false;
     return (next: CloudAccountSignIns | null) => {
       if (settled) return;
       settled = true;
       readGeneration.current += 1;
       changesInFlight.current -= 1;
-      if (changesInFlight.current > 0) return;
+      if (!mountedRef.current || !isAccountReadCurrent(stamp) || changesInFlight.current > 0) return;
       // Overlapped, or this change failed (its list is unknown): read the list again.
       if (changesOverlapped.current || !next) {
         changesOverlapped.current = false;
@@ -73,6 +123,66 @@ export function AccountCloudProvidersPanel() {
   }, [reload]);
 
   const [editing, setEditing] = useState<string | null>(null);
+  const computers = useCloudMachines(true, { settle: false });
+  const [openingProvider, setOpeningProvider] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState<{ provider: string; machine: CloudMachine | null; hasOtherComputers: boolean } | null>(null);
+  /** Signed in on this page, by provider: the computer it was done on and when. */
+  const [signedInOn, setSignedInOn] = useState<Record<string, { machine: string; at: number }>>({});
+  useEffect(() => onAccountScopeChange(() => {
+    readGeneration.current += 1;
+    changesOverlapped.current = false;
+    setSignIns(null);
+    setSignInsError(null);
+    setEditing(null);
+    setOpeningProvider(null);
+    setSigningIn(null);
+    setSignedInOn({});
+    if (accountScope()) reload();
+  }), [reload]);
+  useEffect(() => {
+    const entries = Object.values(signedInOn);
+    if (entries.length === 0) return undefined;
+    const now = Date.now();
+    const timers: number[] = [];
+    for (const entry of entries) {
+      for (const delay of SAVED_READS_MS) {
+        const wait = entry.at + delay - now;
+        timers.push(window.setTimeout(reload, Math.max(0, wait)));
+      }
+    }
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [reload, signedInOn]);
+  const leaveForHome = useLeaveSettingsForHome();
+  const startChatWith = (provider: CloudCatalogProvider) => {
+    const listed = provider.models.some((model) => model.id === provider.defaultModelId);
+    useHomeComposerDraftStore.getState().requestModel((listed ? provider.defaultModelId : provider.models[0]?.id) ?? null);
+    useAppStore.getState().setShowWelcome(true);
+    leaveForHome();
+  };
+  // The list wasn't read (the account server didn't answer): unknown, not "no computers".
+  const computersUnread = computers.loadError !== null || computers.result?.state === "unreachable" || computers.result?.computersUnread === true;
+  const signIn = async (provider: string) => {
+    if (openingProvider) return;
+    if (computersUnread) {
+      computers.refresh();
+      return;
+    }
+    const stamp = accountReadStamp();
+    setOpeningProvider(provider);
+    try {
+      await refreshCloudMachines();
+    } finally {
+      if (mountedRef.current) setOpeningProvider((current) => (current === provider ? null : current));
+    }
+    if (!mountedRef.current || !isAccountReadCurrent(stamp)) return;
+    const latest = watchedCloudMachinesError() === null ? watchedCloudMachines() : null;
+    if (!latest || latest.state !== "ok" || latest.computersUnread === true) return;
+    setSigningIn({
+      provider,
+      machine: cloudComputerForSignIn(latest.machines, latest.account),
+      hasOtherComputers: latest.machines.length > 0,
+    });
+  };
   const signInFor = (provider: string): CloudAccountSignIn | null =>
     signIns?.signIns.find((entry) => entry.providers.includes(provider)) ?? null;
   const carried = (provider: string): boolean => {
@@ -80,12 +190,14 @@ export function AccountCloudProvidersPanel() {
     const on = signIns.carriedOn;
     return !on || (on.enabled && on.providers[provider] === true);
   };
+  const sharingOff = signIns?.carriedOn?.enabled === false;
   const tiles = availableProviderDescriptors().flatMap((descriptor) => {
     const provider = catalog?.providers.find((entry) => entry.provider === descriptor.id);
     if (!provider) return [];
-    const signIn = signInFor(provider.provider);
-    return [{ descriptor, signIn, tile: accountTile(provider, { signIn, carried: carried(provider.provider), read: signIns !== null, vaultUnknown: signIns?.unknown === true }) }];
+    const saved = signInFor(provider.provider);
+    return [{ descriptor, provider, signIn: saved, tile: accountTile(provider, { signIn: saved, carried: carried(provider.provider), signedInOn: signedInOn[provider.provider]?.machine ?? null, read: signIns !== null, vaultUnknown: signIns?.unknown === true, sharingOff }) }];
   });
+  const active = tiles.find(({ descriptor }) => descriptor.id === signingIn?.provider);
   const edited = tiles.find(({ descriptor }) => descriptor.id === editing);
 
   return (
@@ -93,7 +205,9 @@ export function AccountCloudProvidersPanel() {
       <section className="ade-pvl" id="ai-providers" data-settings-anchor="ai-providers" data-place="ade-cloud">
         <header className="ade-pvl-head">
           <span className="ade-pvl-summary">
-            Pick any of these when you start a chat. {BRAND.NAME} asks you to sign in the first time.
+            {sharingOff
+              ? `Sign-in sharing with ${BRAND.CLOUD_NAME} is off, so provider sign-ins stay on each computer. Saved API keys still work.`
+              : "Sign in once here, or when you start a chat. Your next cloud chats use the same account."}
           </span>
         </header>
         {catalogError ? (
@@ -120,11 +234,28 @@ export function AccountCloudProvidersPanel() {
             }}
           />
         ) : null}
+        {computersUnread ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "account-cloud-providers-computers",
+              tone: "error",
+              title: "Couldn't read your cloud computers, so you can't sign in here yet",
+              actions: [{ label: "Try again", onClick: computers.refresh }],
+              report: { surface: "settings_providers_account_cloud", code: "cloud_computers_unavailable", technicalDetail: computers.loadError ?? computers.result?.message ?? "unread" },
+            }}
+          />
+        ) : null}
         {!catalog && loading ? <p className="ade-pvl-summary m-0">Loading…</p> : null}
         <div className="ade-pvl-grid">
-          {tiles.map(({ descriptor, signIn, tile }) => {
+          {tiles.map(({ descriptor, signIn: saved, tile }) => {
             const brand = providerBrand(descriptor.id);
-            const edit = tile.key && signIn ? () => setEditing(descriptor.id) : undefined;
+            const edit = tile.key && saved ? () => setEditing(descriptor.id) : undefined;
+            const action: ProviderTileAction | null = edit && !saved?.saved
+              ? { kind: "button", label: "Add key", aria: `Add your ${descriptor.label} key`, run: edit }
+              : tile.signsIn
+                ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label}`, run: () => void signIn(descriptor.id), busy: (computers.loading && !computers.result) || openingProvider === descriptor.id }
+                : null;
             return (
               <ProviderTileView
                 key={descriptor.id}
@@ -134,7 +265,7 @@ export function AccountCloudProvidersPanel() {
                 chipTone={tile.chipTone}
                 facts={[{ text: tile.fact }]}
                 accent={brand.neutral ? "var(--color-fg)" : brand.accent}
-                action={edit && !signIn?.saved ? { kind: "button", label: "Add key", aria: `Add your ${descriptor.label} key`, run: edit } : null}
+                action={action}
                 onOpen={edit}
                 wrapFacts
               />
@@ -142,6 +273,27 @@ export function AccountCloudProvidersPanel() {
           })}
         </div>
       </section>
+      {active && signingIn?.machine ? (
+        <CloudProviderSignInSheet
+          key={`${active.descriptor.id}:${signingIn.machine.instanceId}`}
+          providerId={active.descriptor.id}
+          providerLabel={active.descriptor.label}
+          machine={signingIn.machine}
+          account={computers.result?.account}
+          onClose={() => setSigningIn(null)}
+          onSignedIn={(name) => {
+            setSignedInOn((last) => ({ ...last, [active.descriptor.id]: { machine: name, at: Date.now() } }));
+            computers.refresh();
+          }}
+        />
+      ) : active ? (
+        <SignInAtFirstChatDialog
+          providerLabel={active.descriptor.label}
+          hasOtherComputers={signingIn?.hasOtherComputers === true}
+          onStart={() => startChatWith(active.provider)}
+          onClose={() => setSigningIn(null)}
+        />
+      ) : null}
       {edited?.signIn ? (
         <ProviderKeyDialog
           key={edited.descriptor.id}
@@ -155,26 +307,33 @@ export function AccountCloudProvidersPanel() {
   );
 }
 
-type AccountTile = { state: string; chipLabel: string | null; chipTone: "ok" | "warn" | undefined; fact: string; key: boolean };
+type AccountTile = { state: string; chipLabel: string | null; chipTone: "ok" | "warn" | undefined; fact: string; key: boolean; signsIn: boolean };
 
-/** What a provider's tile says, for how it signs in on ADE Cloud. `key`: it takes an API key here. */
+/** What a provider's tile says, for how it signs in on ADE Cloud. `key`: it takes an API key here. `signsIn`: its own sign-in runs from here. */
 function accountTile(
   provider: CloudCatalogProvider,
-  facts: { signIn: CloudAccountSignIn | null; carried: boolean; read: boolean; vaultUnknown: boolean },
+  facts: { signIn: CloudAccountSignIn | null; carried: boolean; signedInOn: string | null; read: boolean; vaultUnknown: boolean; sharingOff: boolean },
 ): AccountTile {
   const kind = provider.remoteSignIn;
   const key = kind === "api_key";
-  if (facts.signIn?.saved) {
-    return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key };
+  if (facts.signIn?.saved && (key || !facts.sharingOff)) {
+    return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
   }
-  if (facts.carried) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: "Uses the sign-in from your computer", key };
-  if (kind === "desktop") return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: `Sign in from the ${BRAND.NAME} desktop app`, key };
-  if (!key) return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: "Sign in at your first chat", key };
+  if (facts.carried) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: "Sign-in saved to your account", key, signsIn: false };
+  if (facts.signedInOn && !facts.sharingOff) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: `Signed in on ${facts.signedInOn}`, key, signsIn: false };
+  if (kind === "desktop") return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: `Sign in from the ${BRAND.NAME} desktop app`, key, signsIn: false };
+  if (!key) {
+    if (STAYS_ON_ITS_COMPUTER.has(provider.provider) || facts.sharingOff) {
+      return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: "Asks you to sign in when you start a chat", key, signsIn: false };
+    }
+    if (!facts.read) return { state: "checking", chipLabel: null, chipTone: undefined, fact: "Uses your own account", key, signsIn: false };
+    return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: "Uses your own account", key, signsIn: true };
+  }
   const fact = facts.signIn ? `Uses your ${facts.signIn.keyName}` : "Uses an API key";
-  if (!facts.read) return { state: "checking", chipLabel: null, chipTone: undefined, fact, key };
+  if (!facts.read) return { state: "checking", chipLabel: null, chipTone: undefined, fact, key, signsIn: false };
   return facts.vaultUnknown
-    ? { state: "unknown", chipLabel: UNKNOWN_LABEL, chipTone: undefined, fact, key }
-    : { state: "sign-in", chipLabel: NOT_SIGNED_IN_LABEL, chipTone: "warn", fact, key };
+    ? { state: "unknown", chipLabel: UNKNOWN_LABEL, chipTone: undefined, fact, key, signsIn: false }
+    : { state: "sign-in", chipLabel: NOT_SIGNED_IN_LABEL, chipTone: "warn", fact, key, signsIn: false };
 }
 
 /** Add, replace or remove one provider's key in the account vault. */
