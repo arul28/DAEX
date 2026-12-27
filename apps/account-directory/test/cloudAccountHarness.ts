@@ -2,6 +2,7 @@ import { vi } from "vitest";
 import { MOVE_RECEIVED_COMMAND, MOVE_SERVED_COMMAND, MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import { handleCloudRequest } from "../src/cloud/routes";
+import { sealJson, userKeys } from "../src/cloud/seal";
 import type { CloudEnv } from "../src/cloud/store";
 import { ISSUER, jwksEndpoint, OAUTH_CLIENT_ID } from "./jwks";
 import { sqliteD1 } from "./sqliteD1";
@@ -220,6 +221,18 @@ export function linkBot(data: Harness, instanceId: string, botId: string, projec
     select instance_id, user_id, ?, ?, ? from cloud_computers where instance_id = ?
     on conflict (instance_id) do update set bot_id = excluded.bot_id
   `, botId, projectOrigin, NOW, instanceId);
+}
+
+/** Cross-computer cleanup needs a readable project on each copy. The seal is specific to its machine key. */
+export async function seedWebLaneBackup(harness: Harness, clock: number, machineKey: string, laneId: string, branchRef: string) {
+  const keys = (await userKeys(harness.env, OWNER, clock))!;
+  const facts = await sealJson(keys, `ade.cloud.backup.facts.v1\0${OWNER}\0${machineKey}\0${laneId}`, {
+    projectKey: "github.com/acme/web", branchRef, headSha: "1".repeat(40), baseSha: "3".repeat(40), commits: 1, files: 0,
+  });
+  harness.insert("cloud_lane_backups", {
+    user_id: OWNER, machine_key: machineKey, lane_id: laneId, upload_id: "u", bundle_bytes: 1,
+    fingerprint: "c".repeat(64), facts_sealed: facts, saved_at: clock, updated_at: clock,
+  });
 }
 
 export function seedComputer(data: Harness, { bot_id: botId, bot_project_origin: botProjectOrigin, ...overrides }: Row = {}): void {

@@ -82,7 +82,7 @@ import {
   landBeforeIn, providerCalls,
   RESEND,
   SANDBOX,
-  savedAll, SECOND, seedAccount, seedComputer,
+  savedAll, SECOND, seedAccount, seedComputer, seedWebLaneBackup,
   STRIPE,
   WEBHOOK_SECRET,
   type Harness,
@@ -7845,9 +7845,7 @@ describe("ADE Cloud lane backups", () => {
     expect(harness.rows("select lane_id from cloud_lane_backups")).toEqual([{ lane_id: LANE }]);
     harness.exec("update cloud_computers set deleted_at = null where instance_id = ?", INSTANCE);
     // The lane also has a backup from its earlier computer (another machine key).
-    harness.exec("create temp table earlier as select * from cloud_lane_backups");
-    harness.exec("update earlier set machine_key = 'key-b'");
-    harness.exec("insert into cloud_lane_backups select * from earlier");
+    await seedWebLaneBackup(harness, clock, "key-b", LANE, facts.branchRef);
     // The person deletes the lane (its computer, no lane kept): every backup of it stays for the undo only, until "remove now".
     expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200);
     expect([harness.rows("select machine_key || ':' || deleted_lane_id as kept from cloud_lane_backups order by machine_key"), await listedFor("key-a"), await listedFor("key-b")]).toEqual([[{ kept: `key-a:${LANE}` }, { kept: `key-b:${LANE}` }], [], []]);
@@ -15525,7 +15523,7 @@ describe("Pricing v3's ad price", () => {
         backups: harness.rows("select machine_key from cloud_lane_backups where user_id = ? and deleted_lane_id is null order by machine_key", OWNER),
         menus: harness.rows("select machine_key from cloud_mention_snapshots where user_id = ?", OWNER),
       });
-      beforeEach(() => {
+      beforeEach(async () => {
         label = { status: 204 };
         labelDeletes = 0;
         const nomac = globalThis.fetch;
@@ -15538,9 +15536,8 @@ describe("Pricing v3's ad price", () => {
           return nomac(input, init);
         });
         seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_booted_session: null, lane_id: "lane-mac" });
-        for (const machineKey of ["mk-mac", "mk-old"]) {
-          harness.exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, bundle_bytes, saved_at, updated_at) values (?, ?, 'lane-mac', 'u', 1, ?, ?)", OWNER, machineKey, clock, clock);
-        }
+        harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 9).toString("base64");
+        for (const machineKey of ["mk-mac", "mk-old"]) await seedWebLaneBackup(harness, clock, machineKey, "lane-mac", "ade/mac");
         harness.exec("insert into cloud_mention_snapshots (user_id, machine_key, project_key, instance_id, sealed, saved_at, updated_at) values (?, 'mk-mac', 'github.com/acme/web', null, 'sealed', ?, ?)", OWNER, clock, clock);
       });
 
@@ -15573,7 +15570,6 @@ describe("Pricing v3's ad price", () => {
       // One press: the Mac is gone for the person at once, with no start and no second try; the sweep deletes it once
       // NoMac lets it go, and only then the lane's backups and @ menu, once.
       it("a delete NoMac makes wait is gone for the person at once, and the sweep deletes it and its saved work once", async () => {
-        harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 9).toString("base64");
         harness.env.CLOUD_CHATS = memoryBucket();
         expect((await harness.send(OWNER, "PUT", "/cloud/chats/mk-mac/chat-mac-del/parts/1", {
           instanceId: MAC,
