@@ -1,3 +1,6 @@
+import { FakeSocket, FakeStorage, type TestSocketRole } from "./socketFixtures";
+import * as Sentry from "@sentry/cloudflare";
+import { sentryOptions } from "../src/sentry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildHostSignatureBase,
@@ -32,84 +35,6 @@ import {
 const MACHINE_KEY = "a".repeat(48);
 const SECRET = "s".repeat(48);
 const CONTROL_EPOCH = "e".repeat(32);
-
-// Minimal Durable Object storage stand-in — enough to exercise the claim path
-// and the pre-upgrade auth rejections without a live runtime. Socket pairing
-// and hibernation are covered by the wrangler-dev smoke test (see README).
-class FakeStorage {
-  private map = new Map<string, unknown>();
-  private alarm: number | null = null;
-  getAlarmCalls = 0;
-  setAlarmCalls = 0;
-  async get<T>(key: string | string[]): Promise<T | Map<string, T> | undefined> {
-    if (Array.isArray(key)) {
-      const result = new Map<string, T>();
-      for (const item of key) {
-        if (this.map.has(item)) result.set(item, this.map.get(item) as T);
-      }
-      return result;
-    }
-    return this.map.get(key) as T | undefined;
-  }
-  async put(key: string, value: unknown): Promise<void> {
-    this.map.set(key, value);
-  }
-  async getAlarm(): Promise<number | null> {
-    this.getAlarmCalls += 1;
-    return this.alarm;
-  }
-  async setAlarm(time: number): Promise<void> {
-    this.setAlarmCalls += 1;
-    this.alarm = time;
-  }
-}
-
-type TestSocketRole = "control" | "client" | "pipe";
-
-class FakeSocket {
-  readyState = 1;
-  readonly sent: unknown[] = [];
-  readonly closes: Array<{ code?: number; reason?: string }> = [];
-  throwOnSend = false;
-
-  constructor(
-    readonly tags: string[],
-    private attachment: {
-      role: TestSocketRole;
-      id?: string;
-      epoch?: string;
-      readyVersion?: typeof RELAY_READY_VERSION;
-      established?: boolean;
-      legacyBuffered?: true;
-      legacyStateUnknown?: true;
-      correlationId?: string;
-      waitingHostUntil?: number;
-      pipeKind?: string;
-      pipePath?: string;
-      guestGrantId?: string;
-      clientIp?: string;
-      ts: number;
-    },
-  ) {}
-
-  deserializeAttachment(): unknown {
-    return this.attachment;
-  }
-
-  serializeAttachment(attachment: unknown): void {
-    this.attachment = attachment as typeof this.attachment;
-  }
-
-  send(value: unknown): void {
-    if (this.throwOnSend) throw new Error("socket is dead");
-    this.sent.push(value);
-  }
-
-  close(code?: number, reason?: string): void {
-    this.closes.push({ code, reason });
-    this.readyState = 3;
-  }
-}
 
 class FakeState {
   readonly storage = new FakeStorage();
@@ -1734,4 +1659,54 @@ describe("durable socket lifecycle", () => {
     expect(clients[4]?.closes).toEqual([{ code: 4503, reason: "too many tunnels" }]);
     expect(clients[5]?.closes).toEqual([]);
   });
+});
+
+it("reports repeated guest and membership failures without exposing socket or request data", async () => {
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => void pending.push(p), passThroughOnException() {} } as unknown as ExecutionContext;
+  const events: Array<{ message: string; tags: Record<string, string>; fingerprint: string[] }> = [];
+  vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) => {
+    const raw = typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array);
+    const parts = raw.trim().split("\n");
+    for (let i = 1; i < parts.length; i += 2) if (JSON.parse(parts[i]!).type === "event") events.push(JSON.parse(parts[i + 1]!));
+    return Response.json({});
+  });
+  const env = { SENTRY_ENVIRONMENT: "production", SENTRY_RELEASE: "test", SENTRY_DSN: "https://key@ingest.example/1" };
+  const wrapped = Sentry.withSentry((settings: typeof env) => ({ ...sentryOptions(settings), cacheClient: false }), {
+    async fetch(_request: Request, _env: typeof env, _ctx: ExecutionContext) {
+      const relay = {
+        TUNNEL: {
+          idFromName: (name: string) => name,
+          get: () => ({ fetch: async () => new Response(null, { status: 503 }) }),
+        },
+      } as unknown as TunnelRelayEnv;
+      const { durable, state } = makeDoHarness(relay);
+      const control = state.addSocket("control");
+      control.serializeAttachment({ ...(control.deserializeAttachment() as object), machineKey: MACHINE_KEY });
+      const guest = () => handleRequest(new Request("https://relay.test/connect/g1." + SECRET, { headers: { Upgrade: "websocket" } }), relay);
+      await durable.webSocketMessage(control as unknown as WebSocket, JSON.stringify({
+        t: "mcp_state", enabled: true, account: { secret: SECRET },
+      }));
+      await durable.alarm();
+      expect((await guest()).status).toBe(503);
+      expect((await guest()).status).toBe(503);
+      await Sentry.flush(1000);
+      expect(events).toHaveLength(0);
+      for (let i = 0; i < 2; i++) {
+        await durable.alarm();
+        expect((await guest()).status).toBe(503);
+      }
+      expect(control.deserializeAttachment()).toMatchObject({ mcpAccountRetry: true });
+      return new Response("ok");
+    },
+  });
+  try {
+    await (await wrapped.fetch!(new Request("https://relay.test/" + MACHINE_KEY), env, ctx)).text();
+    for (const p of pending) await p;
+    expect(events.map(e => e.tags.reason).sort()).toEqual(["guest_unconfigured", "unavailable"]);
+    expect(events.find(e => e.tags.operation === "membership")?.tags).toMatchObject({ stage: "join", retry: "retry_pending" });
+    for (const e of events) expect(e.fingerprint).toEqual([e.message]);
+    expect(JSON.stringify(events)).not.toContain(MACHINE_KEY);
+    expect(JSON.stringify(events)).not.toContain(SECRET);
+  } finally { vi.unstubAllGlobals(); }
 });

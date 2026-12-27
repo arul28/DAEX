@@ -1,3 +1,4 @@
+import { deliveryFailed } from "./deliveryIssues";
 import type { RelayEnv } from "./shared";
 
 /**
@@ -92,7 +93,13 @@ function accountPurgeStatements(db: D1Database, accountId: string, now: number):
 
 type ListedAccount = { userId: string; deletedAt: number };
 
-async function deletedAccountsOf(binding: { fetch: typeof fetch }, secret: string): Promise<ListedAccount[] | null> {
+export class PurgeListFailure extends Error {
+  constructor(readonly reason: "access_refused" | "unconfigured" | "transport" | "invalid_response" | "unavailable" | "upstream") {
+    super("deleted_accounts_list_failed");
+  }
+}
+
+async function deletedAccountsOf(binding: { fetch: typeof fetch }, secret: string): Promise<ListedAccount[] | PurgeListFailure> {
   const response = await binding.fetch(DELETED_ACCOUNTS_URL, {
     method: "GET",
     headers: { [DIRECTORY_SECRET_HEADER]: secret },
@@ -100,10 +107,13 @@ async function deletedAccountsOf(binding: { fetch: typeof fetch }, secret: strin
   });
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    return null;
+    if (response.status === 503) return new PurgeListFailure(response.headers.has("retry-after") ? "unavailable" : "unconfigured");
+    if (response.status === 500) return new PurgeListFailure("upstream");
+    if (response.status >= 500) return new PurgeListFailure("unavailable");
+    return new PurgeListFailure("access_refused");
   }
   const body = await response.json().catch(() => null) as { accounts?: Array<{ userId?: unknown; deletedAt?: unknown }> } | null;
-  if (!Array.isArray(body?.accounts)) return null;
+  if (!Array.isArray(body?.accounts)) return new PurgeListFailure("invalid_response");
   return body.accounts.flatMap((account) => {
     const userId = typeof account?.userId === "string" ? account.userId.trim() : "";
     const deletedAt = typeof account?.deletedAt === "number" && Number.isFinite(account.deletedAt) ? account.deletedAt : null;
@@ -120,7 +130,10 @@ async function deletedAccountsOf(binding: { fetch: typeof fetch }, secret: strin
  */
 export async function purgeDeletedAccounts(env: RelayEnv, now = Date.now()): Promise<number> {
   const secret = env.CLOUD_EVENT_WAKE_SECRET?.trim();
-  if (!secret) return 0;
+  if (!secret) {
+    if (env.ACCOUNT_DIRECTORY_PRODUCTION) deliveryFailed("account_purge", "configure", "unconfigured", "next_tick");
+    return 0;
+  }
   await env.DB.prepare("delete from deleted_account_purges where purged_at < ?").bind(now - PURGE_RECORD_KEEP_MS).run();
   const purgedAt = new Map(((await env.DB.prepare("select account_id, purged_at from deleted_account_purges limit ?")
     .bind(PURGE_RECORDS_MAX).all<{ account_id: string; purged_at: number }>()).results ?? []).map((row) => [row.account_id, row.purged_at]));
@@ -130,16 +143,17 @@ export async function purgeDeletedAccounts(env: RelayEnv, now = Date.now()): Pro
   for (const name of DIRECTORIES) {
     const binding = env[name];
     if (!binding) continue;
-    let listed: ListedAccount[] | null = null;
+    let listed: ListedAccount[] | PurgeListFailure;
     let error = "refused";
     try {
       listed = await deletedAccountsOf(binding, secret);
     } catch (thrown) {
+      listed = new PurgeListFailure("transport");
       error = thrown instanceof Error ? thrown.name : "unknown";
     }
-    if (listed === null) {
+    if (listed instanceof PurgeListFailure) {
       console.warn(JSON.stringify({ kind: "account_purge_list_failed", directory: name, error }));
-      if (name === "ACCOUNT_DIRECTORY_PRODUCTION") failure ??= new Error("deleted_accounts_list_failed");
+      if (name === "ACCOUNT_DIRECTORY_PRODUCTION") failure ??= listed;
       continue;
     }
     for (const account of listed) {
