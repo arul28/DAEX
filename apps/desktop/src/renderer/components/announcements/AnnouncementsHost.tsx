@@ -42,6 +42,8 @@ import {
 } from "./whatsNewEvents";
 import { BRAND } from "../../../shared/brand";
 import { WhatsNewSky } from "./WhatsNewSky";
+import { trackWhatsNewPageViewed, type WhatsNewPageEnd } from "./whatsNewAnalytics";
+import type { WhatsNewTrigger } from "../../../shared/types/productAnalytics";
 
 /**
  * The "What's new" modal. It opens three ways:
@@ -118,6 +120,8 @@ type Showing = {
   notes: NotesPage | null;
   /** Opened by itself (after an update, or in a project), not from Help. */
   unasked?: boolean;
+  /** What opened it, for analytics. */
+  trigger: WhatsNewTrigger;
   onClose?: () => void;
   /** After an update: the logo flies in, from the splash's last logo box when there is one. */
   arrival?: Arrival;
@@ -155,6 +159,7 @@ export function AnnouncementsHost() {
       setShowing((current) => current?.onClose ? current : {
         pages: allAnnouncements(),
         notes: digest ? { digest, resumedChats: [], changelogUrl: null, githubReleaseUrl: null } : null,
+        trigger: "whats_new_help",
       });
     };
     let cancelArrival = () => {};
@@ -176,6 +181,7 @@ export function AnnouncementsHost() {
             githubReleaseUrl: detail.githubReleaseUrl,
           },
           onClose: detail.onClose,
+          trigger: "whats_new_update_pill",
         });
         return;
       }
@@ -246,6 +252,7 @@ export function AnnouncementsHost() {
           onClose: detail.onClose,
           arrival: { version: detail.version, from },
           unasked: true,
+          trigger: "whats_new_after_update",
         });
       };
       const cancelSplash = afterBootSplash(() => {
@@ -343,7 +350,7 @@ export function AnnouncementsHost() {
       setShownThisLaunch(true);
       if (pages.length === 0) return;
       markShowing();
-      setShowing({ pages, notes: null, unasked: true });
+      setShowing({ pages, notes: null, unasked: true, trigger: "whats_new_in_project" });
     };
     const interval = window.setInterval(check, CHECK_INTERVAL_MS);
     return () => {
@@ -365,6 +372,7 @@ export function AnnouncementsHost() {
       notes={showing.notes}
       arrival={showing.arrival ?? null}
       unasked={showing.unasked === true}
+      trigger={showing.trigger}
       onClose={close}
     />
   );
@@ -485,13 +493,15 @@ function AnnouncementsModal({
   notes,
   arrival,
   unasked,
-  onClose,
+  trigger,
+  onClose: closeShowing,
 }: {
   pages: readonly AnnouncementPageDef[];
   notes: NotesPage | null;
   arrival: Arrival | null;
   /** Opened by itself: the panel takes focus, so no button catches a stray Enter. */
   unasked: boolean;
+  trigger: WhatsNewTrigger;
   onClose: () => void;
 }) {
   const appReduceMotion = useAppearanceStore((state) => state.interfacePreferences.reduceMotion);
@@ -520,6 +530,34 @@ function AnnouncementsModal({
   useEffect(() => {
     if (item.page) markAnnouncementSeen(item.page);
   }, [item.page]);
+  // Each page is counted when it is left, with how it ended: until something closes the window, that is another page.
+  const endRef = useRef<WhatsNewPageEnd>("moved_on");
+  const onClose = useCallback(() => {
+    endRef.current = "dismissed";
+    closeShowing();
+  }, [closeShowing]);
+  // A page closes the window only from its button.
+  const closeFromPage = useCallback(() => {
+    endRef.current = "completed";
+    closeShowing();
+  }, [closeShowing]);
+  const pageId = item.page?.id ?? "release-notes";
+  useEffect(() => {
+    if (!dialogReady) return undefined;
+    const since = performance.now();
+    let sent = false;
+    const send = (end: WhatsNewPageEnd) => {
+      if (sent) return;
+      sent = true;
+      trackWhatsNewPageViewed({ pageId, trigger, durationMs: performance.now() - since, end });
+    };
+    const abandon = () => send("abandoned");
+    window.addEventListener("pagehide", abandon);
+    return () => {
+      window.removeEventListener("pagehide", abandon);
+      send(endRef.current);
+    };
+  }, [dialogReady, pageId, trigger]);
   // The next page loads while this one is read, so Next never lands on an empty page.
   const nextPage = items[index + 1]?.page ?? null;
   useEffect(() => {
@@ -622,7 +660,7 @@ function AnnouncementsModal({
         </button>
         {Page ? (
           <Suspense fallback={<div className="ade-whats-new-loading" />}>
-            <Page key={item.key} close={onClose} />
+            <Page key={item.key} close={closeFromPage} />
           </Suspense>
         ) : notes ? (
           <ReleaseNotesPage

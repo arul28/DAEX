@@ -1,6 +1,7 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 import { adeFreeModelById } from "../../../shared/adeFreeModels";
 import { BRAND } from "../../../shared/brand";
+import type { WhatsNewCataloguePageId } from "../../../shared/types/productAnalytics";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { isMacRuntimeTarget } from "../../lib/platform";
 
@@ -30,8 +31,8 @@ export type AnnouncementPageProps = {
 };
 
 export type AnnouncementPageDef = {
-  /** Stable id; never reuse one for a different page. */
-  id: string;
+  /** Stable id; never reuse one for a different page. From the closed list analytics takes, so every page is counted. */
+  id: WhatsNewCataloguePageId;
   /** The day the page was added (YYYY-MM-DD), not the day its feature merged. */
   added: string;
   /** Names the page for assistive tech and the page dots. */

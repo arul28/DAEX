@@ -49,6 +49,8 @@ import {
   APP_BANNER_ANALYTICS_ACTIONS,
   APP_BANNER_ANALYTICS_IDS,
   APP_BANNER_ANALYTICS_TONES,
+  WHATS_NEW_PAGE_ANALYTICS_IDS,
+  WHATS_NEW_TRIGGERS,
   GITHUB_AUTH_CONNECT_MODE_VALUES,
   GITHUB_AUTH_METHOD_VALUES,
   GITHUB_GH_EXPIRING_VALUES,
@@ -254,6 +256,7 @@ const STRING_PROPERTIES = new Set([
   "copilot_mode", "copilot_end_reason", "brake_cause", "annotation_kind",
   "auth_method", "write_method", "gh_expiring", "connect_mode",
   "banner_id", "banner_action", "banner_tone",
+  "page_id",
   "project_count_bucket", "free_github_gate_mode", "destination", "checkout_mode",
   "storage_kind", "credential_source",
 ]);
@@ -871,6 +874,11 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "banner_shown",
   "banner_clicked",
   "banner_dismissed",
+  // One "What's new" page read (feature "whats_new", `whatsNewAnalytics.ts`),
+  // sent when the person leaves it: `page_id`, what opened the window
+  // (`trigger`), the time on it (`duration_ms`), and how it ended: `completed`
+  // (its button), `moved_on`, `dismissed` or `abandoned` (the window went away).
+  "whats_new_page_viewed",
 ]);
 
 const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>> = {
@@ -902,6 +910,8 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     ...GITHUB_CONNECT_FUNNEL_KEYS,
     // App-wide banner impression/click/dismissal (`bannerAnalytics.ts`): closed values only.
     "banner_id", "banner_action", "banner_tone",
+    // Which "What's new" page (`whatsNewAnalytics.ts`): the catalogue's closed ids.
+    "page_id",
     // Focus Home funnel, Onboarding Tour trigger, Publish to GitHub, and Artifacts/Copy health.
     "has_projects", "project_count_bucket", "free_github_gate_mode",
     "destination", "checkout_mode", "wait_ms", "trigger",
@@ -1129,6 +1139,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "artifacts",
     // App-wide banners (`bannerAnalytics.ts`: shown, clicked, dismissed).
     "app_banner",
+    // "What's new" pages (`whatsNewAnalytics.ts`: which page, how long, its button).
+    "whats_new",
   ]),
   outcome: new Set([
     "success", "started", "completed", "failure", "timeout", "opened", "cancelled", "approved", "denied",
@@ -1175,6 +1187,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // macOS `launchctl kickstart -k` intentional restart fallback (`brain_kickstart_restart`)
     // and quiet automatic What's New pill suppression/dismissal (`automatic_whats_new`).
     "fallback", "suppressed", "dismissed",
+    // The person went on to another "What's new" page (`whats_new_page_viewed`).
+    "moved_on",
     // One-time `file://` -> `daex-ui://app/` renderer storage migration outcomes
     // (`ui_origin_migration`, feature "updates"; `failed` is in the common set above).
     "migrated", "fresh_profile", "timed_out",
@@ -1400,6 +1414,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // Onboarding tour triggers and Publish to GitHub entry triggers.
     ...TOUR_TRIGGERS,
     ...PUBLISH_TRIGGERS,
+    ...WHATS_NEW_TRIGGERS,
   ]),
   user_action: new Set(["accepted", "deferred", "dismissed"]),
   // A closed, code-authored vocabulary with no user data in it, which is why it
@@ -1454,6 +1469,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   banner_id: new Set<string>(APP_BANNER_ANALYTICS_IDS),
   banner_action: new Set<string>(APP_BANNER_ANALYTICS_ACTIONS),
   banner_tone: new Set<string>(APP_BANNER_ANALYTICS_TONES),
+  page_id: new Set<string>(WHATS_NEW_PAGE_ANALYTICS_IDS),
   project_count_bucket: new Set<string>(["0", "1", "2_5", "6_plus"]),
   free_github_gate_mode: new Set<string>(HOME_LANDING_GATE_MODES),
   destination: new Set<string>(HOME_PROMPT_DESTINATIONS),
