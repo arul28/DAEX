@@ -109,6 +109,8 @@ export type WindowsRuntimeReadiness = {
    * probe already performs is what decides this.
    */
   supervised?: boolean;
+  /** A verified supervisor lost its record. Do not replace a possibly new owner on this evidence. */
+  supervisionLost?: boolean;
 };
 
 export type WindowsRuntimeReadinessProbe = (args: {
@@ -1011,9 +1013,11 @@ export async function waitForWindowsRuntimeReadiness(args: {
   const readinessProbe = args.readinessProbe ?? defaultWindowsRuntimeReadiness;
   const sleep = args.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   let diagnostic = "The Windows brain supervisor did not publish a PID record.";
-  let supervised = false;
+  let supervisedPid: number | null = null;
+  let recordMissing = false;
   do {
     const pidRecord = readPidRecord(args.pidPath);
+    recordMissing = !pidRecord;
     if (pidRecord) {
       const result = readinessProbe({
         command: args.command,
@@ -1026,12 +1030,22 @@ export async function waitForWindowsRuntimeReadiness(args: {
       // A record alone is not a supervisor. `supervised` is whatever the
       // probe's identity check concluded about the recorded pid, so a stale
       // record naming a recycled pid never reads as "still starting".
-      supervised = result.supervised === true;
+      supervisedPid = result.supervised === true ? pidRecord.supervisorPid : null;
       diagnostic = result.diagnostic;
     }
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await sleep(Math.min(Math.max(10, args.pollMs), remaining));
   } while (Date.now() <= deadline);
-  return { ready: false, diagnostic, supervised };
+  // A supervisor whose child lost the pipe exits and clears its record. That
+  // can happen during the final blocking probe, even with no poll left.
+  if (supervisedPid != null && (recordMissing || readPidRecord(args.pidPath)?.supervisorPid !== supervisedPid)) {
+    return {
+      ready: false,
+      supervised: false,
+      supervisionLost: true,
+      diagnostic: `The supervisor PID record disappeared or changed during startup. ${diagnostic}`,
+    };
+  }
+  return { ready: false, diagnostic, supervised: supervisedPid != null };
 }
