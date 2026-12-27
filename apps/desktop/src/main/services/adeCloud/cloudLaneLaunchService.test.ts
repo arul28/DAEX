@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCloudLaneLaunchService, type CloudLaneLaunchDeps, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
-import { COMPUTER_DELETED_SENTENCE } from "../../../shared/cloudLaunchCard";
+import { CLOUD_LAUNCH_UNKNOWN_SENTENCE } from "../../../shared/cloudLaunchCard";
+import { LAUNCH_MESSAGE_UNSURE_SENTENCE } from "../../../shared/chatUserMessageStatus";
 import { CANCEL_PIPELINE_WAIT_MS } from "./cloudLaneLaunchSteps";
 import { REMOTE_TARGET_NOT_FOUND_MESSAGE } from "../../../shared/types/remoteRuntime";
 import { createFoundCloudLaunches } from "./foundCloudLaunches";
@@ -24,26 +25,32 @@ afterEach(() => {
 
 /**
  * A launch already handed to its computer's brain, mid-setup (a real record:
- * the environment stage was running when that computer was deleted), with the
- * brain unreachable from here and ADE Cloud's list as given.
+ * the environment stage was running when that computer was deleted). `saved`:
+ * what this app saved of it. `resumes`: this app starts now, and picks it up.
  */
 function handedOffLaunch(
-  listInstances: () => Promise<Array<{ id: string; status: string }>>,
   getLaunch: () => Promise<unknown>,
-  getInstance: () => Promise<{ id: string; status: string }> = notFound,
-  extra: { creator?: Record<string, unknown>; emit?: (event: ChatLaunchEvent) => void } = {},
+  options: {
+    creator?: Record<string, unknown>; emit?: (event: ChatLaunchEvent) => void; saved?: Partial<ChatLaunchSnapshot>; resumes?: boolean;
+    /** What else the record holds; `recordsDir`: the folder of an earlier start of the app, with what that one left. */
+    record?: Record<string, unknown>; recordsDir?: string; answers?: Record<string, () => Promise<unknown>>;
+  } = {},
 ) {
-  const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-"));
-  fs.writeFileSync(path.join(recordsDir, `${LAUNCH_ID}.json`), JSON.stringify(HANDED_OFF_RECORD));
-  const callChatAction = vi.fn(async (_binding: unknown, action: string) => {
+  const recordsDir = options.recordsDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-"));
+  if (!options.recordsDir) {
+    fs.writeFileSync(path.join(recordsDir, `${LAUNCH_ID}.json`), JSON.stringify({ ...HANDED_OFF_RECORD, ...options.record, snapshot: { ...HANDED_OFF_RECORD.snapshot, ...options.saved } }));
+  }
+  const callChatAction = vi.fn(async (_binding: unknown, action: string, _args?: unknown) => {
     if (action === "getLaunch") return await getLaunch();
+    if (options.answers?.[action]) return await options.answers[action]();
     throw new Error(`the computer is gone (${action})`);
   });
   const service = createCloudLaneLaunchService({
     recordsDir,
     logger: quiet,
-    emit: extra.emit ?? (() => undefined),
-    creator: { client: async () => ({ listInstances, getInstance }), directoryBaseUrl: () => null, ...extra.creator },
+    emit: options.emit ?? (() => undefined),
+    // A list without the computer proves nothing, and nothing here asks for one to end a launch.
+    creator: { client: async () => ({ listInstances: async () => [], getInstance: async () => { throw new CloudProviderError("Not on this account.", "not_found", 404); } }), directoryBaseUrl: () => null, ...options.creator },
     removeAccountMachine: async () => undefined,
     pairMachine: async (machineKey: string) => ({ targetId: machineKey }),
     connect: async () => true,
@@ -51,47 +58,97 @@ function handedOffLaunch(
     resolveBinding: async () => HANDED_OFF_RECORD.snapshot.cloud.binding,
     callChatAction,
     subscribeChatLaunchEvents: async () => () => undefined,
-    // Nothing resumes on its own here: each read below is the test's.
-    resumeDelayMs: 60 * 60_000,
+    // Unless the case is about it, nothing resumes on its own here: each read below is the test's.
+    resumeDelayMs: options.resumes ? 0 : 60 * 60_000,
   } as unknown as CloudLaneLaunchDeps);
   services.push(service);
-  return { service, callChatAction };
+  return { service, callChatAction, recordsDir };
 }
 
 const unreachable = async () => {
   throw new Error("connect ECONNREFUSED");
 };
 
-/** The computer's own read (`GET /cloud/instances/<id>`) of a computer gone from the account. */
-async function notFound(): Promise<never> {
-  throw new CloudProviderError("That computer isn't on this account.", "not_found", 404);
+const AGENT_BEGAN = "The computer was deleted while its agent started.";
+const GONE = { computerDeleted: true, computerDeletedBy: "other" as const };
+
+/** DAEX Cloud's answer about the launch. `null`: it doesn't answer. `"unknown"`: it has no such launch any more. */
+function serverSays(says: Partial<CloudLaunchRecord> | "unknown" | null, agent = "pending") {
+  let server = {
+    launchId: LAUNCH_ID, state: "running", kind: "chat", sizeId: "medium", projectOrigin: "github.com/arul28/ade", laneId: null, laneName: null,
+    instanceId: INSTANCE_ID, request: null, approval: null, sessionId: agent === "pending" ? null : LAUNCH_ID, error: null, createdAt: 1, updatedAt: 1, expiresAt: 0,
+    stages: [{ id: "agent", label: "Start the agent", status: agent }],
+    ...(says && says !== "unknown" ? says : {}),
+  };
+  const starts: Array<Record<string, unknown>> = [];
+  let started: () => void = () => undefined;
+  const start = new Promise<void>((resolve) => { started = resolve; });
+  const fetch = async (_url: string, init: { method: string; body?: string }) => {
+    if (init.method === "POST" && init.body?.includes(LAUNCH_ID)) {
+      starts.push(JSON.parse(init.body) as Record<string, unknown>);
+      started();
+    }
+    if (says === null) return new Response("{}", { status: 503 });
+    return says === "unknown" ? new Response("{}", { status: 404 }) : new Response(JSON.stringify(server), { status: 200 });
+  };
+  /** From now on the server says this. */
+  const now = (next: Partial<CloudLaunchRecord>) => { server = { ...server, ...next, updatedAt: server.updatedAt + 1 } as typeof server; };
+  return { creator: { directoryBaseUrl: () => "https://account.test", getAccountToken: async () => "token", fetch }, starts, start, now };
 }
 
-describe("a cloud lane launch whose computer is gone", () => {
+describe("a cloud lane launch whose computer does not answer", () => {
   it.each([
-    ["ADE Cloud no longer lists the computer and its own read finds none", async () => [], notFound, "failed"],
-    ["ADE Cloud lists it deleted", async () => [{ id: INSTANCE_ID, status: "deleted" }], async () => ({ id: INSTANCE_ID, status: "deleted" }), "failed"],
-    // Unreachable but still there (restarting, a network blip): it keeps going.
-    ["ADE Cloud still lists it", async () => [{ id: INSTANCE_ID, status: "running" }], notFound, "running"],
-    // One list proves nothing alone (a kept or partial answer): the computer's own read finds it.
-    ["ADE Cloud's list leaves it out but its own read finds it", async () => [], async () => ({ id: INSTANCE_ID, status: "stopped" }), "running"],
-    ["ADE Cloud's list leaves it out and its own read fails", async () => [], unreachable, "running"],
-    // A list that fails (the account lost ADE Cloud, the service is down) proves nothing.
-    ["ADE Cloud's list fails", async () => { throw new Error("404 not_found"); }, notFound, "running"],
-  ] as const)("%s", async (_label, listInstances, getInstance, phase) => {
-    const { service } = handedOffLaunch(listInstances, unreachable, getInstance as () => Promise<{ id: string; status: string }>);
-
+    ["the server doesn't answer: it goes on", null, "pending", { phase: "running", cloud: { checking: true } }],
+    ["the server says that it runs: it goes on", {}, "pending", { phase: "running", cloud: { checking: true } }],
+    ["nobody deleted the computer, and its agent had not started: a failure", { state: "failed", error: "Lost.", ...GONE }, "pending", { phase: "failed", error: "Lost.", cloud: { computerGone: true, retryRefused: false } }],
+    ["an older server knows only its own state: that counts", { state: "failed", error: "Lost." }, "pending", { phase: "failed", error: "Lost." }],
+    ["its agent had started, with a setup step still in the background: no failure", { state: "cancelled", ...GONE }, "done", { phase: "completed", error: null }],
+    ["somebody deleted its lane before the agent started: no failure", { state: "cancelled", computerDeleted: true, computerDeletedBy: "person" }, "pending", { phase: "cancelled", error: null }],
+    ["it was done: so it is here", { state: "done" }, "done", { phase: "completed", sessionId: LAUNCH_ID }],
+  ] as const)("%s", async (_label, says, agent, expected) => {
+    const { service } = handedOffLaunch(unreachable, { creator: serverSays(says as Partial<CloudLaunchRecord> | null, agent).creator });
     const snapshot = await service.get({ launchId: LAUNCH_ID });
+    expect(snapshot).toMatchObject(expected);
+    expect(snapshot?.stages.some((stage) => stage.status === "failed")).toBe(expected.phase === "failed");
+  });
 
-    expect(snapshot?.phase).toBe(phase);
-    expect(snapshot?.error ?? null).toBe(phase === "failed" ? COMPUTER_DELETED_SENTENCE : null);
+  it("follows the computer that a Retry on another device made, and ends nothing", async () => {
+    const phases: string[] = [];
+    const server = serverSays({ state: "making", instanceId: "another-one" });
+    const { service } = handedOffLaunch(unreachable, { creator: server.creator, emit: (event) => { if (event.type === "launch-updated") phases.push(event.launch.phase); } });
+    await service.get({ launchId: LAUNCH_ID });
+    await vi.waitFor(async () => expect((await service.get({ launchId: LAUNCH_ID }))?.cloud?.instanceId).toBe("another-one"));
+    expect(new Set(phases)).toEqual(new Set(["running"]));
+    expect(server.starts.every((start) => start.retry !== true)).toBe(true);
+  });
+
+  it.each([
+    ["no launch", (answer: (value: unknown) => void) => answer(null)],
+    ["an error", (_answer: unknown, reject: (error: Error) => void) => reject(new Error("closed"))],
+    ["an older state", (answer: (value: unknown) => void) => answer({ ...HANDED_OFF_RECORD.snapshot, phase: "failed", sequence: 1_000_000 })],
+  ])("takes nothing from the computer before a Retry once the new one is followed: %s", async (_label, answerLate) => {
+    let answer: (value: unknown) => void = () => undefined;
+    let reject: (error: Error) => void = () => undefined;
+    const lateRead = new Promise((resolve, fail) => { answer = resolve; reject = fail; });
+    let reads = 0;
+    const events: ChatLaunchEvent[] = [];
+    const { service } = handedOffLaunch(async () => (++reads === 1 ? await lateRead : await unreachable()), {
+      creator: serverSays({ state: "making", instanceId: "another-one" }).creator, emit: (event) => events.push(event),
+    });
+    const first = service.get({ launchId: LAUNCH_ID });
+    await service.get({ launchId: LAUNCH_ID });
+    await vi.waitFor(async () => expect((await service.get({ launchId: LAUNCH_ID }))?.cloud?.instanceId).toBe("another-one"));
+    answerLate(answer, reject);
+    await first;
+    expect(await service.get({ launchId: LAUNCH_ID })).toMatchObject({ phase: "running", cloud: { instanceId: "another-one", handedOff: false } });
+    expect(events.map((event) => event.type)).not.toContain("launch-removed");
   });
 
   it("stays ended when a read already out comes back, and Delete closes it without the computer", async () => {
     let answerLateRead: (value: unknown) => void = () => undefined;
     const lateRead = new Promise((resolve) => { answerLateRead = resolve; });
     let reads = 0;
-    const { service, callChatAction } = handedOffLaunch(async () => [], async () => (++reads === 1 ? await lateRead : await unreachable()));
+    const { service, callChatAction } = handedOffLaunch(async () => (++reads === 1 ? await lateRead : await unreachable()), { creator: serverSays({ state: "failed", ...GONE }).creator });
 
     const first = service.get({ launchId: LAUNCH_ID });
     expect((await service.get({ launchId: LAUNCH_ID }))?.phase).toBe("failed");
@@ -100,10 +157,167 @@ describe("a cloud lane launch whose computer is gone", () => {
     await first;
     expect((await service.get({ launchId: LAUNCH_ID }))?.phase).toBe("failed");
 
-    await expect(service.retry({ launchId: LAUNCH_ID })).rejects.toThrow(COMPUTER_DELETED_SENTENCE);
     const cancelled = await service.cancel({ launchId: LAUNCH_ID });
     expect(cancelled?.phase).toBe("cancelled");
     expect(callChatAction.mock.calls.map(([, action]) => action)).not.toContain("cancelLaunch");
+  });
+});
+
+describe("a message that still waited when the app closed, on a computer that keeps the launch no more", () => {
+  const waiting = (id: string) => ({ id, text: `Then do ${id}`, createdAt: "2026-11-16T01:10:00.000Z" });
+  const withMessages = (...ids: string[]) => ({
+    saved: { queuedMessages: ids.map(waiting) } as Partial<ChatLaunchSnapshot>, record: { pendingMessageIds: ids, triedMessageIds: [] }, resumes: true,
+  });
+  const dropped = async () => null;
+  const never = () => new Promise<unknown>(() => undefined);
+  const sentTo = (calls: { mock: { calls: unknown[][] } }, action: string) => calls.mock.calls.filter((call) => call[1] === action).map((call) => (call[2] as { args: { clientSendId: string } }).args.clientSendId);
+  const done = () => serverSays({ state: "done" }, "done").creator;
+  const queued = async (service: CloudLaneLaunchService) => (await service.get({ launchId: LAUNCH_ID }))?.queuedMessages.map(({ id, deliveryError }) => [id, deliveryError ?? null]);
+
+  it("keeps it and its files while the server is silent, and sends it to the chat once, in order, when the server says done", async () => {
+    const first = handedOffLaunch(dropped, { ...withMessages("a", "b"), creator: serverSays(null).creator });
+    const copy = path.join(first.recordsDir, "files", LAUNCH_ID, "notes.txt");
+    fs.mkdirSync(path.dirname(copy), { recursive: true });
+    fs.writeFileSync(copy, "notes");
+    await vi.waitFor(async () => expect((await first.service.get({ launchId: LAUNCH_ID }))?.cloud?.checking).toBe(true));
+    expect(await queued(first.service)).toEqual([["a", null], ["b", null]]);
+    first.service.dispose();
+
+    const { recordsDir } = first;
+    const second = handedOffLaunch(dropped, { recordsDir, resumes: true, creator: done(), answers: { sendMessage: async () => ({ ok: true }) } });
+    expect(fs.existsSync(copy)).toBe(true);
+    await vi.waitFor(async () => expect(await queued(second.service)).toEqual([]));
+    expect(sentTo(second.callChatAction, "sendMessage")).toEqual(["a", "b"]);
+    expect([first, second].flatMap(({ callChatAction }) => sentTo(callChatAction, "queueLaunchMessage"))).toEqual([]);
+    second.service.dispose();
+    expect(handedOffLaunch(dropped, { recordsDir }).service.list()).toEqual([]);
+  });
+
+  it.each([
+    ["the chat has it: the next one goes", [{ event: { type: "user_message", text: "Then do a", clientSendId: "a" } }], [], ["b"]],
+    ["the chat does not show it: the person decides, and nothing goes twice", [], [["a", LAUNCH_MESSAGE_UNSURE_SENTENCE], ["b", null]], []],
+  ])("one that went out with no answer before the app closed: %s", async (_label, events, left, sent) => {
+    const running = async () => ({ ...HANDED_OFF_RECORD.snapshot, phase: "completed", agentStarted: true, sessionCreated: true });
+    const first = handedOffLaunch(running, { ...withMessages("a", "b"), creator: done(), answers: { queueLaunchMessage: never } });
+    await vi.waitFor(() => expect(sentTo(first.callChatAction, "queueLaunchMessage")).toEqual(["a"]));
+    first.service.dispose();
+    // Two more starts of the app: neither sends it again.
+    const starts = [0, 1].map(() => () => handedOffLaunch(dropped, {
+      recordsDir: first.recordsDir, resumes: true, creator: done(), answers: { sendMessage: async () => ({ ok: true }), getChatEventHistory: async () => ({ events }) },
+    }));
+    const seen: string[] = [];
+    for (const start of starts) {
+      const { service, callChatAction } = start();
+      await vi.waitFor(async () => expect(await queued(service) ?? []).toEqual(left));
+      if (left.length) await vi.waitFor(() => expect(callChatAction.mock.calls.map((call) => call[1])).toContain("getChatEventHistory"));
+      seen.push(...sentTo(callChatAction, "sendMessage"), ...sentTo(callChatAction, "queueLaunchMessage"));
+      if (left.length && start === starts[1]) {
+        // The person writes on: what waited behind it goes first.
+        await service.queueMessage({ launchId: LAUNCH_ID, text: "Go on", clientSendId: "c" });
+        await vi.waitFor(() => expect(sentTo(callChatAction, "sendMessage")).toEqual(["b", "c"]));
+      }
+      service.dispose();
+    }
+    expect(seen).toEqual(sent);
+  });
+
+  it.each([
+    ["a first send goes to the chat", [], ["a"], []],
+    ["one that went out before with no answer does not", ["a"], [], [["a", LAUNCH_MESSAGE_UNSURE_SENTENCE]]],
+  ])("the launch expires there just before the send: %s", async (_label, tried, sent, left) => {
+    let reads = 0;
+    const setup = withMessages("a");
+    const { service, callChatAction } = handedOffLaunch(async () => (++reads === 1 ? { ...HANDED_OFF_RECORD.snapshot, phase: "completed", agentStarted: true } : null), {
+      ...setup, record: { ...setup.record, triedMessageIds: tried }, creator: done(),
+      answers: { queueLaunchMessage: async () => { throw new Error(`Launch not found: ${LAUNCH_ID}`); }, sendMessage: async () => ({ ok: true }), getChatEventHistory: async () => ({ events: [] }) },
+    });
+    await vi.waitFor(() => expect(sentTo(callChatAction, "queueLaunchMessage")).toEqual(["a"]));
+    await vi.waitFor(async () => expect(await queued(service)).toEqual(left));
+    expect(sentTo(callChatAction, "sendMessage")).toEqual(sent);
+  });
+});
+
+describe("a cloud lane launch that this app saved as failed", () => {
+  const saved = { phase: "failed" as const, error: "The computer was deleted." };
+
+  it("Retry asks the server for a new computer, and never the one that is gone", async () => {
+    const server = serverSays({ state: "failed", ...GONE });
+    const { service, callChatAction } = handedOffLaunch(unreachable, { creator: server.creator, saved });
+
+    expect((await service.retry({ launchId: LAUNCH_ID }))?.phase).toBe("running");
+    await server.start;
+
+    expect(server.starts[0]).toMatchObject({ launchId: LAUNCH_ID, retry: true });
+    expect(callChatAction.mock.calls.map(([, action]) => action)).not.toContain("retryLaunch");
+  });
+
+  // Each of these could run the prompt a second time.
+  it.each([
+    ["the agent had begun", { state: "failed", error: AGENT_BEGAN, ...GONE }, "failed", AGENT_BEGAN],
+    ["the agent had begun, on a computer that is there", { state: "failed", error: "No model." }, "failed", "No model."],
+    ["the launch expired on the server, which would start it from the beginning", "unknown", "pending", CLOUD_LAUNCH_UNKNOWN_SENTENCE],
+    ["the server doesn't answer", null, "pending", "can't reach"],
+  ] as const)("Retry says why, and starts nothing: %s", async (_label, says, agent, why) => {
+    const server = serverSays(says as Partial<CloudLaunchRecord> | "unknown" | null, agent);
+    const { service, callChatAction } = handedOffLaunch(unreachable, { creator: server.creator, saved });
+    await expect(service.retry({ launchId: LAUNCH_ID })).rejects.toThrow(why);
+    expect(server.starts).toEqual([]);
+    expect(callChatAction).not.toHaveBeenCalled();
+    if (says !== null) expect((await service.get({ launchId: LAUNCH_ID }))?.cloud?.retryRefused).toBe(true);
+  });
+
+  it.each([
+    ["runs", { state: "running" }, "running", "running"],
+    ["is done", { state: "done" }, "done", "completed"],
+  ] as const)("Retry of a launch that another device resumed on the same computer sends nothing, and follows it: it %s", async (_label, says, agent, phase) => {
+    const server = serverSays(says, agent);
+    const { service, callChatAction } = handedOffLaunch(unreachable, { creator: server.creator, saved });
+    expect(await service.retry({ launchId: LAUNCH_ID })).toMatchObject({ phase, error: null });
+    expect(server.starts).toEqual([]);
+    expect(callChatAction.mock.calls.map(([, action]) => action)).not.toContain("retryLaunch");
+  });
+
+  // The start's answer was lost, or its computer was not found in time: the app closed with a failure on the card.
+  it.each([INSTANCE_ID, null])("picks up a launch that failed only here before the hand-off (computer %s), and never sends its prompt again", async (instanceId) => {
+    vi.useFakeTimers();
+    try {
+      const server = serverSays({}, "running");
+      const { service } = handedOffLaunch(unreachable, {
+        creator: server.creator, resumes: true,
+        saved: { ...saved, cloud: { ...HANDED_OFF_RECORD.snapshot.cloud, handedOff: false, binding: null, machineKey: null, instanceId } as never },
+      });
+      const card = async () => await service.get({ launchId: LAUNCH_ID });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await card()).toMatchObject({ phase: "running", error: null, startedAt: HANDED_OFF_RECORD.snapshot.startedAt, cloud: { instanceId: INSTANCE_ID } });
+      // Its computer can't be found for a long time: that is no failure, and the server still ends it.
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(await card()).toMatchObject({ phase: "running", cloud: { checking: true } });
+      server.now({ state: "failed", error: "Lost.", ...GONE, stages: [{ id: "agent", label: "", status: "pending" }] as never });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await card()).toMatchObject({ phase: "failed", error: "Lost.", cloud: { computerGone: true, retryRefused: false } });
+      expect(server.starts).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Retry after somebody deleted the lane on purpose starts nothing, and the failure goes", async () => {
+    const server = serverSays({ state: "cancelled", computerDeleted: true, computerDeletedBy: "person" }, "done");
+    const { service } = handedOffLaunch(unreachable, { creator: server.creator, saved });
+    expect(await service.retry({ launchId: LAUNCH_ID })).toMatchObject({ phase: "completed", error: null });
+    expect(server.starts).toEqual([]);
+  });
+
+  it.each([
+    ["its agent had started: the failure goes", { state: "cancelled", ...GONE }, "done", "completed"],
+    ["the server has no such launch any more: the card goes", "unknown", "pending", "removed"],
+  ] as const)("asks the server once when the app starts: %s", async (_label, says, agent, outcome) => {
+    const outcomes: string[] = [];
+    handedOffLaunch(unreachable, {
+      creator: serverSays(says as Partial<CloudLaunchRecord> | "unknown", agent).creator, saved, resumes: true,
+      emit: (event) => outcomes.push(event.type === "launch-removed" ? "removed" : event.launch.phase),
+    });
+    await vi.waitFor(() => expect(outcomes).toEqual([outcome]));
   });
 });
 
@@ -118,11 +332,11 @@ describe("a handed-off cloud lane launch whose setup moves its computer up", () 
     const computerRow = (launch: ChatLaunchSnapshot | undefined) => launch?.stages.find((stage) => stage.id === "computer")?.detail;
     let shown: (detail: string) => void = () => undefined;
     const published = new Promise<string>((resolve) => { shown = resolve; });
-    const { service } = handedOffLaunch(async () => [{ id: INSTANCE_ID, status: "running" }], async () => ({
+    const { service } = handedOffLaunch(async () => ({
       ...HANDED_OFF_RECORD.snapshot,
       sequence: HANDED_OFF_RECORD.snapshot.sequence + 1,
       stages: HANDED_OFF_RECORD.snapshot.stages.map((stage) => (stage.id === "environment" ? { ...stage, detail: note, autoSize: { why: "setup_memory", to: "c-4x16" } } : stage)),
-    }), notFound, {
+    }), {
       creator: { directoryBaseUrl: () => "https://account.test", getAccountToken: async () => "token", fetch: async () => new Response(JSON.stringify(server), { status: 200 }) },
       emit: (event) => {
         const detail = computerRow((event as { launch?: ChatLaunchSnapshot }).launch);
@@ -1214,6 +1428,64 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
     user = "somebody else";
     expect(found.owns(PHONE)).toBe(false);
     expect(events.at(-1)).toEqual({ type: "launch-removed", launchId: PHONE });
+    found.dispose();
+  });
+
+  it("a deleted lane of a started agent leaves no failure, and a failure without a computer gets a new one on Retry", async () => {
+    // An older server called both failed; the answer it gives now is what counts.
+    let server = launchOnServer(PHONE, { state: "failed", error: "The computer was deleted." });
+    const starts: unknown[] = [];
+    const events: ChatLaunchEvent[] = [];
+    const last = () => events.flatMap((event) => (event.type === "launch-updated" ? [event.launch] : [])).at(-1);
+    const callChatAction = vi.fn(async () => null);
+    const found = createFoundCloudLaunches({
+      creator: {
+        directoryBaseUrl: () => "https://account.example",
+        getAccountToken: async () => "token",
+        getAccountUserId: () => "me",
+        client: async () => ({ listInstances: async () => [], getAccount: async () => null }),
+        fetch: async (url: string, init?: RequestInit) => {
+          const { pathname } = new URL(url);
+          if (init?.method === "POST") {
+            starts.push(JSON.parse(String(init.body)));
+            server = launchOnServer(PHONE, { state: "making", instanceId: null, updatedAt: 3, stages: [] });
+          }
+          const body = pathname.endsWith("/messages") ? { messages: [] } : pathname.includes(PHONE) || init?.method === "POST" ? server : { launches: server.state === "failed" ? [server] : [] };
+          return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      } as never,
+      logger: { info: () => undefined, warn: () => undefined },
+      emit: (event) => events.push(event),
+      isOwn: () => false,
+      connectMachine: vi.fn(async () => ({ ok: false, reason: "gone" })) as never,
+      dropFiles: () => undefined,
+      sameRepository: (a, b) => a === b,
+      forgetMachineConnections: () => undefined,
+      listProjects: async () => [],
+      resolveBinding: async () => BINDING as never,
+      callChatAction,
+      subscribeChatLaunchEvents: async () => () => undefined,
+      uploadAttachment: vi.fn(),
+    });
+    found.list(ORIGIN);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(last()).toMatchObject({ phase: "failed" });
+
+    // Nobody deleted that computer, and no agent had started: Retry asks the server for a new one.
+    server = launchOnServer(PHONE, { state: "failed", computerDeleted: true, updatedAt: 2 });
+    found.lookAgain();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await found.retry({ launchId: PHONE });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(starts).toMatchObject([{ retry: true, lane: { id: PHONE } }]);
+    expect(last()).toMatchObject({ phase: "running" });
+
+    // Its agent started, then its lane was deleted, with the setup still in the background.
+    server = launchOnServer(PHONE, { state: "cancelled", computerDeleted: true, sessionId: PHONE, instanceId: "box-2", updatedAt: 4, stages: [{ id: "agent", status: "done" }] });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(last()).toMatchObject({ phase: "completed", error: null, cloud: { computerGone: true } });
+    expect(last()?.stages.map((stage) => stage.status)).not.toContain("failed");
+    expect(callChatAction).not.toHaveBeenCalled();
     found.dispose();
   });
 });

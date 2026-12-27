@@ -166,6 +166,58 @@ describe("cloud launches in a browser tab", () => {
     launches.dispose();
   });
 
+  it("keeps a launch whose computer can't be found, and one that misses a read of its computer, until the server ends it", async () => {
+    let server = serverRecord({});
+    let brain: ChatLaunchSnapshot | null = null;
+    const startLaunch = vi.fn(async () => server);
+    const launches = host({ startLaunch, launchStatus: vi.fn(async () => server), activeLaunches: async () => ({ launches: [] }), launchMessages: vi.fn(async () => ({ messages: [] })) } as unknown as Partial<CloudApiClient>, () => brain);
+    const started = await launches.chatLaunch.start(START, TAB);
+    const card = () => launches.held(TAB)[0];
+
+    // Twenty minutes with no launch to find there: no failure.
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(card()).toMatchObject({ phase: "running", error: null, cloud: { handedOff: false, checking: true } });
+
+    // Its project answers, and has no launch: the chat that the server names opens, and the setup is still followed.
+    server = serverRecord({ sessionId: LAUNCH_ID, updatedAt: 2, stages: [{ id: "environment", status: "running" }, { id: "agent", status: "done" }] as never });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(card()).toMatchObject({ phase: "running", sessionCreated: true, agentStarted: true });
+
+    // It answers: it is followed. Then it is silent, with its agent started and its setup still at work.
+    brain = { ...started, cloud: undefined, sequence: 7, phase: "running", laneCreated: true, sessionCreated: true } as unknown as ChatLaunchSnapshot;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(card()).toMatchObject({ phase: "running", cloud: { handedOff: true, checking: false } });
+    brain = null;
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(card()).toMatchObject({ phase: "running", cloud: { checking: true } });
+
+    server = { ...server, state: "done", updatedAt: 3 } as CloudLaunchRecord;
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(card()).toMatchObject({ phase: "completed" });
+    expect(startLaunch).toHaveBeenCalledTimes(1);
+    launches.dispose();
+  });
+
+  it.each([
+    ["finished", { state: "done", stages: [{ id: "agent", status: "done" }] }, "completed"],
+    ["failed the same way", { state: "failed", error: "Lost.", stages: [{ id: "agent", status: "pending" }] }, "failed"],
+  ])("takes the computer of another device's Retry that %s already, and nothing of the one before", async (_label, second, phase) => {
+    let server = serverRecord({ state: "failed", error: "Lost.", computerDeleted: true, computerDeletedBy: "other", stages: [{ id: "agent", status: "pending" }] as never });
+    const launches = host({ startLaunch: vi.fn(async () => server), launchStatus: vi.fn(async () => server), activeLaunches: async () => ({ launches: [server] }) } as unknown as Partial<CloudApiClient>, () => null);
+    await launches.chatLaunch.start(START, TAB);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(launches.held(TAB)[0]).toMatchObject({ phase: "failed", cloud: { instanceId: "box-1", computerGone: true } });
+
+    server = serverRecord({ ...second, instanceId: "box-2", updatedAt: 2 } as Partial<CloudLaunchRecord>);
+    await launches.chatLaunch.list(TAB);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const { cloud, ...card } = launches.held(TAB)[0]!;
+    expect(card.phase).toBe(phase);
+    expect(cloud).toMatchObject({ instanceId: "box-2", binding: null });
+    expect(cloud!.computerGone ?? false).toBe(false);
+    launches.dispose();
+  });
+
   it("drops an account's launches at sign-out, and an answer for it that comes later", async () => {
     let answer!: (list: { launches: unknown[] }) => void;
     const launchStatus = vi.fn(async () => serverRecord({}));

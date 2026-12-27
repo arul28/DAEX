@@ -6,6 +6,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { CLOUD_LAUNCH_UNKNOWN_SENTENCE } from "../../../../desktop/src/shared/cloudLaunchCard";
 import { isPermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
 import { foreignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
 import type {
@@ -13,6 +14,8 @@ import type {
   CloudLaunchParentLink,
   CloudLaunchParentOrphaned,
 } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
+import type { ChatLaunchSnapshot } from "../../../../desktop/src/shared/types";
+import type { CloudLaunchRecord } from "../../../../account-directory/src/cloud/contract";
 import { errorMessage } from "../account/machineBridge";
 import type { CrossScopeChats } from "./crossScopeChats";
 
@@ -29,22 +32,31 @@ export type CloudLaunchParentsHandle = Omit<CloudLaneLaunchParents, "link"> & {
    * afterwards is cancelled instead of committed as a phantom child.
    */
   discardPendingForParents(parentSessionIds: readonly string[]): string[];
+  /** Asks DAEX Cloud about each child at work there: one whose computer is gone never reports, and its parent would wait for good. */
+  checkLostComputers(): Promise<void>;
 };
+
+/** A launch is no longer followed once its agent runs, so its computer's end is asked for this often. Nothing runs without such a child. */
+const LOST_COMPUTER_CHECK_MS = 5 * 60_000;
 
 export function createCloudLaunchParents(deps: {
   chats: Pick<CrossScopeChats, "locateChat" | "recordRemoteChild" | "noteRemoteChildWorking" | "remoteChild" | "bindRemoteChild" | "reportForRemoteChild" | "parentReboundSince">
-    & Partial<Pick<CrossScopeChats, "markRemoteChildStarted" | "findChat" | "locateChatBootingIfFound">>;
+    & Partial<Pick<CrossScopeChats, "markRemoteChildStarted" | "findChat" | "locateChatBootingIfFound" | "workingCloudChildren">>;
   /** This machine on the account; null before it has an identity. */
   thisMachine(): Promise<{ deviceId: string; machineKey: string; name: string } | null>;
   /** Optional synchronous check for parents deleted mid-preflight. */
   isParentDeleted?: ((parentSessionId: string) => boolean) | null;
   /** Cancels an orphaned subagent launch whose parent was deleted mid-preflight. */
   cancelCloudLaunch?: ((input: { launchId: string; parentChatSessionId: string }) => Promise<unknown>) | null;
+  /** A launch as DAEX Cloud has it now; null when it can't say. */
+  launchStatus?: ((launchId: string) => Promise<CloudLaunchRecord | null>) | null;
   logger?: { warn(event: string, meta?: Record<string, unknown>): void } | null;
 }): CloudLaunchParentsHandle {
   const { chats } = deps;
   /** Ends already reported, by launch and attempt: a finished launch is published more than once. */
   const reported = new Set<string>();
+  /** Ends whose report could not be saved, by child: told again with the next check, unless the launch changes first. */
+  const unsavedEnds = new Map<string, { launch: ChatLaunchSnapshot; stoppedByParent: boolean }>();
   /**
    * Pending links created before `service.start()` validates gitPreflight/model.
    * Committed to `remote-children.json` only once `launchChanged` (synchronous
@@ -158,7 +170,47 @@ export function createCloudLaunchParents(deps: {
     return "committed";
   };
 
-  return {
+  /**
+   * The child can't report any more. Once, and only while it still owes a report: the parent is told what it can do.
+   * `by`: null when nobody can say who deleted the computer.
+   */
+  const reportGone = (childId: string, title: string, childTurnId: string, by: "person" | "other" | null, quietly: boolean): boolean => {
+    const child = chats.remoteChild(childId);
+    if (!child?.working) return false;
+    const spawnKind = child.peer ? "peer" as const : "subagent" as const;
+    const status = "stopped" as const;
+    const summary = by === "person" ? "Its lane was deleted." : "Its computer is gone.";
+    return chats.reportForRemoteChild({
+      childSessionId: childId,
+      childTitle: title,
+      childProvider: "unknown",
+      spawnKind,
+      resultStatus: status,
+      summary,
+      wakeText: by === "person" ? `The lane of "${title}" was deleted.` : `The computer of "${title}" is gone. Check what it finished.`,
+      spawnCompletion: { childSessionId: childId, childTitle: title, spawnKind, status, childTurnId, summary },
+      ...(quietly ? { routeQuietly: true } : {}),
+    });
+  };
+
+  const checkLostComputers = async (): Promise<void> => {
+    for (const { launch, stoppedByParent } of [...unsavedEnds.values()]) handle.launchChanged(launch, stoppedByParent);
+    if (!deps.launchStatus) return;
+    for (const { childSessionId, machineName } of chats.workingCloudChildren?.() ?? []) {
+      try {
+        const launch = await deps.launchStatus(childSessionId);
+        if (!launch?.computerDeletedBy) continue;
+        reportGone(childSessionId, launch.laneName?.trim() || machineName, `launch-gone:${launch.updatedAt}`, launch.computerDeletedBy, false);
+      } catch (error) {
+        deps.logger?.warn("cloud_launch_parents.lost_check_failed", { launchId: childSessionId, error: errorMessage(error) });
+      }
+    }
+  };
+  setInterval(() => void checkLostComputers(), LOST_COMPUTER_CHECK_MS).unref();
+
+  const handle: CloudLaunchParentsHandle = {
+    checkLostComputers,
+
     async link({ launchId, parentChatSessionId, permissionLevel, args, requestedAt: askedAt }) {
       const requestedAt = typeof askedAt === "number" && Number.isFinite(askedAt) ? askedAt : Date.now();
       const create = args.chat?.create;
@@ -327,6 +379,8 @@ export function createCloudLaunchParents(deps: {
       const child = chats.remoteChild(key) ?? chats.remoteChild(launch.launchId);
       if (!child?.cloud) return;
       const childId = child.childSessionId;
+      // Only the launch as it is now is told.
+      unsavedEnds.delete(childId);
       const machineKey = launch.cloud?.machineKey;
       const started = launch.agentStarted || launch.phase === "completed" || launch.phase === "cancelled";
       if (machineKey) chats.bindRemoteChild(childId, { machineKey, machineName: launch.laneName, started });
@@ -338,29 +392,44 @@ export function createCloudLaunchParents(deps: {
         return;
       }
       const failed = launch.phase === "failed";
-      // Once its agent ran, the chat there reports for itself.
-      if ((!failed && launch.phase !== "cancelled") || (launch.agentStarted && !launch.cloud?.computerGone)) return;
       const childTurnId = `launch:${launch.startedAt}`;
       const reportKey = `${childId}\0${childTurnId}`;
       if (reported.has(reportKey)) return;
+      const noteTold = (saved: boolean): void => {
+        if (saved) reported.add(reportKey);
+        else if (chats.remoteChild(childId)?.working) unsavedEnds.set(childId, { launch, stoppedByParent });
+      };
       const title = launch.title || launch.laneName;
+      const { computerGone, retryRefused, computerDeletedBy } = launch.cloud ?? {};
+      // Its computer is gone and its agent may have worked, or a person deleted the lane: not a start that failed.
+      // The same for a launch that the server no longer has.
+      if (computerGone ? retryRefused || !failed : retryRefused && launch.error === CLOUD_LAUNCH_UNKNOWN_SENTENCE) {
+        noteTold(reportGone(childId, title, childTurnId, computerDeletedBy ?? null, stoppedByParent));
+        return;
+      }
+      // Once its agent ran, the chat there reports for itself.
+      if (launch.agentStarted || launch.phase === "completed" || (!failed && launch.phase !== "cancelled")) return;
+      // An app that starts again publishes an old failure again: its parent heard it.
+      if (!child.working) return;
       const spawnKind = child.peer ? "peer" as const : "subagent" as const;
       const status = failed ? "failed" as const : "stopped" as const;
       const why = launch.error?.trim() || (failed ? "The launch failed." : "The launch was cancelled.");
-      const summary = `It never started on ${BRAND.CLOUD_NAME}: ${why}`;
-      const saved = chats.reportForRemoteChild({
+      // Its agent began on a computer that is still there: it may have the prompt, so the parent looks first.
+      const began = failed && retryRefused === true;
+      const summary = `It ${began ? "stopped" : "never started"} on ${BRAND.CLOUD_NAME}: ${why}`;
+      noteTold(chats.reportForRemoteChild({
         childSessionId: childId,
         childTitle: title,
         childProvider: "unknown",
         spawnKind,
         resultStatus: status,
         summary,
-        wakeText: `The chat "${title}" you started did not start on ${BRAND.CLOUD_NAME}. ${why}\n(See its steps with: daex chat launch-status ${childId} --machine cloud)`,
+        wakeText: `The chat "${title}" you started ${began ? "stopped" : "did not start"} on ${BRAND.CLOUD_NAME}. ${why}${began ? " Check the chat before you send its prompt again." : ""}\n(See its steps with: daex chat launch-status ${childId} --machine cloud)`,
         spawnCompletion: { childSessionId: childId, childTitle: title, spawnKind, status, childTurnId, summary },
-        // The parent cancelled it itself: its card closes, and nothing wakes it.
+        // The parent cancelled it itself: its card closes, and nothing wakes the parent.
         ...(stoppedByParent ? { routeQuietly: true } : {}),
-      });
-      if (saved) reported.add(reportKey);
+      }));
     },
   };
+  return handle;
 }

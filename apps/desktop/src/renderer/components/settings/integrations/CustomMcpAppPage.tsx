@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle, Key, PencilSimple, Plugs, Trash, Warning } from "@phosphor-icons/react";
+import { CheckCircle, Key, PencilSimple, Plugs, Warning } from "@phosphor-icons/react";
 import {
   MCP_TRANSPORT_LABEL,
   mcpRegistryState,
@@ -25,9 +25,9 @@ import { isWebClientMode } from "../../../lib/webClientMode";
 import { isImeComposing } from "../../../lib/imeComposition";
 import { showToast } from "../../app/toast/toastStore";
 import { Button } from "../../ui/Button";
-import { confirmDialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
-import { ModernRow, ModernRows, ModernSection } from "../primitives";
+import { ModernRow, ModernRows, ModernSection, SettingsSubPageHeader } from "../primitives";
+import { IntegrationDangerZone } from "./IntegrationChrome";
 import { McpAccessEditor } from "../mcp/McpConnectionAccess";
 import { McpAccountSetup } from "../mcp/McpAccountSetup";
 import { McpSecretWarnings } from "../mcp/McpSecretWarnings";
@@ -214,6 +214,7 @@ export function CustomMcpAppPage({
   if (!server) {
     return (
       <div className="ade-ig-page ade-app-page">
+        <SettingsSubPageHeader title={serverName} backLabel="Back to Integrations" />
         <div className="ade-mcp-empty">
           {registry.phase === "loading"
             ? "Loading…"
@@ -256,15 +257,8 @@ export function CustomMcpAppPage({
     void savePatch({ label: trimmed === server.name ? undefined : trimmed });
   };
 
-  const handleRemove = async () => {
+  const removeServer = async () => {
     const displayName = server.label || server.name;
-    const confirmed = await confirmDialog({
-      title: `Remove ${displayName}?`,
-      message: `Removes ${displayName} and its saved credentials from your ${BRAND.NAME} account on every computer. Running chats keep it.`,
-      confirmLabel: "Remove",
-      destructive: true,
-    });
-    if (!confirmed) return;
     setBusy(true);
     try {
       const err = await registry.removeServer(server.name);
@@ -309,48 +303,30 @@ export function CustomMcpAppPage({
 
   return (
     <div className="ade-ig-page ade-app-page" data-testid={`custom-mcp-page-${server.name}`}>
-      <header className="ade-app-hero">
-        <span className="ade-ca-mark" data-plain="true" style={{ width: 56, height: 56 }} aria-hidden>
-          <Plugs size={28} weight="duotone" />
-        </span>
-        <div className="ade-app-hero-text">
-          <div className="ade-mcp-hero-heading">
-            <h2>{server.label || server.name}</h2>
-            <span className="kit-tag">{MCP_TRANSPORT_LABEL[server.transport]}</span>
-          </div>
-          <p className="ade-mcp-hero-target" title={target}>{target}</p>
-        </div>
-        <div className="ade-app-hero-actions">
-          {!isWeb && (remote || server.envNames.length > 0) ? (
-            <Button size="md" variant="outline" casing="sentence" disabled={editingAccess || busy || !ready || signingIn}
-              onClick={() => setAdding(true)}>Add another account</Button>
-          ) : null}
-          {!isWeb ? (
-            <Button
-              size="md"
-              variant="outline"
-              casing="sentence"
-              disabled={editingAccess || busy || !ready || signingIn}
-              onClick={() => setEditingDialog(server)}
-            >
-              <PencilSimple size={13} weight="bold" />
-              Edit
-            </Button>
-          ) : null}
-          {!isWeb ? (
-            <Button
-              size="md"
-              variant="danger"
-              casing="sentence"
-              disabled={editingAccess || busy || signingIn || !ready}
-              onClick={() => void handleRemove()}
-            >
-              <Trash size={13} />
-              Remove
-            </Button>
-          ) : null}
-        </div>
-      </header>
+      <SettingsSubPageHeader
+        icon={(
+          <span className="ade-ca-mark" data-plain="true" style={{ width: 28, height: 28 }} aria-hidden>
+            <Plugs size={15} weight="duotone" />
+          </span>
+        )}
+        iconKey={server.name}
+        title={server.label || server.name}
+        badge={MCP_TRANSPORT_LABEL[server.transport]}
+        subtitle={target}
+        backLabel="Back to Integrations"
+        actions={!isWeb ? (
+          <Button
+            size="md"
+            variant="outline"
+            casing="sentence"
+            disabled={editingAccess || busy || !ready || signingIn}
+            onClick={() => setEditingDialog(server)}
+          >
+            <PencilSimple size={13} weight="bold" />
+            Edit
+          </Button>
+        ) : null}
+      />
 
       {isWeb ? (
         <Banner
@@ -432,6 +408,17 @@ export function CustomMcpAppPage({
                   onClick={() => void registry.recheck(server.name)}
                 >
                   {status.kind === "failed" ? "Retry" : "Check again"}
+                </Button>
+              ) : null}
+              {!isWeb && (remote || server.envNames.length > 0) ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  casing="sentence"
+                  disabled={editingAccess || busy || !ready || signingIn}
+                  onClick={() => setAdding(true)}
+                >
+                  Add another account
                 </Button>
               ) : null}
             </>
@@ -547,6 +534,22 @@ export function CustomMcpAppPage({
         </ModernRows>
         <McpSecretWarnings server={server} />
       </ModernSection>
+
+      {!isWeb ? (
+        <IntegrationDangerZone
+          title={`Remove ${server.label || server.name}`}
+          detail={`Removes ${server.label || server.name} and its saved credentials from your ${BRAND.NAME} account on every computer. Running chats keep it.`}
+          actionLabel="Remove"
+          busy={busy}
+          disabled={editingAccess || signingIn || !ready}
+          confirm={{
+            title: `Remove ${server.label || server.name}?`,
+            message: `Removes ${server.label || server.name} and its saved credentials from your ${BRAND.NAME} account on every computer. Running chats keep it.`,
+            confirmLabel: "Remove",
+          }}
+          onConfirm={removeServer}
+        />
+      ) : null}
 
       <div className="ade-app-footer-row">
         <p className="ade-app-trust-line">
