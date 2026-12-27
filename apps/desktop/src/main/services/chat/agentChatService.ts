@@ -98115,6 +98115,11 @@ export function createAgentChatService(args: {
     );
   };
 
+  const assertChatSummaryActive = (): void => {
+    // An empty result would tell identity and deletion callers that no chats exist.
+    if (serviceDisposed) throw new Error("Chat listing was interrupted by shutdown.");
+  };
+
   const summarizeSessionRow = async (
     row: ReturnType<ReturnType<typeof createSessionService>["list"]>[number],
     scope: SummaryCallScope = createSummaryCallScope(),
@@ -98179,11 +98184,13 @@ export function createAgentChatService(args: {
     let verifiedNoTranscriptCard = false;
     if (liveHasPendingInput) {
       pendingInputItemId = await latestPendingInputItemIdForSession(row.id, liveManaged);
+      assertChatSummaryActive();
     } else if (loadedOrPersistedAwaiting) {
       const inspection = await inspectTranscriptPendingInputsReadOnly(row.id, {
         answeredItemIds: liveManaged?.answeredPlanApprovalItemIds
           ?? new Set<string>(persisted?.answeredPlanApprovalItemIds ?? []),
       });
+      assertChatSummaryActive();
       pendingInputItemId = inspection.blockingItemIds.length
         ? inspection.blockingItemIds[inspection.blockingItemIds.length - 1]!
         : null;
@@ -98832,6 +98839,7 @@ export function createAgentChatService(args: {
     },
   ): Promise<AgentChatSessionSummary[]> => {
     await scheduledWorkReady;
+    assertChatSummaryActive();
     const rows = sessionService.list({
       ...(laneId ? { laneId } : {}),
       limit: options?.uncapped || options?.openOnly ? null : 500,
@@ -98867,7 +98875,35 @@ export function createAgentChatService(args: {
 
     // One scope for the whole call: the config, the accounts and each owner are read once, not per row.
     const scope = createSummaryCallScope({ batchClaudePointers: summarizedRows.length > 1 });
-    return (await Promise.all(summarizedRows.map((row) => summarizeSessionRow(row, scope))))
+    // Each summary reads its metadata synchronously before its first await.
+    // Schedule the next slice alongside any pending transcript reads so one
+    // slow read doesn't hold up later rows. Observe all failures immediately.
+    const summaries: AgentChatSessionSummary[] = [];
+    let stopped = false;
+    const summarizeBatch = async (start: number): Promise<void> => {
+      if (stopped) return;
+      assertChatSummaryActive();
+      const deadline = performance.now() + 8;
+      const batch: Promise<void>[] = [];
+      let index = start;
+      do {
+        const slot = index++;
+        batch.push(summarizeSessionRow(summarizedRows[slot]!, scope).then((summary) => {
+          summaries[slot] = summary;
+        }));
+      } while (index < summarizedRows.length && performance.now() < deadline);
+      if (index < summarizedRows.length) {
+        batch.push(new Promise<void>((resolve) => setImmediate(resolve)).then(() => summarizeBatch(index)));
+      }
+      await Promise.all(batch);
+    };
+    try {
+      if (summarizedRows.length) await summarizeBatch(0);
+    } finally {
+      stopped = true;
+    }
+    assertChatSummaryActive();
+    return summaries
       .filter((summary) => includeIdentity || !summary.identityKey)
       .filter((summary) => includeSideChats || !summary.sideChatParentSessionId)
       .filter((summary) => includeAutomation || (summary.surface ?? "work") !== "automation")
