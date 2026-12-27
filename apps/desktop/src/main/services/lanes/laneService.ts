@@ -6238,6 +6238,7 @@ export function createLaneService({
     if (branchMove) await Promise.race([branchMove, new Promise((resolve) => { setTimeout(resolve, 10_000).unref?.(); })]);
     const row = getLaneRow(laneId);
     if (!row) throw new Error(`Lane not found: ${laneId}`);
+    if (args.onlyIfArchived === true && row.status !== "archived") throw new LaneKeptError("Kept: it was restored.");
     const refuseIfKept = laneDeleteGuard(db, { laneId, wasArchived: row.status === "archived", automatic: runtimeOpts?.automatic });
     if (laneReclaimInFlight.has(laneId)) {
       throw new Error("Archive & Reclaim is already running for this lane.");
@@ -10255,7 +10256,7 @@ export function createLaneService({
       const [work, unpushed, remoteCheck] = await Promise.all([
         worktreeUsable ? readWorktreeWork(row.worktree_path, 6_000) : { dirty: false, files: 0 },
         riskBranchName
-          ? (async (): Promise<CommitsNotOnGithub> => {
+          ? (async (): Promise<CommitsNotOnGithub & { folderOnly?: number }> => {
               // A branch that is gone holds nothing. One that can't be read is not "saved".
               const refs = await hasLocalBranch(cwd, riskBranchName) ? [`refs/heads/${riskBranchName}`] : [];
               // A folder on no branch (a stopped rebase): only the folder holds its commits.
@@ -10265,8 +10266,13 @@ export function createLaneService({
                 cwd, ref, timeoutMs: 8_000, pullRequests,
                 baseBranch: row.base_ref ? branchNameForDelete(row.base_ref, "origin") : null,
               })));
-              return { count: Math.max(0, ...answers.map(({ count }) => count)), unchecked: answers.some(({ unchecked }) => unchecked) };
-            })().catch((error: unknown): CommitsNotOnGithub => {
+              const all = { count: Math.max(0, ...answers.map(({ count }) => count)), unchecked: answers.some(({ unchecked }) => unchecked) };
+              const folder = refs.at(-1) === "HEAD" ? answers.at(-1)! : null;
+              if (!folder || (folder.count === 0 && !folder.unchecked)) return all;
+              const besides = await runGit(["rev-list", "--count", "HEAD", ...(refs.length > 1 ? ["--not", refs[0]!] : ["--not", "--remotes"])], { cwd, timeoutMs: 8_000 });
+              // One that can't be counted is not on the branch for all DAEX knows.
+              return { ...all, folderOnly: besides.exitCode === 0 ? Number.parseInt(besides.stdout.trim(), 10) || 0 : Math.max(1, folder.count) };
+            })().catch((error: unknown): CommitsNotOnGithub & { folderOnly?: number } => {
               logger.warn("lane.delete_risk_commits_unread", { laneId, error: error instanceof Error ? error.message : String(error) });
               return { count: 0, unchecked: true };
             })
@@ -10293,6 +10299,7 @@ export function createLaneService({
         hasUnpushedCommits,
         unpushedCommitCount,
         ...(unpushed?.unchecked ? { unpushedUnchecked: true } : {}),
+        ...(unpushed?.folderOnly ? { folderOnlyCommitCount: unpushed.folderOnly } : {}),
         remoteBranchExists,
         activeChatCount,
         activePtyCount,

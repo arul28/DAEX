@@ -7,7 +7,7 @@ import type { DeletedLaneSnapshot, DeleteLaneResult, LaneDeleteProgress, OpenPro
 import { createPendingLaneDeleteProgress } from "../../../lib/laneDeleteProgress";
 import { sameBindingKey } from "../../../lib/pathUtils";
 import { plainErrorText } from "../../../lib/plainError";
-import type { AppStoreApi } from "../../../state/appStore";
+import { rootAppStoreApi, workViewStoreForProject, type AppStoreApi } from "../../../state/appStore";
 import {
   confirmForeignLaneDeleted,
   requestCrossMachineLanesForMachine,
@@ -111,6 +111,7 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
       deleteBranch: choices.localBranch,
       ...(choices.githubBranch ? { deleteRemoteBranch: true, remoteName: "origin" } : {}),
       ...(choices.keepChats ? { keepChats: true } : {}),
+      ...(target.place.kind === "local" && target.place.archived ? { onlyIfArchived: true } : {}),
     }, chatPin));
     row.leaveWhenGone();
     const stays = whatStayed(result, branchName(target.branchRef));
@@ -269,6 +270,12 @@ function laneDeleteToastId(picks: readonly LaneDeletePick[]): string {
   // A move's own notices about the computer use this id too.
   if (picks.length === 1 && place?.kind === "cloud") return `cloud-lane-delete:${place.instanceId}`;
   return `lane-delete:${picks[0]?.target.key ?? "lead"}`;
+}
+
+/** The page of the project in front, for a delete that no page of its own started. */
+export function laneDeleteStoreInFront(): AppStoreApi {
+  const root = rootAppStoreApi.getState();
+  return workViewStoreForProject(root.projectBinding?.key ?? root.project?.rootPath);
 }
 
 /**

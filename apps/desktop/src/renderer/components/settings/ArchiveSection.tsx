@@ -270,7 +270,7 @@ function archivedLaneTarget({ key, pin, machineName, item }: Row): LaneDeleteTar
     laneId: item.id,
     laneName: item.title,
     branchRef: item.branchRef ?? null,
-    place: { kind: "local", pin },
+    place: { kind: "local", pin, archived: true },
     machineName,
     usedBy: null,
   };

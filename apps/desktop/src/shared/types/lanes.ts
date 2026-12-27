@@ -675,6 +675,8 @@ export type DeleteLaneArgs = {
    * ignores it (`LaneDeleteRisk.canKeepChats`).
    */
   keepChats?: boolean;
+  /** Settings lists it as archived: a lane restored since then stays. An older DAEX ignores it. */
+  onlyIfArchived?: boolean;
   /**
    * Answer once the delete's checks passed (`accepted`), not when it is done;
    * the delete then finishes on its machine even if the caller is gone. A lane
@@ -962,6 +964,8 @@ export type LaneDeleteRisk = {
    * for a reader that doesn't know this field; the count can be 0.
    */
   unpushedUnchecked?: boolean;
+  /** Commits only the folder holds (it is on no branch): they go with it even when the branch stays. */
+  folderOnlyCommitCount?: number;
   remoteBranchExists: boolean;
   activeChatCount: number;
   activePtyCount: number;

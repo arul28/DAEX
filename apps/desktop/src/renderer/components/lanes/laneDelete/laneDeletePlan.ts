@@ -26,8 +26,8 @@ export type LaneDeleteChoices = Record<LaneDeleteChoice, boolean>;
 const DEFAULT_CHOICES: LaneDeleteChoices = { localBranch: true, githubBranch: false, keepChats: false };
 
 export type LaneDeletePlace =
-  /** A lane in a folder on a person's computer. */
-  | { kind: "local"; pin: OpenProjectBinding | null }
+  /** A lane in a folder on a person's computer. `archived`: it goes only while it still is. */
+  | { kind: "local"; pin: OpenProjectBinding | null; archived?: boolean }
   /** A lane on DAEX Cloud. `hasLane` false: a computer with no lane on it. `borrowed`: a chat borrowed it, so it has no lane and no chats of its own. `onlyChats`: the chats a move took with it. `pin`: the list its row is on. */
   | { kind: "cloud"; instanceId: string; hasLane: boolean; borrowed?: boolean; pin?: OpenProjectBinding | null; onlyChats?: readonly string[] }
   /** A DAEX Cloud lane whose computer is gone already. `remove` deletes what is left of it. `kept` false: only its chats are left. */
@@ -74,6 +74,8 @@ export type LaneDeleteWork = {
   /** Chats and terminals the delete stops. */
   running: number;
   readAt: number;
+  /** Commits only its folder holds: they are lost even when its branch stays. */
+  folderOnlyCommits?: number;
   /** The rest a sleeping computer's saved work is from: it goes only while it still rests from it. */
   restedAt?: number;
   /** Its computer sleeps and only a wake could check it. A delete never wakes one to look, so another check says the same. */
@@ -113,6 +115,7 @@ async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding |
     githubBranch: risk.remoteBranchExists,
     canKeepChats: risk.canKeepChats === true,
     running: risk.activeChatCount + risk.activePtyCount,
+    ...(risk.folderOnlyCommitCount ? { folderOnlyCommits: risk.folderOnlyCommitCount } : {}),
   };
 }
 
@@ -138,7 +141,10 @@ async function readCloudWork(instanceId: string, hasLane: boolean): Promise<Omit
 async function readRemainingWork(laneId: string, kept: boolean): Promise<Omit<LaneDeleteWork, "readAt">> {
   // Its saved work, when it has any, stays in Settings.
   if (!kept) return { ...UNKNOWN_WORK, unchecked: false };
-  const [backups, undo] = await Promise.all([window.ade.cloud?.laneBackups?.(null) ?? [], cloudLaneUndoKept()]);
+  const readBackups = window.ade.cloud?.laneBackups;
+  // Not read is not "nothing saved".
+  if (!readBackups) throw new Error(`Update ${BRAND.NAME} to see its saved work.`);
+  const [backups, undo] = await Promise.all([readBackups(null), cloudLaneUndoKept()]);
   return {
     ...UNKNOWN_WORK,
     unchecked: false,
@@ -174,7 +180,8 @@ export async function readLaneDeleteWork(target: LaneDeleteTarget): Promise<Lane
 /** The work that goes for good with these choices: commits on a branch that stays are not lost. */
 export function laneDeleteLoss(target: LaneDeleteTarget, work: LaneDeleteWork, choices: LaneDeleteChoices): readonly CloudLaneWorkLane[] {
   if (target.place.kind !== "local" || choices.localBranch) return work.lines;
-  return work.lines.flatMap((line) => (line.dirty ? [{ ...line, ahead: 0, reason: null }] : []));
+  const ahead = work.folderOnlyCommits ?? 0;
+  return work.lines.flatMap((line) => (line.dirty || ahead ? [{ ...line, ahead, reason: null }] : []));
 }
 
 /** A choice of one lane: whether it is on, and why the person can't change it. */
@@ -323,6 +330,14 @@ function useLaneDeleteWork(targets: readonly LaneDeleteTarget[], active: boolean
 type Ticks = Readonly<Record<string, boolean>>;
 type OwnChoices = Readonly<Record<string, Partial<LaneDeleteChoices>>>;
 
+/** Only what differs from the shared choices is a lane's own: the rest follows them, also when they change later. */
+function ownChoices(all: OwnChoices, shared: LaneDeleteChoices): OwnChoices {
+  return Object.fromEntries(Object.entries(all).flatMap(([key, choices]) => {
+    const differing = Object.entries(choices).filter(([choice, on]) => shared[choice as LaneDeleteChoice] !== on);
+    return differing.length ? [[key, Object.fromEntries(differing)]] : [];
+  }));
+}
+
 /** What a tick on "delete this work too" covers: more work found later needs a new one. */
 function lossKeys(rows: readonly LaneDeleteRow[]): string[] {
   return rows.flatMap((row) => (row.atRisk
@@ -374,7 +389,7 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
       ticked: target.fixed?.ticked ?? ticks[target.key] ?? target.usedBy === null,
       work: known,
       choices,
-      own: Object.entries(own[target.key] ?? {}).some(([choice, on]) => shared[choice as LaneDeleteChoice] !== on),
+      own: own[target.key] != null,
       loss,
       atRisk: known != null && (known.unchecked || loss.length > 0),
       openPrs: openPrsOf(target, prs),
@@ -398,8 +413,9 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     shared,
     setChoice: (choice, on, key) => {
       holdOrder();
-      if (key) setOwn((all) => ({ ...all, [key]: { ...all[key], [choice]: on } }));
-      else setShared((all) => ({ ...all, [choice]: on }));
+      const nextShared = key ? shared : { ...shared, [choice]: on };
+      setShared(nextShared);
+      setOwn((all) => ownChoices(key ? { ...all, [key]: { ...all[key], [choice]: on } } : all, nextShared));
     },
     resetLane: (key) => setOwn(({ [key]: _own, ...others }) => others),
     setTicked: (key, on) => {

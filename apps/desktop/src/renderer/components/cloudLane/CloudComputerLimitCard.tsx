@@ -23,10 +23,9 @@ import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useClou
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { checkoutCloudPlanUp } from "../settings/cloudDashboard/cloudPlanMoveUp";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
-import { rootAppStoreApi } from "../../state/appStore";
 import { LaneDeleteForm, laneDeleteLabel } from "../lanes/laneDelete/LaneDeleteForm";
 import { useLaneDelete } from "../lanes/laneDelete/laneDeletePlan";
-import { runLaneDeletes } from "../lanes/laneDelete/laneDeleteRun";
+import { laneDeleteStoreInFront, runLaneDeletes } from "../lanes/laneDelete/laneDeleteRun";
 import { cloudLaneDeleteTarget } from "../lanes/laneDelete/laneDeleteTargets";
 import { BORROWED_COMPUTER_GOES } from "./borrowedLead";
 import { borrowedComputerName } from "../../../shared/cloudRunnerDeleteWords";
@@ -227,7 +226,7 @@ function CloudComputerLimitCard({ given, laneId, onClose }: { given: CloudComput
         title: deletePlan.blocked ?? undefined,
         onClick: () => {
           const picks = deletePlan.picks();
-          run(() => runLaneDeletes(rootAppStoreApi, picks));
+          run(() => runLaneDeletes(laneDeleteStoreInFront(), picks));
         },
       };
     }

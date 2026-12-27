@@ -127,6 +127,8 @@ export function useLeadLaneUsers(
   const keys = mayGo.map((row) => `${row.key}:${row.threads.map((thread) => thread.id).join(",")}`).join("|");
   useEffect(() => {
     let cancelled = false;
+    // An answer from before the chats changed is no answer: the lane shows as checking until it is read again.
+    setUsers({});
     const settle = (key: string, user: string | null, chatsRead: boolean) => {
       if (!cancelled) setUsers((all) => ({ ...all, [key]: { user, chatsRead } }));
     };

@@ -3478,10 +3478,11 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const { service } = await setupWithLane({ teardown: fake, events });
     vi.mocked(runGit).mockImplementation(async (args: string[]) => {
       if (args[0] === "for-each-ref" && args.at(-1) === "refs/heads/feature/child") return { exitCode: 0, stdout: "refs/heads/feature/child\n", stderr: "" } as any;
-      if (args[0] === "rev-parse" && args.at(-1) === "refs/heads/feature/child^{commit}") return { exitCode: 0, stdout: "a".repeat(40), stderr: "" } as any;
+      if (args[0] === "rev-parse" && ["refs/heads/feature/child^{commit}", "HEAD^{commit}"].includes(args.at(-1)!)) return { exitCode: 0, stdout: "a".repeat(40), stderr: "" } as any;
       const laneBranchGitStub = defaultLaneBranchGitStub(args);
       if (laneBranchGitStub) return laneBranchGitStub;
-      if (args[0] === "rev-list") return { exitCode: 0, stdout: "3", stderr: "" } as any;
+      if (args[0] === "symbolic-ref") return { exitCode: 1, stdout: "", stderr: "" } as any;
+      if (args[0] === "rev-list") return { exitCode: 0, stdout: args.includes("HEAD") && args.at(-1) === "refs/heads/feature/child" ? "2" : "3", stderr: "" } as any;
       if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc123\trefs/heads/feature/child", stderr: "" } as any;
       return { exitCode: 0, stdout: "", stderr: "" } as any;
     });
@@ -3492,6 +3493,8 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     expect(risk.activeWatcherCount).toBe(1);
     expect(risk.hasUnpushedCommits).toBe(true);
     expect(risk.unpushedCommitCount).toBe(3);
+    // The folder is on no branch: these go with it even when the branch stays.
+    expect(risk.folderOnlyCommitCount).toBe(2);
     expect(risk.remoteBranchExists).toBe(true);
   });
 });

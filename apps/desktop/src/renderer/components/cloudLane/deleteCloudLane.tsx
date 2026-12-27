@@ -1,12 +1,11 @@
 import { useMemo } from "react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
-import { rootAppStoreApi } from "../../state/appStore";
 import { adeCloudRunnersNow, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { ipcErrorMessage } from "../../lib/format";
 import { dismissToast, showToast } from "../app/toast/toastStore";
 import { openLaneDelete } from "../lanes/laneDelete/LaneDeleteDialog";
 import { readLaneDeleteWork } from "../lanes/laneDelete/laneDeletePlan";
-import { runLaneDeletes } from "../lanes/laneDelete/laneDeleteRun";
+import { laneDeleteStoreInFront, runLaneDeletes } from "../lanes/laneDelete/laneDeleteRun";
 import { cloudLaneDeleteTarget } from "../lanes/laneDelete/laneDeleteTargets";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
@@ -76,7 +75,7 @@ export async function deleteCloudLaneWithCheck(input: {
       destructive: true,
     })) return false;
     const work = await readLaneDeleteWork(target);
-    return finish((await runLaneDeletes(rootAppStoreApi, [{ target, choices, work, takeWork: false, repositoryPin: null }])).done);
+    return finish((await runLaneDeletes(laneDeleteStoreInFront(), [{ target, choices, work, takeWork: false, repositoryPin: null }])).done);
   }
 
   if (!input.askFirst) {
@@ -93,7 +92,7 @@ export async function deleteCloudLaneWithCheck(input: {
     });
     const work = await readLaneDeleteWork(target);
     if (!work.unchecked && work.lines.length === 0) {
-      const { outcomes } = await runLaneDeletes(rootAppStoreApi, [{ target, choices, work, takeWork: false, repositoryPin: null }]);
+      const { outcomes } = await runLaneDeletes(laneDeleteStoreInFront(), [{ target, choices, work, takeWork: false, repositoryPin: null }]);
       return finish(outcomes[0]?.deleted === true);
     }
     dismissToast(toastId);

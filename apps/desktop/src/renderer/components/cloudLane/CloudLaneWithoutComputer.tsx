@@ -142,8 +142,14 @@ export function CloudLaneWithoutComputerNotice({
 
   const onDelete = async () => {
     setDeleting(true);
-    await deleteCloudLaneWithoutComputer(cloudLaneWithoutComputerRowNow(lane.laneId, lane, lane.laneName));
-    if (mounted.current) setDeleting(false);
+    try {
+      await deleteCloudLaneWithoutComputer(cloudLaneWithoutComputerRowNow(lane.laneId, lane, lane.laneName));
+    } catch (error) {
+      console.warn("[cloud] deleting a lane without a computer failed", error);
+      showToast({ tone: "error", title: `Couldn't delete ${lane.laneName}`, message: ipcErrorMessage(error) || "Try again in a moment." });
+    } finally {
+      if (mounted.current) setDeleting(false);
+    }
   };
 
   return (

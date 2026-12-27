@@ -232,6 +232,7 @@ describe("Recently deleted chats", () => {
     insertDeletedChat({ id: "chat-with-lane", externalId: CODEX_THREAD_ID, configHome: home, laneId: "lane-1", title: "With the lane", origin: "lane_delete" });
     insertDeletedChat({ id: "chat-fails", externalId: FAILING_CODEX_THREAD_ID, configHome: home, laneId: "lane-1", title: "Fails", origin: "lane_delete" });
     insertDeletedChat({ id: "chat-deleted-alone", externalId: OTHER_CODEX_THREAD_ID, configHome: home, laneId: "lane-1", title: "Deleted alone" });
+    insertDeletedChat({ id: "chat-no-history", externalId: STOPPED_CODEX_THREAD_ID, configHome: home, laneId: "lane-1", title: "No history left", origin: "lane_delete" });
     const importSession = vi.fn(async (args: { externalSessionId: string; laneId: string; fork?: boolean }) => {
       if (args.externalSessionId === FAILING_CODEX_THREAD_ID) throw new Error("The agent refused the import.");
       return { chatSessionId: "new-chat", chatSummary: null } as never;
@@ -243,7 +244,7 @@ describe("Recently deleted chats", () => {
     });
     const result = await service.reopenWithRestoredLane({ fromLaneId: "lane-1", toLaneId: "lane-new" });
 
-    expect(result).toEqual({ reopened: [{ chatSessionId: "new-chat", title: "With the lane" }], failed: 1 });
+    expect(result).toEqual({ reopened: [{ chatSessionId: "new-chat", title: "With the lane" }], failed: 2 });
     // A copy in the new lane, because the new lane has a new folder.
     expect(importSession.mock.calls.map(([args]) => [args.externalSessionId, args.laneId, args.fork]).sort()).toEqual([
       [CODEX_THREAD_ID, "lane-new", true],

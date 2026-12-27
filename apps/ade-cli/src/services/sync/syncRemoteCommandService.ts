@@ -2440,6 +2440,7 @@ function parseDeleteLaneArgs(value: Record<string, unknown>): DeleteLaneArgs {
     ...(asTrimmedString(value.remoteName) ? { remoteName: asTrimmedString(value.remoteName)! } : {}),
     force: asOptionalBoolean(value.force),
     ...(value.keepChats === true ? { keepChats: true } : {}),
+    ...(value.onlyIfArchived === true ? { onlyIfArchived: true } : {}),
   };
 }
 

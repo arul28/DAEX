@@ -296,7 +296,7 @@ export function LaneDeleteForm({ plan, disabled = false, onLeave, note, borrowed
   const own = useDeleteBorrowedWarning(borrowedWarning === undefined ? picked : []);
   const warning = borrowedWarning === undefined ? own : borrowedWarning;
   const running = picked.reduce((sum, row) => sum + (row.work?.running ?? 0), 0);
-  // A lane with choices of its own is set in its row.
+  // A lane with choices of its own is set in its row; the shared ones don't rule it.
   const together = picked.filter((row) => !row.own);
   const list = (alwaysList && rows.length > 0) || rows.length > 1 || rows.some((row) => row.target.usedBy || row.target.fixed);
   return (
@@ -309,9 +309,9 @@ export function LaneDeleteForm({ plan, disabled = false, onLeave, note, borrowed
           {rows.map((row) => <LaneRow key={row.target.key} row={row} plan={plan} disabled={disabled} />)}
         </ul>
       ) : null}
-      {picked.length ? (
+      {together.length ? (
         <ChoiceRows
-          views={choiceViews(together.length ? together : picked, (choice) => plan.shared[choice])}
+          views={choiceViews(together, (choice) => plan.shared[choice])}
           disabled={disabled}
           onChange={(choice, on) => plan.setChoice(choice, on)}
         />

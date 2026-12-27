@@ -1,11 +1,11 @@
 import { Trash } from "@phosphor-icons/react";
 import type { ReactNode } from "react";
-import { rootAppStoreApi, useAppStoreApi } from "../../../state/appStore";
+import { useAppStoreApi } from "../../../state/appStore";
 import { useLatestCallback } from "../../../lib/stableIdentity";
 import { Dialog, openDialog } from "../../ui/dialog";
 import { LaneDeleteForm, laneDeleteLabel } from "./LaneDeleteForm";
 import { useLaneDelete, type LaneDeleteChoices, type LaneDeletePick, type LaneDeleteTarget } from "./laneDeletePlan";
-import { runLaneDeletes, type LaneDeleteOutcome, type LaneDeleteSubject } from "./laneDeleteRun";
+import { laneDeleteStoreInFront, runLaneDeletes, type LaneDeleteOutcome, type LaneDeleteSubject } from "./laneDeleteRun";
 
 type LaneDeleteRequest = {
   targets: readonly LaneDeleteTarget[];
@@ -76,7 +76,7 @@ export function openLaneDelete(request: LaneDeleteRequest): Promise<LaneDeleteOu
         onConfirm={(picks) => {
           answered = true;
           close();
-          void runLaneDeletes(rootAppStoreApi, picks).then(({ outcomes }) => resolve(outcomes));
+          void runLaneDeletes(laneDeleteStoreInFront(), picks).then(({ outcomes }) => resolve(outcomes));
         }}
       />
     ));
