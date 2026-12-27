@@ -5192,7 +5192,6 @@ function renderEvent(
       return (
         <div className="flex flex-col gap-2">
           <FreeModelFailureRecovery
-            onChangeModel={options?.onChooseProviderFailureModel}
             onRunRoutine={options?.onRetryProviderFailure
               ? (scheduleId) => options.onRetryProviderFailure!(event.turnId ?? null, scheduleId)
               : undefined}
