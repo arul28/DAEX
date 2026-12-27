@@ -2184,6 +2184,14 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const remoteChild = (childSessionId: string): Readonly<RemoteChildRecord> | null =>
     remoteChildren.find((entry) => entry.childSessionId === childSessionId) ?? null;
 
+  /**
+   * The DAEX Cloud children of chats here that still owe a report, and whose agent runs (or ran). Also a day and more
+   * after their last report, when a parent no longer counts them as active: their computer can go at any time, and the
+   * parent still waits. A record stays longer (`REMOTE_CHILD_UNUSED_MS`) than the server keeps the launch.
+   */
+  const workingCloudChildren = (): Array<Readonly<RemoteChildRecord>> =>
+    remoteChildren.filter((child) => child.cloud && child.working && !child.provisioning);
+
   /** Marks a DAEX Cloud child as no longer provisioning (started or cancelled). */
   const markRemoteChildStarted = (childSessionId: string): void => {
     const child = remoteChildren.find((entry) => entry.childSessionId === childSessionId);
@@ -4526,10 +4534,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
 
-  /** Queue a report to a chat on this machine, in `scope`. False when it is not on disk. */
-  const queueLocalReport = (wake: ExternalParentWake, scope: ExternalChatScope | null): boolean => {
+  /** Queue a report to a chat on this machine, in `scope`. False when it is not on disk. `onSaved` runs once it is, before its delivery starts. */
+  const queueLocalReport = (wake: ExternalParentWake, scope: ExternalChatScope | null, onSaved?: () => void): boolean => {
     const key = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);
-    if (outbox.some((entry) => entry.key === key)) return true;
+    if (outbox.some((entry) => entry.key === key)) {
+      onSaved?.();
+      return true;
+    }
     // Full: delivered directly by the caller, never by dropping an accepted report.
     if (outbox.length >= MAX_OUTBOX) {
       logger?.warn("cross_scope_chats.outbox_full", { key });
@@ -4552,6 +4563,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       outbox = before;
       return false;
     }
+    onSaved?.();
     // Saved first, then tried at once on its own: a report to a chat here
     // must not wait in the pump behind another machine's slow delivery.
     void attempt(entry);
@@ -4561,14 +4573,18 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   /**
    * A report this brain makes itself for a child it started elsewhere: a DAEX
    * Cloud launch that ended before there was a chat to report. False when no
-   * chat here started it, or the report could not be saved.
+   * chat here started it, or the report could not be saved: then the child
+   * still owes it (`working`), and the next check tries again.
    */
   const reportForRemoteChild = (wake: ExternalParentWakePayload): boolean => {
     if (!remoteChild(wake.childSessionId)) mergeChildrenFromDisk();
     const child = remoteChild(wake.childSessionId);
     if (!child) return false;
-    if (!wake.notice) noteRemoteChildWorking(child.childSessionId, false);
-    return queueLocalReport({ ...wake, parentSessionId: child.parentChatSessionId, childProjectRoot: "" }, child.parentScope);
+    return queueLocalReport(
+      { ...wake, parentSessionId: child.parentChatSessionId, childProjectRoot: "" },
+      child.parentScope,
+      () => { if (!wake.notice) noteRemoteChildWorking(child.childSessionId, false); },
+    );
   };
 
   const parentSetOf = (parentSessionIds: readonly string[]): Set<string> =>
@@ -5079,6 +5095,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     noteRemoteChildWorking,
     markRemoteChildStarted,
     remoteChild,
+    workingCloudChildren,
     bindRemoteChild,
     countActiveRemoteChildren,
     rebindRemoteChildrenParent,

@@ -163,6 +163,13 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// A cancel kept the computer because someone used it (`error` says so);
   /// nil when it was deleted, and from an older server.
   let keptComputerId: String?
+  /// It ended because its computer went away: `failed` when nobody deleted it
+  /// (Retry makes a new one), else its lane was deleted (`laneDeleted`). Nil
+  /// from an older server.
+  let computerDeleted: Bool?
+  /// The computer its lane was on last is deleted, by the `person` or by something `other`. Only on a launch read by
+  /// its id, after it ended. Nil while that computer is there.
+  let computerDeletedBy: String?
   /// The size its computer is now (`small`, `medium`, ...): a Medium once the
   /// server started a default Small bigger (`autoSize`). Nil from an older server.
   let sizeId: String?
@@ -176,7 +183,7 @@ struct CloudLaunchRecord: Decodable, Equatable {
   let snapshot: CloudLaunchSnapshotInfo?
 
   private enum CodingKeys: String, CodingKey {
-    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
+    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId, computerDeleted, computerDeletedBy
     case os, mac, sizeId, shapeId, autoSize, autoSizeShape, snapshot
   }
   private struct BotRef: Decodable { let botId: String? }
@@ -220,6 +227,8 @@ struct CloudLaunchRecord: Decodable, Equatable {
     endNote = c.lenient(String.self, forKey: .endNote).flatMap { nonEmptyTrimmed($0) }
     computerInUse = c.lenient(Bool.self, forKey: .computerInUse)
     keptComputerId = c.lenient(String.self, forKey: .keptComputerId).flatMap { nonEmptyTrimmed($0) }
+    computerDeleted = c.lenient(Bool.self, forKey: .computerDeleted)
+    computerDeletedBy = c.lenient(String.self, forKey: .computerDeletedBy)
     os = c.lenient(String.self, forKey: .os)
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     sizeId = c.lenient(String.self, forKey: .sizeId).flatMap { nonEmptyTrimmed($0) }
@@ -241,6 +250,17 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// Failed, or cancelled from some device.
   var failed: Bool { state == "failed" || state == "cancelled" }
   var cancelled: Bool { state == "cancelled" }
+  /// Desktop `cloudLaunchComputerGone`: the server says so. A list that leaves the computer out proves nothing. A launch
+  /// that the person cancelled is only cancelled, although its computer went with it.
+  var computerGone: Bool { computerDeleted == true || (computerDeletedBy != nil && (state != "cancelled" || agentStarted)) }
+  /// Its lane was deleted, before or after the agent started: nothing failed, and nothing is left to open.
+  var laneDeleted: Bool { computerGone && (state != "failed" || agentStarted) }
+  /// Desktop `cloudLaunchAgentStarted`: the agent took its first message.
+  var agentStarted: Bool { state == "done" || stages.contains { $0.id == "agent" && ($0.status == "done" || $0.status == "warning") } }
+  /// Its agent had begun, on a computer that is gone or still there: no prompt runs twice, so it has no Retry.
+  var retryRefused: Bool { state == "failed" && agentBegan }
+  /// Desktop `cloudLaunchAgentBegan`: the prompt may have reached the agent.
+  var agentBegan: Bool { stages.contains { $0.id == "agent" && $0.status != "pending" && $0.status != "skipped" } }
   /// The computer runs it: a chat launch's chat, a lane launch's lane.
   var reachedRunning: Bool { state == "running" || state == "done" }
   /// Waits for the person: the computer's sign-in to confirm, or the provider's.
@@ -251,6 +271,33 @@ struct CloudLaunchRecord: Decodable, Equatable {
     sessionId == nil && !["draft", "done", "failed", "cancelled", "retrying"].contains(state)
   }
 }
+
+/// Where the Retry of a failed launch goes, by the server's answer to it (desktop `cloudLaunchRetryRoute`). Every app
+/// reads the launch first: only the server knows if the prompt went out, and if another device was first.
+enum CloudLaunchRetryRoute: Equatable {
+  /// It goes on (another device was first), or it ended: the card takes that answer, and nothing starts.
+  case follow
+  /// Its agent may have taken the prompt, or the server has no such launch any more.
+  case refused
+  /// The server makes a new computer, or starts what it only has as a draft.
+  case server
+}
+
+/// `held`: the launch as this phone has it. `server`: as the server has it now; nil when it has none.
+func cloudLaunchRetryRoute(held: CloudLaunchRecord, server: CloudLaunchRecord?) -> CloudLaunchRetryRoute {
+  // A start that made no computer can have no launch there.
+  guard let server else { return held.instanceId == nil ? .server : .refused }
+  if server.state == "draft" { return .server }
+  if server.laneDeleted || server.state != "failed" { return .follow }
+  if let before = held.instanceId, let now = server.instanceId, before != now { return .follow }
+  return server.agentBegan ? .refused : .server
+}
+
+/// For all that a launch had to send when it ended with its computer (`LAUNCH_CHECK_THE_CHAT` on the desktop). It never
+/// says that nothing was sent: an answer from there can be lost.
+let cloudLaunchCheckTheChat = "Check the chat, and send it again if it isn't there."
+/// Desktop `CLOUD_LAUNCH_UNKNOWN_SENTENCE`, word for word.
+let cloudLaunchUnknownSentence = "\(Brand.cloudName) no longer has this launch. Check the chat, and send the prompt in a new chat if it isn't there."
 
 /// Per-repo warm snapshot metadata on a cloud launch (`CloudLaunchSnapshotInfo` in contract.ts).
 struct CloudLaunchSnapshotInfo: Decodable, Equatable {
