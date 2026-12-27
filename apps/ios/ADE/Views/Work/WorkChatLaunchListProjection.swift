@@ -51,19 +51,17 @@ func workChatLaunchOptimisticSession(_ entry: ChatLaunchEntry) -> TerminalSessio
     session.runtimeState = "idle"
     session.lastTurnFailedAt = activity
   }
-  workRaiseStoppedChatLaunch(&session, snapshot)
+  workRaiseWaitingChatLaunch(&session, snapshot)
   return session
 }
 
-/// Folded under its Lead, a setup that stopped shows only through the Lead, so
-/// it asks for the person there. Mirrors `buildChatLaunchSessionRow` in
-/// `chatLaunchSynthetic.ts`.
-private func workRaiseStoppedChatLaunch(_ session: inout TerminalSessionSummary, _ snapshot: ChatLaunchSnapshot) {
-  guard snapshot.orchestrationParentSessionId != nil else { return }
+/// Folded under its Lead, a setup that waits for the person shows only through
+/// the Lead, so it asks for them there. One that failed says "failed", as every
+/// chat does. Mirrors `buildChatLaunchSessionRow` in `chatLaunchSynthetic.ts`.
+private func workRaiseWaitingChatLaunch(_ session: inout TerminalSessionSummary, _ snapshot: ChatLaunchSnapshot) {
+  guard snapshot.orchestrationParentSessionId != nil, snapshot.phase != .failed else { return }
   let ask: String
-  if snapshot.phase == .failed {
-    ask = "Setup failed. Open the chat to try again."
-  } else if snapshot.cloud?.waitsForSignIn == true {
+  if snapshot.cloud?.waitsForSignIn == true {
     ask = "Setup waits for a sign-in. Open the chat to finish it."
   } else if snapshot.cloud?.waitsForApproval == true {
     ask = "Setup waits for your approval. Open the chat to approve it."
@@ -114,7 +112,7 @@ func workOverlayChatLaunches(
         nextSessions[index].runtimeState = "idle"
         nextSessions[index].lastTurnFailedAt = snapshot.updatedAt.isEmpty ? snapshot.startedAt : snapshot.updatedAt
       }
-      workRaiseStoppedChatLaunch(&nextSessions[index], snapshot)
+      workRaiseWaitingChatLaunch(&nextSessions[index], snapshot)
     } else {
       indexById[sessionId] = nextSessions.count
       nextSessions.append(workChatLaunchOptimisticSession(entry))

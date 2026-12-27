@@ -36,6 +36,7 @@ import type {
 } from "../../../../shared/types";
 import {
   CHAT_LAUNCH_CANCELLED_TITLE,
+  CHAT_LAUNCH_LANE_DELETED_TITLE,
   CHAT_LAUNCH_REFUSED_TITLE,
   CLOUD_LAUNCH_IN_USE_CANCEL_NOTE,
   LANE_SETUP_CARD_TEMPLATE_METRIC,
@@ -46,6 +47,7 @@ import {
   chatLaunchStartedAt,
   chatLaunchStageLabel,
   formatChatLaunchDuration,
+  isChatLaunchLaneDeleted,
   isChatLaunchRefused,
 } from "../../../../shared/chatLaunch";
 import {
@@ -175,6 +177,7 @@ function launchDurationMs(snapshot: ChatLaunchSnapshot, nowMs: number): number |
 /* ── Copy ──────────────────────────────────────────────────────────────── */
 
 export function laneSetupTitle(snapshot: ChatLaunchSnapshot, nowMs = Date.now()): string {
+  if (isChatLaunchLaneDeleted(snapshot)) return CHAT_LAUNCH_LANE_DELETED_TITLE;
   switch (snapshot.phase) {
     case "failed":
       if (snapshot.stages.some((stage) => stage.error?.includes("Needs you")) || snapshot.error?.includes("Needs you")) return "Needs you";
@@ -190,6 +193,7 @@ export function laneSetupTitle(snapshot: ChatLaunchSnapshot, nowMs = Date.now())
     case "awaiting-client":
       return "Starting CLI session…";
     default:
+      if (snapshot.cloud?.checking) return "Checking the lane…";
       return "Setting up lane…";
   }
 }
@@ -223,8 +227,8 @@ export function laneSetupActions(snapshot: ChatLaunchSnapshot): LaneSetupActions
   return {
     cancel: running && !snapshot.agentStarted,
     startNow: running && !snapshot.agentStarted && environment?.status === "running",
-    retry: failed,
-    startAnyway: failed && snapshot.laneCreated && failedStage?.id === "environment",
+    retry: failed && !snapshot.cloud?.retryRefused,
+    startAnyway: failed && !snapshot.cloud?.computerGone && snapshot.laneCreated && failedStage?.id === "environment",
     delete: failed,
   };
 }
@@ -626,7 +630,7 @@ export function LaneSetupCard({
         </div>
       ) : null}
 
-      {snapshot.phase === "cancelled" && snapshot.cloud?.endNote ? (
+      {(snapshot.phase === "cancelled" || isChatLaunchLaneDeleted(snapshot)) && snapshot.cloud?.endNote ? (
         <p data-testid="lane-setup-end-note" className={cn("mt-1.5 text-muted-fg", metaSize)}>{snapshot.cloud.endNote}</p>
       ) : null}
 

@@ -381,8 +381,8 @@ export const ADE_PUBLISH_GITHUB_CARD_GUIDANCE =
 export function adeOtherSystemGuidance(): string {
   const cloud = isAgentSkillNamed("daex-cloud", adeWithheldAgentSkills())
     ? ""
-    : " None fits (or the local computer is busy): DAEX Cloud may run it (Windows, Mac, Linux, Android, iPhone) — read `daex-cloud`, then ask with the cost before starting one.";
-  return `Wrong OS or hardware here (a Windows test on a Mac, an iOS check on Windows)? Before calling it unverifiable, run \`daex machines list --projects --text\` and \`daex devices --text\` to check your online own computers, their live load (\`healthy\` vs \`busy\`), and \`checks\` policy. When an own local computer already has this project, is \`healthy\`, and the check is normal and non-invasive (tests/builds via \`daex shell start --machine "<name>"\`, or iOS/Android checks with \`checks: auto\`), run it directly without nagging first — unpushed commits sync automatically up to 16 MiB — and briefly state what ran where. Ask the person first (quoting the live load or trade-off) if that computer is \`busy\`/low-memory/low-battery, has \`checks: ask\`, does not have the project checked out yet (needs \`--clone\`), the work is heavy or opens windows on their desktop (App Control), or you need paid DAEX Cloud (for iOS/Android/App Control, let DAEX's card ask once rather than asking in chat and popping a second prompt).${cloud}`;
+    : " None fits: DAEX Cloud may run it (Windows, Mac, Linux, Android, iPhone). Read `daex-cloud`; DAEX's card asks about credits, so don't ask in chat.";
+  return `Wrong OS or hardware here (a Windows test on a Mac, an iOS check on Windows), or this computer is busy? Before calling it unverifiable, run \`daex machines list --projects --text\` and \`daex devices --text\`. On an own computer that is \`healthy\` and has this project, run a normal check at once (\`daex shell start --machine "<name>"\`; unpushed work syncs by itself) and say what ran where. Ask first, with the reason, if it is \`busy\`, low on memory or battery, has \`checks: ask\`, needs \`--clone\`, or the work is heavy or opens windows there.${cloud}`;
 }
 
 export function buildAdeBootstrapGuidance(
@@ -437,7 +437,7 @@ export function buildAdeBootstrapGuidance(
     // `ade drafts` and `ade settings find` stay named here: without them the
     // 2026-11-16 discovery bench lost both features.
     `Providers: ${CHAT_PROVIDER_IDS.join(", ")} (\`daex providers status --text\`).`,
-    `Stay in this chat and lane unless asked.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. DAEX settings: \`daex settings find <words>\`. Stop processes you start; \`daex help <command>\` shows usage.`,
+    `Stay in this chat and lane unless asked or a part needs separate code.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. DAEX settings: run \`daex settings find <words>\` and put its link in your reply. Stop processes you start; \`daex help <command>\` shows usage.`,
     ADE_SESSION_STATUS_PROTOCOL_GUIDANCE,
     ...(isAgentLedgerPromptEnabled() ? [ADE_AGENT_LEDGER_GUIDANCE] : []),
   ].join("\n");

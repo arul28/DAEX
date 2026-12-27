@@ -351,11 +351,17 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
   /// to approve that it joins. False from an older brain.
   var waitsForSignIn = false
   var waitsForApproval = false
+  /// The computer is gone; on a launch that did not fail, its lane was deleted.
+  var computerGone: Bool?
+  /// Its prompt may have run on a computer that is gone: no Retry works.
+  var retryRefused: Bool?
+  /// Its computer doesn't answer, and the server has not said how the launch stands.
+  var checking: Bool?
 
   /// The key of that size (`cloudSizeKey`).
   var sizeKey: String? { cloudSizeKey(shapeId: shapeId, sizeId: sizeId) }
 
-  private enum CodingKeys: String, CodingKey { case instanceId, computerInUse, sizeId, shapeId, sizeNote }
+  private enum CodingKeys: String, CodingKey { case instanceId, computerInUse, sizeId, shapeId, sizeNote, computerGone, retryRefused, checking }
 
   private enum WaitKeys: String, CodingKey { case signIn, approvalUrl }
   private struct Presence: Decodable {}
@@ -375,6 +381,9 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
     let waits = try decoder.container(keyedBy: WaitKeys.self)
     waitsForSignIn = ((try? waits.decodeIfPresent(Presence.self, forKey: .signIn)) ?? nil) != nil
     waitsForApproval = nonEmptyTrimmed((try? waits.decodeIfPresent(String.self, forKey: .approvalUrl)) ?? nil) != nil
+    computerGone = try? c.decodeIfPresent(Bool.self, forKey: .computerGone)
+    retryRefused = try? c.decodeIfPresent(Bool.self, forKey: .retryRefused)
+    checking = try? c.decodeIfPresent(Bool.self, forKey: .checking)
   }
 }
 

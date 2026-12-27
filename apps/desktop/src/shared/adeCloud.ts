@@ -251,7 +251,11 @@ export function isMachineLocalCloudSelfApprovedAction(domain: string, action: st
  * The sign-ins for cloud machines live in cloudSignIns.ts.
  */
 
-/** The own-provider card in Settings: layout only until a provider is wired to it. */
+/**
+ * The own-provider card in Settings: layout only until a provider is wired to
+ * it. Settings search and links leave it out: with this on, add its entry
+ * (`ade-cloud.own-provider`) to `settingsManifest.ts`.
+ */
 export const BRING_YOUR_OWN_CLOUD_ENABLED = false;
 
 /** What the person picks: a sandboxed box, or a full VM. */
@@ -517,7 +521,7 @@ export function cloudAndroidNeedsVmCost(boxShape: CloudShape | null, kind: Cloud
  */
 export function cloudAndroidNeedsVmMessage(boxShape: CloudShape | null): string {
   return `${cloudAndroidNeedsVmCost(boxShape)} `
-    + `${BRAND.NAME} can start a new lane on this lane's pushed branch with a full computer of that size and continue the task there. `
+    + `One of your own computers may run it too. If none can, ${BRAND.NAME} can start a new lane on this lane's pushed branch with a full computer of that size and continue the task there. `
     + "This computer stays, and you can delete it later.";
 }
 

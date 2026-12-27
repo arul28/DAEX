@@ -5,7 +5,7 @@ description: "Launch chat, CLI session or subagent with any model/harness (`--vi
 
 # DAEX harnesses: picking what a session runs on
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 Two words, kept apart:
 

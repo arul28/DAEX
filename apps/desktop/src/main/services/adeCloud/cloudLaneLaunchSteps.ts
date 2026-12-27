@@ -1,4 +1,5 @@
 import type { CloudAgentMaker } from "../../../shared/adeCloud";
+import type { CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
 import type { ChatLaunchCloudRefusal, ChatLaunchCloudState } from "../../../shared/types";
 import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
@@ -125,6 +126,10 @@ export const CANT_CARRY_FILES = `Files from this computer can't go to a new ${BR
 /** A cancelled launch's computer that is still there, named so a person can find and delete it. */
 export const cantDeleteComputer = (name: string): string =>
   `${BRAND.NAME} couldn't delete the computer "${name}" it made. It tries again for a few minutes and when ${BRAND.NAME} next opens, or delete it in Settings › ${BRAND.CLOUD_NAME}.`;
+/** The computer said that it did not take the message. */
+export class MessageNotTaken extends Error {}
+/** The computer's brain answers so for a launch that it keeps no more (`chatLaunchService.ts`). */
+export const isLaunchNotFound = (error: unknown): boolean => /Launch not found/i.test(getErrorMessage(error));
 export class LaunchCancelled extends Error {
   constructor() { super("Launch cancelled."); }
 }
@@ -137,6 +142,11 @@ export class LaunchCancelled extends Error {
 export class LaunchCancelledOnServer extends Error {
   /** `keptComputerId`: someone used the computer and the cancel kept it, so nothing here may delete it. */
   constructor(readonly endNote: string | null, readonly keptComputerId: string | null = null) { super("Launch cancelled on the server."); }
+}
+
+/** The launch ended with its computer, and the server says how; null: the server has no such launch any more. */
+export class LaunchEndedOnServer extends Error {
+  constructor(readonly server: CloudLaunchRecord | null) { super("The launch ended on the server."); }
 }
 
 /**
