@@ -1184,7 +1184,9 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
 [data-first-prompt] .ade-home-chat-column { gap: clamp(14px, 2.2cqh, 22px); }
 [data-first-prompt] .ade-home-composer { max-width: 680px; }
 /* As wide as the prompt box itself, inside the composer's 12px gutters. */
-[data-first-prompt] .ade-home-chat-widgets { width: 100%; max-width: 656px; height: 200px; }
+[data-first-prompt] .ade-home-chat-widgets { width: 100%; max-width: 656px; }
+/* Two empty boxes need less room; a dock with more widgets keeps its own height. */
+[data-first-prompt] .ade-home-chat-widgets:not([data-multi="true"]) { height: 200px; }
 html:not([data-motion="reduced"]) [data-first-prompt] .ade-home-composer { animation: none; }
 [data-first-prompt] .ade-home-first-draft,
 [data-first-prompt] .ade-home-composer [data-chat-composer-mode].ade-liquid-glass-strong {

@@ -58,14 +58,14 @@ function fillPromptBox(sample: Sample): void {
   });
 }
 
-/** Under the prompt box on a Home with no projects: three prompts to start from. */
-export function SamplePrompts() {
+/** Under the prompt box on a Home with no projects: three prompts to start from. `disabled` while a prompt sends. */
+export function SamplePrompts({ disabled }: { disabled: boolean }) {
   return (
     <section className="ade-samples" aria-labelledby="ade-samples-label">
       <h2 id="ade-samples-label">Try a sample prompt to get started</h2>
       <div className="ade-samples-row">
         {SAMPLES.map((sample) => (
-          <button key={sample.id} type="button" className="ade-sample" onClick={() => fillPromptBox(sample)}>
+          <button key={sample.id} type="button" className="ade-sample" disabled={disabled} onClick={() => fillPromptBox(sample)}>
             <span className="ade-sample-top">
               <sample.icon size={17} aria-hidden />
               <ArrowUpRight size={13} className="ade-sample-go" aria-hidden />

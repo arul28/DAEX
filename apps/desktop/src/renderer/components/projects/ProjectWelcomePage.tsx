@@ -993,6 +993,8 @@ export function ProjectWelcomePage() {
   const landingSeenReportedRef = useRef<string | null>(null);
   useEffect(() => {
     if (homeMode !== "chat" || !homeHydrated) return;
+    // An empty Home waits for the account, so its one event carries the sample group.
+    if (firstPrompt && !destinationsHydrated) return;
     const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}:${samplePromptGroup ?? ""}`;
     if (landingSeenReportedRef.current === key) return;
     landingSeenReportedRef.current = key;
@@ -1002,7 +1004,7 @@ export function ProjectWelcomePage() {
       freeGithubGateMode,
       samplePromptGroup,
     });
-  }, [freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup]);
+  }, [destinationsHydrated, firstPrompt, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup]);
 
   const clearComposerAfterWorktreeSend = useCallback(() => {
     setComposerDraft("");
@@ -1425,7 +1427,7 @@ export function ProjectWelcomePage() {
                 />
               </Suspense>
 
-              {samplePromptGroup === "shown" ? <SamplePrompts /> : null}
+              {samplePromptGroup === "shown" ? <SamplePrompts disabled={composerSubmitting || composerSendRequested} /> : null}
 
               <div
                 className="ade-home-chat-widgets"
