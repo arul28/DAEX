@@ -1,7 +1,8 @@
 /**
  * The one settings search. Cmd-K, the Settings sidebar and `daex settings
  * find` all call `searchSettings`, so a person and an agent find the same
- * card for the same words. `settingValuesService.test.ts` keeps the everyday
+ * card for the same words. An agent also gets whole pages
+ * (`findSettingsLinks`). `settingValuesService.test.ts` keeps the everyday
  * phrases that must keep working.
  *
  * To make a setting easier to find, add the words people say to its
@@ -9,13 +10,13 @@
  * ("disk full") always wins.
  */
 import { brandSearchQueries } from "./brandSearch";
-import { SETTINGS_ENTRIES, mcpCatalogueIdFromAnchor, settingsTabLabel, type SettingEntry } from "./settingsManifest";
+import { SETTINGS_ENTRIES, SETTINGS_TABS, mcpCatalogueIdFromAnchor, settingsTabLabel, type SettingEntry, type SettingsLink, type SettingsTab } from "./settingsManifest";
 
 // Words a question carries that say nothing about which setting.
 const FILLER = new Set([
   "a", "add", "all", "an", "and", "are", "at", "be", "can", "change", "did", "do", "does", "don't", "dont", "edit", "find",
-  "for", "get", "how", "why", "i", "in", "is", "it", "keeps", "make", "manage", "me", "my", "of", "on", "or", "please", "set",
-  "setting", "settings", "stop", "that", "the", "this", "to", "too", "turn", "up", "want", "when", "where", "which", "with",
+  "for", "get", "how", "why", "i", "in", "is", "it", "keeps", "let", "make", "manage", "me", "my", "of", "on", "open", "or", "please", "set",
+  "setting", "settings", "show", "stop", "that", "the", "this", "to", "too", "turn", "up", "want", "when", "where", "which", "with",
   "you", "your", "off", "configure", "daex", "page", "option", "options",
 ]);
 
@@ -55,6 +56,7 @@ function wordsOf(query: string): { all: string[]; kept: string[] } {
   const all = query
     .toLowerCase()
     .replace(/\bdaex[\s-]+cloud\b/g, "daex-cloud")
+    .replace(/\blog (in|out)\b/g, "log$1")
     .split(/[^a-z0-9.'+-]+/)
     .map((word) => word.replace(/^[.'+-]+|[.'+-]+$/g, ""))
     .filter(Boolean);
@@ -104,6 +106,8 @@ function searchOne(query: string, candidates: readonly Row[]): Hit[] {
   const { all, kept } = wordsOf(query);
   if (kept.length === 0) return [];
   const phrases = [...new Set([spaced(all.join(" ")), spaced(kept.join(" "))])];
+  // About DAEX Cloud, where it is off: any other card is a wrong answer.
+  if (kept.includes("daex-cloud") && !candidates.some((row) => row.entry.tab === "ade-cloud")) return [];
   const hits = kept.map((word) => {
     const forms = [word, ...(SAME[word] ?? [])];
     const fits = candidates.map((row) => forms.map((form) => fit(row, form)));
@@ -152,4 +156,40 @@ export function searchSettings(
   const found = [...best.values()].sort((left, right) => right.matched - left.matched || right.score - left.score);
   // A card that answers fewer of the words than the best one is noise.
   return found.filter((hit) => hit.matched === (everyWord ? 1 : found[0]!.matched)).slice(0, limit).map((hit) => hit.entry);
+}
+
+/** The pages that a question names: every word that says something is in the page's name. */
+function searchPages(query: string): { tab: SettingsTab; exact: boolean }[] {
+  const { all, kept } = wordsOf(query);
+  if (kept.length === 0) return [];
+  const stems = (text: string) => spaced(text).trim().split(" ").map(stem);
+  const phrases = [all, kept].map((words) => stems(words.join(" ")).join(" "));
+  return SETTINGS_TABS.flatMap((tab) => {
+    const names = [tab.label, ...(tab.keywords ?? [])].map(stems);
+    const exact = names.some((name) => phrases.includes(name.join(" ")));
+    const words = new Set(names.flat());
+    return exact || kept.every((word) => stems(word).every((part) => words.has(part))) ? [{ tab, exact }] : [];
+  }).sort((left, right) => Number(right.exact) - Number(left.exact));
+}
+
+/**
+ * What `daex settings find` answers: at most one page, and the best cards. The
+ * page comes first when the question is its name ("android emulators"), else
+ * after the best card.
+ */
+export function findSettingsLinks(
+  query: string,
+  options: { limit?: number; excluded?: (entry: SettingEntry) => boolean } = {},
+): SettingsLink[] {
+  const { limit = 3, excluded } = options;
+  const cards = searchSettings(query, { limit, excluded });
+  // A page with no card this client can show is not there.
+  const page = searchPages(query).find(({ tab }) => SETTINGS_ENTRIES.some((entry) => entry.tab === tab.id && !excluded?.(entry)));
+  if (!page) return cards.map((entry) => ({ kind: "card", entry }));
+  // A card named like its page is the page.
+  const links: SettingsLink[] = cards
+    .filter((entry) => entry.tab !== page.tab.id || entry.label.toLowerCase() !== page.tab.label.toLowerCase())
+    .map((entry) => ({ kind: "card", entry }));
+  links.splice(page.exact || links.length === 0 ? 0 : 1, 0, { kind: "page", tab: page.tab.id });
+  return links.slice(0, limit);
 }

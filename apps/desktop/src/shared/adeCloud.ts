@@ -251,7 +251,11 @@ export function isMachineLocalCloudSelfApprovedAction(domain: string, action: st
  * The sign-ins for cloud machines live in cloudSignIns.ts.
  */
 
-/** The own-provider card in Settings: layout only until a provider is wired to it. */
+/**
+ * The own-provider card in Settings: layout only until a provider is wired to
+ * it. Settings search and links leave it out: with this on, add its entry
+ * (`ade-cloud.own-provider`) to `settingsManifest.ts`.
+ */
 export const BRING_YOUR_OWN_CLOUD_ENABLED = false;
 
 /** What the person picks: a sandboxed box, or a full VM. */
