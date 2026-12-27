@@ -682,7 +682,8 @@ struct SettingsAdeHeroCard: View {
         .frame(minHeight: 48)
       }
       .buttonStyle(ADEKitRowButtonStyle())
-      .sheet(isPresented: $whatsNewPresented) { WhatsNewSheet(pages: WhatsNewPage.available) }
+      .fullScreenCover(isPresented: $whatsNewPresented) { WhatsNewSheet(pages: WhatsNewPage.available) }
+      .task { await WhatsNewOffers.read() }
       Rectangle().fill(ADEKit.rule).frame(height: 0.75)
       NavigationLink {
         advancedPage()

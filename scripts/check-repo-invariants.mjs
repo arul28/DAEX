@@ -53,6 +53,8 @@
  *      that is not packaged can turn it on.
  *  18. Copilot chats keep MCP sign-ins in memory. Left out, the SDK saves them
  *      in `~/.copilot` for every Copilot on the computer, with no visible sign.
+ *  19. The iPhone's "What's new" has the desktop's pages, in the same order,
+ *      and every picture it names is in the asset catalog.
  */
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -1331,6 +1333,31 @@ export function checkCiScopeGates(root = DEFAULT_ROOT) {
     .map((job) => `.github/workflows/ci.yml: job \`${job}\` must wait for scope and skip by its own name, and be listed in scripts/ci/ci-scope.mjs.`);
 }
 
+const WHATS_NEW_IDS_REL = "apps/desktop/src/shared/types/productAnalytics.ts";
+const WHATS_NEW_IOS_REL = "apps/ios/ADE/App/WhatsNew.swift";
+const IOS_ASSETS_REL = "apps/ios/ADE/Assets.xcassets";
+
+/** A "What's new" page added on one side is added on the other, with its picture. */
+export function checkWhatsNewPagesMatch(root = DEFAULT_ROOT) {
+  const read = (rel) => (fs.existsSync(path.join(root, rel)) ? fs.readFileSync(path.join(root, rel), "utf8") : null);
+  const desktop = read(WHATS_NEW_IDS_REL);
+  const phone = read(WHATS_NEW_IOS_REL);
+  if (desktop === null || phone === null) return [];
+  const list = /WHATS_NEW_CATALOGUE_PAGE_IDS = \[([^\]]*)\]/.exec(desktop)?.[1] ?? "";
+  const desktopIds = [...list.matchAll(/"([\w-]+)"/g)].map(([, id]) => id);
+  const phoneIds = [...phone.matchAll(/\bid: "([\w-]+)", title:/g)].map(([, id]) => id);
+  const errors = [];
+  if (desktopIds.length === 0 || desktopIds.join() !== phoneIds.join()) {
+    errors.push(`${WHATS_NEW_IOS_REL}: its pages must be WHATS_NEW_CATALOGUE_PAGE_IDS (${WHATS_NEW_IDS_REL}), in that order.`);
+  }
+  for (const [, picture] of phone.matchAll(/\.(?:phone|window)\("(\w+)"/g)) {
+    if (!fs.existsSync(path.join(root, IOS_ASSETS_REL, `${picture}.imageset`))) {
+      errors.push(`${WHATS_NEW_IOS_REL}: picture ${picture} is not in ${IOS_ASSETS_REL}.`);
+    }
+  }
+  return errors;
+}
+
 const DEVICE_KEY_REFUSAL_IOS_REL = "apps/ios/ADE/Services/SyncService.swift";
 const DEVICE_KEY_REFUSAL_HOST_REL = "apps/ade-cli/src/services/sync/syncDpop.ts";
 // Fixed here, not read from the app: installed phones keep matching this text.
@@ -1986,6 +2013,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkRendererWorkerErrorHandlers(root, { cache }),
     ...checkSyncFileBlobFields(root),
     ...checkCiScopeGates(root),
+    ...checkWhatsNewPagesMatch(root),
     ...checkDeviceKeyRefusalText(root),
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),

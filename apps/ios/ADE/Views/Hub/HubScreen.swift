@@ -191,10 +191,11 @@ struct HubRootView: View, Equatable {
     for _ in 0..<7 where AccountCloudStore.shared.account == nil && !syncService.cloudServerReadFinished {
       try? await Task.sleep(for: .seconds(1))
     }
+    // Only a page still to come is worth a call to the server.
+    if !WhatsNewSeen.isPast(WhatsNewPage.textYourScoutId) { await WhatsNewOffers.read() }
     guard !Task.isCancelled, whatsNewCanOpen else { return }
     let due = WhatsNewSeen.due()
     guard !due.isEmpty else { return }
-    WhatsNewSeen.markOpened()
     whatsNew = WhatsNewShowing(pages: due)
   }
 
@@ -268,7 +269,7 @@ struct HubRootView: View, Equatable {
       .fullScreenCover(isPresented: machinesPresentation(when: machinesAsCover)) {
         HubMachinesSheet(syncService: syncService)
       }
-      .sheet(item: $whatsNew) { WhatsNewSheet(pages: $0.pages) }
+      .fullScreenCover(item: $whatsNew) { WhatsNewSheet(pages: $0.pages, automatic: true) }
       .activeSceneTask(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
       .hubAccountProjectSheets(location: $locationTarget, publish: $publishTarget)
       .sheet(item: $removalTarget) { target in

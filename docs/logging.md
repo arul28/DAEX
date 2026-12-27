@@ -398,7 +398,10 @@ more (`components/announcements/whatsNewAnalytics.ts`): the closed `page_id`,
 what opened the window (`trigger`), `duration_ms`, and how it ended
 (`completed` is its button, `moved_on`, `dismissed`, `abandoned`). The catalogue
 takes only ids from `WHATS_NEW_CATALOGUE_PAGE_IDS`, so a new page cannot ship
-uncounted.
+uncounted. The iPhone sends the same action as `ade_mobile_feature_used` for
+the pages of a window that opened by itself, and one `whats_new_opened` for a
+visit from Settings: a phone may send 20 events a day, and flipping through
+every page would use them all.
 
 **Linear display changes.** A change in the Linear issue window's Display menu
 is `ade_feature_used` with `feature: "issues"`, `action:

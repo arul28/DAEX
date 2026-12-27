@@ -186,6 +186,8 @@
 		AA5200000000000000000016 /* LockScreenPriorityStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5200000000000000000006 /* LockScreenPriorityStatus.swift */; };
 		AE00000000000000000000B1 /* ADEAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE00000000000000000000A1 /* ADEAppDelegate.swift */; };
 		BE00000000000000000000B1 /* WhatsNew.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE00000000000000000000A1 /* WhatsNew.swift */; };
+		BE0000000000000000B1A102 /* WhatsNewScenes.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE0000000000000000A1A102 /* WhatsNewScenes.swift */; };
+		BE0000000000000000B1A101 /* WhatsNewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE0000000000000000A1A101 /* WhatsNewSheet.swift */; };
 		BE00000000000000000000B2 /* InstallHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE00000000000000000000A2 /* InstallHistory.swift */; };
 		AE00000000000000000000F8 /* MachineAlertRemovals.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE00000000000000000000F7 /* MachineAlertRemovals.swift */; };
 		AE00000000000000000000B2 /* PushNotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE00000000000000000000A2 /* PushNotificationService.swift */; };
@@ -1023,6 +1025,8 @@
 		AA5200000000000000000006 /* LockScreenPriorityStatus.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LockScreenPriorityStatus.swift; path = ADEWidgets/LockScreenPriorityStatus.swift; sourceTree = "<group>"; };
 		AE00000000000000000000A1 /* ADEAppDelegate.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADEAppDelegate.swift; path = ADE/App/ADEAppDelegate.swift; sourceTree = "<group>"; };
 		BE00000000000000000000A1 /* WhatsNew.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WhatsNew.swift; path = ADE/App/WhatsNew.swift; sourceTree = "<group>"; };
+		BE0000000000000000A1A102 /* WhatsNewScenes.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WhatsNewScenes.swift; path = ADE/App/WhatsNewScenes.swift; sourceTree = "<group>"; };
+		BE0000000000000000A1A101 /* WhatsNewSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WhatsNewSheet.swift; path = ADE/App/WhatsNewSheet.swift; sourceTree = "<group>"; };
 		BE00000000000000000000A2 /* InstallHistory.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = InstallHistory.swift; path = ADE/App/InstallHistory.swift; sourceTree = "<group>"; };
 		AE00000000000000000000F7 /* MachineAlertRemovals.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineAlertRemovals.swift; path = ADE/Services/MachineAlertRemovals.swift; sourceTree = "<group>"; };
 		AE00000000000000000000A2 /* PushNotificationService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PushNotificationService.swift; path = ADE/Services/PushNotificationService.swift; sourceTree = "<group>"; };
@@ -2554,6 +2558,8 @@
 				C9411193AF56B236BA32EFF5 /* ADEApp.swift */,
 				AE00000000000000000000A1 /* ADEAppDelegate.swift */,
 				BE00000000000000000000A1 /* WhatsNew.swift */,
+				BE0000000000000000A1A102 /* WhatsNewScenes.swift */,
+				BE0000000000000000A1A101 /* WhatsNewSheet.swift */,
 				BE00000000000000000000A2 /* InstallHistory.swift */,
 				73B17472FAC08845853BC6B4 /* ContentView.swift */,
 				D5B7C494695F23F1CCBB6244 /* TabsAhead.swift */,
@@ -3160,6 +3166,8 @@
 				F2A1C9D8456E7B3C1D2E4F90 /* FilesCodeSupport.swift in Sources */,
 				1558E44876BBE931C02D5640 /* ADEApp.swift in Sources */,
 				BE00000000000000000000B1 /* WhatsNew.swift in Sources */,
+				BE0000000000000000B1A102 /* WhatsNewScenes.swift in Sources */,
+				BE0000000000000000B1A101 /* WhatsNewSheet.swift in Sources */,
 				BE00000000000000000000B2 /* InstallHistory.swift in Sources */,
 				4DC17C7C8E82D387043B01FD /* ContentView.swift in Sources */,
 				E5B7C494695F23F1CCBB6244 /* TabsAhead.swift in Sources */,

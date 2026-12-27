@@ -632,8 +632,16 @@ stepped transforms only and stop while the window is behind others.
   does not hold it.
 - A self-opening showing waits for its first page's code to load, so the window
   never opens empty. Help > What's new shows every page at once.
-- **iPhone**: `apps/ios/ADE/App/WhatsNew.swift` has its own few pages, for what
-  matters on a phone.
+- **iPhone and iPad**: `apps/ios/ADE/App/WhatsNew.swift` has the same pages, ids
+  and order, with phone copy; `check-repo-invariants.mjs` fails when the two
+  lists differ, so add a page to both. `WhatsNewSheet.swift` is the full-screen
+  window: words over the picture where the screen is tall, beside it where it
+  is wide, sized from the space and never from the device. A picture is a real
+  screen of the app (1206 × 2622, from `-adePreviewScreen`), or a scene drawn in
+  `WhatsNewScenes.swift`. It opens by itself on the Hub once per app update that
+  brings pages, two at most, never on a new install (`WhatsNewSeen`); Settings >
+  General opens them all. What a phone has shown stays on that phone. Check it
+  with `-adePreviewScreen whats-new -adePreviewPage <id>`.
 
 ### The agree line and the privacy policy notice
 

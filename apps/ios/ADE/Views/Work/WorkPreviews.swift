@@ -2116,7 +2116,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A Codex chat with auto-review rows: blocked with "Approve anyway" and
   /// "Why" open (`-adePreviewOpenWhy`), approved, and still checking.
   case chatAutoReview = "chat-auto-review"
-  /// Every What's new page, in the sheet that opens on the Hub.
+  /// Every What's new page, as Settings opens them; `-adePreviewPage <id>`
+  /// starts on one.
   case whatsNew = "whats-new"
   /// The New Chat page with fixture lanes and Claude/Codex limits. See
   /// `WorkNewChatPreviewHost` in `WorkNewChatScreen.swift`.
@@ -2826,7 +2827,7 @@ struct ADEPreviewScreenHost: View {
       .environmentObject(WorkPreviewData.syncService)
       .environmentObject(WorkPreviewData.dictationController)
     case .whatsNew:
-      Color.clear.sheet(isPresented: .constant(true)) { WhatsNewSheet(pages: WhatsNewPage.all) }
+      WhatsNewSheet(pages: WhatsNewPage.all, startPage: UserDefaults.standard.string(forKey: "adePreviewPage"))
     case .chatAutoReview:
       NavigationStack {
         workPreviewChatSessionView(
@@ -3478,7 +3479,7 @@ private struct WorkComposerModelChipsPreviewHost: View {
     Group {
       if seeded {
         NavigationStack {
-          workPreviewChatSessionView(transcript: WorkPreviewData.transcript)
+          workPreviewChatSessionView(transcript: WorkComposerModelChipsPreviewData.transcript)
         }
         .environmentObject(WorkPreviewData.syncService)
         .environmentObject(WorkPreviewData.dictationController)
@@ -3548,6 +3549,41 @@ private enum WorkComposerModelChipsPreviewData {
     )
   }
 
+  /// `-adePreviewTeam YES`: one task handed to two models with `@`, both
+  /// reported back. The What's New picture for agents that work together.
+  static var isTeam: Bool { UserDefaults.standard.bool(forKey: "adePreviewTeam") }
+
+  static var transcript: [WorkChatEnvelope] {
+    guard isTeam else { return WorkPreviewData.transcript }
+    func at(_ sequence: Int, _ event: WorkChatEvent) -> WorkChatEnvelope {
+      WorkPreviewData.envelope(sequence: sequence, event: event)
+    }
+    func started(_ id: String, _ label: String, _ model: String, _ task: String) -> WorkChatEvent {
+      .subagentStarted(
+        taskId: id, agentId: id, agentType: "general-purpose", parentToolUseId: "tool-\(id)",
+        description: task, background: false, label: label, model: model, reasoningEffort: nil, turnId: "turn-1"
+      )
+    }
+    func reported(_ id: String, _ label: String, _ model: String, _ summary: String) -> WorkChatEvent {
+      .subagentResult(
+        taskId: id, agentId: id, agentType: "general-purpose", parentToolUseId: "tool-\(id)",
+        status: "completed", summary: summary, label: label, model: model, reasoningEffort: nil, turnId: "turn-1"
+      )
+    }
+    return [
+      at(1, .userMessage(
+        text: "Build the checkout page. Give the API to @model:claude-opus-5-5?effort=medium&perm=default and the design to @model:gpt-5.5-codex?effort=high&perm=default ",
+        attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: "delivered", processed: true
+      )),
+      at(2, .assistantText(text: "On it. Each one has its own part, and I'll put them together.", turnId: "turn-1", itemId: "msg-1")),
+      at(3, started("team-1", "Checkout API", "claude-opus-5-5", "Build the checkout API")),
+      at(4, started("team-2", "Checkout design", "gpt-5.5-codex", "Design the checkout page")),
+      at(5, reported("team-1", "Checkout API", "claude-opus-5-5", "Orders and payments work, and all 18 tests pass.")),
+      at(6, reported("team-2", "Checkout design", "gpt-5.5-codex", "The page is built for phones and computers.")),
+      at(7, .assistantText(text: "Both reported back. The API and the page are joined up, and a test order went through from start to finish.", turnId: "turn-1", itemId: "msg-2")),
+    ]
+  }
+
   static func seed() {
     let claudeTiers = ["low", "medium", "high", "xhigh", "max", "ultracode"]
     let catalog = AgentChatModelCatalog(
@@ -3572,7 +3608,7 @@ private enum WorkComposerModelChipsPreviewData {
     WorkModelMentionDirectory.shared.record(catalog: catalog)
     let key = WorkComposerDraftStore.chatKey(sessionId: WorkPreviewData.terminalSession.id)
     WorkComposerDraftStore.save(
-      "Let's do just 1 for now, including group c. U can use @model:claude-opus-5-5?effort=medium&perm=default ",
+      isTeam ? "" : "Let's do just 1 for now, including group c. U can use @model:claude-opus-5-5?effort=medium&perm=default ",
       for: key
     )
   }
@@ -4205,10 +4241,17 @@ enum WorkListPreviewData {
 
   /// `work-list-leads`: a working Lead with a running, a waiting and a finished
   /// managed chat, a quiet Lead, and a plain chat below the shelf.
+  /// Also the Leads picture in "What's new", so the shelf sits over a real list.
   static func leadsFixture() -> WorkRootPreviewFixture {
+    func lead(_ shape: String, _ color: String) -> SessionLeadConfig {
+      SessionLeadConfig(
+        promotedAt: "2026-01-01T00:00:00Z",
+        avatar: LeadAvatarConfig(definition: leadAvatarCatalog.first { $0.id == shape }?.spec, color: color)
+      )
+    }
     let rows: [Row] = [
-      Row(id: "wl-lead-release", lane: primary, title: "Ship the 2.0 release", state: "running", minutesAgo: 1,
-          preview: "Two threads are running; one waits for you.", lead: createDefaultLeadConfig(seed: "rocket release", color: "#4C8DFF")),
+      Row(id: "wl-lead-release", lane: primary, title: "Launch the new checkout", state: "running", minutesAgo: 1,
+          preview: "Two chats are running; one waits for you.", lead: lead("rocket", "#ff5470")),
       Row(id: "wl-lead-1", lane: hub, title: "Retry failed payments", state: "running", minutesAgo: 1,
           preview: "Writing the retry queue.", parentId: "wl-lead-release"),
       Row(id: "wl-lead-2", lane: sim, title: "Receipt screen on iPhone", state: "needs-you", minutesAgo: 3,
@@ -4216,11 +4259,13 @@ enum WorkListPreviewData {
       Row(id: "wl-lead-3", lane: perf, title: "Speed up search", state: "done", minutesAgo: 30,
           preview: "Search answers in 80 ms.", parentId: "wl-lead-release"),
       Row(id: "wl-lead-bugs", lane: primary, title: "Clear the bug backlog", state: "done", minutesAgo: 20,
-          preview: "All four fixes are merged.", lead: createDefaultLeadConfig(seed: "bug backlog", color: "#F0566B")),
+          preview: "All four fixes are merged.", lead: lead("bug", "#3fbf6b")),
+      Row(id: "wl-lead-search", lane: primary, title: "Make search feel instant", state: "running", minutesAgo: 4,
+          preview: "Measuring the first keystroke.", lead: lead("lightning", "#facc15")),
       Row(id: "wl-lead-plain", lane: docs, title: "Rewrite the lanes guide", state: "running", minutesAgo: 3,
           preview: "Updating the screenshots for the new lane header."),
     ]
-    return fixture(rows: rows, lanes: [primary, hub, perf, sim, docs])
+    return fixture(rows: rows + Self.rows, lanes: [primary, hub, perf, sim, docs])
   }
 
   /// `work-list-states`: one lane per new row state from the provider work:
@@ -5612,7 +5657,7 @@ enum WorkNewChatPreviewFixtures {
       ],
       accounts: [
         MobileUsageAccount(id: "claude-personal", provider: "claude", email: "arul@example.com", plan: "Claude Max", machines: machine, url: "https://claude.ai/settings/usage"),
-        MobileUsageAccount(id: "claude-work", provider: "claude", email: "arul@versic.dev", plan: "Claude Team", machines: machine, url: "https://claude.ai/settings/usage"),
+        MobileUsageAccount(id: "claude-work", provider: "claude", email: "ada@work.example", plan: "Claude Team", machines: machine, url: "https://claude.ai/settings/usage"),
         MobileUsageAccount(id: "codex-personal", provider: "codex", email: "arul@example.com", plan: "ChatGPT Pro", machines: machine, url: "https://chatgpt.com/codex/settings/usage"),
         MobileUsageAccount(id: "antigravity-local", provider: "antigravity", email: "arul@example.com", plan: "Antigravity Starter Quota", machines: machine, url: "https://one.google.com/ai/credits"),
       ],
