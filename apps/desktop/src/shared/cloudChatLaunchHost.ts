@@ -1192,18 +1192,21 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
         // It goes on where this card already follows it: that computer says how far it is.
         const { attempt } = known;
         if (await readBrain(known) !== "unread" || !isCurrent(known, attempt)) return;
+        // Its card of now: an event of its computer can have come during the read, and then that one is newer.
+        const { snapshot: now } = known;
+        if (now.phase !== "failed") return;
         known.server = server;
         if (server.state === "done" && !known.waiting.length) {
           complete(known);
           return;
         }
         // It doesn't answer, and the server says that the launch goes on: so it does here, and the poll follows it.
-        for (const stage of snapshot.stages) if (stage.status === "failed") setChatLaunchStage(snapshot, stage.id, "pending", nowIso());
-        snapshot.phase = "running";
-        snapshot.error = null;
-        snapshot.endedAt = null;
-        delete state.retryRefused;
-        state.checking = true;
+        for (const stage of now.stages) if (stage.status === "failed") setChatLaunchStage(now, stage.id, "pending", nowIso());
+        now.phase = "running";
+        now.error = null;
+        now.endedAt = null;
+        delete now.cloud.retryRefused;
+        now.cloud.checking = true;
         publish(known);
         return;
       }
