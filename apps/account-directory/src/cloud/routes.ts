@@ -130,6 +130,7 @@ import {
   CLOUD_LAUNCH_CLEANUP_DELETE_REASON,
   CLOUD_REPO_SNAPSHOT_METADATA,
   CLOUD_SNAPSHOT_ENV,
+  CLOUD_SAVE_ADE_TOO_OLD_SENTENCE,
   CLOUD_SAVE_FILES_LEFT_SENTENCE,
   CLOUD_WORK_NOT_SAVED_CODE,
 } from "./contract";
@@ -2767,18 +2768,19 @@ async function handOverEditsOfLeftComputer(env: CloudEnv, computer: ComputerRow)
  */
 function refusedDelete({ code, reason, unsaved }: DeleteRefusal, { savedOnly, checked, user, asks }: { savedOnly: boolean; checked: boolean; user: boolean; asks: boolean }): Response {
   if (code === "computer_deleting") return fail(code, "This lane is being deleted.", 409);
-  const why = reason === CLOUD_SAVE_FILES_LEFT_SENTENCE ? IGNORED_FILES_LEFT_OUT_MESSAGE : reason;
-  // A person can always say to delete it without a copy, also after a look at the saved one: DAEX may never get surer.
-  if (unsaved && (user || !savedOnly)) return laneNotSaved(why, asks);
+  if (unsaved && (user || !savedOnly)) {
+    // Older apps cannot ask the person about deleting without a copy. A confirmed save still works on every version.
+    const needsCloudUpdate = reason === CLOUD_SAVE_FILES_LEFT_SENTENCE || reason === CLOUD_SAVE_ADE_TOO_OLD_SENTENCE;
+    if (user && !asks) {
+      const next = needsCloudUpdate ? "Then open the lane once so its Cloud computer can update too." : reason;
+      return fail(CLOUD_WORK_NOT_SAVED_CODE, `Update DAEX before deleting this lane. ${next}`, 409);
+    }
+    const why = needsCloudUpdate ? "Open this lane once to update DAEX on its Cloud computer, then try again." : reason;
+    return fail(CLOUD_WORK_NOT_SAVED_CODE, asks ? why : `${why} Nothing was deleted. To delete the lane without a saved copy, update DAEX and delete it again.`, 409);
+  }
   if (!savedOnly) return fail(code, reason, 409);
   return fail(code === BACKUP_INCOMPLETE_CODE || (code === WORK_CHANGED_CODE && !checked) ? BACKUP_NOT_CURRENT_CODE : code, reason, 409);
 }
-
-/** `asks`: the client offers "Delete without a copy" itself; an older one is told where to. */
-const laneNotSaved = (why: string, asks: boolean): Response =>
-  fail(CLOUD_WORK_NOT_SAVED_CODE, asks ? why : `${why} Nothing was deleted. To delete the lane without a saved copy, update DAEX and delete it again.`, 409);
-
-const IGNORED_FILES_LEFT_OUT_MESSAGE = "The DAEX on this lane's computer is too old to save the files that Git ignores, such as .env. Use the lane once so that it updates, then delete it.";
 
 /**
  * `DELETE /cloud/instances/:id` once its body is read (`who`, `reason`,
