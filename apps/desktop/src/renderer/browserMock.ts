@@ -11553,6 +11553,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           activeWatcherCount: 0,
           envInitialized: false,
           canKeepChats: true,
+          canBindBranch: true,
         },
         openFolder: undefined, revealWorktree: undefined, revealLeftoverWorktree: undefined,
         deleteLeftoverWorktree: { removed: false },

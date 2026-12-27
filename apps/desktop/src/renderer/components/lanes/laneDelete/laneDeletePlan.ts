@@ -70,6 +70,8 @@ export type LaneDeleteWork = {
   /** DAEX keeps a copy of the work for 30 days. */
   copyKept: boolean;
   githubBranch: boolean | null;
+  /** Exact local branch when the opener (for example History) could not read one. */
+  checkedBranchRef?: string | null;
   canKeepChats: boolean;
   /** This DAEX can bind a GitHub branch delete to the lane's own remote branch. */
   canBindBranch?: boolean;
@@ -116,6 +118,7 @@ async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding |
     message: null,
     copyKept: true,
     githubBranch: risk.remoteBranchExists,
+    checkedBranchRef: risk.branchRef,
     // Keeping chats needs a host that understands the protected delete request.
     canKeepChats: risk.canKeepChats === true && risk.canBindBranch === true,
     canBindBranch: risk.canBindBranch === true,
@@ -518,8 +521,12 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
-  const unordered = targets.map((target): LaneDeleteRow => {
-    const known = work[target.key] ?? null;
+  const unordered = targets.map((original): LaneDeleteRow => {
+    const known = work[original.key] ?? null;
+    // Fill a missing branch before showing the choices. Never replace one already named.
+    const target = original.place.kind === "local" && original.branchRef == null && known?.checkedBranchRef != null
+      ? { ...original, branchRef: known.checkedBranchRef }
+      : original;
     const wanted = own[target.key] ?? shared;
     const state = (choice: LaneDeleteChoice) => laneDeleteChoiceState(target, known, choice, wanted[choice], repository);
     const choices = { localBranch: state("localBranch"), githubBranch: state("githubBranch"), keepChats: state("keepChats") };
