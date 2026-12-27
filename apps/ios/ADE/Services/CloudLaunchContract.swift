@@ -250,8 +250,9 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// Failed, or cancelled from some device.
   var failed: Bool { state == "failed" || state == "cancelled" }
   var cancelled: Bool { state == "cancelled" }
-  /// Desktop `cloudLaunchComputerGone`: the server says so. A list that leaves the computer out proves nothing.
-  var computerGone: Bool { computerDeleted == true || computerDeletedBy != nil }
+  /// Desktop `cloudLaunchComputerGone`: the server says so. A list that leaves the computer out proves nothing. A launch
+  /// that the person cancelled is only cancelled, although its computer went with it.
+  var computerGone: Bool { computerDeleted == true || (computerDeletedBy != nil && (state != "cancelled" || agentStarted)) }
   /// Its lane was deleted, before or after the agent started: nothing failed, and nothing is left to open.
   var laneDeleted: Bool { computerGone && (state != "failed" || agentStarted) }
   /// Desktop `cloudLaunchAgentStarted`: the agent took its first message.
@@ -295,10 +296,10 @@ func cloudLaunchRetryRoute(held: CloudLaunchRecord, server: CloudLaunchRecord?) 
   return server.agentBegan && server.instanceId != nil ? .computer : .server
 }
 
-/// Desktop `CLOUD_LAUNCH_UNKNOWN_SENTENCE`, word for word.
 /// For all that a launch had to send when it ended with its computer (`LAUNCH_CHECK_THE_CHAT` on the desktop). It never
 /// says that nothing was sent: an answer from there can be lost.
 let cloudLaunchCheckTheChat = "Check the chat, and send it again if it isn't there."
+/// Desktop `CLOUD_LAUNCH_UNKNOWN_SENTENCE`, word for word.
 let cloudLaunchUnknownSentence = "\(Brand.cloudName) no longer has this launch. Check the chat, and send the prompt in a new chat if it isn't there."
 
 /// Per-repo warm snapshot metadata on a cloud launch (`CloudLaunchSnapshotInfo` in contract.ts).

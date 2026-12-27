@@ -443,7 +443,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     deps.onComputersChanged?.();
   };
 
-  /** The lane was deleted with its computer after its agent started: nothing failed, and the card says so in one line. */
+  /** The lane was deleted with its computer (`lane_deleted`): nothing failed, and the card says so in one line. */
   const endLaneDeleted = (record: HeldLaunch, server: CloudLaunchRecord): void => {
     const { snapshot } = record;
     record.attempt = {};
@@ -456,12 +456,6 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     }
     record.serverMessages = record.serverMessages.map((message) => ({ ...message, state: "failed", error: LAUNCH_MESSAGE_LOST_SENTENCE }));
     record.brainQueued = [];
-    if (snapshot.kind !== "lane") {
-      snapshot.sessionId = server.sessionId ?? snapshot.sessionId;
-      snapshot.sessionCreated = snapshot.agentStarted = true;
-    }
-    snapshot.laneCreated = true;
-    snapshot.cloud.retryRefused = false;
     markCloudLaunchLaneDeleted(snapshot, server, record.ownClock ? nowIso() : new Date(server.updatedAt).toISOString());
     publish(record);
     void dropConnection(snapshot.cloud);

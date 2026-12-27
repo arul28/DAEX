@@ -432,10 +432,10 @@ final class CloudSizesTests: XCTestCase {
 
   /// The server's answer decides a Retry, as on the desktop (`cloudLaunchRetryRoute`): no prompt runs twice.
   func testARetryAsksTheServerWhereItGoes() throws {
-    func record(_ state: String, instance: String? = "box-1", agent: String = "pending", gone: String? = nil) throws -> CloudLaunchRecord {
+    func record(_ state: String, instance: String? = "box-1", agent: String = "pending", gone: String? = nil, ended: Bool = true) throws -> CloudLaunchRecord {
       var fields: [String: Any] = ["launchId": "l1", "state": state, "stages": [["id": "agent", "label": "Start", "status": agent]]]
       fields["instanceId"] = instance
-      if let gone { fields["computerDeleted"] = true; fields["computerDeletedBy"] = gone }
+      if let gone { fields["computerDeletedBy"] = gone; if ended { fields["computerDeleted"] = true } }
       return try JSONDecoder().decode(CloudLaunchRecord.self, from: JSONSerialization.data(withJSONObject: fields))
     }
     let held = try record("failed")
@@ -452,5 +452,6 @@ final class CloudSizesTests: XCTestCase {
     ]
     for (server, route, why) in cases { XCTAssertEqual(cloudLaunchRetryRoute(held: held, server: server), route, why) }
     XCTAssertEqual(cloudLaunchRetryRoute(held: try record("draft", instance: nil), server: nil), .server)
+    XCTAssertFalse(try record("cancelled", gone: "person", ended: false).laneDeleted, "a plain Cancel deletes its computer too")
   }
 }

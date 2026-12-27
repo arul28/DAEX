@@ -150,22 +150,27 @@ export function markCloudLaunchCancelled(snapshot: ChatLaunchSnapshot, nowIso: s
 }
 
 /**
- * The lane is gone with its computer, but the launch did not fail: its agent had started. A step that still ran in the
- * background is skipped, and nothing leads to that computer any more. When the agent did not surely start, the card says
- * what to do about the prompt.
+ * The lane is gone with its computer, but the launch did not fail (`lane_deleted`). A step that still ran is skipped, and
+ * nothing leads to that computer any more. When the agent did not surely start, the card says what to do about the prompt.
  */
 export function markCloudLaunchLaneDeleted(snapshot: CloudChatLaunchSnapshot, server: CloudLaunchRecord, nowIso: string): void {
+  const chat = snapshot.kind !== "lane";
+  const started = snapshot.agentStarted || cloudLaunchAgentStarted(server);
   for (const stage of snapshot.stages) {
     if (!isFinishedStage(stage)) setChatLaunchStage(snapshot, stage.id, "skipped", nowIso, { error: null });
   }
-  snapshot.phase = "completed";
+  if (started) snapshot.laneCreated = true;
+  if (chat && started) {
+    snapshot.sessionId = server.sessionId ?? snapshot.sessionId;
+    snapshot.sessionCreated = snapshot.agentStarted = true;
+  }
+  snapshot.phase = started ? "completed" : "cancelled";
   snapshot.error = null;
   snapshot.endedAt = nowIso;
   snapshot.queuedMessages = [];
   snapshot.cloud.computerGone = true;
-  snapshot.cloud.endNote = snapshot.kind === "lane" || cloudLaunchAgentStarted(server)
-    ? null
-    : [LAUNCH_CHECK_THE_CHAT, server.endNote?.trim()].filter(Boolean).join(" ");
+  snapshot.cloud.retryRefused = false;
+  snapshot.cloud.endNote = !chat || started ? null : [LAUNCH_CHECK_THE_CHAT, server.endNote?.trim()].filter(Boolean).join(" ");
 }
 
 /** The server says that the launch is done, and its computer can't be read (or keeps no launch any more): every row is done. */
@@ -265,9 +270,13 @@ export function cloudLaunchAgentStarted(server: CloudLaunchRecord): boolean {
   return server.state === "done" || ["done", "warning"].includes(agentStatus(server));
 }
 
-/** The computer that the launch's lane was on last is deleted, whoever did it. */
+/**
+ * The computer that the launch's lane was on last is deleted, whoever did it. A launch that the person cancelled is only
+ * cancelled, although its computer went with it.
+ */
 export function cloudLaunchComputerGone(server: CloudLaunchRecord): boolean {
-  return server.computerDeleted === true || server.computerDeletedBy != null;
+  return server.computerDeleted === true
+    || (server.computerDeletedBy != null && (server.state !== "cancelled" || cloudLaunchAgentStarted(server)));
 }
 
 /**
@@ -276,7 +285,7 @@ export function cloudLaunchComputerGone(server: CloudLaunchRecord): boolean {
  * - `goes_on`: no answer (`undefined`), or nothing ended.
  * - `elsewhere`: a Retry on another device gave it another computer, which is the one to follow.
  * - `unknown`: the server has no such launch any more (`null`: its record expired).
- * - `lane_deleted`: its agent had started, and its computer is gone. Nothing failed.
+ * - `lane_deleted`: its computer is gone, and its agent had started or a person deleted the lane before that. Nothing failed.
  * - `cancelled`, `failed`: as the server says.
  */
 export type CloudLaunchVerdict = "goes_on" | "elsewhere" | "unknown" | "lane_deleted" | "cancelled" | "failed";
@@ -287,7 +296,7 @@ export function cloudLaunchVerdict(server: CloudLaunchRecord | null | undefined,
   const ended = server.state === "cancelled" || server.state === "failed";
   // A Retry that has no computer yet moved on too; one that ended without a computer only ended.
   if (instanceId && server.instanceId !== instanceId && (server.instanceId || !ended)) return "elsewhere";
-  if (cloudLaunchAgentStarted(server) && cloudLaunchComputerGone(server)) return "lane_deleted";
+  if (cloudLaunchComputerGone(server) && (server.state === "cancelled" || cloudLaunchAgentStarted(server))) return "lane_deleted";
   return ended ? server.state as "cancelled" | "failed" : "goes_on";
 }
 

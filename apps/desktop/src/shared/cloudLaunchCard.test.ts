@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CloudLaunchRecord } from "../../../account-directory/src/cloud/contract";
-import { cloudLaunchComputerWords, setupSizePastCard, takeCloudLaunchSize, type CloudChatLaunchSnapshot } from "./cloudLaunchCard";
+import { cloudLaunchComputerWords, cloudLaunchRetryRoute, cloudLaunchVerdict, setupSizePastCard, takeCloudLaunchSize, type CloudChatLaunchSnapshot } from "./cloudLaunchCard";
 import type { ChatLaunchStage } from "./types/chatLaunch";
 
 /** A launch card at a size, as much of it as its size needs. */
@@ -41,5 +41,28 @@ describe("a cloud launch whose setup moved its computer up", () => {
     expect(takeCloudLaunchSize(held, at({ sizeId: "medium", autoSize: { from: "small", to: "medium", why: "remembered" } }))).toBe(true);
     expect(held.cloud.shapeId).toBeUndefined();
     expect(held.cloud.sizeNote).toBe("Medium: this repo's setup needed more than 4 GB before.");
+  });
+});
+
+// Only the server's answer about the same computer ends a launch, and no prompt runs twice.
+describe("what the server's answer about a launch means", () => {
+  const box = { instanceId: "box-1", handedOff: true };
+  const said = (state: CloudLaunchRecord["state"], agent: string, rest: Partial<CloudLaunchRecord> = {}) =>
+    ({ state, instanceId: "box-1", stages: [{ id: "agent", label: "Start", status: agent }], ...rest }) as CloudLaunchRecord;
+  const lost = { computerDeleted: true, computerDeletedBy: "other" } as const;
+  const deleted = { computerDeleted: true, computerDeletedBy: "person" } as const;
+  it.each<[string, CloudLaunchRecord | null, string, string]>([
+    ["a launch it no longer has", null, "unknown", "refused"],
+    ["a launch that still runs", said("running", "running"), "goes_on", "computer"],
+    ["another computer: retried elsewhere", said("done", "done", { instanceId: "box-2", ...lost }), "elsewhere", "follow"],
+    ["the lane deleted after the agent started", said("cancelled", "done", deleted), "lane_deleted", "follow"],
+    ["the lane deleted before the agent started", said("cancelled", "pending", deleted), "lane_deleted", "follow"],
+    ["a plain Cancel, which deletes the computer too", said("cancelled", "pending", { computerDeletedBy: "person" }), "cancelled", "follow"],
+    ["an older server's cancel", said("cancelled", "pending"), "cancelled", "follow"],
+    ["a computer lost before the agent", said("failed", "pending", lost), "failed", "server"],
+    ["a computer lost while the agent started", said("failed", "failed", lost), "failed", "refused"],
+    ["a failure on a computer that is there", said("failed", "failed"), "failed", "computer"],
+  ])("%s", (_label, server, verdict, route) => {
+    expect([cloudLaunchVerdict(server, "box-1"), cloudLaunchRetryRoute(server, box)]).toEqual([verdict, route]);
   });
 });

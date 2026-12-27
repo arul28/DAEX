@@ -475,12 +475,6 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const changed = showCloudLaunchComputerGone(snapshot.cloud, server);
     stopFollowing(launchId);
     if (verdict === "lane_deleted" || (gone && snapshot.agentStarted)) {
-      snapshot.cloud.retryRefused = false;
-      if (snapshot.kind !== "lane") {
-        snapshot.sessionId = server.sessionId ?? snapshot.sessionId;
-        snapshot.sessionCreated = snapshot.agentStarted = true;
-      }
-      snapshot.laneCreated = true;
       const unsent = snapshot.queuedMessages.filter((message) => record.pendingMessageIds.includes(message.id));
       markCloudLaunchLaneDeleted(snapshot, server, nowIso());
       // What the person typed and no computer took stays on the card, and says what to do.
