@@ -672,7 +672,7 @@ describe("DAEX Lead milestone reporting provenance", () => {
           yield { type: "stream_event", event: { type: "message_start", message: { id: `m-${Math.random()}` } } };
           yield { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } };
           yield { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Checked and updated." } } };
-          if (quietLeadId && sentPrompts.at(-1)?.includes("Finished check.")) {
+          if (quietLeadId && sentPrompts.at(-1)?.includes("C-read-fail")) {
             service.postLeadUserUpdate({ sessionId: quietLeadId, text: "#7005 verified." });
             service.markLeadTurnSilent({ sessionId: quietLeadId });
           }
