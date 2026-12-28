@@ -225,7 +225,7 @@ async function assertPackagedResolutionCliHelp() {
         cwd: appDir,
         // The copy sits outside the checkout, so the CLI would hand the call to an installed
         // DAEX on PATH; this checks the built file, so it must run itself.
-        env: { ...process.env, NODE_PATH: nodeModules, ADE_CLI_NO_DELEGATE: "1" },
+        env: { ...process.env, NODE_PATH: nodeModules, ADE_CLI_NO_DELEGATE: "1", DO_NOT_TRACK: "1" },
       }));
     } catch (error) {
       const stderr = error && typeof error === "object" && "stderr" in error ? String(error.stderr) : "";
@@ -435,6 +435,8 @@ async function assertPackagedResolutionClaudeUsageFallback({
     USER: "daex-verify-iso",
     LOGNAME: "daex-verify-iso",
     NODE_PATH: nodeModules,
+    // This isolated release build runs without the CI markers that normally prevent telemetry.
+    DO_NOT_TRACK: "1",
     ADE_CLI_NO_DELEGATE: "1",
     ADE_TAILSCALE_SERVE: "0",
     ADE_USAGE_FORCE_POLL: "1",
