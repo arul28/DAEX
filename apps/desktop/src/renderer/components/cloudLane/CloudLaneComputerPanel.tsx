@@ -6,7 +6,7 @@ import type { TerminalSessionSummary } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
-import { rootAppStoreApi, useRootAppStore } from "../../state/appStore";
+import { useRootAppStore } from "../../state/appStore";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import { CloudTierChangeDialog, type CloudSizeDialogMode } from "./CloudTierChangeDialog";
@@ -182,7 +182,7 @@ export function CloudLaneComputerPanel({
           </button>
         </ManageRow>
         {life ? (
-          <ManageRow icon={<Trash size={14} />} title="Delete lane and computer" hint="Its chats go too, unless you keep them." tone="crit">
+          <ManageRow icon={<Trash size={14} />} title="Delete lane" hint="Its chats go too, unless you keep them." tone="crit">
             <button type="button" className="kit-btn" data-size="sm" data-tone="crit" onClick={onDelete}>Delete…</button>
           </ManageRow>
         ) : null}
@@ -190,15 +190,6 @@ export function CloudLaneComputerPanel({
       {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={laneName} initialMode={sizing} onClose={() => setSizing(null)} /> : null}
     </div>
   );
-}
-
-/** How many of a lane's chats run a turn now, read once (a menu's Stop now asks first when any do). */
-export function laneRunningChatCountNow(laneId: string): number {
-  const state = rootAppStoreApi.getState();
-  return runningChatIds([
-    ...Object.values(state.sessionsCacheByProject).flat(),
-    ...Object.values(state.crossMachineLanesByMachineId).flatMap((entry) => entry.sessions),
-  ], laneId).split(" ").filter(Boolean).length;
 }
 
 /** The ids of a lane's chats whose turn runs, once each, as one string: a store read that only changes when they do. */

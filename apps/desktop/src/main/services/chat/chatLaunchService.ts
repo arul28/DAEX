@@ -1,4 +1,9 @@
+import type { CliOpeningSubmit } from "../../../shared/sessionInputOrigin";
+import type { PtyCreateArgs, PtyCreateResult } from "../../../shared/types";
+import { isLaunchProfile, LAUNCH_PROFILE_TOOL_TYPE } from "../../../shared/cliLaunch";
+import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
 import { randomUUID } from "node:crypto";
+import { reportLaunchFailure } from "./chatServiceProblem";
 import type {
   AgentChatCreateArgs,
   AgentChatEventEnvelope,
@@ -132,6 +137,7 @@ type LaneServiceLike = {
 type ReservedLaneIdentity = Pick<LaneSummary, "id" | "name" | "branchRef" | "baseRef" | "worktreePath">;
 
 type AgentChatServiceLike = {
+  typeIntoAgentCliWhenFree?(args: { sessionId: string; text: string; holdUntilFree: true; clientMessageId?: string }): Promise<{ outcome: string }>;
   createSession: (args: AgentChatCreateArgs) => Promise<AgentChatSession>;
   sendMessage(args: AgentChatSendArgs, options: { awaitDispatch?: boolean; routeActiveToSteer: true }): Promise<unknown>;
   sendMessage(args: AgentChatSendArgs): Promise<unknown>;
@@ -235,6 +241,10 @@ export type ChatLaunchServiceDeps = {
   /** The project checkout: on an ADE Cloud computer a lane gets its saved work there (`cloudLaneRestoreHook.ts`). */
   projectRoot?: string;
   agentChatService: AgentChatServiceLike;
+  ptyService?: {
+    create(args: PtyCreateArgs, internal?: { openingSubmit?: CliOpeningSubmit }): Promise<PtyCreateResult>;
+    dispose(args: { sessionId: string; ptyId: string }): unknown;
+  };
   /**
    * Links a lane to its pull request (`prService.linkToLane`), for an
    * existing-branch launch that names one. Unset: the lane stays unlinked.
@@ -293,6 +303,8 @@ type SetupShort = { short: "disk" | "memory"; steps: LaneEnvInitProgress["steps"
 
 type LaunchRuntime = LaneSetupCardState & QueuedDeliveryState & {
   abort: AbortController;
+  /** Cloud checks sign-in during checkout. Only agent creation waits for it. */
+  beforeAgent?: (signal: AbortSignal) => Promise<ChatLaunchArgs>;
   /** The running pipeline; Retry/Start anyway re-enter through it, Cancel awaits it. */
   pipeline: Promise<void> | null;
   /** The in-flight environment setup, reused when the pipeline re-enters. */
@@ -1340,7 +1352,18 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
 
   const queuedDelivery = createQueuedMessageDelivery({
     logger,
-    sendMessage: (args, options) => deps.agentChatService.sendMessage(args, options),
+    sendMessage: async (args, options, kind) => {
+      if (kind !== "cli") return deps.agentChatService.sendMessage(args, options);
+      if (!deps.agentChatService.typeIntoAgentCliWhenFree) throw new Error("CLI sessions are unavailable.");
+      const files = args.attachments?.map((file) => file.type === "image-url" ? file.url : file.path) ?? [];
+      const result = await deps.agentChatService.typeIntoAgentCliWhenFree({
+        sessionId: args.sessionId,
+        text: [...files, args.text].filter(Boolean).join("\n"),
+        holdUntilFree: true,
+        clientMessageId: args.clientSendId?.slice(0, 128),
+      });
+      if (result.outcome !== "delivered" && result.outcome !== "held") throw new Error("The CLI could not take this message.");
+    },
     stateFor: runtimeFor,
     publish: (record) => publish(record),
     isDisposed: () => disposed,
@@ -1480,6 +1503,55 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
   };
 
+  const runCliAgentStage = async (record: LaunchRecord): Promise<void> => {
+    const { provider, snapshot, cli } = record;
+    const pty = deps.ptyService;
+    if (!pty || !isLaunchProfile(provider) || provider === "shell") throw new Error("Choose a CLI provider.");
+    assertCliModelAllowed(snapshot.modelId, cli?.model);
+    noteCliBranchNamingSkipped(record);
+    setStage(record, "agent", "running");
+    publish(record);
+    const runtime = runtimeFor(snapshot.launchId);
+    if (runtime.serverAnswered) await Promise.race([
+      runtime.serverAnswered(),
+      delay(FIRST_MESSAGE_HOLD_MS),
+      new Promise((resolve) => runtime.abort.signal.addEventListener("abort", resolve, { once: true })),
+    ]);
+    assertActive(record);
+    const files = snapshot.prompt.attachments.map((file) => file.type === "image-url" ? file.url : file.path);
+    const initialPrompt = [files.length ? "Attached files and images:\n" + files.join("\n") : "", snapshot.prompt.text]
+      .filter(Boolean).join("\n\n");
+    const { orchestrationParentSessionId, spawnKind, workGroup, childReportMode: _reportMode, noParent: _noParent, ...controls } = cli ?? {};
+    const result = await pty.create({
+      sessionId: snapshot.launchId,
+      allowNewSessionId: true,
+      chatSessionId: snapshot.launchId,
+      ...(orchestrationParentSessionId ? {
+        spawnLineage: { parentChatSessionId: orchestrationParentSessionId, spawnKind: spawnKind ?? "subagent" },
+      } : {}),
+      ...(workGroup ? { workGroup } : {}),
+      laneId: snapshot.laneId,
+      title: snapshot.title,
+      tracked: true,
+      cols: 120,
+      rows: 36,
+      toolType: LAUNCH_PROFILE_TOOL_TYPE[provider],
+      ...(stageOf(record, "environment")?.status === "running" ? { env: { DAEX_LANE_SETUP: "running" } } : {}),
+      ...(record.laneConfig?.linearIssue ? { linearIssues: [record.laneConfig.linearIssue] } : {}),
+      runtimeCliLaunch: { permissionMode: "default", ...controls, provider, model: cli?.model ?? snapshot.modelId, initialPrompt },
+    }, record.openingSubmit ? { openingSubmit: record.openingSubmit } : undefined);
+    if (runtime.abort.signal.aborted) {
+      await pty.dispose({ sessionId: result.sessionId, ptyId: result.ptyId });
+      throw new LaunchCancelledError();
+    }
+    snapshot.sessionId = result.sessionId;
+    snapshot.agentStarted = snapshot.sessionCreated = true;
+    record.messageSent = true;
+    setStage(record, "agent", "done");
+    publish(record);
+    await deliverQueuedMessages(record);
+  };
+
   const runChatAgentStage = async (record: LaunchRecord): Promise<void> => {
     const chat = record.chat;
     if (!chat) throw new Error("Chat launch is missing its chat arguments.");
@@ -1590,13 +1662,32 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       }
 
       activeStage = "agent";
+      if (runtime.beforeAgent) {
+        let ready: ChatLaunchArgs;
+        try {
+          ready = await runtime.beforeAgent(runtime.abort.signal);
+        } catch (error) {
+          assertActive(record);
+          // No agent ran. Keep its row pending so a sign-in timeout cannot
+          // look like an agent that already received the opening message.
+          record.snapshot.phase = "failed";
+          record.snapshot.error = getErrorMessage(error);
+          publish(record);
+          return;
+        }
+        assertActive(record);
+        runtime.beforeAgent = undefined;
+        record.provider = ready.provider ?? record.provider;
+        record.snapshot.modelId = ready.modelId ?? record.snapshot.modelId;
+        if (ready.chat && (ready.chat.create.provider !== record.chat?.create.provider || ready.chat.create.modelId !== record.chat?.create.modelId)) {
+          record.chat = ready.chat;
+        }
+        if (ready.cli) record.cli = ready.cli;
+      }
       if (record.snapshot.kind === "chat") {
         await runChatAgentStage(record);
       } else if (record.snapshot.kind === "cli" && !record.snapshot.agentStarted) {
-        noteCliBranchNamingSkipped(record);
-        setStage(record, "agent", "running");
-        record.snapshot.phase = "awaiting-client";
-        publish(record);
+        await runCliAgentStage(record);
       }
 
       if (environmentDone) {
@@ -1613,6 +1704,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     } catch (error) {
       if (error instanceof LaunchCancelledError || record.snapshot.phase === "cancelled") return;
       const message = getErrorMessage(error);
+      if (!disposed) reportLaunchFailure(error, activeStage, record.snapshot.kind);
       logger.warn("chat_launch.stage_failed", { launchId, stage: activeStage, error: message });
       failLaunch(record, activeStage, message);
     }
@@ -1638,7 +1730,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   // Public API
   // ---------------------------------------------------------------------------
 
-  const start = async (args: ChatLaunchArgs): Promise<ChatLaunchSnapshot> => {
+  const start = async (args: ChatLaunchArgs, beforeAgent?: LaunchRuntime["beforeAgent"], openingSubmit?: CliOpeningSubmit): Promise<ChatLaunchSnapshot> => {
     if (disposed) throw new Error("Chat launch service is shutting down.");
     const launchId = requireLaunchId(args?.launchId);
     const existing = records.get(launchId);
@@ -1652,6 +1744,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
 
     const kind = chatLaunchKindOf(args.kind);
+    if (kind === "cli") assertCliModelAllowed(args.modelId, args.cli?.model);
     let chat: ChatLaunchChatArgs | null = null;
     if (kind === "chat") {
       // Untrusted payloads were already parsed by `parseChatLaunchArgs` (chatLaunchArgs.ts).
@@ -1691,6 +1784,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     const record: LaunchRecord = {
       snapshot,
       chat,
+      cli: args.cli,
+      ...(kind === "cli" && openingSubmit ? { openingSubmit } : {}),
       start,
       laneConfig,
       provider: args.provider ?? chat?.create.provider ?? null,
@@ -1703,6 +1798,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       roomMark: null,
     };
     records.set(launchId, record);
+    if (typeof beforeAgent === "function") runtimeFor(launchId).beforeAgent = beforeAgent;
     publish(record);
     logger.info("chat_launch.started", {
       launchId,
@@ -1881,17 +1977,6 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
         if (stage.id === "environment" && !record.startNowRequested) record.backgroundSetup = undefined;
       }
     }
-    if (record.snapshot.kind === "cli" && record.snapshot.laneCreated) {
-      // The lane is fine; hand the CLI start back to the launching client.
-      const environment = stageOf(record, "environment");
-      if (!environment || environment.status === "done" || environment.status === "skipped") {
-        setStage(record, "agent", "running");
-        record.snapshot.phase = "awaiting-client";
-        record.snapshot.error = null;
-        publish(record);
-        return cloneSnapshot(record.snapshot);
-      }
-    }
     record.snapshot.phase = "running";
     record.snapshot.error = null;
     // A retry is a new attempt: the card's clock counted from the first one,
@@ -1961,7 +2046,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     const messageId = args.clientSendId ?? randomUUID();
     if (delivering && record.snapshot.queuedMessages.length === 0) {
       // Too late to queue here and nothing waits ahead of it: a normal send.
-      await sendChatMessage(record.snapshot.sessionId!, { ...args, text, clientSendId: messageId });
+      await sendChatMessage(record.snapshot.sessionId!, { ...args, text, clientSendId: messageId }, record.snapshot.kind);
       return cloneSnapshot(record.snapshot);
     }
     if (record.snapshot.queuedMessages.length >= MAX_QUEUED_MESSAGES) {

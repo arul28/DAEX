@@ -11,6 +11,11 @@ one when the person asks it to in that chat.
 A scout is not a lane or a subagent. Those are throwaway work for one task; a
 scout stays until the person deletes it, and only the person can.
 
+An always-on Scout cannot use a Claude subscription, even on a computer
+signed in to Claude Code. Use an Anthropic API key, Bedrock, Vertex AI, a
+custom provider or another provider. See the
+[unattended run checks](../automations/guardrails.md#unattended-claude-runs).
+
 The code name is `bot`/`bots`: types, files, IPC channels, routes, setting
 keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 `BRAND.BOTS_NAME`, `BOTS_TAB_LABEL`, `BOT_NOUN` and `BOTS_NOUN` (Swift:
@@ -133,8 +138,10 @@ before scouts, which is a person's general computer); the push relay holds
 the scout's `bots.deleted.<id>` tombstone and no live scout's `bots.home.<id>`
 names that computer (`POST /directory/scouts/release-facts`, read-only,
 directory secret); and it rests with every lane's work saved, or it never
-joined the account, and it is not in a move, an update or a server job. One that
-joined and has no current save is kept. The delete is the person's own
+joined the account and its own ended launch says that nobody used it, and it is not in a move, an update or a server job. One that
+joined and has no current save is kept. One that never joined and may hold work
+is no Scout's any more after one try: it stays in the person's list, and one email
+tells them. The delete is the person's own
 (`DELETE /cloud/instances/:id` logic, `deleteComputerAsAsked`), reason
 `bot_deleted`, with `onlyIfRestedAt` from that rest, or under a claim
 (`idle_deleting_at`) for one that never joined. So billing, backups and the

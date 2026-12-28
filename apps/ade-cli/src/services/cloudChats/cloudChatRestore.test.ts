@@ -1,8 +1,10 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import { createCloudChatMessageQueue } from "./cloudChatMessageQueue";
 import { restoreCloudChat, restoreLaneChats, type CloudChatRestoreDeps } from "./cloudChatRestore";
 
@@ -20,13 +22,14 @@ describe("restoreCloudChat for a CLI", () => {
   const setup = (saved: { copy: boolean; moveFails?: boolean; failedReads?: number }) => {
     const steps: string[] = [];
     const groups: unknown[] = [];
+    const places: unknown[] = [];
     let failedReads = saved.failedReads ?? 0;
     const warnings: string[] = [];
     const api = {
       savedSession: async (machineKey: string) => {
         if (failedReads-- > 0) throw new Error("DAEX Cloud is busy.");
         return saved.copy && machineKey === "key-old"
-          ? { session: { kind: "cli", toolType: "claude", title: "Fix the login page", workGroup: { id: "wg-1", name: "Group" } }, format: "text", text: "$ ready\n" }
+          ? { session: { kind: "cli", toolType: "claude", title: "Fix the login page", workGroup: { id: "wg-1", name: "Group" }, parentChatId: "lead-1", spawnKind: "peer", startedAt: "2026-07-01T00:00:00.000Z", statusNote: "Reading" }, format: "text", text: "$ ready\n" }
           : null;
       },
       capsuleManifest: async (machineKey: string) => (machineKey === "key-old"
@@ -48,19 +51,35 @@ describe("restoreCloudChat for a CLI", () => {
       adopt: async () => true,
       hold: () => {},
       release: () => {},
-      restoreCli: async (args: { sessionId: string; capsule: unknown; workGroup?: unknown }) => {
+      restoreCli: async (args: { sessionId: string; capsule: unknown; workGroup?: unknown; parentChatId?: unknown; spawnKind?: unknown; startedAt?: unknown; statusNote?: unknown }) => {
         groups.push(args.workGroup);
+        places.push([args.parentChatId, args.spawnKind, args.startedAt, args.statusNote]);
         steps.push(`restore ${args.sessionId} ${args.capsule ? "with capsule" : "fresh"}`);
         return { sessionId: args.sessionId, restoredWith: "capsule" as const };
       },
     } satisfies CloudChatRestoreDeps;
     const args = { fromMachineKey: "key-old", chatId: "cli-1", laneId: "lane-1", modelId: null, prompt: "Go on.", clientMessageId: "m1", kind: "cli" as const };
-    return { steps, groups, warnings, run: () => restoreCloudChat(deps, args) };
+    return { api, steps, groups, places, warnings, run: () => restoreCloudChat(deps, args) };
   };
+
+  it("falls back to a fresh CLI after an unavailable or corrupt capsule, reporting only the corrupt one", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const busy = setup({ copy: true });
+      busy.api.readCapsulePart = async () => { throw new Error("busy"); };
+      await busy.run();
+      expect(issues).toEqual([]);
+      const damaged = setup({ copy: true });
+      damaged.api.readCapsulePart = async () => Buffer.alloc(capsuleBytes.length);
+      await damaged.run();
+      expect(damaged.steps[0]).toBe("restore cli-1 fresh");
+      expect(issues).toEqual([["brain", "cloud_restore", "capsule_corrupt"]]);
+    });
+  });
 
   it("moves the saved copy only after the CLI runs here, moves nothing for a capsule-only CLI, and keeps a running CLI when the move fails", async () => {
     const withCopy = setup({ copy: true });
     expect(await withCopy.run()).toMatchObject({ sessionId: "cli-1", promptSent: true, moved: true });
+    expect(withCopy.places).toEqual([["lead-1", "peer", "2026-07-01T00:00:00.000Z", "Reading"]]);
     expect(withCopy.steps).toEqual(["restore cli-1 with capsule", "move key-old/cli-1 -> key-new by newbox1234"]);
 
     // Its screen copy was pruned: the capsule alone restores it, and there is no copy to move.
@@ -318,3 +337,81 @@ describe("a queued message for a chat that is not here", () => {
       : ["m1 delivered", "m2 delivered", "send m1 to c1", "send m2 to c1"]]);
   });
 });
+
+it.each(["ready", "cancel", "timeout", "deferred", "held_for_sign_in", "settled", "ended", "fatal"])(
+  "drains sleeping CLI prompts in sequence with individual claims and reports (%s)", async (scenario) => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-batch-"));
+    const rows = [3, 1, 2].map((seq) => ({
+      seq, messageId: String(seq), text: String(seq), state: "queued", machineKey: "m", chatId: "cli", targetKind: "cli",
+    }));
+    const claims = new Map<string, string>();
+    const reports: string[] = [];
+    const typed: string[] = [];
+    let settle: ((submitted: boolean) => void) | undefined;
+    let first = true;
+    const api = {
+      computerMessages: async () => rows.filter((row) => ["queued", "sending"].includes(row.state)),
+      claimComputerMessage: async (_: string, id: string, claim: string) => {
+        const row = rows.find((item) => item.messageId === id)!;
+        if (claims.has(id)) expect(claims.get(id)).toBe(claim);
+        claims.set(id, claim);
+        if (id === "2" && first) {
+          if (scenario === "timeout") throw new CloudApiError("timeout", "timeout", 408);
+          if (scenario === "cancel") {
+            row.state = "cancelled";
+            throw new CloudApiError("taken", "message_taken", 409);
+          }
+        }
+        row.state = "sending";
+      },
+      reportComputerMessage: async (_: string, id: string, report: { state: string; claimId: string }) => {
+        expect(report.claimId).toBe(claims.get(id));
+        reports.push(id + " " + report.state);
+        rows.find((row) => row.messageId === id)!.state = report.state;
+      },
+    };
+    const start = () => createCloudChatMessageQueue({
+      instanceId: "computer", adeHome, logger: { info: () => {}, warn: () => {} }, api: async () => api as never,
+      locateChat: async () => ({ projectId: "project", rootPath: adeHome }),
+      sessionKind: async () => "cli", chatProvider: async () => "claude",
+      waitForChatIdle: async () => true, sendChatMessage: async () => { throw new Error("unexpected chat"); },
+      typeIntoCli: async (_, __, { text, onSignInSettled }) => {
+        typed.push(text);
+        if (scenario === "settled" && first) {
+          settle = onSignInSettled;
+          return "held_for_sign_in";
+        }
+        if (scenario === "fatal") throw new Error("CLI unavailable");
+        if ((scenario === "deferred" || scenario === "held_for_sign_in") && first) return scenario;
+        return scenario === "ended" ? "ended" : "delivered";
+      },
+    });
+    try {
+      vi.useFakeTimers();
+      const queue = start();
+      const restart = scenario === "held_for_sign_in";
+      const retry = scenario === "timeout" || scenario === "deferred" || restart || scenario === "settled";
+      expect((await queue.drain("wake")).done).toBe(!retry);
+      if (restart) {
+        expect(reports).toEqual([]);
+        expect(rows.every((row) => row.state === "sending")).toBe(true);
+        vi.clearAllTimers();
+      }
+      first = false;
+      if (scenario === "settled") {
+        settle!(true);
+        // The whole batch must be durable before the next async list returns.
+        expect(JSON.parse(fs.readFileSync(path.join(adeHome, "cloud/chat-messages.json"), "utf8")).sent).toEqual(["1", "2", "3"]);
+      }
+      if (retry) expect((await (restart ? start() : queue).drain("next")).done).toBe(true);
+      const all = "1\n\n2\n\n3";
+      expect(typed).toEqual(scenario === "cancel" ? ["1\n\n3"] : scenario === "timeout" ? ["1", "2\n\n3"]
+        : scenario === "deferred" || restart ? [all, all] : [all]);
+      const result = scenario === "ended" || scenario === "fatal" ? "failed" : "delivered";
+      expect(reports).toEqual((scenario === "cancel" ? ["1", "3"] : ["1", "2", "3"]).map((id) => id + " " + result));
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    }
+  },
+);

@@ -24,8 +24,8 @@ Every hand-typed step in past releases is where the mistakes came from.
 | Script | Does |
 |---|---|
 | `bash scripts/release-tools/scope.sh` | What each tier needs to ship, and `main`'s `ci-pass` |
-| `bash scripts/release-tools/betas.sh` | The newest betas: age, commit, PRs, the Sentry gate's answer, and the recommended one to promote |
-| `node scripts/release-tools/beta-gate.mjs <beta tag>` | The Sentry gate for one beta: it ran, Sentry was receiving errors, and it brought no new ones. Exit 0 pass, 1 fail, 2 could not check |
+| `bash scripts/release-tools/betas.sh` | Optional Sentry diagnostics across published betas. Ignore its promotion recommendation for release selection. |
+| `node scripts/release-tools/beta-gate.mjs <beta tag>` | Optional Sentry diagnostics for one beta. Exit 0 means pass, 1 means findings and 2 means unavailable. |
 | `bash scripts/release-tools/verify-desktop-draft.sh <version>` | Checks the desktop draft; prints `DRAFT OK` or each problem |
 | `bash scripts/release-tools/ios-testflight.sh <mv> <build> <sha>` | Archive → export → inspect → validate → upload → dSYMs to Sentry → wait → groups → tag. Resumable; retries every App Store Connect call. The dSYM upload needs an `ade-app` Sentry token (`SENTRY_AUTH_TOKEN` env or DAEX secret); a `WARNING: Sentry dSYM upload FAILED` line means iOS reports for that build stay unsymbolicated, so rerun. The archive needs the public PostHog token (`ADE_POSTHOG_PROJECT_TOKEN` env or DAEX secret) and stops without it; the IPA check refuses an app with no `phc_` token |
 | `ios-testflight.yml` (CI, `scripts/release-tools/ios-testflight-ci.sh`) | Runs by itself after each beta that changed iOS: builds the separate **DAEX Beta** app (`com.ade.ios.beta`, `Beta` configuration) on a GitHub Mac, gives it to that app's Internal Testers and, after Apple's beta review, its Public Beta link, tags `ios-beta-v<mv>-build<n>`. It never touches the normal app. A failure opens the "iOS TestFlight failed" issue and never blocks the desktop beta. `gh workflow run ios-testflight.yml -f dry_run=true` archives and exports without uploading |
@@ -49,12 +49,10 @@ only when a step goes off the happy path.
   exception: when the newest version is still waiting for review or in review
   (step 1), keep its version, give TestFlight the build only, and never touch
   that submission.
-- **Stable promotes a beta that passed the Sentry gate.** `beta.yml` builds
-  `vX.Y.Z-beta.N` from `main` every few hours; a stable release rebuilds the
-  commit of a beta, as `vX.Y.Z`. The beta must pass `beta-gate.mjs`: machines
-  ran it, Sentry received errors the whole time it was out, and it brought no
-  new errors. Its age does not count. Never tag `main`'s head directly, and
-  never promote a beta the gate failed or could not check.
+- **Pin a green desktop commit.** Normally promote a published beta. When
+  the owner requests an immediate or forced stable cut, pin the requested
+  fixes on green `origin/main` and proceed immediately. Neither path requires
+  Sentry diagnostics, a beta launch or a waiting period.
 - **Desktop builds only in GitHub Actions.** Never build, sign or upload desktop
   assets from this machine.
 - **Never publish a draft that `verify-desktop-draft.sh` rejects.** npm versions
@@ -112,31 +110,50 @@ bash scripts/release-tools/scope.sh
 - Nothing in scope → stop. Changes only under `docs/`, `changelog/`, `sdk/` do
   not count. SDK page or README updates ride on the SDK PR, never a desktop tag.
 
-### 1b. Pick the beta (desktop only)
+### 1b. Pin the desktop release commit
 
-```bash
-daex secrets exec --text --timeout 30m --env SENTRY_AUTH_TOKEN -- bash scripts/release-tools/betas.sh
-```
+Fetch main and tags from origin. Use the desktop `since` and `next` tags
+from `scope.sh` for the previous stable and the new patch version.
+Resolve the previous stable to `PREV_SHA`. Resolve every stable tag matching
+`^v[0-9]+\.[0-9]+\.[0-9]+$` and each candidate beta tag to its commit with
+`git rev-parse --verify "refs/tags/$TAG^{commit}"` so annotated tags work too.
 
-It runs the Sentry gate (`beta-gate.mjs`) on each beta that could still be
-promoted, newest first, and recommends the first one that passes. The gate
-needs an `ade-app` Sentry token; it never passes without one. An agent shell
-cannot read a secret's value (`secrets get` answers nothing there), so the
-token goes in under `secrets exec`: a bare run reports "no Sentry token" for
-every beta. `--text` prints the output as it is, not as a JSON report.
+Apply these checks to every candidate before sorting betas or accepting a
+specific tag. They also apply to an immediate cut from main.
 
-Show the owner each beta's version, age, commit, PRs and gate result.
-Promote the `recommended:` line; ask first only when the owner is present and
-asked to choose (a scheduled run promotes it without asking). The stable
-version is that beta's `X.Y.Z` (`v1.2.127-beta.4` → `v1.2.127`), which is
-also scope.sh's `next`. Pin its commit: `BETA_SHA=<commit>`.
+- Exclude any commit with a stable tag. Require `CANDIDATE_SHA` to differ
+  from `PREV_SHA` and `git merge-base --is-ancestor "$PREV_SHA" "$CANDIDATE_SHA"`
+  to succeed.
+- Require a nonempty diff from `PREV_SHA` to `CANDIDATE_SHA` over the exact
+  `desktop_changes` paths in `scripts/release-tools/scope.sh`. Substitute
+  the candidate for `origin/main` in that comparison. Only exit 1 from
+  `git diff --quiet` indicates changes. Stop desktop selection on a lookup
+  or comparison error.
 
-`recommended: none` means no desktop release this run: report each beta's
-gate failure (no machine ran it, Sentry dropped errors, or new errors with
-their issue ids) and carry on with the other tiers. Never release `main`'s
-head instead, and never promote past a failed gate.
+Choose the release source before preparing the notes.
 
-If `beta.yml` is failing, the open **Beta build failed** issue names the run.
+- **Immediate or forced stable cut requested by the owner.** Pin the eligible
+  `RELEASE_SHA=$(git rev-parse --verify origin/main)`. Confirm the requested
+  fixes are included. Proceed without waiting for a beta build or publication.
+- **Normal release.** Fetch all pages with
+  `gh api "repos/arul28/DAEX/releases?per_page=100" --paginate`. Keep only
+  non-draft releases with a `published_at` timestamp whose entire `tag_name`
+  matches `^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$` and starts with the
+  exact next tag from `scope.sh` followed by `-beta.`. This excludes previews
+  such as `v1.2.156-beta.0.preview.1` and all other suffixes.
+  Choose the newest eligible commit by `published_at` across all pages.
+  An explicit owner selection must belong to the same eligible set.
+  Pin the selected beta's commit as `RELEASE_SHA`.
+
+If no eligible source exists or the requested source is ineligible, report
+the reason and continue only with the other tiers.
+
+For either source, verify `git merge-base --is-ancestor "$RELEASE_SHA" origin/main`
+and check the latest main CI run on that exact SHA for a completed, successful
+`ci-pass`. Stop desktop packaging if either check fails or is unavailable.
+Keep the same SHA through the notes merge and tagging. Report the source,
+commit and included PRs. Sentry diagnostics are optional and never gate the
+release. Keep error reporting and symbol uploads enabled.
 
 ### 2. Release notes and docs drift (desktop only, ~10 min)
 
@@ -166,8 +183,8 @@ These notes ship inside the app. On the first launch after a user installs
 the update on that computer, What's new shows up to 3 catalogue pages they
 have not seen, then an "And more" page with these notes for every version
 since the one they came from (sections merged, an icon per section). A
-stable build takes `changelog/` from `main` (only that folder; the code is the
-beta's), so **push the notes before step 3** or they miss this build. So:
+stable build takes only `changelog/` from `main` and builds the code at
+`$RELEASE_SHA`. **Merge the notes before step 3** so they reach this build.
 
 - Use `## New`, `## Improved`, `## Fixed`, then platform sections
   (`## iOS`, `## Windows`). Other names still show, with a plain mark.
@@ -179,14 +196,12 @@ beta's), so **push the notes before step 3** or they miss this build. So:
   `apps/desktop/src/renderer/components/announcements/announcementPages.ts`
   (its `added` date is the day it ships) plus a short file in `pages/`. Use
   real captures from the dev app, cropped to the feature, GIF or WebP in
-  `pages/assets/`. Pages show by themselves for 45 days. Pages are app
-  code, not notes: a stable build has only the pages in the beta's commit.
-  A new page merges to `main` in its own PR, and ships in the first stable
-  release that promotes a beta built after that merge.
+  `pages/assets/`. Pages show by themselves for 45 days. Pages ship as app code. Merge new pages to `main`
+  in a separate PR. They ship in the first stable build whose pinned commit
+  includes that PR.
 
-List the PRs from `git log v<previous-release>..$BETA_SHA`, not from `main`'s
-head: the release ships the beta's commit, and anything merged after it waits
-for the next one.
+List the PRs from `git log v<previous-release>..$RELEASE_SHA`. Code merged
+after the pinned commit waits for the next release.
 
 ```bash
 node scripts/validate-docs.mjs
@@ -195,12 +210,11 @@ git commit -m "docs(release): v<V> release notes" && git push origin main
 
 ### 3. Start the release (desktop only)
 
-The beta's commit already has a green `ci-pass` (betas are built only from
-one). Push the `v<V>` tag at that commit yourself; the push starts
-`release.yml` on it.
+Recheck the pinned commit's green `ci-pass` and confirm the notes are on
+`main`. Push the stable tag once to start `release.yml`.
 
 ```bash
-git tag v<V> $BETA_SHA && git push origin v<V>
+git tag v<V> "$RELEASE_SHA" && git push origin v<V>
 ```
 
 Do not dispatch `release.yml` instead: the tag rule ("Protect release tags")
@@ -331,7 +345,7 @@ migrations and preflights.
 
 One short block:
 
-- desktop: tag, the beta it promoted, release URL, asset count, `DRAFT OK`,
+- desktop: tag, promoted beta or pinned main SHA, release URL, asset count, `DRAFT OK`,
   npm + brew status
 - iOS: `<mv> (<build>)`, build id, each group with testers and the build,
   the public group's beta review state, the App Store submission id, and the
@@ -348,8 +362,8 @@ One short block:
 | `main`'s `ci-pass` red before notes | Read the failed job. Flaky → rerun it. Secret-scan false positive → allowlist it in `.gitleaks.toml` in a PR. Real → stop. |
 | Release `verify` job fails | Get `ci-pass` green on the same SHA, then `gh run rerun <id> --failed`. |
 | A failed release left its tag behind | `release-publish.yml` creates the tag before the draft. To build again at a different commit, delete the private draft and the tag first: `gh release delete v<V> --repo arul28/DAEX --yes` (drafts only; never a public release), then `git push origin :refs/tags/v<V>`. |
-| No beta to promote | `beta.yml` failing: read the **Beta build failed** issue. Every beta fails the gate: report why and skip desktop this run. No machine ran it: it waits for a Beta machine. `gh workflow run beta.yml -f force=true` only if the owner asks. |
-| `beta-gate.mjs` exits 2 | It could not check (no token, Sentry unreachable). Fix that; never read it as a pass. |
+| No beta to promote | For a normal release check the **Beta build failed** issue. Run `gh workflow run beta.yml -f force=true` only when asked to force a beta. An owner-requested immediate stable cut uses green main directly. |
+| Optional `beta-gate.mjs` exits 2 | Report diagnostics unavailable. Continue the release. |
 | Publish step: `Reference update failed (HTTP 422)` | The run tried to create the stable tag itself. Push `v<V>` at the run's commit (step 3), then `gh run rerun <id> --failed`. |
 | Mac job: Apple network error | `gh run rerun <id> --failed`, once. |
 | Notarization stuck > 15 min | `gh run cancel <id>`, then `gh run rerun <id> --failed`. |

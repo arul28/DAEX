@@ -1,4 +1,4 @@
-import type { AgentChatEventEnvelope } from "../../../../shared/types";
+import type { AgentChatEventEnvelope, TerminalSessionSummary } from "../../../../shared/types";
 import { SPONSORED_PICK_CARD_VARIANT } from "../../../../shared/sponsoredPick";
 import { CLOUD_SPONSORED_MESSAGE_MAX_CHARS, type CloudSponsoredDevice, type CloudSponsoredMessage } from "../../../../shared/adeCloud";
 import { adeFreeModelsRefusalOf, adeFreeModelsRefusalWantsAd } from "../adeFreeModelsRefusal";
@@ -7,6 +7,23 @@ import { adeFreeModelsRefusalOf, adeFreeModelsRefusalWantsAd } from "../adeFreeM
 export const SPONSORED_TURN_FRESH_MS = 24 * 60 * 60_000;
 /** Minimum turn duration before a stopped or failed turn asks for a card (the server enforces this independently). */
 export const SPONSORED_STOPPED_MIN_MS = 2 * 60_000;
+
+/** Keep retrying while the first Cloud copy can still arrive. CLI panes never have chat events. */
+export function retryRoutedNotCloud(
+  tries: number, events: readonly AgentChatEventEnvelope[], cliTurn: TerminalSessionSummary["cliAdTurn"] | null, now: number,
+): boolean {
+  if (tries <= 3) return tries > 0;
+  if (cliTurn !== undefined) {
+    return cliTurn?.active === true && cliTurn.endedAt == null && now - cliTurn.submittedAt < 15 * 60_000;
+  }
+  let endedAt: number | null = null;
+  for (const { event, timestamp } of events) {
+    if (event.type !== "done") continue;
+    if (endedAt != null) return false;
+    endedAt = Date.parse(timestamp);
+  }
+  return endedAt == null || !(now - endedAt >= 2 * 60_000);
+}
 
 export type SponsoredTurn = {
   turnId: string;

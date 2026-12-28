@@ -1,3 +1,4 @@
+import { tunnelFailure } from "./sentry";
 import { TunnelDurableObject } from "./tunnelDo";
 import { openGuestRelayToken } from "../../worker-common/src/guestRelayToken";
 import {
@@ -472,7 +473,10 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
   }
   if (route.kind === "guest") {
     const secret = env.GUEST_RELAY_ADMISSION_SECRET?.trim();
-    if (!secret) return textResponse("guest relay not configured", 503);
+    if (!secret) {
+      if (request.headers.get("upgrade")?.toLowerCase() === "websocket") tunnelFailure("guest_unconfigured");
+      return textResponse("guest relay not configured", 503);
+    }
     const admitted = await openGuestRelayToken(secret, route.token);
     if (!admitted || !validKey(admitted.mk)) {
       logTunnel("guest_token_rejected", { reason: admitted ? "invalid_machine_key" : "invalid_or_expired" });

@@ -19,6 +19,7 @@ extension WorkNewChatScreen {
     issues: [RemoteJSONValue] = [],
     existingBranch: String? = nil
   ) async -> Bool {
+    guard !cloudClaude || sessionMode == .cli else { return false }
     var pick = cloudPick
     // Before anything starts: the time left, a CLI, or a sign-in only the desktop can make.
     if let refusal = pick.refusal(opener: opener, cloudStore: cloudStore) {
@@ -83,6 +84,7 @@ extension WorkNewChatScreen {
       prompt: opener,
       provider: entry.provider,
       modelId: modelId,
+      cli: sessionMode == .cli,
       effort: reasoningEffort,
       // Only a model ADE Cloud runs fast; the saved preference stays.
       fast: codexFastMode && cloudModelRunsFast,
@@ -132,7 +134,7 @@ extension WorkNewChatScreen {
     guard !busy && !shellLaunchBusy && (isAutoCreateLane || !selectedLaneId.isEmpty) else { return false }
     guard !opener.isEmpty && !modelId.isEmpty else { return false }
     guard startPlaceIsReady else { return false }
-    guard await settleStartMode() else { return false }
+    guard settleStartMode() else { return false }
     // The person signed out meanwhile: nothing starts for the next account.
     guard pendingSubmission.submission(submission.id) != nil else { return false }
     let routedRepo: WorkRemoteMachineRepo?
@@ -240,10 +242,8 @@ extension WorkNewChatScreen {
     return await runChainedStart(request: request, target: target, files: files, existingLane: existingLane)
   }
 
-  /// The model fits the session kind, DAEX Cloud can take the start, and
-  /// the CLI price notice is answered (it can turn the start into a chat).
-  /// False stops the send.
-  func settleStartMode() async -> Bool {
+  /// Check the model and cloud target before starting.
+  func settleStartMode() -> Bool {
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
@@ -251,26 +251,9 @@ extension WorkNewChatScreen {
         : "This model is available for CLI only. Choose a chat-capable model."
       return false
     }
-    // DAEX Cloud's refusal first: the notice would ask about a start that
-    // can't happen here.
     if let refusal = cloudPick.sendRefusal {
       errorMessage = refusal
       return false
-    }
-    // Pricing v3: every time a person starts an agent CLI on a cloud computer while ads are on.
-    guard let notice = cliPriceNoticeText else { return true }
-    let choice = await withCheckedContinuation { (continuation: CheckedContinuation<WorkNewSessionMode?, Never>) in
-      cliPriceChoice?.resume(returning: nil)
-      cliPriceChoice = continuation
-      cliPriceNotice = notice
-    }
-    guard let choice else { return false }
-    if choice == .chat {
-      guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: .chat) else {
-        errorMessage = "This model is available for CLI only. Choose a chat-capable model."
-        return false
-      }
-      sessionMode = .chat
     }
     return true
   }
@@ -293,7 +276,7 @@ extension WorkNewChatScreen {
     // The account's start sends the issues with the message, in the
     // desktop's shape; one that can't be built stays in the text.
     let issues = launchIssues.compactMap(\.contextAttachment)
-    let cloudOpener = workLaunchChatOpener(opener, issues: launchIssues.filter { $0.contextAttachment == nil })
+    let cloudOpener = workLaunchChatOpener(opener, issues: sessionMode == .cli ? launchIssues : launchIssues.filter { $0.contextAttachment == nil })
     guard !isAutoCreateLane, let lane = visibleLanes.first(where: { $0.id == selectedLaneId }) else {
       return .done(await submitOnCloud(submission: submission, opener: cloudOpener, displayText: opener, rawText: rawText, attachments: files, issues: issues))
     }
@@ -354,7 +337,8 @@ extension WorkNewChatScreen {
       machineName: target.remoteRepo?.machineName,
       projectId: activeProjectId,
       projectRootPath: activeProjectRootPath,
-      originClientId: syncService.pairingDeviceId
+      originClientId: syncService.pairingDeviceId,
+      lead: request.lead
     )
     let machine = phoneLaunchSource.makeMachine(
       plan,

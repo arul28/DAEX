@@ -36,6 +36,7 @@ export function TurnFailureCard({
   disabled,
   onRetry,
   retryTestId,
+  retryLabel = "Retry",
   actions = [],
   detailsIncludeTitle = false,
   footer,
@@ -54,6 +55,7 @@ export function TurnFailureCard({
   /** Resolves to an error message when the retry could not start. */
   onRetry?: () => Promise<string | null>;
   retryTestId?: string;
+  retryLabel?: string;
   /**
    * The steps that fix this failure (unlocking DAEX Free Models), the best one
    * first: it is the filled button. `to` opens a page of the app instead (the
@@ -92,7 +94,7 @@ export function TurnFailureCard({
           onClick={() => { void retry(); }}
         >
           <ArrowsClockwise size={12} weight="bold" aria-hidden />
-          {retryPending ? "Retrying…" : "Retry"}
+          {retryPending ? "Retrying…" : retryLabel}
         </button>
       ) : null}
       {details ? (

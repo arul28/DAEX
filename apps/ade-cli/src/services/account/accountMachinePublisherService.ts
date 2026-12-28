@@ -1,3 +1,4 @@
+import { createSyncStallTracker, isLocalServiceDefect, reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { isPresetSourceAvailableLocally } from "../../../../desktop/src/main/services/chat/harnessRouteCatalog";
 import { ACCOUNT_PROJECTS_CURSOR_FIELD } from "../../../../account-directory/src/accountProjects/contract";
 import { sign as cryptoSign } from "node:crypto";
@@ -1171,6 +1172,9 @@ export function createAccountMachinePublisherService(options: {
 
   /** Edge-triggered like the analytics episode, on its own longer threshold. */
   let sustainedFailureReported = false;
+  // Diagnostics group all failures together. For an issue the same fault must persist:
+  // five minutes offline followed by a single server error is not an outage.
+  const observePublish = createSyncStallTracker("account_publish");
   const captureAnalytics = () => options.captureAnalytics;
   const publishFailureAnalytics = createEpisodeAnalytics({
     event: "ade_publish_failing",
@@ -1397,6 +1401,7 @@ export function createAccountMachinePublisherService(options: {
       /** The leg that failed, when the state alone names the wrong one. */
       leg?: AccountMachinePublishLeg;
       cause?: AccountPublishFailureCause;
+      readFailure?: AccountSessionReadFailureReason | null;
     },
   ): void => {
     const failureStates = new Set<SyncAccountDirectoryHealth["state"]>([
@@ -1443,6 +1448,16 @@ export function createAccountMachinePublisherService(options: {
         skipReason: args.skipReason,
       });
     }
+    const unreadable = args.cause === "status_read_error" || (args.cause === "session_unreadable"
+      && args.readFailure != null && args.readFailure !== "no_os_key_material");
+    observePublish(
+      state === "snapshot_failed" ? "snapshot_stalled"
+        : state === "machine_key_unavailable" ? "machine_key_stalled"
+        : state === "http_error" && (args.lastHttpStatus ?? 0) >= 500 && args.lastHttpStatus !== 507 ? "directory_stalled_http_5xx"
+        : state === "token_unreadable" && unreadable ? "session_read_stalled"
+        : null,
+      args.attemptAt,
+    );
     if (health.failingSinceMs == null) {
       publishFailureAnalytics.end();
       sustainedFailureReported = false;
@@ -1524,6 +1539,7 @@ export function createAccountMachinePublisherService(options: {
         directoryOrigin,
         reachableEndpointCount,
         cause: sessionNeedsSignInCause(status),
+        readFailure: status.sessionReadFailureReason,
       });
     };
     const runTokenLeg = async (
@@ -2142,6 +2158,7 @@ export function createAccountMachinePublisherService(options: {
       }
     } catch (error) {
       if (disposed) return;
+      if (isLocalServiceDefect(error)) reportBrainServiceProblem("account_publish", "http_defect");
       const isHttpTimeout = error instanceof AccountMachinePublishLegTimeoutError
         && error.leg === "http";
       const state = isHttpTimeout ? "http_timeout" : "transport_error";
@@ -2166,6 +2183,7 @@ export function createAccountMachinePublisherService(options: {
     const stopTracking = trackBrainLoopWatchdogCommand("account.machine_publish");
     const current = publish()
       .catch((error) => {
+        if (isLocalServiceDefect(error)) reportBrainServiceProblem("account_publish", "setup_defect");
         const attemptAt = now();
         recordOutcome("transport_error", {
           attemptAt,

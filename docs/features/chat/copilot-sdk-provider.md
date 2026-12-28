@@ -500,11 +500,12 @@ Video goes as a path.
   `mcp.config.list()` and `mcp.discover()` find (user, workspace, plugin) that
   the caller did not supply, as `mcp.disabledServers`; Copilot's built-in
   servers stay, and a failed listing fails the open.
-- `onMcpAuthRequest`: if DAEX already sends a header for that URL, cancel
-  quietly; if the registry holds a sign-in for that URL (`sameMcpServerUrl`),
-  return that token; otherwise cancel and post one notice per chat and server
-  telling the user to add or sign in to the server in Settings → Integrations → MCP servers.
-  DAEX never starts a browser OAuth flow for these.
+- For `onMcpAuthRequest`, DAEX checks the running chat's launch record.
+  The tool name, URL, DAEX account and registration must match. Project and
+  computer access still apply when the token is returned. A removed and
+  recreated registration needs a chat refresh, even at the same address.
+  Unavailable sign-ins are cancelled with guidance in the chat. This request
+  never opens a browser.
 - `mcp.oauthTokenStorage` is `"in-memory"` for every session: unset, SDK 2.0.13
   and newer share MCP sign-ins with Copilot terminals through
   `~/.copilot/mcp-oauth-config`.

@@ -38,11 +38,12 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { activeContinueLaunch, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
 import { cloneOriginOf } from "./repositoryAddresses";
 import { draftsFull, insertDraft, r2KeyOf } from "./launchFiles";
-import { LEGACY_SIZE_MESSAGE, askedSize, cloudSizeForTier, isLegacySize, launchSizeFields, sizeOfKey, type CloudSize } from "./plans";
+import { chatWakeFailed, type WakeStage } from "../operationalFailures";
+import { isMacRow, LEGACY_SIZE_MESSAGE, askedSize, cloudSizeForTier, isLegacySize, launchSizeFields, sizeOfKey, type CloudSize } from "./plans";
 import { macReaches } from "./macSwitch";
 import { laneSizeOf } from "./lanesWithoutComputer";
 import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
-import { handOverQueuedMessagesStatements, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
+import { COMPUTER_DELETED_CLAIMED_ERROR, handOverQueuedMessagesStatements, LAUNCH_COMPUTER_DELETED, LAUNCH_ENDED_WITH_COMPUTER, LEGACY_LAUNCH_COMPUTER_DELETED, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
 import { copyRow, openSummary, type CopyRow } from "./chats";
 import { cliSessionCopy } from "./sessionCopies";
 import { scoutsHomedOn } from "./scoutFacts";
@@ -277,7 +278,7 @@ function signInOf(row: ChatMessageRow): CloudLaunchSignIn | null {
  * exist already. The same message again changes nothing.
  */
 export async function carryLaunchMessagesToChat(env: CloudEnv, launch: LaunchRow, sessionId: string, now: number): Promise<void> {
-  if (launch.kind === "lane" || launch.continue_chat_id || !launch.instance_id) return;
+  if (launch.continue_chat_id || !launch.instance_id) return;
   // Only the ones not carried yet: each report of the chat, and the computer's key arriving, try again.
   const messages = (await env.DB.prepare(`
     select lm.message_id, lm.text, lm.provider, lm.model_id from cloud_launch_messages lm
@@ -315,7 +316,7 @@ export async function carryLaunchMessagesToChat(env: CloudEnv, launch: LaunchRow
 export async function carryLaunchMessagesForComputer(env: CloudEnv, instanceId: string, now: number): Promise<void> {
   try {
     const launch = await env.DB.prepare(`
-      select * from cloud_launches where instance_id = ? and kind = 'chat' and session_id is not null and continue_chat_id is null
+      select * from cloud_launches where instance_id = ? and kind in ('chat', 'lane') and session_id is not null and continue_chat_id is null
       order by created_at desc limit 1
     `).bind(instanceId).first<LaunchRow>();
     if (launch?.session_id) await carryLaunchMessagesToChat(env, launch, launch.session_id, now);
@@ -356,7 +357,8 @@ async function messageOf(env: CloudEnv, keys: UserKeys, row: ChatMessageRow, ope
       } else if (record.state === "failed" || record.state === "cancelled") {
         // The launch failed, timed out or was cancelled: say so in the chat, never a message that waits forever.
         state = "failed";
-        error = record.state === "cancelled" ? LAUNCH_CANCELLED_SENTENCE : record.error ?? LAUNCH_FAILED_SENTENCE;
+        error = record.computerDeleted ? COMPUTER_DELETED_CLAIMED_ERROR
+          : record.state === "cancelled" ? LAUNCH_CANCELLED_SENTENCE : record.error ?? LAUNCH_FAILED_SENTENCE;
       } else if (launch.state === "waiting_for_sign_in" && launch.sign_in_json) {
         state = "waiting_for_sign_in";
         signIn = signInOf({ ...row, sign_in_json: launch.sign_in_json });
@@ -409,12 +411,22 @@ export type ChatWake = {
    */
   heldCheck: (computer: ComputerRow, asker: { outsideAgent: boolean }, landsOn: CloudSize | null) => Promise<Response | null>;
   /** After the row is stored: wakes it when asleep, then asks it to drain. Runs after the answer. */
-  wakeAndDrain: (computer: ComputerRow) => Promise<void>;
+  wakeAndDrain: (computer: ComputerRow, at: (stage: WakeStage) => void) => Promise<void>;
   /** A launch that continues the chat on a new computer (`startServerLaunch` with the router's deps). */
   startLaunch: (parsed: ParsedLaunchRequest) => Promise<Response>;
   /** The launch's own cancel (`cancelServerLaunch`): a cancel of the message that started it. */
   cancelLaunch: (launchId: string) => Promise<Response>;
 };
+
+async function wakeQueued(wake: ChatWake, computer: ComputerRow, userId: string, operation: "message" | "remote_wake"): Promise<void> {
+  let stage: WakeStage = "note_use";
+  try {
+    await wake.wakeAndDrain(computer, next => { stage = next; });
+  } catch (error) {
+    const detail = chatWakeFailed(operation, stage, isMacRow(computer) ? "mac" : "linux", error);
+    logCloud("cloud.chat_message_wake_failed", { userId, instanceId: computer.instance_id, error: error instanceof Error ? error.message : "unknown", ...detail });
+  }
+}
 
 export type ChatMessageDeps = {
   now: number;
@@ -1118,9 +1130,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     // A move holds it: nothing wakes the old computer or asks it to send, and the move hands it on.
     const askTo = held ? await computerAfterHold(env, userId, onLane ?? chat, computer, now) : computer;
     if (askTo) {
-      const work = deps.wake.wakeAndDrain(askTo).catch((error: unknown) => {
-        logCloud("cloud.chat_message_wake_failed", { userId, instanceId: askTo.instance_id, error: error instanceof Error ? error.message : "unknown" });
-      });
+      const work = wakeQueued(deps.wake, askTo, userId, "message");
       if (deps.waitUntil) deps.waitUntil(work);
       else await work;
     }
@@ -1205,9 +1215,7 @@ async function handleSendWake(request: Request, env: CloudEnv, userId: string, m
   const { row, created } = inserted;
   const askTo = held ? await computerAfterHold(env, userId, chat, computer, now) : computer;
   if (askTo) {
-    const work = deps.wake.wakeAndDrain(askTo).catch((error: unknown) => {
-      logCloud("cloud.chat_message_wake_failed", { userId, instanceId: askTo.instance_id, error: error instanceof Error ? error.message : "unknown" });
-    });
+    const work = wakeQueued(deps.wake, askTo, userId, "remote_wake");
     if (deps.waitUntil) deps.waitUntil(work);
     else await work;
   }
@@ -1576,18 +1584,21 @@ export async function expireChatMessages(env: Pick<CloudEnv, "DB">, now = Date.n
   const neverSent = await env.DB.prepare(`
     update cloud_chat_messages set state = 'failed',
       error = coalesce(
-        (select case when l.state = 'cancelled' then ? when l.state = 'failed' then l.error end from cloud_launches l where l.launch_id = cloud_chat_messages.launch_id),
-        ?),
-      updated_at = ?
+        (select case
+          when l.error in (?1, ?2, ?3) then ?4
+          when l.state = 'cancelled' then ?5 when l.state = 'failed' then l.error end from cloud_launches l where l.launch_id = cloud_chat_messages.launch_id),
+        ?6),
+      updated_at = ?7
     where rowid in (
       select m.rowid from cloud_chat_messages m left join cloud_launches l on l.launch_id = m.launch_id
       where m.state in ${OPEN_STATES} and m.via_launch = 1
         and (l.launch_id is null or l.state in ('failed', 'cancelled')
-          or (l.state in ('joining', 'needs_approval') and l.join_expires_at is not null and l.join_expires_at <= ?))
+          or (l.state in ('joining', 'needs_approval') and l.join_expires_at is not null and l.join_expires_at <= ?7))
         and not exists (select 1 from cloud_launch_messages lm where lm.launch_id = m.launch_id and lm.message_id = m.message_id and lm.state = 'delivered')
-      limit ?
+      limit ?8
     )
-  `).bind(LAUNCH_CANCELLED_SENTENCE, LAUNCH_FAILED_SENTENCE, now, now, CRON_BATCH).run();
+  `).bind(LAUNCH_ENDED_WITH_COMPUTER, LAUNCH_COMPUTER_DELETED, LEGACY_LAUNCH_COMPUTER_DELETED, COMPUTER_DELETED_CLAIMED_ERROR,
+    LAUNCH_CANCELLED_SENTENCE, LAUNCH_FAILED_SENTENCE, now, CRON_BATCH).run();
   const launchSettled = (finished.meta?.changes ?? 0) + (neverSent.meta?.changes ?? 0);
   const expired = await env.DB.prepare(`
     update cloud_chat_messages set state = 'failed', error = ?, updated_at = ?

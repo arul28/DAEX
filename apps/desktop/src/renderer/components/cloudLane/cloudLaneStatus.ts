@@ -200,7 +200,7 @@ export function cloudLaneStatusModel(input: {
   setup?: string | null;
   /** Words a time of day ("3:40 PM"). */
   timeText: (ms: number) => string;
-  /** The menu sits in a chat (not a CLI session): a next message there can bring the price with ads. */
+  /** The menu sits in a chat or tracked agent CLI: a next message there can bring the price with ads. */
   inChat?: boolean;
   /** True when this computer is a borrowed runner owned by a chat on another DAEX Cloud computer. */
   cloudChatRunner?: boolean;

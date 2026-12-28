@@ -21,6 +21,7 @@ import {
   GitFork,
   Globe,
   Hash,
+  Info,
   Lightning,
   Link,
   LinkSimple,
@@ -187,6 +188,7 @@ export type SessionContextMenuState = (SessionContextMenuExtras & {
 
 type SessionContextMenuProps = {
   menu: SessionContextMenuState;
+  onSessionInfo: (session: TerminalSessionSummary, anchor: DOMRect, binding: OpenProjectBinding | null) => void;
   /**
    * Title of the chat that started this one, when it is known here. The
    * report items and the "Open" item name it; without it they say "the chat
@@ -367,6 +369,7 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
 
 function SessionContextMenuPanel({
   menu,
+  onSessionInfo,
   onClose,
   onStopRuntime,
   onStopAndDelete,
@@ -541,6 +544,7 @@ function SessionContextMenuPanel({
   const statusModel = sessionStatusChangeModel({
     session,
     waitingReason: statusWaitingReason ?? null,
+    isLead: Boolean(effectiveLead),
   });
   /** Every status entry is the same write as a board drop. */
   const changeStatus = (target: WorkBoardMoveTarget): void => {
@@ -747,9 +751,13 @@ function SessionContextMenuPanel({
         </>
       ) : null}
 
-      <MenuSeparator />
-      <MenuSectionLabel>Snooze</MenuSectionLabel>
-      {snoozeItems}
+      {isLead ? null : (
+        <>
+          <MenuSeparator />
+          <MenuSectionLabel>Snooze</MenuSectionLabel>
+          {snoozeItems}
+        </>
+      )}
     </>
   );
 
@@ -761,11 +769,12 @@ function SessionContextMenuPanel({
 
   const metadataActions = SESSION_METADATA_GENERATION_ACTIONS.filter((action) => {
     const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
+    if (isAgentCli) return canRename && fields.length === 1 && fields[0] === "title";
     return canRename || !fields.includes("title");
   });
   const offersTag = canSetTag && Boolean(onSetChatTag);
   const offersMetadata = Boolean(onRegenerateMetadata) && metadataActions.length > 0;
-  const showNameStatusSubmenu = isLiveChat && (offersMetadata || offersTag);
+  const showNameStatusSubmenu = (isLiveChat || isAgentCli) && (offersMetadata || offersTag);
   const renderNameStatusContent = (): ReactNode => {
     // The inline fields replace the rows inside the open submenu, so the menu
     // itself never changes size under the pointer.
@@ -793,7 +802,7 @@ function SessionContextMenuPanel({
           <>
             {canRename || offersTag ? <MenuSeparator /> : null}
             {metadataActions.map((action) => {
-              const label = isPrimaryLane && action.primaryLabel ? action.primaryLabel : action.label;
+              const label = isAgentCli ? "Generate title" : isPrimaryLane && action.primaryLabel ? action.primaryLabel : action.label;
               const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
               const disabled = isRegeneratingMetadata || (action.laneNameOnly === true && isPrimaryLane);
               return (
@@ -833,11 +842,11 @@ function SessionContextMenuPanel({
       return (
         <MenuSubmenu
           role="menuitem"
-          label={canRename ? "Name & status" : "Status"}
+          label={isAgentCli ? "Name" : canRename ? "Name & status" : "Status"}
           icon={<MenuRowIcon icon={TextT} />}
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-name-status"
-          title={canRename ? "Rename this chat or refresh its visible metadata with AI" : "Refresh status metadata; rename this agent on cursor.com"}
+          title={isAgentCli ? "Rename or generate a title" : canRename ? "Rename this chat or refresh its visible metadata with AI" : "Refresh status metadata; rename this agent on cursor.com"}
         >
           {renderNameStatusContent()}
         </MenuSubmenu>
@@ -1215,7 +1224,7 @@ function SessionContextMenuPanel({
             {cloud.wake.label}
           </button>
         ) : null}
-        {isSettled ? (
+        {isLead ? null : isSettled ? (
           <button type="button" role="menuitem" className={MENU_ITEM_CLASS} onClick={() => { void unsettleSession(session, binding); onClose(); }}>
             <MenuRowIcon icon={ArrowCounterClockwise} />
             Unsettle
@@ -1226,15 +1235,17 @@ function SessionContextMenuPanel({
             Settle
           </button>
         )}
-        <MenuSubmenu
-          role="menuitem"
-          label="Snooze"
-          icon={<MenuRowIcon icon={ClockCountdown} />}
-          className={MENU_ITEM_CLASS}
-          onOpen={() => setSnoozePresets(resolveSnoozePresets())}
-        >
-          {snoozeItems}
-        </MenuSubmenu>
+        {isLead ? null : (
+          <MenuSubmenu
+            role="menuitem"
+            label="Snooze"
+            icon={<MenuRowIcon icon={ClockCountdown} />}
+            className={MENU_ITEM_CLASS}
+            onOpen={() => setSnoozePresets(resolveSnoozePresets())}
+          >
+            {snoozeItems}
+          </MenuSubmenu>
+        )}
         {workGroupItem}
         {renaming ? renameInput : canRename ? renameItem : null}
         {pinAndGridItems}
@@ -1275,7 +1286,7 @@ function SessionContextMenuPanel({
         {openInWebItem}
         {copyItems}
         <MenuSeparator />
-        {cloud.rest === "asleep" && isLiveChat ? restartItem : null}
+        {cloud.rest === "asleep" && (isLiveChat || isAgentCli) ? restartItem : null}
         {deleteItem}
       </ContextMenuSurface>
     );
@@ -1355,6 +1366,20 @@ function SessionContextMenuPanel({
       className={MENU_ITEM_CLASS}
       data-testid="session-menu-session"
     >
+      {!isChat ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          onClick={(event) => {
+            onSessionInfo(session, event.currentTarget.getBoundingClientRect(), binding);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={Info} />
+          Session info
+        </button>
+      ) : null}
       {/* A fresh chat here, one of your other machines, or a rule that fires
           on limit/failure/end: the destinations of Chat actions → Handoff. */}
       {isLiveChat ? (
@@ -1452,7 +1477,7 @@ function SessionContextMenuPanel({
       {openParentItem}
       {/* A chat started by another chat either reports back to it or not.
           The stored kinds stay `subagent` / `peer`; the menu says what they do. */}
-      {isChat && session.orchestrationParentSessionId && session.spawnKind === "subagent" ? (
+      {(isChat || isAgentCli) && session.orchestrationParentSessionId && session.spawnKind === "subagent" ? (
         <button
           role="menuitem"
           type="button"
@@ -1467,7 +1492,7 @@ function SessionContextMenuPanel({
       ) : null}
       {/* A free model runs only in a chat of its own, so that chat cannot
           report back: the item stays, dimmed, with the reason. */}
-      {isChat && session.orchestrationParentSessionId && session.spawnKind === "peer" ? (
+      {(isChat || isAgentCli) && session.orchestrationParentSessionId && session.spawnKind === "peer" ? (
         <button
           role="menuitem"
           type="button"
@@ -1519,7 +1544,7 @@ function SessionContextMenuPanel({
           Archive
         </button>
       ) : null}
-      {isLiveChat ? restartItem : null}
+      {isLiveChat || isAgentCli ? restartItem : null}
     </MenuSubmenu>
   );
 
@@ -1551,7 +1576,7 @@ function SessionContextMenuPanel({
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-promote-lead"
-          title="Group spawned threads cleanly under this chat and track multi-agent work from one place."
+          title="Group spawned chats cleanly under this chat and track multi-agent work from one place."
           onClick={() => {
             onPromoteToLead(session, binding);
             onClose();
@@ -1577,14 +1602,14 @@ function SessionContextMenuPanel({
               role="menuitemcheckbox"
               aria-checked={leadBackgroundShown}
               data-testid="session-menu-lead-background"
-              title="Show what the Lead does by itself between your messages: reports from its threads and quiet turns."
+              title="Show everything in this chat: the Lead's steps and thoughts, and reports from its chats."
               onClick={() => {
                 setLeadBackgroundActivityShown(session.id, !leadBackgroundShown);
                 onClose();
               }}
             >
               <MenuRowIcon icon={leadBackgroundShown ? EyeSlash : Eye} />
-              {leadBackgroundShown ? "Hide background activity" : "Show background activity"}
+              {leadBackgroundShown ? "Hide the steps" : "Show every step"}
             </button>
             {onSaveLeadAsScout ? (
               <button
@@ -1607,7 +1632,7 @@ function SessionContextMenuPanel({
                 type="button"
                 className={MENU_ITEM_CLASS}
                 data-testid="session-menu-demote-lead"
-                title="Convert back to a regular Work chat and return its managed threads to Work"
+                title="Convert back to a regular Work chat and return its managed chats to Work"
                 onClick={() => {
                   onDemoteFromLead(session, binding);
                   onClose();

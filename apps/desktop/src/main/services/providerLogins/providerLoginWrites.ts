@@ -1,6 +1,6 @@
 /**
  * The person's writes (P5 §8.1): which sign-in ADE Cloud uses, a switch per
- * sign-in and one for all, Claude's smart balance, and a removal. Only the
+ * sign-in and one for all, and a removal. Only the
  * desktop's Settings calls them (user-only in `actionPolicy.ts`). Each write
  * saves the account setting `providerLogins.cloud`; on a cloud computer the
  * change applies at once.
@@ -8,6 +8,7 @@
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
+import { CLAUDE_PASS_RETIRED } from "../../../shared/cloudSignIns";
 import { isClaudePassKey, type ProviderLoginProvider, type ProviderLoginStatus } from "../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY, whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
@@ -39,14 +40,12 @@ export function createWrites(s: SyncShared) {
 
   /**
    * Save the setting, without entries whose sign-in is gone (§2.2: a write
-   * prunes). A Claude pass key (P6) is never pruned here, only dropped by its
-   * own removal (`dropKey`). Fields this code does not know (P6:
-   * `claude.smartBalance`) are kept as they are.
+   * prunes). A Claude pass key is never pruned here, only dropped by its
+   * own removal (`dropKey`). Keep unknown fields intact.
    */
   async function saveSetting(
     next: CloudSetting,
     dropKey: string | null = null,
-    claude: Record<string, unknown> | null = null,
     reconcileOwnPass = false,
   ): Promise<ProviderLoginStatus> {
     const { vault, settings } = await writableStores();
@@ -66,7 +65,7 @@ export function createWrites(s: SyncShared) {
       if (Object.keys(nextMachines).length > 0) unknownFields.claudePassMachines = nextMachines;
       else delete unknownFields.claudePassMachines;
     }
-    const fields = { ...unknownFields, v: 1, enabled: next.enabled, inUse, off, ...(claude ? { claude } : {}) };
+    const fields = { ...unknownFields, v: 1, enabled: next.enabled, inUse, off };
     if (!settings.set(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING, fields)) {
       throw new Error(`${BRAND.NAME} couldn't save that to your account. Try again in a moment.`);
     }
@@ -83,7 +82,7 @@ export function createWrites(s: SyncShared) {
     return await jobs.status();
   }
 
-  /** A live key of the account: a carried sign-in (with its place), or a Claude pass (P6, place "claude"). */
+  /** A live key of the account: a carried sign-in (with its place), or a retired pass for removal. */
   function existingKey(vault: ProviderLoginVault, key: string): { provider: ProviderLoginProvider; slot: string | null; place: string; pass: boolean } {
     if (!liveSignInKeys(vault).has(key)) throw new Error("That sign-in is not in your account.");
     if (isClaudePassKey(key)) return { provider: "claude", slot: null, place: "claude", pass: true };
@@ -118,6 +117,7 @@ export function createWrites(s: SyncShared) {
 
   /** On for DAEX Cloud with this switch (the phone's too) means also by the computers the sign-in is for. */
   async function allowCloud(vault: ProviderLoginVault, key: string): Promise<void> {
+    if (isClaudePassKey(key)) throw new Error(CLAUDE_PASS_RETIRED);
     const row = vault.list(ACCOUNT_SCOPE_ALL).find((entry) => entry.kind === PROVIDER_LOGIN_VAULT_KIND && entry.key === key);
     if (!row?.where || whereAllowsMachine(row.where, null, true)) return;
     const told = await vault.setWhere?.([{ scope: ACCOUNT_SCOPE_ALL, kind: PROVIDER_LOGIN_VAULT_KIND, key }], { machine: DAEX_CLOUD_WHERE_KEY, on: true });
@@ -126,7 +126,7 @@ export function createWrites(s: SyncShared) {
 
   const writes = {
     /**
-     * ADE Cloud uses this sign-in (a vault key; for Claude a pass key), the
+     * ADE Cloud uses this sign-in (a vault key), the
      * saved key ("key"), or the newest (null). Picking a key also switches it on.
      */
     async use(args: { provider: ProviderLoginProvider; key: string | null; slot?: string | null }): Promise<ProviderLoginStatus> {
@@ -142,18 +142,18 @@ export function createWrites(s: SyncShared) {
         if (args.provider === "pi" || args.provider === "claude") throw new Error(`${args.provider === "pi" ? "Pi" : "Claude"} has no saved ${BRAND.CLOUD_NAME} key.`);
         setting.inUse[args.provider] = "key";
       } else {
-        delete setting.inUse[args.provider === "claude" ? "claude" : cloudChoiceKey(args.provider, args.slot ?? "base")];
+        delete setting.inUse[cloudChoiceKey(args.provider, args.slot ?? "base")];
       }
       return await saveSetting(setting);
     },
-    /** Switch one sign-in (or Claude pass) on or off for ADE Cloud. */
+    /** Only carried sign-ins may be switched on. */
     async setCloud(args: { key: string; on: boolean }): Promise<ProviderLoginStatus> {
       const { vault } = await writableStores();
       const found = existingKey(vault, args.key);
       if (args.on) await allowCloud(vault, args.key);
       const setting = cloudSetting();
       setting.off = args.on ? setting.off.filter((key) => key !== args.key) : [...setting.off, args.key];
-      // A pass's pick is P6's to change; a carried sign-in switched off stops being the pick.
+      // A carried sign-in switched off stops being the pick.
       if (!found.pass && !args.on && setting.inUse[found.place] === args.key) delete setting.inUse[found.place];
       return await saveSetting(setting);
     },
@@ -162,19 +162,6 @@ export function createWrites(s: SyncShared) {
       const setting = cloudSetting();
       setting.enabled = args.on;
       return await saveSetting(setting);
-    },
-    /**
-     * Claude's smart balance on ADE Cloud: `claude.smartBalance` in the account
-     * setting, the other fields of `claude` kept. One switch for ADE Cloud,
-     * apart from each own computer's switch; nothing syncs between them.
-     * P6's reconcile reads it.
-     */
-    async setCloudBalance(args: { provider: "claude"; on: boolean }): Promise<ProviderLoginStatus> {
-      if (args.provider !== "claude") throw new Error(`Only Claude has a smart balance on ${BRAND.CLOUD_NAME}.`);
-      const { settings } = await writableStores();
-      const raw = settings.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);
-      const claude = isRecord(raw) && isRecord(raw.claude) ? raw.claude : {};
-      return await saveSetting(cloudSetting(), null, { ...claude, smartBalance: args.on });
     },
     /** Remove one sign-in or Claude pass from the account (a tombstone every computer hears), and its setting entries. */
     async remove(args: { key: string }): Promise<ProviderLoginStatus> {
@@ -186,7 +173,7 @@ export function createWrites(s: SyncShared) {
         throw new Error(`${BRAND.NAME} couldn't remove that sign-in from your account. Try again in a moment.`);
       }
       deps.logger.info("provider_login.removed", { provider: found.provider, slot: found.slot ?? "pass", reason: "removed_by_person" });
-      return await saveSetting(cloudSetting(), args.key, null, found.pass && !deps.cloudComputer);
+      return await saveSetting(cloudSetting(), args.key, found.pass && !deps.cloudComputer);
     },
   };
 

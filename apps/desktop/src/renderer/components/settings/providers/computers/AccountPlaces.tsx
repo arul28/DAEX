@@ -267,7 +267,7 @@ function ComputerGaps({ provider, gaps }: { provider: ProviderLoginProvider; gap
 /** What a caller adds to one account's row: a button beside it, and the words that explain it. */
 export type AccountRowExtra = { actions: ReactNode; subtitle: string };
 
-/** The rows of a provider's accounts list: the caller's own (`children`), accounts with no card, the Claude passes, and the computers with none. */
+/** The rows of a provider's accounts list: the caller's own (`children`), accounts with no card, and the computers with none. */
 export function AccountRows({ provider, accounts, where, choose = null, extra = null, children = null }: {
   provider: ProviderLoginProvider;
   /** Set when an account's computers can be picked here. */
@@ -277,7 +277,7 @@ export function AccountRows({ provider, accounts, where, choose = null, extra = 
   extra?: ((account: ProviderAccount) => AccountRowExtra | null) | null;
   children?: ReactNode;
 }) {
-  if (!children && !accounts.length && !where?.passes.length && !where?.gaps.length) return null;
+  if (!children && !accounts.length && !where?.gaps.length) return null;
   const chooseAccount = (account: ProviderAccount): ChooseComputers | null => {
     if (!choose) return null;
     if (typeof choose === "function") return choose(account);
@@ -305,25 +305,6 @@ export function AccountRows({ provider, accounts, where, choose = null, extra = 
           />
         );
       })}
-      {where?.passes.length ? (
-        <AccountPlaces
-          provider={provider}
-          account="Claude passes"
-          title={where.passes.length === 1 ? "Claude pass" : `${where.passes.length} Claude passes`}
-          places={where.passPlaces}
-          lines={(
-            <>
-              {where.passes.map((pass) => (
-                <span key={pass.key}>
-                  <span className="ade-onpc-detail-name" data-ph-mask="">{pass.title}</span>
-                  {pass.detail ? ` · ${pass.detail}` : ""}
-                </span>
-              ))}
-              <span>Claude&apos;s own sign-in is never copied to another computer.</span>
-            </>
-          )}
-        />
-      ) : null}
       {where ? <ComputerGaps provider={provider} gaps={where.gaps} /> : null}
     </div>
   );

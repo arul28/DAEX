@@ -14,13 +14,13 @@ import { Banner } from "../../ui/notice";
 export type CloudSignInModelChoice = { modelId: string; label: string; declined: boolean };
 
 /**
- * Allows switching a waiting DAEX Cloud sign-in launch to ANY available
- * model/provider on the same already-booted cloud computer without losing the
- * prompt or waiting 30 minutes for sign-in timeout.
+ * A model switch starts a chat on the waiting computer. Claude subscriptions
+ * need their own CLI session, so they cannot be a destination here.
  */
 export function CloudSignInModelSwitcher({
   launchId,
   currentModelId,
+  cli = false,
   freeModelId = null,
   freeModelLabel = null,
   emphasize = false,
@@ -29,6 +29,7 @@ export function CloudSignInModelSwitcher({
 }: {
   launchId: string;
   currentModelId?: string | null;
+  cli?: boolean;
   /** Server's default free model id, used to guard legacy `/free-model` fallback so we never launch a different model than picked. */
   freeModelId?: string | null;
   /** Label of the server's default free model, used only when falling back to legacy `/free-model`. */
@@ -39,7 +40,9 @@ export function CloudSignInModelSwitcher({
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
   const { catalog } = useCloudModelCatalog(true);
-  const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog), [catalog]);
+  const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog && {
+    ...catalog, providers: catalog.providers.filter(provider => provider.provider !== "claude"),
+  }).filter((id) => !cli || !isAdeFreeModelId(id)), [catalog, cli]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -62,7 +65,7 @@ export function CloudSignInModelSwitcher({
 
   const handleSelectModel = async (nextModelId: string) => {
     const trimmed = nextModelId.trim();
-    if (!trimmed || trimmed === currentModelId || busy) return;
+    if (!trimmed || trimmed === currentModelId || busy || (cli && isAdeFreeModelId(trimmed))) return;
     setBusy(true);
     setError(null);
     try {
@@ -132,7 +135,8 @@ export function CloudSignInModelSwitcher({
         availableModelIds={availableModelIds}
         constrainToAvailableModelIds={true}
         skipRuntimeCatalogFilter={true}
-        offersAdeFreeModels={true}
+        offersAdeFreeModels={!cli}
+        allowCliOnlyModels={cli}
         compact={true}
         disabled={triggerDisabled}
         onChange={(nextModelId) => { void handleSelectModel(nextModelId); }}

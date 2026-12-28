@@ -8,6 +8,7 @@ import type {
 } from "../../../shared/types";
 import { hiddenChatMarker, isTerminalSessionDone, isTrackedAgentCliToolType, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { isLeadSession } from "../../../shared/lead";
+import { spawnTakeoverMark } from "../../../shared/sessionSpawnNesting";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { chatGoalFromSnapshot } from "../../../shared/chatGoals";
 import { sanitizeResumeTargetId } from "../../utils/terminalSessionSignals";
@@ -234,6 +235,7 @@ export function projectChatOntoSession(
     ...session,
     currentTurnStartedAt: chat.currentTurnStartedAt ?? null,
     nextWakeAt: chat.nextWakeAt,
+    ...(chat.nextWakePurpose ? { nextWakePurpose: chat.nextWakePurpose } : {}),
     ...(chat.activePrWatch ? { activePrWatch: chat.activePrWatch } : {}),
     ...(chat.awaitingOwnWorkAt ? { awaitingOwnWorkAt: chat.awaitingOwnWorkAt } : {}),
     usageLimitParkedUntil: chat.usageLimitParkedUntil ?? null,
@@ -285,6 +287,7 @@ export function projectChatOntoSession(
       : {}),
     ...hiddenChatMarker(chat),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
+    ...spawnTakeoverMark(chat),
     ...(chat.sideChatSessionId ? { sideChatSessionId: chat.sideChatSessionId } : {}),
     ...(chat.sideChatSessionId && chat.sideChatTurnsBehind ? { sideChatTurnsBehind: chat.sideChatTurnsBehind } : {}),
     ...(chat.sideChatSessionId && chat.sideChatAnswering ? { sideChatAnswering: true } : {}),

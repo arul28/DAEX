@@ -124,6 +124,8 @@ export type TrackedCliUserMcp = {
   codex?: Record<string, Record<string, unknown>> | null;
   /** A private ADE-owned file holding Claude's servers, for `--mcp-config <path>`. */
   claudeConfigPath?: string | null;
+  /** Keep Claude's own configuration from re-enabling withheld project connections. */
+  claudeDeniedMcpServers?: readonly string[] | null;
   /** A private ADE-owned file holding Copilot's servers, for `--additional-mcp-config @<path>`. */
   copilotConfigPath?: string | null;
   /** A private ADE-owned file holding the registry's servers for Qwen, for `--mcp-config <path>`. */
@@ -1401,6 +1403,7 @@ export function buildTrackedCliLaunchCommand(args: {
    * that spawns the CLI (`cloudMacCliGuidance` on a DAEX Cloud Mac); null elsewhere.
    */
   machineGuidance?: string | null;
+  codeHostKind?: import("./codeHost").CodeHostKind;
 }): TrackedCliLaunchCommand {
   const permissionMode = clampLaunchProfilePermissionMode(args.provider, args.permissionMode ?? "default");
   validateLaunchProfilePermissionMode(args.provider, permissionMode);
@@ -1408,11 +1411,11 @@ export function buildTrackedCliLaunchCommand(args: {
   const skillRoots = args.laneWorktreePath
     ? filterAdeAgentSkillRoots(getAgentSkillRootCandidates({ cwd: args.laneWorktreePath }))
     : getAdeAgentSkillRootsForPrompt();
-  const sessionGuidance = buildAdeCliSessionGuidance(skillRoots, args.spawnLineage, args.machineGuidance);
+  const sessionGuidance = buildAdeCliSessionGuidance(skillRoots, args.spawnLineage, args.machineGuidance, args.codeHostKind);
   // The preset lands LAST so it outranks the account env: a preset that names
   // its own config home must win over the instance patch, or a key-sourced
   // preset would run inside the user's own signed-in directory.
-  const agentSkillEnv = mergeLaunchEnv(
+  let agentSkillEnv = mergeLaunchEnv(
     mergeLaunchEnv(
       adeAgentSkillEnv(skillRoots),
       providerInstanceLaunchEnv(args.provider, args.instance),
@@ -1431,6 +1434,14 @@ export function buildTrackedCliLaunchCommand(args: {
     sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
   });
 
+  // These TUIs take instructions in the first message. An empty launch
+  // must stay idle until a person or parent actually sends a task.
+  if (!initialPrompt && ["cursor", "muse", "kimi", "devin", "antigravity"].includes(args.provider)) {
+    agentSkillEnv = mergeLaunchEnv(agentSkillEnv, {
+      DAEX_CLI_GUIDANCE: cliSystemGuidanceBlock(sessionGuidance, activityGuidance),
+    });
+  }
+
   if (args.provider === "claude") {
     const commandArgs: string[] = [];
     const assignedSessionId = args.sessionId?.trim() || null;
@@ -1444,7 +1455,7 @@ export function buildTrackedCliLaunchCommand(args: {
       commandArgs.push("--model", model);
     }
     commandArgs.push(...claudeRuntimeEffortFlags(args.reasoningEffort));
-    commandArgs.push(...claudeSessionSettingsFlags(args.fastMode, args.reasoningEffort, permissionMode));
+    commandArgs.push(...claudeSessionSettingsFlags(args.fastMode, args.reasoningEffort, permissionMode, args.userMcp?.claudeDeniedMcpServers));
     // `--mcp-config` takes several values, so a flag must follow it, never the prompt.
     commandArgs.push(...trackedCliUserMcpFlags("claude", args.userMcp));
     const guidance = [sessionGuidance, activityGuidance]
@@ -2358,8 +2369,10 @@ function claudeSessionSettingsFlags(
   fastMode: boolean | null | undefined,
   reasoningEffort: string | null | undefined,
   permissionMode?: AgentChatPermissionMode | null,
+  deniedServers?: readonly string[] | null,
 ): string[] {
   const settings: Record<string, unknown> = {};
+  if (deniedServers?.length) settings.deniedMcpServers = deniedServers.map((serverName) => ({ serverName }));
   if (fastMode === true) settings.fastMode = true;
   if (fastMode === false) settings.fastMode = false;
   if (normalizeCliFlagValue(reasoningEffort) === "ultracode") settings.ultracode = true;
@@ -3363,7 +3376,7 @@ function buildProviderResumeLaunchCommand(
       : resolveClaudeCliModelForLaunch(model);
     if (claudeModel) parts.push("--model", claudeModel);
     parts.push(...claudeRuntimeEffortFlags(reasoningEffort));
-    parts.push(...claudeSessionSettingsFlags(fastMode, reasoningEffort, permissionMode));
+    parts.push(...claudeSessionSettingsFlags(fastMode, reasoningEffort, permissionMode, overrides.userMcp?.claudeDeniedMcpServers));
     parts.push(...trackedCliUserMcpFlags("claude", overrides.userMcp));
     if (overrides.freshSession && targetId) parts.push("--session-id", targetId);
     else {

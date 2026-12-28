@@ -126,6 +126,8 @@ export type JobContext = {
 export type CloudJobKind = {
   /** Runs `job.step` once. */
   run: (env: CloudEnv, job: JobRow, ctx: JobContext) => Promise<StepResult>;
+  /** Closed failure code when a step still throws after its last retry. */
+  stepExceptionCode?: string;
   /** The row's fields for a failure with `error` (its state, the person's sentence). */
   failed: (job: JobRow, error: string) => JobPatch;
   /** Undoes what the job did, for a failure or a cancel. True once nothing is left to undo. */
@@ -296,13 +298,16 @@ export async function runJob(env: CloudEnv, jobId: string, deps: CloudJobDeps, o
           released = true;
           return;
         }
-        result = { kind: "fail", error: asSentence(errorText(error)) };
+        result = { kind: "fail", code: kind.stepExceptionCode ?? "step_exception", error: asSentence(errorText(error)) };
       }
       const after = clock();
       if (result.kind === "fail") {
         if (result.refused) logCloud("cloud.job_refused", { jobId, job: job.kind, step: job.step, ...(result.code ? { code: result.code } : {}), message: result.error });
         else if (result.reported) logCloud("cloud.job_failed", { jobId, job: job.kind, step: job.step, code: result.code, message: result.error });
-        else reportCloudFailure("cloud.job_failed", { jobId, job: job.kind, step: job.step, code: result.code, message: result.error });
+        else reportCloudFailure("cloud.job_failed", {
+          jobId, job: job.kind, step: job.step, code: result.code ?? "step_failed", message: result.error,
+          reason: result.code === "step_exception" ? "retries_exhausted" : "step_failed", outcome: "failed",
+        });
         await writeJob(env, jobId, leaseId, after, { patch: kind.failed(job, result.error), step: UNDO_STEP, attempts: 0, nextAt: after });
         continue;
       }
@@ -419,9 +424,16 @@ const notHeldByJobSql = (alias: string, options: JobBusyOptions, also = ""): str
 /** SQL: `serverJobHolds` says no, for the write that claims a delete. */
 export const NOT_HELD_SQL = notHeldByJobSql("cloud_computers", HOLDS_COMPUTER);
 
-/** SQL: no delete holds the `cloud_computers` row `alias` (`claimComputerDelete` and every other claim of one), for the write that starts a move of it. Binds `deleteClaimCutoff`. */
-export const notDeletingSql = (alias: string): string => `(${alias}.idle_deleting_at is null or ${alias}.idle_deleting_at < ?)`;
+/** SQL: no delete holds the `cloud_computers` row `alias` (`claimComputerDelete` and every other claim of one), and the sweep owes none, for the write that starts work on it. Binds `deleteClaimCutoff`. */
+export const notDeletingSql = (alias: string): string => `(${alias}.mac_delete_after_save_at is null and (${alias}.idle_deleting_at is null or ${alias}.idle_deleting_at < ?))`;
 export const deleteClaimCutoff = (now: number): number => now - SAVED_DELETE_CLAIM_STALE_MS;
+
+/**
+ * `notDeletingSql`'s answer for a row read already: a claim that still counts, or a delete the sweep owes
+ * (`owedDeletes.ts`), however long that waits. The person deleted that computer, so nothing may save, keep or change it.
+ */
+export const isDeleting = (row: Pick<ComputerRow, "idle_deleting_at" | "mac_delete_after_save_at"> | null | undefined, now: number): boolean =>
+  row != null && (row.mac_delete_after_save_at != null || (row.idle_deleting_at ?? 0) >= deleteClaimCutoff(now));
 
 /** SQL: no update of the `cloud_computers` row `alias` waits for its boot report, nor a rollback of one (`isUpdateOrRollbackInFlight`): either restarts it. */
 export const notUpdatingSql = (alias: string): string => `(coalesce(${alias}.update_state, '') <> 'updating'
@@ -439,11 +451,12 @@ export const jobMayStartSql = (): string =>
 
 export const COMPUTER_ALREADY_DELETING_MESSAGE = "DAEX Cloud is deleting this computer already. Nothing else was deleted.";
 
+const deletingRow = (env: CloudEnv, instanceId: string): Promise<Pick<ComputerRow, "idle_deleting_at" | "mac_delete_after_save_at"> | null> =>
+  env.DB.prepare("select idle_deleting_at, mac_delete_after_save_at from cloud_computers where instance_id = ? and deleted_at is null").bind(instanceId).first();
+
 /** Why `jobMayStartSql` held a job back, or an update couldn't take the computer (`startCloudUpdate`); null when nothing it names does (any more). */
 export async function jobStartRefusal(env: CloudEnv, instanceId: string, now: number): Promise<{ code: "computer_busy" | "computer_deleting" | "update_in_progress"; message: string } | null> {
-  const row = await env.DB.prepare("select idle_deleting_at from cloud_computers where instance_id = ? and deleted_at is null")
-    .bind(instanceId).first<{ idle_deleting_at: number | null }>();
-  if ((row?.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return { code: "computer_deleting", message: COMPUTER_ALREADY_DELETING_MESSAGE };
+  if (isDeleting(await deletingRow(env, instanceId), now)) return { code: "computer_deleting", message: COMPUTER_ALREADY_DELETING_MESSAGE };
   const busy = await computerJobBusy(env, instanceId);
   return busy ? { code: "computer_busy", message: busy } : await changeInFlight(env, instanceId);
 }
@@ -469,9 +482,7 @@ const workInFlight = async (env: CloudEnv, instanceId: string): Promise<string |
  * (`ComputerCloseError`), and a save would read "couldn't reach it" and report it as kept.
  */
 export async function cleanupBusy(env: CloudEnv, instanceId: string, now = Date.now()): Promise<{ code: "computer_busy" | "computer_deleting"; message: string } | null> {
-  const row = await env.DB.prepare("select idle_deleting_at from cloud_computers where instance_id = ? and deleted_at is null")
-    .bind(instanceId).first<{ idle_deleting_at: number | null }>();
-  if ((row?.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return { code: "computer_deleting", message: COMPUTER_ALREADY_DELETING_MESSAGE };
+  if (isDeleting(await deletingRow(env, instanceId), now)) return { code: "computer_deleting", message: COMPUTER_ALREADY_DELETING_MESSAGE };
   const busy = await workInFlight(env, instanceId);
   return busy ? { code: "computer_busy", message: busy } : null;
 }
@@ -488,30 +499,34 @@ export async function cleanupBusy(env: CloudEnv, instanceId: string, now = Date.
  * the job that deletes it, which is no reason to say no. `waits`: nobody asks
  * for this delete just now (a cleanup, the end of an automation's run), so it
  * waits for a resize, an update and an app's move too; a person's own delete
- * goes over those.
+ * goes over those. `notUpdating`: the delete counts on the computer's rest, and
+ * an update boots it. `also`: written right after the claim, in one batch.
  */
 export async function claimComputerDelete(
   env: CloudEnv,
   instanceId: string,
   now: number,
-  { claimed: held = false, ownJob = null, waits = false }: { claimed?: boolean; ownJob?: string | null; waits?: boolean } = {},
-): Promise<{ code: "computer_busy" | "computer_deleting"; message: string } | null> {
-  const claimed = await env.DB.prepare(`
+  { claimed: held = false, ownJob = null, waits = false, notUpdating = false }: { claimed?: boolean; ownJob?: string | null; waits?: boolean; notUpdating?: boolean } = {},
+  also: D1PreparedStatement | null = null,
+): Promise<{ code: "computer_busy" | "computer_deleting" | "update_in_progress"; message: string } | null> {
+  const claim = env.DB.prepare(`
     update cloud_computers set idle_deleting_at = ?
     where instance_id = ? and deleted_at is null and (${notDeletingSql("cloud_computers")} or idle_deleting_at = ?)
-      and ${notHeldByJobSql("cloud_computers", HOLDS_COMPUTER, "and jb.job_id is not ?")}${waits ? ` and ${notChangingSql("cloud_computers")}` : ""}
-  `).bind(now, instanceId, deleteClaimCutoff(now), held ? now : null, ownJob).run();
-  if (claimed.meta.changes === 1) return null;
+      and ${notHeldByJobSql("cloud_computers", HOLDS_COMPUTER, "and jb.job_id is not ?")}${waits ? ` and ${notChangingSql("cloud_computers")}` : ""}${notUpdating ? ` and ${notUpdatingSql("cloud_computers")}` : ""}
+  `).bind(now, instanceId, deleteClaimCutoff(now), held ? now : null, ownJob);
+  const [claimed] = await env.DB.batch([claim, ...(also ? [also] : [])]);
+  if (claimed?.meta.changes === 1) return null;
   const busy = await serverJobHolds(env, instanceId, null, ownJob) ?? (waits ? await workInFlight(env, instanceId) : null);
   if (busy) return { code: "computer_busy", message: busy };
   // Closed already: nothing to claim, and the delete finishes what is left.
-  const open = await env.DB.prepare("select 1 from cloud_computers where instance_id = ? and deleted_at is null").bind(instanceId).first();
+  const open = await env.DB.prepare(`select ${notUpdatingSql("cloud_computers")} as steady from cloud_computers where instance_id = ? and deleted_at is null`).bind(instanceId).first<{ steady: number }>();
+  if (notUpdating && open?.steady === 0) return { code: "update_in_progress", message: COMPUTER_UPDATING_MESSAGE };
   return open ? { code: "computer_deleting", message: COMPUTER_ALREADY_DELETING_MESSAGE } : null;
 }
 
-/** A delete that didn't happen gives its claim back, so the computer takes work again. */
-export const unclaimComputerDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
-  env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ?").bind(instanceId, now).run()
+/** A delete that didn't happen gives its claim back, so the computer takes work again. `also`: in the same batch. */
+export const unclaimComputerDelete = (env: CloudEnv, instanceId: string, now: number, also: D1PreparedStatement[] = []): Promise<unknown> =>
+  env.DB.batch([env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ?").bind(instanceId, now), ...also])
     .catch((error: unknown) => reportCloudFailure("cloud.saved_delete_unclaim_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }));
 
 /**

@@ -73,6 +73,13 @@ beforeEach(() => {
 });
 
 describe("launchAgentChatCli provider validation", () => {
+  it("blocks a chat-only model before starting a non-OpenCode CLI", async () => {
+    const deps = makeDeps();
+    const args = makeArgs({ provider: "codex", model: "opencode/ade-free/glm-5.3-flash" });
+    await expect(launchAgentChatCli(args, deps)).rejects.toThrow(/chat-only/);
+    expect(deps.create).not.toHaveBeenCalled();
+  });
+
   it("rejects an unknown provider at the runtime boundary", async () => {
     const deps = makeDeps();
     await expect(

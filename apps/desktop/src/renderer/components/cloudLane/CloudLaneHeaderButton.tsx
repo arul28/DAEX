@@ -1,3 +1,4 @@
+import { isTrackedAgentCliToolType } from "../../../shared/types";
 import { useEffect, useRef, useState } from "react";
 import { idleCleanupWhen, type CloudIdleCleanupEntry } from "../../../shared/adeCloud";
 import { cloudComputerRestartOf } from "../../../shared/cloudComputerChange";
@@ -64,7 +65,7 @@ type ScoutCloudComputer = AdeCloudComputerFacts & { instanceId: string; machineK
 const ownerWord = (runningKind: CloudSleepRunning) => (runningKind === "session" ? "session" : "chat");
 
 type OwnCloudPillSubject =
-  | { kind: "lane"; computer: AdeCloudLaneComputer; displayName: string }
+  | { kind: "lane"; trackedCli?: boolean; computer: AdeCloudLaneComputer; displayName: string; pulseWhenWaking?: boolean }
   | { kind: "scout"; computer: ScoutCloudComputer; displayName: string; live: boolean; waking: boolean };
 
 type CloudPillSubject =
@@ -134,18 +135,24 @@ export function CloudLaneHeaderButton({
   runnerChatId = null,
   turnRunning,
   runningKind = "chats",
+  pulseWhenWaking,
+  trackedCli = false,
 }: {
   laneId: string | null;
   /** Optional chat session id: renders one pill per live borrowed DAEX Cloud runner alongside any cloud lane computer. */
   runnerChatId?: string | null;
   turnRunning: boolean;
   runningKind?: CloudSleepRunning;
+  pulseWhenWaking?: boolean;
+  trackedCli?: boolean;
 }) {
   const laneComputer = useCloudLaneComputer(laneId);
   const own: OwnCloudPillSubject | null = laneComputer
     ? {
         kind: "lane",
         computer: laneComputer,
+        pulseWhenWaking,
+        trackedCli,
         displayName: laneComputer.laneName ? laneDisplayName({ name: laneComputer.laneName }) : "this lane",
       }
     : null;
@@ -328,6 +335,7 @@ function CloudComputerHeaderPill({
         os={os === "mac" ? "Mac" : "Linux"}
         borrowed={isRunner && multi}
         multi={multi}
+        pulseWhenWaking={subject.kind === "lane" && subject.pulseWhenWaking}
         stateWord={stateWord}
         power={power}
         alert={alert}
@@ -371,7 +379,7 @@ function CloudLaneAwakeWatch({ awake, online }: { awake: boolean; online: boolea
   return null;
 }
 
-export function SessionCloudLaneButton({ session, runtimePin }: { session: Pick<TerminalSessionSummary, "id" | "laneId" | "status">; runtimePin: OpenProjectBinding | null }) {
+export function SessionCloudLaneButton({ session, runtimePin, pulseWhenWaking }: { pulseWhenWaking?: boolean; session: Pick<TerminalSessionSummary, "id" | "laneId" | "status" | "toolType"> & Partial<Pick<TerminalSessionSummary, "tracked">>; runtimePin: OpenProjectBinding | null }) {
   const laneId = session.laneId ?? null;
   const computer = useCloudLaneComputer(laneId);
   const borrowed = useCloudRunnersForChat(session.id);
@@ -381,7 +389,7 @@ export function SessionCloudLaneButton({ session, runtimePin }: { session: Pick<
     <ChatRuntimeScopeProvider pin={runtimePin} binding={runtimePin ?? boundBinding} laneId={laneId} sessionId={null}>
       <ChatMachineWakeProvider>
         {computer ? <SessionWakeFailureToast name={computer.laneName ? laneDisplayName({ name: computer.laneName }) : "this lane"} /> : null}
-        <CloudLaneHeaderButton laneId={laneId} runnerChatId={session.id} turnRunning={session.status === "running"} runningKind="session" />
+        <CloudLaneHeaderButton pulseWhenWaking={pulseWhenWaking} laneId={laneId} runnerChatId={session.id} turnRunning={session.status === "running"} runningKind="session" trackedCli={session.tracked && isTrackedAgentCliToolType(session.toolType)} />
       </ChatMachineWakeProvider>
     </ChatRuntimeScopeProvider>
   );
@@ -464,7 +472,7 @@ function CloudLaneStatusMenu({
     job,
     setup,
     timeText: priceTimeText,
-    inChat: runningKind === "chats",
+    inChat: runningKind === "chats" || (subject.kind === "lane" && subject.trackedCli === true),
     cloudChatRunner,
   });
   const runnerWhyLine = isRunner
@@ -511,11 +519,15 @@ function CloudLaneStatusMenu({
     onDeletingRunnerChange(true);
     const hold = holdCloudLanePendingPower(computer.instanceId, "stopping");
     try {
-      const result = await callCloudMachineAction({
-        instanceId: computer.instanceId,
-        action: "delete",
-        machineKey: box?.machineKey ?? computer.machineKey,
-      });
+      const ask = { instanceId: computer.instanceId, action: "delete" as const, machineKey: box?.machineKey ?? computer.machineKey };
+      let result = await callCloudMachineAction(ask);
+      if (result && !result.ok && result.notSaved && await confirmDialog({
+        title: `${BRAND.NAME} couldn't save a copy of ${targetPhrase}`,
+        message: `${result.message} If you delete it now, work that isn't on GitHub is gone.`,
+        confirmLabel: "Delete without a copy",
+        destructive: true,
+        size: "sm",
+      })) result = await callCloudMachineAction({ ...ask, withoutCopy: true });
       if (result?.ok) {
         hold?.answered();
         forgetCloudLaneComputer(computer.instanceId, box?.machineKey ?? computer.machineKey);
@@ -695,7 +707,8 @@ export function keepLaneComputer(instanceId: string, name: string): Promise<void
   return keepCloudComputer(instanceId, `${name}'s computer`, "Send a message in the lane to keep it.");
 }
 
-async function sleepRunnerComputer(instanceId: string, targetPhrase: string, running: number, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
+/** `running`: how many of its chats run now, or null when the window can't tell; it then asks too. */
+export async function sleepRunnerComputer(instanceId: string, targetPhrase: string, running: number | null, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
   if (cloudLanePendingPower(instanceId)) return;
   if (!(await confirmCloudSleep(targetPhrase, running, what, mac))) return;
   const hold = holdCloudLanePendingPower(instanceId, "stopping");
@@ -715,7 +728,7 @@ async function sleepRunnerComputer(instanceId: string, targetPhrase: string, run
   refreshCloudMachines();
 }
 
-export async function sleepLaneComputer(instanceId: string, name: string, running: number, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
+export async function sleepLaneComputer(instanceId: string, name: string, running: number | null, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
   if (cloudLanePendingPower(instanceId)) return;
   if (!(await confirmCloudSleep(mac ? `${name}'s Mac` : `${name}'s computer`, running, what, mac))) return;
   const hold = holdCloudLanePendingPower(instanceId, "stopping");

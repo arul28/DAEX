@@ -83,14 +83,15 @@ export function openCodeSourceLabel(providerId: string): string {
 export const HARNESS_PRESET_ACCOUNT_PROVIDERS = ["claude", "codex"] as const;
 export type HarnessPresetAccountProvider = (typeof HARNESS_PRESET_ACCOUNT_PROVIDERS)[number];
 
+export const CLAUDE_NATIVE_ONLY = "A Claude subscription only works in Claude Code. Use an API key in another harness.";
+
 /**
- * The subscriptions ADE's proxy can run in another harness: every account
- * provider, plus a provider whose own CLI login the proxy borrows
+ * The subscriptions DAEX can lend to another harness. Claude accounts are native only
  * (`ade-cli/src/services/proxy/borrowedLogins.ts`). Grok's is checked against
  * Grok CLI 1.0.46 and CLIProxyAPI 8.0.48; Kimi, Devin and Muse follow
  * CLIProxyAPI 8.0.48's source and are not yet checked against a real login.
  */
-export const HARNESS_PRESET_SUBSCRIPTION_PROVIDERS = ["claude", "codex", "grok", "kimi", "devin", "muse"] as const;
+export const HARNESS_PRESET_SUBSCRIPTION_PROVIDERS = ["codex", "grok", "kimi", "devin", "muse"] as const;
 export type HarnessPresetSubscriptionProvider = (typeof HARNESS_PRESET_SUBSCRIPTION_PROVIDERS)[number];
 
 export function isHarnessPresetSubscriptionProvider(value: unknown): value is HarnessPresetSubscriptionProvider {
@@ -106,8 +107,8 @@ export function isHarnessPresetAccountProvider(value: unknown): value is Harness
  *
  * - `account` — a native sign-in ADE already holds, named by provider instance.
  * - `key` — a credential in the API-key store, named by id. Never the value.
- * - `subscription` — a provider's sign-in (Grok, Kimi, Devin, Muse; or an older
- *   Claude or Codex one) used from *another* harness through ADE's proxy, on
+ * - `subscription` — a supported sign-in (Grok, Kimi, Devin, Muse or Codex)
+ *   used from another harness through DAEX's proxy, on
  *   the login that provider's CLI already has here. A machine without that
  *   login reports it missing on import.
  * - `opencode` — a provider signed in *inside OpenCode* (OpenCode Zen, OpenCode
@@ -233,7 +234,7 @@ export const HARNESS_SUBAGENT_SUPPORT: Record<HarnessPresetBody, HarnessSubagent
     model: true,
     effort: false,
     agentTypes: subagentTypes("explore", "plan", "generalPurpose"),
-    reason: "Grok takes a model per subagent type and no thinking level, so its subagents keep the main thread's effort.",
+    reason: "Grok takes a model per subagent type and no thinking level, so its subagents keep the main chat's effort.",
   },
   opencode: {
     model: true,
@@ -452,7 +453,7 @@ function validateSource(source: unknown): string | null {
   }
   if (candidate.kind === "subscription") {
     if (!isHarnessPresetSubscriptionProvider(candidate.provider)) {
-      return "Only a Claude, Codex, Grok, Kimi, Devin or Muse subscription can run through the proxy.";
+      return "Only a Codex, Grok, Kimi, Devin or Muse subscription can run through the proxy.";
     }
     return null;
   }
@@ -502,7 +503,9 @@ export function validateHarnessPreset(draft: Partial<HarnessPresetDraft> | null 
 
   if (!isHarnessPresetBody(draft.harness)) errors.harness = "Choose a harness.";
 
-  const sourceError = validateSource(draft.source);
+  const sourceError = draft.source?.kind === "account" && draft.source.provider === "claude" && draft.harness !== "claude"
+    ? CLAUDE_NATIVE_ONLY
+    : validateSource(draft.source);
   if (sourceError) errors.source = sourceError;
 
   if (!isNonEmptyString(draft.model)) errors.model = "Choose a model.";

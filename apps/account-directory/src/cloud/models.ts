@@ -15,6 +15,7 @@ import {
 import { readNewestSnapshot } from "../modelRegistry";
 import { CLOUD_KNOWN_FREE_MODELS_QUERY, CLOUD_MODELS_FREE_QUERY, CLOUD_REMOTE_SIGN_IN, type CloudCatalogModel, type CloudCatalogProvider, type CloudModelCatalog } from "./contract";
 import { offeredFreeModels } from "./freeModels";
+import { readFreeConsent, yesNamesOtherProviders } from "./freeModelsConsent";
 import type { GravityEnv } from "./gravity";
 import { readCloudSettings } from "./settings";
 import { inferenceReaches, inferenceSwitch } from "./sponsoredSwitch";
@@ -241,9 +242,20 @@ const NONE_OFFERED: ReadonlySet<string> = new Set();
  */
 async function freeRowsFor(env: GravityEnv, userId: string): Promise<{ freeRows: FreeRows; offered: ReadonlySet<string> }> {
   try {
-    const settings = await readCloudSettings(env);
+    const now = Date.now();
+    const [settings, consent] = await Promise.all([
+      readCloudSettings(env),
+      readFreeConsent(env, userId),
+    ]);
     if (!(await inferenceReaches(env, userId, await inferenceSwitch(env, settings)))) return { freeRows: "zen", offered: NONE_OFFERED };
-    return { freeRows: "all", offered: new Set((await offeredFreeModels(env, userId, settings, Date.now())).map((model) => model.alias)) };
+    // Keep paid-only upgrade descriptors in `/cloud/models` so Web/iOS can render `upgradeModelIds`
+    // ("Included with Plus"); runnable lists (`/cloud/account` `modelIds` and `/cloud/free-models/v1/models`)
+    // enforce the account's plan. Legacy v1 consent still withholds other-provider models.
+    const allowOtherProviders = consent?.consent !== "granted" || yesNamesOtherProviders(consent);
+    return {
+      freeRows: "all",
+      offered: new Set((await offeredFreeModels(env, userId, settings, now, undefined, { paidAccount: true, allowOtherProviders })).map((model) => model.alias)),
+    };
   } catch (error) {
     reportCloudFailure("cloud.models.free_switch_unreadable", { message: error instanceof Error ? error.message : "unknown" });
     return { freeRows: "zen", offered: NONE_OFFERED };

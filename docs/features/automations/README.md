@@ -5,6 +5,10 @@ execution surface (an agent chat or a built-in action chain), an optional tool
 palette and output contract, and guardrails. They sit between the CTO
 (stateful, chat-driven) and raw cron (deterministic, no AI).
 
+Standalone unattended Automations cannot use a Claude subscription. Choose
+an Anthropic API key, Bedrock, Vertex AI, a custom provider or another model
+provider. This restriction also applies to [always-on Scouts](../bots/README.md).
+
 There is no autonomous Linear intake: rules can react to Linear events or write
 to Linear as an action, but nothing auto-routes issues to agents.
 
@@ -217,7 +221,7 @@ editor.
 `lane.merged` fires when a PR transitions to merged, carrying lane and PR
 context, deduped across restarts by a kv marker. `delete-lane` resolves only an
 explicit target, a lane made by this run, or the trigger lane, and fails rather
-than guessing. With `afterMinutes > 0` it writes an
+than guessing. It fails and keeps a lane with an open Lead. With `afterMinutes > 0` it writes an
 `automation_scheduled_cleanups` row; the sweeper (startup, then every 60 s)
 appends the result to the originating run. A lane already gone is a no-op
 success.

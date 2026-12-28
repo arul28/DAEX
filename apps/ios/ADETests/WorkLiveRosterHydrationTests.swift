@@ -343,24 +343,14 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     }
 
     let refresh = Task { try await service.refreshLaneDetail(laneId: "lane-a") }
-    var requestId: String?
-    for _ in 0..<20 where requestId == nil {
-      await Task.yield()
-      requestId = service.capturedOutboundRequestIdsForTesting(type: "command").first
-    }
-    let firstRequestId = try XCTUnwrap(requestId)
+    // Both requests follow a cache read on the service's database queue.
+    let firstRequestId = try await awaitCapturedCommand(service, index: 0)
     service.completeCapturedRequestForTesting(
       requestId: firstRequestId,
       result: ["notModified": true, "signature": "detail-a"]
     )
-    var requestIds: [String] = []
-    for _ in 0..<20 where requestIds.count < 2 {
-      await Task.yield()
-      requestIds = service.capturedOutboundRequestIdsForTesting(type: "command")
-    }
-    guard requestIds.count == 2 else {
-      return XCTFail("Expected a full lane-detail retry after an unusable not-modified response.")
-    }
+    let retryId = try await awaitCapturedCommand(service, index: 1)
+    let requestIds = service.capturedOutboundRequestIdsForTesting(type: "command")
     XCTAssertEqual(
       requestIds.map { service.capturedOutboundProjectIdForTesting(requestId: $0) },
       ["project-a", "project-a"]
@@ -371,7 +361,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     try database.replaceLaneSnapshots([baselineLane])
     try database.replaceLaneDetail(baselineDetail)
     service.completeCapturedRequestForTesting(
-      requestId: requestIds[1],
+      requestId: retryId,
       result: ["notModified": false]
     )
 

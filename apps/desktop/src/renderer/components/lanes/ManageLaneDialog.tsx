@@ -1,24 +1,16 @@
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
+import { machineNameForBinding } from "../../../shared/machineIdentity";
 import { captureError } from "../../../shared/sentry/capture";
 import React, { useEffect, useRef, useState } from "react";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { requireLanePin } from "./laneMachines";
 import {
-  WarningCircle,
   Archive,
   Trash,
   CircleNotch,
   Palette,
-  Terminal,
-  ChatCircle,
-  Eye,
-  Cube,
   FolderDashed,
-  CheckCircle,
-  Check,
   Cloud,
-  X,
-  Minus,
   PencilSimple,
 } from "@phosphor-icons/react";
 import { Button } from "../ui/Button";
@@ -27,64 +19,33 @@ import { noticeKindModel, type NoticeKind } from "../ui/notice/noticeKind";
 import { BranchIcon, LaneIcon } from "../ui/vcsIcons";
 import { LaneEmojiGlyph } from "./LaneEmojiGlyph";
 import type {
-  LaneDeleteEvent,
-  LaneDeleteProgress,
-  LaneDeleteRisk,
   LaneReclaimRisk,
-  LaneDeleteStep,
-  LaneDeleteStepName,
   LaneSummary,
   OpenProjectBinding,
 } from "../../../shared/types";
 import { DELETED_LANE_KEEP_DAYS } from "../../../shared/laneCleanup";
 import { LaneDialogShell } from "./LaneDialogShell";
-import { MenuSettingsFooter } from "../ui/MenuSettingsFooter";
 import { LinearMark } from "./linearBrand";
 import { showToast } from "../app/toast/toastStore";
+import {
+  DeletedLanesLink,
+  jumpToLaneDeleteBlocker,
+  LaneDeleteFooterStatus,
+  LaneDeleteForm,
+  laneDeleteLabel,
+} from "./laneDelete/LaneDeleteForm";
+import { branchName, useLaneDelete, type LaneDeletePick, type LaneDeleteTarget } from "./laneDelete/laneDeletePlan";
+import type { RunLaneDeletesResult } from "./laneDelete/laneDeleteRun";
 import { INPUT_CLASS_NAME } from "./laneDialogTokens";
 import { LaneColorPicker } from "./LaneColorPicker";
 import { colorsInUse, getLaneAccent, laneColorName } from "./laneColorPalette";
 import { laneEmojiForDisplay } from "../../../shared/laneEmoji";
 import { LaneEmojiPicker } from "./LaneEmojiPicker";
 import { isImeComposing } from "../../lib/imeComposition";
-import { sentenceCase } from "../../lib/format";
+import { ipcErrorMessage, sentenceCase } from "../../lib/format";
 import { formatBytes } from "../../../shared/formatting";
 import { CloudLaneComputerPanel } from "../cloudLane/CloudLaneComputerPanel";
-import { KeepChatsCheckbox } from "../cloudLane/deleteCloudLane";
-import { borrowedRunnersWarningForLanes, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
-import type { CloudLaneDeleteOptions } from "../../../shared/cloudLaneLife";
 import { BRAND } from "../../../shared/brand";
-
-/** Independent delete targets shown as a checklist. */
-export type LaneDeleteSelection = {
-  worktree: boolean;
-  localBranch: boolean;
-  remoteBranch: boolean;
-};
-
-export const EMPTY_LANE_DELETE_SELECTION: LaneDeleteSelection = {
-  worktree: false,
-  localBranch: false,
-  remoteBranch: false,
-};
-
-function laneDeleteSelectionHasAny(selection: LaneDeleteSelection): boolean {
-  return selection.worktree || selection.localBranch || selection.remoteBranch;
-}
-
-const STEP_LABELS: Record<LaneDeleteStepName, string> = {
-  git_status: "Checking dirty state",
-  stop_chats: "Closing chat sessions",
-  stop_ptys: "Closing terminal sessions",
-  stop_watchers: "Stopping file watchers",
-  destroy_mac_desktop: "Releasing the Mac Desktop display",
-  cleanup_env: "Cleaning environment",
-  git_worktree_remove: "Removing worktree",
-  git_branch_delete: "Deleting local branch",
-  git_remote_branch_delete: "Deleting remote branch",
-  pack_dir_remove: "Cleaning pack folder",
-  database_cleanup: "Updating database"
-};
 
 const MANAGE_LANE_TITLE_CLASS = "truncate text-xl font-semibold tracking-tight sm:text-2xl";
 
@@ -141,7 +102,7 @@ function ManageLaneRenameControls({
       await window.ade.lanes.updateAppearance(args, requireLanePin(runtimePin));
       await onRenamed?.();
     } catch (error) {
-      setRenameError(error instanceof Error ? error.message : "Failed to update lane emoji");
+      setRenameError(ipcErrorMessage(error) || "Couldn't change the lane's emoji. Try again.");
     } finally {
       setRenameBusy(false);
     }
@@ -162,7 +123,7 @@ function ManageLaneRenameControls({
       onDraftChange(null);
       await onRenamed?.();
     } catch (error) {
-      setRenameError(error instanceof Error ? error.message : "Failed to rename lane");
+      setRenameError(ipcErrorMessage(error) || "Couldn't rename the lane. Try again.");
     } finally {
       setRenameBusy(false);
     }
@@ -278,36 +239,46 @@ function ManageLaneRenameControls({
 function ManageLaneHeaderDetails({
   lanes,
   isBatch,
+  hideBatchList = false,
+  cloudCount = 0,
+  machineName,
 }: {
   lanes: LaneSummary[];
   isBatch: boolean;
+  /** On the Delete tab, the interactive lane list lives in the single scrolling body instead of repeating here. */
+  hideBatchList?: boolean;
+  cloudCount?: number;
+  machineName?: string | null;
 }) {
   if (isBatch) {
-    return (
-      <div data-tour="lanes.manageDialog.laneInfo" className="space-y-2">
-        <div className="max-h-[min(28vh,160px)] space-y-1.5 overflow-y-auto pr-1">
-          {lanes.map((lane) => (
-            <div key={lane.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-              <LaneEmojiGlyph
-                emoji={lane.emoji}
-                icon={lane.icon}
-                className="shrink-0 text-[11px] leading-none"
-                fallback={<LaneIcon size={11} className="shrink-0 text-muted-fg/60" />}
-              />
-              <span className="font-semibold text-fg">{laneDisplayName(lane)}</span>
-              <BranchIcon size={10} className="shrink-0 text-muted-fg/50" />
-              <span className="truncate font-mono text-muted-fg/60">{formatBranchLabel(lane.branchRef)}</span>
-              <span className="rounded-md bg-fg/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-muted-fg">
-                {lane.laneType === "primary" ? PRIMARY_LANE_DISPLAY_NAME : sentenceCase(lane.laneType)}
-              </span>
-              {lane.status.dirty ? (
-                <span className="whitespace-nowrap rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
-                  Uncommitted changes
-                </span>
-              ) : null}
-            </div>
-          ))}
+    if (hideBatchList) {
+      const localCount = Math.max(0, lanes.length - cloudCount);
+      const parts = [
+        localCount > 0 ? `${localCount} local` : null,
+        cloudCount > 0 ? `${cloudCount} ${BRAND.CLOUD_NAME}` : null,
+      ].filter(Boolean);
+      return (
+        <div data-tour="lanes.manageDialog.laneInfo" className="text-xs text-muted-fg/75">
+          {parts.length ? parts.join(" · ") : `${lanes.length} lanes selected`}
         </div>
+      );
+    }
+    return (
+      <div data-tour="lanes.manageDialog.laneInfo" className="flex flex-wrap items-center gap-1.5 text-xs">
+        {lanes.map((lane) => (
+          <span key={lane.id} className="inline-flex items-center gap-1 rounded-md border border-fg/[0.08] bg-fg/[0.03] px-2 py-0.5">
+            <LaneEmojiGlyph
+              emoji={lane.emoji}
+              icon={lane.icon}
+              className="shrink-0 text-[11px] leading-none"
+              fallback={<LaneIcon size={11} className="shrink-0 text-muted-fg/60" />}
+            />
+            <span className="font-medium text-fg">{laneDisplayName(lane)}</span>
+            {lane.status.dirty ? (
+              <span className="text-[10px] font-medium text-amber-400">· dirty</span>
+            ) : null}
+          </span>
+        ))}
       </div>
     );
   }
@@ -318,10 +289,10 @@ function ManageLaneHeaderDetails({
   return (
     <div data-tour="lanes.manageDialog.laneInfo" className="min-w-0">
       <dl className="space-y-1 text-xs">
-        <div className="grid grid-cols-[48px_1fr] items-center gap-x-3">
+        <div className="grid grid-cols-[62px_1fr] items-center gap-x-3">
           <dt className="text-muted-fg/60">Branch</dt>
           <dd className="flex min-w-0 items-center gap-2">
-            <span className="min-w-0 truncate font-mono text-fg/85">{formatBranchLabel(lane.branchRef)}</span>
+            <span className="min-w-0 truncate font-mono text-fg/85">{branchName(lane.branchRef)}</span>
             {lane.status.dirty ? (
               <span className="shrink-0 whitespace-nowrap rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
                 Uncommitted changes
@@ -329,7 +300,13 @@ function ManageLaneHeaderDetails({
             ) : null}
           </dd>
         </div>
-        <div className="grid grid-cols-[48px_1fr] items-center gap-x-3">
+        {machineName ? (
+          <div className="grid grid-cols-[62px_1fr] items-center gap-x-3">
+            <dt className="text-muted-fg/60">Computer</dt>
+            <dd className="min-w-0 truncate text-fg/80">{machineName}</dd>
+          </div>
+        ) : null}
+        <div className="grid grid-cols-[62px_1fr] items-center gap-x-3">
           <dt className="text-muted-fg/60">Path</dt>
           <dd className="min-w-0 truncate text-fg/75" title={lane.worktreePath}>{lane.worktreePath}</dd>
         </div>
@@ -430,56 +407,16 @@ function ManageLaneTabBar({
   );
 }
 
-/**
- * The lanes a delete acts on. Never the primary lane, and without Force a
- * batch skips lanes with uncommitted work: one box ticked for the rest must
- * not take theirs. `batch`: more lanes are chosen, the cloud ones included.
- */
-export function lanesToDelete<T extends Pick<LaneSummary, "laneType" | "status">>(lanes: T[], force: boolean, batch: boolean): T[] {
-  return lanes.filter((lane) => lane.laneType !== "primary" && (force || !batch || !lane.status.dirty));
-}
-
-/** Names the cloud computers the chats of these lanes borrowed: they go with the lanes. `cloudLaneIds`: those on their own computer. */
-function BorrowedRunnersNote({ laneIds, cloudLaneIds, binding }: { laneIds: string[]; cloudLaneIds: string[]; binding: OpenProjectBinding | null | undefined }) {
-  const warning = useBorrowedWarning([binding], () => borrowedRunnersWarningForLanes(
-    laneIds, laneIds.length + cloudLaneIds.length === 1 ? "lane" : "lanes", null, cloudLaneIds));
-  if (!warning) return null;
-  return (
-    <Banner
-      model={{ id: "lane-delete-borrowed-runners", tone: "warning", title: warning, report: false }}
-      layout="inline"
-      style={{ marginBottom: 10 }}
-    />
-  );
-}
-
-/** The choice to keep the chats of cloud lanes. It says so when they borrowed a computer, which stays with them. */
-function KeepCloudChats({ laneIds, binding, checked, disabled, onChange }: {
-  laneIds: string[];
-  binding: OpenProjectBinding | null | undefined;
-  checked: boolean;
-  disabled: boolean;
-  onChange: (value: boolean) => void;
-}) {
-  const borrowed = useBorrowedWarning([binding], () => borrowedRunnersWarningForLanes([], "lanes", null, laneIds)) !== null;
-  return <KeepChatsCheckbox checked={checked} disabled={disabled} borrowed={borrowed} onChange={onChange} />;
-}
-
 export function ManageLaneDialog({
   open,
   onOpenChange,
   managedLane,
   managedLanes,
   allLanes,
-  deleteSelection,
-  setDeleteSelection,
-  deleteForce,
-  setDeleteForce,
-  chatSessionCount,
+  deleteTargets,
   laneActionBusy,
   laneActionStatus,
   laneActionError,
-  laneActionKind,
   onArchive,
   onDelete,
   onAppearanceChanged,
@@ -493,34 +430,25 @@ export function ManageLaneDialog({
   managedLane: LaneSummary | null;
   managedLanes?: LaneSummary[];
   allLanes: LaneSummary[];
-  deleteSelection: LaneDeleteSelection;
-  setDeleteSelection: (v: LaneDeleteSelection) => void;
-  deleteForce: boolean;
-  setDeleteForce: (v: boolean) => void;
-  chatSessionCount?: number;
+  /** What the Delete tab deletes: one for each lane here that can go. */
+  deleteTargets: readonly LaneDeleteTarget[];
   laneActionBusy: boolean;
   laneActionStatus: string | null;
   laneActionError: LaneActionError | null;
-  laneActionKind?: "delete" | "archive" | null;
   /** Resolves true when every lane was archived. */
   onArchive: () => Promise<boolean>;
-  /** `keepChats`: an ADE Cloud lane's saved chats stay on ADE Cloud (the Delete tab's box). */
-  onDelete: (options?: CloudLaneDeleteOptions) => void;
+  /** Deletes what the person confirmed (`useLaneDeleteRun`). Return the result so failures stay inline for retry. */
+  onDelete: (picks: LaneDeletePick[]) => Promise<RunLaneDeletesResult> | void;
   onAppearanceChanged?: () => void | Promise<void>;
   /** The managed lanes' machine. Null: nothing is sent. */
   runtimePin: OpenProjectBinding | null | undefined;
   /** Tab to open on, e.g. "archive" for the sidebar's "Archive all". Defaults to Delete. */
   initialTab?: ManageLaneTab | null;
-  /**
-   * The lanes here that live on their own ADE Cloud computer. A cloud lane
-   * goes with its computer (no worktree or branch to pick, no 30-day copy,
-   * no Force delete): the caller's delete warns once, only when work isn't
-   * on GitHub. The local form applies to the other lanes only.
-   */
+  /** The lanes here that live on their own DAEX Cloud computer: their Computer tab, and what Archive says. */
   cloudLaneIds?: ReadonlySet<string> | null;
   /**
    * The lane's ADE Cloud computer sleeps: only what the account does without a
-   * wake shows (Computer, Delete). Appearance and Archive need the computer.
+   * wake shows (Computer, Archive, Delete). Appearance needs the computer.
    */
   resting?: boolean;
 }) {
@@ -530,13 +458,6 @@ export function ManageLaneDialog({
   const cloudLanes = cloudLaneIds?.size ? lanes.filter((l) => cloudLaneIds.has(l.id) && l.laneType !== "primary") : [];
   const localLanes = cloudLanes.length ? lanes.filter((l) => !cloudLaneIds?.has(l.id)) : lanes;
   const onlyCloud = cloudLanes.length > 0 && localLanes.every((l) => l.laneType === "primary");
-  const hasAnyDirty = localLanes.some((l) => l.status.dirty);
-  // A batch never takes a lane's uncommitted work because one box was ticked
-  // for the rest: without Force it deletes the clean lanes and skips these.
-  const dirtyLanes = localLanes.filter((l) => l.status.dirty && l.laneType !== "primary");
-  const skippedDirtyCount = isBatch && !deleteForce ? dirtyLanes.length : 0;
-  const localDeleteCount = lanesToDelete(localLanes, deleteForce, isBatch).length;
-  const deleteCount = localDeleteCount + cloudLanes.length;
   const singleLane = !isBatch ? lanes[0] ?? null : null;
   const singleCloud = singleLane != null && cloudLanes.length === 1;
 
@@ -548,16 +469,26 @@ export function ManageLaneDialog({
   runtimePinRef.current = runtimePin;
   // Linear is read and written through the repository's reader copy.
   const linearPin = useActiveRepositoryReader(open);
-  const [deleteRisk, setDeleteRisk] = useState<LaneDeleteRisk | null>(null);
   const [reclaimRisk, setReclaimRisk] = useState<LaneReclaimRisk | null>(null);
   const [reclaimConfirm, setReclaimConfirm] = useState("");
   const [discardDirtyConfirmed, setDiscardDirtyConfirmed] = useState(false);
   const [reclaimBusy, setReclaimBusy] = useState(false);
   const [reclaimError, setReclaimError] = useState<string | null>(null);
-  const [deleteProgress, setDeleteProgress] = useState<LaneDeleteProgress | null>(null);
   const [activeTab, setActiveTab] = useState<ManageLaneTab>("delete");
-  // An ADE Cloud lane's saved chats go with it unless this is ticked.
-  const [keepCloudChats, setKeepCloudChats] = useState(false);
+  const [deleteRunning, setDeleteRunning] = useState(false);
+  const [deleteRetry, setDeleteRetry] = useState(false);
+  const [completedDeleteKeys, setCompletedDeleteKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [deleteRowErrors, setDeleteRowErrors] = useState<Readonly<Record<string, string>>>({});
+  const effectiveDeleteTargets = React.useMemo<readonly LaneDeleteTarget[]>(() => deleteTargets.map((target) => (
+    completedDeleteKeys.has(target.key)
+      ? {
+        ...target,
+        place: { kind: "chats", remove: async () => undefined },
+        fixed: { ticked: false, why: "Deleted" },
+      }
+      : target
+  )), [deleteTargets, completedDeleteKeys]);
+  const deletePlan = useLaneDelete({ targets: effectiveDeleteTargets, active: open });
   // Archiving a lane whose Linear issue is still open can also cancel the issue.
   const openLinearIssue = singleLane?.linearIssue
     && singleLane.linearIssue.stateType !== "completed"
@@ -591,21 +522,18 @@ export function ManageLaneDialog({
 
   const tabDefs = React.useMemo((): ManageLaneTabDef[] => {
     return [
-      // An ADE Cloud lane's computer: size, sleep, free it. First, as it is what a cloud lane is managed for.
-      { id: "computer" as const, label: "Computer", icon: Cloud, show: singleCloud },
       { id: "delete" as const, label: "Delete", icon: Trash, show: true },
       { id: "appearance" as const, label: "Appearance", icon: Palette, show: !!singleLaneType && !resting },
-      { id: "archive" as const, label: "Archive", icon: Archive, show: !resting },
+      { id: "archive" as const, label: "Archive", icon: Archive, show: !resting || singleCloud },
+      // A DAEX Cloud lane's computer: its size, sleep, free it.
+      { id: "computer" as const, label: "Computer", icon: Cloud, show: singleCloud },
     ]
       .filter((t) => t.show)
       .map(({ show: _, ...tab }) => tab);
   }, [resting, singleCloud, singleLaneType]);
-  // A cloud lane's Manage lane opens on its Computer tab. Any other lane opens
-  // on Delete, with nothing ticked (the hosts start with an empty selection
-  // and Force delete off). Callers can pick another tab ("Archive all" opens on Archive).
+  // Every lane opens on Delete. Callers can pick another tab ("Archive all" opens on Archive).
   const defaultTab = React.useMemo((): ManageLaneTab => {
     if (initialTab && tabDefs.some((tab) => tab.id === initialTab)) return initialTab;
-    if (tabDefs.some((tab) => tab.id === "computer")) return "computer";
     return tabDefs.some((tab) => tab.id === "delete") ? "delete" : tabDefs[0]?.id ?? "archive";
   }, [initialTab, tabDefs]);
 
@@ -613,50 +541,31 @@ export function ManageLaneDialog({
   useEffect(() => {
     if (!open) {
       setRenameDraft(null);
-      setDeleteRisk(null);
       setReclaimRisk(null);
       setReclaimConfirm("");
       setDiscardDirtyConfirmed(false);
       setReclaimError(null);
-      setDeleteProgress(null);
-      setKeepCloudChats(false);
+      setDeleteRunning(false);
+      setDeleteRetry(false);
+      setCompletedDeleteKeys(new Set());
+      setDeleteRowErrors({});
       return;
     }
     setActiveTab(defaultTab);
   }, [open, singleLaneId, isBatch, defaultTab]);
 
-  // "Keep its chats" is a choice for one lane: another lane starts unticked.
+  // What the folder's space costs, for this lane alone.
   useEffect(() => {
-    setKeepCloudChats(false);
-  }, [singleLaneId]);
-
-  // Fetch pre-flight risk for the single-lane case.
-  useEffect(() => {
-    if (!open || !singleLaneId || singleLaneType === "primary" || singleCloud) {
-      setDeleteRisk(null);
-      return;
-    }
-    let cancelled = false;
+    setReclaimRisk(null);
     const getReclaimRisk = window.ade.lanes.getReclaimRisk;
     const pin = runtimePinRef.current;
-    if (!pin) {
-      setDeleteRisk(null);
-      return;
-    }
-    const deleteRiskPromise = window.ade.lanes.getDeleteRisk({ laneId: singleLaneId }, pin);
-    const reclaimRiskPromise = typeof getReclaimRisk === "function"
-      ? getReclaimRisk({ laneId: singleLaneId }, pin)
-      : Promise.resolve(null);
-    void Promise.all([
-      deleteRiskPromise,
-      reclaimRiskPromise,
-    ])
-      .then(([deleteResult, reclaimResult]) => {
-        if (!cancelled) {
-          setDeleteRisk(deleteResult);
-          setReclaimRisk(reclaimResult);
-          setDiscardDirtyConfirmed(false);
-        }
+    if (!open || !singleLaneId || singleLaneType === "primary" || singleCloud || !pin || typeof getReclaimRisk !== "function") return;
+    let cancelled = false;
+    getReclaimRisk({ laneId: singleLaneId }, pin)
+      .then((risk) => {
+        if (cancelled) return;
+        setReclaimRisk(risk);
+        setDiscardDirtyConfirmed(false);
       })
       .catch(() => {
         // best-effort — pre-flight is informational only
@@ -666,36 +575,6 @@ export function ManageLaneDialog({
     };
   }, [open, runtimePinKey, singleCloud, singleLaneId, singleLaneType]);
 
-  // Stream live delete progress for the active lane.
-  useEffect(() => {
-    const pin = runtimePinRef.current;
-    if (!open || !singleLaneId || !pin) return;
-    const handleDeleteEvent = (event: LaneDeleteEvent) => {
-      if (event.progress.laneId !== singleLaneId) return;
-      setDeleteProgress(event.progress);
-    };
-    const unsubscribe = window.ade.lanes.onDeleteEvent(handleDeleteEvent, pin);
-    return () => {
-      unsubscribe?.();
-    };
-  }, [open, runtimePinKey, singleLaneId]);
-
-  // Cloud lanes need no pick: the lane and its computer go together.
-  const hasDeleteSelection = onlyCloud || laneDeleteSelectionHasAny(deleteSelection);
-  // A lane with uncommitted work only deletes with Force on; say so at the
-  // button. A batch deletes its clean lanes without it.
-  const needsForce = onlyCloud
-    ? false
-    : isBatch ? deleteCount === 0 && dirtyLanes.length > 0 && !deleteForce : hasAnyDirty && !deleteForce;
-  const deleteHint = !hasDeleteSelection
-    ? "Pick what to delete"
-    : needsForce
-      ? "Every lane here has uncommitted work. Tick the box above to delete them."
-      : skippedDirtyCount > 0
-        ? `Skips ${skippedDirtyCount === 1 ? "1 lane" : `${skippedDirtyCount} lanes`} with uncommitted work`
-        : null;
-  const deleteDisabled = laneActionBusy || !hasDeleteSelection || needsForce;
-  const showStaticBusy = laneActionBusy && !deleteProgress;
   const reclaimBlocked = reclaimRisk?.blockedReasons.some((reason) => reason.disposition === "blocked") ?? false;
 
   const archiveAndReclaim = async () => {
@@ -725,62 +604,99 @@ export function ManageLaneDialog({
     }
   };
 
-  // Local/remote branch deletion can't happen while the worktree still has the
-  // branch checked out, and any delete here tears the worktree down regardless —
-  // so picking a branch implies the worktree, and clearing the worktree clears
-  // the branches. This keeps the checklist in a state git can actually execute.
-  const toggleDeleteTarget = (key: keyof LaneDeleteSelection, next: boolean) => {
-    if (key === "worktree") {
-      setDeleteSelection(
-        next
-          ? { ...deleteSelection, worktree: true }
-          : EMPTY_LANE_DELETE_SELECTION,
-      );
-      return;
-    }
-    setDeleteSelection({
-      ...deleteSelection,
-      [key]: next,
-      worktree: next ? true : deleteSelection.worktree,
-    });
-  };
-
-  // A branch that was never pushed has no remote copy to delete.
-  const remoteBranchMissing = deleteRisk != null && !deleteRisk.remoteBranchExists;
-  const allTargetsSelected =
-    deleteSelection.worktree && deleteSelection.localBranch && (deleteSelection.remoteBranch || remoteBranchMissing);
-  const toggleSelectAll = () => {
-    setDeleteSelection(
-      allTargetsSelected
-        ? EMPTY_LANE_DELETE_SELECTION
-        : { worktree: true, localBranch: true, remoteBranch: !remoteBranchMissing },
-    );
-  };
-  useEffect(() => {
-    if (remoteBranchMissing && deleteSelection.remoteBranch) {
-      setDeleteSelection({ ...deleteSelection, remoteBranch: false });
-    }
-  }, [remoteBranchMissing, deleteSelection, setDeleteSelection]);
-
   useEffect(() => {
     if (tabDefs.some((tab) => tab.id === activeTab)) return;
     setActiveTab(defaultTab);
   }, [activeTab, defaultTab, tabDefs]);
 
-  useEffect(() => {
-    if (laneActionKind === "delete") setActiveTab("delete");
-    if (laneActionKind === "archive") setActiveTab("archive");
-  }, [laneActionKind]);
-
+  const singleMachineName = singleCloud
+    ? BRAND.CLOUD_NAME
+    : deleteTargets[0]?.machineName ?? (runtimePin ? machineNameForBinding(runtimePin) : "This computer");
   const headerExtra =
     lanes.length > 0 && !allPrimary
       ? (
           <ManageLaneHeaderDetails
             lanes={lanes}
             isBatch={isBatch}
+            hideBatchList={activeTab === "delete"}
+            cloudCount={cloudLanes.length}
+            machineName={singleMachineName}
           />
         )
       : undefined;
+
+  const isDeleteTabActive = open && lanes.length > 0 && !allPrimary && activeTab === "delete";
+  const activeDeletePicked = deletePlan.picked.filter((row) => !completedDeleteKeys.has(row.target.key));
+  const deleteSummaryText = (() => {
+    if (!isDeleteTabActive) return null;
+    if (isBatch) {
+      const stayed = Math.max(0, deleteTargets.length - completedDeleteKeys.size - activeDeletePicked.length);
+      const parts = [
+        activeDeletePicked.length > 0 ? `Deletes ${activeDeletePicked.length} ${activeDeletePicked.length === 1 ? "lane" : "lanes"}` : null,
+        stayed > 0 ? `${stayed} ${stayed === 1 ? "stays" : "stay"}` : null,
+        completedDeleteKeys.size > 0 ? `${completedDeleteKeys.size} deleted` : null,
+      ].filter(Boolean);
+      return parts.join(" · ") || null;
+    }
+    const reclaimableText = reclaimRisk && reclaimRisk.reclaimableBytes > 0
+      ? `Frees about ${formatBytes(reclaimRisk.reclaimableBytes)}`
+      : null;
+    return [singleMachineName, reclaimableText].filter(Boolean).join(" · ") || null;
+  })();
+
+  const firstDeleteErrorKey = Object.keys(deleteRowErrors).find((key) => !completedDeleteKeys.has(key));
+  const deleteExtraBlocker = !deletePlan.blockers.length && firstDeleteErrorKey
+    ? { key: firstDeleteErrorKey, text: deleteRowErrors[firstDeleteErrorKey]!, tone: "blocker" as const }
+    : null;
+
+  const handleConfirmDelete = async () => {
+    if (laneActionBusy || deleteRunning || deletePlan.blocked != null) return;
+    const picks = deletePlan.picks().filter((pick) => !completedDeleteKeys.has(pick.target.key));
+    if (!picks.length) return;
+    setDeleteRunning(true);
+    setDeleteRowErrors({});
+    try {
+      const result = await onDelete(picks);
+      if (!result) return;
+      if (result.freshWork && Object.keys(result.freshWork).length) {
+        deletePlan.applyFreshWork(result.freshWork);
+      }
+      if (result.done) {
+        onOpenChange(false);
+        return;
+      }
+      const nextCompleted = new Set(completedDeleteKeys);
+      const nextErrors: Record<string, string> = {};
+      for (const outcome of result.outcomes) {
+        const key = outcome.pick.target.key;
+        if (outcome.deleted) {
+          nextCompleted.add(key);
+        } else if (!result.preflightFailed || outcome.stays.length > 0) {
+          nextErrors[key] = outcome.stays.join(" ") || "This lane couldn't be deleted.";
+          // Freeze confirmed choices on failed lanes so retry never silently changes scope.
+          deletePlan.setChoice("localBranch", outcome.pick.choices.localBranch, key);
+          deletePlan.setChoice("githubBranch", outcome.pick.choices.githubBranch, key);
+          deletePlan.setChoice("keepChats", outcome.pick.choices.keepChats, key);
+          if (!result.freshWork?.[key]) deletePlan.checkAgain(key);
+        }
+      }
+      setCompletedDeleteKeys(nextCompleted);
+      setDeleteRowErrors(nextErrors);
+      setDeleteRetry(true);
+      const jumpKey = Object.keys(nextErrors)[0];
+      if (jumpKey) window.requestAnimationFrame(() => jumpToLaneDeleteBlocker(jumpKey));
+    } finally {
+      setDeleteRunning(false);
+    }
+  };
+
+  const deleteProgressSummary = completedDeleteKeys.size > 0
+    ? {
+      deleted: completedDeleteKeys.size,
+      remaining: deleteTargets.filter((target) => !completedDeleteKeys.has(target.key)).length,
+      noun: completedDeleteKeys.size === 1 ? "lane" : "lanes",
+    }
+    : null;
 
   const laneAccent = singleLane
     ? getLaneAccent(singleLane, Math.max(0, allLanes.findIndex((candidate) => candidate.id === singleLane.id)))
@@ -813,10 +729,32 @@ export function ManageLaneDialog({
       title={dialogTitle}
       titleContent={titleContent}
       headerExtra={headerExtra}
-      width="min(720px, calc(100vw - 1rem))"
-      busy={laneActionBusy}
+      tone={isDeleteTabActive ? "error" : "neutral"}
+      width={isBatch ? "min(640px, calc(100vw - 1rem))" : "min(580px, calc(100vw - 1rem))"}
+      busy={laneActionBusy || deleteRunning}
       // The rename pencil is the first control; focusing it on open drew a ring.
       preventAutoFocus
+      footerStart={isDeleteTabActive ? (
+        <LaneDeleteFooterStatus
+          plan={deletePlan}
+          summaryText={deleteSummaryText}
+          extraBlocker={deleteExtraBlocker}
+        />
+      ) : undefined}
+      actions={isDeleteTabActive ? [
+        {
+          label: deleteRunning ? "Deleting…" : laneDeleteLabel(deletePlan, { retry: deleteRetry, completedKeys: completedDeleteKeys }),
+          variant: "solid",
+          disabled: laneActionBusy || deleteRunning || deletePlan.blocked != null,
+          onClick: () => { void handleConfirmDelete(); },
+        },
+        {
+          label: completedDeleteKeys.size > 0 ? "Close" : "Cancel",
+          variant: "secondary",
+          disabled: laneActionBusy || deleteRunning,
+          onClick: () => onOpenChange(false),
+        },
+      ] : undefined}
     >
       {lanes.length === 0 ? (
         <div className="py-4 text-sm text-muted-fg">Select a lane first.</div>
@@ -855,7 +793,9 @@ export function ManageLaneDialog({
           {activeTab === "archive" ? (
             <ManageLaneTabPanel tone="neutral">
               <p className="text-xs leading-relaxed text-muted-fg/75">
-                Choose whether to keep the local files or reclaim their disk space. Both choices keep the lane, branch, chats, and metadata.
+                {onlyCloud
+                  ? `Hides ${isBatch ? "the lanes" : "the lane"} from active work. ${isBatch ? "Their" : "Its"} work and chats stay, and you can bring ${isBatch ? "them" : "it"} back from Settings › Deleted & Archived.`
+                  : "Choose whether to keep the local files or reclaim their disk space. Both choices keep the lane, branch, chats, and metadata."}
               </p>
               {openLinearIssue ? (
                 <label className="mt-3 flex items-center gap-2 rounded-lg border border-fg/[0.08] bg-fg/[0.02] px-3 py-2 text-xs text-muted-fg/80">
@@ -879,7 +819,7 @@ export function ManageLaneDialog({
                     Archive
                   </div>
                   <p className="mt-1.5 text-xs leading-relaxed text-muted-fg/70">
-                    Hides the lane from active work. Its worktree and generated files stay on disk.
+                    {onlyCloud ? "Its next message picks up where it left off." : "Hides the lane from active work. Its worktree and generated files stay on disk."}
                   </p>
                   <div className="mt-3">
                     <Button
@@ -895,11 +835,11 @@ export function ManageLaneDialog({
                           });
                       }}
                     >
-                      {isBatch ? `Archive ${lanes.length} lanes` : "Archive and keep files"}
+                      {isBatch ? `Archive ${lanes.length} lanes` : onlyCloud ? "Archive lane" : "Archive and keep files"}
                     </Button>
                   </div>
                 </div>
-                {!isBatch && singleLane?.laneType === "worktree" ? (
+                {!isBatch && !singleCloud && singleLane?.laneType === "worktree" ? (
                   <div className="rounded-xl border border-fg/[0.08] bg-fg/[0.025] p-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-sm font-semibold text-fg">
@@ -983,86 +923,13 @@ export function ManageLaneDialog({
                   </div>
                 ) : null}
               </div>
-            </ManageLaneTabPanel>
-          ) : null}
-
-          {activeTab === "delete" ? (
-            <ManageLaneTabPanel tone="delete">
-              <BorrowedRunnersNote
-                binding={runtimePin}
-                laneIds={lanesToDelete(localLanes, deleteForce, isBatch).map((lane) => lane.id)}
-                cloudLaneIds={keepCloudChats ? [] : cloudLanes.map((lane) => lane.id)}
-              />
-              {onlyCloud ? (
-                <>
-                  <CloudLaneDeleteNote count={cloudLanes.length} keepChats={keepCloudChats} />
-                  <KeepCloudChats laneIds={cloudLanes.map((lane) => lane.id)} binding={runtimePin} checked={keepCloudChats} disabled={laneActionBusy} onChange={setKeepCloudChats} />
-                </>
-              ) : (
-              <>
-              <p className="text-xs text-red-200/70">
-                Stops lane activity and removes what you pick. Work that only this lane holds is kept for {DELETED_LANE_KEEP_DAYS} days in Recently deleted.
-                {!isBatch && reclaimRisk && reclaimRisk.reclaimableBytes > 0 ? (
-                  <span className="text-muted-fg/70"> Frees about <strong className="text-fg">{formatBytes(reclaimRisk.reclaimableBytes)}</strong>.</span>
-                ) : null}
-              </p>
-              {cloudLanes.length ? (
-                <>
-                  <p className="mt-2 text-xs text-muted-fg/80">
-                    {cloudLanes.map((lane) => lane.name).join(", ")} {cloudLanes.length === 1 ? `is a ${BRAND.CLOUD_NAME} lane. It goes` : `are ${BRAND.CLOUD_NAME} lanes. They go`} with {cloudLanes.length === 1 ? "its" : "their"} {keepCloudChats ? (cloudLanes.length === 1 ? "computer; its chats stay in Work." : "computers; their chats stay in Work.") : (cloudLanes.length === 1 ? "computer and chats." : "computers and chats.")} The choices below do not apply. If work there isn&apos;t on GitHub, {BRAND.NAME} shows it first.
-                  </p>
-                  <KeepCloudChats laneIds={cloudLanes.map((lane) => lane.id)} binding={runtimePin} checked={keepCloudChats} disabled={laneActionBusy} onChange={setKeepCloudChats} />
-                </>
-              ) : null}
-
-              {/* Uncommitted changes are named once, by the header chip; the
-                  Force delete row and the button's reason carry the rest. */}
-              <DeleteTargetChecklist
-                selection={deleteSelection}
-                // A row that cannot be picked leaves "Select everything" mixed, not ticked.
-                allSelected={allTargetsSelected && !remoteBranchMissing}
-                disabled={laneActionBusy}
-                onToggle={toggleDeleteTarget}
-                onToggleAll={toggleSelectAll}
-                risk={deleteRisk}
-                lane={singleLane}
-                remoteBranchMissing={remoteBranchMissing}
-              />
-
-              {singleLane ? (
-                <PreflightPanel
-                  risk={deleteRisk}
-                  chatSessionCount={chatSessionCount}
-                />
-              ) : null}
-
-              {isBatch && dirtyLanes.length === 0 ? null : (
-                <label className="mt-3 flex items-start gap-2 text-xs text-muted-fg/80 cursor-pointer select-none">
-                  <input type="checkbox" checked={deleteForce} onChange={(event) => setDeleteForce(event.target.checked)} disabled={laneActionBusy} className="mt-0.5 rounded accent-red-400" />
-                  <span className="min-w-0">
-                    {isBatch
-                      ? `Also delete ${dirtyLanes.length === 1 ? "the lane" : `the ${dirtyLanes.length} lanes`} with uncommitted work: ${dirtyLanes.map((lane) => lane.name).join(", ")}`
-                      : "Force delete: remove the uncommitted work too"}
-                    <span className="block text-muted-fg/50">{BRAND.NAME} keeps a copy for {DELETED_LANE_KEEP_DAYS} days. Restore it from{" "}<DeletedLanesLink onBeforeNavigate={() => onOpenChange(false)} />.</span>
-                  </span>
-                </label>
-              )}
-              </>
-              )}
-
-              {deleteProgress ? (
-                <DeleteProgressStrip progress={deleteProgress} />
-              ) : showStaticBusy && (laneActionKind === "delete" || laneActionKind === "archive" || laneActionKind == null) ? (
-                <div className="mt-3 flex items-center gap-2 rounded-lg border border-fg/[0.08] bg-black/25 px-3 py-2 text-xs text-muted-fg" role="status" aria-live="polite">
-                  <CircleNotch
-                    size={14}
-                    className={`shrink-0 animate-spin ${laneActionKind === "delete" ? "text-red-300" : "text-amber-300"}`}
-                  />
-                  <span>{laneActionStatus ?? "Working..."}</span>
+              {laneActionBusy ? (
+                <div className="mt-3 flex items-center gap-2 text-xs text-muted-fg" role="status" aria-live="polite">
+                  <CircleNotch size={14} className="shrink-0 animate-spin" />
+                  <span>{laneActionStatus ?? "Working…"}</span>
                 </div>
               ) : null}
-
-              {laneActionError && (laneActionKind === "delete" || laneActionKind === "archive" || laneActionKind == null) ? (
+              {laneActionError ? (
                 <Banner
                   model={{
                     id: "lane-action-error",
@@ -1074,328 +941,26 @@ export function ManageLaneDialog({
                   style={{ marginTop: 12 }}
                 />
               ) : null}
-
-              <div className="mt-4 flex items-center gap-3">
-                <Button
-                  size="sm"
-                  variant="danger"
-                  casing="sentence"
-                  data-tour="lanes.manageDialog.delete"
-                  disabled={deleteDisabled}
-                  onClick={() => onDelete({ keepChats: keepCloudChats })}
-                  className={deleteDisabled
-                    ? "!border-fg/[0.1] !bg-fg/[0.05] !text-muted-fg disabled:!opacity-100"
-                    : "!border-red-600 !bg-red-600 !text-white hover:!bg-red-500"}
-                >
-                  {laneActionBusy && laneActionKind === "delete" ? <CircleNotch size={13} className="animate-spin" /> : <Trash size={13} />}
-                  {laneActionBusy && laneActionKind === "delete"
-                    ? "Deleting..."
-                    : isBatch
-                      ? `Delete ${deleteCount === 1 ? "1 lane" : `${deleteCount} lanes`}`
-                      : "Delete lane"}
-                </Button>
-                {deleteHint && !laneActionBusy ? (
-                  <span className="whitespace-nowrap text-xs text-muted-fg/70">{deleteHint}</span>
-                ) : null}
-              </div>
             </ManageLaneTabPanel>
+          ) : null}
+
+          {activeTab === "delete" ? (
+            <div data-tour="lanes.manageDialog.delete">
+              <LaneDeleteForm
+                plan={deletePlan}
+                disabled={laneActionBusy || deleteRunning}
+                onLeave={() => { if (!deleteRunning) onOpenChange(false); }}
+                completedKeys={completedDeleteKeys}
+                rowErrors={deleteRowErrors}
+                progressSummary={deleteProgressSummary}
+                reclaimableLabel={!isBatch && reclaimRisk && reclaimRisk.reclaimableBytes > 0 ? `Frees ~${formatBytes(reclaimRisk.reclaimableBytes)}` : null}
+                onSwitchToArchive={tabDefs.some((tab) => tab.id === "archive") ? () => setActiveTab("archive") : undefined}
+              />
+            </div>
           ) : null}
         </div>
       )}
     </LaneDialogShell>
-  );
-}
-
-/** "Settings › Deleted & Archived" in a sentence: a link where this window can open it, plain text where not. */
-function DeletedLanesLink({ onBeforeNavigate }: { onBeforeNavigate: () => void }) {
-  const text = "Settings › Deleted & Archived";
-  return (
-    <MenuSettingsFooter
-      variant="inline"
-      entryId="storage.recentlyDeleted"
-      label={text}
-      onBeforeNavigate={onBeforeNavigate}
-      fallback={text}
-    />
-  );
-}
-
-/**
- * The delete tab for ADE Cloud lanes only: nothing to pick, no 30-day copy
- * (the computer goes), no Force delete. The delete itself warns once, only
- * when work on the computer isn't on GitHub.
- */
-function CloudLaneDeleteNote({ count, keepChats }: { count: number; keepChats: boolean }) {
-  const one = count === 1;
-  const goes = one ? "Deletes the lane" : `Deletes the ${count} lanes`;
-  const computers = one ? `its ${BRAND.CLOUD_NAME} computer` : `their ${BRAND.CLOUD_NAME} computers`;
-  const chats = one ? "its chats" : "their chats";
-  const there = one ? "that computer" : "those computers";
-  return (
-    <div className="space-y-1.5 text-xs leading-relaxed">
-      <p className="text-red-200/80">
-        {keepChats
-          ? `${goes} and ${computers}. ${one ? "Its" : "Their"} chats stay in Work. Everything else on ${there} goes for good.`
-          : `${goes}, ${computers} and ${chats}. Everything on ${there} goes for good.`}
-      </p>
-      <p className="text-muted-fg/80">
-        If work there isn&apos;t on GitHub, {BRAND.NAME} shows it first and offers to push it.
-      </p>
-    </div>
-  );
-}
-
-function formatBranchLabel(ref: string): string {
-  return ref.trim().replace(/^refs\/heads\//, "").replace(/^origin\//, "");
-}
-
-function DeleteCheckbox({ checked, indeterminate = false }: { checked: boolean; indeterminate?: boolean }) {
-  const active = checked || indeterminate;
-  return (
-    <span
-      aria-hidden
-      className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
-        active ? "border-red-400/70 bg-red-500/80 text-white" : "border-white/25 bg-fg/[0.04]"
-      }`}
-    >
-      {checked ? <Check size={12} weight="bold" /> : indeterminate ? <Minus size={12} weight="bold" /> : null}
-    </span>
-  );
-}
-
-function DeleteTargetChecklist({
-  selection,
-  allSelected,
-  disabled,
-  onToggle,
-  onToggleAll,
-  risk,
-  lane,
-  remoteBranchMissing,
-}: {
-  selection: LaneDeleteSelection;
-  allSelected: boolean;
-  disabled: boolean;
-  onToggle: (key: keyof LaneDeleteSelection, next: boolean) => void;
-  onToggleAll: () => void;
-  risk: LaneDeleteRisk | null;
-  lane: LaneSummary | null;
-  /** The branch was never pushed, so the remote row has nothing to delete. */
-  remoteBranchMissing: boolean;
-}) {
-  const branchRef = risk?.branchRef ?? lane?.branchRef ?? null;
-  const branchLabel = branchRef ? formatBranchLabel(branchRef) : null;
-  const someSelected = selection.worktree || selection.localBranch || selection.remoteBranch;
-
-  const rows: { key: keyof LaneDeleteSelection; icon: React.ReactNode; title: string; hint: string; mono?: boolean; unavailable?: boolean }[] = [
-    {
-      key: "worktree",
-      icon: <Cube size={15} weight="duotone" />,
-      title: "Worktree",
-      hint: `Removes the working folder and ${BRAND.NAME} registration.`,
-    },
-    {
-      key: "localBranch",
-      icon: <BranchIcon size={14} />,
-      title: "Local branch",
-      hint: branchLabel ?? "Delete the git branch on this machine",
-      mono: Boolean(branchLabel),
-    },
-    {
-      key: "remoteBranch",
-      icon: <Cloud size={15} weight="duotone" />,
-      title: "Remote branch",
-      hint: remoteBranchMissing ? "Not on remote" : branchLabel ? `origin · ${branchLabel}` : "Delete the branch on the remote",
-      mono: Boolean(branchLabel) && !remoteBranchMissing,
-      unavailable: remoteBranchMissing,
-    },
-  ];
-
-  return (
-    <div data-tour="lanes.manageDialog.tabs" className="mt-4 space-y-2">
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={onToggleAll}
-        aria-pressed={allSelected}
-        className="flex h-8 w-full items-center gap-2 rounded-lg border border-fg/[0.08] bg-fg/[0.03] px-2.5 text-left transition-colors hover:bg-fg/[0.05] disabled:cursor-not-allowed disabled:opacity-60"
-      >
-        <DeleteCheckbox checked={allSelected} indeterminate={someSelected && !allSelected} />
-        <div className="min-w-0 flex-1 text-[11px] font-medium text-fg">Select everything</div>
-      </button>
-
-      <div className="ml-3 overflow-hidden rounded-xl border border-fg/[0.08] bg-black/25">
-        <div className="divide-y divide-fg/[0.04]">
-          {rows.map((row) => {
-            const checked = selection[row.key] && !row.unavailable;
-            return (
-              <button
-                key={row.key}
-                type="button"
-                role="checkbox"
-                aria-checked={checked}
-                disabled={disabled || row.unavailable}
-                onClick={() => onToggle(row.key, !checked)}
-                className={`flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed ${row.unavailable ? "disabled:opacity-40" : "disabled:opacity-60"} ${
-                  checked ? "bg-red-500/[0.08]" : "hover:bg-fg/[0.03]"
-                }`}
-              >
-                <DeleteCheckbox checked={checked} />
-                <span
-                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
-                    checked
-                      ? "border-red-400/30 bg-red-500/15 text-red-200"
-                      : "border-fg/[0.08] bg-fg/[0.03] text-muted-fg/70"
-                  }`}
-                >
-                  {row.icon}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className={`block text-xs font-medium ${checked ? "text-red-100" : "text-fg"}`}>{row.title}</span>
-                  <span className={`block truncate text-[11px] text-muted-fg/60 ${row.mono ? "font-mono" : ""}`}>{row.hint}</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function PreflightPanel({
-  risk,
-  chatSessionCount,
-}: {
-  risk: LaneDeleteRisk | null;
-  chatSessionCount?: number;
-}) {
-  const willStop: { icon: React.ReactNode; label: string }[] = [];
-  const chatCount = chatSessionCount ?? 0;
-  if (chatCount > 0) {
-    willStop.push({
-      icon: <ChatCircle size={12} className="text-accent" />,
-      label: `${chatCount} chat ${chatCount === 1 ? "session" : "sessions"}`
-    });
-  }
-  if (risk && risk.activePtyCount > 0) {
-    willStop.push({
-      icon: <Terminal size={12} className="text-accent" />,
-      label: `${risk.activePtyCount} terminal ${risk.activePtyCount === 1 ? "session" : "sessions"}`
-    });
-  }
-  if (risk && risk.activeWatcherCount > 0) {
-    willStop.push({
-      icon: <Eye size={12} className="text-accent" />,
-      label: `${risk.activeWatcherCount} file ${risk.activeWatcherCount === 1 ? "watcher" : "watchers"}`
-    });
-  }
-
-  // What gets removed is the checklist above; this panel names only what stops.
-  if (willStop.length === 0) return null;
-
-  return (
-    <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg/80">
-      <span className="text-muted-fg/60">Stops</span>
-      {willStop.map((item, i) => (
-        <span key={`stop-${i}`} className="inline-flex items-center gap-1.5 whitespace-nowrap">
-          {item.icon}
-          {item.label}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-function DeleteProgressStrip({ progress }: { progress: LaneDeleteProgress }) {
-  let tone: string;
-  switch (progress.overallStatus) {
-    case "completed":
-      tone = "border-emerald-500/15 bg-emerald-500/[0.04]";
-      break;
-    case "completed_with_warnings":
-      tone = "border-amber-500/15 bg-amber-500/[0.04]";
-      break;
-    case "failed":
-      tone = "border-red-500/15 bg-red-500/[0.06]";
-      break;
-    case "cancelled":
-      tone = "border-amber-500/15 bg-amber-500/[0.04]";
-      break;
-    default:
-      tone = "border-fg/[0.08] bg-fg/[0.04]";
-      break;
-  }
-  return (
-    <div className={`mb-3 rounded-lg border px-3 py-2 ${tone}`} role="status" aria-live="polite">
-      <div className="space-y-1">
-        {progress.steps.map((step) => (
-          <ProgressStepRow key={step.name} step={step} />
-        ))}
-      </div>
-      {progress.overallStatus === "cancelled" ? (
-        <div className="mt-2 text-[11px] text-amber-300">Delete stopped. The lane is still here; delete it again to finish.</div>
-      ) : null}
-      {progress.overallStatus === "completed" ? (
-        <div className="mt-2 text-[11px] text-emerald-300">Delete completed. Refreshing lane list...</div>
-      ) : null}
-      {progress.overallStatus === "completed_with_warnings" ? (
-        <div className="mt-2 text-[11px] text-amber-300">
-          {progress.steps.some((step) => step.status === "warning")
-            ? "Lane deleted. Some branch cleanup needs attention."
-            : `Lane deleted. Some files were still in use; ${BRAND.NAME} will finish removing the folder shortly.`}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function ProgressStepRow({ step }: { step: LaneDeleteStep }) {
-  const label = STEP_LABELS[step.name] ?? step.name;
-  let icon: React.ReactNode;
-  let textTone: string;
-  switch (step.status) {
-    case "completed":
-      icon = <CheckCircle size={12} className="text-emerald-400" weight="fill" />;
-      textTone = "text-fg/85";
-      break;
-    case "warning":
-      icon = <WarningCircle size={12} className="text-amber-400" weight="fill" />;
-      textTone = "text-amber-300";
-      break;
-    case "failed":
-      icon = <X size={12} className="text-red-400" weight="bold" />;
-      textTone = "text-red-300";
-      break;
-    case "running":
-      icon = <CircleNotch size={12} className="animate-spin text-accent" />;
-      textTone = "text-fg";
-      break;
-    case "skipped":
-      icon = <Minus size={12} className="text-muted-fg/60" />;
-      textTone = "text-muted-fg/60";
-      break;
-    default:
-      icon = <span className="inline-block h-2 w-2 rounded-full bg-muted-fg/30" />;
-      textTone = "text-muted-fg/70";
-      break;
-  }
-  const duration = step.durationMs != null ? `${(step.durationMs / 1000).toFixed(1)}s` : null;
-  return (
-    <div className="flex items-center gap-2 text-xs">
-      <span className="flex h-3 w-3 items-center justify-center">{icon}</span>
-      <span className={`flex-1 ${textTone}`}>{label}</span>
-      {step.errorMessage ? (
-        <span
-          className={`max-w-[50%] truncate text-[11px] ${step.status === "warning" ? "text-amber-300/80" : "text-red-300/80"}`}
-          title={step.errorMessage}
-        >
-          {step.errorMessage}
-        </span>
-      ) : null}
-      {step.detail ? <span className="text-[11px] text-muted-fg/60">{step.detail}</span> : null}
-      {duration ? <span className="text-[11px] text-muted-fg/50 tabular-nums">{duration}</span> : null}
-    </div>
   );
 }
 

@@ -112,54 +112,15 @@ func workSessionDeepLink(
   )
 }
 
-/// Whether the composer gates freeform typing behind a structured reply. Only a
-/// live pending-input card (question / plan / permission) blocks — a bare
-/// `awaiting-input` session status with no derived pending input does NOT lock
-/// the composer, since that state can transiently lag after a plan is approved
-/// (pending inputs clear a beat before the status does) and the user should keep
-/// typing normally through it.
-func workChatComposerBlocksFreeformInput(pendingInputCount: Int, sessionStatus: String) -> Bool {
-  pendingInputCount > 0
+/// Only a live blocking request hides the composer. Session status can lag
+/// behind the answer, so restore the draft as soon as the last gate clears.
+func workChatComposerBlocksFreeformInput(_ pendingInputs: [WorkPendingInputItem]) -> Bool {
+  pendingInputs.contains(where: \.blocksComposer)
 }
 
-func workChatComposerPlaceholder(pendingInputCount: Int, sessionStatus: String) -> String {
-  if workChatComposerBlocksFreeformInput(pendingInputCount: pendingInputCount, sessionStatus: sessionStatus) {
-    return "Answer the prompt above..."
-  }
-  return "Type to vibecode..."
-}
-
-func workChatComposerPlaceholder(pendingInputs: [WorkPendingInputItem], sessionStatus: String) -> String {
-  if pendingInputs.count == 1,
-     case .planApproval = pendingInputs[0] {
-    return "Review the plan above..."
-  }
-  let blockingCount = pendingInputs.filter(\.blocksComposer).count
-  if workChatComposerBlocksFreeformInput(pendingInputCount: blockingCount, sessionStatus: sessionStatus) {
-    return "Answer the prompt above..."
-  }
-  return "Type to vibecode..."
-}
-
-/// What the composer may still do while a blocking pending input is open.
-///
-/// Three answers, not one, because they are not the same question. A pending
-/// question locks TEXT and SEND — those replies have to go through the
-/// structured card the runtime is awaiting — but it does NOT lock FILES.
-/// Attaching while you answer is the one moment you most want it (the agent
-/// just asked which of two screenshots to use), and no provider adapter carries
-/// a file inside a structured answer, so a staged file rides the NEXT user turn
-/// instead. Mirrors the desktop `AskQuestionComposer`, whose paperclip is gated
-/// on `canAttach` rather than on the pending-input gate.
-///
-/// Every other reason composing is unavailable — no host, a subagent transcript
-/// being read, a chat that cannot send at all — still closes attaching, because
-/// those are facts about the chat rather than about the open question.
 struct WorkComposerInputGate: Equatable {
   /// Typing into the main composer field.
   let canCompose: Bool
-  /// Staging photos, videos, and files for the next turn.
-  let canAttach: Bool
   /// Dispatching the composed message.
   let canSend: Bool
 }
@@ -173,18 +134,8 @@ func workChatComposerInputGate(
 ) -> WorkComposerInputGate {
   WorkComposerInputGate(
     canCompose: canComposeMessages && !hasPendingInputGate,
-    canAttach: canComposeMessages,
     canSend: canSendMessages && (!sending || sendWillQueue) && !hasPendingInputGate
   )
-}
-
-/// Note shown over the composer's attach rows when files are still stageable
-/// but text is locked — i.e. a blocking question is open. Says where the file
-/// goes, because a live paperclip over a dead text field otherwise reads like a
-/// bug. Nil whenever typing and attaching agree, which needs no explanation.
-func workChatComposerAttachHint(canCompose: Bool, canAttach: Bool) -> String? {
-  guard canAttach, !canCompose else { return nil }
-  return "Files ride your next message"
 }
 
 func workMobileShowsToolCardInTimeline(_: WorkToolCardModel) -> Bool {
@@ -599,6 +550,10 @@ func shortModelLabel(_ model: String?) -> String {
 
 func providerIcon(_ provider: String) -> String {
   switch providerFamilyKey(provider) {
+  case "minimax":
+    return "waveform"
+  case "particle":
+    return "atom"
   case "codex", "openai":
     return "sparkle"
   case "opencode":
@@ -643,6 +598,8 @@ let workOpenAIMakerLogoKey = "maker-openai"
 func providerAssetName(_ provider: String?) -> String? {
   guard let provider, !provider.isEmpty else { return nil }
   switch providerFamilyKey(provider) {
+  case "maker-anthropic":
+    return "ProviderAnthropic"
   case workOpenAIMakerLogoKey:
     return "ProviderOpenAI"
   case "zai":
@@ -1349,6 +1306,7 @@ func pendingInputResolutionLabel(for resolution: String) -> String {
   case "declined": return "Declined"
   case "cancelled": return "Cancelled"
   case "replaced": return "Replaced by a newer question"
+  case "timed_out": return WorkAgentCardLabels.timedOut
   default: return resolution.replacingOccurrences(of: "_", with: " ").lowercased().adeSentenceCased
   }
 }
@@ -1358,6 +1316,7 @@ func pendingInputResolutionIcon(for resolution: String) -> String {
   case "accepted": return "checkmark.circle.fill"
   case "declined": return "xmark.circle.fill"
   case "cancelled", "replaced": return "minus.circle.fill"
+  case "timed_out": return "clock"
   default: return "checkmark.circle"
   }
 }
@@ -1366,7 +1325,7 @@ func pendingInputResolutionTint(for resolution: String) -> ColorToken {
   switch resolution {
   case "accepted": return .success
   case "declined": return .danger
-  case "cancelled", "replaced": return .secondary
+  case "cancelled", "replaced", "timed_out": return .secondary
   default: return .accent
   }
 }
@@ -1378,7 +1337,7 @@ func noticeTitle(for kind: String) -> String {
   case "hook": return "Hook notice"
   case "file_persist": return "File persistence"
   case "provider_health": return "Provider health"
-  case "thread_error": return "Thread notice"
+  case "thread_error": return "Chat notice"
   case "warning": return "Warning"
   case "error": return "Error"
   case "config": return "Configuration notice"

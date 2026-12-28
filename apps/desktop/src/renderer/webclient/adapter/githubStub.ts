@@ -1,5 +1,7 @@
 import { ACCOUNT_PROJECT_ID_PATTERN, daexRepoIdentityFromOrigin } from "../../../shared/accountProject";
-import { createAccountProjectPublisher, type AccountPublishSession } from "../../../shared/accountProjectPublish";
+import { createAccountProjectPublisher, PUBLISH_UNCONFIRMED_CODE, type AccountPublishSession } from "../../../shared/accountProjectPublish";
+import { isCodedError } from "../../../shared/codedError";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import { adeCloudAccountProjectId } from "../../../shared/adeCloud/binding";
 import { isTransientNetworkError } from "../../../shared/fetchTransportFailure";
 import type { BrowserAccountClient } from "../account/client";
@@ -193,7 +195,13 @@ export function createWebPublisher(account: BrowserAccountClient, state: Adapter
     if (!hosted && project?.storageKind !== "daex") return machine(input, pin);
     if (!project || project.storageKind !== "daex" || !ACCOUNT_PROJECT_ID_PATTERN.test(project.id)
       || (ACCOUNT_PROJECT_ID_PATTERN.test(id) && id !== project.id)) throw new Error("Refresh this project before publishing.");
-    return await accountPublisher.publish(session, project, input);
+    try {
+      return await accountPublisher.publish(session, project, input);
+    } catch (error) {
+      // Only after the publisher has tried to reconcile the new write.
+      if (isCodedError(error, PUBLISH_UNCONFIRMED_CODE)) reportPersistenceFailure("web_project_publish", "outcome_unknown");
+      throw error;
+    }
   };
 }
 

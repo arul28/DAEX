@@ -17,6 +17,12 @@ stored?".
 4. A project, its lanes or its disk space: **Projects**.
 5. Repair, reset, or rarely opened: **More**.
 
+Each page and each card has a link: `daex://settings/<page id>` (`appearance`)
+and `daex://settings/<card id>` (`appearance.theme`). A card id has a dot and a
+page id has none. A right click on a page in the sidebar copies its link; on the
+iPhone, a long press on its row. `docs/features/deeplinks/README.md` has the
+rules.
+
 One setting has one home. Another page may link to it with
 `settingsRouteFor("<entry id>")`, but it does not draw a second control.
 
@@ -40,7 +46,7 @@ One setting has one home. Another page may link to it with
 | `ade-mcp` | DAEX MCP | AI apps outside DAEX that use DAEX. | `account`, `machine` |
 | `passwords` | Passwords & Secrets | Logins, codes, passkeys and secrets. | `account` |
 | `browser` | Browser | Where links open, and what agents may do in the DAEX browser. | `machine`, `machine-repo` |
-| `projects` | Your projects | Every project on the account, its copies, and import from another app. | `account`, `machine` |
+| `projects` | Your projects | Every project on the account, its MCP access and account selections, copies, and import from another app. | `account`, `machine` |
 | `location` | This project | The open project: its name, its place, its files and its checks. | `account-repo`, `machine-repo`, `machine` |
 | `lanes-git` | Lanes & pull requests | How a lane starts, what goes on a pull request, and what happens when it merges. | `account`, `machine`, `account-repo`, `machine-repo` |
 | `sharing` | Sharing | Who can open the person's lanes, and lanes shared with the person. | `account` |
@@ -50,6 +56,11 @@ One setting has one home. Another page may link to it with
 | `apple` | iPhone simulators | Xcode, simulators and runtimes on one Mac. | `machine`, `account-repo` |
 | `android` | Android emulators | The Android SDK and emulators on one computer. | `machine` |
 | `advanced` | Repair & reset | The background service, the command line, reports, database copies and reset. | `machine` |
+
+**Claude Code** (`agents.provider.claude`) shows sign-in per computer. Desktop,
+web and iOS let the person choose the target computer. A remote sign-in opens a
+private terminal there. Older links to the DAEX Cloud Claude page redirect to
+Claude Code settings. The login stays on the computer where it was created.
 
 ## Shape of a page
 
@@ -64,7 +75,7 @@ One setting has one home. Another page may link to it with
 3. **More** (`SettingsMore`, `SettingsMoreRow`): all other settings, closed.
    Each line shows its value. Give the line the `entryIds` of the settings
    inside it. A search result or a link then opens the line and scrolls to the
-   exact row, and marks it for 3 seconds (`.ade-settings-flash`).
+   exact row, and marks it for a moment (`.ade-settings-flash`).
 
 `SettingsSky` puts the person's background, or the colors of the theme, behind
 the top of every page. A page does not add its own background.
@@ -77,18 +88,21 @@ Never hide it without a word.
 
 ## Add a setting
 
-1. Add the entry to `settingsManifest.ts`: `tab` from the table, the `label`
-   exactly as the row says it, and a new `anchor`.
+1. Add the entry to `settingsManifest.ts`: an `id` with a dot, `tab` from the
+   table, the `label` exactly as the row says it, and a new `anchor`.
 2. Put that anchor on the row (`<ModernRow anchor="…">`).
 3. Add to `keywords` the words that people say ("too loud", "disk full"), not
    only our own words. Cmd-K, the sidebar and `daex settings find` use one
-   search (`shared/settingsSearch.ts`).
+   search (`shared/settingsSearch.ts`). A page has `keywords` too.
 4. When an agent may change it, add it to `shared/settingValues.ts`. Give it an
    `ask` reason when it spends money, publishes, deletes work, changes the
    computer or widens what agents may do: the person then gets a card first.
 5. Run `node apps/desktop/scripts/generate-ios-settings-catalog.mjs`. The iPhone
    reads its labels from the result.
 
-When you move or rename a setting, keep its `id`. An old anchor goes in
+Do not add a setting before its card shows: a link to it would open nothing.
+
+When you move or rename a setting, keep its `id`. If a setting goes away, point
+its `id` at what replaced it in `LEGACY_ENTRY_ALIASES`. An old anchor goes in
 `LEGACY_HASH_ALIASES`, and an old page id in `LEGACY_TAB_ALIASES`, so old links
 still open.

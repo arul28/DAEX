@@ -86,6 +86,7 @@ import {
   captureHomePromptSent,
   coarseHomeModelFamily,
 } from "./homeAnalytics";
+import { useHomeComposerDraftStore } from "./homeLayout";
 import type { HomePromptDestination } from "../../../shared/types/productAnalytics";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import { showToast } from "../app/toast/toastStore";
@@ -116,6 +117,8 @@ export type HomeComposerSubmitPayload = {
 };
 
 const NO_ATTACHMENTS: AgentChatFileRef[] = [];
+/** Deferred clear so leaving Home drops an unused Settings › Providers model ask without tripping StrictMode's dev remount. */
+let clearRequestedModelTimer: number | null = null;
 /** A failed model status read is tried this many times, this far apart (times the try). */
 const AI_STATUS_READ_ATTEMPTS = 3;
 const AI_STATUS_RETRY_MS = 1_500;
@@ -542,6 +545,30 @@ export default function HomeComposer({
     retryAccountAdd,
   } = useHomeCloudTarget({ webMode, selected, picks, machine, setMachine });
   const personal = selected?.kind === "personal";
+  // A model asked for from Settings › Providers signs in on DAEX Cloud, so the chat starts there. Once per ask: a Run on pick after it stands.
+  const requestedModelId = useHomeComposerDraftStore((state) => state.requestedModelId);
+  const cloudAskedForRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (clearRequestedModelTimer != null) {
+      window.clearTimeout(clearRequestedModelTimer);
+      clearRequestedModelTimer = null;
+    }
+    return () => {
+      clearRequestedModelTimer = window.setTimeout(() => {
+        clearRequestedModelTimer = null;
+        useHomeComposerDraftStore.getState().requestModel(null);
+      }, 0);
+    };
+  }, []);
+  useEffect(() => {
+    if (!requestedModelId) {
+      cloudAskedForRef.current = null;
+      return;
+    }
+    if (!selected || personal || cloudAskedForRef.current === requestedModelId) return;
+    cloudAskedForRef.current = requestedModelId;
+    setMachine({ project: selected.id, key: cloudPickOfProject ? homePickKey(cloudPickOfProject) : HOME_CLOUD_OPTION_ID });
+  }, [cloudPickOfProject, personal, requestedModelId, selected]);
   const executionDestination: "local" | "cloud" = isCloudTarget ? "cloud" : "local";
   const pickKey = pick ? homePickKey(pick) : null;
   useEffect(() => {
@@ -677,7 +704,8 @@ export default function HomeComposer({
     cloudModelIds: cloudModels,
     computerVersion,
   }), [aiStatus, cloudAccount?.freeModels, cloudModels, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
-  const effectiveModelId = modelChoice?.id ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
+  const askedModelId = isCloudTarget && requestedModelId && cloudModels.includes(requestedModelId) ? requestedModelId : null;
+  const effectiveModelId = modelChoice?.id ?? askedModelId ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);
   const descriptor = resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey, isCloudTarget);
@@ -891,7 +919,12 @@ export default function HomeComposer({
         onLaunchAccepted,
         onLaunchRejected,
       });
-      if (!ok) {
+      if (ok) {
+        if (useHomeComposerDraftStore.getState().requestedModelId) {
+          useHomeComposerDraftStore.getState().requestModel(null);
+          setMachine(null);
+        }
+      } else {
         captureHomePromptFunnel({
           stage: "blocked",
           ...about,
@@ -1200,6 +1233,7 @@ export default function HomeComposer({
             devinPermissionMode={controls.devinPermissionMode}
             messagePlaceholder={placeholder}
             onModelChange={(id, options) => {
+              useHomeComposerDraftStore.getState().requestModel(null);
               setModelChoice({ id, options: options ?? { fastMode: false }, fastTier: modelChoice?.fastTier ?? null });
               recordRecent(id);
               return true;
@@ -1214,6 +1248,7 @@ export default function HomeComposer({
             onClearDraft={() => {
               // Clearing the box gives up the send it was for.
               clearPendingHomeOperation(accountProjectListUserId());
+              useHomeComposerDraftStore.getState().requestModel(null);
               setDraft("");
             }}
             onSubmit={() => void triggerSend()}
@@ -1254,6 +1289,7 @@ export default function HomeComposer({
             selected={selected}
             disabled={locked}
             onSelect={(target) => {
+              if (target.kind === "personal") useHomeComposerDraftStore.getState().requestModel(null);
               if (target.kind !== "new" || selected?.kind !== "new") {
                 setMachine(null);
                 setLaneChoice(target.kind === "new" ? "primary" : "new-lane");
@@ -1289,6 +1325,7 @@ export default function HomeComposer({
               selectedMachineId={selectedMachineOptionId}
               onChange={(key) => {
                 if (personal || key === HOME_PERSONAL_OPTION_ID) return;
+                useHomeComposerDraftStore.getState().requestModel(null);
                 setMachine({ project: selected.id, key });
                 // Lanes belong to one computer's copy.
                 if (typeof laneChoice === "object") setLaneChoice(isNewProject ? "primary" : "new-lane");

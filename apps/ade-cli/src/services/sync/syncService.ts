@@ -1384,21 +1384,16 @@ export function createSyncService(args: SyncServiceArgs) {
       } else {
         releaseHostSingletonLease();
       }
-      const currentLocalDevice = deviceRegistryService.ensureLocalDevice();
-      deviceRegistryService.touchLocalDevice({
-        lastSeenAt: nowIso(),
-        lastHost: currentLocalDevice.ipAddresses[0] ?? currentLocalDevice.tailscaleIp ?? currentLocalDevice.lastHost,
-      });
+      deviceRegistryService.ensureLocalDevice();
       return;
     }
     if (hostService) {
       const currentLocalDevice = deviceRegistryService.ensureLocalDevice();
       const activePort = hostService.getPort();
-      deviceRegistryService.touchLocalDevice({
-        lastSeenAt: nowIso(),
-        lastHost: currentLocalDevice.ipAddresses[0] ?? currentLocalDevice.tailscaleIp ?? currentLocalDevice.lastHost,
-        lastPort: activePort,
-      });
+      // The registry already refreshes addresses and the heartbeat. Only port drift needs a write.
+      if (activePort != null && activePort !== currentLocalDevice.lastPort) {
+        deviceRegistryService.touchLocalDevice({ lastPort: activePort });
+      }
       hostService.refreshLanDiscovery?.();
       if (activePort != null && activePort !== DEFAULT_SYNC_HOST_PORT) {
         scheduleCanonicalPortMigrate(CANONICAL_SYNC_PORT_MIGRATE_FIRST_MS);
@@ -1863,9 +1858,9 @@ export function createSyncService(args: SyncServiceArgs) {
         blockers.push({
           kind: "chat_runtime",
           id: session.id,
-          label: chat?.title || (isCto ? "CTO thread" : session.title),
+          label: chat?.title || (isCto ? "CTO chat" : session.title),
           detail: isCto
-            ? "A running CTO turn must stop before handoff. CTO history and idle threads still transfer."
+            ? "A running CTO turn must stop before handoff. CTO history and idle chats still transfer."
             : "Live chat sessions do not hot-transfer. Let the turn finish or interrupt it first.",
         });
         continue;
@@ -1883,7 +1878,7 @@ export function createSyncService(args: SyncServiceArgs) {
       ready: blockers.length === 0,
       blockers,
       survivableState: [
-        "CTO history and idle threads remain available on the new host.",
+        "CTO history and idle chats remain available on the new host.",
         "Idle and ended agent chats remain available and resumable on the new host.",
       ],
     };

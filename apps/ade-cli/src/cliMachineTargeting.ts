@@ -8,7 +8,7 @@ import path from "node:path";
 import { chatLaunchStatusLine } from "../../desktop/src/shared/chatLaunch";
 import { SHARE_SUBCOMMANDS } from "./cliAppleShare";
 import { CLOUD_LANE_MACHINE, followCloudLaneLaunch } from "../../desktop/src/shared/cloudLaneLaunch";
-import { CLOUD_TIER_IDS, cloudSizeWordOf, isCloudSizeKindWord, isCloudTierId, type CloudSizeAsk } from "../../desktop/src/shared/cloudTiers";
+import { CLOUD_TIER_IDS, cloudSizeWordOf, isCloudSizeKindWord, cloudRunnerSizeId, type CloudSizeId, type CloudSizeAsk } from "../../desktop/src/shared/cloudTiers";
 import { cloudRunnerSpecFor, type DeviceKind } from "../../desktop/src/shared/types/deviceSources";
 import { cloudRunnerSameOsRefusal } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { CLOUD_RUNNER_ENSURE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
@@ -22,6 +22,7 @@ import {
   asIsFailureWarning,
   asksForCopyHead,
   pullFileFromWorkCopy,
+  packUnpushedHeadBundle,
   pushFileToWorkCopy,
   readLocalCodeAtHead,
   withRemoteAndroidArgs,
@@ -478,7 +479,9 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   // This shell's lane (a lane on THIS machine), for the source-lane check below.
   const ownLaneId = process.env.ADE_LANE_ID?.trim() || null;
   // Known before the flags are read: `--no-wait` belongs to a cloud launch only, and other verbs keep their own.
-  const startsCloudLane = CLOUD_LANE_PRIMARIES.has(primary) && command.some((token, index) =>
+  const laneCommand = CLOUD_LANE_PRIMARIES.has(primary)
+    || ((primary === "shell" || primary === "pty") && ["start-cli", "cli", "agent-cli"].includes(subcommand));
+  const startsCloudLane = laneCommand && command.some((token, index) =>
     isCloudLaneMachineSelector(token.startsWith("--machine=") ? token.slice("--machine=".length) : token === "--machine" ? command[index + 1] : null));
   let cloudNoWait = false;
   let codeChosen: string | null = null;
@@ -520,7 +523,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     // A one-off command that needs no code: no copy of it, no repository there.
     if (flag === "--no-code" && inline == null && workCopyVerb && primary === "shell") { scratch = true; continue; }
     // The size of a new ADE Cloud computer (`--machine cloud`); no chat or lane verb has a --size, --shape or --memory of its own.
-    if (CLOUD_LANE_PRIMARIES.has(primary)) {
+    if (laneCommand) {
       if (flag === "--size") { cloudSize.size = takeValue(); continue; }
       if (flag === "--shape") { cloudSize.shape = takeValue(); continue; }
       if (flag === "--memory") { cloudSize.memoryGb = takeValue(); continue; }
@@ -528,7 +531,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       if (flag === "--type" && startsCloudLane && isCloudSizeKindWord(inline ?? command[index + 1])) { cloudSize.type = takeValue(); continue; }
     }
     // Linux or a DAEX Cloud Mac for the new computer; without it, Linux (a saved Mac default is the app's, for a person's own picks).
-    if (flag === "--os" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudOs = takeValue().toLowerCase(); continue; }
+    if (flag === "--os" && laneCommand) { cloudOs = takeValue().toLowerCase(); continue; }
     // The launch is the brain's: answer once it started, for several at once.
     if ((flag === "--no-wait" || flag === "--async") && inline == null && startsCloudLane) { cloudNoWait = true; continue; }
     if (flag === "--code" && workCopyVerb) {
@@ -1108,16 +1111,51 @@ export async function createMachineRemoteConnection(
   /**
    * A computer's first command makes this chat's copy of its code there, which
    * can take minutes. The command itself hasn't run then, so it is sent again
-   * until the copy is ready.
+   * until the copy is ready. On poll retries, strip `bundleBase64` so we don't
+   * re-upload up to ~21 MiB every 5s; if the target later restarted and asks
+   * for the commit (`commit_not_on_origin`), re-attach `bundleBase64` once.
    */
   const callRemoteAnswer = async (method: string, params?: JsonObject): Promise<{ result: unknown; machineName: string | null }> => {
     const giveUpAt = Date.now() + WORK_COPY_READY_WAIT_MS;
+    const stripped = withoutBundleBase64(params);
+    let currentWithBundle = params;
+    let hasBundle = stripped !== params;
+    let sendParams = params;
+    let lazyAttached = false;
+    let reattachedAfterStrip = false;
     for (let told = false; ; told = true) {
       try {
-        return await callRemoteAnswerOnce(method, params);
+        return await callRemoteAnswerOnce(method, sendParams);
       } catch (error) {
+        if (isCommitNotOnOrigin(error) && Date.now() < giveUpAt) {
+          if (!reattachedAfterStrip && hasBundle && sendParams === stripped) {
+            reattachedAfterStrip = true;
+            sendParams = currentWithBundle;
+            continue;
+          }
+          // Head-only calls (taps, screenshots, status, first `files push`) omit
+          // `bundleBase64` on the first try to avoid repacking/re-uploading when
+          // the peer already has the work copy. If the peer doesn't have the
+          // unpushed commit yet (and not `--code as-is`), lazily pack once —
+          // keeping restart-recovery reattachment independent of initial lazy packing.
+          const info = remoteWorkHeadForLazyBundle(params);
+          if (!lazyAttached && !hasBundle && !options.cloudRunner && info) {
+            const lazyBundle = packUnpushedHeadBundle(roots.workspaceRoot, info.head);
+            if (lazyBundle) {
+              const attached = withAttachedBundleBase64(params, lazyBundle);
+              if (attached !== params) {
+                lazyAttached = true;
+                currentWithBundle = attached;
+                hasBundle = true;
+                sendParams = attached;
+                continue;
+              }
+            }
+          }
+        }
         if (!isWorkCopyPreparing(error) || Date.now() >= giveUpAt) throw error;
         if (!told) process.stderr.write(`· Copying this chat's code to ${targetName} for the first time. The command runs when it's there.\n`);
+        if (hasBundle) sendParams = stripped;
         await new Promise((resolve) => setTimeout(resolve, WORK_COPY_READY_POLL_MS));
       }
     }
@@ -2020,7 +2058,8 @@ export async function createMachineRemoteConnection(
         // The checkout the command runs from: the lane worktree, or the project
         // --project-root names (whose remote picked the project there).
         const windowsArgv = targetSystem === "windows" ? options.machineShellArgv ?? null : null;
-        const shellParams = await remoteWorkArgs(() => withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, windowsArgv));
+        const allowBundle = !options.cloudRunner;
+        const shellParams = await remoteWorkArgs(() => withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, windowsArgv, { allowBundle }));
         try {
           return await callRemoteCheckingAsIs(method, shellParams);
         } catch (error) {
@@ -2032,7 +2071,8 @@ export async function createMachineRemoteConnection(
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "ios_simulator") {
         await assertNotCloudLaneForRemoteWork();
         const { params: appleCall, copyTo } = takeScreenshotCopyTarget(params);
-        const appleParams = await remoteWorkArgs(() => withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null));
+        const allowBundle = !options.cloudRunner;
+        const appleParams = await remoteWorkArgs(() => withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null, { allowBundle }));
         const proofAction = appleActionFiledAsProof(appleParams);
         const answer = await callRemoteCheckingAsIs(method, appleParams, proofAction
           ? async () => ({ result: await fileRemoteAppleProofHere(appleParams, proofAction), machineName: null })
@@ -2041,7 +2081,8 @@ export async function createMachineRemoteConnection(
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "android_emulator") {
         await assertNotCloudLaneForRemoteWork();
-        const androidParams = await remoteWorkArgs(() => withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null));
+        const allowBundle = !options.cloudRunner;
+        const androidParams = await remoteWorkArgs(() => withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, { allowBundle }));
         const proofAction = androidActionFiledAsProof(androidParams);
         return await callRemoteCheckingAsIs(method, androidParams, proofAction
           ? async () => ({ result: await fileRemoteAndroidProofHere(androidParams, proofAction), machineName: null })
@@ -2051,7 +2092,7 @@ export async function createMachineRemoteConnection(
         await assertNotCloudLaneForRemoteWork();
         // The screen there is this chat's work copy's (Mac, Windows or Linux Desktop).
         const { params: screenCall, copyTo } = takeScreenScreenshotOut(params);
-        const screenParams = withRemoteScreenArgs(screenCall, roots.workspaceRoot);
+        const screenParams = withRemoteScreenArgs(screenCall, roots.workspaceRoot, { allowBundle: !options.cloudRunner });
         if (recordingStopFiledAsProof(method, screenParams)) {
           return await fileRemoteRecordingHere(screenParams, { backendName: MAC_DESKTOP_PROOF_BACKEND_NAME, toolName: "desktop record", label: "Desktop screen" });
         }
@@ -2060,7 +2101,7 @@ export async function createMachineRemoteConnection(
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "app_control") {
         await assertNotCloudLaneForRemoteWork();
-        const appControlParams = withRemoteAppControlArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null);
+        const appControlParams = withRemoteAppControlArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, { allowBundle: !options.cloudRunner });
         if (recordingStopFiledAsProof(method, appControlParams)) {
           return await fileRemoteRecordingHere(appControlParams, { backendName: APP_CONTROL_PROOF_BACKEND_NAME, toolName: "app-control record", label: "App Control" });
         }
@@ -2140,6 +2181,84 @@ function isWorkCopyPreparing(error: unknown): boolean {
   const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
   const data = details && isRecord(details.data) ? details.data : null;
   return data?.code === "work_copy_preparing" || /^The copy of this chat's code on .+ is still being made/.test(error.message);
+}
+
+/** `commit_not_on_origin`: the peer lost the unpushed commit (e.g. brain restarted mid-prepare). */
+function isCommitNotOnOrigin(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
+  const data = details && isRecord(details.data) ? details.data : null;
+  return data?.code === "commit_not_on_origin" || /Commit [0-9a-f]{7,40} is not on origin/i.test(error.message);
+}
+
+/**
+ * Returns a copy of `params` without `remoteWork.bundleBase64`, or the exact
+ * input reference when no `bundleBase64` is present. Used on `work_copy_preparing`
+ * poll retries so polling does not re-upload up to ~21 MiB every 5 seconds.
+ */
+function withoutBundleBase64(params: JsonObject | undefined): JsonObject | undefined {
+  if (!params || !isRecord(params.arguments)) return params;
+  // `run_ade_action`: params.arguments.args.remoteWork.bundleBase64
+  if (isRecord(params.arguments.args) && isRecord(params.arguments.args.remoteWork)
+    && typeof params.arguments.args.remoteWork.bundleBase64 === "string") {
+    const { bundleBase64: _dropped, ...restRemoteWork } = params.arguments.args.remoteWork;
+    return {
+      ...params,
+      arguments: {
+        ...params.arguments,
+        args: { ...params.arguments.args, remoteWork: restRemoteWork },
+      },
+    };
+  }
+  // `work_copy_file` push_begin: params.arguments.remoteWork.bundleBase64
+  if (isRecord(params.arguments.remoteWork) && typeof params.arguments.remoteWork.bundleBase64 === "string") {
+    const { bundleBase64: _dropped, ...restRemoteWork } = params.arguments.remoteWork;
+    return {
+      ...params,
+      arguments: { ...params.arguments, remoteWork: restRemoteWork },
+    };
+  }
+  return params;
+}
+
+/** Extracts `remoteWork.head` eligible for lazy unpushed bundling (skips `--code as-is` `reportHead: true`). */
+function remoteWorkHeadForLazyBundle(params: JsonObject | undefined): { head: string } | null {
+  if (!params || !isRecord(params.arguments)) return null;
+  const rw = isRecord(params.arguments.args) && isRecord(params.arguments.args.remoteWork)
+    ? params.arguments.args.remoteWork
+    : isRecord(params.arguments.remoteWork)
+      ? params.arguments.remoteWork
+      : null;
+  if (!rw || rw.reportHead === true) return null;
+  const head = asString(rw.head);
+  return head ? { head } : null;
+}
+
+/** Attaches `bundleBase64` onto `remoteWork` for lazy head-only / first file-push retries. */
+function withAttachedBundleBase64(params: JsonObject | undefined, bundleBase64: string): JsonObject | undefined {
+  if (!params || !isRecord(params.arguments)) return params;
+  if (isRecord(params.arguments.args) && isRecord(params.arguments.args.remoteWork)) {
+    return {
+      ...params,
+      arguments: {
+        ...params.arguments,
+        args: {
+          ...params.arguments.args,
+          remoteWork: { ...params.arguments.args.remoteWork, fetchRef: null, bundleBase64 },
+        },
+      },
+    };
+  }
+  if (isRecord(params.arguments.remoteWork)) {
+    return {
+      ...params,
+      arguments: {
+        ...params.arguments,
+        remoteWork: { ...params.arguments.remoteWork, fetchRef: null, bundleBase64 },
+      },
+    };
+  }
+  return params;
 }
 
 function isShellOrTerminalAction(params: JsonObject): boolean {
@@ -2289,7 +2408,7 @@ export function cloudCanRunOf(answer: unknown): string[] {
 /** The line under a machine or device list that names what DAEX Cloud adds to it. */
 export function cloudCanRunNote(canRun: unknown): string[] {
   if (!Array.isArray(canRun) || !canRun.length) return [];
-  return [`None of these fits? ${ADE_CLOUD_NAME} can run: ${canRun.join(", ")}. Agents: read the daex-cloud skill, then ask the person before you start one.`];
+  return [`Only if none of these fits, or the person named it: ${ADE_CLOUD_NAME} can run ${canRun.join(", ")}. Agents: read the daex-cloud skill. ${BRAND.NAME}'s card asks the person.`];
 }
 
 type CloudComputerKeysCheck =
@@ -2433,11 +2552,11 @@ export function peekCloudRunnerOs(command: readonly string[]): "linux" | "mac" |
 export function extractCloudRunnerFlags(command: readonly string[]): {
   command: string[];
   os: "linux" | "mac" | null;
-  size: "small" | "medium" | "large" | "xlarge" | "auto" | null;
+  size: CloudSizeId | "auto" | null;
 } {
   const kept: string[] = [];
   let os: "linux" | "mac" | null = null;
-  let size: "small" | "medium" | "large" | "xlarge" | "auto" | null = null;
+  let size: CloudSizeId | "auto" | null = null;
   let pastDashes = false;
   const sub = (command[1] ?? "").toLowerCase();
   const subOwnsSize = SUBCOMMANDS_OWNING_SIZE.has(sub);
@@ -2474,11 +2593,10 @@ export function extractCloudRunnerFlags(command: readonly string[]): {
         continue;
       }
       if (token === "--size") i += 1;
-      const compact = rawValue.toLowerCase().replace(/[\s-]+/g, "");
-      if (compact !== "auto" && !isCloudTierId(compact)) {
-        throw new CliUsageError(`--size takes auto, ${CLOUD_TIER_IDS.join(", ")}.`);
+      size = rawValue.toLowerCase() === "auto" ? "auto" : cloudRunnerSizeId(rawValue);
+      if (!size) {
+        throw new CliUsageError(`--size takes auto, ${CLOUD_TIER_IDS.join(", ")}, or a Linux shape id.`);
       }
-      size = compact === "auto" ? "auto" : compact;
       continue;
     }
     kept.push(token);
@@ -2536,7 +2654,7 @@ export async function ensureCloudRunnerTarget(
 
   const deviceKind = deviceKindForCloudRunnerPrimary(primary);
   let os: "linux" | "mac";
-  let size: "small" | "medium" | "large" | "xlarge" | null;
+  let size: CloudSizeId | null;
   if (deviceKind) {
     const spec = cloudRunnerSpecFor(deviceKind, rawOs ?? (deviceKind === "ios" ? "mac" : "linux"), rawSize);
     if (!spec.ok) throw new CliUsageError(spec.error);
@@ -2596,7 +2714,7 @@ export async function ensureCloudRunnerTarget(
       }
       const machineKey = asString(running.machineKey)!;
       const instanceId = asString(running.instanceId) ?? "";
-      const runnerSize = asString(running.size) as "small" | "medium" | "large" | "xlarge" | null;
+      const runnerSize = asString(running.size) as CloudSizeId | null;
       const label = os === "mac" ? `${BRAND.CLOUD_NAME} Mac` : BRAND.CLOUD_NAME;
       return {
         ...parsed,
@@ -2633,7 +2751,7 @@ export async function ensureCloudRunnerTarget(
       throw new CliToolError(`${BRAND.CLOUD_NAME} runner did not return a reachable machine key.`, { action: "cloud.runner_ensure" });
     }
     const runnerOs = asString(runner?.os) === "mac" ? "mac" : "linux";
-    const runnerSize = asString(runner?.size) as "small" | "medium" | "large" | "xlarge" | null;
+    const runnerSize = asString(runner?.size) as CloudSizeId | null;
     const label = runnerOs === "mac" ? `${BRAND.CLOUD_NAME} Mac` : BRAND.CLOUD_NAME;
     if (runner?.created === true || runner?.woke === true) {
       const verb = runner.created === true ? "started" : "woke";
@@ -2765,8 +2883,8 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
   const prompt = draft.prompt?.trim() ? draft.prompt : null;
   // Going on with a launch this computer's ADE already holds: it kept the
   // prompt and every choice, so the id alone is enough.
-  if (!prompt && draft.launchId) return { kind: "chat", mode: "background", launchId: draft.launchId };
-  if (!prompt) throw new CliUsageError(`A chat on ${BRAND.CLOUD_NAME} starts with its first message: pass --prompt or --prompt-file.`);
+  if (!draft.cli && !prompt && draft.launchId) return { kind: "chat", mode: "background", launchId: draft.launchId };
+  if (!draft.cli && !prompt) throw new CliUsageError(`A chat on ${BRAND.CLOUD_NAME} starts with its first message: pass --prompt or --prompt-file.`);
   // The lane is the launch's. The parent goes along: this machine's brain makes
   // the new chat report back to it, as `--machine <name>` does.
   const { laneId: _laneId, sessionId: _sessionId, ...create } = draft.create;
@@ -2779,6 +2897,22 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
   // A name given here is the lane's one name: the lane, its computer and the
   // ADE Cloud page all use it, and nothing renames it from the prompt.
   const laneName = draft.laneName?.trim() || null;
+  if (draft.cli) {
+    if (provider === "shell" || create.tracked === false || create.cwd || create.chatSessionId) {
+      throw new CliUsageError("A Cloud CLI launch needs a tracked provider in its new lane.");
+    }
+    const { permissionMode, droidPermissionMode, devinPermissionMode, musePermissionMode, reasoningEffort, fastMode,
+      fastTier, presetId, credentialId } = create;
+    return {
+      kind: "cli", mode: "background", launchId: draft.launchId ?? randomUUID(),
+      provider, modelId, prompt: prompt ?? "", title: asString(create.title),
+      ...(laneName ? { laneName, laneConfig: { mode: "new" } } : {}),
+      cli: { permissionMode, droidPermissionMode, devinPermissionMode, musePermissionMode, reasoningEffort, fastMode,
+        fastTier, presetId, credentialId, model: modelId, workGroup: create.workGroup,
+        ...(create.noParent === true ? { noParent: true } : parent ? { orchestrationParentSessionId: parent, spawnKind: create.spawnKind } : {}),
+      },
+    };
+  }
   return {
     kind: "chat",
     mode: "background",
@@ -2807,7 +2941,7 @@ function cloudLaneResult(status: JsonObject): JsonObject {
     laneId: asString(launch.laneId),
     laneName: asString(launch.laneName),
     // A lane launch starts no chat; a chat launch's chat id is its launch id.
-    sessionId: launch.kind === "lane" ? null : asString(launch.sessionId) ?? asString(launch.launchId),
+    sessionId: asString(launch.sessionId) ?? (launch.kind === "chat" ? asString(launch.launchId) : null),
     machine: {
       name: asString(machine.name),
       instanceId: asString(machine.instanceId),
@@ -3065,7 +3199,7 @@ async function executePlanOnCloudLane(plan: CliPlan & { kind: "execute" }, optio
     return options.text ? formatChatLaunch(result) : result;
   }
   throw new CliUsageError(
-    `--machine cloud starts a new lane on ${BRAND.CLOUD_NAME}: use it with daex new chat, daex chat create, daex chat launch, or daex lanes create (the lane alone). `
+    `--machine cloud starts a new lane on ${BRAND.CLOUD_NAME}: use it with daex new chat, daex new cli, daex shell start-cli, daex chat create, daex chat launch, or daex lanes create (the lane alone). `
     + "To reach a lane already there, use --machine with its computer's name.",
   );
 }
@@ -3095,6 +3229,31 @@ export async function executePlanAcrossMachines(
   return null;
 }
 
+export function formatMachineLoadCell(machine: JsonObject): string {
+  if (machine.cloud === true || machine.online !== true) return "";
+  const status = asString(machine.loadStatus);
+  const summary = asString(machine.loadSummary);
+  if (!status) return "";
+  return summary && summary !== status ? `${status} (${summary})` : status;
+}
+
+export function formatMachineChecksCell(machine: JsonObject): string {
+  if (machine.cloud === true) return "ask (cloud)";
+  if (machine.isThisMachine === true) return "here";
+  if (machine.checksAllowed === false) return "ask (setting off)";
+  if (machine.checksAllowed === true) {
+    const status = asString(machine.loadStatus);
+    if (status === "healthy") return "auto";
+    if (status === "busy" || status === "critical") return "ask (busy)";
+    if (machine.online !== true) return "auto when online";
+    if (asString(machine.healthStatus) === "unsupported" && machine.checksAllowedExplicit === true) {
+      return "auto (explicit)";
+    }
+    return "ask (load unknown)";
+  }
+  return "ask";
+}
+
 /** `ade machines list` from an agent's shell: the agent-safe roster. */
 export function formatMachinesRoster(value: unknown): string {
   const record = isRecord(value) ? value : {};
@@ -3104,24 +3263,33 @@ export function formatMachinesRoster(value: unknown): string {
   }
   if (state !== "ok") return asString(record.message) ?? `The ${BRAND.NAME} account machine directory is unavailable.`;
   const machines = firstArray(record, ["machines"]);
+  const showLoad = machines.some((machine) => asString(machine.loadStatus) != null || machine.checksAllowed !== undefined);
   const note = [
     ...cloudComputersListNote(machines.some((machine) => machine.cloud === true)),
     ...cloudCanRunNote(record.cloudCanRun),
   ];
+  const headers = showLoad
+    ? ["machine", "key", "status", "platform", "load", "checks", "last seen", "projects"]
+    : ["machine", "key", "status", "platform", "last seen", "projects"];
   return [renderTable(
-    ["machine", "key", "status", "platform", "last seen", "projects"],
+    headers,
     machines.map((machine) => {
       const label = machineListLabel(String(machine.name ?? ""), machine.cloud === true);
-      return [
+      const base = [
         machine.isThisMachine === true ? `${label} (this machine)` : label,
         machine.machineKey,
         asString(machine.presence) ?? (machine.online === true ? "online" : "offline"),
         machine.platform,
+      ];
+      const tail = [
         asString(machine.lastSeenAt) ? new Date(String(machine.lastSeenAt)).toLocaleString() : "never",
         Array.isArray(machine.projects)
           ? machine.projects.filter(isRecord).map((project) => project.name ?? project.rootPath).join(", ")
           : asString(machine.note) ?? "",
       ];
+      return showLoad
+        ? [...base, formatMachineLoadCell(machine), formatMachineChecksCell(machine), ...tail]
+        : [...base, ...tail];
     }),
     `${BRAND.NAME} machines\n(no machines on this account)`,
     { fullColumns: ["key"] },
@@ -3292,7 +3460,7 @@ export async function otherMachinesForRefusalHint(
   const noun = NEEDED_SYSTEM_NOUN[first];
   const cloud = refusal.cloudIphone
     ? `The ${ADE_CLOUD_NAME} iPhone runs from any machine: add --machine cloud (or \`${BRAND.CLI} devices use ios@cloud\`).`
-    : `${ADE_CLOUD_NAME} may run it: read the daex-cloud skill, then ask the person before you start one.`;
+    : `None fits: ${ADE_CLOUD_NAME} may run it. Read the daex-cloud skill; ${BRAND.NAME}'s card asks the person.`;
   if (!machines) {
     return `Another of your machines may run this: \`${BRAND.CLI} machines list --text\`, then add --machine "<name>". ${cloud}`;
   }

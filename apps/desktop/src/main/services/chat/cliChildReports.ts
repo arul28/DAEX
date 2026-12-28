@@ -64,6 +64,10 @@ export function createCliChildReports(deps: {
   /** The host is shutting down: nothing more reports. */
   isClosed: () => boolean;
   readTrackedCliRow: (sessionId: string) => { row: TrackedCliRow; lineage: CliChildLineage | null } | null;
+  /** Snapshot at the PTY boundary, consume only once this is a real reply. */
+  prepareReportRequest?: (event: TrackedCliTurnEndedEvent, parentId: string) => (() => {
+    quiet?: boolean; milestone?: boolean; alert?: string;
+  } | null) | null;
   parentSessionReachableHere: (parentSessionId: string) => boolean;
   waitForResumeTargetBackfill: (sessionId: string) => Promise<unknown> | undefined;
   /** `partial`: the turn was stopped; a reply cut short counts (Devin's `sessions.db`). */
@@ -88,6 +92,19 @@ export function createCliChildReports(deps: {
    * a second time with ADE's copy.
    */
   const cliChildSelfReportedAt = new Map<string, number>();
+  /**
+   * CLI children restored on this computer that finished no turn here yet, and
+   * whether one started. Their parent heard their last turn from the computer
+   * they ran on, so its end (a redrawn screen, a start dialog, the exit) is no news.
+   */
+  const restoredCliChildren = new Map<string, { turnStarted: boolean }>();
+  /** Before a restored CLI starts. `lastMessage`: the closing message its conversation already holds. */
+  const noteCliChildRestored = (sessionId: string, lastMessage: string | null): void => {
+    restoredCliChildren.set(sessionId, { turnStarted: false });
+    cliChildTurnReports.set(sessionId, { providerMessage: lastMessage, at: Date.now() });
+    // Its last report closed the card: its next turn opens it again.
+    cliChildCardsClosedByTurn.add(sessionId);
+  };
   const noteCliChildSelfReport = (messageArgs: AgentChatMessageSessionArgs): void => {
     const relay = (messageArgs?.metadata as { agentRelay?: { fromSessionId?: unknown } } | undefined)?.agentRelay;
     const from = typeof relay?.fromSessionId === "string" ? relay.fromSessionId.trim() : "";
@@ -131,6 +148,9 @@ export function createCliChildReports(deps: {
     // wrote its answer is a finished delegate, not a casualty — the same rule
     // the stale-run sweep applies to an ended chat that left a report. Without
     // a closing message it stays stopped. A non-zero exit is always failed.
+    const current = deps.readTrackedCliRow(row.id);
+    if (current?.lineage?.parentSessionId !== lineage.parentSessionId || current.lineage.spawnKind !== lineage.spawnKind
+      || current.row.status === "running") return;
     const resultStatus = endStatus === "stopped" && providerMessage ? "completed" : endStatus;
     const summary = composeCliChildReport({
       status: resultStatus,
@@ -142,10 +162,13 @@ export function createCliChildReports(deps: {
     // exited has nothing new to say: the exit closes the card quietly instead
     // of waking the parent a second time with the same report.
     const lastTurnReport = cliChildTurnReports.get(row.id);
+    const alreadyReported = cliChildCardsClosedByTurn.has(row.id);
+    const restoredUnused = restoredCliChildren.get(row.id)?.turnStarted === false && resultStatus !== "failed";
+    restoredCliChildren.delete(row.id);
     cliChildTurnReports.delete(row.id);
     cliChildCardsClosedByTurn.delete(row.id);
     const repeatsTurnReport = resultStatus === "completed"
-      && Boolean(providerMessage)
+      && (Boolean(providerMessage) || alreadyReported)
       && lastTurnReport?.providerMessage === providerMessage;
     const childTitle = deps.childLabel(row, lineage.provider);
     const spawnCompletion: AgentChatSpawnCompletion = {
@@ -167,7 +190,7 @@ export function createCliChildReports(deps: {
       summary,
       spawnCompletion,
       ctoPrNumber: readChildPullRequestNumber(null, summary),
-      routeQuietly: trigger === "reconcile" || repeatsTurnReport,
+      routeQuietly: trigger === "reconcile" || repeatsTurnReport || restoredUnused,
       wakeText: `Your ${cliChildNoun(lineage.spawnKind)} "${childTitle}" ${outcome} — ${summary}\n(Full terminal output: \`daex terminal read ${row.id}\`.)`,
       onParentGone: (reason) => {
         deps.logger.info("agent_chat.cli_child_completion_parent_gone", {
@@ -210,10 +233,17 @@ export function createCliChildReports(deps: {
     // An ended CLI reports through its exit.
     if (row.status !== "running") return;
     if (!deps.parentSessionReachableHere(lineage.parentSessionId)) return;
+    const consumeRequest = deps.prepareReportRequest?.(event, lineage.parentSessionId);
     await deps.waitForResumeTargetBackfill(row.id);
     const latestRow = deps.readTrackedCliRow(row.id)?.row ?? row;
     const stopped = resultStatus === "stopped";
     const readMessage = await deps.readProviderMessage(latestRow, lineage.provider, { partial: stopped });
+    const restored = restoredCliChildren.get(row.id);
+    const sameAsBefore = restored != null && readMessage === (cliChildTurnReports.get(row.id)?.providerMessage ?? null);
+    if (sameAsBefore && !restored.turnStarted) return;
+    // A start guessed from the screen (a dialog answered) with no new reply is the old turn too; the CLI's own word is not.
+    const repeatsRestoredTurn = sameAsBefore && readMessage != null && resultStatus === "completed" && event.source === "heuristic";
+    if (!repeatsRestoredTurn) restoredCliChildren.delete(row.id);
     // A stopped turn wrote no closing message: the file's last one is the
     // previous turn's, already reported, and would read as this turn's.
     const providerMessage = stopped && readMessage === cliChildTurnReports.get(row.id)?.providerMessage
@@ -224,7 +254,12 @@ export function createCliChildReports(deps: {
     // only that it stopped.
     const terminalTail = stopped ? null : await deps.readTerminalTail(row.id);
     if (deps.isClosed()) return;
-    const summary = composeCliChildReport({ status: resultStatus, exitCode: null, providerMessage, terminalTail, scope: "turn" });
+    const current = deps.readTrackedCliRow(row.id)?.lineage;
+    if (current?.parentSessionId !== lineage.parentSessionId || current.spawnKind !== lineage.spawnKind) return;
+    const request = repeatsRestoredTurn ? null : consumeRequest?.();
+    const report = composeCliChildReport({ status: resultStatus, exitCode: null, providerMessage, terminalTail, scope: "turn" });
+    const summary = request?.alert ? `${request.alert}\n\n${report}` : report;
+    const quiet = request?.quiet === true && resultStatus === "completed" && Boolean(providerMessage?.trim() || terminalTail?.trim());
     const childTitle = deps.childLabel(row, lineage.provider);
     // No turn-start signal reopened the card a previous report closed (an
     // older pty surface): reopen it now so this report closes a live card.
@@ -245,6 +280,8 @@ export function createCliChildReports(deps: {
       childTitle,
       spawnKind: lineage.spawnKind,
       childTurnId: `cli-turn:${turnKey}`,
+      ...(quiet ? { quietProgress: true, ...(request?.milestone ? { milestoneQuiet: true } : {}) } : {}),
+      ...(request?.alert !== undefined ? { alertParent: true } : {}),
       status: resultStatus,
       summary,
     };
@@ -260,7 +297,7 @@ export function createCliChildReports(deps: {
       summary,
       spawnCompletion,
       ctoPrNumber: readChildPullRequestNumber(null, summary),
-      routeQuietly: selfReported,
+      routeQuietly: quiet || (request?.alert === undefined && (selfReported || repeatsRestoredTurn)),
       wakeText: `Your ${cliChildNoun(lineage.spawnKind)} "${childTitle}" ${
         resultStatus === "failed" ? "ended a turn on an error" : resultStatus === "stopped" ? "was stopped mid-turn" : "finished a turn"
       } — ${summary}\n`
@@ -284,6 +321,8 @@ export function createCliChildReports(deps: {
 
   /** A CLI child started its next turn: reopen the parent card its last report closed. */
   const reopenCliChildCardOnTurnStart = (sessionId: string): void => {
+    const restored = restoredCliChildren.get(sessionId);
+    if (restored) restored.turnStarted = true;
     if (deps.isClosed() || !cliChildCardsClosedByTurn.delete(sessionId)) return;
     try {
       deps.notifyParentOfSpawn(sessionId, { resumed: true });
@@ -295,5 +334,5 @@ export function createCliChildReports(deps: {
     }
   };
 
-  return { noteCliChildSelfReport, reportCliChildEnded, reportCliChildTurnEnded, reopenCliChildCardOnTurnStart };
+  return { noteCliChildRestored, noteCliChildSelfReport, reportCliChildEnded, reportCliChildTurnEnded, reopenCliChildCardOnTurnStart };
 }

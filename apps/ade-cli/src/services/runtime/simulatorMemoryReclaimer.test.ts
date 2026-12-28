@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { connectSentry, type SentryApi } from "../../../../desktop/src/shared/sentry/capture";
+import { forwardLogToSentry } from "../../../../desktop/src/shared/sentry/logBridge";
 import { writeAppleDeviceMarker } from "../../../../desktop/src/main/services/ios/appleDeviceMarker";
 import { appleDeviceFiles } from "../../../../desktop/src/main/services/ios/laneDeviceMaintenance";
 import {
@@ -9,6 +11,8 @@ import {
   SIMULATOR_RECLAIM_CRITICAL_COOLDOWN_MS,
 } from "../../../../desktop/src/main/services/ios/simulatorMemoryReclaim";
 import {
+  createResourcePressureMonitor,
+  resourcePressureFilePath,
   resourcePressureBreach,
   type ResourcePressureMemory,
   type ResourcePressureSample,
@@ -146,6 +150,187 @@ describe("resourcePressureBreach macOS critical swap escalation", () => {
       ).toEqual({ kinds: ["swap"], severity: "warn" });
     }
   });
+});
+
+it("keeps opening severity and its trigger searchable on a single warning Log without raising an Issue", async () => {
+  const warn = vi.fn();
+  const withScope = vi.fn();
+  connectSentry({
+    withScope, captureException: vi.fn(), addBreadcrumb: vi.fn(), logger: { warn, error: vi.fn() },
+  });
+  try {
+    const openings = [
+      [makeSample("linux", { pressure: "critical", psiSomeAvg10: 42 }), "critical", "psi"],
+      [makeSample("linux", { pressure: "warn", availableMb: 900 }), "critical", "available"],
+      [makeSample("win32", { pressure: "critical", availableMb: 4_000 }), "critical", "os"],
+      [makeSample("darwin", { pressure: "warn", swapUsedMb: 15_000, availableMb: 7_000 }), "critical", "swap"],
+      [makeSample("darwin", { swapUsedMb: 15_000 }), "warn", "swap"],
+    ] as const;
+    for (const [sample, severity, signal] of openings) {
+      const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pressure-"));
+      tempDirs.push(runtimeDir);
+      const monitor = createResourcePressureMonitor({
+        runtimeDir, platform: sample.platform, now: () => NOW,
+        logger: { warn: (event, meta) => forwardLogToSentry("warn", event, meta) },
+        readMemory: async () => sample.memory, readWal: async () => [], readProcesses: async () => null, takeWrites: () => [],
+      });
+      await monitor.tick();
+      await monitor.tick();
+      expect(warn).toHaveBeenLastCalledWith("machine.resource_pressure", expect.objectContaining({
+        severity, pressureSeverity: severity, pressureSignal: signal,
+      }));
+    }
+    expect(warn).toHaveBeenCalledTimes(openings.length);
+    expect(withScope).not.toHaveBeenCalled();
+  } finally {
+    connectSentry(null as unknown as SentryApi);
+  }
+});
+
+it("reports repeated critical readings inside a warning episode once and retains the daily limit across restarts", async () => {
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pressure-"));
+  tempDirs.push(runtimeDir);
+  const warn = vi.fn();
+  const capture = vi.fn();
+  const captureException = vi.fn();
+  const scope = { setTag: vi.fn(), setExtras: vi.fn(), setFingerprint: vi.fn(), setLevel: vi.fn() };
+  let now = NOW;
+  let pressure: ResourcePressureMemory["pressure"] = "warn";
+  const start = () => createResourcePressureMonitor({
+    runtimeDir, platform: "linux", logger: { warn }, capture, now: () => now,
+    readMemory: async () => makeMemory({ pressure }),
+    readWal: async () => [], readProcesses: async () => null, takeWrites: () => [],
+  });
+  let monitor = start();
+  const sample = async (level: ResourcePressureMemory["pressure"], minutes = 5) => {
+    now += minutes * MIN;
+    pressure = level;
+    await monitor.tick();
+  };
+  connectSentry({
+    withScope: (callback) => callback(scope), captureException, addBreadcrumb: vi.fn(),
+    logger: { warn: vi.fn(), error: vi.fn() },
+  });
+  try {
+    await sample("warn");
+    await sample("critical");
+    await sample("warn");
+    await sample("critical");
+    await sample("critical", 60);
+    await sample("critical");
+    expect(captureException).not.toHaveBeenCalled();
+    await sample("critical");
+    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(scope.setFingerprint).toHaveBeenCalledWith(["machine", "resource_pressure", "linux"]);
+    expect(scope.setLevel).toHaveBeenCalledWith("warning");
+    expect(scope.setTag.mock.calls).toEqual([["pressure.signal", "os"], ["pressure.ram_gb", "33_64"]]);
+    expect(scope.setExtras).not.toHaveBeenCalled();
+    await sample("critical");
+    monitor = start();
+    await sample("normal", 30);
+    for (let i = 0; i < 3; i++) await sample("critical");
+    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(capture).toHaveBeenCalledTimes(2);
+    await sample("normal", 24 * 60);
+    for (let i = 0; i < 3; i++) await sample("critical");
+    expect(captureException).toHaveBeenCalledTimes(2);
+  } finally {
+    connectSentry(null as unknown as SentryApi);
+  }
+});
+
+it("summarizes only observed critical runs at close, without counting gaps, restarts or quiet time", async () => {
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pressure-"));
+  tempDirs.push(runtimeDir);
+  const info = vi.fn();
+  const local = vi.fn();
+  const withScope = vi.fn();
+  const api = { withScope, captureException: vi.fn(), addBreadcrumb: vi.fn(), logger: { info, warn: vi.fn(), error: vi.fn() } };
+  // The signal limiter uses the process clock. Start in a fresh daily window.
+  let now = Date.now() + 25 * 60 * MIN;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  let memory: ResourcePressureMemory | null = null;
+  const start = () => createResourcePressureMonitor({
+    runtimeDir, platform: "linux", now: () => now,
+    logger: { warn: vi.fn(), info: (event, meta) => { local(event, meta); forwardLogToSentry("info", event, meta); } },
+    readMemory: async () => memory, readWal: async () => [], readProcesses: async () => null, takeWrites: () => [],
+  });
+  let monitor = start();
+  const tick = async (pressure: ResourcePressureMemory["pressure"], minutes = 5) => {
+    now += minutes * MIN;
+    memory = pressure === null ? null : makeMemory({ pressure });
+    await monitor.tick();
+  };
+  const close = async () => {
+    for (let i = 0; i < 6; i++) await tick("normal");
+  };
+  const ended = "machine.resource_pressure_ended";
+  connectSentry(api);
+  try {
+    await tick("warn");
+    await close();
+    expect(local).toHaveBeenCalledWith(ended, { episodeId: expect.any(String) });
+    expect(info).not.toHaveBeenCalled();
+
+    await tick("warn");
+    await tick("critical");
+    await tick("warn");
+    await tick("critical");
+    expect(info).not.toHaveBeenCalled();
+    await close();
+    expect(info.mock.calls).toEqual([[ended, { criticalRunBucket: "1_tick", observationIncomplete: false }]]);
+
+    await tick("critical");
+    await tick("critical");
+    monitor = start();
+    await tick("critical");
+    await close();
+    monitor = start();
+    await tick("normal");
+    expect(info).toHaveBeenCalledTimes(2);
+    expect(info).toHaveBeenLastCalledWith(ended, { criticalRunBucket: "2_ticks", observationIncomplete: true });
+
+    for (const gap of [-5, 15]) {
+      await tick("critical");
+      await tick("critical", gap);
+      await close();
+      expect(info).toHaveBeenLastCalledWith(ended, { criticalRunBucket: "1_tick", observationIncomplete: true });
+    }
+    await tick("critical");
+    await tick(null);
+    await tick("critical");
+    await close();
+    expect(info).toHaveBeenCalledTimes(5);
+    expect(info).toHaveBeenLastCalledWith(ended, { criticalRunBucket: "1_tick", observationIncomplete: true });
+    expect(withScope).not.toHaveBeenCalled();
+
+    // A mismatched open record must not attribute a saved peak to another episode.
+    await tick("critical");
+    const file = resourcePressureFilePath(runtimeDir);
+    const record = JSON.parse(fs.readFileSync(file, "utf8"));
+    record.state.open.id = "stale";
+    fs.writeFileSync(file, JSON.stringify(record));
+    monitor = start();
+    await tick("normal", 30);
+    connectSentry(null as unknown as SentryApi);
+    await tick("critical");
+    connectSentry(api);
+    await close();
+    expect(info).toHaveBeenCalledTimes(5);
+
+    for (let i = 0; i < 13; i++) await tick("critical");
+    await tick(null, 30);
+    expect(info).toHaveBeenLastCalledWith(ended, { criticalRunBucket: "12_plus_ticks", observationIncomplete: true });
+    expect(withScope).toHaveBeenCalledTimes(1);
+    await tick("critical");
+    await close();
+    expect(info).toHaveBeenCalledTimes(6); // Existing daily signal budget.
+    expect(local).toHaveBeenCalledTimes(10);
+  } finally {
+    clock.mockRestore();
+    connectSentry(null as unknown as SentryApi);
+  }
 });
 
 describe("createSimulatorMemoryReclaimer", () => {

@@ -441,6 +441,8 @@ function buildHarnessEndpointEnv(args: {
       const env: Record<string, string> = {
         ANTHROPIC_BASE_URL: stripTrailingV1(baseUrl),
         ANTHROPIC_AUTH_TOKEN: token,
+        // This route brings its own authentication. Never inherit a subscription.
+        CLAUDE_CODE_OAUTH_TOKEN: "",
         // Emptied, never inherited: a shell ANTHROPIC_API_KEY would otherwise
         // ride along as `x-api-key` to a different vendor, and OpenRouter
         // rejects a request that carries both.
@@ -832,9 +834,9 @@ export function buildRouteLaunch(args: {
 }
 
 /**
- * A Claude or Codex subscription (held by ADE's proxy) in a harness that takes
- * an endpoint of its own shape — Grok, Droid, Qwen. Claude, Codex and OpenCode
- * keep their dedicated subscription path in `harnessPresetLaunch.ts`.
+ * A supported subscription in a harness that takes an endpoint of its own
+ * shape (Grok, Droid, Qwen). For Claude Code, Codex and OpenCode as the
+ * target harness, see `harnessPresetLaunch.ts`.
  */
 export function buildSubscriptionRouteLaunch(args: {
   harness: HarnessPresetBody;

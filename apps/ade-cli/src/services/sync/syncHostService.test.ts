@@ -2707,6 +2707,7 @@ describe("sync host account authentication", () => {
     let releaseCatalog!: () => void;
     const catalogStarted = new Promise<void>((resolve) => { markCatalogStarted = resolve; });
     const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+    const project = createDiscoveryProject({ iconDataUrl: "data:image/png;base64,AA==" });
     const baseArgs = createHostArgs(projectRoot, []);
     const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
     const host = createSyncHostService({
@@ -2717,12 +2718,12 @@ describe("sync host account authentication", () => {
       sharedListener: listener,
       discoveryEnabled: false,
       projectCatalogProvider: {
-        listProjects: vi.fn(async () => {
+        listProjects: vi.fn(async (options?: { includeIcons?: boolean }) => {
           if (blockCatalog) {
             markCatalogStarted();
             await catalogReleased;
           }
-          return { projects: [] };
+          return { projects: [options?.includeIcons === false ? { ...project, iconDataUrl: null } : project] };
         }),
         prepareProjectConnection: vi.fn(),
       },
@@ -2750,6 +2751,7 @@ describe("sync host account authentication", () => {
         () => client?.envelopes.find((envelope) => envelope.type === "hello_ok"),
         "refreshable Relay hello_ok",
       );
+      expect(hello.payload).toMatchObject({ projects: [project] });
       const lease = (hello.payload as {
         relayAuthorization?: { challenge: string };
       }).relayAuthorization;
@@ -2784,7 +2786,8 @@ describe("sync host account authentication", () => {
       )).resolves.toMatchObject({ payload: { ok: true } });
       expect(client.envelopes.some((envelope) => envelope.requestId === "slow-catalog")).toBe(false);
       releaseCatalog();
-      await waitForEnvelope(client.envelopes, "project_catalog", "slow-catalog");
+      await expect(waitForEnvelope(client.envelopes, "project_catalog", "slow-catalog"))
+        .resolves.toMatchObject({ payload: { projects: [project] } });
     } finally {
       releaseCatalog();
       client?.ws.close();
@@ -5953,17 +5956,10 @@ describe("createSyncHostService LAN discovery", () => {
   it("retries LAN announcement with a default-export Bonjour constructor after an invalid export without module reset", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const defaultPublish = vi.fn(() => ({ on: vi.fn(), stop: vi.fn() }));
-    const defaultDestroy = vi.fn();
     const defaultCtor = vi.fn(function () {
-      return {
-        publish: defaultPublish,
-        destroy: defaultDestroy,
-      };
+      return { publish: defaultPublish, destroy: vi.fn() };
     });
-    const bonjourModuleState: { Bonjour?: unknown; default?: unknown } = {
-      Bonjour: undefined,
-      default: undefined,
-    };
+    const bonjourModuleState: { Bonjour?: unknown; default?: unknown } = {};
     const previousBindHost = process.env.ADE_SYNC_BIND_HOST;
     let host: ReturnType<typeof createSyncHostService> | null = null;
 
@@ -5973,16 +5969,15 @@ describe("createSyncHostService LAN discovery", () => {
       process.env.ADE_SYNC_BIND_HOST = "0.0.0.0";
       vi.resetModules();
       vi.doMock("bonjour-service", () => ({
-        get Bonjour() {
-          return bonjourModuleState.Bonjour;
-        },
-        get default() {
-          return bonjourModuleState.default;
-        },
+        get Bonjour() { return bonjourModuleState.Bonjour; },
+        get default() { return bonjourModuleState.default; },
       }));
 
       const { createSyncHostService: createFreshSyncHostService } = await import("./syncHostService");
-      const hostArgs = createHostArgs(projectRoot, [createDiscoveryProject({ id: "project-1" })]);
+      const hostArgs = createHostArgs(projectRoot, [
+        createDiscoveryProject({ id: "project-2", displayName: "Shared, name" }),
+        createDiscoveryProject({ id: "project-1", displayName: "Local" }),
+      ]);
       host = createFreshSyncHostService({
         ...hostArgs,
         port: 0,
@@ -6018,9 +6013,13 @@ describe("createSyncHostService LAN discovery", () => {
           type: "ade-sync",
           protocol: "tcp",
           port,
+          txt: expect.objectContaining({ projects: "project-2,project-1", projectNames: "Shared name,Local", projectCount: "2" }),
         }));
       });
       expect(defaultCtor).toHaveBeenCalledTimes(1);
+      expect(hostArgs.projectCatalogProvider.listProjects).toHaveBeenCalledWith({ includeIcons: false });
+      await host.broadcastProjectCatalog();
+      expect(hostArgs.projectCatalogProvider.listProjects).toHaveBeenLastCalledWith();
     } finally {
       if (host) {
         await host.dispose();
@@ -6536,11 +6535,14 @@ describe("CTO-gated Linear sync commands", () => {
         features?: { commandRouting?: { actions?: SyncRemoteCommandDescriptor[] } };
       })?.features?.commandRouting?.actions ?? [];
 
-      // A pasted Linear token is host-local (C12-sec); a disconnect is a
-      // controller's. Both stay advertised: clients hide what the policy refuses.
+      // A change of a Linear or Jira connection, or of a Jira issue, is a
+      // controller's. All stay advertised: clients hide what the policy refuses.
+      const TRACKER_PERSON_WRITES = [
+        "cto.setLinearToken", "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        "jira.addComment", "jira.updateIssue", "jira.transitionIssue", "jira.createIssue",
+      ];
       const viewerBlockedActions = new Set<string>([
-        "cto.setLinearToken",
-        "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        ...TRACKER_PERSON_WRITES,
         // Creating or destroying the lane's display is a host mutation, and
         // takeover posts real CGEvents there: a read-only viewer never gets to
         // make either. A record-backed browser/phone controller may, which is
@@ -6663,7 +6665,7 @@ describe("CTO-gated Linear sync commands", () => {
         "appStoreConnect.setProjectTeam",
       ]);
       const controllerAllowedActions = new Set<string>([
-        "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        ...TRACKER_PERSON_WRITES,
         "appStoreConnect.connect",
         "appStoreConnect.verify",
         "appStoreConnect.disconnect",
@@ -6775,7 +6777,7 @@ describe("CTO-gated Linear sync commands", () => {
       // Every command goes out before any result is awaited: one at a time,
       // each round trip paid a poll interval, seconds across the whole list.
       const sent: Array<{ requestId: string; viewerBlocked: boolean }> = [];
-      for (const action of [...MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS, "jira.connect", "jira.disconnect"]) {
+      for (const action of new Set([...MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS, ...TRACKER_PERSON_WRITES])) {
         // `apple.*` is registered only by a runtime that built a simulator
         // service — which this fixture does not, and a Windows brain never
         // will. `android.*` is the same: only a runtime with an emulator

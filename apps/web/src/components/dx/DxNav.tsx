@@ -9,6 +9,7 @@ import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES, type
 import { usePhone, usePlatform } from "../../lib/usePlatform";
 import { useInstallDialog } from "../install/InstallDialogProvider";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { ALL_PLAN_MODELS, UNLIMITED_FREE_MODELS } from "../../lib/freeModels";
 import { useAdVisitor } from "../../lib/adVisitor";
 import { CLOUD_SIGNUP_HREF, downloadCtaFor } from "./ctas";
 
@@ -47,7 +48,7 @@ const PRODUCT: Array<{ title: string; items: Item[] }> = [
     title: "Agents & tools",
     items: [
       { label: "Agents and models", note: "13 agents, 200+ providers", to: "/models", icon: Layers },
-      { label: "Free Models", note: "GPT-6, DeepSeek & more, no key", to: "/models#free", icon: Sparkles },
+      { label: "Free Models", note: `${ALL_PLAN_MODELS.length} models (${UNLIMITED_FREE_MODELS.length} unlimited), no key`, to: "/free", icon: Sparkles },
       { label: "Scouts", note: "Always-on helpers on a clock", to: "/scouts", icon: Bot },
       { label: "Agent testing", note: "Browsers, simulators & proof", to: "/testing", icon: FlaskConical },
       { label: "PRs and automations", note: "Lanes, checks & merges", to: "/prs", icon: GitPullRequest },
@@ -81,7 +82,7 @@ function AnnouncementBar() {
       className="dx-announce group relative flex h-10 items-center justify-center gap-3 overflow-hidden px-4 text-[14px] font-semibold text-white"
     >
       <span className="rounded-full bg-white px-2.5 py-0.5 text-[12px] font-bold text-[color:var(--dx-violet-ink)] shadow-[0_0_18px_rgba(255,255,255,0.6)]">New</span>
-      <span className="truncate max-sm:hidden">Build and ship iOS apps without a Mac — for free</span>
+      <span className="truncate max-sm:hidden">Build and ship iOS apps without a Mac, for free</span>
       <span className="text-[13px] sm:hidden">Ship iOS apps free without a Mac</span>
       <ArrowRight className="h-4 w-4 shrink-0 transition-transform group-hover:translate-x-0.5" />
     </Link>

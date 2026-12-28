@@ -821,6 +821,9 @@ final class MachineConnection {
     generation loopGeneration: UInt64
   ) {
     guard socket === task, generation == loopGeneration else { return }
+    if let reason = syncFrameDecodeFailure(error) {
+      CrashReporting.reportSyncFailure(.fleetFrame, reason: reason, outcome: "receive_stopped")
+    }
     machineConnectionLog.error(
       "fleet frame failed machine=\(self.machineKey, privacy: .public) error=\(String(describing: error), privacy: .public)"
     )
@@ -1509,7 +1512,7 @@ final class MachineConnection {
     guard !wanted.isEmpty, presentedLink.showsLive,
           let project = rosterProjects.first(where: { $0.projectId == projectId }),
           project.chatTotal != nil,
-          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
+          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted, "includeAncestors": true]),
           page.projectId == projectId,
           !page.chats.isEmpty
     else { return false }

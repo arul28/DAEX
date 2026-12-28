@@ -1,7 +1,25 @@
-import { describe, expect, it } from "vitest";
+import * as Sentry from "@sentry/cloudflare";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import worker from "../src/index";
+import { wakeCloudComputersForTopics } from "../src/cloudEventWakes";
+import { sentryOptions } from "../src/sentry";
+import type * as WorkerSentry from "../src/sentry";
+import { postLinearAgentAcknowledgement } from "../src/linearAgentCore";
+import { handleRequest } from "../src/relay";
 import { purgeDeletedAccounts } from "../src/accountPurge";
 import type { RelayEnv } from "../src/shared";
 import { sqliteD1 } from "./sqliteD1";
+
+vi.mock("@sentry/cloudflare", async load => {
+  const real = await load<typeof Sentry>();
+  return { ...real, captureMessage: vi.fn(real.captureMessage) };
+});
+vi.mock("../src/sentry", async load => {
+  const real = await load<typeof WorkerSentry>();
+  return { sentryOptions: (env: Parameters<typeof real.sentryOptions>[0]) => ({ ...real.sentryOptions(env), cacheClient: false }) };
+});
+
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 /*
  * A deleted account leaves this relay (`src/accountPurge.ts`): the cross-Worker
@@ -124,4 +142,98 @@ describe("deleted account purge", () => {
     answer = () => new Response("{}", { status: 503 });
     await expect(purgeDeletedAccounts(env, NOW + 80 * MINUTE)).rejects.toThrow("deleted_accounts_list_failed");
   });
+});
+
+it("isolates production purge and wake failures from dev, recovered waits, and already reported drops", async () => {
+  let attachments = 0;
+  const events: Array<{ message: string; tags: Record<string, string>; fingerprint: string[] }> = [];
+  vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) => {
+    const raw = typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array);
+    const parts = raw.trim().split("\n");
+    for (let i = 1; i < parts.length; i += 2) {
+      const { type } = JSON.parse(parts[i]!);
+      if (type === "attachment") attachments++;
+      if (type === "event") events.push(JSON.parse(parts[i + 1]!));
+    }
+    return Response.json({});
+  });
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => void pending.push(p), props: {}, passThroughOnException() {} } as unknown as ExecutionContext;
+  const data = sqliteD1();
+  const env = {
+    DB: data.DB, SENTRY_ENVIRONMENT: "production", SENTRY_RELEASE: "test", SENTRY_DSN: "https://key@ingest.example/1",
+    CLOUD_EVENT_WAKE_SECRET: "private-secret",
+    ACCOUNT_DIRECTORY: { fetch: async () => new Response(null, { status: 503 }) },
+    ACCOUNT_DIRECTORY_PRODUCTION: { fetch: async () => new Response(null, { status: 404 }) },
+  };
+  const now = new Date().toISOString();
+  data.exec("insert into custom_hooks (hook_id,account_id,token_hash,created_at,updated_at,forward_url,forward_secret) values (?,?,?,?,?,?,?)",
+    "private-hook", "private-user", "hash", now, now, "https://ade-account-directory-production.arulsharma1028.workers.dev/cloud/automations/r/deliveries/private-user", "private-key");
+  data.exec("insert into custom_hook_events (event_id,hook_id,account_id,method,headers_json,body,received_at) values (?,?,?,'POST','{}','private-content',?)",
+    "private-event", "private-hook", "private-user", now);
+  const cron = async () => worker.scheduled!({ scheduledTime: Date.now(), cron: "17,47 * * * *" } as ScheduledEvent, env as never, ctx);
+  await cron();
+  env.ACCOUNT_DIRECTORY_PRODUCTION.fetch = async () => new Response(null, { status: 413 });
+  await cron();
+  expect(data.rows("select event_id from custom_hook_events")).toEqual([]);
+  env.ACCOUNT_DIRECTORY_PRODUCTION.fetch = async () => Response.json({ accounts: [{ userId: "private-user", deletedAt: Date.now() - MINUTE }] });
+  data.injectFault(sql => sql.includes("insert into deleted_account_purges"));
+  await cron();
+  expect(data.rows("select account_id from deleted_account_purges")).toEqual([]);
+  data.injectFault(null);
+  await cron();
+  expect(data.rows("select account_id from deleted_account_purges")).toHaveLength(1);
+  const wrapped = Sentry.withSentry(sentryOptions, {
+    async fetch(_request: Request, _env: typeof env, _ctx: ExecutionContext) {
+      const scope = Sentry.getCurrentScope();
+      scope.setUser({ id: "ambient-user" });
+      scope.addAttachment({ filename: "ambient-file", data: "ambient-content" });
+      const relay = env as unknown as RelayEnv;
+      env.ACCOUNT_DIRECTORY_PRODUCTION.fetch = async () => new Response(null, { status: 404 });
+      for (const suffix of ["one", "two"]) await wakeCloudComputersForTopics(relay, ["github-repo:private-" + suffix]);
+      const github = new Request("https://relay.test/projects/private-repo/github/webhook", { method: "POST" });
+      expect((await handleRequest(github, relay)).status).toBe(503);
+      const ack = { sessionId: "private-session", content: { body: "private-content" } };
+      await postLinearAgentAcknowledgement(relay, "no-install", ack);
+      await postLinearAgentAcknowledgement({ ...relay, LINEAR_AGENT_TOKEN_KEY: "invalid" }, "private-install", ack);
+      vi.useFakeTimers();
+      try {
+        for (const recover of [true, false]) {
+          let calls = 0;
+          env.ACCOUNT_DIRECTORY_PRODUCTION.fetch = async () => {
+            calls++;
+            if (recover && calls === 2) return Response.json({ subscribed: true, woken: 1 });
+            return new Response(null, { status: 503, headers: { "retry-after": "5" } });
+          };
+          const task = wakeCloudComputersForTopics(relay, [{ topic: "github-repo:private-" + recover, facts: { type: "github.pr_merged", number: 1 } }]);
+          await vi.advanceTimersByTimeAsync(30_000);
+          await task;
+          expect(calls).toBe(recover ? 2 : 3);
+        }
+      } finally { vi.useRealTimers(); }
+      return new Response("ok");
+    },
+  });
+  await (await wrapped.fetch!(new Request("https://relay.test/private-repo"), env, ctx)).text();
+  for (const p of pending) await p;
+  expect(attachments).toBe(0);
+  expect(JSON.stringify(events)).not.toContain("ambient-");
+  expect(events.filter(e => e.message === "hook_forward_dropped")).toHaveLength(1);
+  const added = events.filter(e => e.message.startsWith("webhook_relay."));
+  expect(added.map(e => [e.tags.operation, e.tags.stage, e.tags.reason, e.tags.retry]).sort()).toEqual([
+    ["account_purge", "cleanup", "database", "next_tick"],
+    ["account_purge", "list", "access_refused", "next_tick"],
+    ["cloud_event_wake", "deliver", "access_refused", "none"],
+    ["cloud_event_wake", "deliver", "unavailable", "exhausted"],
+    ["github", "configure", "unconfigured", "none"],
+    ["linear_agent", "configure", "invalid_config", "none"],
+  ]);
+  for (const e of added) expect(e.fingerprint).toEqual([e.message]);
+  expect(JSON.stringify(added)).not.toContain("private-");
+
+  vi.mocked(Sentry.captureMessage).mockImplementationOnce(() => { throw new Error("SDK offline"); });
+  env.ACCOUNT_DIRECTORY_PRODUCTION.fetch = async () => new Response(null, { status: 503 });
+  await expect(purgeDeletedAccounts(env as unknown as RelayEnv)).rejects.toThrow("deleted_accounts_list_failed");
+  await cron();
+  expect(Sentry.captureMessage).toHaveBeenCalledWith("account_purge:list:unconfigured:next_tick", "warning");
 });

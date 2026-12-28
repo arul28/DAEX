@@ -42,6 +42,7 @@
  * log line names a chat's text, a lane name or a path.
  */
 
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -66,7 +67,7 @@ import {
   CLOUD_SESSION_MAX_PER_COMPUTER,
   cloudLaneColorOf,
 } from "../../../../account-directory/src/cloud/contract";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { nativeSubagentCopyId } from "../../../../desktop/src/shared/cloudSavedChats";
 import {
   ROUTINE_EVENT_FILTERS_PER_TOPIC,
@@ -83,6 +84,7 @@ import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../..
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import type { LanePullRequest } from "../../../../desktop/src/main/services/prs/prService";
 import { LINEAR_AGENT_SESSIONS_KV_KEY } from "../../../../desktop/src/main/services/cto/linearAgentService";
+import { protectCloudScreen, replayCloudTerminal } from "../../../../desktop/src/main/services/pty/cloudTerminalSnapshot";
 import { redactSecrets } from "../../../../desktop/src/main/services/shared/utils";
 import { redactedWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { cloudLaneOfMainCheckout } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -172,6 +174,8 @@ export type CloudRestSaveDeps = {
   proofFfmpeg?: () => Promise<ProofFfmpeg | null>;
   /** Every lane on the computer for its backup (`cloudLaneBackup.ts`). Left out, no backup is made. */
   backupLanes?: () => Promise<{ complete: boolean; lanes: BackupLane[] }>;
+  /** Archives or brings back the lane as the person did while the computer slept (`applyLaneArchiveAsks`). Never throws. */
+  applyLaneArchive?: () => Promise<unknown>;
   /**
    * After each save's PR wake step: whether the server watches this
    * computer's PRs while it rests. False (no GitHub App sign-in, an older
@@ -189,6 +193,8 @@ export type CloudRestSaveDeps = {
 };
 
 export type CloudRestSave = {
+  /** Live location and provider-confirmed submit IDs only. No terminal content. */
+  saveCli: (runtime: AdeRuntime, projectId: string, sessionId: string, edge: "start" | "end", submitId?: string) => Promise<void>;
   /** One save. Saves run one after another, never two at once. */
   save: (options: CloudRestSaveOptions) => Promise<CloudSaveForRestReport>;
   /**
@@ -1146,6 +1152,226 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     return outcome;
   };
 
+  type RuntimeLanes = Awaited<ReturnType<AdeRuntime["laneService"]["list"]>>;
+  // Live and rest saves use the same redaction, size limits, lineage, deletion
+  // checks and upload marks. A live save only reads the requested session.
+  const sessionWriter = (api: CloudApiClient, machineKey: string, state: RestSaveState) => {
+    const result = { complete: true, uploads: 0 };
+    const projectKeyOf = new Map<AdeRuntime, string | null>();
+    const projectKey = (runtime: AdeRuntime): string | null => {
+      if (!projectKeyOf.has(runtime)) {
+        let key: string | null = null;
+        try {
+          key = normalizeGitRemoteIdentity(readGitOriginUrl(runtime.projectRoot)) || null;
+        } catch {
+          key = null;
+        }
+        projectKeyOf.set(runtime, key);
+      }
+      return projectKeyOf.get(runtime) ?? null;
+    };
+
+    // Each project's lanes, archived ones too, read once per save: the Git step walks the open ones, and a copy's row carries its lane's color.
+    // Null: the list could not be read.
+    const lanesOf = new Map<AdeRuntime, Promise<RuntimeLanes | null>>();
+    const runtimeLanes = (runtime: AdeRuntime): Promise<RuntimeLanes | null> => {
+      let lanes = lanesOf.get(runtime);
+      if (!lanes) {
+        lanes = Promise.resolve().then(() => runtime.laneService.list({ includeArchived: true, includeStatus: false })).catch((error: unknown) => {
+          logger.warn("cloud.rest_save_lanes_read_failed", { error: errorText(error) });
+          return null;
+        });
+        lanesOf.set(runtime, lanes);
+      }
+      return lanes;
+    };
+    // Undefined: unknown (the lane list could not be read), never "no color".
+    const laneColorOf = async (runtime: AdeRuntime, laneId: string | null | undefined): Promise<string | null | undefined> => {
+      if (!laneId) return null;
+      const shown = cloudLaneOfMainCheckout(runtime.laneService, laneId);
+      if (shown) return cloudLaneColorOf(shown.color);
+      const lanes = await runtimeLanes(runtime);
+      return lanes ? cloudLaneColorOf(lanes.find((lane) => lane.id === laneId)?.color) : undefined;
+    };
+
+    const saveSession = async (runtime: AdeRuntime, projectId: string, row: TerminalSessionSummary, deadline: number) => {
+      if (row.authOnly || runtime.ptyService?.isAuthOnlyTerminal?.(row.id)) return;
+      try {
+        const isCli = isTrackedAgentCliToolType(row.toolType);
+        const window = runtime.ptyService.getTranscriptWindow(row.id);
+        // The transcript stream and disk snapshot can both lag behind a
+        // final paint. Fence the mirror before deciding the copy is unchanged.
+        let live: string | null = null;
+        if (isCli && runtime.ptyService.readCloudTerminalSnapshot) {
+          const snapshot = await withinMs(runtime.ptyService.readCloudTerminalSnapshot(row.id, CLOUD_SESSION_MAX_BYTES)
+            .then((screen) => ({ screen })), deadline - Date.now());
+          if (!snapshot) {
+            result.complete = false;
+            return;
+          }
+          live = snapshot.screen;
+        }
+        let snapshotMark = isCli ? "grid2" : "";
+        let snapshotFile: string | null = null;
+        if (live != null) {
+          snapshotMark += "|" + createHash("sha256").update(live).digest("hex").slice(0, 16);
+        } else if (isCli) {
+          const file = runtime.ptyService.terminalSnapshotPath(row.id);
+          try {
+            snapshotMark += "|" + fs.statSync(file).mtimeMs;
+            snapshotFile = file;
+          } catch {
+            // No checkpoint. Replay the bounded raw transcript below.
+          }
+        }
+        // An unknown color keeps the one the copy was last saved with (the end of its mark): a lane list
+        // that could not be read never clears a saved color. With no mark either (a lost state file), the copy
+        // waits for a rest that can read the lanes, since the server replaces the summary it holds.
+        const knownColor = await laneColorOf(runtime, row.laneId);
+        const previousMark = state.sessions[row.id];
+        if (knownColor === undefined && previousMark === undefined) {
+          result.complete = false;
+          return;
+        }
+        const laneColor = knownColor !== undefined ? knownColor : /\|(#[0-9a-f]{6})$/.exec(previousMark ?? "")?.[1] ?? null;
+        // A session in the main checkout is saved under the lane this computer holds.
+        const shownLane = cloudLaneOfMainCheckout(runtime.laneService, row.laneId);
+        // Its pin, snooze, settle, name, and nesting lineage can change with no new text; a row with none keeps the mark it had.
+        const rowSpawnKind = row.spawnKind === "subagent" || row.spawnKind === "peer" ? row.spawnKind : null;
+        const rowChatSessionId = row.chatSessionId?.trim() || null;
+        const rowParentChatId = row.orchestrationParentSessionId?.trim() || null;
+        const workGroup = redactedWorkGroup(row.workGroup, redactSecrets);
+        const statusNote = row.statusNote ? redactSecrets(row.statusNote) : null;
+        const set = JSON.stringify({
+          pinned: row.pinned || undefined,
+          snoozedUntil: row.snoozedUntil || undefined,
+          settledAt: row.settledAt || undefined,
+          title: row.manuallyNamed ? row.title : undefined,
+          laneId: shownLane?.id,
+          laneName: shownLane?.name,
+          spawnKind: rowSpawnKind || undefined,
+          chatSessionId: rowChatSessionId || undefined,
+          parentChatId: rowParentChatId || undefined,
+          workGroup: workGroup || undefined,
+          statusNote: statusNote || undefined,
+          editedAt: deps.sessionEditedAt?.(row.id),
+        });
+        const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
+        // The lane's color is in the mark: a lane recolored (or a copy saved before rows carried it) is sent again.
+        const markEnd = `${row.status}${marks}${laneColor ? `|${laneColor}` : ""}`;
+        const mark = `${window?.endOffset ?? "none"}|${snapshotMark}|${markEnd}`;
+        if (state.sessions[row.id] === mark) return;
+        let storedMark = mark;
+        const format = isCli ? "xterm" : "text";
+        let text = live ?? "";
+        let lineCount: number;
+        if (isCli) {
+          let cols: number | undefined;
+          let rows: number | undefined;
+          if (snapshotFile) {
+            try {
+              const saved = JSON.parse(fs.readFileSync(snapshotFile, "utf8"));
+              cols = saved.cols;
+              rows = saved.rows;
+              const raw = saved.serialized || saved.screenSerialized;
+              if (typeof raw === "string") {
+                text = protectCloudScreen(raw);
+                if (Buffer.byteLength(text) > CLOUD_SESSION_MAX_BYTES) {
+                  text = await replayCloudTerminal(raw, CLOUD_SESSION_MAX_BYTES, cols, rows);
+                }
+              }
+            } catch {
+              // Retry a torn checkpoint even if its mtime stays unchanged.
+              storedMark = "";
+            }
+          }
+          if (live == null && !text) {
+            const tail = await runtime.ptyService.readTranscriptTail({
+              sessionId: row.id, maxBytes: SHELL_TAIL_READ_BYTES, alignToLineBoundary: true, raw: true,
+            });
+            text = await replayCloudTerminal(tail, CLOUD_SESSION_MAX_BYTES, cols, rows);
+          }
+          lineCount = Math.min(CLOUD_SESSION_MAX_LINES, text.split("\n").length);
+        } else {
+          const tail = await runtime.ptyService.readTranscriptTail({ sessionId: row.id, maxBytes: SHELL_TAIL_READ_BYTES, alignToLineBoundary: true });
+          ({ text, lineCount } = lastLines(redactSecrets(tail), CLOUD_SESSION_MAX_LINES, CLOUD_SESSION_MAX_BYTES));
+        }
+        if (!text.trim()) {
+          state.sessions[row.id] = storedMark;
+          return;
+        }
+        const rowInput: CloudSessionRowInput = {
+          kind: isCli ? "cli" : "shell",
+          title: redactSecrets(row.title ?? "").slice(0, 300) || null,
+          laneId: shownLane?.id ?? row.laneId ?? null,
+          laneName: redactSecrets(shownLane?.name ?? row.laneName ?? "").slice(0, 200) || null,
+          toolType: isCli ? row.toolType ?? null : null,
+          projectKey: projectKey(runtime),
+          projectId: projectId,
+          parentChatId: rowParentChatId,
+          spawnKind: rowSpawnKind,
+          chatSessionId: rowChatSessionId,
+          status: row.status ?? null,
+          lastActivityAt: row.lastActivityAt ?? row.startedAt ?? null,
+          laneColor,
+          pinned: row.pinned === true,
+          snoozedUntil: row.snoozedUntil ?? null,
+          settledAt: row.settledAt ?? null,
+          workGroup,
+          startedAt: row.startedAt || null,
+          statusNote,
+        };
+        // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
+        const deleted = () => {
+          const current = runtime.sessionService.get(row.id);
+          return !current || current.authOnly || runtime.ptyService?.isAuthOnlyTerminal?.(row.id);
+        };
+        if (deleted()) return;
+        await api.putSessionCopy(machineKey, row.id, { instanceId, row: rowInput, format, text, lineCount });
+        if (deleted()) {
+          await api.deleteSavedSession(machineKey, row.id);
+          return;
+        }
+        state.sessions[row.id] = storedMark;
+        result.uploads += 1;
+      } catch (error) {
+        result.complete = false;
+        if (error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+          reportBrainServiceProblem("cloud_save", "session_bad_request");
+        }
+        logger.warn("cloud.rest_save_session_failed", { sessionId: row.id, error: errorText(error) });
+      }
+    };
+    return { saveSession, result, runtimeLanes, projectKey };
+  };
+
+  // Keep live work out of the (potentially slow) rest-save queue. Coalesce
+  // synchronous edges, including the provider and human events for one start.
+  const pendingClis = new Map<string, { submitId?: string; done: Promise<void> }>();
+  const saveCli: CloudRestSave["saveCli"] = (runtime, projectId, sessionId, _edge, submitId) => {
+    const key = JSON.stringify([projectId, sessionId]);
+    const pending = pendingClis.get(key);
+    if (pending) {
+      if (submitId) pending.submitId = submitId;
+      return pending.done;
+    }
+    const next = Promise.resolve().then(async () => {
+      const confirmed = pendingClis.get(key)?.submitId;
+      pendingClis.delete(key);
+      const machineKey = deps.machineKey();
+      if (!machineKey || !instanceId) return;
+      const api = await deps.api();
+      const row = runtime.sessionService.get(sessionId);
+      if (!api || !row?.tracked || row.authOnly || runtime.ptyService?.isAuthOnlyTerminal?.(row.id)
+        || row.archivedAt || !isTrackedAgentCliToolType(row.toolType)) return;
+      await api.reportCliActivity(machineKey, sessionId, instanceId, confirmed);
+    }).catch((error: unknown) => {
+      logger.warn("cloud.cli_activity_failed", { sessionId, error: errorText(error) });
+    });
+    pendingClis.set(key, { submitId, done: next });
+    return next;
+  };
+
   const run = async (options: CloudRestSaveOptions, deadline: number): Promise<CloudSaveForRestReport> => {
     const started = Date.now();
     const idle = () => options.stillIdle?.() ?? true;
@@ -1165,11 +1391,22 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     const runtimes = open.map((entry) => entry.runtime);
     const registryIdOf = new Map(open.map((entry) => [entry.runtime, entry.projectId]));
 
+    // What the person did to the lane while the computer slept, when the wake couldn't ask: this save then says how the lane is now.
+    if (!options.backupsOnly && idle()) await deps.applyLaneArchive?.();
+
     // 1. The chats' last parts, before anything else: they are what a person reads first.
     const flushMs = Math.max(2_000, Math.min(45_000, Math.floor((deadline - Date.now()) / 3)));
-    if (!options.backupsOnly) await deps.flushChats(flushMs).catch((error: unknown) => {
-      logger.warn("cloud.rest_save_chats_failed", { error: errorText(error) });
-    });
+    /** Every chat, its subagents and history, and every CLI and shell copy is on the account: an archived lane's computer goes only then. */
+    let copiesSaved = false;
+    if (!options.backupsOnly) {
+      const flushed = await deps.flushChats(flushMs).catch((error: unknown) => {
+        logger.warn("cloud.rest_save_chats_failed", { error: errorText(error) });
+        return null;
+      });
+      // Nothing here read the sessions of a project that isn't open.
+      copiesSaved = flushed != null && flushed.remaining === 0 && !flushed.timedOut && !partial;
+    }
+    let tellSaved: (() => Promise<void>) | null = null;
 
     // 0. Each lane's work not on GitHub, and the report a cleanup reads. A lane the time or a use cuts off counts as not saved.
     if (deps.backupLanes) {
@@ -1180,6 +1417,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         logger,
         lanes: deps.backupLanes,
         mayGoOn: () => idle() && Date.now() < deadline,
+        onSaved: (tell) => {
+          tellSaved = tell;
+        },
       }).catch((error: unknown) => {
         logger.warn("cloud.rest_save_backups_failed", { error: errorText(error) });
         return null;
@@ -1187,178 +1427,51 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     }
     if (options.backupsOnly) return report;
 
-    const projectKeyOf = new Map<AdeRuntime, string | null>();
-    const projectKey = (runtime: AdeRuntime): string | null => {
-      if (!projectKeyOf.has(runtime)) {
-        let key: string | null = null;
-        try {
-          key = normalizeGitRemoteIdentity(readGitOriginUrl(runtime.projectRoot)) || null;
-        } catch {
-          key = null;
-        }
-        projectKeyOf.set(runtime, key);
-      }
-      return projectKeyOf.get(runtime) ?? null;
-    };
-
-    // Each project's open lanes, read once per save: the Git step walks them, and a copy's row carries its lane's color.
-    // Null: the list could not be read.
-    type RuntimeLanes = Awaited<ReturnType<AdeRuntime["laneService"]["list"]>>;
-    const lanesOf = new Map<AdeRuntime, Promise<RuntimeLanes | null>>();
-    const runtimeLanes = (runtime: AdeRuntime): Promise<RuntimeLanes | null> => {
-      let lanes = lanesOf.get(runtime);
-      if (!lanes) {
-        lanes = Promise.resolve().then(() => runtime.laneService.list({ includeArchived: false, includeStatus: false })).catch((error: unknown) => {
-          logger.warn("cloud.rest_save_lanes_read_failed", { error: errorText(error) });
-          return null;
-        });
-        lanesOf.set(runtime, lanes);
-      }
-      return lanes;
-    };
-    // Undefined: unknown (the lane list could not be read), never "no color".
-    const laneColorOf = async (runtime: AdeRuntime, laneId: string | null | undefined): Promise<string | null | undefined> => {
-      if (!laneId) return null;
-      const shown = cloudLaneOfMainCheckout(runtime.laneService, laneId);
-      if (shown) return cloudLaneColorOf(shown.color);
+    const { saveSession, result, runtimeLanes, projectKey } = sessionWriter(api, machineKey, state);
+    const openLanes = async (runtime: AdeRuntime): Promise<RuntimeLanes | null> =>
+      (await runtimeLanes(runtime))?.filter((lane) => !lane.archivedAt) ?? null;
+    // The sessions an archived lane took with it are saved like the ones in use: its computer goes after this save, and
+    // Unarchive brings them back. A session archived on its own before that is not.
+    const archivedLanesOf = new Map<AdeRuntime, RuntimeLanes>();
+    await Promise.all(runtimes.map(async (runtime) => {
       const lanes = await runtimeLanes(runtime);
-      return lanes ? cloudLaneColorOf(lanes.find((lane) => lane.id === laneId)?.color) : undefined;
-    };
+      // Not known which sessions an archived lane has: they are left out, so this save doesn't say that it has everything.
+      if (!lanes) copiesSaved = false;
+      archivedLanesOf.set(runtime, lanes?.filter((lane) => lane.archivedAt) ?? []);
+    }));
+    /** `limit` null: every one of them, for a step that says whether all is saved. */
+    const sessionsToSave = (runtime: AdeRuntime, limit: number | null): TerminalSessionSummary[] => [
+      ...runtime.sessionService.list({ limit, includeArchived: false }),
+      ...(archivedLanesOf.get(runtime) ?? []).flatMap((lane) =>
+        runtime.sessionService.list({ laneId: lane.id, limit, includeArchived: true }).filter((row) => row.archivedAt != null && row.archivedAt >= lane.archivedAt!)),
+    ];
 
     // 2. Shell and CLI copies: the newest across every open project.
     const terminals: Array<{ runtime: AdeRuntime; row: TerminalSessionSummary }> = [];
     for (const runtime of runtimes) {
       let rows: TerminalSessionSummary[] = [];
       try {
-        rows = runtime.sessionService.list({ limit: 200, includeArchived: false });
+        rows = sessionsToSave(runtime, null);
       } catch (error) {
+        copiesSaved = false;
         logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
       }
       for (const row of rows) {
-        if (!row.tracked || !row.transcriptPath || isChatToolType(row.toolType)) continue;
+        if (row.authOnly || runtime.ptyService?.isAuthOnlyTerminal?.(row.id) || !row.tracked || !row.transcriptPath || isChatToolType(row.toolType)) continue;
         terminals.push({ runtime, row });
       }
     }
     const activity = (row: TerminalSessionSummary) => Date.parse(row.lastActivityAt ?? row.startedAt) || 0;
     terminals.sort((a, b) => activity(b.row) - activity(a.row));
+    if (terminals.length > CLOUD_SESSION_MAX_PER_COMPUTER) copiesSaved = false;
     const sessionTasks = terminals.slice(0, CLOUD_SESSION_MAX_PER_COMPUTER).map(({ runtime, row }) => async () => {
-      if (!idle()) return;
-      try {
-        const isCli = isTrackedAgentCliToolType(row.toolType);
-        const window = runtime.ptyService.getTranscriptWindow(row.id);
-        let snapshotMark = "";
-        let snapshotFile: string | null = null;
-        if (isCli) {
-          const file = runtime.ptyService.terminalSnapshotPath(row.id);
-          try {
-            snapshotMark = String(fs.statSync(file).mtimeMs);
-            snapshotFile = file;
-          } catch {
-            snapshotFile = null;
-          }
-        }
-        // An unknown color keeps the one the copy was last saved with (the end of its mark): a lane list
-        // that could not be read never clears a saved color. With no mark either (a lost state file), the copy
-        // waits for a rest that can read the lanes, since the server replaces the summary it holds.
-        const knownColor = await laneColorOf(runtime, row.laneId);
-        const previousMark = state.sessions[row.id];
-        if (knownColor === undefined && previousMark === undefined) return;
-        const laneColor = knownColor !== undefined ? knownColor : /\|(#[0-9a-f]{6})$/.exec(previousMark ?? "")?.[1] ?? null;
-        // A session in the main checkout is saved under the lane this computer holds.
-        const shownLane = cloudLaneOfMainCheckout(runtime.laneService, row.laneId);
-        // Its pin, snooze, settle, name, and nesting lineage can change with no new text; a row with none keeps the mark it had.
-        const rowSpawnKind = row.spawnKind === "subagent" || row.spawnKind === "peer" ? row.spawnKind : null;
-        const rowChatSessionId = row.chatSessionId?.trim() || null;
-        const rowParentChatId = row.orchestrationParentSessionId?.trim() || null;
-        const workGroup = redactedWorkGroup(row.workGroup, redactSecrets);
-        const set = JSON.stringify({
-          pinned: row.pinned || undefined,
-          snoozedUntil: row.snoozedUntil || undefined,
-          settledAt: row.settledAt || undefined,
-          title: row.manuallyNamed ? row.title : undefined,
-          laneId: shownLane?.id,
-          laneName: shownLane?.name,
-          spawnKind: rowSpawnKind || undefined,
-          chatSessionId: rowChatSessionId || undefined,
-          parentChatId: rowParentChatId || undefined,
-          workGroup: workGroup || undefined,
-          editedAt: deps.sessionEditedAt?.(row.id),
-        });
-        const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
-        // The lane's color is in the mark: a lane recolored (or a copy saved before rows carried it) is sent again.
-        const markEnd = `${row.status}${marks}${laneColor ? `|${laneColor}` : ""}`;
-        const mark = `${window?.endOffset ?? "none"}|${snapshotMark}|${markEnd}`;
-        if (state.sessions[row.id] === mark) return;
-        let snapshot: string | null = null;
-        let snapshotReadFailed = false;
-        if (snapshotFile) {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(snapshotFile, "utf8")) as { serialized?: unknown };
-            snapshot = typeof parsed.serialized === "string" && parsed.serialized ? parsed.serialized : null;
-          } catch {
-            snapshot = null;
-            snapshotReadFailed = true;
-          }
-        }
-        // If reading the snapshot failed (e.g., mid-write torn JSON), omit its mtime from the
-        // stored mark so the next rest-save retries reading the snapshot once it settles.
-        const storedMark = snapshotReadFailed
-          ? `${window?.endOffset ?? "none"}||${markEnd}`
-          : mark;
-        let format: "text" | "xterm" = "text";
-        let text: string;
-        let lineCount: number;
-        const redactedScreen = snapshot ? redactSecrets(snapshot) : null;
-        if (redactedScreen && Buffer.byteLength(redactedScreen, "utf8") <= CLOUD_SESSION_MAX_BYTES) {
-          format = "xterm";
-          text = redactedScreen;
-          lineCount = redactedScreen.split("\n").length;
-        } else {
-          const tail = await runtime.ptyService.readTranscriptTail({ sessionId: row.id, maxBytes: SHELL_TAIL_READ_BYTES, alignToLineBoundary: true });
-          ({ text, lineCount } = lastLines(redactSecrets(tail), CLOUD_SESSION_MAX_LINES, CLOUD_SESSION_MAX_BYTES));
-        }
-        if (!text.trim()) {
-          state.sessions[row.id] = storedMark;
-          return;
-        }
-        const rowInput: CloudSessionRowInput = {
-          kind: isCli ? "cli" : "shell",
-          title: redactSecrets(row.title ?? "").slice(0, 300) || null,
-          laneId: shownLane?.id ?? row.laneId ?? null,
-          laneName: redactSecrets(shownLane?.name ?? row.laneName ?? "").slice(0, 200) || null,
-          toolType: isCli ? row.toolType ?? null : null,
-          projectKey: projectKey(runtime),
-          projectId: registryIdOf.get(runtime) ?? runtime.projectId,
-          parentChatId: rowParentChatId,
-          spawnKind: rowSpawnKind,
-          chatSessionId: rowChatSessionId,
-          status: row.status ?? null,
-          lastActivityAt: row.lastActivityAt ?? row.startedAt ?? null,
-          laneColor,
-          pinned: row.pinned === true,
-          snoozedUntil: row.snoozedUntil ?? null,
-          settledAt: row.settledAt ?? null,
-          workGroup,
-        };
-        // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
-        const deleted = () => !runtime.sessionService.get(row.id);
-        if (deleted()) return;
-        await api.putSessionCopy(machineKey, row.id, { instanceId, row: rowInput, format, text, lineCount });
-        if (deleted()) {
-          await api.deleteSavedSession(machineKey, row.id);
-          return;
-        }
-        state.sessions[row.id] = storedMark;
-        report.sessions += 1;
-      } catch (error) {
-        logger.warn("cloud.rest_save_session_failed", { sessionId: row.id, error: errorText(error) });
-      }
+      if (idle()) await saveSession(runtime, registryIdOf.get(runtime) ?? runtime.projectId, row, deadline);
     });
 
     // 3. A Git summary per lane with its pull requests, when it changed.
     const gitTasks: Array<() => Promise<void>> = [];
     for (const runtime of runtimes) {
-      const lanes = await runtimeLanes(runtime) ?? [];
+      const lanes = await openLanes(runtime) ?? [];
       // One read for every lane, from what the computer already stored. When it fails, the summaries go without
       // `prs`: the account keeps the list it has. An empty list would say "none" and remove it.
       let prsOfLane: Map<string, LanePullRequest[]> | null = null;
@@ -1419,7 +1532,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           // A kind that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
           if (!read || (!read.complete && state.mentions?.[key] != null)) return;
-          const lanes = await runtimeLanes(runtime);
+          const lanes = await openLanes(runtime);
           if (!lanes) return;
           // The computer's lane; its main checkout only when it has no other (lane lists leave it out).
           const present = lanes.filter((lane) => lane.worktreePath && fs.existsSync(lane.worktreePath));
@@ -1462,8 +1575,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       if (!chat) continue;
       let rows: TerminalSessionSummary[] = [];
       try {
-        rows = runtime.sessionService.list({ limit: 500, includeArchived: false });
+        rows = sessionsToSave(runtime, null);
       } catch (error) {
+        copiesSaved = false;
         logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
       }
       for (const row of rows) {
@@ -1496,7 +1610,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             // The preparation can't be stopped once it runs, so it starts only with time left, and the
             // save waits for it no longer than its own end: a late one is tried again at the next save.
             const left = deadline - Date.now();
-            if (left < CAPSULE_PREPARE_MIN_MS) return;
+            if (left < CAPSULE_PREPARE_MIN_MS) {
+              copiesSaved = false;
+              return;
+            }
             // History only: the lane's code is in its backup, so unpushed or uncommitted work is fine here.
             const prepared = await withinMs(chat.prepareCloudRestCapsule({
               sourceSessionId: row.id,
@@ -1504,6 +1621,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               targetModelId: modelId,
             }), left);
             if (!prepared) {
+              copiesSaved = false;
               report.skipped += 1;
               logger.warn("cloud.rest_capsule_prepare_late", { sessionId: row.id });
               return;
@@ -1526,6 +1644,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               idle() && Date.now() < deadline ? await redactCapsuleHistory(raw) : undefined
             ));
             if (kept === undefined) {
+              copiesSaved = false;
               report.skipped += 1;
               return;
             }
@@ -1548,7 +1667,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             // The capsule saved before stays readable until this one commits (`forkCapsules.ts`), and a
             // restore reads it only when it is not older than the saved transcript. Every request ends by
             // the save's own end: an upload stopped there never commits, and the next save starts it again.
-            if (!idle() || Date.now() >= deadline) return;
+            if (!idle() || Date.now() >= deadline) {
+              copiesSaved = false;
+              return;
+            }
             const timeLeft = () => deadline - Date.now();
             // The upload part 1 started; an older server answers none and the parts go without it.
             let uploadId: string | null = null;
@@ -1572,7 +1694,11 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             report.capsules += 1;
           } catch (error) {
             // A chat with a turn running, a server that refused: tried again at the next save.
+            copiesSaved = false;
             report.skipped += 1;
+            if (error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+              reportBrainServiceProblem("cloud_save", "capsule_bad_request");
+            }
             logger.warn("cloud.rest_capsule_failed", { sessionId: row.id, error: errorText(error) });
           }
         });
@@ -1590,8 +1716,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         if (!chat) continue;
         let rows: TerminalSessionSummary[] = [];
         try {
-          rows = runtime.sessionService.list({ limit: 200, includeArchived: false });
+          rows = sessionsToSave(runtime, null);
         } catch (error) {
+          copiesSaved = false;
           logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
         }
         for (const row of rows) {
@@ -1601,18 +1728,24 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             try {
               const summary = await chat.getSessionSummary(row.id);
               if (!summary || !SUBAGENT_COPY_PROVIDERS.has(summary.provider)) return;
-              // OpenCode's subagents are read through its server; the idle step never starts one.
-              if (summary.provider === "opencode" && options.reason === "idle") return;
               const scanMark = summary.lastActivityAt ?? "";
               if (state.subagentScans![row.id] === scanMark) return;
               const spawned = readNativeSubagents(path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`));
+              // OpenCode's subagents are read through its server; the idle step never starts one.
+              if (summary.provider === "opencode" && options.reason === "idle") {
+                if (spawned.length) copiesSaved = false;
+                return;
+              }
               let complete = true;
               for (const sub of spawned) {
                 if (!idle() || Date.now() >= deadline) {
                   complete = false;
                   break;
                 }
-                const messages = await chat.getSubagentTranscript({ sessionId: row.id, agentId: sub.agentId, ...(sub.taskId ? { taskId: sub.taskId } : {}) }).catch(() => null);
+                const messages = await chat.getSubagentTranscript({ sessionId: row.id, agentId: sub.agentId, ...(sub.taskId ? { taskId: sub.taskId } : {}) }).catch(() => {
+                  copiesSaved = false;
+                  return null;
+                });
                 if (!messages?.length) continue;
                 const chatId = nativeSubagentCopyId(row.id, sub.agentId);
                 const mark = `${messages.length}|${messages[messages.length - 1]?.uuid ?? ""}`;
@@ -1626,7 +1759,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
                 }
               }
               if (complete) state.subagentScans![row.id] = scanMark;
+              else copiesSaved = false;
             } catch (error) {
+              copiesSaved = false;
               logger.warn("cloud.rest_save_subagents_failed", { sessionId: row.id, error: errorText(error) });
             }
           });
@@ -1646,6 +1781,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       idle,
       findFfmpeg: deps.proofFfmpeg ?? findProofFfmpeg,
       logger,
+      sessions: sessionsToSave,
     });
 
     // Git first (small), then capsules (what a continue needs), then the `@` menus (their file lists can be long),
@@ -1675,11 +1811,19 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         logger.warn("cloud.rest_save_remote_wakes_failed", { error: errorText(error) });
       }
     }
+    report.sessions = result.uploads;
+    if (!result.complete) copiesSaved = false;
     // A terminal gone from the list no longer needs its mark.
     const kept = new Set(terminals.map(({ row }) => row.id));
     for (const id of Object.keys(state.sessions)) if (!kept.has(id)) delete state.sessions[id];
     writeState(state);
     if (notStarted > 0) report.error = "The save ran out of time; the rest is saved next time.";
+    // Last, with everything of the lanes on the account. Not told, an archived lane's computer sleeps as any other, and the next save tells.
+    if (tellSaved && copiesSaved && notStarted === 0 && idle()) {
+      await (tellSaved as () => Promise<void>)().catch((error: unknown) => {
+        logger.warn("cloud.rest_save_all_saved_failed", { error: errorText(error) });
+      });
+    }
     logger.info("cloud.rest_save", {
       reason: options.reason,
       capsules: report.capsules,
@@ -1737,6 +1881,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
   };
 
   return {
+    saveCli,
     registerWakes: ({ textsHookId } = {}) => {
       const next = queue.catch(() => undefined).then(() => runWakes(textsHookId));
       queue = next.catch(() => undefined);

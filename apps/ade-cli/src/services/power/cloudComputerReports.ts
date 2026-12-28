@@ -7,10 +7,13 @@
  * near full CPU with no chat turn running.
  */
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { CloudBrainAccess } from "../../../../desktop/src/main/services/adeCloud/cloudBrainAccess";
-import type { CloudDiskUsageReport, CloudIgnoredFiles, CloudSustainedCpuReport } from "../../../../desktop/src/shared/adeCloud";
+import { CLOUD_LANE_WORK_MAX_PRS, type CloudDiskUsageReport, type CloudIgnoredFiles, type CloudLaneWork, type CloudSustainedCpuReport } from "../../../../desktop/src/shared/adeCloud";
+import { branchNameFromLaneRef } from "../../../../desktop/src/shared/laneBaseResolution";
 import { readUnownedBranches } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { readCloudIgnoredFiles } from "./cloudIgnoredFiles";
 import type { ProjectScopeRegistry } from "../projects/projectScope";
@@ -42,6 +45,24 @@ const MAC_UPDATE_DUE_FILE = "mac-update-due";
 const MAC_UPDATE_NOW_FILE = "mac-update-now";
 const RELEASE_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 
+/** Where a cloud computer's Docker keeps its data (`infra/ade-cloud/template/ade-entrypoint.sh`): made when Docker first starts. */
+const DOCKER_DATA_DIR = ".docker-data";
+const DOCKER_LIST_TIMEOUT_MS = 10_000;
+
+/** Whether Docker here holds containers or volumes, which no saved copy has; null when that can't be read. */
+async function readDockerData(): Promise<boolean | null> {
+  // A Mac's containers sit in a virtual machine this check doesn't open.
+  if (isAdeCloudMac()) return null;
+  if (!fs.existsSync(path.join(os.homedir(), DOCKER_DATA_DIR))) return false;
+  const lists = await Promise.all([["container", "ls", "--all", "--quiet"], ["volume", "ls", "--quiet"]].map((args) =>
+    new Promise<string | null>((resolve) => {
+      // Docker that isn't running answers with an error: its data stays unknown, which the page never calls safe.
+      execFile("docker", args, { timeout: DOCKER_LIST_TIMEOUT_MS }, (error, stdout) => resolve(error ? null : stdout));
+    })));
+  if (lists.some((list) => list?.trim())) return true;
+  return lists.includes(null) ? null : false;
+}
+
 export function createCloudComputerReports(deps: {
   /** This computer's ADE Cloud id (`ADE_CLOUD_INSTANCE_ID`), read once; empty when unknown. */
   instanceId: string;
@@ -59,18 +80,17 @@ export function createCloudComputerReports(deps: {
   const { instanceId, projectRegistry, getCloudBrainAccess } = deps;
   let updateRetryAt = 0;
   // Only projects already open: the idle step never boots one to look.
-  // `failed` counts projects whose lookup threw: what they hold wasn't read.
+  // `unread` counts projects that aren't open or whose lookup threw: what they hold wasn't read.
   const openRuntimes = async () => {
     const scopeRegistry = deps.scopeRegistry();
-    let failed = 0;
-    const runtimes = (await Promise.all(projectRegistry.list().map(async (record) =>
+    const records = projectRegistry.list();
+    const runtimes = (await Promise.all(records.map(async (record) =>
       (await scopeRegistry.getIfBooted(record.projectId)?.catch((error: unknown) => {
-        failed += 1;
         deps.logger?.warn("cloud.project_lookup_failed", { projectId: record.projectId, error: error instanceof Error ? error.message : String(error) });
         return null;
       }))?.runtime ?? null)))
       .filter((runtime): runtime is NonNullable<typeof runtime> => Boolean(runtime));
-    return { runtimes, failed };
+    return { runtimes, unread: records.length - runtimes.length };
   };
   const bootedRuntimes = async () => (await openRuntimes()).runtimes;
   /** A Mac at an idle moment: the drive's newer build, noted at start, is installed now between two brain runs. */
@@ -96,28 +116,30 @@ export function createCloudComputerReports(deps: {
     /**
      * "Work not on GitHub yet": an uncommitted file, one Archive & Reclaim set aside, or a commit no remote has
      * (`readUnsavedWork`), not commits past the lane's base. A pushed branch
-     * is saved, a squash-merged one whose PR head is the branch is saved, and
+     * is saved, so is what a pull request on GitHub holds, and
      * the main checkout's own commits count, as do those on a branch no lane
      * names (`readUnownedBranches`). A lane git can't read counts as
-     * unsaved, so a broken read never reads "all on GitHub". Local refs only,
-     * no fetch (only a branch no lane names asks GitHub for its pull requests): a branch deleted on GitHub unmerged reads as saved until the
+     * unsaved, so a broken read never reads "all on GitHub". Local refs first,
+     * no fetch (commits they lack are looked for in GitHub's own list of
+     * branches and pull requests): a branch deleted on GitHub unmerged reads as saved until the
      * next fetch prunes it. A delete fetches with prune before it reads
      * (`cloudPushWork.ts`), so no work is lost.
      */
-    readWork: async () => {
+    readWork: async (): Promise<CloudLaneWork | null> => {
       const runtimes = await bootedRuntimes();
       if (!runtimes.length) return null;
       let unpushed = false;
-      let prState: "draft" | "open" | "merged" | "closed" | null = null;
+      const prs: NonNullable<CloudLaneWork["prs"]> = [];
       for (const runtime of runtimes) {
         const lanes = await runtime.laneService.list({ includeArchived: true, includeStatus: false });
         for (const lane of lanes) {
-          if (lane.laneType !== "primary") prState ??= runtime.prService?.getForLane(lane.id)?.state ?? null;
+          const pr = lane.laneType === "primary" ? null : runtime.prService?.getForLane(lane.id) ?? null;
+          // `getForLane` falls back to the pull request of a branch the lane had before: that one says nothing of its work now.
+          if (pr && branchNameFromLaneRef(pr.headBranch) === branchNameFromLaneRef(lane.branchRef)) prs.push({ laneId: lane.id, state: pr.state, number: pr.githubPrNumber });
           if (unpushed) continue;
           try {
-            const work = await runtime.laneService.readUnsavedWork(lane.id);
-            if (work.dirty || work.setAside) unpushed = true;
-            else if (work.unpushedCommits > 0) unpushed = !(await runtime.laneService.getAutoArchiveFacts(lane.id)).mergedPrHasHead;
+            const work = await runtime.laneService.readUnsavedWork(lane.id, { forDisplay: true });
+            unpushed = work.dirty || work.setAside || work.unpushedCommits > 0;
           } catch (error) {
             unpushed = true;
             deps.logger?.warn("cloud.lane_work_unreadable", { laneId: lane.id, error: error instanceof Error ? error.message : String(error) });
@@ -131,7 +153,14 @@ export function createCloudComputerReports(deps: {
           deps.logger?.warn("cloud.branch_work_unreadable", { error: error instanceof Error ? error.message : String(error) });
         }
       }
-      return { checkedAt: Date.now(), unpushed, prState };
+      const dockerData = await readDockerData();
+      return {
+        checkedAt: Date.now(),
+        unpushed,
+        prState: prs[0]?.state ?? null,
+        prs: prs.slice(0, CLOUD_LANE_WORK_MAX_PRS),
+        ...(dockerData != null ? { dockerData } : {}),
+      };
     },
     /**
      * Every lane's files git ignores, archived lanes included (their worktrees
@@ -140,13 +169,13 @@ export function createCloudComputerReports(deps: {
      */
     readIgnored: async (): Promise<CloudIgnoredFiles | null> => {
       const lanes = [];
-      const { runtimes, failed } = await openRuntimes();
+      const { runtimes, unread } = await openRuntimes();
       for (const runtime of runtimes) {
         for (const lane of await runtime.laneService.list({ includeArchived: true, includeStatus: false })) {
-          if (lane.worktreePath) lanes.push({ laneName: lane.name, worktreePath: lane.worktreePath });
+          if (lane.worktreePath) lanes.push({ worktreePath: lane.worktreePath });
         }
       }
-      return lanes.length ? await readCloudIgnoredFiles(lanes, { logger: deps.logger, incomplete: failed > 0 }) : null;
+      return lanes.length ? await readCloudIgnoredFiles(lanes, { logger: deps.logger, incomplete: unread > 0 }) : null;
     },
     send: async (report: CloudDiskUsageReport) => {
       const client = await (await getCloudBrainAccess()).client();

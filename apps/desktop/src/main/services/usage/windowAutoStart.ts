@@ -17,23 +17,17 @@ import {
   getMachineProviderInstanceStore,
   providerInstanceEnvPatch,
 } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
-import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { resolveCodexExecutable } from "../ai/codexExecutable";
 import { codexPersonReviewerArgs } from "../ai/codexPersonReviewer";
 import { resolveCliSpawnInvocation, terminateProcessTree } from "../shared/processExecution";
 import {
-  BACKGROUND_UTILITY_CLAUDE_CLI_MODEL,
-  BACKGROUND_UTILITY_CLAUDE_REASONING_EFFORT,
   BACKGROUND_UTILITY_CODEX_CLI_MODEL,
   BACKGROUND_UTILITY_CODEX_REASONING_EFFORT,
-  claudeBackgroundUtilityEnv,
-  claudeBackgroundUtilityFlags,
   codexStandardSpeedFlags,
 } from "../../../shared/backgroundUtilityModel";
 import { usageAccountId } from "./usageAccountId";
 import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
-import { extractClaudeCliUsage, extractCodexExecUsage, type CliTokenUsage } from "../ai/cliUsage";
+import { extractCodexExecUsage, type CliTokenUsage } from "../ai/cliUsage";
 
 const AUTOSTART_DELAY_MS = 5_000;
 const AUTOSTART_TIMEOUT_MS = 60_000;
@@ -69,7 +63,6 @@ export type WindowAutoStartDependencies = {
   listInstances?: (provider: ProviderInstanceProvider) => readonly ProviderInstance[];
   getProviderSettings?: (provider: ProviderInstanceProvider) => ProviderInstanceSettings;
   spawn?: (command: string, args: string[], options?: SpawnOptions) => ChildProcess;
-  resolveClaudeExecutable?: typeof resolveClaudeCodeExecutable;
   resolveCodexExecutable?: typeof resolveCodexExecutable;
   requestQuotaRefresh?: () => Promise<unknown> | unknown;
 };
@@ -130,8 +123,7 @@ function isSameReset(aMs: number, bMs: number): boolean {
 
 /**
  * Whether the armed window has already ended, read from a fresh snapshot of
- * the same account. Providers hand out resets early (Codex does it at random,
- * and both Claude and Codex let a banked reset be spent): the five-hour window
+ * the same account. A provider may reset early or honor a banked reset. The five-hour window
  * then disappears, loses its reset time, or comes back unused with a different
  * end. That last shape counts only for a window seen in use: an idle account
  * whose reported end keeps moving at 0% never had a window to end.
@@ -160,18 +152,10 @@ export function createWindowAutoStartScheduler({
   listInstances = (provider) => getMachineProviderInstanceStore().list(provider),
   getProviderSettings = (provider) => getMachineProviderInstanceStore().getProviderSettings(provider),
   spawn: spawnProcess = (command, args, options) => spawn(command, args, options ?? {}),
-  resolveClaudeExecutable = resolveClaudeCodeExecutable,
   resolveCodexExecutable: resolveCodexExecutableFn = resolveCodexExecutable,
   requestQuotaRefresh,
 }: WindowAutoStartDependencies) {
   const openers: Record<AutoStartProvider, WindowOpener> = {
-    claude: {
-      model: BACKGROUND_UTILITY_CLAUDE_CLI_MODEL,
-      resolveExecutable: (env) => resolveClaudeExecutable({ env }),
-      // JSON so the result's `usage` can be logged on `usage.window_autostart`.
-      args: (model) => ["-p", "Reply with OK.", "--model", model, "--effort", BACKGROUND_UTILITY_CLAUDE_REASONING_EFFORT,
-        "--output-format", "json", ...claudeBackgroundUtilityFlags(), "--no-session-persistence"],
-    },
     codex: {
       model: BACKGROUND_UTILITY_CODEX_CLI_MODEL,
       resolveExecutable: (env) => resolveCodexExecutableFn({ env }),
@@ -258,7 +242,7 @@ export function createWindowAutoStartScheduler({
     state: AutoStartTimer,
     opener: WindowOpener,
   ): Promise<{ ok: boolean; usage: WindowAutoStartUsage | null }> => {
-    const accountEnv = {
+    const env = {
       ...process.env,
       ...providerInstanceEnvPatch({
         id: state.instanceId,
@@ -266,8 +250,6 @@ export function createWindowAutoStartScheduler({
         configHome: state.configHome,
       }),
     };
-    // A Claude pass account gets its token at the spawn.
-    const env = state.provider === "claude" ? withClaudePassEnv({ ...accountEnv, ...claudeBackgroundUtilityEnv() }) : accountEnv;
     try {
       const resolved = opener.resolveExecutable(env);
       const cwd = os.tmpdir();
@@ -283,7 +265,7 @@ export function createWindowAutoStartScheduler({
       };
       const child = spawnProcess(invocation.command, invocation.args, options);
       const { ok, stdout } = await waitForChild(child);
-      const usage = state.provider === "codex" ? extractCodexExecUsage(stdout) : extractClaudeCliUsage(stdout);
+      const usage = extractCodexExecUsage(stdout);
       return { ok, usage };
     } catch {
       return { ok: false, usage: null };

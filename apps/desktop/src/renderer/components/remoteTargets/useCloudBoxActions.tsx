@@ -20,7 +20,7 @@ import {
   accountMachineRemoveConfirmTitle,
   accountMachineRemovedToast,
 } from "../../../shared/accountDirectory";
-import { captureError } from "../../../shared/sentry/capture";
+import { captureError, wasReportedToSentry } from "../../../shared/sentry/capture";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import { scoutsLivingOnDeviceWarning } from "../../state/botsStore";
 import type { AttentionItem } from "../../../shared/types/attention";
@@ -99,7 +99,8 @@ export function cloudPendingLabel(pending: CloudBoxPending): string {
   return PENDING_LABELS[pending];
 }
 
-function chatsLine(count: number, name: string): string {
+function chatsLine(count: number | null, name: string): string {
+  if (count == null) return `${BRAND.NAME} can't see from here if a chat is running on ${name}.`;
   return `${count === 1 ? "A chat is" : `${count} chats are`} running on ${name}.`;
 }
 
@@ -110,10 +111,10 @@ export type CloudSleepRunning = "chats" | "session";
  * Asks before a sleep when chats are running on the computer: sleep freezes
  * everything, so a turn in progress may fail. True with nothing running.
  * Every Sleep asks this way (the machine list, a cloud lane's chat or CLI
- * session header).
+ * session header). `running` is null when the window can't tell: it asks then too.
  */
-export async function confirmCloudSleep(name: string, running: number, what: CloudSleepRunning = "chats", mac = false): Promise<boolean> {
-  if (running <= 0) return true;
+export async function confirmCloudSleep(name: string, running: number | null, what: CloudSleepRunning = "chats", mac = false): Promise<boolean> {
+  if (running != null && running <= 0) return true;
   // A Mac's sleep is its stop: its drive is saved, and the next message starts a new Mac with it.
   if (mac) {
     return await confirmDialog({
@@ -280,7 +281,9 @@ export function useCloudBoxActions(args: {
         }
         showToast({ tone: "success", title: accountMachineRemovedToast(input.name), replayMask: { title: true } });
       } catch (error) {
-        captureError(error, { fingerprint: ["cloud", "remove_from_ade"], handled: true });
+        if (!wasReportedToSentry(error)) {
+          captureError(error, { fingerprint: ["cloud", "remove_from_ade"], handled: true });
+        }
         input.onError(machineErrorText(error));
       } finally {
         onAccountChanged?.();

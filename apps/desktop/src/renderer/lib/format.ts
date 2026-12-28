@@ -235,7 +235,10 @@ export function ipcErrorMessage(err: unknown): string {
   const text = err instanceof Error ? stripElectronErrorWrapper(err.message) : "";
   // The bridge's own timeout ("IPC handler for '…' timed out after 30000ms (callId=…)")
   // is for logs; a person reads what it means.
-  return IPC_TIMEOUT_TEXT.test(text) ? `${BRAND.NAME} didn't hear back in time. Try again in a moment.` : text;
+  if (IPC_TIMEOUT_TEXT.test(text)) return `${BRAND.NAME} didn't hear back in time. Try again in a moment.`;
+  // The web app's own connection timeout names a socket address; a person reads which side is quiet.
+  if (COMPUTER_SILENT_TEXT.test(text)) return `${BRAND.NAME} didn't hear back in time from that computer. It may be asleep or offline. Try again in a moment.`;
+  return text;
 }
 
 /**
@@ -257,6 +260,8 @@ export function personErrorText(err: unknown): string {
 const OLDER_COMPUTER_TEXT = `That computer runs an older ${BRAND.NAME} — update it to do this.`;
 
 const IPC_TIMEOUT_TEXT = /^IPC handler for '[^']+' timed out after \d+ms/;
+/** `webclient/sync/connection.ts`: the computer never answered the connection or its sign-in. */
+const COMPUTER_SILENT_TEXT = /^Timed out (?:authenticating with|opening) (?:wss?:|the account machine)/;
 
 /** A dropped or slow link to another machine's text: the person retries, ADE has nothing to fix. */
 const CONNECTION_TROUBLE_TEXT = /didn't hear back in time|connection was interrupted|connection closed|connection failed recently|timed out|can't reach|manually disconnected|websocket is not open|fell behind/i;

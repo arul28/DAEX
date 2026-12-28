@@ -2,15 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AgentCliLoginPty } from "../ai/agentCliLoginRunner";
 import { applyCloudSignIns } from "./cloudSignInBoot";
-import { createCloudClaudeSignIn } from "./cloudClaudeSignIn";
-
-/**
- * Sign-ins for cloud machines: the Codex file an older box writes from its
- * instance env at boot, and Claude's token read from Claude Code's output.
- * Only the file system and the PTY are stand-ins.
- */
+import { buildCloudSignInActions } from "./cloudSignInActions";
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -50,60 +43,33 @@ describe("applyCloudSignIns", () => {
   });
 });
 
-describe("createCloudClaudeSignIn", () => {
-  function fakeClaudeCode() {
-    let emit: (data: string) => void = () => undefined;
-    let exit: (event: { exitCode: number }) => void = () => undefined;
-    const stopped: AgentCliLoginPty[] = [];
-    const pty: AgentCliLoginPty = {
-      pid: 1,
-      onData: (listener) => { emit = listener; },
-      onExit: (listener) => { exit = listener; },
-      write: () => undefined,
-      kill: () => undefined,
-    };
-    const signIn = createCloudClaudeSignIn({
-      resolveCli: () => ({ kind: "ready", cli: { command: "/tools/claude", leadingArgs: [], env: {} } }),
-      baseEnv: () => ({ CLAUDE_CODE_OAUTH_TOKEN: "an-old-token" }),
-      spawnPty: () => pty,
-      stopPty: (target) => { stopped.push(target); },
-    });
-    return { pty, signIn, stopped, emit: (data: string) => emit(data), exit: (exitCode: number) => exit({ exitCode }) };
-  }
-  // A save's answer settles on the next turn of the event loop.
-  const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
-
-  it("saves the token only once it is whole, though the output cuts it in two, then stops Claude Code", async () => {
-    const { pty, signIn, stopped, emit } = fakeClaudeCode();
-    const saved: string[] = [];
-    signIn.start(async (token) => {
-      saved.push(token);
-      return true;
-    });
-
-    emit(`Your token:\r\n${CLAUDE_TOKEN.slice(0, 40)}`);
-    expect(saved).toEqual([]);
-    expect(signIn.state()?.state).toBe("running");
-
-    emit(`${CLAUDE_TOKEN.slice(40)}\r\nStore it safely.\r\n`);
-    await settled();
-    expect(saved).toEqual([CLAUDE_TOKEN]);
-    expect(signIn.state()?.state).toBe("succeeded");
-    expect(stopped).toEqual([pty]);
+it("refuses pass capture and removes legacy records without reading their values", async () => {
+  let legacy: string | null = CLAUDE_TOKEN;
+  const reads: string[] = [];
+  const passes = new Set(["claude-pass/0123456789ab", "claude-pass/corrupt"]);
+  const actions = buildCloudSignInActions({
+    vaults: () => (key) => ({
+      get: async () => {
+        reads.push(key);
+        return { ok: true, value: key === "cloud-claude-token" ? legacy : null };
+      },
+      set: async () => { throw new Error("unexpected write"); },
+      remove: async () => { if (key === "cloud-claude-token") legacy = null; return true; },
+    }),
+    passVault: () => ({
+      list: () => [...passes].map((key) => ({ key, deleted: false })),
+      remove: (key) => passes.delete(key),
+    }),
   });
-
-  it("never stops a Claude Code that already exited while its token was saving", async () => {
-    // On Windows a stop kills the process tree by PID, and a PID that exited
-    // can already belong to another process.
-    const { signIn, stopped, emit, exit } = fakeClaudeCode();
-    let answer: (ok: boolean) => void = () => undefined;
-    signIn.start(() => new Promise<boolean>((resolve) => { answer = resolve; }));
-    emit(`${CLAUDE_TOKEN}\r\n`);
-    expect(signIn.state()?.state).toBe("saving");
-    exit(0);
-    answer(false);
-    await settled();
-    expect(signIn.state()?.state).toBe("failed");
-    expect(stopped).toEqual([]);
-  });
+  await expect(actions.cloud_sign_in_start({ id: "claude" })).rejects.toThrow(/retired/);
+  await expect(actions.cloud_sign_in_code({ code: "unused" })).rejects.toThrow(/retired/);
+  await expect(actions.cloud_sign_in_keep()).rejects.toThrow(/retired/);
+  await expect(actions.cloud_sign_in_save_key({ id: "claude", key: CLAUDE_TOKEN })).rejects.toThrow(/Claude/);
+  const status = await actions.cloud_sign_in_status();
+  expect(status.saved.some((entry) => entry.id === "claude")).toBe(false);
+  expect(JSON.stringify(status)).not.toContain(CLAUDE_TOKEN);
+  await actions.cloud_sign_in_remove({ id: "claude" });
+  expect(passes.size).toBe(0);
+  expect(legacy).toBeNull();
+  expect(reads).not.toContain("cloud-claude-token");
 });

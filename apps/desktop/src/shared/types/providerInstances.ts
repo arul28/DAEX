@@ -163,8 +163,7 @@ export function providerAccountName(
 }
 
 /**
- * What a pickable account is called: its stored label (the pass title for an
- * email-less Claude pass) first, then the canonical email/no-email name.
+ * What a pickable account is called: its stored label first, then the canonical email/no-email name.
  */
 export function providerAccountDisplayName(
   instance: Pick<ProviderInstance, "label" | "account">,
@@ -218,16 +217,10 @@ export type ProviderInstanceSettings = {
 };
 
 /**
- * The quota window ADE auto-starts for each provider, and the only providers
- * that offer the toggle. A window qualifies only when the provider starts it on
- * the first request after the last one ends (Claude's and Codex's five-hour
- * windows). Rolling windows (OpenCode, Kimi), calendar or billing periods
- * (Copilot, Cursor, Grok) and windows nobody has confirmed the start of (Muse)
- * are left out: a request there opens nothing. The opener that sends the
- * request lives with the scheduler in `windowAutoStart.ts`.
+ * Codex is the only provider that offers Auto-start. A saved switch from
+ * older builds can never enable another provider in windowAutoStart.ts.
  */
 export const AUTOSTART_WINDOW_TYPE = {
-  claude: "five_hour",
   codex: "five_hour",
 } as const satisfies Partial<Record<ProviderInstanceProvider, UsageWindowType>>;
 

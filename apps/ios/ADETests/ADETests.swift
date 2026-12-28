@@ -5275,11 +5275,10 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(service.supportsRemoteAction("cto.clearLinearToken"))
   }
 
-  /// Current brains mark the Linear credential writes host-local
-  /// (`viewerAllowed: false`), so the mobile Linear screen must hide the API-key
-  /// and disconnect affordances even though the actions are advertised. An
-  /// older brain that still advertises them as viewer-allowed must keep them
-  /// available, so connecting to an old host does not regress.
+  /// Three ways that a computer lists a change to a connection. With only
+  /// `viewerAllowed: false`, no phone may make it, so the Linear page must not
+  /// offer it. With `controllerAllowed`, the owner's own phone may. An old
+  /// computer lists it as allowed for a viewer, and keeps it.
   @MainActor
   func testLinearCredentialWritesAreViewerGatedButLegacyHostsStayAllowed() throws {
     let remoteCommandDescriptorsKey = "ade.sync.remoteCommandDescriptors"
@@ -5303,11 +5302,13 @@ final class ADETests: XCTestCase {
             ["action": "cto.clearLinearToken", "policy": ["viewerAllowed": false]],
             ["action": "sync.getWebPairingInfo", "policy": ["viewerAllowed": false]],
             ["action": "cto.startLinearMobileOAuth", "policy": ["viewerAllowed": true]],
+            ["action": "jira.connect", "policy": ["viewerAllowed": false, "controllerAllowed": true]],
           ],
         ],
       ],
     ])
 
+    XCTAssertTrue(deniedService.supportsViewerRemoteAction("jira.connect"))
     XCTAssertTrue(deniedService.supportsRemoteAction("cto.setLinearToken"))
     XCTAssertFalse(deniedService.supportsViewerRemoteAction("cto.setLinearToken"))
     XCTAssertFalse(deniedService.supportsViewerRemoteAction("cto.clearLinearToken"))
@@ -9517,7 +9518,7 @@ final class ADETests: XCTestCase {
 
     let service = SyncService(database: database)
     service.setActiveProjectForTesting(projectId: "project-1", rootPath: "/tmp/project-one")
-    try await service.archiveLane("lane-child")
+    try await service.archiveLane("lane-child", at: service.place(ofLane: "lane-child"))
     XCTAssertEqual(service.pendingOperationCount, 1)
 
     do {

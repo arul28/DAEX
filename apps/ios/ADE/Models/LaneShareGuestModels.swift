@@ -823,6 +823,12 @@ enum LaneShareGuestTerminalEvent: Equatable, Sendable {
 
 /// Pending approval / question card in a shared chat (`chat.listPendingInputs`).
 struct LaneShareGuestPendingInput: Decodable, Equatable, Identifiable, Sendable {
+  struct ApprovalChoice: Decodable, Equatable, Sendable {
+    let label: String
+    let value: String
+    let decision: String
+  }
+
   struct Option: Decodable, Equatable, Identifiable, Sendable {
     var label: String
     var value: String
@@ -848,7 +854,7 @@ struct LaneShareGuestPendingInput: Decodable, Equatable, Identifiable, Sendable 
     var prompt: String
     var options: [Option]
     var multiSelect: Bool
-    var allowsFreeform: Bool
+    var allowsFreeform: Bool?
     init(id: String, header: String? = nil, prompt: String, options: [Option] = [], multiSelect: Bool = false, allowsFreeform: Bool = true) {
       self.id = id; self.header = header; self.prompt = prompt; self.options = options; self.multiSelect = multiSelect; self.allowsFreeform = allowsFreeform
     }
@@ -857,9 +863,9 @@ struct LaneShareGuestPendingInput: Decodable, Equatable, Identifiable, Sendable 
       func str(_ k: String) -> String? { (try? c.decodeIfPresent(String.self, forKey: LaneShareKey(k))).flatMap { $0 } }
       guard let id = str("id"), !id.isEmpty else { throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Question needs id.")) }
       self.id = id; header = str("header"); prompt = str("question") ?? str("prompt") ?? ""
-      options = ((try? c.decodeIfPresent([LossyLaneShareItem<Option>].self, forKey: LaneShareKey("options"))).flatMap { $0 } ?? []).compactMap(\.value)
+      options = try c.decodeIfPresent([Option].self, forKey: LaneShareKey("options")) ?? []
       multiSelect = (try? c.decodeIfPresent(Bool.self, forKey: LaneShareKey("multiSelect"))) == true
-      allowsFreeform = (try? c.decodeIfPresent(Bool.self, forKey: LaneShareKey("allowsFreeform"))) ?? true
+      allowsFreeform = try c.decodeIfPresent(Bool.self, forKey: LaneShareKey("allowsFreeform"))
     }
   }
 
@@ -870,6 +876,18 @@ struct LaneShareGuestPendingInput: Decodable, Equatable, Identifiable, Sendable 
   var toolName: String?
   var ownerOnly: Bool
   var questions: [Question]
+  var allowsFreeform = true
+  var allowsGenericApprove = true
+  var needsOwnerToApprove = false
+  var oneTimeChoices: [ApprovalChoice] = []
+  var choiceQuestionId = "decision"
+
+  var isQuestion: Bool { kind == "question" || kind == "structured_question" }
+  var isApproval: Bool { kind == "approval" || kind == "permissions" || kind == "plan_approval" }
+
+  func acceptsText(for question: Question) -> Bool {
+    question.options.isEmpty || (question.allowsFreeform ?? allowsFreeform)
+  }
 
   init(id: String, kind: String, title: String? = nil, message: String? = nil, toolName: String? = nil, ownerOnly: Bool = false, questions: [Question] = []) {
     self.id = id; self.kind = kind; self.title = title; self.message = message; self.toolName = toolName; self.ownerOnly = ownerOnly; self.questions = questions
@@ -881,10 +899,34 @@ struct LaneShareGuestPendingInput: Decodable, Equatable, Identifiable, Sendable 
     guard let id = str("id") ?? str("itemId") ?? str("requestId"), !id.isEmpty else {
       throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Pending input needs id."))
     }
-    self.id = id; kind = str("kind") ?? "approval"; title = str("title")
+    self.id = id; kind = str("kind") ?? ""; title = str("title")
     message = str("message") ?? str("prompt") ?? str("description"); toolName = str("toolName")
-    ownerOnly = (try? c.decodeIfPresent(Bool.self, forKey: LaneShareKey("ownerOnly"))) == true
-    questions = ((try? c.decodeIfPresent([LossyLaneShareItem<Question>].self, forKey: LaneShareKey("questions"))).flatMap { $0 } ?? []).compactMap(\.value)
+    let metadata = try? c.nestedContainer(keyedBy: LaneShareKey.self, forKey: LaneShareKey("providerMetadata"))
+    let restricted = try metadata?.decodeIfPresent(Bool.self, forKey: LaneShareKey("laneShareOwnerOnly"))
+    ownerOnly = try c.decodeIfPresent(Bool.self, forKey: LaneShareKey("ownerOnly")) == true || restricted == true
+    // Older hosts, plans and links keep their existing controls. Only the
+    // owner can save a grant, but guests can pick named one-time actions.
+    if kind == "approval" || kind == "permissions",
+       let card = try? metadata?.nestedContainer(keyedBy: LaneShareKey.self, forKey: LaneShareKey("agentCard")),
+       let body = try? card.nestedContainer(keyedBy: LaneShareKey.self, forKey: LaneShareKey("body")),
+       (try? body.decode(String.self, forKey: LaneShareKey("kind"))) == "approve" {
+      allowsGenericApprove = (try? body.decode(Bool.self, forKey: LaneShareKey("allow"))) != false
+      let choices = (try? body.decode([ApprovalChoice].self, forKey: LaneShareKey("choices"))) ?? []
+      oneTimeChoices = choices.filter { $0.decision == "accept" && !$0.label.isEmpty && !$0.value.isEmpty }
+      needsOwnerToApprove = !allowsGenericApprove && oneTimeChoices.isEmpty
+        && choices.contains { $0.decision == "accept_for_session" }
+      if let key = try? body.decode(String.self, forKey: LaneShareKey("choiceQuestionId")), !key.isEmpty {
+        choiceQuestionId = key
+      }
+    }
+    allowsFreeform = try c.decodeIfPresent(Bool.self, forKey: LaneShareKey("allowsFreeform")) ?? true
+    // A partially decoded form must never turn into a shorter form or a plain reply.
+    do {
+      questions = try c.decodeIfPresent([Question].self, forKey: LaneShareKey("questions")) ?? []
+    } catch {
+      questions = []
+      if isQuestion { ownerOnly = true }
+    }
   }
 }
 

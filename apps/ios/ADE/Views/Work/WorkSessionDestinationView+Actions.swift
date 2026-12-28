@@ -688,18 +688,6 @@ extension WorkSessionDestinationContent {
     syncService.isCloudFleetKey(sessionCloudMachineKey)
   }
 
-  /// Where the chat reads the account's sign-ins: the chat machine's live
-  /// connection, then the machine the phone drives. Account-wide, so either
-  /// answers the same; a read only uses a connection that is already up, so
-  /// it never wakes a cloud computer.
-  var adeCloudSignInReadHosts: [ProviderAccountsHost] {
-    guard providerSignInIsAdeCloud else { return [] }
-    var hosts: [ProviderAccountsHost] = []
-    if let remote = syncService.remoteChatConnection(for: sessionId) { hosts.append(remote) }
-    hosts.append(syncService)
-    return hosts
-  }
-
   /// The chat's machine, by name, for the sign-in card.
   var providerSignInMachineName: String {
     if let remote = syncService.remoteChatConnection(for: sessionId) { return remote.hostName ?? "its computer" }
@@ -1858,63 +1846,10 @@ extension WorkSessionDestinationContent {
   /// Unwraps `remote:<deviceId>:<chatId>` for cross-machine children and routes
   /// to the parent's own machine/lane instead of the child's lane.
   func openParentSession() {
-    // A chat the CTO or a scout started reports to that page, not to another
-    // chat in Work: the same page desktop's link opens. The project CTO has no
-    // `parentBotId` (only scouts do), so its own id comes from the project.
-    if let row = session ?? initialSession, row.isCtoChild {
-      // A chat view can stay open from another project without switching the
-      // active one. Its project CTO is not this project's CTO, so the link
-      // opens the Hub's Scout list instead of naming the wrong CTO.
-      let activeProjectId = syncService.activeProjectId
-      let inActiveProject = syncService.relatedChatLocation(row.id, of: row.id)
-        .map { syncService.isActiveProject(id: $0.projectId, rootPath: $0.rootPath) } ?? true
-      let sameProject = activeProjectId != nil && inActiveProject
-      // A project page needs an open project: with none, the link goes to the
-      // Hub's Scouts list (as `daex://bot/<id>` does) instead of a page the
-      // root cannot open.
-      let scoutInProject = row.parentBotId != nil || sameProject
-      let target: BotsStore.OpenTarget = activeProjectId != nil && scoutInProject ? .projectTab : .hub
-      let botId = row.parentBotId ?? (sameProject ? syncService.activeProjectCtoBotId : nil)
-      BotsStore.shared.requestOpen(botId: botId, target: target)
-      return
-    }
-    guard let rawParentId = composerChatSummary?.orchestrationParentSessionId?
-      .trimmingCharacters(in: .whitespacesAndNewlines),
-      !rawParentId.isEmpty,
-      let parentId = workParentChatRowId(rawParentId)
-    else { return }
-    let foreignParent = workParseForeignCallerSessionId(rawParentId)
-    let laneId: String?
-    // A plain parent id is a chat of this chat's own copy of the project;
-    // `remote:<device>:<chat>` names the parent's machine.
-    let parentLocation = foreignParent.map {
-      syncService.fleetChatLocation(
-        sessionId: parentId,
-        preferredMachineKey: HiddenMachineStore.fleetKey(deviceId: $0.peerDeviceId)
-      )
-    } ?? syncService.relatedChatLocation(parentId, of: sessionId)
-    if let location = parentLocation {
-      laneId = syncService.navigationLaneId(of: location)
-    } else if let remote = syncService.remoteMachineChat(sessionId: parentId),
-              let rosterChat = syncService.remoteMachineRosterChat(sessionId: parentId) {
-      laneId = syncService.laneId(
-        workRemoteLaneId(machineKey: remote.machineKey, laneId: rosterChat.laneId), ofChat: parentId
-      )
-    } else if foreignParent != nil {
-      // Parent lives on another machine not currently in the fleet roster: let
-      // external owner resolution locate its machine rather than opening on the
-      // child's lane.
-      syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
-        sessionId: parentId,
-        origin: .external
-      )
-      return
-    } else {
-      laneId = (session ?? initialSession)?.laneId
-    }
-    syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
-      sessionId: parentId,
-      laneId: laneId
+    syncService.openParentChat(
+      of: session ?? initialSession,
+      sessionId: sessionId,
+      reportingTo: composerChatSummary?.orchestrationParentSessionId
     )
   }
 
@@ -1962,11 +1897,13 @@ extension WorkSessionDestinationContent {
           title: trimmedTitle,
           manuallyNamed: true
         )
-        _ = try? await syncService.updateChatSession(
-          sessionId: sessionId,
-          title: trimmedTitle,
-          manuallyNamed: true
-        )
+        if !isTerminalSession {
+          _ = try? await syncService.updateChatSession(
+            sessionId: sessionId,
+            title: trimmedTitle,
+            manuallyNamed: true
+          )
+        }
       }
       if var currentSession = session {
         currentSession.title = trimmedTitle
@@ -2005,19 +1942,23 @@ extension WorkSessionDestinationContent {
     return row
   }
 
+  private var leadTarget: WorkSessionTarget? {
+    leadRow.map { WorkSessionTarget(session: $0, place: syncService.place(ofSession: sessionId)) }
+  }
+
   /// The header's Lead avatar opens its editor, where the computer takes changes.
   /// Nil at rest too: only the chat's own computer changes its Lead role, as in the list's menu.
   var customizeLeadAction: (() -> Void)? {
     guard chatLead != nil, syncService.cloudSessionRest(sessionId) == nil else { return nil }
     let toolType = (session ?? initialSession)?.toolType
     guard syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
-    return { customizeLeadTarget = leadRow }
+    return { customizeLeadTarget = leadTarget }
   }
 
   var makeScoutAction: (() -> Void)? {
     if personalChat { return { makeScoutPresented = true } }
     guard chatLead != nil, syncService.canSaveLeadAsScout(sessionId: sessionId) else { return nil }
-    return { scoutLeadTarget = leadRow }
+    return { scoutLeadTarget = leadTarget }
   }
 
   var leadPresentations: WorkLeadPresentations {
@@ -2027,7 +1968,7 @@ extension WorkSessionDestinationContent {
       deleting: $leadDeletePlan,
       errorMessage: $leadErrorMessage,
       onChanged: { _ in await refreshChatStateAfterAction(forceRemote: false) },
-      onDelete: { plan, keepsThreads in await deleteCurrentLead(plan, keepsThreads: keepsThreads) },
+      onDeleted: { _ in leaveDeletedChat() },
       // The Lead's chat is gone: leave it.
       onMadeScout: leaveDeletedChat
     )
@@ -2066,17 +2007,6 @@ extension WorkSessionDestinationContent {
     return lane?.displayName ?? laneShareDisplayLaneName(thread.laneName)
   }
 
-  @MainActor
-  private func deleteCurrentLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async {
-    do {
-      try await syncService.deleteLead(plan, keepsThreads: keepsThreads)
-      leaveDeletedChat()
-    } catch {
-      ADEHaptics.error()
-      leadErrorMessage = error.localizedDescription
-    }
-  }
-
   /// A column chat has nothing to dismiss: hand the empty column back to the
   /// wide layout, which is what Back does.
   @MainActor
@@ -2088,14 +2018,12 @@ extension WorkSessionDestinationContent {
     }
   }
 
+  /// `place` is where the chat was as the menu or the question opened.
   @MainActor
-  func deleteCurrentChatSession(confirmed: Bool = false) async {
+  func deleteCurrentChatSession(at place: SyncPlace, confirmed: Bool = false) async {
     let isDeletedCopy = syncService.cloudSessionRest(sessionId) == .deleted
-    // A Lead's delete is also about its threads: evaluate the Lead delete plan
-    // BEFORE the saved-copy shortcut so deleting a Lead from Hub, notifications,
-    // or deep links always surfaces the thread-cascade & permanent-loss warning
-    // (and any borrowed computers) across local, hub-roster, fleet, and resting
-    // Cloud threads.
+    // A Lead's delete is also about its lanes and chats: its sheet asks which
+    // of them go, also for a Lead opened from the Hub or a notification.
     if !confirmed, let lead = leadRow, lead.isLead {
       let listed = (try? await syncService.fetchSessions()) ?? []
       let candidates = syncService.leadDeleteCandidateSessions(
@@ -2105,6 +2033,7 @@ extension WorkSessionDestinationContent {
       let summaries = syncService.chatSummaryCache.merging(effectiveChatChildRoster.summaries) { _, roster in roster }
       if let plan = syncService.leadDeletePlan(
         for: lead,
+        at: place,
         sessions: candidates,
         chatSummaries: summaries,
         listedCount: lead.settledSubagentCount ?? 0
@@ -2116,11 +2045,16 @@ extension WorkSessionDestinationContent {
     // Ask first when its computer was deleted (no Recently deleted) or when deleting
     // this chat also deletes a borrowed DAEX Cloud computer.
     if !confirmed, isDeletedCopy || !syncService.cloudBorrowedInstances(deletingChats: [sessionId]).isEmpty {
+      savedCopyDeletePlace = place
       savedCopyDeleteConfirmPresented = true
       return
     }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed && isDeletedCopy)
+      if isTerminalSession {
+        try await syncService.deleteWorkSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      } else {
+        try await syncService.deleteChatSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      }
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }
@@ -2207,7 +2141,7 @@ extension WorkSessionDestinationContent {
         currentSession.pinned = nextPinned
         session = currentSession
       }
-      await refreshSessionRowFromLocalStore()
+      if !isRemoteOnlyChat { await refreshSessionRowFromLocalStore() }
       errorMessage = nil
     } catch {
       ADEHaptics.error()
@@ -2658,6 +2592,12 @@ extension WorkSessionDestinationContent {
   func restartAgentSession(stopFirst: Bool) async {
     do {
       _ = try await syncService.restartChatSession(sessionId: sessionId, stopFirst: stopFirst)
+      if isTerminalSession {
+        terminalHeader.relaunchRevision += 1
+        errorMessage = nil
+        ADEHaptics.success()
+        return
+      }
       ADEHaptics.success()
       errorMessage = nil
       await refreshChatStateAfterAction(forceRemote: true)
@@ -2977,8 +2917,8 @@ func workTurnRecoveryFeedback(status: String) -> String {
   switch status {
   case "waiting": return "Waiting for runtime output…"
   case "nudged": return "Status nudge sent."
-  case "retrying": return "Retry started in this thread."
-  case "resumed": return "Runtime restarted and the thread resumed."
+  case "retrying": return "Retry started in this chat."
+  case "resumed": return "Runtime restarted and the chat resumed."
   default: return "Recovery action sent."
   }
 }

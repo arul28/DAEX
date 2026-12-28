@@ -7,8 +7,45 @@ import UIKit
 /// scrollback we suppress that snap so streaming output cannot yank the view;
 /// `resumeAutoScroll()` re-enables following and performs one snap-to-bottom.
 final class ADESwiftTermView: TerminalView {
+  private(set) var isReadOnly = false
+  weak var readOnlyPinch: UIPinchGestureRecognizer?
+  override var canBecomeFirstResponder: Bool { !isReadOnly && super.canBecomeFirstResponder }
+
+  static func configured(fontSize: CGFloat, readOnly: Bool = false) -> ADESwiftTermView {
+    let view = ADESwiftTermView(
+      frame: CGRect(x: 0, y: 0, width: 390, height: 640),
+      font: UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+    )
+    // The SwiftUI key bar replaces SwiftTerm's stock accessory strip.
+    view.inputAccessoryView = nil
+    view.backgroundColor = .black
+    view.nativeBackgroundColor = .black
+    view.nativeForegroundColor = UIColor(white: 0.92, alpha: 1)
+    view.keyboardAppearance = .dark
+    view.changeScrollback(10_000)
+    view.isReadOnly = readOnly
+    if readOnly {
+      view.allowMouseReporting = false
+      view.contentInsetAdjustmentBehavior = .never
+    }
+    return view
+  }
+
   var holdScrollOnOutput = false
   var onLayout: (() -> Void)?
+  var onFocusChange: (() -> Void)?
+
+  override func becomeFirstResponder() -> Bool {
+    let accepted = super.becomeFirstResponder()
+    if accepted { onFocusChange?() }
+    return accepted
+  }
+
+  override func resignFirstResponder() -> Bool {
+    let resigned = super.resignFirstResponder()
+    if resigned { onFocusChange?() }
+    return resigned
+  }
 
   // Apps that enable mouse reporting (Claude Code, htop, …) scroll by
   // consuming wheel events, but SwiftTerm's iOS pan handler only synthesizes
@@ -36,6 +73,7 @@ final class ADESwiftTermView: TerminalView {
   }
 
   override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    if isReadOnly { return gestureRecognizer === panGestureRecognizer || gestureRecognizer === readOnlyPinch }
     if gestureRecognizer === wheelPanGesture {
       return mouseReportingActive
     }
@@ -93,6 +131,115 @@ final class ADESwiftTermView: TerminalView {
   }
 }
 
+/// Offline viewport only. No session controller, input delegate or PTY subscription.
+/// The parent keys this view by the copy so a refresh starts with a clean grid.
+struct SavedSwiftTermView: UIViewRepresentable {
+  let text: String
+  let format: String
+
+  @MainActor
+  final class Coordinator: NSObject {
+    private var initialSize: CGFloat = 0
+    private var scrollFraction: CGFloat = 1
+
+    @objc func pinch(_ gesture: UIPinchGestureRecognizer) {
+      guard let view = gesture.view as? ADESwiftTermView else { return }
+      if gesture.state == .began {
+        initialSize = view.font.pointSize
+        let bottom = max(0, view.contentSize.height - view.bounds.height)
+        scrollFraction = bottom == 0 || bottom - view.contentOffset.y <= 1 ? 1 : max(0, view.contentOffset.y / bottom)
+      }
+      guard gesture.state == .changed else { return }
+      let stepped = (initialSize * gesture.scale * 2).rounded() / 2
+      let size = min(TerminalSessionController.maxFontSize, max(TerminalSessionController.minFontSize, stepped))
+      guard size != view.font.pointSize else { return }
+      view.holdScrollOnOutput = true
+      view.font = .monospacedSystemFont(ofSize: size, weight: .regular)
+      // SwiftTerm's font setter resets the cursor and schedules a scroller
+      // sync that snaps to the tail. Restore our anchor after that sync.
+      view.getTerminal().hideCursor()
+      DispatchQueue.main.async { [weak view, fraction = scrollFraction] in
+        guard let view else { return }
+        view.resumeAutoScroll()
+        guard fraction < 1 else { return }
+        let bottom = max(0, view.contentSize.height - view.bounds.height)
+        view.setContentOffset(CGPoint(x: 0, y: bottom * fraction), animated: false)
+      }
+    }
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+
+  func makeUIView(context: Context) -> ADESwiftTermView {
+    let view = ADESwiftTermView.configured(fontSize: TerminalSessionController.defaultFontSize, readOnly: true)
+    let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinch(_:)))
+    view.readOnlyPinch = pinch
+    view.panGestureRecognizer.maximumNumberOfTouches = 1
+    view.addGestureRecognizer(pinch)
+    view.onLayout = { [weak view] in
+      guard let view, view.bounds.width > 10, view.bounds.height > 10 else { return }
+      view.onLayout = nil
+      let bytes = Self.displayBytes(text, ansi: format == "xterm")
+      view.holdScrollOnOutput = true
+      view.feed(byteArray: bytes[...])
+      view.resumeAutoScroll()
+    }
+    return view
+  }
+
+  func updateUIView(_ uiView: ADESwiftTermView, context: Context) {}
+
+  /// Same drawing-only policy as savedTerminalAnsi.ts. Consume entire control
+  /// strings (including OSC 52) and reject mode changes and terminal queries.
+  private static func displayBytes(_ text: String, ansi: Bool) -> [UInt8] {
+    let input = Array(text.unicodeScalars)
+    var result = "\u{1b}[?25l"
+    result.reserveCapacity(text.utf8.count)
+    var i = 0
+    while i < input.count {
+      let c = input[i]
+      i += 1
+      if c == "\n" && !ansi && result.utf8.last != 13 { result.append("\r") }
+      if c == "\r" || c == "\n" || c == "\t" || (c.value >= 32 && !(127...159).contains(c.value)) {
+        result.unicodeScalars.append(c)
+        continue
+      }
+      let escaped = c.value == 27
+      if escaped && i == input.count { break }
+      let kind = escaped ? input[i] : c
+      if escaped { i += 1 }
+      if kind == "[" || kind.value == 155 {
+        let start = i
+        while i < input.count && (32...63).contains(input[i].value) { i += 1 }
+        guard i < input.count, (64...126).contains(input[i].value) else { continue }
+        let args = input[start..<i]
+        let final = input[i]
+        i += 1
+        guard ansi else { continue }
+        if "mABCDXHKJ".unicodeScalars.contains(final), args.allSatisfy({ (48...59).contains($0.value) }) {
+          result.append("\u{1b}[")
+          result.unicodeScalars.append(contentsOf: args)
+          result.unicodeScalars.append(final)
+        } else if final == "h", ["?47", "?1047", "?1049"].contains(String(String.UnicodeScalarView(args))) {
+          result.append("\u{1b}[0m\r\n")
+          if input[i...].starts(with: "\u{1b}[H".unicodeScalars) { i += 3 }
+        }
+      } else if escaped ? "]PX^_".unicodeScalars.contains(kind) : [144, 152, 157, 158, 159].contains(kind.value) {
+        while i < input.count {
+          let byte = input[i].value
+          i += 1
+          if byte == 7 || byte == 156 { break }
+          if byte == 27 && i < input.count && input[i] == "\\" { i += 1; break }
+        }
+      } else if escaped && (32...47).contains(kind.value) {
+        while i < input.count && (32...47).contains(input[i].value) { i += 1 }
+        if i < input.count && (48...126).contains(input[i].value) { i += 1 }
+      }
+    }
+    return Array(result.utf8)
+  }
+}
+
 /// Owns the SwiftTerm view, its delegate wiring, the loaded transcript byte
 /// window (for history paging), input coalescing, and scroll-pinning state for
 /// the full-screen terminal session.
@@ -109,6 +256,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   @Published private(set) var hasPainted = false
   @Published private(set) var subscribeError: String?
   @Published private(set) var ctrlArmed = false
+  @Published private(set) var hasKeyboardFocus = false
   @Published private(set) var bellPulse = 0
   /// Bumped when typed input is dropped because the host is unreachable.
   @Published private(set) var blockedInputPulse = 0
@@ -116,12 +264,12 @@ final class TerminalSessionController: NSObject, ObservableObject {
   @Published private(set) var fontSize: CGFloat = TerminalSessionController.defaultFontSize
 
   static let defaultFontSize: CGFloat = 12
-  private static let minFontSize: CGFloat = 8
-  private static let maxFontSize: CGFloat = 20
+  fileprivate static let minFontSize: CGFloat = 8
+  fileprivate static let maxFontSize: CGFloat = 20
   private static let transcriptByteCap = 4 * 1024 * 1024
-  private static let scrollbackLines = 10_000
   private static let maxQueuedEvents = 256
 
+  @Published private(set) var cliTurn: TerminalCliTurn?
   private(set) var sessionId = ""
   /// The connection of the session's own machine: `SyncService` for the
   /// focused machine, or that machine's light link.
@@ -206,6 +354,18 @@ final class TerminalSessionController: NSObject, ObservableObject {
       guard let self else { return }
       await self.subscribeStream(sinceOffset: resumeOffset)
     }
+  }
+
+  func focusKeyboard() {
+    guard !hasExited else { return }
+    _ = terminalView?.becomeFirstResponder()
+  }
+
+  /// The host already restarted the agent. Rejoin its appended transcript
+  /// without issuing another resume command.
+  func reattachAfterRestart() {
+    hasExited = false
+    retrySubscribe()
   }
 
   func retrySubscribe() {
@@ -311,6 +471,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
 
   func handleConnectionChange(isConnected: Bool) {
     connectionServesSession = isConnected
+    if !isConnected { cliTurn = nil }
     if isConnected, let transport,
        transport.hasTerminalStream(sessionId: sessionId) {
       // The sync layer re-subscribes with sinceOffset on reconnect; we only
@@ -333,24 +494,42 @@ final class TerminalSessionController: NSObject, ObservableObject {
 
   // MARK: - Terminal view
 
+  // Private logins never subscribe to the session transport or hydrate history.
+  private var authInput: ((String) -> Void)?
+  private var authResize: ((Int, Int) -> Void)?
+  private var authOutput: ((String) -> Void)?
+
+  func configureAuth(input: @escaping (String) -> Void, resize: @escaping (Int, Int) -> Void,
+                     output: @escaping (String) -> Void) {
+    fontSize = 11
+    authInput = input
+    authResize = resize
+    authOutput = output
+  }
+
+  func feedAuth(_ text: String) {
+    guard let authOutput else { return }
+    makeTerminalView().feed(byteArray: Array(text.utf8)[...])
+    authOutput(text)
+  }
+
   func makeTerminalView() -> ADESwiftTermView {
     if let terminalView {
       return terminalView
     }
-    let view = ADESwiftTermView(
-      frame: CGRect(x: 0, y: 0, width: 390, height: 640),
-      font: UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-    )
+    let view = ADESwiftTermView.configured(fontSize: fontSize)
     view.terminalDelegate = self
     view.delegate = self
-    // The SwiftUI key bar replaces SwiftTerm's stock accessory strip.
-    view.inputAccessoryView = nil
-    view.backgroundColor = .black
-    view.nativeBackgroundColor = .black
-    view.nativeForegroundColor = UIColor(white: 0.92, alpha: 1)
-    view.keyboardAppearance = .dark
-    view.changeScrollback(Self.scrollbackLines)
     view.installWheelPanGesture()
+    // A hardware keyboard can focus SwiftTerm without any keyboard-show
+    // notification. Read the settled responder after SwiftUI swaps inputs.
+    view.onFocusChange = { [weak self] in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        let focused = self.terminalView?.isFirstResponder == true
+        if self.hasKeyboardFocus != focused { self.hasKeyboardFocus = focused }
+      }
+    }
     view.onLayout = { [weak self] in
       self?.handleTerminalLayout()
     }
@@ -462,10 +641,13 @@ final class TerminalSessionController: NSObject, ObservableObject {
       } else {
         appendBytes(Data(text.utf8), endOffset: endOffset, countsAsLive: false)
       }
+    case .cliTurn(let turn):
+      cliTurn = turn
     case .chunk(let text, let endOffset):
       noteHostOffsetCapability(endOffset != nil)
       appendBytes(Data(text.utf8), endOffset: endOffset, countsAsLive: true)
     case .exit:
+      cliTurn = nil
       hasExited = true
       // Drop the keyboard: input has nowhere to go and the resume bar
       // replaces the key bar.
@@ -612,6 +794,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   func enqueueInput(_ text: String) {
+    if let authInput { authInput(text); return }
     guard !text.isEmpty else { return }
     guard canSendInput else {
       if !hasExited {
@@ -651,7 +834,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   func pasteFromClipboard() {
-    guard canSendInput else {
+    guard authInput != nil || canSendInput else {
       blockedInputPulse += 1
       return
     }
@@ -699,6 +882,16 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   #if DEBUG
+  var previewGrid: String {
+    guard let grid = terminalView?.getTerminal() else { return "Sizing…" }
+    return "\(grid.cols) × \(grid.rows), \(terminalView?.isFirstResponder == true ? "focused" : "unfocused")"
+  }
+  func showPreview(_ text: String) {
+    handleStreamEvent(.hydrate(
+      text: text, replacing: true, startOffset: 0, endOffset: text.utf8.count, paintFromScreen: false
+    ))
+  }
+
   func handleStreamEventForTesting(_ event: TerminalStreamEvent) {
     readyToFeed = true
     handleStreamEvent(event)
@@ -710,6 +903,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   #endif
 
   private func sendResizeIfNeeded(cols: Int, rows: Int) {
+    if let authResize { authResize(cols, rows); return }
     guard cols > 1, rows > 1, connectionServesSession else { return }
     if let lastSentSize, lastSentSize.cols == cols, lastSentSize.rows == rows {
       return
@@ -785,7 +979,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
     case .began:
       pinchBaseFontSize = fontSize
     case .changed:
-      let next = min(max(pinchBaseFontSize * gesture.scale, Self.minFontSize), Self.maxFontSize)
+      let next = min(max(pinchBaseFontSize * gesture.scale, authInput == nil ? Self.minFontSize : 9), authInput == nil ? Self.maxFontSize : 16)
       if abs(next - fontSize) >= 0.5 {
         fontSize = next
         // Font change recomputes cell metrics + cols/rows inside SwiftTerm,
@@ -839,7 +1033,7 @@ extension TerminalSessionController: TerminalViewDelegate {
     let text = String(bytes: content, encoding: .utf8) ?? String(decoding: content, as: UTF8.self)
     MainActor.assumeIsolated {
       // Replayed history never copies again, and an oversized copy is dropped.
-      guard !feedingHistory, !content.isEmpty, content.count <= Self.maxClipboardCopyBytes else { return }
+      guard authInput == nil, !feedingHistory, !content.isEmpty, content.count <= Self.maxClipboardCopyBytes else { return }
       UIPasteboard.general.string = text
     }
   }

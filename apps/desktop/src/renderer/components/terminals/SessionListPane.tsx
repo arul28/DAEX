@@ -25,7 +25,7 @@ import {
 } from "../../lib/terminalAttention";
 import { nextSnoozeDeadlineMs } from "../../lib/sessionSnooze";
 import { rootAppStoreApi, selectActiveProjectRoot, useAppStore, useRootAppStore } from "../../state/appStore";
-import { isSavedTerminalSession } from "../../state/cloudSavedTerminals";
+import { isSavedTerminalSession, savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { foreignLaneKey, machineBlockedReason } from "../../state/laneMachineRouting";
 import { firstRowPerMachine, reconnectingRowNote, sliceUpdatedAtMs, useCrossMachineFreshness } from "../../state/crossMachineLaneMemory";
 import { machineIdForBinding, machineIdOfSlot } from "../../../shared/machineIdentity";
@@ -166,7 +166,7 @@ import {
   type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
 import { WorkLeadsShelf, type WorkLeadShelfItem } from "../leads/WorkLeadsShelf";
-import { isEffectiveLeadSession, managedChildrenByParent, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
+import { childIndexOfSessions, crewOf, isEffectiveLeadSession, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
 import { QUIET_LABEL_CLASS } from "./sessionListStyles";
 import { usePendingChatLaunchLaneIds } from "../../state/chatLaunchStore";
 import { openPrInChatToolsPane } from "../chat/chatPrPaneRequests";
@@ -2223,10 +2223,15 @@ export const SessionListPane = React.memo(function SessionListPane({
       : [...allSessionsUnfiltered, ...foreignRows.flatMap((row) => row.sessions)]),
     [allSessionsUnfiltered, foreignRows],
   );
-  const clockSessionById = useMemo(
-    () => new Map(clockSessions.map((session) => [session.id, session] as const)),
-    [clockSessions],
-  );
+  const clockSessionById = useMemo(() => {
+    const byId = new Map(clockSessions.map((session) => [session.id, session] as const));
+    // A sleeping CLI is listed by its saved copy's id; a chat it started names its own.
+    for (const session of clockSessions) {
+      const rawId = savedTerminalAddress(session.id)?.sessionId;
+      if (rawId && !byId.has(rawId)) byId.set(rawId, session);
+    }
+    return byId;
+  }, [clockSessions]);
   // Foreign lanes worth a row: ones with chats, after the same search, lane, and
   // chip filters the local list applies. Lanes elsewhere with nothing running
   // stay out of the sidebar — the union is about work in flight, not an inventory.
@@ -2630,10 +2635,11 @@ export const SessionListPane = React.memo(function SessionListPane({
     const localIds = new Set(allSessions.map((session) => session.id));
     return selectedSessions.filter((session) =>
       (localIds.has(session.id) || foreignRowBySessionId.get(session.id)?.binding != null)
+      && !isEffectiveLead(session)
       && !session.settledAt
       && sessionStatusBucket(canonicalInputFromSummary(session)) !== "running"
       && !sessionNeedsYou(canonicalInputFromSummary(session)));
-  }, [allSessions, foreignRowBySessionId, selectedSessions]);
+  }, [allSessions, foreignRowBySessionId, isEffectiveLead, selectedSessions]);
   const quietlyAwaitingSessions = useMemo(
     () => awaitingInputFiltered.filter(
       (session) => !sessionNeedsYou(canonicalInputFromSummary(session)),
@@ -2658,7 +2664,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     }
     for (const machineId of machineIds) requestCrossMachineLanesForMachine(machineId);
   }, [foreignRowBySessionId]);
-  const settleSessions = useCallback(async (sessions: readonly TerminalSessionSummary[]) => {
+  const settleSessions = useCallback(async (asked: readonly TerminalSessionSummary[]) => {
+    // A group or a selection can hold a Lead, which never settles.
+    const sessions = asked.filter((session) => !isEffectiveLeadSession(session));
     const { groups: byMachine, unrouted } = groupByMachine(sessions, resolveSessionRuntimePin);
     if (unrouted.length > 0) {
       console.warn("[SessionListPane] bulk settle skipped rows with no machine", { count: unrouted.length });
@@ -3174,13 +3182,12 @@ export const SessionListPane = React.memo(function SessionListPane({
     workSeenAtBySessionId,
   ]);
 
-  // Partition active (non-archived, non-settled, not snoozed) Leads into the top `WorkLeadsShelf`.
-  // Snoozed, settled and archived Leads stay out of the shelf and flow into their own sections.
+  // Every Lead that isn't archived is on the top `WorkLeadsShelf`: a Lead never settles or snoozes.
   const { activeLeadShelfItems, activeLeadIdSet } = useMemo(() => {
     void optimisticLeadVersion;
     const items: WorkLeadShelfItem[] = [];
     const seenIds = new Set<string>();
-    const childrenByLead = managedChildrenByParent(clockSessions);
+    const childIndexes = [childIndexOfSessions(clockSessions)];
     const laneMachineBySessionId = new Map<string, string | null>();
     for (const row of foreignRows) {
       for (const s of row.sessions) laneMachineBySessionId.set(s.id, row.machineId);
@@ -3195,7 +3202,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       if (!lead) return null;
       seenIds.add(session.id);
 
-      const children = childrenByLead.get(session.id) ?? EMPTY_SESSIONS;
+      const children = crewOf(session.id, childIndexes);
       const prIds = new Set<string>();
 
       const addLanePrs = (laneId: string, machineId: string | null) => {

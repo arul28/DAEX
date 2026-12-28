@@ -1,175 +1,510 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  Alarm,
+  CaretDown,
+  CaretRight,
+  Clock,
+  Eye,
+  GitPullRequest,
+  XCircle,
+} from "@phosphor-icons/react";
 import type { SessionLeadConfig } from "../../../shared/lead";
-import { basenameCrossPlatform } from "../../../shared/pathDisplay";
+import {
+  leadTurnPhaseLabel,
+  resolveLeadTurnPhase,
+  type LeadActiveHelper,
+  type LeadActivityBucket,
+  type LeadCrewActivityLine,
+  type LeadPassiveWait,
+  type LeadTurnPhase,
+} from "../../../shared/leadOperationalState";
 import { SESSION_TONE_TEXT_CLASS } from "../../../shared/sessionStatusPresentation";
-import { clipWords, ctoLatestStepWords } from "../chat/cto/ctoToolWords";
+import type { OperatorNavigationSuggestion } from "../../../shared/types";
+import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
+import { subscribeToTicker } from "../../lib/ticker";
+import { useAppearanceStore } from "../../state/appearanceStore";
+import { ChatCommandBackgroundAction, latestBackgroundableEntry } from "../chat/ChatCommandBackgroundAction";
+import { ChatToolActivityDetails } from "../chat/ChatWorkLogBlock";
 import type { ChatWorkLogEntry } from "../chat/chatTranscriptRows";
 import { cn } from "../ui/cn";
-import { LeadAvatar } from "./LeadAvatar";
+import type { DaexActivityKind } from "../ui/daexActivityGlyph";
+import { LeadWorkingAvatar } from "./LeadWorkingAvatar";
+import "./leadWorkingFooter.css";
 
-/** What the chat pane knows about a Lead at work; the transcript adds the live step. */
+/** What the chat pane knows about a Lead and its crew; the transcript adds live turn details. */
 export type LeadWorkingInfo = {
   lead: SessionLeadConfig;
   seed: string;
-  /** The Lead's own words for what it is doing (`daex chat note`). */
-  statusNote: string | null;
-  /** What each subagent running inside the Lead's session does. */
-  subagentLabels: readonly string[];
-  /** The titles of the Lead's child chats at work. */
-  threadTitles: readonly string[];
-  /** The status line of the crew's only member, when that is a child chat. */
-  onlyThreadNote: string | null;
-  /** The first child chat that waits for the person, and how many others do. */
-  waitingThread: { title: string; others: number; onOpen: () => void } | null;
+  /** True while the Lead's own foreground turn or compaction is running. */
+  leadAtWork: boolean;
+  /** True while the Lead owns non-passive background work after its foreground turn ended. */
+  leadBackgroundWorking: boolean;
+  compacting: boolean;
+  /** Structured host-detected activity bucket for the Lead's own live turn, when known. */
+  leadActivityBucket: LeadActivityBucket | null;
+  /** Active helper count (excluding waiting/needs-you/stale/stalled helpers). */
+  activeCrewCount: number;
+  /** Structured active helper list for hover tooltip details. */
+  activeHelpers: readonly LeadActiveHelper[];
+  /** Steady aggregate or single-helper line when helpers are actively working. */
+  crewActivityLine: LeadCrewActivityLine | null;
+  /** Brief grace right after a helper completes while waiting for the Lead's wake turn. */
+  handingOff: boolean;
+  /** First child chat awaiting user input/approval without an inline card in the Lead thread. */
+  waitingThread: { title: string; asks: string; others: number; onOpen: () => void } | null;
+  /** Genuine unresolved failure on the Lead or one of its helpers. */
+  failure: {
+    ownFailed: boolean;
+    failedCount: number;
+    firstThreadTitle: string | null;
+    onOpenFirst?: () => void;
+  } | null;
+  /** Pure passive waiting (scheduled check, PR watch, running monitor, or child wait). */
+  passiveWait: LeadPassiveWait | null;
   onOpenManaging: () => void;
 };
 
-/** Steps that say less than the Lead's own note or what its crew does. */
-const VAGUE_STEPS: ReadonlySet<string> = new Set([
-  "Starting a helper",
-  "Checking helpers",
-  "Running a command",
-  "Finding the right tool",
-  "Reading a file",
-  "Searching the project",
-  "Planning",
-]);
-/** A note about work that is over, left from an earlier turn. */
-const FINISHED_NOTE = /\b(?:done|completed?|summarized|finished)[\s.!…]*$/i;
-/** One word that only says that something goes on. */
-const FILLER_NOTE = /^(?:working|thinking|coordinating|monitoring|waiting|planning|running|busy)[\s.!…]*$/i;
-const VAGUE_ACTIVITY = /^(?:calling tool|running command|tool calling|working|thinking.*)[\s.…]*$/i;
+/** Calmer hold window than worker threads so a Lead's phase stays steady across brief tool hops. */
+const LEAD_PHASE_STEADY_MS = 1_200;
+const LEAD_PHASE_MAX_HOLD_MS = 2_400;
 
-function liveStep(entries: readonly ChatWorkLogEntry[]): string | null {
-  const known = ctoLatestStepWords(entries);
-  if (known === "Reading a file") {
-    const path = entries.findLast((entry) => entry.status === "running" && entry.toolName === "Read")?.args;
-    const file = path && typeof path === "object" ? (path as { file_path?: unknown }).file_path : null;
-    const name = typeof file === "string" ? basenameCrossPlatform(file) : null;
-    return name ? `Reading ${name}` : known;
-  }
-  if (known) return known;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index]!;
-    if (entry.status !== "running") continue;
-    if (entry.entryKind === "command") return "Running a command";
-    if (entry.entryKind === "web_search") return "Searching the web";
-  }
-  return null;
-}
+function useSteadyLeadTurnPhase(phase: LeadTurnPhase, active: boolean): LeadTurnPhase {
+  const [shown, setShown] = useState<LeadTurnPhase>(phase);
+  const behindSinceRef = useRef<number | null>(null);
+  const wasActiveRef = useRef(active);
 
-/** A status line that says what goes on now; null for a finished or empty one. */
-function usableNote(raw: string | null): string | null {
-  const note = raw?.trim();
-  return note && !FINISHED_NOTE.test(note) && !FILLER_NOTE.test(note) ? note : null;
-}
-
-function crewLabel(raw: string): string {
-  const text = raw.trim().replace(/^running\s+/i, "");
-  return clipWords(text.charAt(0).toUpperCase() + text.slice(1), 42);
-}
-
-/** Never lists titles: a click opens the pane that does. */
-function crewLine(subagentLabels: readonly string[], threadTitles: readonly string[]): string | null {
-  const total = subagentLabels.length + threadTitles.length;
-  if (total === 0) return null;
-  if (total > 1) return `Working on ${total} threads`;
-  // A subagent's label says what it does; a thread's title only names it.
-  if (subagentLabels.length === 1) return crewLabel(subagentLabels[0]!) || "Working on 1 thread";
-  const title = crewLabel(threadTitles[0]!);
-  if (!title) return "Working on 1 thread";
-  return title.length <= 30 ? `Working on ${title}` : title;
-}
-
-/**
- * One short phrase for what goes on now: the Lead's own concrete step, its
- * status line, its only thread's status line, then how many threads work.
- * Never a raw tool name, a finished note or a list of titles.
- */
-function workingLine({
-  toolEntries,
-  activity,
-  statusNote,
-  subagentLabels,
-  threadTitles,
-  onlyThreadNote,
-}: Pick<LeadWorkingInfo, "statusNote" | "subagentLabels" | "threadTitles" | "onlyThreadNote"> & {
-  toolEntries: readonly ChatWorkLogEntry[];
-  activity: string | null;
-}): string {
-  const step = liveStep(toolEntries);
-  if (step && !VAGUE_STEPS.has(step)) return step;
-  const said = activity?.trim();
-  return usableNote(statusNote)
-    ?? usableNote(onlyThreadNote)
-    ?? crewLine(subagentLabels, threadTitles)
-    ?? step
-    ?? (said && !VAGUE_ACTIVITY.test(said) ? said : "Thinking…");
-}
-
-/** Quick tool calls would swap the line several times a second; each one stays at least this long. */
-const LINE_HOLD_MS = 1_500;
-
-/** `line`, held for a moment before the next one. A wait for the person shows, and goes, at once. */
-function useSteadyLine(line: string, urgent: boolean): string {
-  const [shown, setShown] = useState({ line, urgent });
-  const changedAt = useRef(Date.now());
-  const now = urgent || shown.urgent;
   useEffect(() => {
-    if (line === shown.line && urgent === shown.urgent) return undefined;
-    const timer = window.setTimeout(() => {
-      changedAt.current = Date.now();
-      setShown({ line, urgent });
-    }, now ? 0 : Math.max(0, changedAt.current + LINE_HOLD_MS - Date.now()));
+    const justEntered = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (!active || justEntered || phase === "compacting" || phase === "retrying") {
+      behindSinceRef.current = null;
+      if (shown !== phase) setShown(phase);
+      return;
+    }
+    if (phase === shown) {
+      behindSinceRef.current = null;
+      return;
+    }
+    const now = performance.now();
+    behindSinceRef.current ??= now;
+    const untilMaxHold = Math.max(0, behindSinceRef.current + LEAD_PHASE_MAX_HOLD_MS - now);
+    const timer = window.setTimeout(
+      () => {
+        behindSinceRef.current = null;
+        setShown(phase);
+      },
+      Math.min(LEAD_PHASE_STEADY_MS, untilMaxHold),
+    );
     return () => window.clearTimeout(timer);
-  }, [line, now, shown, urgent]);
-  return now ? line : shown.line;
+  }, [active, phase, shown]);
+
+  return active ? shown : phase;
+}
+
+function formatElapsedCompact(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  if (safe < 60) return `${safe}s`;
+  const minutes = Math.floor(safe / 60);
+  const seconds = safe % 60;
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+/** Three stepped opacity dots after the helpers-working line. Zero layout shift. */
+function WorkingDots({ still }: { still: boolean }) {
+  return (
+    <span aria-hidden className="ade-lead-dots" data-still={still || undefined} data-testid="lead-working-dots">
+      <span>.</span><span>.</span><span>.</span>
+    </span>
+  );
+}
+
+function PassiveWaitIcon({ kind }: { kind: LeadPassiveWait["kind"] }) {
+  switch (kind) {
+    case "scheduled_wake":
+      return <Alarm size={13} weight="regular" className="shrink-0 text-fg/45" aria-hidden />;
+    case "pr_watch":
+      return <GitPullRequest size={13} weight="regular" className="shrink-0 text-fg/45" aria-hidden />;
+    case "monitoring":
+      return <Eye size={13} weight="regular" className="shrink-0 text-fg/45" aria-hidden />;
+    case "child_wait":
+    default:
+      return <Clock size={13} weight="regular" className="shrink-0 text-fg/45" aria-hidden />;
+  }
+}
+
+function formatHelpersTooltip(
+  helpers: readonly LeadActiveHelper[],
+  line: LeadCrewActivityLine | null,
+  failure: LeadWorkingInfo["failure"],
+): string {
+  const lines: string[] = [];
+  if (line) lines.push(line.full);
+  for (const helper of helpers.slice(0, 8)) {
+    lines.push(helper.activity ? `• ${helper.name} (${helper.activity})` : `• ${helper.name}`);
+  }
+  if (helpers.length > 8) lines.push(`• and ${helpers.length - 8} more`);
+  if (failure?.ownFailed) {
+    lines.push("Lead's last turn failed");
+  }
+  if (failure && failure.failedCount > 0) {
+    lines.push(
+      failure.failedCount === 1 && failure.firstThreadTitle
+        ? `Failed: ${failure.firstThreadTitle}`
+        : `${failure.failedCount} helpers failed`,
+    );
+  }
+  lines.push("Click to open Managing");
+  return lines.join("\n");
 }
 
 /**
- * The last line of a Lead's thread while the Lead or its crew works: its avatar
- * at work and what it does. A click opens the pane that lists its threads, or
- * the one thread that waits for the person; when several wait, the pane.
+ * The Lead thread's single status line:
+ * - During a Lead turn: calm 6-phase commanding status (Thinking, Checking,
+ *   Editing, Testing, Reviewing, Delegating, plus Compacting/Retrying), steady
+ *   1.2s phase hold, elapsed timer, expandable tool details on click, and the
+ *   filled Lead avatar cleanly morphed into a bare Lead-colored icon.
+ * - While the Lead is idle and helpers work: familiar calm Lead avatar pose
+ *   and a single steady aggregate/single-helper line.
+ * - On genuine unresolved needs-you / failure: actionable status kept visible
+ *   even alongside active work.
+ * - On pure passive waiting (PR watch / scheduled check / running monitor):
+ *   quiet, static icon + purpose/time with zero busy animation.
+ * - When truly idle: renders nothing.
  */
 export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   lead,
   seed,
+  leadAtWork,
+  leadBackgroundWorking,
+  compacting,
+  leadActivityBucket,
+  activeCrewCount,
+  activeHelpers,
+  crewActivityLine,
+  handingOff,
   waitingThread,
+  failure,
+  passiveWait,
   onOpenManaging,
-  ...work
+  toolEntries,
+  activityKind = "working",
+  startedAt = null,
+  onNavigateSuggestion,
+  onInsertDraft,
+  onRevealChatTerminal,
+  sessionId,
 }: LeadWorkingInfo & {
-  /** The live turn's tool calls; empty while only the crew works. */
-  toolEntries: readonly ChatWorkLogEntry[];
-  /** The live turn's generic label ("Editing file App.tsx"), for when no tool call has plain words. */
-  activity: string | null;
+  toolEntries: ChatWorkLogEntry[];
+  activity?: string | null;
+  activityKind?: DaexActivityKind;
+  startedAt?: number | null;
+  onNavigateSuggestion?: (suggestion: OperatorNavigationSuggestion) => void;
+  onInsertDraft?: (text: string) => void;
+  onRevealChatTerminal?: (terminal: { terminalId: string; ptyId: string; label: string }) => void;
+  sessionId?: string | null;
 }) {
-  const line = useSteadyLine(waitingThread ? crewLabel(waitingThread.title) : workingLine(work), waitingThread != null);
-  const others = waitingThread?.others ?? 0;
-  const ask = others > 0 ? `and ${others} more need you` : "needs you";
-  const title = waitingThread
-    ? others > 0 ? `${waitingThread.title} ${ask}\nShow managed threads` : `Open ${waitingThread.title}`
-    : `${line}\n${work.threadTitles.length > 0 ? "Show managed threads" : "Show activity"}`;
-  return (
-    <>
+  const systemReduced = usePrefersReducedMotion();
+  const reduced = useAppearanceStore((s) => s.interfacePreferences.reduceMotion) || systemReduced;
+  const [activityOpen, setActivityOpen] = useState(false);
+  const timerRef = useRef<HTMLSpanElement | null>(null);
+  const startMsRef = useRef<number | null>(null);
+
+  const ownTurnActive = compacting || leadAtWork;
+  const livePhase = resolveLeadTurnPhase({
+    indicatorKind: activityKind,
+    detectedBucket: leadActivityBucket,
+    compacting,
+  });
+  const steadyPhase = useSteadyLeadTurnPhase(livePhase, ownTurnActive);
+  const hasToolActivity = ownTurnActive && toolEntries.length > 0;
+  const backgroundableEntry = useMemo(
+    () => (hasToolActivity ? latestBackgroundableEntry(toolEntries) : null),
+    [hasToolActivity, toolEntries],
+  );
+
+  // Close tool drawer when the Lead's own turn finishes.
+  useEffect(() => {
+    if (!ownTurnActive && activityOpen) setActivityOpen(false);
+  }, [activityOpen, ownTurnActive]);
+
+  const attachTimer = useCallback((el: HTMLSpanElement | null) => {
+    timerRef.current = el;
+    if (!el) return;
+    const startMs = startMsRef.current ?? startedAt ?? Date.now();
+    el.textContent = formatElapsedCompact((Date.now() - startMs) / 1000);
+  }, [startedAt]);
+
+  useEffect(() => {
+    if (!ownTurnActive) return undefined;
+    const startMs = startedAt ?? Date.now();
+    startMsRef.current = startMs;
+    const tick = () => {
+      const el = timerRef.current;
+      if (el) el.textContent = formatElapsedCompact((Date.now() - startMs) / 1000);
+    };
+    tick();
+    return subscribeToTicker(1_000, tick);
+  }, [ownTurnActive, startedAt]);
+
+  // 1. Child needs user input/approval (highest priority, stays visible alongside active work).
+  if (waitingThread) {
+    const others = waitingThread.others;
+    const asks = `${waitingThread.asks}${others > 0 ? ` (and ${others} more)` : ""}`;
+    const title = `${waitingThread.title} needs you: ${asks}\n${others > 0 ? "Show managed threads" : "Open the chat"}`;
+    const workingSuffix = ownTurnActive || activeCrewCount > 0
+      ? (activeCrewCount > 0 ? ` · ${activeCrewCount} working` : " · working")
+      : null;
+    const failedSuffix = failure && failure.failedCount > 0
+      ? ` · ${failure.failedCount} failed`
+      : failure?.ownFailed
+        ? " · last turn failed"
+        : null;
+    return (
+      <>
+        <button
+          type="button"
+          onClick={others === 0 ? waitingThread.onOpen : onOpenManaging}
+          title={title}
+          data-testid="lead-working-footer"
+          data-lead-footer-mode="needs_you"
+          className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
+        >
+          <LeadWorkingAvatar lead={lead} seed={seed} mode="blocked" />
+          <span className="flex min-w-0 items-baseline text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg">
+            <span className="min-w-0 truncate font-medium">{waitingThread.title}</span>
+            <span className={cn("shrink-0 whitespace-pre font-medium", SESSION_TONE_TEXT_CLASS.amber)}> needs you: </span>
+            <span className="min-w-0 shrink-[0.4] truncate" data-testid="lead-waiting-asks">{asks}</span>
+            {workingSuffix ? <span className="shrink-0 whitespace-pre text-fg/55">{workingSuffix}</span> : null}
+            {failedSuffix ? (
+              <span className={cn("shrink-0 whitespace-pre", SESSION_TONE_TEXT_CLASS.red)}>{failedSuffix}</span>
+            ) : null}
+          </span>
+        </button>
+        <span role="status" className="sr-only">{`${waitingThread.title} needs you: ${asks}`}</span>
+      </>
+    );
+  }
+
+  // 2. Lead's own active turn (calm 6-phase commanding status + bare icon morph; live tool details expand on click).
+  if (ownTurnActive) {
+    const phaseLabel = leadTurnPhaseLabel(steadyPhase);
+    const helperBadge = activeCrewCount > 0
+      ? `${activeCrewCount} ${activeCrewCount === 1 ? "helper" : "helpers"}`
+      : null;
+    const failedBadge = failure && failure.failedCount > 0
+      ? `${failure.failedCount} failed`
+      : null;
+
+    const statusLine = (
+      <span className="inline-flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*12.5/14)]">
+        <LeadWorkingAvatar lead={lead} seed={seed} mode="activity" activitySymbol={steadyPhase} />
+        <span className="min-w-0 truncate font-medium text-fg/85">{phaseLabel}</span>
+        <span className="shrink-0 text-fg/28" aria-hidden>·</span>
+        <span className="shrink-0 text-fg/40">
+          working for <span ref={attachTimer} className="tabular-nums">0s</span>
+        </span>
+        {hasToolActivity ? (
+          activityOpen
+            ? <CaretDown size={10} weight="bold" className="shrink-0 text-fg/45" aria-hidden />
+            : <CaretRight size={10} weight="bold" className="shrink-0 text-fg/45" aria-hidden />
+        ) : null}
+      </span>
+    );
+
+    return (
+      <div className="min-w-0 max-w-full" data-testid="lead-working-footer" data-lead-footer-mode="lead_turn">
+        <div className="flex max-w-full items-center gap-2">
+          {hasToolActivity ? (
+            <button
+              type="button"
+              aria-expanded={activityOpen}
+              aria-label={`${activityOpen ? "Hide" : "Show"} activity from the active turn`}
+              onClick={() => setActivityOpen((open) => !open)}
+              className="flex min-w-0 max-w-full items-center rounded-lg py-0.5 pr-1 text-left outline-none transition-colors hover:text-fg focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
+            >
+              {statusLine}
+            </button>
+          ) : (
+            <div className="flex min-w-0 max-w-full items-center py-0.5">{statusLine}</div>
+          )}
+          {helperBadge ? (
+            <button
+              type="button"
+              onClick={onOpenManaging}
+              title={formatHelpersTooltip(activeHelpers, crewActivityLine, failure)}
+              className="shrink-0 rounded-md px-1.5 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] text-fg/50 outline-none transition-colors hover:bg-fg/[0.06] hover:text-fg/80 focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
+            >
+              · {helperBadge}
+            </button>
+          ) : null}
+          {failedBadge ? (
+            <button
+              type="button"
+              onClick={failure?.failedCount === 1 && failure.onOpenFirst ? failure.onOpenFirst : onOpenManaging}
+              title="Open failed helper"
+              className={cn(
+                "shrink-0 rounded-md px-1.5 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] outline-none transition-colors hover:bg-fg/[0.06] focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]",
+                SESSION_TONE_TEXT_CLASS.red,
+              )}
+            >
+              · {failedBadge}
+            </button>
+          ) : null}
+          {!activityOpen && backgroundableEntry ? (
+            <ChatCommandBackgroundAction key={backgroundableEntry.itemId} entry={backgroundableEntry} />
+          ) : null}
+        </div>
+        <AnimatePresence initial={false}>
+          {hasToolActivity && activityOpen ? (
+            <motion.div
+              initial={{ opacity: 0, height: 0, y: -4 }}
+              animate={{ opacity: 1, height: "auto", y: 0 }}
+              exit={{ opacity: 0, height: 0, y: -4 }}
+              transition={{ duration: 0.16, ease: "easeOut" }}
+              className="mt-2 min-w-0 overflow-hidden border-l border-fg/[0.10] pl-4"
+            >
+              <ChatToolActivityDetails
+                entries={toolEntries}
+                live
+                onNavigateSuggestion={onNavigateSuggestion}
+                onInsertDraft={onInsertDraft}
+                onRevealChatTerminal={onRevealChatTerminal}
+                sessionId={sessionId}
+              />
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
+      </div>
+    );
+  }
+
+  // 3. Lead is idle while helpers (or a non-passive Lead background task, or brief handoff) are working.
+  if (crewActivityLine || leadBackgroundWorking || handingOff) {
+    const head = crewActivityLine?.head ?? (leadBackgroundWorking ? "Running background task" : "Wrapping up");
+    const detail = crewActivityLine?.detail ?? null;
+    const waitingSuffix = crewActivityLine?.waitingSuffix ?? null;
+    const failedCount = failure?.failedCount ?? 0;
+    const hasOwnFailure = failure?.ownFailed === true;
+    const showFailureChip = hasOwnFailure || failedCount > 0;
+    const failureChipLabel = failedCount > 0 ? `${failedCount} failed` : "Last turn failed";
+    const failureChipTitle = hasOwnFailure && failedCount === 0
+      ? "Lead's last turn failed — click to open Managing"
+      : failedCount === 1 && failure?.firstThreadTitle
+        ? `${failure.firstThreadTitle} failed — click to open`
+        : `${failedCount} helpers failed — click to open Managing`;
+    const tooltip = crewActivityLine
+      ? formatHelpersTooltip(activeHelpers, crewActivityLine, failure)
+      : `${head}\nClick to open Managing`;
+
+    return (
+      <div
+        className="flex min-w-0 max-w-full items-center gap-1"
+        data-testid="lead-working-footer"
+        data-lead-footer-mode="helpers_working"
+      >
+        <button
+          type="button"
+          onClick={onOpenManaging}
+          title={tooltip}
+          className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
+        >
+          <LeadWorkingAvatar lead={lead} seed={seed} mode="helpers" />
+          <span className="flex min-w-0 items-baseline gap-1.5 text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg">
+            <span className="inline-flex shrink-0 items-baseline font-medium">
+              {head}
+              {!detail && !waitingSuffix ? <WorkingDots still={reduced} /> : null}
+            </span>
+            {detail ? (
+              <>
+                <span className="shrink-0 text-fg/35" aria-hidden>·</span>
+                <span className="inline-flex min-w-0 items-baseline text-fg/60">
+                  <span className="min-w-0 truncate">{detail}</span>
+                  {!waitingSuffix ? <WorkingDots still={reduced} /> : null}
+                </span>
+              </>
+            ) : null}
+            {waitingSuffix ? (
+              <>
+                <span className="shrink-0 text-fg/35" aria-hidden>·</span>
+                <span className="inline-flex shrink-0 items-baseline whitespace-pre text-fg/50">
+                  {waitingSuffix}
+                  <WorkingDots still={reduced} />
+                </span>
+              </>
+            ) : null}
+          </span>
+        </button>
+        {showFailureChip ? (
+          <button
+            type="button"
+            onClick={!hasOwnFailure && failedCount === 1 && failure?.onOpenFirst ? failure.onOpenFirst : onOpenManaging}
+            title={failureChipTitle}
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[length:calc(var(--chat-font-size)*12/14)] font-medium outline-none transition-colors hover:bg-fg/[0.06] focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]",
+              SESSION_TONE_TEXT_CLASS.red,
+            )}
+          >
+            <XCircle size={13} weight="fill" aria-hidden />
+            <span>{failureChipLabel}</span>
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+
+  // 4. Genuine unresolved failure when idle (matches sidebar badge & tooltip — never masked as passive wait).
+  if (failure && (failure.ownFailed || failure.failedCount > 0)) {
+    const label = failure.ownFailed
+      ? "Last turn failed"
+      : failure.failedCount === 1 && failure.firstThreadTitle
+        ? `${failure.firstThreadTitle} failed`
+        : `${failure.failedCount} helpers failed`;
+    const onClick = !failure.ownFailed && failure.failedCount === 1 && failure.onOpenFirst
+      ? failure.onOpenFirst
+      : onOpenManaging;
+    return (
+      <>
+        <button
+          type="button"
+          onClick={onClick}
+          title={`${label}\nClick to inspect`}
+          data-testid="lead-working-footer"
+          data-lead-footer-mode="failed"
+          className="group inline-flex min-w-0 max-w-full items-center gap-2 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
+        >
+          <LeadWorkingAvatar lead={lead} seed={seed} mode="blocked" />
+          <XCircle size={14} weight="fill" className={cn("shrink-0", SESSION_TONE_TEXT_CLASS.red)} aria-hidden />
+          <span className={cn("min-w-0 truncate text-[length:calc(var(--chat-font-size)*13/14)] font-medium", SESSION_TONE_TEXT_CLASS.red)}>
+            {label}
+          </span>
+        </button>
+        <span role="status" className="sr-only">{label}</span>
+      </>
+    );
+  }
+
+  // 5. Pure passive waiting (ordinary quiet/static PR watch or scheduled-work treatment; no busy animation).
+  if (passiveWait) {
+    const tooltip = passiveWait.detail
+      ? `${passiveWait.label}\n${passiveWait.detail}\nClick to view details`
+      : `${passiveWait.label}\nClick to view details`;
+    return (
       <button
         type="button"
-        onClick={waitingThread && others === 0 ? waitingThread.onOpen : onOpenManaging}
-        title={title}
+        onClick={onOpenManaging}
+        title={tooltip}
         data-testid="lead-working-footer"
-        // The padding is room for the ring of an avatar being drawn: the transcript clips at its edge.
-        className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
+        data-lead-footer-mode="passive_wait"
+        data-passive-wait-kind={passiveWait.kind}
+        className="group inline-flex min-w-0 max-w-full items-center gap-2 rounded-md py-1 pr-2 text-left font-sans text-[length:calc(var(--chat-font-size)*12.5/14)] text-fg/55 outline-none transition-colors hover:text-fg/80 focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
       >
-        <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : "working"} />
-        <span
-          className="flex min-w-0 text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
-        >
-          <span className="min-w-0 truncate">{line}</span>
-          {/* Never clipped: it is what asks the person to act. */}
-          {waitingThread ? <span className={cn("shrink-0 whitespace-pre", SESSION_TONE_TEXT_CLASS.amber)}> {ask}</span> : null}
-        </span>
+        <PassiveWaitIcon kind={passiveWait.kind} />
+        <span className="min-w-0 truncate">{passiveWait.label}</span>
       </button>
-      {/* Read aloud only when the person must act, not at every step. */}
-      <span role="status" className="sr-only">{waitingThread ? `${waitingThread.title} ${ask}` : ""}</span>
-    </>
-  );
+    );
+  }
+
+  // 6. Truly idle: render nothing (ordinary thread behavior after final message).
+  return null;
 });

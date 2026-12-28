@@ -439,7 +439,9 @@ struct LaneChange {
   let send: @MainActor () async throws -> Void
 }
 
-func laneArchiveChange(_ laneId: String, archived: Bool, sync: SyncService) -> LaneChange {
+/// `place` is where the lane was as the person was shown the action; an id that
+/// could mean two copies has none, and the change says so.
+func laneArchiveChange(_ laneId: String, archived: Bool, at place: Result<SyncPlace, Error>, sync: SyncService) -> LaneChange {
   LaneChange(
     laneId: laneId,
     failure: archived ? "Couldn’t archive the lane" : "Couldn’t restore the lane",
@@ -450,13 +452,7 @@ func laneArchiveChange(_ laneId: String, archived: Bool, sync: SyncService) -> L
         lane.archivedAt = ISO8601DateFormatter().string(from: Date())
       }
     },
-    send: {
-      if archived {
-        try await sync.archiveLane(laneId)
-      } else {
-        try await sync.unarchiveLane(laneId)
-      }
-    }
+    send: { try await sync.setLaneArchived(laneId, archived: archived, at: place) }
   )
 }
 

@@ -1,3 +1,4 @@
+import { reportDesktopFailure, type InstallFailureStep } from "../../../shared/desktopOperationFailure";
 import {
   isMachineScopeRootPath,
   isMachineScopeOlderBrainError,
@@ -1496,6 +1497,8 @@ export class LocalRuntimeConnectionPool {
   }>();
   /** ISO time of the first install attempt since the last successful connect; see `runServiceInstallBestEffort`. */
   private serviceStartupStreakStartedAt: string | null = null;
+  // Diagnostic state belongs to one attempt. A later skip or success must not inherit it.
+  private readonly installFailures = new WeakMap<LocalRuntimeStatus["serviceInstall"], InstallFailureStep>();
   private serviceInstallStatus: LocalRuntimeStatus["serviceInstall"] = {
     state: "not_attempted",
     attempted: false,
@@ -2366,6 +2369,11 @@ export class LocalRuntimeConnectionPool {
     // failures re-run them, isolated recovery re-runs them every 60s), and a
     // brain that has not answered since the FIRST of those attempts is what
     // recovery needs to age. The streak resets when a connection succeeds.
+    const installContext = {
+      operation: forceRestart ? "restart" : "install",
+      retry: this.serviceStartupStreakStartedAt != null,
+      lastStep: this.appFallbackStoppedForInstall ? "fallback_stopped" : "preflight",
+    };
     if (this.serviceStartupStreakStartedAt == null) {
       this.serviceStartupStreakStartedAt = new Date().toISOString();
     }
@@ -2408,7 +2416,9 @@ export class LocalRuntimeConnectionPool {
         updatedAt: new Date().toISOString(),
         attemptStartedAt,
       };
-      this.logger.warn("local_runtime.service_install_failed", { error: message });
+      const stage = "command_error";
+      this.installFailures.set(this.serviceInstallStatus, stage);
+      this.logger.warn("local_runtime.service_install_failed", { error: message, ...installContext, stage });
       this.noteBrainHistory("install_failed", {
         reason: "error",
         message: message.slice(0, 300),
@@ -2426,7 +2436,9 @@ export class LocalRuntimeConnectionPool {
         updatedAt: new Date().toISOString(),
         attemptStartedAt,
       };
-      this.logger.warn("local_runtime.service_install_failed", { cliPath, reason: "timeout", message });
+      const stage = "timeout";
+      this.installFailures.set(this.serviceInstallStatus, stage);
+      this.logger.warn("local_runtime.service_install_failed", { cliPath, reason: "timeout", message, ...installContext, stage });
       this.noteBrainHistory("install_failed", {
         reason: "timeout",
         message: message.slice(0, 300),
@@ -2483,7 +2495,19 @@ export class LocalRuntimeConnectionPool {
         attemptStartedAt,
         failureStep: parsed?.failureStep ?? null,
       };
-      this.logger.warn("local_runtime.service_install_failed", payload);
+      // CLI output crosses a process boundary. Never use an arbitrary failureStep as a tag.
+      const step = parsed?.failureStep;
+      const stage = step === "replacement_pid" || step === "replacement_responsive"
+        || step === "predecessor_exit" || step === "launchd_register" || step === "entrypoint_too_old"
+        ? step : "command_failed";
+      if (step !== "background_item_blocked") this.installFailures.set(this.serviceInstallStatus, stage);
+      this.logger.warn("local_runtime.service_install_failed", {
+        ...payload,
+        ...installContext,
+        stage: step === "background_item_blocked" ? step : stage,
+        lastStep: "command_returned",
+        reason: code !== 0 ? "nonzero_exit" : "installer_rejected",
+      });
       if (forceRestart && process.platform === "darwin") {
         this.options.onBrainKickstartRestart?.("failed");
       }
@@ -3491,6 +3515,19 @@ export class LocalRuntimeConnectionPool {
     }).catch(() => {});
   }
 
+  private noteInstallOutcome(outcome: LocalRuntimeStatus["runtimeMode"] | "unavailable"): void {
+    const stage = this.installFailures.get(this.serviceInstallStatus);
+    if (!stage || this.disposed || this.stopping || this.loggedBrainUpdateWindow || Date.now() < this.updateWindowUntilMs) return;
+    try {
+      // A failed install can still end with a working connection. Leave the
+      // outcome on the existing thrown error's breadcrumb trail, once per attempt.
+      addSentryBreadcrumb("local_runtime", "after_failed_install", { stage, outcome });
+      this.installFailures.delete(this.serviceInstallStatus);
+    } catch {
+      // Diagnostics must never turn a successful connection into a failure.
+    }
+  }
+
   private async connect(
     create: () => Promise<LocalRuntimeConnection> = () => this.createConnection(),
   ): Promise<LocalRuntimeConnection> {
@@ -3503,10 +3540,12 @@ export class LocalRuntimeConnectionPool {
     const connection = create().then((entry) => {
       if (this.connection === connection) {
         this.activeConnection = entry;
+        this.noteInstallOutcome(this.runtimeMode());
       }
       return entry;
     }).catch((error) => {
       if (this.connection === connection) {
+        this.noteInstallOutcome("unavailable");
         this.connection = null;
         this.activeConnection = null;
         this.setActiveClient(null);
@@ -3926,9 +3965,15 @@ export class LocalRuntimeConnectionPool {
       || this.connection
     ) return;
     const socketPath = machineRuntimeSocketPathToDial();
+    const installStep = this.installFailures.get(this.serviceInstallStatus);
     try {
       await this.connect(() => this.startAppFallback(socketPath, reason));
     } catch (error) {
+      if (!this.disposed && !this.stopping && !this.loggedBrainUpdateWindow && Date.now() >= this.updateWindowUntilMs
+          && this.serviceInstallStatus.state === "failed" && installStep && reason !== "background_item_blocked"
+          && !isBackgroundItemBlocked({ serviceInstall: this.serviceInstallStatus, serviceHealth: this.serviceHealthStatus })) {
+        reportDesktopFailure(["service_install", "fallback_restore_failed"], { install_step: installStep });
+      }
       this.logger.warn("local_runtime.app_fallback_restore_failed", {
         reason,
         error: error instanceof Error ? error.message : String(error),
@@ -3979,6 +4024,7 @@ export class LocalRuntimeConnectionPool {
       this.bumpServiceStateGeneration();
       this.logger.warn("local_runtime.app_fallback_started", {
         socketPath, pid: child.pid ?? null, reason,
+        outcome: "fallback_connected",
       });
       this.emitRuntimeStatusChange();
       return { client, child, socketPath };
@@ -4103,6 +4149,8 @@ export class LocalRuntimeConnectionPool {
         socketPath,
         message,
         serviceState: this.serviceInstallStatus.state,
+        outcome: "fallback_blocked",
+        installStep: this.installFailures.get(this.serviceInstallStatus),
         serviceMessage: this.serviceInstallStatus.message,
         preferServiceRepair: this.options.preferServiceRepair === true,
       });
@@ -4909,21 +4957,29 @@ export class LocalRuntimeConnectionPool {
     });
     const clearCurrentChildState = (): void => {
       if (this.ownedRuntimeChild !== child) return;
-      const client = this.activeClient;
+      // The fallback can exit during repair, after disconnect already freed its client.
+      // The pending connection then belongs to the repair and must keep its waiters.
+      const ownsActiveConnection = this.activeConnection !== null
+        ? this.activeConnection.child === child
+        : this.activeClient !== null
+          && (this.activeRuntimePid == null || this.activeRuntimePid === child.pid);
+      const client = ownsActiveConnection ? (this.activeConnection?.client ?? this.activeClient) : null;
       this.ownedRuntimeChild = null;
       this.ownedRuntimeSocketPath = null;
       this.clearAppFallback("stopped");
-      this.connection = null;
-      this.activeConnection = null;
-      this.setActiveClient(null);
-      this.activeRuntimePid = null;
-      this.activeRuntimeSyncPort = null;
-      this.activeRuntimePublishHealth = null;
-      this.activeRuntimeLastWedge = null;
-      this.activeRuntimeLastUnplannedRestart = null;
-      this.projectsByRoot.clear();
-      this.staleProjectReregisteredAtByRoot.clear();
-      if (client) closeRuntimeClient(client);
+      if (ownsActiveConnection) {
+        this.connection = null;
+        this.activeConnection = null;
+        this.setActiveClient(null);
+        this.activeRuntimePid = null;
+        this.activeRuntimeSyncPort = null;
+        this.activeRuntimePublishHealth = null;
+        this.activeRuntimeLastWedge = null;
+        this.activeRuntimeLastUnplannedRestart = null;
+        this.projectsByRoot.clear();
+        this.staleProjectReregisteredAtByRoot.clear();
+        if (client) closeRuntimeClient(client);
+      }
       this.emitRuntimeStatusChange();
     };
     child.once("exit", (code, signal) => {

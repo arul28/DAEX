@@ -1,0 +1,178 @@
+import { createService, mockState, type AgentChatEventEnvelope } from "./agentChatService.testHarness";
+import { expect, it, vi } from "vitest";
+import { buildAnswers, loneTypedReplyAnswers } from "../../../shared/pendingInputAnswers";
+import { resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../shared/pendingInputCommand";
+import type { OpenCodeFormField } from "../opencode/openCodeForms";
+
+async function startOpenCode() {
+  const events: AgentChatEventEnvelope[] = [];
+  const { service, logger } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+  const { id: sessionId } = await service.createSession({
+    laneId: "lane-1", provider: "opencode", model: "", modelId: "opencode/openai/gpt-5.4",
+  });
+  await service.sendMessage({ sessionId, text: "hello" }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done")).toBe(true));
+  const { client, publish } = mockState.openCodeServer!;
+  const sessionID = (await client.session.create.mock.results[0]!.value).id;
+  return { events, service, logger, sessionId, client, publish, sessionID };
+}
+
+it("honors typed OpenCode refusals without turning notes into lasting permission", async () => {
+  const { events, service, sessionId, client, publish, sessionID } = await startOpenCode();
+  for (const [itemId, responseText, expected] of [
+    ["refuse", "reject", "reject"],
+    ["override-pick", "reject", "reject"],
+    ["typed-allow", "always", "once"],
+    ["note", "looks good", "once"],
+  ] as const) {
+    // The same command must still prompt after every reply.
+    publish({ type: "permission.asked", data: {
+      id: itemId, sessionID, action: "shell", resources: ["npm run build"], save: ["npm run build"],
+    } });
+    await vi.waitFor(() => expect(service.listPendingInputs({ sessionId }).requests.map((r) => r.itemId)).toEqual([itemId]));
+    await service.respondToInput({
+      sessionId, itemId, decision: "accept", responseText,
+      ...(itemId === "override-pick" ? { answers: { decision: "always" } } : {}),
+    });
+    expect(client.permission.reply).toHaveBeenLastCalledWith(expect.objectContaining({ requestID: itemId, decision: expected }));
+    expect(events.flatMap(({ event }) => event.type === "pending_input_resolved" && event.itemId === itemId ? [event.resolution] : []))
+      .toEqual([expected === "reject" ? "declined" : "accepted"]);
+  }
+});
+
+async function ask(fields: OpenCodeFormField[]) {
+  const { events, service, logger, sessionId, client, publish, sessionID } = await startOpenCode();
+  publish({ type: "form.created", data: { form: { id: "private-form", sessionID, fields } } });
+  const pending = () => service.listPendingInputs({ sessionId }).requests;
+  await vi.waitFor(() => expect(pending()).toHaveLength(1));
+  const card = pending()[0]!;
+  const itemId = card.itemId ?? card.requestId;
+  const questions = card.questions!;
+  const cli = (flags: Omit<PendingInputResponseFlags, "sessionId">) =>
+    service.respondToInput({ sessionId, ...resolvePendingInputResponse(pending(), true, { sessionId, ...flags }) });
+  const respond = (answers?: Record<string, string | string[]>, responseText?: string | null) =>
+    service.respondToInput({ sessionId, itemId, decision: "accept", answers, responseText });
+  const resolved = () => events.filter((entry) => entry.event.type === "pending_input_resolved");
+  return { form: client.session.form, pending, questions, cli, respond, resolved, logger };
+}
+
+const text = { key: "text", type: "string" } as const;
+const flag = { key: "flag", type: "boolean", required: true, default: true } as const;
+const options = [{ label: "First", value: "first" }, { label: "Second", value: "second" }];
+
+it("keeps an unanswered OpenCode boolean open through Send note and CLI text until an explicit No", async () => {
+  const { form, pending, questions, cli, respond, resolved } = await ask([text, flag]);
+  for (const attempt of [
+    () => respond(buildAnswers(questions, {}, { text: "a note" })),
+    () => respond(loneTypedReplyAnswers(questions, "text", "a note"), null),
+    () => respond({ flag: [loneTypedReplyAnswers(questions, "text", "a note").flag!, "true"] }),
+    () => respond({ flag: "not a pick" }),
+    () => cli({ text: "a note" }),
+    () => cli({ answers: ["1=a note"] }),
+  ]) {
+    await expect(attempt()).rejects.toMatchObject({ adeExpected: "user" });
+    expect(pending()).toHaveLength(1);
+    expect(resolved()).toHaveLength(0);
+  }
+  expect(form.reply).not.toHaveBeenCalled();
+  expect(form.cancel).not.toHaveBeenCalled();
+  await cli({ answers: ["2=No"], text: "a note" });
+  expect(form.reply).toHaveBeenCalledTimes(1);
+  expect(form.reply).toHaveBeenCalledWith(expect.objectContaining({ answer: { flag: false } }));
+  expect(resolved()).toHaveLength(1);
+  expect(pending()).toHaveLength(0);
+});
+
+it("requires keyed boolean picks even for a lone question and preserves an explicit Yes with a note", async () => {
+  const { form, respond, questions } = await ask([flag]);
+  await expect(respond(undefined, "true")).rejects.toMatchObject({ adeExpected: "user" });
+  await respond(buildAnswers(questions, { flag: ["true"] }, { flag: "note" }));
+  expect(form.reply).toHaveBeenCalledTimes(1);
+  expect(form.reply).toHaveBeenCalledWith(expect.objectContaining({ answer: { flag: true } }));
+});
+
+it("refuses blank, skipped or unrelated required choices privately and delivers a keyed retry once", async () => {
+  const { form, respond, questions, logger } = await ask([
+    { type: "string", key: "private-choice", required: true, custom: false, default: "first", options },
+    { type: "multiselect", key: "many", required: true, options },
+    { type: "string", key: "custom", custom: true, options },
+  ]);
+  const attempts: Array<Parameters<typeof respond>[0]> = [
+    undefined, { "private-choice": "  " }, { "private-choice": "first", many: [] },
+    loneTypedReplyAnswers(questions, "custom", "private-note"),
+  ];
+  for (const answers of attempts) {
+    await expect(respond(answers, "private-note")).rejects.toMatchObject({
+      adeExpected: "user", message: "Choose an answer for each required question, then try again.",
+    });
+  }
+  expect(form.reply).not.toHaveBeenCalled();
+  expect(JSON.stringify(logger.warn.mock.calls)).not.toContain("private-");
+  await respond({ "private-choice": "first", many: ["second", "first"], custom: "keyed answer" }, "unrelated note");
+  expect(form.reply).toHaveBeenCalledTimes(1);
+  expect(form.reply).toHaveBeenCalledWith(expect.objectContaining({
+    answer: { "private-choice": "first", many: ["second", "first"], custom: "keyed answer" },
+  }));
+});
+
+it("omits skipped optional, conditional and hidden fields without blocking a typed answer", async () => {
+  const { form, respond, questions } = await ask([
+    text, { ...flag, required: false }, { ...flag, key: "hidden", hidden: true },
+    { type: "multiselect", key: "skipped", options },
+    { ...flag, key: "conditional", when: [{ key: "text", op: "eq", value: "other" }] },
+  ]);
+  await expect(respond({ flag: "private-note" })).rejects.toMatchObject({ adeExpected: "user" });
+  expect(form.reply).not.toHaveBeenCalled();
+  await respond(loneTypedReplyAnswers(questions, "text", "a note"), null);
+  expect(form.reply).toHaveBeenCalledWith(expect.objectContaining({ answer: { text: "a note" } }));
+});
+
+it("preserves a single custom question's unkeyed freeform reply", async () => {
+  const { form, respond } = await ask([
+    { ...flag, hidden: true }, { key: "external", type: "external", url: "https://example.invalid/" },
+    { type: "string", key: "custom", required: true, custom: true, options },
+  ]);
+  await expect(respond({ unrelated: "note" }, "not an answer")).rejects.toMatchObject({ adeExpected: "user" });
+  await respond(undefined, "free answer");
+  expect(form.reply).toHaveBeenCalledTimes(1);
+  expect(form.reply).toHaveBeenCalledWith(expect.objectContaining({ answer: { custom: "free answer" } }));
+});
+
+it("does not turn unkeyed text into multiple optional answers", async () => {
+  const { form, respond } = await ask([text, { ...flag, required: false }, { ...text, key: "another" }]);
+  await respond(undefined, "a note");
+  expect(form.reply).toHaveBeenCalledWith(expect.objectContaining({ answer: {} }));
+});
+
+it("keeps prototype keys, zero and false on the wire without overwriting answers from a duplicate branch", async () => {
+  const { form, respond } = await ask([
+    { ...flag, key: "__proto__" }, { key: "constructor", type: "integer" },
+    { ...flag, key: "toString", hidden: true }, { key: "toString", type: "string", required: true, options },
+    { ...flag, key: "toString", when: [{ key: "constructor", op: "eq", value: 1 }] },
+    { ...flag, key: "extra", when: [{ key: "constructor", op: "eq", value: 0 }] },
+  ]);
+  await expect(respond({})).rejects.toMatchObject({ adeExpected: "user" });
+  await respond({ ["__proto__"]: "false", constructor: "0", toString: "second", extra: "true" });
+  expect(form.reply).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(JSON.stringify(form.reply.mock.calls[0][0].answer)))
+    .toEqual({ ["__proto__"]: false, constructor: 0, toString: "second", extra: true });
+});
+
+it("keeps provider dismissal failures private and retryable without requiring a choice", async () => {
+  const { form, pending, cli, logger } = await ask([flag]);
+  form.cancel.mockRejectedValueOnce(new Error("private-provider"));
+  const failure = await cli({ decision: "decline" }).catch((error) => error);
+  expect(failure).toEqual(new Error("OpenCode couldn’t dismiss this question. Try again."));
+  expect(failure).not.toHaveProperty("adeExpected");
+  expect(JSON.stringify(logger.warn.mock.calls)).not.toContain("private-");
+  expect(pending()).toHaveLength(1);
+  form.cancel.mockRejectedValueOnce(new Error("private-detached"));
+  await cli({ decision: "cancel" });
+  await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith("agent_chat.opencode_question_failed", {
+    operation: "question", reason: "other",
+  }));
+  expect(JSON.stringify(logger.warn.mock.calls)).not.toContain("private-");
+  expect(form.cancel).toHaveBeenCalledTimes(3);
+  expect(form.reply).not.toHaveBeenCalled();
+  expect(pending()).toHaveLength(0);
+});

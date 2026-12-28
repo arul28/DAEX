@@ -40,12 +40,6 @@
     "apps/desktop/src/main/services/adeCloud/adeCloudReadIpc.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
-    "apps/desktop/src/main/services/adeCloud/claudePassStore.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/adeCloud/claudePassVerify.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/adeCloud/cloudAccess.ts": {
       "ade-ui/no-cross-app-relative-import": 3
     },
@@ -281,12 +275,6 @@
     },
     "apps/desktop/src/main/services/chat/sourceFaviconService.ts": {
       "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/claudePass/claudePassSync.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/claudePass/installClaudePassSync.ts": {
-      "ade-ui/no-cross-app-relative-import": 2
     },
     "apps/desktop/src/main/services/cli/adeCliService.ts": {
       "ade-ui/no-handrolled-path-env-key": 1
@@ -747,9 +735,6 @@
     "apps/desktop/src/renderer/components/chat/RewindFilesConfirmDialog.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/chat/SceneFrame.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
     "apps/desktop/src/renderer/components/chat/cto/CtoSpawnRows.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
@@ -825,9 +810,6 @@
     "apps/desktop/src/renderer/components/prs/shared/PrActionsMenu.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
     },
-    "apps/desktop/src/renderer/components/prs/shared/PrManageLaneDialogHost.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 5
-    },
     "apps/desktop/src/renderer/components/prs/shared/PrReviewThreadCard.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
     },
@@ -877,9 +859,6 @@
       "ade-ui/no-fixed-overlay": 2,
       "ade-ui/no-pin-object-effect-dep": 1,
       "ade-ui/no-raw-z-index": 1
-    },
-    "apps/desktop/src/renderer/components/terminals/WorkManageLaneDialogHost.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 3
     },
     "apps/desktop/src/renderer/components/terminals/importSessions/useExternalSessionDetail.ts": {
       "ade-ui/no-pin-object-effect-dep": 2

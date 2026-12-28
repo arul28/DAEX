@@ -242,6 +242,21 @@ describe("account vault", () => {
   // item no longer holds back the rest, and it learns which one and why. A
   // write older than the stored row (an eight-day-old queued Linear token
   // after another machine rotated it) comes back with that row to adopt.
+  it("permanently rejects uploads of retired Claude sign-ins from older clients", async () => {
+    const items = [
+      sealed({ kind: "provider_login", key: "claude-pass/0123456789ab" }),
+      sealed({ kind: "provider_login", key: "claude/0123456789ab.default" }),
+      sealed({ kind: "integration", key: "cloud-claude-token" }),
+      sealed({ kind: "integration", key: "claude" }),
+    ];
+    expect((await put(items)).status).toBe(400);
+    const response = await call("PUT", "/attention/account/vault", { items, itemResults: true, sentAt: new Date().toISOString() });
+    expect(response.body).toMatchObject({
+      written: 0, results: items.map(() => ({ status: "rejected", reason: expect.stringContaining("retired") })),
+    });
+    expect((await call("GET", "/attention/account/vault")).body.items).toEqual([]);
+  });
+
   it("answers each item on its own when asked, writing the good ones", async () => {
     await put([sealed({ kind: "linear_refresh_token", key: "default", value: "rotated", refreshOwner: "device-1" })]);
     const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString();
@@ -595,6 +610,24 @@ describe("account vault", () => {
       { key: "mcp/HIGGSFIELD/header/X-Key", value: null, withheld: true, where: { mode: "only", machines: ["mac-pro"] } },
       { key: "mcp/HIGGSFIELD/oauth/token", value: null, withheld: true, refreshOwner: "released", where: { mode: "only", machines: ["mac-pro"] } },
     ]);
+
+    // A new account with the same service has its own immutable slot. It
+    // starts on Cloud and can be narrowed without changing the older login.
+    const personal = { ...header, key: "mcp/_c585a3a5-01c1-4598-877d-6dc5accaccec/header/X-Key", value: "SECOND" };
+    await put([personal]);
+    const cloud = from("cloud-1", { "x-ade-machine-kind": "cloud" });
+    const readCloud = async () => (await call("GET", "/attention/account/vault", undefined, USER, cloud)).body.items;
+    expect(await readCloud()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: personal.key, value: "SECOND" }),
+      expect.objectContaining({ key: header.key, value: null, withheld: true }),
+    ]));
+    expect((await call("PUT", "/attention/account/vault/where", {
+      items: [{ scope: personal.scope, kind: personal.kind, key: personal.key }],
+      where: { mode: "except", machines: ["__ade_cloud__"] },
+    })).status).toBe(200);
+    expect(await readCloud()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: personal.key, value: null, withheld: true }),
+    ]));
 
     // Non-MCP secrets and `end: true` on MCP/integration rows are rejected; integration rows accept `where`.
     expect((await call("PUT", "/attention/account/vault/where", {

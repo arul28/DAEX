@@ -124,10 +124,36 @@ survive between runs. A new copy waits up to 20 s, else answers
 
 - **Background.** The shell is archived as soon as it starts, so no list there
   shows it; its owner chat still reads and stops it. Put all steps in one call.
-- **Git moves code.** The CLI sends the commit, its remote branch and the patch
-  (≤16 MiB). A commit not on origin is refused with the
-  push command to run: a first `daex apple device-create --machine` needs it
-  too, because the new device belongs to the copy.
+- **Git moves code (including unpushed commits).** When `HEAD` is already on
+  `origin/*`, the CLI takes a zero-overhead fast path (commit + remote branch +
+  patch). When `HEAD` is not on `origin/*` yet (on your own local computers;
+  omitted for `--no-code`, `--code as-is`, and `--machine cloud`), the CLI packs
+  a single-head Git bundle (`HEAD --not origin/<default>`, retrying once with
+  `--not --remotes=origin` if over cap) alongside the uncommitted patch under a
+  shared 16 MiB raw cap (`REMOTE_WORK_MAX_SYNC_BYTES`). On the receiver,
+  `remoteWorkCopyService.ts` validates base64 and size before decoding, owns
+  its per-operation temp directory (`<ADE_HOME>/remote-work/bundles/<id>/`,
+  including an empty `no-hooks` directory so hook blocking works on Windows too)
+  inside `prepare()`'s own `try/finally`, verifies `# v2/v3 git bundle` + exact
+  single `(source.head, "HEAD")` + `<= 200` prerequisites + `ensureBundleBase`
+  + hardened `fetch --no-tags` into a DAEX-owned temp ref +
+  `refuseUnportablePaths`, pins via detached checkout/worktree, cleans up with
+  retries, and sweeps stale bundle dirs `> 1h` old. Poll retries on
+  `work_copy_preparing` drop `bundleBase64` (re-attaching once if the target
+  restarts and answers `commit_not_on_origin`). Peers without the
+  `remoteWorkGitBundle` capability get a clear upgrade hint.
+- **CTO / Scout cross-machine gate.** `ctoCrossMachineBridge.ts` enforces both
+  `checkRemoteWorkTarget` (blocking private DAEX Cloud lane computers) and
+  `authorizeDeviceWork` (device-pick & healthy local-computer checks) before
+  forwarding remote work actions, matching `agentMachineBridge.ts`.
+- **Live health & zero-nag local checks.** `machine.health` returns a compact,
+  privacy-safe load snapshot (`memory.level`, CPU %, disk free, battery, active
+  build counts, booted simulators) exposed in `daex machines list` and `daex
+  devices`. Verified non-Cloud local computers auto-allow iOS Simulator and
+  Android Emulator checks when healthy and `machine.checks-allowed.<machineKey>`
+  (account scope `all`, default ON, person-only in Settings › Your computers)
+  is not turned off; busy computers, opted-out computers, `mac_desktop` /
+  `app_control`, and DAEX Cloud always ask.
 - **Never lose work there.** Unpushed commits or uncommitted edits made in the
   copy refuse a sync and name the files. `--code as-is` runs in the copy as it
   is; `--code fresh` resets anyway (old names `--no-sync`, `--discard`).

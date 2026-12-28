@@ -11,7 +11,7 @@ import {
   type McpAccountState,
   type TunnelRelayEnv,
 } from "./relayShared";
-import { fetchDurableObject } from "../../worker-common/src/cloudflareTransient";
+import { cloudflareTransientKind, fetchDurableObject } from "../../worker-common/src/cloudflareTransient";
 
 /**
  * ADE MCP account membership. Two halves live in the same Durable Object
@@ -165,14 +165,16 @@ export async function desiredMcpAccount(machineKey: string, enabled: boolean, ac
   return desired;
 }
 
-/** Adds this machine to, or removes it from, an account object. True when it took. */
+type MembershipFailure = "refused" | "unavailable" | "exception" | "transient";
+
+/** Adds this machine to, or removes it from, an account object. Null when it took. */
 async function putMcpAccountMember(
   env: TunnelRelayEnv,
   accountKey: string,
   machineKey: string,
   op: "add" | "remove",
   reason: McpAccountLeaveReason = "moved",
-): Promise<boolean> {
+): Promise<MembershipFailure | null> {
   const id = env.TUNNEL.idFromName(mcpAccountObjectName(accountKey));
   try {
     // Adding or removing twice leaves the same list, so a retry is safe.
@@ -185,16 +187,17 @@ async function putMcpAccountMember(
       { retry: "replayable" },
     );
     await response.body?.cancel();
-    if (response.ok) return true;
+    if (response.ok) return null;
     logTunnel(`mcp_account_${op}_failed`, { machineKey: machineKey.slice(0, 8), account: accountKey.slice(0, 8), status: response.status });
+    return response.status >= 500 ? "unavailable" : "refused";
   } catch (error) {
     logTunnel(`mcp_account_${op}_failed`, {
       machineKey: machineKey.slice(0, 8),
       account: accountKey.slice(0, 8),
       error: error instanceof Error ? error.name : "unknown",
     });
+    return cloudflareTransientKind(error) ? "transient" : "exception";
   }
-  return false;
 }
 
 type McpAccountReconcile = {
@@ -202,6 +205,7 @@ type McpAccountReconcile = {
   joined: string | null;
   /** False when a join or leave failed and must be retried. */
   settled: boolean;
+  failure?: MembershipFailure;
 };
 
 /**
@@ -252,15 +256,16 @@ export async function reconcileMcpAccount(
     return { joined, settled: true };
   }
 
-  let settled = true;
+  let failure: MembershipFailure | undefined;
   for (const key of [...leaving]) {
     const reason: McpAccountLeaveReason = key === offAccount ? "off" : "moved";
-    if (await putMcpAccountMember(env, key, machineKey, "remove", reason)) {
+    const failed = await putMcpAccountMember(env, key, machineKey, "remove", reason);
+    if (!failed) {
       leaving.delete(key);
       if (reason === "moved" && key === leftOff) await storage.delete(LEFT_OFF_KEY);
       logTunnel("mcp_account_left", { machineKey: machineKey.slice(0, 8), account: key.slice(0, 8), reason });
     } else {
-      settled = false;
+      failure = failed;
     }
   }
   // Joining the account it was off on clears the mark (the add below does so
@@ -271,10 +276,11 @@ export async function reconcileMcpAccount(
   // Still listed in LEAVING_KEY when its remove failed.
   if (stored && stored !== desired) await storage.delete(JOINED_KEY);
 
-  if (!desired) return { joined: null, settled };
-  if (joined === desired && stored === desired) return { joined, settled };
-  if (!(await putMcpAccountMember(env, desired, machineKey, "add"))) return { joined: null, settled: false };
+  if (!desired) return { joined: null, settled: !failure, failure };
+  if (joined === desired && stored === desired) return { joined, settled: !failure, failure };
+  const joinFailure = await putMcpAccountMember(env, desired, machineKey, "add");
+  if (joinFailure) return { joined: null, settled: false, failure: joinFailure };
   if (stored !== desired) await storage.put(JOINED_KEY, desired);
   logTunnel("mcp_account_joined", { machineKey: machineKey.slice(0, 8), account: desired.slice(0, 8) });
-  return { joined: desired, settled };
+  return { joined: desired, settled: !failure, failure };
 }

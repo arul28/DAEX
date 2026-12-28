@@ -35,6 +35,8 @@ import {
   type CtoArchiveQuery,
   type CtoArchivePage,
   type CtoRecallArchivedArgs,
+  type CtoGetLinearIssuePickerDataResult,
+  type NormalizedLinearIssue,
   type CursorAgentUsage,
   type CursorCloudAgentSummary,
   type CursorCloudArtifactDownload,
@@ -73,12 +75,13 @@ import { createAndroidDeviceNamespace } from "./androidDevice";
 import { createSurfaceStreamMembers } from "./surfaceStream";
 import { createComputerUseNamespace } from "./computerUse";
 import { createGithubNamespace, githubUnknownStatus } from "./githubStub";
-import { createLinearSignInMembers, disconnectLinear } from "./linearSignIn";
+import { createLinearSignInMembers, disconnectLinear, saveLinearKey } from "./linearSignIn";
 import { createProviderAccountsNamespace } from "./providerAccounts";
 import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
-import { assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
+import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
+import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
 import type { ExportHistoryArgs, ExportHistoryResult, ListOperationsArgs, OperationRecord } from "../../../shared/types/git";
 import { buildHistoryExport } from "../../../shared/historyExport";
 import { triggerBrowserDownload } from "../../lib/transcriptExport";
@@ -799,9 +802,12 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     getToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     ensureToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     onToolsCacheEvent: () => () => {},
-    // A secret never leaves the browser, and the host does not serve
-    // `ai.storeApiKey` (see syncRemoteCommandService): say so instead of
-    // sending a placeholder that a future handler would save as the key.
+    addProviderApiKey: async (args: ApiCredentialStoreArgs, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.addProviderApiKey", pin, client);
+      const result = await commands.call<{ saved: boolean }>("ai.addProviderApiKey", asRecord(args), mutation);
+      if (!result?.saved) throw new Error("The computer couldn’t save this key.");
+    },
+    // The legacy single-key replacement is desktop-only.
     storeApiKey: async () => {
       throw new Error(`Saving this API key is only available in the ${BRAND.NAME} desktop app on that machine.`);
     },
@@ -1314,12 +1320,11 @@ function createLocalPersistenceNamespaces(localState: AdapterInfra["localState"]
 }
 
 
-// Wired method-by-method on purpose. `cto.setLinearToken` takes any secret, so
-// the host refuses it from every paired device and it stays with the fallback
-// proxy here. The browser sign-in (`linearSignIn.ts`) is open to one: Linear
-// mints that token for a session the host made. The person's own browser may
-// also disconnect. The agent and issue-tracker actions below use their scoped
-// action domains, whose policy explicitly controls their reads and writes.
+// Wired method-by-method on purpose. The browser may sign in to Linear, save a
+// key and disconnect (`linearSignIn.ts`); the host takes the last two only from
+// the person's own phone or browser. The agent and issue-tracker actions below
+// use their scoped action domains, whose policy explicitly controls their reads
+// and writes.
 // The CTO page passes its home machine's pin (preload/global.d.ts `cto`): a
 // pin naming another machine must refuse, not read or create a CTO session on
 // this one. Values are the pin's argument position.
@@ -1505,6 +1510,7 @@ function createCtoNamespace(
       checkedAt: new Date().toISOString(),
     }),
     ...createLinearSignInMembers({ commands }),
+    setLinearToken: (args: { token: string }, pin?: RuntimePinArg) => saveLinearKey(commands, args, pin),
     clearLinearToken: (pin?: RuntimePinArg) => disconnectLinear(commands, pin),
     getLinearProjects: () => call("cto.getLinearProjects", {}, []),
     getLinearQuickView: () => call("cto.getLinearQuickView", {}, null),
@@ -1518,12 +1524,18 @@ function createCtoNamespace(
     listLinearProjectMilestones: (args?: unknown) => call("cto.listLinearProjectMilestones", args, []),
     uploadLinearFile: (args?: unknown) => call("cto.uploadLinearFile", args, null, false),
     updateLinearIssue: (args?: unknown) => call("cto.updateLinearIssue", args, null),
-    cancelLinearIssue: (issueId: string) => call(
-      "linear_issue_tracker.cancelIssue",
-      { argsList: [issueId] },
-      unavailableOnHost(`Linear issue cancellation is unavailable on the connected ${BRAND.NAME} host.`),
-      false,
-    ),
+    // No computer takes a cancel by name, so this is an edit to the team's Canceled state.
+    cancelLinearIssue: async (issueId: string) => {
+      const unavailable = unavailableOnHost(`Linear issue cancellation is unavailable on the connected ${BRAND.NAME} host.`);
+      const issue = await call<NormalizedLinearIssue | null>("cto.getLinearIssue", { issueId }, unavailable);
+      if (!issue) throw new Error("Linear did not return that issue.");
+      if (issue.stateType === "completed" || issue.stateType === "canceled") return { canceled: false, issue };
+      const { states } = await call<CtoGetLinearIssuePickerDataResult>("cto.getLinearIssuePickerData", {}, unavailable);
+      const canceled = states.find((state) => state.type === "canceled" && state.teamKey === issue.teamKey);
+      if (!canceled) throw new Error(`Team ${issue.teamKey} has no Canceled state.`);
+      const updated = await call<NormalizedLinearIssue | null>("cto.updateLinearIssue", { issueId: issue.id, stateId: canceled.id }, unavailable, false);
+      return { canceled: true, issue: updated };
+    },
     countLinearIssues: (args?: unknown) => call("cto.countLinearIssues", args, { counts: {} }),
     getLinearCustomViews: () => call("cto.getLinearCustomViews", {}, []),
     // An older host without these commands: preferences reject (the list uses

@@ -17,6 +17,7 @@ import type {
   ChatLaunchStageStatus,
 } from "./types/chatLaunch";
 import { BRAND } from "./brand";
+import { normalizeSessionLeadConfig } from "./lead";
 import { normalizeSessionWorkGroup } from "./workGroups";
 
 /**
@@ -207,6 +208,23 @@ function copyChatSetting<K extends keyof ChatLaunchChatSettings>(
 }
 
 /**
+ * Who started the launch's chat, as the finished chat will carry it: from its
+ * create args, or from the grant a DAEX Cloud launch carries instead
+ * (`withCloudParentGrant` moves it there). `madeBy` is not it: a chat can
+ * start another that does not report to it.
+ */
+function chatLaunchLineage(launch: ChatLaunchArgs): Pick<ChatLaunchSnapshot, "orchestrationParentSessionId" | "spawnKind"> {
+  const grant = (launch as { parentGrant?: { parentSessionId?: unknown; spawnKind?: unknown } | null }).parentGrant;
+  const create = launch.kind === "cli" ? launch.cli : launch.chat?.create;
+  const own = create?.orchestrationParentSessionId?.trim();
+  const parent = own || (typeof grant?.parentSessionId === "string" ? grant.parentSessionId.trim() : "");
+  if (!parent) return {};
+  // No kind makes a subagent, as the chat service and the computer (`readCloudParentGrant`) read it.
+  const kind = own ? create?.spawnKind : grant?.spawnKind;
+  return { orchestrationParentSessionId: parent, spawnKind: kind === "peer" ? "peer" : "subagent" };
+}
+
+/**
  * The one constructor for a launch's first snapshot. The host builds it in
  * `start`; a client builds the identical optimistic copy before the host
  * answers, so the two never disagree about title, prompt, or stages.
@@ -228,7 +246,8 @@ export function createChatLaunchSnapshot(args: {
   const kind = chatLaunchKindOf(launch.kind);
   const prompt = String(launch.prompt ?? "");
   const chat = kind === "chat" ? launch.chat : undefined;
-  const workGroup = chat ? normalizeSessionWorkGroup(chat.create.workGroup) : null;
+  const workGroup = normalizeSessionWorkGroup(kind === "cli" ? launch.cli?.workGroup : chat?.create.workGroup);
+  const lead = chat ? normalizeSessionLeadConfig(chat.create.lead) : null;
   return {
     launchId: launch.launchId,
     kind,
@@ -250,6 +269,8 @@ export function createChatLaunchSnapshot(args: {
     },
     modelId: launch.modelId ?? chat?.create.modelId ?? null,
     ...(workGroup ? { workGroup } : {}),
+    ...(lead ? { lead } : {}),
+    ...(kind !== "lane" ? chatLaunchLineage(launch) : {}),
     chatSettings: chat ? chatLaunchChatSettings(chat.create) : null,
     phase: "running",
     stages: [
@@ -540,6 +561,11 @@ export const CHAT_LAUNCH_REFUSED_TITLE = "Couldn't start this lane";
 /** The setup card's title for a launch the person cancelled. */
 export const CHAT_LAUNCH_CANCELLED_TITLE = "Lane setup cancelled";
 
+/** The launch ended because its lane was deleted, and nothing failed (`CloudLaunchRecord.computerDeleted`). */
+export const CHAT_LAUNCH_LANE_DELETED_TITLE = "This lane was deleted";
+export const isChatLaunchLaneDeleted = (snapshot: Pick<ChatLaunchSnapshot, "phase" | "cloud">): boolean =>
+  snapshot.cloud?.computerGone === true && isChatLaunchTerminal(snapshot.phase);
+
 export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number): AdeCardPayload {
   const context = { kind: snapshot.kind, templateName: snapshot.templateName };
   // Its open steps read "skipped", so the cancel decides before the steps do.
@@ -580,6 +606,8 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
   const refused = isChatLaunchRefused(snapshot);
   const title = refused
     ? CHAT_LAUNCH_REFUSED_TITLE
+    : isChatLaunchLaneDeleted(snapshot)
+    ? CHAT_LAUNCH_LANE_DELETED_TITLE
     : cancelled
     ? CHAT_LAUNCH_CANCELLED_TITLE
     : failed

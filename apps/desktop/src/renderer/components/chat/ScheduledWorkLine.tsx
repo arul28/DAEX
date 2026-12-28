@@ -254,7 +254,6 @@ export function WakeChainChip({
       data-wake-chain={chainId}
       className="inline-flex shrink-0 items-center gap-1 rounded font-mono tabular-nums text-[length:calc(var(--chat-font-size)*10/14)] text-fg/45 outline-none transition-colors hover:text-fg/85 focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-300/40"
     >
-      <span className="text-fg/25" aria-hidden>·</span>
       <span>+{label}</span>
       {open
         ? <CaretDown size={9} weight="bold" className="shrink-0" aria-hidden />

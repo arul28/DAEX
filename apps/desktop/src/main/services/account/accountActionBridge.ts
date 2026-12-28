@@ -6,6 +6,8 @@ import {
 } from "../../../shared/types/accountStore";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { isRecord } from "../../../shared/guards";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
+import { isInCapturedIpcCall } from "../../sentry/ipcCallScope";
 
 /** An older brain's answer to a machine method it does not have. */
 const MACHINE_ROUTE_MISSING = /\bMethod not found\b|is unavailable in this runtime/i;
@@ -112,6 +114,8 @@ export type AccountActionBridgeOptions<TRow> = {
 type CallOptions = AccountStoreWriteOptions & {
   /** Treat a bare false action result as a rejected write. */
   rejectFalse?: boolean;
+  /** Optional settings value observed by the writer before editing. */
+  expectedValue?: unknown;
   /** Device id allowed to rotate a vaulted refresh grant. */
   refreshOwner?: string | null;
   /** The vault revision a write replaces; see `AccountVaultWriteOptions`. */
@@ -125,6 +129,7 @@ function writeOptionsArg(callOptions: CallOptions): Record<string, unknown> | un
   if (callOptions.expectedAccountUserId !== undefined) {
     extra.expectedAccountUserId = callOptions.expectedAccountUserId;
   }
+  if (callOptions.expectedValue !== undefined) extra.expectedValue = callOptions.expectedValue;
   if (callOptions.refreshOwner !== undefined) {
     extra.refreshOwner = callOptions.refreshOwner;
   }
@@ -158,6 +163,7 @@ export function createAccountActionBridge<TRow>(options: AccountActionBridgeOpti
     callOptions: CallOptions = {},
   ): Promise<AccountStoreResult<T>> => {
     let viaMachineMethod = false;
+    const delegated = isInCapturedIpcCall();
     try {
       const pool = options.getPool();
       if (!pool) return unavailable<T>();
@@ -199,6 +205,13 @@ export function createAccountActionBridge<TRow>(options: AccountActionBridgeOpti
       // answer, not its internal text.
       if (viaMachineMethod && (isUnsupportedAdeActionError(error) || MACHINE_ROUTE_MISSING.test(message))) {
         return unavailable<T>();
+      }
+      // A project action outside captured IPC is already reported by the host.
+      // The machine method has no action reporter, and neither route throws on to IPC.
+      if ((delegated || viaMachineMethod) && (options.domain === "account_settings" || options.domain === "account_vault")) {
+        reportDesktopFailure(options.domain, action, error, {
+          route: viaMachineMethod ? "machine" : "project", outcome: "unavailable",
+        });
       }
       return {
         ok: false,

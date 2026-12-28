@@ -19,12 +19,12 @@ import { PROVIDER_REMEDIATION, REMEDIATION_PROVIDERS } from "../../../shared/pro
 import { CURSOR_WINDOWS_ARM_BLOCKER } from "../../../shared/providerPlatformSupport";
 import type { ShippedProvider } from "../../../shared/providers";
 
-const readClaudeCredentials = vi.fn(async (): Promise<unknown> => null);
+const readClaudeFileLogin = vi.fn(async (): Promise<unknown> => null);
 const readCodexCredentials = vi.fn(async (): Promise<unknown> => null);
 const getCachedCliAuthStatuses = vi.fn((): { cli: string; authenticated: boolean }[] => []);
 
 vi.mock("./providerCredentialSources", () => ({
-  readClaudeCredentials: (...args: unknown[]) => readClaudeCredentials(...(args as [])),
+  readClaudeFileLogin: (...args: unknown[]) => readClaudeFileLogin(...(args as [])),
   readCodexCredentials: (...args: unknown[]) => readCodexCredentials(...(args as [])),
 }));
 
@@ -162,8 +162,8 @@ function realAuthFor(
 
 beforeEach(() => {
   resetProviderStatusProbeForTests();
-  readClaudeCredentials.mockReset();
-  readClaudeCredentials.mockResolvedValue(null);
+  readClaudeFileLogin.mockReset();
+  readClaudeFileLogin.mockResolvedValue(null);
   readCodexCredentials.mockReset();
   readCodexCredentials.mockResolvedValue(null);
   getCachedCliAuthStatuses.mockReset();
@@ -470,12 +470,12 @@ describe("probeProviderStatuses — Claude credential ladder", () => {
   } satisfies ProviderStatusProbeOptions;
 
   it("rung 1: reports a subscription from the credentials file without spawning", async () => {
-    readClaudeCredentials.mockResolvedValue({ accessToken: "t", source: "claude-credentials-file" });
+    readClaudeFileLogin.mockResolvedValue({ source: "claude-credentials-file" });
     const { spawn, calls } = createSpawn({ stdout: "" });
     const report = await probeProviderStatuses(realAuthFor("claude", { ...installedClaude, spawn }));
 
     expect(report.providers.claude).toMatchObject({ authenticated: true, authMethod: "subscription" });
-    expect(readClaudeCredentials).toHaveBeenCalledWith({ allowKeychain: false });
+    expect(readClaudeFileLogin).toHaveBeenCalledWith(undefined);
     expect(calls).toHaveLength(0);
   });
 

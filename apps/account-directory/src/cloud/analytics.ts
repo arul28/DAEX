@@ -1,9 +1,10 @@
+import * as Sentry from "@sentry/cloudflare";
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
-import type { CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
+import type { CloudBackupFailurePhase, CloudRestoreResult, CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
 import { isDeletedAccountKey } from "./deletedAccount";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { readClerkUser } from "./email";
-import { logCloud, type CloudEnv } from "./store";
+import { admitThrottledReport, logCloud, reportOutage, sendCloudFailure, type CloudDb, type CloudEnv } from "./store";
 
 /**
  * ADE Cloud's server-side product analytics (docs/logging.md, "ADE Cloud
@@ -145,6 +146,97 @@ function hold(waitUntil: CloudWaitUntil, work: Promise<void>): void {
     logCloud("cloud.analytics_capture_failed", { message: error instanceof Error ? error.name : "unknown" });
   });
   (waitUntil ?? runtimeWaitUntil)?.(quiet);
+}
+
+type WorkReason = CloudRestoreResult | "backup_not_current" | "backup_never_saved" | "backup_incomplete"
+  | "prepare_stop_failed" | "backup_unsupported" | "computer_awake" | "computer_deleting" | "work_changed"
+  | "other" | "too_large" | "read_failed" | "save_failed" | "older_version" | "ignored_not_saved"
+  | "free_check" | "free_push" | "free_recheck"
+  | "not_found" | "exception" | "without_copy" | "gone" | "without_computer" | "after_retry";
+
+export type BackupSaveFailure =
+  | { code: "lane_failed"; step: Exclude<CloudBackupFailurePhase, "interrupted"> }
+  | { code: "report_incomplete"; step: "report" }
+  | { code: "fingerprint_missing" | "backup_missing" | "fingerprint_mismatch"; step: "verify" };
+
+// The cached SDK compares consecutive messages without tags or a time limit. A later hourly report
+// can be identical, so alternate between two fixed forms when the same failure recurs.
+let lastBackupTitle = "";
+
+export function workPlatform(owner: { type?: string | null; provider?: string | null }) {
+  return owner.provider === "nomac" || owner.type === "mac" ? "mac" : owner.type ? "linux" : "unknown";
+}
+
+/** Closed values only. A report id deduplicates upload retries. No paths, instance ids or exception text in properties. */
+export function captureCloudWork(
+  env: CloudDb & AnalyticsEnv, owner: { user_id: string; type?: string | null; provider?: string | null },
+  action: "save" | "save_before_delete" | "delete" | "free" | "restore_listing" | "restore_files" | "restore_extras",
+  outcome: "completed" | "failed" | "held" | "pending" | "partial" | "current",
+  reason: WorkReason | null, now: number, reportId?: string, saveFailures?: readonly BackupSaveFailure[],
+): void {
+  // Even a synchronous SDK or waitUntil error must leave the original result intact.
+  try {
+    if (isDeletedAccountKey(owner.user_id)) return;
+    const platform = workPlatform(owner);
+    if (action === "save" && outcome === "failed" && saveFailures) {
+      const event = "cloud.backup_save_failed";
+      for (const { code, step } of saveFailures) {
+        if (!admitThrottledReport([event, platform, code, step].join(":"), now)) continue;
+        try {
+          const title = `${event}: ${platform} ${code} (${step})`;
+          lastBackupTitle = lastBackupTitle === title ? `${title} (repeat)` : title;
+          const tags = { area: "cloud", component: platform, failure_code: code, failure_step: step };
+          Sentry.withScope(scope => {
+            scope.addEventProcessor(({ event_id, timestamp, platform, release, dist, environment }, hint) => {
+              // Attachments travel beside the event. Leave the caller's scope intact for other captures.
+              hint.attachments = [];
+              return {
+                event_id, timestamp, platform, release, dist, environment,
+                message: event, level: "warning", fingerprint: [event],
+                tags: { worker: "ade-account-directory", ...tags },
+              };
+            });
+            Sentry.captureMessage(lastBackupTitle, { level: "warning", fingerprint: [event], tags });
+          });
+        } catch {
+          // A broken SDK must not prevent the existing PostHog report or the other phases.
+        }
+      }
+    }
+    // A blocked deletion is normally the safety check doing its job. Count bursts even without PostHog.
+    if (outcome === "held" && (reason === "backup_never_saved" || reason === "backup_not_current" || reason === "backup_incomplete" || reason === "backup_unsupported")) {
+      // The window may mix causes and operations. These tags describe only the triggering refusal.
+      hold(undefined, reportOutage(env, "cloud.backup_refusals_spike", { component: platform, code: reason, step: action }, now,
+        { key: "cloud_backup_refusals_" + platform, windowMs: 10 * MINUTE_MS }));
+    }
+    if (action.startsWith("restore_") && (outcome === "failed" || outcome === "partial")) {
+      const event = outcome === "partial" ? "cloud.restore_incomplete" : "cloud.restore_failed";
+      const meta = { component: platform, step: action, code: reason };
+      logCloud(event, meta);
+      if (admitThrottledReport([event, platform, action, reason].join(":"))) sendCloudFailure(event, meta);
+    }
+    if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+    hold(undefined, (async () => {
+      await sendAccountEvent(env, owner.user_id, {
+        event: "ade_cloud_work",
+        uuid: reportId ? await uuidFromSeed(["cloud-work", owner.user_id, action, outcome, reason, reportId].join(":")) : crypto.randomUUID(),
+        timestamp: new Date(now).toISOString(),
+        properties: { client: "account", action, outcome, platform, ...(reason ? { reason } : {}), $geoip_disable: true },
+      });
+    })());
+  } catch {
+    logCloud("cloud.work_capture_failed", { action, outcome });
+  }
+}
+
+/** Never forward an open-ended error code from the provider. */
+export function workRefusal(code: string): WorkReason {
+  switch (code) {
+    case "backup_not_current": case "backup_never_saved": case "backup_incomplete":
+    case "prepare_stop_failed": case "backup_unsupported": case "computer_awake":
+    case "computer_deleting": case "work_changed": return code;
+    default: return "other";
+  }
 }
 
 /**
@@ -458,7 +550,7 @@ export function captureGithubAppConnect(
  * - `cancelled`: the person cancelled the start in the step.
  * - `free_model`: the chat started on DAEX Free Models instead.
  */
-export type CloudSignInStep = "shown" | "code_sent" | "code_refused" | "signed_in" | "timed_out" | "cancelled" | "free_model";
+export type CloudSignInStep = "shown" | "code_sent" | "code_refused" | "signed_in" | "timed_out" | "cancelled" | "free_model" | "switched_model";
 /** Which screen acted; `computer` for the computer's own reports. */
 export type CloudSignInClient = "desktop" | "web" | "ios" | "computer";
 
@@ -706,7 +798,7 @@ export type FreeModelsRefusalCode = CloudFreeModelsErrorCode | "provider_rate_li
 /**
  * Which rule refused, for the codes that several rules share:
  * - `gate`: a rule before any limit (switch, GitHub lock, yes, watcher, country);
- * - `paused` / `slowed`: no card asked for in too long (`free_models_no_cards`, a 403 or the 429 OpenCode waits out);
+ * - `paused` / `slowed`: no card requested for too long, a background turn or an upstream per-user slowdown;
  * - `account_minute` / `global_minute`: the account's minute, or every account's minute together (429s);
  * - `daily`: the account's daily bar is used up (`free_models_limit`, a 403);
  * - `unverified_daily`: the own-key day of an account with neither GitHub nor a card is used up (`free_models_connect_github`);

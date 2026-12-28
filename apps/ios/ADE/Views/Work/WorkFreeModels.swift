@@ -1,14 +1,13 @@
 import Foundation
 import SwiftUI
 
-/// Free models: models a person can chat with without any paid plan, account
-/// or key. The picker's Free page lists them, a machine with nothing signed in
-/// starts new chats on one, and a new person's sign-in card offers them.
+/// Free models let a person chat without their own provider account or key.
+/// The picker, new chats and the sign-in card use this catalog.
 ///
 /// Mirrors `apps/desktop/src/shared/freeModels.ts` (the rule, badges, sources
 /// and `pickFreeDefaultModelId`) and `apps/desktop/src/shared/adeFreeModels.ts`
 /// (the ADE Free Models table); keep them together. Two sources: OpenCode Zen's
-/// free tier, served only to OpenCode, and ADE Free Models (Gravity's models,
+/// free tier, served only to OpenCode, and DAEX Free Models (models
 /// paid for by the sponsored cards in their chats, so they are ad-supported).
 /// Rows carry a source and a badge, so each source is a tab on the Free page.
 
@@ -58,7 +57,7 @@ func workFreeModelSourceLabel(_ source: String) -> String {
 /// Who made a DAEX Free Model (`AdeFreeModelMaker`): its name on the row, and
 /// the key its logo goes by in `providerAssetName`.
 enum WorkAdeFreeModelMaker: String, Equatable {
-  case deepseek, zai, openai, meta
+  case deepseek, zai, openai, meta, minimax, anthropic, particle
 
   var label: String {
     switch self {
@@ -66,23 +65,67 @@ enum WorkAdeFreeModelMaker: String, Equatable {
     case .zai: return "Z.ai"
     case .openai: return "OpenAI"
     case .meta: return "Meta"
+    case .minimax: return "MiniMax"
+    case .anthropic: return "Anthropic"
+    case .particle: return "Particle"
     }
   }
 
   /// `openai` folds to Codex's mark on this app's rows, so OpenAI's own has its own key.
-  var logoKey: String { self == .openai ? workOpenAIMakerLogoKey : rawValue }
+  var logoKey: String {
+    switch self {
+    case .openai: return workOpenAIMakerLogoKey
+    case .anthropic: return "maker-anthropic"
+    default: return rawValue
+    }
+  }
 }
 
-/// How fast a model uses the day's allowance (`AdeFreeModelCost`). Words, never prices.
+/// Relative use of the daily free limit. Both low-cost tiers share one bar.
 enum WorkAdeFreeModelCost: Equatable {
   case veryLow, low, medium, high
 
   var label: String {
     switch self {
-    case .veryLow: return "Very low cost"
-    case .low: return "Low cost"
-    case .medium: return "Medium cost"
-    case .high: return "High cost"
+    case .veryLow, .low: return "Low usage"
+    case .medium: return "Med usage"
+    case .high: return "High usage"
+    }
+  }
+
+  fileprivate var gauge: (bars: Int, tint: Color) {
+    switch self {
+    case .veryLow, .low: return (1, ADEColor.success)
+    case .medium: return (2, ADEColor.warning)
+    case .high: return (3, ADEColor.danger)
+    }
+  }
+}
+
+/// The same usage indicator on selectable, Plus and recovery rows.
+struct WorkFreeModelUsage: View {
+  let cost: WorkAdeFreeModelCost
+  let unlimited: Bool
+
+  var body: some View {
+    if unlimited {
+      ADEKitTag(text: "Unlimited", tone: .ok, keepsCase: true)
+    } else {
+      let gauge = cost.gauge
+      HStack(spacing: 4) {
+        HStack(alignment: .bottom, spacing: 2) {
+          ForEach(1...3, id: \.self) { bar in
+            RoundedRectangle(cornerRadius: 1)
+              .fill(bar <= gauge.bars ? gauge.tint : ADEColor.textMuted.opacity(0.28))
+              .frame(width: 3, height: CGFloat(2 + 3 * bar))
+          }
+        }
+        .accessibilityHidden(true)
+        Text(cost.label)
+          .font(.caption2.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      .fixedSize()
     }
   }
 }
@@ -95,6 +138,9 @@ struct WorkAdeFreeModel: Equatable {
   let cost: WorkAdeFreeModelCost
   /// Wears a "New" tag in the picker. Cleared a few weeks after its release.
   var isNew = false
+  var paidOnly: Bool = false
+  var contextWindow = 128_000
+  var maxOutputTokens = 32_000
   /// The alias of the model that took this one's place: the picker leaves this
   /// one out wherever the newer one runs.
   var replacedBy: String? = nil
@@ -114,6 +160,7 @@ let workAdeFreeOpenCodeProviderId = "ade-free"
 
 /// The last release without the models DAEX's own key runs (`BEFORE_OWN_KEY_MODELS`).
 private let workBeforeOwnKeyModels = "1.2.147-beta.1"
+private let workBeforeExpandedFreeModels = "1.2.154-beta.13"
 
 /// In the picker's order: the one that uses the day's allowance slowest first.
 /// What a new chat starts on is `workAdeFreeDefaultAliases`, never this order.
@@ -129,21 +176,41 @@ let workAdeFreeModels: [WorkAdeFreeModel] = [
   ),
   WorkAdeFreeModel(
     alias: "deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash 1017", maker: .deepseek, cost: .veryLow,
-    replacedBy: "deepseek-v4.1-flash-1214",
     reasoningTiers: ["none", "low", "high", "max"], defaultReasoningEffort: "high"
   ),
   WorkAdeFreeModel(
-    alias: "muse-ember-1.1", displayName: "Muse Ember 1.1", maker: .meta, cost: .low, isNew: true,
+    alias: "muse-ember-1.1", displayName: "Muse Ember 1.1", maker: .meta, cost: .veryLow, isNew: true,
     reasoningTiers: ["minimal", "low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "high",
     afterRelease: workBeforeOwnKeyModels
   ),
   WorkAdeFreeModel(
-    alias: "gpt-6.1-terra", displayName: "GPT-6.1 Terra", maker: .openai, cost: .medium, isNew: true,
+    alias: "minimax-m3.1-flash", displayName: "MiniMax M3.1 Flash", maker: .minimax, cost: .veryLow, isNew: true,
+    reasoningTiers: ["low", "medium", "high"], defaultReasoningEffort: "medium",
+    afterRelease: workBeforeExpandedFreeModels
+  ),
+  WorkAdeFreeModel(
+    alias: "gpt-6-luna", displayName: "GPT-6 Luna", maker: .openai, cost: .veryLow, isNew: true,
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "medium",
+    afterRelease: workBeforeExpandedFreeModels
+  ),
+  WorkAdeFreeModel(
+    alias: "claude-haiku-5-5", displayName: "Claude Haiku 5.5", maker: .anthropic, cost: .veryLow, isNew: true,
+    contextWindow: 80_000, maxOutputTokens: 16_000,
+    reasoningTiers: ["low", "medium", "high", "max"], defaultReasoningEffort: "medium",
+    afterRelease: workBeforeExpandedFreeModels
+  ),
+  WorkAdeFreeModel(
+    alias: "particle-1", displayName: "Particle-1", maker: .particle, cost: .low, isNew: true, paidOnly: true,
+    reasoningTiers: ["low", "medium", "high"], defaultReasoningEffort: "high",
+    afterRelease: workBeforeExpandedFreeModels
+  ),
+  WorkAdeFreeModel(
+    alias: "gpt-6.1-terra", displayName: "GPT-6.1 Terra", maker: .openai, cost: .medium, isNew: true, paidOnly: true,
     reasoningTiers: ["none", "low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "medium",
     afterRelease: workBeforeOwnKeyModels
   ),
   WorkAdeFreeModel(
-    alias: "gpt-6.2-sol", displayName: "GPT-6.2 Sol", maker: .openai, cost: .high, isNew: true,
+    alias: "gpt-6.2-sol", displayName: "GPT-6.2 Sol", maker: .openai, cost: .high, isNew: true, paidOnly: true,
     reasoningTiers: ["low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "low",
     afterRelease: workBeforeOwnKeyModels
   ),
@@ -212,19 +279,20 @@ func workAdeFreeDayIsUsed(_ message: String) -> Bool {
 }
 
 /// A refusal of one DAEX Free Model while others run (`adeFreeModelsRefusal.ts`),
-/// by the server's code: no ad could be served on this connection, an account
-/// without GitHub used its smaller day, or the model's day is over.
+/// by the server's code for ad delivery, verification, plan or usage limits.
 enum WorkAdeFreeHeldRefusal: String {
   case noAds = "free_models_no_ads"
   case connectGitHub = "free_models_connect_github"
   case modelDayOver = "free_models_limit"
+  case planRequired = "free_models_plan_required"
 
   /// The card's title; the first two are the host's too (`adeFreeModelsHeldPresentation`).
   var title: String {
     switch self {
     case .noAds: return "This model needs ads"
-    case .connectGitHub: return "Connect GitHub to keep going"
-    case .modelDayOver: return "Today's free use is over"
+    case .connectGitHub: return "Free model limit reached"
+    case .planRequired: return "Included with \(Brand.name) Plus"
+    case .modelDayOver: return "Daily free limit reached"
     }
   }
 }
@@ -236,8 +304,12 @@ func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeld
   func carries(_ refusal: WorkAdeFreeHeldRefusal) -> Bool {
     message.contains(refusal.rawValue) || detail?.contains(refusal.rawValue) == true
   }
+  if workAdeFreeDayIsUsed(message) { return .modelDayOver }
+  if carries(.planRequired) || message.contains("This free model is included with \(Brand.name) Plus") { return .planRequired }
   if carries(.noAds) { return .noAds }
   if carries(.connectGitHub) { return .connectGitHub }
+  if message.localizedCaseInsensitiveContains("used today's allowance for this model") { return .modelDayOver }
+  if carries(.modelDayOver), message.localizedCaseInsensitiveContains("daily free limit reached") { return .modelDayOver }
   let dayOver = message.range(of: "(comes back|resets) \(workAdeFreeResetWords)", options: [.regularExpression, .caseInsensitive]) != nil
   return carries(.modelDayOver) && dayOver ? .modelDayOver : nil
 }
@@ -317,11 +389,10 @@ let workFreeModelFallbackDefaultId = "opencode/opencode/big-pickle"
 
 /// What the account has to run a chat with on DAEX Cloud (`CloudSignInFacts`
 /// in `shared/freeModels.ts`): DAEX Cloud's sign-ins not all switched off, a
-/// saved DAEX Cloud key, a Claude pass, a carried sign-in that reaches DAEX Cloud.
+/// saved DAEX Cloud key, a carried sign-in that reaches DAEX Cloud.
 struct WorkCloudSignInFacts: Equatable {
   let signInsEnabled: Bool
   let savedKey: Bool
-  let claudePass: Bool
   let signInOn: Bool
 
   /// From `GET /cloud/sign-ins` (`cloudSignInFactsOfSignIns`). Nil when not
@@ -332,7 +403,6 @@ struct WorkCloudSignInFacts: Equatable {
     guard let signIns, !signIns.unknown, !signIns.carried.isEmpty else { return nil }
     signInsEnabled = signIns.carriedOn?.enabled ?? true
     savedKey = signIns.signIns.contains(where: { $0.saved })
-    claudePass = signIns.claudePasses > 0
     signInOn = (signIns.carriedOn?.providers ?? signIns.carried).values.contains(true)
   }
 }
@@ -343,22 +413,29 @@ struct WorkCloudSignInFacts: Equatable {
 /// DAEX Cloud chat on a free model.
 func workCloudNothingSignedIn(_ facts: WorkCloudSignInFacts?) -> Bool? {
   guard let facts, facts.signInsEnabled else { return nil }
-  return !facts.savedKey && !facts.claudePass && !facts.signInOn
+  return !facts.savedKey && !facts.signInOn
 }
 
-/// The free model a new DAEX Cloud chat starts on when the account has
-/// nothing to run one with there, or nil (`cloudChatFreeDefaultModelId` in
-/// `shared/freeModels.ts`): the first of `workAdeFreeDefaultAliases` DAEX Cloud
-/// lists while they run for this person, their day has room left and they have not
-/// said no (the first message asks, in `submitOnCloud`), else OpenCode Zen's
-/// (`workZenFreeDefaultModelId`).
+/// The server can exempt a hosted model from the bar while it has capacity.
+func workDaexFreeModelSkipsBar(_ modelId: String, free: CloudFreeModelsState?) -> Bool {
+  guard let id = workAdeFreeModel(modelId: modelId)?.id else { return false }
+  return free?.noBarModelIds?.contains(id) == true
+}
+
+/// Consent is checked separately because a new chat can ask on first send.
+func workDaexFreeModelsRunNow(_ free: CloudFreeModelsState, now: Date = Date()) -> Bool {
+  guard free.available, free.locked == nil, free.throttle != CloudFreeModelsState.paused else { return false }
+  return free.usage?.at(now).leftPercent != 0 || free.noBarModelIds?.isEmpty == false
+}
+
+/// Mirror cloudChatFreeDefaultModelId. At zero, skip any preference that would need the bar.
 func workCloudFreeDefaultModelId(freeModels: CloudFreeModelsState?, listedModelIds: [String]) -> String? {
-  if let freeModels, freeModels.available, freeModels.locked == nil,
-     freeModels.throttle != CloudFreeModelsState.paused,
-     freeModels.consent != CloudSponsoredState.declined,
-     freeModels.usage.map({ $0.at(Date()).leftPercent > 0 }) ?? true {
+  let now = Date()
+  if let freeModels, workDaexFreeModelsRunNow(freeModels, now: now), freeModels.consent != CloudSponsoredState.declined {
+    let empty = freeModels.usage?.at(now).leftPercent == 0
     for alias in workAdeFreeDefaultAliases {
-      if let id = listedModelIds.first(where: { workAdeFreeModel(modelId: $0)?.alias == alias }) { return id }
+      if let id = listedModelIds.first(where: { workAdeFreeModel(modelId: $0)?.alias == alias }),
+         !empty || workDaexFreeModelSkipsBar(id, free: freeModels) { return id }
     }
   }
   return workZenFreeDefaultModelId(listedModelIds: listedModelIds)
@@ -479,7 +556,7 @@ func workAdeFreeAccountModelOptions(_ state: CloudFreeModelsState) -> [WorkModel
       AgentChatModelInfo(
         id: model.id,
         displayName: model.displayName,
-        description: "Ad-supported, free on any plan",
+        description: model.paidOnly ? "Ad-supported on Plus, Pro and Max" : "Ad-supported on every plan",
         isDefault: false,
         reasoningEfforts: model.reasoningTiers.map { AgentChatModelReasoningEffort(effort: $0, description: "\($0) reasoning") },
         defaultReasoningEffort: model.defaultReasoningEffort,
@@ -1093,7 +1170,7 @@ struct WorkFreeModelsConsentSheet: View {
         VStack(alignment: .leading, spacing: 8) {
           fact("gift", CloudFreeModelsState.sheetLead)
           fact("megaphone", CloudFreeModelsState.sheetAds)
-          fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetGravity)
+          fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetPartner)
           fact("lock.open", CloudFreeModelsState.sheetPrivate)
           fact("hand.raised", CloudFreeModelsState.sheetIPhoneTracking)
         }
@@ -1618,7 +1695,10 @@ struct WorkFreeModelsChatNotice: View {
       }
     }
     if state.throttle == CloudFreeModelsState.paused { return ("pause.circle", CloudFreeModelsState.pausedLine, nil) }
-    if state.throttle != nil { return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine, nil) }
+    // A background report can linger briefly after this chat returns to the foreground.
+    if state.throttle == CloudFreeModelsState.slowed, state.throttleReason != "background" {
+      return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine, nil)
+    }
     return nil
   }
 

@@ -181,6 +181,18 @@ Create disables issue types with required fields the form cannot fill.
 `projects`, `list`, `issue`, `create`, `edit`, `comment`, `transition`, `assign`,
 `label`, `unlabel` (JSON by default, `--text` for a receipt).
 
+## When an issue can't be changed
+
+`lib/changeBlocked.ts` gives the reason: no computer with the project is online,
+so the account answers and only reads, or on DAEX Web the computer is too old to
+take the change from a browser. The three viewers and "New issue" then stay open,
+dim their controls and show that reason with the next step
+(`IssueChangeBlockedNotice`).
+
+A save with no answer from the computer may still have been made. The page then
+says to check before another try, so nobody adds a comment or an issue twice
+(`issueSaveFailure`).
+
 ## With no computer: reads through the account
 
 A DAEX Cloud tab and the web read Linear and Jira through the account server
@@ -192,7 +204,9 @@ logged or returned):
 | `POST /cloud/integrations/jira/search` | `{ origin, jql, fields?, maxResults?, nextPageToken? }` | `{ siteUrl, issues, nextPageToken }` |
 | `POST /cloud/integrations/jira/issue` | `{ origin, key }` | `{ siteUrl, issue }` with comments |
 
-- Only `https://<site>.atlassian.net` (`jira_site_unsupported`, 409). Reads only;
+- Only `https://<site>.atlassian.net` (`jira_site_unsupported`, 409). A saved API
+  token that Jira does not accept is `jira_refused` (409), and the status then says
+  so; `jira_not_connected` means that nothing is saved. Reads only;
   Linear and Jira together allow 30 requests a minute per account. An older
   server's 404 keeps the computer path.
 - `integrationReads.ts` answers status, lists, one issue and comments; writes

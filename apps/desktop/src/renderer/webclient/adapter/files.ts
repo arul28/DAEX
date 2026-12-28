@@ -1,6 +1,8 @@
 import type { FileChangeEvent, FileContent, FilesReadFileRangeResult, FilesWorkspace, WriteTextAtomicArgs } from "../../../shared/types";
 import type { HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
-import type { SupportedFileAction } from "../sync";
+import { expectedErrorKind } from "../../../shared/expectedError";
+import { AdeSyncError, type SupportedFileAction } from "../sync";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import type { AdapterInfra, AdeNamespace } from "./types";
 import { stableCacheKey } from "./infra/cacheKey";
 import { createCoalescingReadCache } from "./infra/coalescingReadCache";
@@ -116,7 +118,16 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
     event?: FileChangeEvent,
     timeoutMs?: number,
   ): Promise<void> {
-    await requestFileBlob(client, state, action, asRecord(args), timeoutMs);
+    try {
+      await requestFileBlob(client, state, action, asRecord(args), timeoutMs);
+    } catch (error) {
+      // The editor retries transport drops and timeouts, but a project
+      // switch ends the write. Peer replies always carry their payload.
+      if (action === "writeText" && error instanceof AdeSyncError && error.details === undefined && error.code === "project_changed") {
+        reportPersistenceFailure("web_file_save", "outcome_unknown");
+      }
+      throw error;
+    }
     evictReadsForWrite(args, event ? [event.path, event.oldPath ?? ""] : []);
     if (event) events.emit("filesChanged", event);
   }
@@ -147,7 +158,21 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
   const files: Record<string, unknown> = {
     writeTextAtomic: async (args: WriteTextAtomicArgs, pin?: RuntimePinArg) => {
       guardPin("writeTextAtomic", pin);
-      await infra.commands.call("files.writeTextAtomic", diffFileCommandArgs(args), { idempotent: false });
+      try {
+        await infra.commands.call("files.writeTextAtomic", diffFileCommandArgs(args), { idempotent: false });
+      } catch (error) {
+        // Only local timers, handoffs and lost replies. Reconnecting does
+        // not retry a diff save. Peer errors carry a payload and no local
+        // network mark, even when their codes match.
+        if (error instanceof AdeSyncError) {
+          if (error.details === undefined && error.code === "timeout") reportPersistenceFailure("web_diff_save", "timeout");
+          if ((error.details === undefined && error.code === "project_changed")
+            || (error.code === "connection_lost_outcome_unknown" && expectedErrorKind(error) === "network")) {
+            reportPersistenceFailure("web_diff_save", "outcome_unknown");
+          }
+        }
+        throw error;
+      }
       const workspaceFile = { workspaceId: args.laneId, path: args.path };
       evictReadsForWrite(workspaceFile, [args.path]);
       events.emit("filesChanged", changeEvent(workspaceFile, "modified"));

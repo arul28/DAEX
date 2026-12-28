@@ -1,21 +1,27 @@
-import { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { CaretDown, CircleNotch, MagnifyingGlass, X } from "@phosphor-icons/react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { CaretRight, CircleNotch, Cloud, Folder, GitBranch, GithubLogo, LockSimple, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
 import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
 import { sameRepository } from "../../../../shared/repositoryAliases";
 import type { RepositoryCopy } from "../../../../shared/repositoryTab";
+import { cachedAccountMachinesNow, onAccountMachinesRead } from "../../../lib/account";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ipcErrorMessage } from "../../../lib/format";
+import { rendererHostPlatform } from "../../../lib/platform";
 import { matchesAllWords, searchWords } from "../../../lib/searchWords";
 import type { RepositoryCopySources } from "../../../state/useRepositoryCopies";
 import { MiddleTruncatedPath, welcomeDisplayPath, welcomeRelativeTime } from "../../projects/projectPathText";
+import { MachineAvatar, PresenceDot, machineFormFactor, machinePlatform } from "../../remoteTargets/MachineIdentity";
 import { formatMeasuredBytes } from "../storage/storageView";
+import { originUrlForBinding } from "../../lanes/laneMachines";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
 import { ImportAppsRow } from "../ImportAppsSection";
-import { isSettingAvailable, settingsEntryById } from "../settingsManifest";
-import { ModernRow, ModernRows, ModernSection, SettingsLead, SettingsMore } from "../primitives";
+import { SETTINGS_PROJECT_PARAM, isSettingAvailable, settingsEntryById } from "../settingsManifest";
+import { ModernRow, ModernRows, ModernSection, SettingsLead, SettingsMore, SettingsSubPageHeader } from "../primitives";
 import { readCopySize, requestRemoveCopy, retryProjectList, useProjectEntries, type ProjectEntry } from "./projectEntries";
+import { useProjectMcpSettings } from "../mcp/mcpProjectSettings";
+import { ProjectConnections, projectConnectionSummary } from "./ProjectConnections";
 import "./projectsSettings.css";
 
 /**
@@ -123,111 +129,273 @@ function CopySize({ copy }: { copy: RepositoryCopy }) {
   return <span className="ade-projects-size" title={state.title}>{state.text}</span>;
 }
 
+/** Calibrated project emblem hues that read crisply in both dark and light themes. */
+const PROJECT_ACCENT_PALETTE = [
+  "#5e81f4",
+  "#2bc4b4",
+  "#8b7cf6",
+  "#e08a49",
+  "#3aa8e8",
+  "#47c288",
+] as const;
+
+function projectAccentColor(key: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i += 1) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return PROJECT_ACCENT_PALETTE[(hash >>> 0) % PROJECT_ACCENT_PALETTE.length]!;
+}
+
+function projectMonogram(name: string): string {
+  const parts = name.trim().split(/[-_.\s/]+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts[0]![0]}${parts[1]![0]}`.toUpperCase();
+  return (parts[0]?.slice(0, 1) || "?").toUpperCase();
+}
+
+function copyPlatformHint(
+  copy: RepositoryCopy,
+  sources: RepositoryCopySources,
+  directory: ReturnType<typeof cachedAccountMachinesNow>,
+) {
+  const connection = sources.connections.find((c) => c.target.id === copy.machineId);
+  const directoryEntry = copy.machineKey ? directory?.find((m) => m.machineKey === copy.machineKey) : undefined;
+  return machinePlatform(
+    copy.isThisMachine ? rendererHostPlatform() : null,
+    directoryEntry?.platform,
+    connection?.arch,
+    copy.machineName,
+  );
+}
+
 function CopyRow({
   entry,
   copy,
   sources,
+  directory,
   webMode,
 }: {
   entry: ProjectEntry;
   copy: RepositoryCopy;
   sources: RepositoryCopySources;
+  directory: ReturnType<typeof cachedAccountMachinesNow>;
   webMode: boolean;
 }) {
+  const [measureSize, setMeasureSize] = useState(false);
   const lastUsed = relative(lastUsedAt(copy, sources));
   const seen = relative(copy.lastSeenAt);
   // Only a copy this client can reach is read or removed; DAEX Cloud lane computers are listed, never called.
   const reachable = copy.online && copy.address != null && !copy.isAdeCloud;
-  let status: string;
-  if (copy.isAdeCloud) status = seen ? `${BRAND.CLOUD_NAME} lane computer, last seen ${seen}` : `${BRAND.CLOUD_NAME} lane computer`;
-  else if (!copy.online) status = seen ? `Offline, last seen ${seen}` : "Offline";
-  else if (!copy.address) status = "The folder is missing on this computer";
-  else status = lastUsed ? `Last used ${lastUsed}` : "Online";
+  let statusText: string;
+  let presence: "online" | "offline" | "error" | null;
+  if (copy.isAdeCloud) {
+    presence = copy.online ? "online" : null;
+    statusText = copy.online
+      ? (seen ? `${BRAND.CLOUD_NAME} · ${seen}` : BRAND.CLOUD_NAME)
+      : (seen ? `${BRAND.CLOUD_NAME} · Last seen ${seen}` : BRAND.CLOUD_NAME);
+  } else if (!copy.online) {
+    presence = "offline";
+    statusText = seen ? `Offline · ${seen}` : "Offline";
+  } else if (!copy.address) {
+    presence = "error";
+    statusText = "Folder missing";
+  } else {
+    presence = "online";
+    statusText = lastUsed ? `Online · ${lastUsed}` : "Online";
+  }
   const removable = reachable && !webMode;
+  const platform = copyPlatformHint(copy, sources, directory);
+  const formFactor = machineFormFactor({ name: copy.machineName });
   return (
-    <ModernRow
-      leading={<span className="kit-dot" data-state={reachable ? "ok" : undefined} aria-hidden style={{ flexShrink: 0 }} />}
-      title={(
-        <span className="ade-projects-copy-title">
-          <span className="ade-projects-ellipsis" title={copy.machineName}>{machineLabel(copy, sources.machineNames)}</span>
-          {copy.isMain ? <span className="kit-tag" data-tone="accent">Main</span> : null}
+    <div className="ade-projects-copy-row">
+      {copy.isAdeCloud ? (
+        <span className="ade-projects-cloud-glyph" aria-hidden>
+          <Cloud size={17} weight="duotone" />
+        </span>
+      ) : (
+        <span data-ph-mask="" style={{ display: "contents" }}>
+          <MachineAvatar
+            colorKey={copy.machineKey ?? copy.machineId}
+            name={copy.machineName}
+            platform={platform}
+            formFactor={formFactor}
+            size={34}
+          />
         </span>
       )}
-      hint={(
-        <span className="ade-projects-copy-hint">
+      <div className="ade-projects-copy-main" data-ph-mask="">
+        <div className="ade-projects-copy-title">
+          <span className="ade-projects-ellipsis" title={copy.machineName}>{machineLabel(copy, sources.machineNames)}</span>
+          {copy.isMain ? <span className="kit-tag" data-tone="accent">Main folder</span> : null}
+        </div>
+        <div className="ade-projects-copy-sub">
           <code className="ade-projects-path">
             <MiddleTruncatedPath path={welcomeDisplayPath(copy.rootPath)} title={copy.rootPath} />
           </code>
-          <span className="ade-projects-copy-meta">
-            <span>{status}</span>
-            {reachable && !webMode ? <CopySize copy={copy} /> : null}
-          </span>
+          {reachable && !webMode && measureSize ? <CopySize copy={copy} /> : null}
+        </div>
+      </div>
+      <div className="ade-projects-copy-end">
+        <span className="ade-projects-copy-status" data-state={presence ?? "cloud"}>
+          {presence ? <PresenceDot state={presence} /> : null}
+          <span>{statusText}</span>
         </span>
-      )}
-      control={removable ? (
-        <button
-          type="button"
-          className="ade-modern-btn"
-          data-size="sm"
-          onClick={() => requestRemoveCopy(entry, copy)}
-        >
-          Remove…
-        </button>
-      ) : undefined}
-    />
+        {removable ? (
+          <div className="ade-projects-copy-actions">
+            {!measureSize ? (
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-variant="ghost"
+                data-size="sm"
+                onClick={() => setMeasureSize(true)}
+              >
+                Check size
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ade-modern-btn"
+              data-size="sm"
+              onClick={() => requestRemoveCopy(entry, copy)}
+            >
+              Remove…
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </div>
   );
 }
 
-function ProjectRow({
-  entry,
-  open,
-  onToggle,
-  sources,
-  webMode,
-}: {
+function ProjectIcon({ entry, size = "md" }: { entry: ProjectEntry; size?: "md" | "lg" }) {
+  const accent = projectAccentColor(entry.project.repoKey || entry.project.id);
+  const style = { "--project-accent": accent } as CSSProperties;
+  if (entry.project.iconDataUrl) {
+    return (
+      <span className="ade-project-emblem" data-size={size} data-kind="image" data-ph-mask="" style={style} aria-hidden>
+        <img src={entry.project.iconDataUrl} width={size === "lg" ? 26 : 22} height={size === "lg" ? 26 : 22} alt="" loading="lazy" />
+      </span>
+    );
+  }
+  return (
+    <span className="ade-project-emblem" data-size={size} data-kind="monogram" data-ph-mask="" style={style} aria-hidden>
+      <span className="ade-project-emblem-letter">{projectMonogram(entry.name)}</span>
+    </span>
+  );
+}
+
+function ProjectDetail({ entry, sources, webMode, settings, onBack, current }: {
   entry: ProjectEntry;
-  open: boolean;
-  onToggle: () => void;
   sources: RepositoryCopySources;
   webMode: boolean;
+  settings: ReturnType<typeof useProjectMcpSettings>;
+  onBack: () => void;
+  current: boolean;
 }) {
-  const copySummary = entry.copies.length === 0
-    ? "No copies"
-    : entry.copies.length === 1
-      ? "1 copy"
-      : `${entry.copies.length} copies`;
-  return (
-    <div className="ade-projects-row" data-open={open ? "true" : undefined}>
-      <button type="button" className="ade-projects-row-head" aria-expanded={open} onClick={onToggle}>
-        <span className="ade-projects-row-text">
-          <span className="ade-projects-row-name">{entry.name}</span>
-          <span className="ade-projects-row-repo">{entry.repository}</span>
+  const navigate = useNavigate();
+  const directory = useSyncExternalStore(onAccountMachinesRead, cachedAccountMachinesNow);
+  const latest = relative(Math.max(0, ...entry.copies.map((copy) => lastUsedAt(copy, sources) ?? 0)));
+  const { project } = entry;
+  const overview = [
+    project.storageKind === "github" ? `GitHub · ${entry.repository}` : entry.repository,
+    project.defaultBranch, latest ? `Active ${latest}` : null,
+  ].filter(Boolean).join(" · ");
+  const subtitleNode = (
+    <span className="ade-project-meta-strip">
+      <span className="ade-project-meta-repo">
+        {project.storageKind === "github" ? (
+          <GithubLogo size={13} weight="fill" className="ade-project-meta-icon" aria-hidden />
+        ) : project.storageKind === "daex" ? (
+          <LockSimple size={12} weight="fill" className="ade-project-meta-icon" aria-hidden />
+        ) : (
+          <Folder size={12} weight="duotone" className="ade-project-meta-icon" aria-hidden />
+        )}
+        {project.storageKind === "github" && project.owner ? (
+          <span className="ade-project-meta-name">
+            <span className="ade-project-meta-owner">{project.owner}/</span>
+            <span className="ade-project-meta-slug">{project.name}</span>
+          </span>
+        ) : (
+          <span className="ade-project-meta-slug">{entry.repository}</span>
+        )}
+      </span>
+      {project.defaultBranch ? (
+        <span className="ade-project-meta-branch">
+          <GitBranch size={11} weight="bold" aria-hidden />
+          <span>{project.defaultBranch}</span>
         </span>
-        <span className="ade-projects-row-count">{copySummary}</span>
-        <CaretDown size={12} weight="bold" className="ade-projects-caret" aria-hidden />
-      </button>
-      {open ? (
-        <div className="ade-projects-copies">
-          {entry.copies.length === 0 ? (
-            <p className="ade-projects-copies-empty">No computer has a folder of this project. Open it from Home to add one.</p>
-          ) : (
-            entry.copies.map((copy) => (
-              <CopyRow key={`${copy.machineId}\n${copy.rootPath}`} entry={entry} copy={copy} sources={sources} webMode={webMode} />
-            ))
-          )}
-        </div>
       ) : null}
+      {latest ? <span className="ade-project-meta-active">Active {latest}</span> : null}
+    </span>
+  );
+  return (
+    <div className="ade-settings-stack ade-projects-detail-page">
+      <SettingsSubPageHeader
+        icon={<ProjectIcon entry={entry} size="lg" />}
+        iconKey={entry.project.iconDataUrl ?? entry.project.id}
+        title={entry.name}
+        subtitle={overview || null}
+        subtitleNode={subtitleNode}
+        backLabel="Back to Your projects"
+        onBack={onBack}
+        actions={current ? (
+          <button type="button" className="ade-modern-btn" onClick={() => navigate("/settings?tab=location")}>
+            Project settings
+          </button>
+        ) : null}
+      />
+      <ProjectConnections entry={entry} settings={settings} sources={sources} webMode={webMode} />
+      <ModernSection
+        group="Computers and storage"
+        anchor="projects-copies"
+        title="Computers and storage"
+        actions={entry.copies.length > 0 ? (
+          <span className="ade-project-section-count">
+            {entry.copies.length} {entry.copies.length === 1 ? "copy" : "copies"}
+          </span>
+        ) : undefined}
+      >
+        <ModernRows>
+          {entry.copies.length ? entry.copies.map((copy) => (
+            <CopyRow
+              key={`${copy.machineId}\n${copy.rootPath}`}
+              entry={entry}
+              copy={copy}
+              sources={sources}
+              directory={directory}
+              webMode={webMode}
+            />
+          )) : (
+            <p className="ade-projects-copies-empty">No folders on your computers yet. Open the project from Home to add one.</p>
+          )}
+        </ModernRows>
+      </ModernSection>
     </div>
   );
 }
 
 export function ProjectsSettingsPage() {
   const webMode = isWebClientMode();
-  const { state: listState, entries, sources } = useProjectEntries();
-  const navigate = useNavigate();
   const { binding: openBinding, rootPath: openRootPath, name: openProject } = useCurrentProject();
+  const navigate = useNavigate();
   const [query, setQuery] = useState("");
-  const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
+  const location = useLocation();
+  const settings = useProjectMcpSettings();
+  const { index } = settings;
+  const selected = new URLSearchParams(location.search).get(SETTINGS_PROJECT_PARAM);
+  const { state: listState, entries, sources, detail } = useProjectEntries(selected);
+  const summaries = useMemo(() => {
+    if (!entries || !index || detail) return null;
+    return new Map(entries.map((entry) => [entry.project.id, projectConnectionSummary(entry, index)]));
+  }, [detail, entries, index]);
+  const selectProject = (id: string | null) => {
+    const search = new URLSearchParams(location.search);
+    if (id) search.set(SETTINGS_PROJECT_PARAM, id);
+    else search.delete(SETTINGS_PROJECT_PARAM);
+    navigate({ pathname: location.pathname, search: `?${search.toString()}` }, { replace: !id });
+  };
 
   const words = searchWords(query);
   const shown = words.length === 0 ? entries ?? [] : (entries ?? []).filter((entry) => matchesAllWords(entry.text, words));
@@ -243,21 +411,14 @@ export function ProjectsSettingsPage() {
     return ids.size;
   }, [entries]);
 
-  const toggle = (id: string) => setOpenIds((current) => {
-    const next = new Set(current);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    return next;
-  });
-
   const canOpenLocation = Boolean(openProject && isSettingAvailable(settingsEntryById("location.project-name")!));
   const hasListSection = entries != null && entries.length > 0;
 
   const openProjectInList = useMemo(() => {
-    if (!entries || !openProject) return false;
-    const openRepoKey = accountRepoScopeKey(openBinding?.gitOriginUrl ?? null);
+    if (!entries || !openProject) return null;
+    const openRepoKey = accountRepoScopeKey(originUrlForBinding(openBinding));
     const projects = entries.map((entry) => entry.project);
-    return entries.some((entry) => {
+    return entries.find((entry) => {
       if (openRepoKey && sameRepository(entry.project.repoKey, openRepoKey, projects)) return true;
       return entry.copies.some((copy) => {
         if (openBinding?.kind === "remote") {
@@ -267,6 +428,20 @@ export function ProjectsSettingsPage() {
       });
     });
   }, [entries, openBinding, openProject, openRootPath]);
+
+  if (detail) {
+    return <ProjectDetail key={JSON.stringify([settings.owner, detail.project.id, detail.project.repoKey])} entry={detail} sources={sources} webMode={webMode} settings={settings}
+      current={canOpenLocation && openProjectInList?.project.id === detail.project.id} onBack={() => selectProject(null)} />;
+  }
+
+  if (selected && (listState === "reading" || listState === "ready")) {
+    return (
+      <div className="ade-settings-stack">
+        <SettingsSubPageHeader title="Project" backLabel="Back to Your projects" onBack={() => selectProject(null)} />
+        <p role="status">{listState === "reading" ? "Loading project…" : "This project is no longer in your account."}</p>
+      </div>
+    );
+  }
 
   let leadFact: string;
   let leadSub: string | undefined;
@@ -312,7 +487,7 @@ export function ProjectsSettingsPage() {
   ) : undefined;
 
   return (
-    <div className="ade-settings-stack">
+    <div className="ade-settings-stack" id="projects-connections" data-settings-anchor="projects-connections">
       <div
         className="ade-projects-lead"
         id={!hasListSection ? "projects-list" : undefined}
@@ -322,14 +497,14 @@ export function ProjectsSettingsPage() {
       </div>
 
       {hasListSection ? (
-        <ModernSection
-          group="Projects"
-          anchor="projects-list"
-          title="On your account"
-          hint={entries && entries.length > 0 ? "Open one to see its folder on each computer." : undefined}
+        <section
+          id="projects-list"
+          data-settings-anchor="projects-list"
+          data-settings-group="Projects"
+          className="ade-projects-page"
         >
           {entries && entries.length > 0 ? (
-            <div className="ade-projects-page">
+            <>
               <div className="ade-projects-search">
                 <MagnifyingGlass size={13} className="ade-projects-search-icon" aria-hidden />
                 <input
@@ -371,21 +546,34 @@ export function ProjectsSettingsPage() {
                 </ModernRows>
               ) : (
                 <ModernRows>
-                  {shown.map((entry) => (
-                    <ProjectRow
-                      key={entry.project.id}
-                      entry={entry}
-                      open={openIds.has(entry.project.id)}
-                      onToggle={() => toggle(entry.project.id)}
-                      sources={sources}
-                      webMode={webMode}
-                    />
-                  ))}
+                  {shown.map((entry) => {
+                    const summary = summaries?.get(entry.project.id);
+                    const computers = new Set(entry.copies.map((copy) => copy.isAdeCloud ? "cloud" : copy.machineId)).size;
+                    return (
+                      <div className="ade-projects-row" key={entry.project.id}>
+                        <button className="ade-projects-row-head" type="button" onClick={() => selectProject(entry.project.id)}>
+                          <ProjectIcon entry={entry} />
+                          <span className="ade-projects-row-text" data-ph-mask="">
+                            <span className="ade-projects-row-name">{entry.name}</span>
+                            <span className="ade-projects-row-repo">{entry.repository}</span>
+                          </span>
+                          <span className="ade-projects-row-count">{computers} {computers === 1 ? "computer" : "computers"}</span>
+                          {summary ? (
+                            <span className="ade-projects-row-summary">
+                              <span>{summary.count} {summary.count === 1 ? "connection" : "connections"}</span>
+                              <span className="ade-project-mcp-detail">{summary.label}</span>
+                            </span>
+                          ) : null}
+                          <CaretRight size={12} weight="bold" className="ade-projects-caret" aria-hidden />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </ModernRows>
               )}
-            </div>
+            </>
           ) : null}
-        </ModernSection>
+        </section>
       ) : null}
 
       {isSettingAvailable(settingsEntryById("advanced.import-apps")!) ? (

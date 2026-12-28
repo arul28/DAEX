@@ -1,16 +1,17 @@
 import { GIT_ORIGIN } from "../artifacts/contract";
 import { mintDeviceApprovalLink } from "../deviceAppApproval";
+import { reportOperationalFailure } from "../operationalFailures";
 import { expectCloudComputerSignIn } from "../newDeviceEmail";
 import { unsettledPhoneMilli } from "./credits";
 import { cachedHmacSha256Key } from "./seal";
 import { findByUserCode, normalizeUserCode, resolveDeviceRequestOptions } from "../deviceAuthorization";
 import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
-import { adeFreeModelByAlias, adeFreeModelById, callerKnowsAdeFreeModel, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
+import { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, adeFreeModelByAlias, adeFreeModelById, callerKnowsAdeFreeModel, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
 import { isFreeModelId } from "../../../desktop/src/shared/freeModels";
 import { FREE_MODEL_FALLBACK_DEFAULT_ID, getModelById } from "../../../desktop/src/shared/modelRegistry";
 import { noteFreeModelLaunch } from "./freeModels";
 import { noteUsed } from "./timerIdle";
-import { captureCloudSignInStep, type CloudSignInStep, type CloudWaitUntil } from "./analytics";
+import { captureCloudWork, captureCloudSignInStep, type CloudSignInStep, type CloudWaitUntil } from "./analytics";
 import { chargeSignInWait, openSignInFreeWait, signInChargeOf, signInChargedEndNoteOf, signInClientOf, signInEndNoteOf } from "./signInWait";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import {
@@ -87,11 +88,11 @@ import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedTe
 export { githubOriginOf, launchOriginOf };
 import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
 import { LEGACY_SIZE_MESSAGE, WAKE_PORT, askedSize, cloudSizeFor, cloudSizeForTier, isLegacySize, isRestingStatus, launchSizeFields, launchSizeOf, sizeFactsOf, sizeKeyOf, sizeOfKey, type CloudSize } from "./plans";
-import { proofIds } from "./adProof";
+import { type FirstMessageProof, proofIds } from "./adProof";
 import { CloudProviderError, TRY_AGAIN_CODE, isNoRoomError, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
 import { noteComputerJoin, smallUsesNoHours } from "./sponsoredSmall";
-import { freeSmallWayOut, releaseFirstProof } from "./adPrice";
+import { adCopyPlace, freeSmallWayOut, releaseFirstProof } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { ACCOUNT_BLOCKED_MESSAGE } from "./blocks";
 import { freePlanGithubOf } from "./freePlanGithub";
@@ -101,11 +102,11 @@ import {
   boughtPlanIdOf,
   linkAdoptedLaunchStatement,
   LAUNCH_COMPUTER_DELETED,
+  deletedByPerson,
+  LAUNCH_ENDED_WITH_COMPUTER,
   LEGACY_LAUNCH_COMPUTER_DELETED,
   PENDING_TIMEOUT_MS,
-  ComputerCloseError,
   deleteComputer,
-  deleteOwedMeterStatements,
   endFreeWindow,
   hasNoFreePlan,
   isOutOfHoursFor,
@@ -121,14 +122,15 @@ import {
   type CloudEnv,
   type ComputerRow,
 } from "./store";
+import { deleteThroughGate, passOwedDelete } from "./deleteGate";
 import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome } from "./createOutcome";
 import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
 import { repoSnapshotsEnabled, resolveLaunchSnapshot } from "./repoSnapshots";
-import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave } from "./macProvider";
+import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macsStoppedByPerson } from "./macProvider";
 import { finishAfterSteps, markSql, runAfterSteps, setMarkFacts, type AfterSteps } from "./computerDeleteAfter";
-import { providerCodeOf, stopOwedComputer, tryOwedDelete, type DeleteOwed } from "./owedDeletes";
+import { providerCodeOf, tryOwedDelete, type DeleteOwed } from "./owedDeletes";
 import { macReaches } from "./macSwitch";
-import { markKeepLaneStatement, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
+import type { CloudLaneFacts } from "./lanesWithoutComputer";
 import type { ServerGitCheck } from "./accountVault";
 // A cycle (chatMessages imports this file); only called at request time.
 import { carryLaunchMessagesToChat } from "./chatMessages";
@@ -340,6 +342,8 @@ const BOT_LAUNCH_MADE_NOTHING = `DAEX Cloud couldn't make this ${BRAND.BOT_NOUN}
 const joinNotReady = () => fail("join_not_ready", "The computer is still being set up.", 409);
 /** The stages before which a cancel still deletes the computer: nothing of the agent ran yet. */
 const AGENT_STAGE = LAUNCH_AGENT_STAGE;
+/** The error of a launch whose computer went away while its agent started: the first message may have reached it. */
+const COMPUTER_DELETED_AT_AGENT_START = `This launch's ${BRAND.CLOUD_NAME} computer was deleted while its agent started. Check the chat, and send the prompt again if it isn't there.`;
 
 /** `/cloud/launches/<id>/<action>/<rest...>`, or null for any other path. */
 export function launchRouteOf(path: string): { launchId: string; action: string | undefined; rest: string[] } | null {
@@ -387,9 +391,10 @@ function laneNameFromPrompt(chat: unknown): string {
  * for chat launches, or `launch.cloudUploadedFiles` for CLI-mode launches
  * (which travel with `kind: "lane"` and no `chat`).
  */
-export function launchAttachmentsOf(request: Pick<CloudServerLaunchRequest, "chat" | "launch"> | null | undefined): CloudLaunchAttachment[] {
+export function launchAttachmentsOf(request: Pick<CloudServerLaunchRequest, "chat" | "cli" | "launch"> | null | undefined): CloudLaunchAttachment[] {
   if (!request) return [];
   if (request.chat?.attachments?.length) return request.chat.attachments;
+  if (request.cli?.attachments?.length) return request.cli.attachments;
   const raw = request.launch && typeof request.launch === "object"
     ? (request.launch as Record<string, unknown>).cloudUploadedFiles
     : undefined;
@@ -417,7 +422,7 @@ export function parseAttachments(value: unknown): CloudLaunchAttachment[] | stri
 }
 
 /** A parsed start: a chat always names its first message (the launch id when the client left it out). */
-export type ParsedLaunchRequest = CloudServerLaunchRequest & { chat?: NonNullable<CloudServerLaunchRequest["chat"]> & { messageId: string } };
+export type ParsedLaunchRequest = CloudServerLaunchRequest & { [K in "chat" | "cli"]?: NonNullable<CloudServerLaunchRequest[K]> & { messageId: string } };
 
 /** The Linux size a new computer with no lane is made at: Small when its request names none, null for one DAEX Cloud doesn't have or no longer makes. */
 function newComputerSizeOf(body: Record<string, unknown>): CloudSize | null {
@@ -426,11 +431,17 @@ function newComputerSizeOf(body: Record<string, unknown>): CloudSize | null {
   return size && size.type !== "mac" && !isLegacySize(size) ? size : null;
 }
 
+// Preserve CLI parentage on both lane and runner launches. An agent start
+// can route a card to its parent, but never claims a person's first proof.
+function launchAgentOf(agent: unknown) {
+  return agent === "chat" || agent === "cli" || agent === "automation" || agent === "mcp" ? agent : null;
+}
+
 export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchRequest | string {
   const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
   if (!UUID.test(launchId)) return "A launch needs a launch id (a UUID).";
-  const kind = body.kind === "chat" || body.kind === "lane" ? body.kind : null;
-  if (!kind) return "A launch is a chat or a lane.";
+  const kind = body.kind === "cli" ? "lane" : body.kind === "chat" || body.kind === "lane" ? body.kind : null;
+  if (!kind) return "A launch is a chat, a CLI session or a lane.";
   // Left out (the web, the phone): Small, ADE's default, which may move up (`CLOUD_AUTO_SIZE_STEPS`).
   const asked = askedSize(body);
   const sizeOmitted = asked === undefined;
@@ -451,7 +462,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     : typeof lane.id === "string" && UUID.test(lane.id.trim().toLowerCase()) ? lane.id.trim().toLowerCase() : null;
   // Left out: a name from the first message, which the computer renames with the AI name.
   const laneNameOmitted = lane?.name == null;
-  const laneName = laneNameOmitted ? laneNameFromPrompt(body.chat) : shortString(lane?.name, 200);
+  const laneName = laneNameOmitted ? laneNameFromPrompt(body.chat ?? body.cli ?? body.launch) : shortString(lane?.name, 200);
   if (!laneId || !laneName) return "A launch needs its lane's id (a UUID) and name.";
   const from = lane?.from == null ? null : typeof lane.from === "string" && BRANCH.test(lane.from.trim()) ? lane.from.trim() : undefined;
   const existingBranch = lane?.existingBranch == null ? null
@@ -488,7 +499,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     };
   }
   const madeByRaw = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
-  const agent = madeByRaw?.agent === "chat" || madeByRaw?.agent === "automation" || madeByRaw?.agent === "mcp" ? madeByRaw.agent : null;
+  const agent = launchAgentOf(madeByRaw?.agent);
   const madeBy: CloudServerLaunchRequest["madeBy"] = madeByRaw?.kind === "automation"
     ? { kind: "automation", ruleId: shortString(madeByRaw.ruleId, 120) }
     : madeByRaw?.kind === "agent" && agent
@@ -520,9 +531,29 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     if (jsonBytes(body.launch) > CLOUD_LAUNCH_MAX_ARGS_BYTES) return "The launch's settings are too big.";
     launch = body.launch as Record<string, unknown>;
   }
+  let cli: ParsedLaunchRequest["cli"];
+  if (kind === "lane" && (body.kind === "cli" || body.cli != null || launch?.kind === "cli")) {
+    const raw = body.cli == null ? launch ?? body : typeof body.cli === "object" ? body.cli as Record<string, unknown> : null;
+    const provider = shortString(raw?.provider, 40);
+    const controls = launch?.cli as { model?: unknown } | undefined;
+    const modelId = raw?.modelId ?? controls?.model;
+    const prompt = raw?.prompt ?? "";
+    const messageId = raw?.messageId ?? launchId;
+    if (!provider || provider === "shell" || !/^[a-z][a-z0-9_-]{0,39}$/.test(provider) || typeof modelId !== "string" || !MODEL_ID.test(modelId)) return "Choose a valid CLI provider and model.";
+    if (isAdeFreeModelId(modelId) || (typeof controls?.model === "string" && isAdeFreeModelId(controls.model))
+      || (typeof launch?.modelId === "string" && isAdeFreeModelId(launch.modelId))) return ADE_FREE_MODELS_CHAT_ONLY_MESSAGE;
+    if (typeof prompt !== "string" || prompt.length > CLOUD_LAUNCH_MAX_PROMPT_CHARS) return "The first message is invalid or too long.";
+    if (typeof messageId !== "string" || !LAUNCH_MESSAGE_ID.test(messageId)) return "The first message's id can't be used.";
+    const attachments = parseAttachments((body.cli != null || raw === body ? raw?.attachments : undefined) ?? launch?.cloudUploadedFiles);
+    if (typeof attachments === "string") return attachments;
+    cli = { provider, modelId, prompt, messageId, ...(attachments.length ? { attachments } : {}) };
+    launch = { ...launch, kind: "cli", provider, modelId, prompt };
+  }
+  if (continueChat?.kind === "cli" && isAdeFreeModelId(chat?.modelId)) return ADE_FREE_MODELS_CHAT_ONLY_MESSAGE;
   return {
     launchId,
     kind,
+    ...(cli ? { cli } : {}),
     ...(os ? { os } : {}),
     ...launchSizeFields(size),
     // A Mac has one size: nothing may move it.
@@ -580,13 +611,21 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const ended = neverJoined || retryStopped || row.state === "failed" || row.state === "cancelled";
   const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
   // A launch whose computer was deleted (`LAUNCH_COMPUTER_DELETED`) has none in use, whoever used it before.
-  const computerDeleted = row.error === LAUNCH_COMPUTER_DELETED || row.error === LEGACY_LAUNCH_COMPUTER_DELETED;
-  const computerInUse = !retrying && row.state !== "cancelled" && !computerDeleted && row.instance_id != null && (row.computer_used_at != null || row.sign_in_used_at != null);
-  const error = neverJoined ? JOIN_NEVER_FINISHED : retryStopped ? RETRY_STOPPED : row.error;
+  const computerDeleted = row.error === LAUNCH_COMPUTER_DELETED || row.error === LEGACY_LAUNCH_COMPUTER_DELETED || row.error === LAUNCH_ENDED_WITH_COMPUTER;
+  // A row that failed with its computer although its agent had started (saved before `endLaunchOfComputerStatement`
+  // told the two apart) reads as that statement ends one now.
+  const agent = computerDeleted && row.state === "failed" && row.kind !== "machine" && row.kind !== "bot" && row.kind !== "runner"
+    ? stages.find((stage) => stage.id === AGENT_STAGE)?.status : undefined;
+  const endedQuietly = agent === "done" || agent === "warning";
+  const cancelled = row.state === "cancelled" || endedQuietly;
+  const computerInUse = !retrying && !cancelled && !computerDeleted && row.instance_id != null && (row.computer_used_at != null || row.sign_in_used_at != null);
+  const error = neverJoined ? JOIN_NEVER_FINISHED : retryStopped ? RETRY_STOPPED : endedQuietly ? LAUNCH_ENDED_WITH_COMPUTER
+    // No Retry runs a prompt that its agent may have taken (`restartFailedLaunch`), so the error promises none.
+    : agent && agent !== "pending" && agent !== "skipped" ? COMPUTER_DELETED_AT_AGENT_START : row.error;
   const snapshot = retrying ? null : parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
   return {
     launchId: row.launch_id,
-    state: neverJoined || retryStopped ? "failed" : retrying ? "making" : row.state as CloudLaunchState,
+    state: neverJoined || retryStopped ? "failed" : retrying ? "making" : cancelled ? "cancelled" : row.state as CloudLaunchState,
     kind: row.kind === "chat" || row.kind === "lane" || row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? row.kind : null,
     ...recordSizeOf(sizeOfKey(row.size_id)),
     ...autoSizeOf(row),
@@ -601,11 +640,14 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
       : null,
     // An ended launch runs nothing: a stage it left running reads failed on a failed launch, and not started
     // (`pending`, drawn as a step not done) on one the person cancelled, which failed nowhere.
-    stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: row.state === "cancelled" ? "pending" as const : "failed" as const } : stage)) : stages,
+    stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: cancelled ? "pending" as const : "failed" as const } : stage)) : stages,
     sessionId: row.session_id,
-    error: ended && computerInUse ? keptComputerError(error, row.kind) : error,
+    error: isSignInNeverFinished(error) && stages.some(stage => stage.id === SIGN_IN_STAGE_ID && stage.detail?.toLowerCase() === "claude")
+      ? `Claude sign-in timed out after ${isMacLaunch(row) ? 10 : 15} minutes. Start again to sign in.${computerInUse ? " " + CLOUD_LAUNCH_COMPUTER_KEPT : ""}`
+      : ended && computerInUse ? keptComputerError(error, row.kind) : error,
+    ...(computerDeleted ? { computerDeleted } : {}),
     signIn: row.state === "waiting_for_sign_in" ? signInOfRow(row) : null,
-    endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }),
+    endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }, isSignInNeverFinished(error)),
     machine: row.kind === "machine" ? machineFactsOf(row) : null,
     ...(row.kind === "bot" ? { bot: botLaunchFactsOf(row) } : {}),
     ...(row.kind === "runner" ? { runner: runnerLaunchFactsOf(row) } : {}),
@@ -798,10 +840,34 @@ const SIGN_IN_STAGE_ID = "sign_in";
 function noteSignInStep(env: CloudEnv, deps: Pick<LaunchRouteDeps, "waitUntil">, row: LaunchRow, step: CloudSignInStep, client: "desktop" | "web" | "ios" | "computer", now: number): void {
   try {
     const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
-    captureCloudSignInStep(env, deps.waitUntil, row.user_id, { step, provider: request?.chat?.provider ?? null, client }, row.launch_id, now);
+    const chat = request?.chat ?? request?.cli;
+    const provider = chat?.provider ?? null;
+    if (step === "signed_in" && (chat?.switchedFrom || (chat && isFreeModelId(chat.modelId))
+      || (signInOfRow(row)?.provider && signInOfRow(row)?.provider !== provider))) return;
+    captureCloudSignInStep(env, deps.waitUntil, row.user_id, { step, provider, client }, row.launch_id, now);
   } catch {
     // An event is never worth a failed request.
   }
+}
+
+/**
+ * `computerDeletedBy` of an ended launch. Its own computer can be gone while its lane goes on, on the computer of a
+ * move: while any of them is there, nobody deleted the lane. After that, the one deleted last says who.
+ */
+async function computerDeletedByOf(env: CloudEnv, row: LaunchRow): Promise<CloudLaunchRecord["computerDeletedBy"]> {
+  const last = await env.DB.prepare(`
+    with recursive lived (id, hop) as (
+      select ?1, 0
+      union all
+      select m.target_instance_id, lived.hop + 1 from lived join cloud_computer_moves m on m.source_instance_id = lived.id and m.user_id = ?2
+      where lived.hop < 50
+    )
+    select c.deleted_at, (select d.reason from cloud_delete_log d where d.instance_id = c.instance_id order by d.created_at limit 1) as reason
+    from cloud_computers c where c.user_id = ?2 and (c.instance_id in (select id from lived) or c.lane_id = ?3)
+    order by c.deleted_at is null desc, c.deleted_at desc limit 1
+  `).bind(row.instance_id, row.user_id, row.lane_id).first<{ deleted_at: number | null; reason: string | null }>();
+  if (last?.deleted_at == null) return undefined;
+  return deletedByPerson({ reason: last.reason ?? "" }) ? "person" : "other";
 }
 
 /** One row of `GET /cloud/launches?active=1`. */
@@ -827,10 +893,11 @@ function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
     // A cancel's warning reads these from the list too (`daex cloud jobs cancel`, the phone).
     computerInUse: record.computerInUse ?? false,
     keptComputerId: record.keptComputerId ?? null,
+    ...(record.computerDeleted ? { computerDeleted: true } : {}),
     ...(record.snapshot ? { snapshot: record.snapshot } : {}),
     ...(record.bot ? { bot: record.bot } : {}),
-    provider: record.request?.chat?.provider ?? null,
-    modelId: record.request?.chat?.modelId ?? null,
+    provider: record.request?.chat?.provider ?? record.request?.cli?.provider ?? null,
+    modelId: record.request?.chat?.modelId ?? record.request?.cli?.modelId ?? null,
   };
 }
 
@@ -1272,7 +1339,8 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   // Retry's create uses one more of the account's (`releaseFirstProof`). The id is
   // the stored first start's (as `startServerLaunch` counted it), never one the Retry's body names.
   const stored = row.instance_id ? parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId, column: "request_json" }) : null;
-  const firstMessageId = stored?.chat ? stored.chat.messageId ?? launchId : null;
+  const opening = stored?.chat ?? stored?.cli;
+  const firstMessageId = opening ? opening.messageId ?? launchId : null;
   if (row.instance_id && firstMessageId) {
     await releaseFirstProof(env as GravityEnv, userId, row.instance_id, firstMessageId, deps.now);
   }
@@ -1301,6 +1369,10 @@ export async function startServerLaunch(
 ): Promise<Response> {
   const { now } = deps;
   const launchId = parsed.launchId;
+  // Saved CLI wake messages can enter here directly, without the HTTP launch parser.
+  if (parsed.continueChat?.kind === "cli" && isAdeFreeModelId(parsed.chat?.modelId)) {
+    return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
+  }
 
   const existing = await readLaunch(env, launchId);
   // A Retry of a chat the person moved to a free model: the request the record holds is what runs.
@@ -1473,8 +1545,9 @@ export async function startServerLaunch(
   // draft into the launch replaces it with its prompt, and so does a Retry (its prompt or
   // model may have changed, and the failed attempt's row 1 can't be delivered); any other
   // start keeps what is there.
-  if (parsed.chat) {
-    const first = firstMessageStatement(env, launchId, userId, parsed.chat, now);
+  const opening = parsed.chat ?? parsed.cli;
+  if (opening) {
+    const first = firstMessageStatement(env, launchId, userId, opening, now);
     if (claimedDraft) await env.DB.batch([dropFirstMessageStatement(env, launchId), first]);
     else if (options.restarted) await env.DB.batch([dropFirstMessageStatement(env, launchId, "retry"), first]);
     else await first.run();
@@ -1499,12 +1572,19 @@ export async function startServerLaunch(
   const joinExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS + (parsed.os === "mac" ? MAC_QUEUE_JOIN_GRACE_MS : 0);
   const joinHash = await sha256Hex(joinCode);
   // Pricing v3: a person's first message (never an automation's or an agent's) is the new computer's proof
-  // (`adProof.ts`), under the launch id, or the chat's own for a resting chat the queue continues; never a
-  // resting CLI's (full-price work). The app's later `/sent` of the same message is a repeat.
-  const person = (!parsed.madeBy || parsed.madeBy.kind === "person") && parsed.continueChat?.kind !== "cli";
-  const adProof = parsed.chat && person && options.request
-    ? { request: options.request, chatId: parsed.continueChat?.chatId ?? launchId, messageId: parsed.chat.messageId }
-    : undefined;
+  // (`adProof.ts`), under the launch id or the saved chat or CLI's own id on continuation.
+  // The app's later `/sent` of the same message is a repeat.
+  const person = !parsed.madeBy || parsed.madeBy.kind === "person";
+  let adProof: FirstMessageProof | undefined;
+  if (opening && person && options.request && (opening.prompt.trim() || opening.attachments?.length)) {
+    // A continuation moves to a new computer. Check the saved kind across
+    // machines, allowing an upload still in flight, never a known shell.
+    const continued = parsed.continueChat;
+    const copy = continued?.kind === "cli" ? await adCopyPlace(env, userId, continued.chatId, null) : null;
+    if (!copy || copy.place === "unsaved" || (copy.place === "here" && copy.cli)) {
+      adProof = { request: options.request, chatId: continued?.chatId ?? launchId, messageId: opening.messageId };
+    }
+  }
   const createStartedAt = Date.now();
   const isMac = parsed.os === "mac";
   const targets = await readUpdateTargets(env);
@@ -2230,10 +2310,7 @@ async function handleRunnerStart(
   // Null for a Mac, never for Linux: the claim below tells the two apart by it.
   const sizeKey = isMac ? null : sizeKeyOf(size);
   const rawMadeBy = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
-  const madeByAgent = rawMadeBy?.kind === "agent"
-    && (rawMadeBy.agent === "chat" || rawMadeBy.agent === "mcp" || rawMadeBy.agent === "automation")
-    ? rawMadeBy.agent
-    : null;
+  const madeByAgent = rawMadeBy?.kind === "agent" ? launchAgentOf(rawMadeBy.agent) : null;
   const madeByChat = rawMadeBy?.kind === "agent"
     && typeof rawMadeBy.chatSessionId === "string"
     && ROW_ID.test(rawMadeBy.chatSessionId.trim())
@@ -2551,19 +2628,19 @@ export function parseSignIn(value: unknown): CloudLaunchSignIn | null | undefine
   const record = typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
   const row = cloudRemoteSignInOf(record?.provider);
   if (!record || !row) return undefined;
-  const kind = typeof record.kind === "string" && SIGN_IN_KINDS.has(record.kind) ? record.kind as CloudLaunchSignIn["kind"] : row.remoteSignIn;
+  const kind = row.provider === "claude" ? "terminal" : typeof record.kind === "string" && SIGN_IN_KINDS.has(record.kind) ? record.kind as CloudLaunchSignIn["kind"] : row.remoteSignIn;
   const url = typeof record.url === "string" && record.url.length <= 2_000 && /^https:\/\/[^\s]+$/i.test(record.url.trim()) ? record.url.trim() : null;
   const jobId = typeof record.jobId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(record.jobId) ? record.jobId : null;
   return {
     provider: row.provider,
     label: row.label,
     kind,
-    jobId,
-    url,
-    userCode: shortString(record.userCode, 64),
-    needsPastedCode: record.needsPastedCode === true,
+    jobId: kind === "terminal" ? null : jobId,
+    url: kind === "terminal" ? null : url,
+    userCode: kind === "terminal" ? null : shortString(record.userCode, 64),
+    needsPastedCode: kind !== "terminal" && record.needsPastedCode === true,
     signInId: kind === "api_key" ? row.accountSignIn : shortString(record.signInId, 40),
-    reason: clippedText(record.reason, 300),
+    reason: kind === "terminal" ? null : clippedText(record.reason, 300),
     // A newer computer names when its wait ends; it also means its brain reports its terminals (`signInWait.ts`).
     ...(typeof record.expiresAt === "number" && Number.isFinite(record.expiresAt) && record.expiresAt > 0 ? { expiresAt: Math.round(record.expiresAt) } : {}),
   };
@@ -2764,10 +2841,12 @@ const launchOwnsComputer = (computer: Pick<ComputerRow, "request_id">, launchId:
   computer.request_id != null && computer.request_id === launchId;
 
 /**
- * `owe`: the delete of a cancel (the person's confirm, or a computer nobody
- * used). A provider failure doesn't throw then: the computer owes its delete
- * (`markDeleteOwed`), the sweep tries it every tick (`deleteOwedComputers`),
- * and the answer says `owed`. Every other caller gets the failure thrown.
+ * Deletes the computer of a launch that ended before its agent, through the
+ * gate: only while the launch's row says so and nobody used the computer, or
+ * when the person's cancel named it (`withoutCopy`). `owe`: the delete
+ * of a cancel, which the server goes on with when the provider refuses it
+ * (`owedDeletes.ts`). Every other caller gets a refusal thrown, as one of the
+ * gate: the computer stays then.
  */
 async function deleteLaunchComputer(
   env: CloudEnv,
@@ -2775,7 +2854,7 @@ async function deleteLaunchComputer(
   row: LaunchRow,
   now: number,
   why: { who: string; reason: string } = CANCEL_DELETE,
-  { owe = false }: { owe?: boolean } = {},
+  { owe = false, withoutCopy = false }: { owe?: boolean; withoutCopy?: boolean } = {},
 ): Promise<"deleted" | "owed" | "none" | "not_its"> {
   if (!row.instance_id) return "none";
   const computer = await ownedComputer(env, row.user_id, row.instance_id);
@@ -2785,81 +2864,43 @@ async function deleteLaunchComputer(
     logCloud("cloud.launch_delete_refused_kept", { launchId: row.launch_id, instanceId: computer.instance_id, reason: why.reason });
     return "not_its";
   }
-  const laneMarked = await markContinuedLaneKept(env, row, computer);
-  try {
-    await deleteComputer(env, provider, computer, why, now);
-    return "deleted";
-  } catch (error) {
-    // A Mac whose drive NoMac still saves can't be deleted yet: it is marked, holds no place and meters
-    // nothing (its stop came first), and the launch sweep deletes it and its drive after the save.
-    // One whose stop failed may still run: a failure like any other (owed: the sweep stops it and tries again).
-    if (isMacRow(computer) && error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE
-      && await macStoppedForDelete(env, computer.instance_id)) {
-      await markMacDeleteAfterSave(env, { instance_id: computer.instance_id, user_id: row.user_id }, why, now);
-      logCloud("cloud.mac_delete_after_save", { launchId: row.launch_id, instanceId: computer.instance_id, reason: why.reason });
-      // Gone for the person already, as a deleted one is.
-      return "deleted";
-    }
-    if (!owe) {
-      // The computer stays: its lane is not kept for it (a later delete of it marks again). Deleted with only its row still
-      // open, the mark stays: the tick that finds the computer gone closes the row, and keeps the lane from it.
-      if (laneMarked && !(error instanceof ComputerCloseError)) await unmarkKeepLaneStatement(env, computer.instance_id).run();
-      throw error;
-    }
-    await markDeleteOwed(env, provider, row, computer, why, now, error);
-    return "owed";
+  if (computer.mac_delete_after_save_at != null) {
+    // Asked again: one more try now, not at the next sweep.
+    const owed = parseJsonColumn<DeleteOwed | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: row.launch_id, column: "mac_delete_after_save_json" });
+    if (isMacRow(computer) || owed?.owed !== true) return isMacRow(computer) ? "deleted" : "owed";
+    return await tryOwedDelete(env, provider, computer, owed, now) ? "deleted" : "owed";
   }
+  const lane = continuedLaneOf(row, computer);
+  const gone = await deleteThroughGate(env, provider, computer, why, { ask: { at: now, save: "none", ...(withoutCopy ? { note: { who: why.who, withoutCopy, body: null } } : {}) }, keepLane: lane && { reason: "freed", facts: lane }, owe });
+  if (!gone.ok) throw new CloudProviderError(gone.reason, gone.code, 409);
+  // A Mac whose drive still saves is gone for the person already, as a deleted one is.
+  return gone.state === "owed" && owe && !isMacRow(computer) ? "owed" : "deleted";
 }
 
 /**
- * A continue launch's computer, about to be deleted by the launch (its cancel, a Retry, a join or sign-in that
- * never finished, the failed-continue sweep): it took the lane from the lanes without a computer (its adoption
- * ended that row, `adoptionStatements`) but never got the lane's chat. Marked to keep the lane again, so the
- * delete's close writes the lane's row back (`keepLaneStatement`, in the same batch as the close) with the branch
- * and shape the next continue starts from. Written before the provider's delete, as every keep is, so a close
- * after a crash keeps it too. True when it marked.
+ * The lane that a continue launch's computer took from the lanes without a computer (its adoption ended that row,
+ * `adoptionStatements`) while the launch never got the lane's chat. A delete of the computer by the launch (its
+ * cancel, a Retry, a join or sign-in that never finished, the failed-continue sweep) keeps it: the close writes the
+ * lane's row back, with the branch and shape the next continue starts from. Null for any other launch.
  */
-async function markContinuedLaneKept(env: CloudEnv, row: LaunchRow, computer: ComputerRow): Promise<boolean> {
-  if (!row.continue_chat_id || !row.lane_id) return false;
+function continuedLaneOf(row: LaunchRow, computer: ComputerRow): CloudLaneFacts | null {
+  if (!row.continue_chat_id || !row.lane_id) return null;
   const facts = {
     laneId: computer.lane_id ?? row.lane_id,
     laneName: computer.lane_name ?? row.lane_name,
     projectOrigin: computer.lane_project_origin ?? row.project_origin,
     branch: computer.lane_branch ?? continuedBranchOf(row),
   };
-  if (!facts.laneId || !facts.laneName) return false;
-  await markKeepLaneStatement(env, computer, facts, "freed").run();
-  return true;
+  return facts.laneId && facts.laneName ? facts : null;
 }
 
 /** The reason of an undone move's delete of its new computer (`undoMove` in moves.ts), whose launch may have ended well. */
 export const MOVE_UNDONE_DELETE_REASON = "move_failed";
 
 /**
- * A cancel's (or an undone move's) delete the provider refused. The computer is gone for the person
- * from now (it holds no place and reads as deleted, as a Mac waiting on its
- * save does: `mac_delete_after_save_at` holds both kinds), it charges nothing
- * from the delete's moment (`deleteOwedMeterStatements`), and a stop is
- * tried so it doesn't run while it waits. The sweep tries the delete again.
- */
-export async function markDeleteOwed(env: CloudEnv, provider: CloudProvider, row: Pick<LaunchRow, "launch_id" | "user_id">, computer: ComputerRow, why: { who: string; reason: string }, now: number, error: unknown): Promise<void> {
-  const code = providerCodeOf(error);
-  const owed: DeleteOwed = { ...why, owed: true, launchId: row.launch_id, tries: 1, code, triedAt: now };
-  const fresh = computer.mac_delete_after_save_at == null;
-  await env.DB.batch([
-    // Only one not marked yet starts its free time: a cancel sent again finds it marked.
-    ...(fresh ? deleteOwedMeterStatements(env, computer, now) : []),
-    env.DB.prepare(`
-      update cloud_computers set mac_delete_after_save_at = coalesce(mac_delete_after_save_at, ?), mac_delete_after_save_json = coalesce(mac_delete_after_save_json, ?)
-      where instance_id = ? and user_id = ? and deleted_at is null
-    `).bind(now, JSON.stringify(owed), computer.instance_id, row.user_id),
-  ]);
-  logCloud("cloud.delete_owed", { launchId: row.launch_id, instanceId: computer.instance_id, reason: why.reason, code, fresh });
-  await stopOwedComputer(env, provider, computer, now);
-}
-
-/**
- * Whether an owed delete still may go. For a launch: it was cancelled, or was a
+ * Whether an owed delete still may go. One that passed the gate before its
+ * mark always does. The rest is for the marks of the server before the gate,
+ * and can go once none is left. For a launch: it was cancelled, or was a
  * borrowed computer's and failed (its delete is owed as well: `handleRunnerStart`,
  * `leftByCancel`), it was never a keep, and the computer is still that launch's
  * (`request_id` cleared on keep); an undone move's new computer goes whatever its
@@ -2868,6 +2909,7 @@ export async function markDeleteOwed(env: CloudEnv, provider: CloudProvider, row
  * `cloud_chat_runners`. One deleted itself (`asked`) always goes.
  */
 async function deleteStillOwed(env: CloudEnv, computer: ComputerRow, owed: DeleteOwed): Promise<boolean> {
+  if (owed.passed) return true;
   if (owed.launchId != null) {
     if (!launchOwnsComputer(computer, owed.launchId)) return false;
     if (owed.reason === MOVE_UNDONE_DELETE_REASON) return true;
@@ -2892,9 +2934,7 @@ const MAC_SAVE_STUCK_MS = 60 * 60_000;
 
 /**
  * The computers whose delete waits: Macs marked while their drive saved, and
- * the owed ones (`owedDeletes.ts`): cancels' deletes the provider refused, and
- * borrowed computers deleted themselves (`deleteComputerAsAsked`) or with their
- * chat (`releaseBorrowedComputersForChats`). Each is deleted now, with the reason
+ * the owed ones (`owedDeletes.ts`). Each is deleted now, with the reason
  * its mark gives. A Mac still saving refuses again and stays marked for the
  * next tick; an owed one is one more `tryOwedDelete`.
  */
@@ -2916,18 +2956,20 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
     `).bind(UNJOINED_PER_TICK).all<ComputerRow>(),
   ]);
   for (const computer of [...(macs.results ?? []), ...(owedRows.results ?? [])]) {
-    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; owed?: unknown; launchId?: unknown; runnerChatId?: unknown; asked?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
+    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; wasFree?: unknown; owed?: unknown; passed?: unknown; launchId?: unknown; runnerChatId?: unknown; asked?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
     // What the delete that marked it runs once the computer is gone (a Mac's or a borrowed computer's) runs here, once.
     const after = why?.after && typeof why.after === "object" ? why.after as AfterSteps : null;
     const args = {
       who: typeof why?.who === "string" ? why.who : after || why?.who === null ? null : "launch_cancel",
       reason: typeof why?.reason === "string" ? why.reason : "launch_cancelled",
     };
-    const owed: DeleteOwed | null = why?.owed === true && (typeof why.launchId === "string" || typeof why.runnerChatId === "string")
+    const owed: DeleteOwed | null = why?.owed === true && (why.passed === true || typeof why.launchId === "string" || typeof why.runnerChatId === "string")
       ? {
           ...args,
           ...(after ? { after: after as DeleteOwed["after"] } : {}),
           owed: true,
+          ...(why.wasFree === true ? { wasFree: true as const } : {}),
+          ...(why.passed === true ? { passed: true as const } : {}),
           launchId: typeof why.launchId === "string" ? why.launchId : null,
           ...(typeof why.runnerChatId === "string" ? { runnerChatId: why.runnerChatId } : {}),
           ...(why.asked === true ? { asked: true as const } : {}),
@@ -2947,7 +2989,10 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
       continue;
     }
     try {
-      await deleteComputer(env, provider, computer, args, now);
+      const pass = await passOwedDelete(env, provider, computer);
+      if (!pass) continue;
+      await deleteComputer(env, provider, pass, args, now);
+      captureCloudWork(env, computer, why?.wasFree === true || computer.lane_keep_reason ? "free" : "delete", "completed", "after_retry", now);
       if (after) await runAfterSteps(env, provider, computer, after, now, why?.reason);
     } catch (error) {
       if (error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE) {
@@ -3000,8 +3045,9 @@ async function keepCancelledComputer(env: CloudEnv, row: LaunchRow, instanceId: 
   row.instance_id = instanceId;
   // Pricing v3: as a Retry's keep, the chat that never started holds no ad price on it (`releaseFirstProof`).
   const stored = parseJsonColumn<(CloudServerLaunchRequest & { adProof?: { chatId?: string; messageId?: string } }) | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
-  const firstMessageId = stored?.chat
-    ? stored.chat.messageId ?? row.launch_id
+  const opening = stored?.chat ?? stored?.cli;
+  const firstMessageId = opening
+    ? opening.messageId ?? row.launch_id
     : typeof stored?.adProof?.messageId === "string" ? stored.adProof.messageId : null;
   if (firstMessageId) await releaseFirstProof(env as GravityEnv, row.user_id, instanceId, firstMessageId, now);
   logCloud("cloud.launch_computer_kept", { launchId: row.launch_id, instanceId, why: "cancel" });
@@ -3021,7 +3067,7 @@ export async function cancelServerLaunch(env: CloudEnv, userId: string, launchId
 
 async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps, request?: Request): Promise<Response> {
   const cannotDelete = () => fail("unavailable", "DAEX Cloud can't delete the computer right now. Delete it in Settings › DAEX Cloud.", 503);
-  // The launch is cancelled; its computer's delete waits on the provider, and the server keeps trying (`markDeleteOwed`).
+  // The launch is cancelled; its computer's delete waits on the provider, and the server keeps trying (`owedDeletes.ts`).
   const deleteOwed = () => fail(CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, 503);
   // Sent only after the person saw that someone used the computer and chose to delete that work too.
   // It names that computer; an older app names none.
@@ -3038,11 +3084,17 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
         return json(recordOf(row, deps.now));
       }
       if (!deps.provider) return cannotDelete();
-      const deleted = await deleteLaunchComputer(env, deps.provider, row, deps.now, CANCEL_DELETE, { owe: true });
+      const deleted = await deleteLaunchComputer(env, deps.provider, row, deps.now, CANCEL_DELETE, { owe: true, withoutCopy: mayDeleteUsed(computer.instance_id) });
       if (deleted === "owed") return deleteOwed();
       if (deleted === "not_its") await noteKeptByOther(env, row, deps.now);
     }
     return json(recordOf(row, deps.now));
+  }
+  // Its computer is gone, so no lane is left to delete in its place: this cancel is the only way to clear the launch.
+  if (row.state === "failed" && row.instance_id && agentStartedIn(row) && !await ownedComputer(env, row.user_id, row.instance_id)) {
+    await env.DB.prepare("update cloud_launches set state = 'cancelled', error = ?, updated_at = ? where launch_id = ? and state = 'failed' and instance_id = ?")
+      .bind(LAUNCH_ENDED_WITH_COMPUTER, deps.now, row.launch_id, row.instance_id).run();
+    return json(recordOf((await readLaunch(env, row.launch_id))!, deps.now));
   }
   const alreadyStarted = () => fail("launch_started", row.kind === "bot"
     ? `This ${BRAND.BOT_NOUN}'s computer already started. Delete it to stop it.`
@@ -3077,7 +3129,7 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
       await keepCancelledComputer(env, latest, closed.instance_id, deps.now);
     } else {
       if (!deps.provider) return cannotDelete();
-      const deleted = await deleteLaunchComputer(env, deps.provider, target, deps.now, CANCEL_DELETE, { owe: true });
+      const deleted = await deleteLaunchComputer(env, deps.provider, target, deps.now, CANCEL_DELETE, { owe: true, withoutCopy: mayDeleteUsed(closed.instance_id) });
       if (deleted === "not_its") {
         await noteKeptByOther(env, latest, deps.now);
         kept = true;
@@ -3107,6 +3159,11 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
  */
 function keepFreeModelMove(existing: LaunchRow, parsed: ParsedLaunchRequest): ParsedLaunchRequest {
   const stored = parseJsonColumn<CloudServerLaunchRequest | null>(existing.request_json, null, { launchId: existing.launch_id, column: "request_json" });
+  const prior = stored?.cli;
+  if (prior?.switchedFrom && parsed.cli && (prior.messageId ?? existing.launch_id) === parsed.cli.messageId
+    && parsed.cli.provider === prior.switchedFrom.provider && parsed.cli.modelId === prior.switchedFrom.modelId) {
+    return { ...parsed, cli: { ...parsed.cli, provider: prior.provider, modelId: prior.modelId, switchedFrom: prior.switchedFrom } };
+  }
   const moved = stored?.chat?.switchedFrom;
   if (!moved || !stored?.chat || !parsed.chat) return parsed;
   if ((stored.chat.messageId ?? existing.launch_id) !== parsed.chat.messageId) return parsed;
@@ -3179,10 +3236,10 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
 }
 
 /**
- * `POST /cloud/launches/:launch/model`: switch a chat launch waiting in its
+ * `POST /cloud/launches/:launch/model`: switch a chat or CLI launch waiting in its
  * sign-in step to ANY available provider/model on the same already-booted cloud
  * computer (keeping the prompt, attachments, and VM intact). The cloud computer
- * reads the updated `request.chat` on its next poll and either starts immediately
+ * reads the updated `request.chat` or `request.cli` on its next poll and either starts immediately
  * (if ready / free) or begins sign-in for the new provider.
  */
 async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps): Promise<Response> {
@@ -3198,10 +3255,14 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     return fail("invalid_model", "Free models must use the OpenCode provider.", 400);
   }
   const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
-  if (row.kind !== "chat" || row.state !== "waiting_for_sign_in" || !stored?.chat || stored.continueChat != null) {
-    return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
+  const chat = stored?.chat ?? stored?.cli;
+  if (!stored || !chat || row.state !== "waiting_for_sign_in" || stored.continueChat != null) {
+    return fail("launch_not_waiting", "This launch isn't waiting for a sign-in any more.", 409);
   }
-  const chat = stored!.chat!;
+  if (!stored.cli && nextProvider === "claude") {
+    return fail("invalid_model", "Claude on DAEX Cloud runs as a CLI session. Start a new Claude CLI session or choose another model.", 400);
+  }
+  if (stored.cli && isAdeFreeModelId(nextModelId)) return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
   if (chat.provider === nextProvider && chat.modelId === nextModelId) {
     const record = recordOf(row, deps.now);
     await withSignInFacts(env, [{ row, answer: record }], deps);
@@ -3213,10 +3274,14 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     if (gate.kind === "consent" || gate.kind === "declined") return fail("free_models_consent", "Turn on DAEX Free Models first.", 409);
     if (gate.kind === "unavailable") return fail("free_models_unavailable", gate.message, 409);
   }
-  const next: CloudServerLaunchRequest = {
-    ...stored!,
+  const next: CloudServerLaunchRequest = stored.cli ? {
+    ...stored,
+    cli: { ...stored.cli, provider: nextProvider, modelId: nextModelId,
+      switchedFrom: stored.cli.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
+  } : {
+    ...stored,
     chat: {
-      ...chat,
+      ...stored.chat!,
       provider: nextProvider,
       modelId: nextModelId,
       effort: null,
@@ -3230,7 +3295,8 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   const latest = (await readLaunch(env, row.launch_id))!;
   if ((written.meta?.changes ?? 0) !== 1) {
     const latestRequest = parseJsonColumn<CloudServerLaunchRequest | null>(latest.request_json, null, { launchId: latest.launch_id, column: "request_json" });
-    if (latestRequest?.chat?.provider === nextProvider && latestRequest?.chat?.modelId === nextModelId) {
+    const current = latestRequest?.chat ?? latestRequest?.cli;
+    if (current?.provider === nextProvider && current.modelId === nextModelId) {
       return json(recordOf(latest, deps.now));
     }
     return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
@@ -3238,6 +3304,7 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (isFreeModelId(nextModelId)) {
     noteSignInStep(env, deps, row, "free_model", signInClientOf(request), deps.now);
   }
+  noteSignInStep(env, deps, row, "switched_model", signInClientOf(request), deps.now);
   if (toDaexFree) {
     await noteFreeModelLaunch(env as Parameters<typeof noteFreeModelLaunch>[0], row.user_id, request, row.launch_id, deps.now).catch((error: unknown) => {
       reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -3303,6 +3370,10 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
       if (record.request?.checkoutMode === "primary" && record.laneId) record.request.lane.id = record.laneId;
       record.request = requestForReader(record.request, new URL(request.url).searchParams.get(CLOUD_KNOWN_FREE_MODELS_QUERY));
       await withSignInFacts(env, [{ row: current, answer: record }], deps);
+      if (current.instance_id && ["failed", "cancelled", "done"].includes(record.state)) {
+        const by = await computerDeletedByOf(env, current);
+        if (by) record.computerDeletedBy = by;
+      }
       return json(await withMacFacts(env, record, userId));
     }
     if (request.method === "DELETE") return await followedBy(await handleCancel(env, row, deps, request), env, launchId, deps);
@@ -3361,14 +3432,15 @@ async function handleActiveList(
       -- A failure stays for its window with its error and Retry; a Retry in flight stays too.
       and (state in ('failed', 'retrying')
         or not exists (select 1 from cloud_computers c where c.instance_id = cloud_launches.instance_id and c.deleted_at is not null))
-      -- A failure a later launch of the same lane replaced has nothing left to retry.
+      -- A failure a later launch of the same lane replaced has nothing left to retry, whatever became of that one.
       and (state <> 'failed' or lane_id is null or not exists (
         select 1 from cloud_launches later
         where later.user_id = cloud_launches.user_id and later.lane_id = cloud_launches.lane_id
-          and later.created_at > cloud_launches.created_at and later.state not in ('draft', 'cancelled')))
+          and later.created_at > cloud_launches.created_at and later.state <> 'draft'))
     order by created_at desc limit ?
   `).bind(userId, now - ACTIVE_FAILED_MS, ACTIVE_LIST_LIMIT).all<LaunchRow>()).results ?? [];
-  const entries = rows.map((row) => ({ row, answer: summaryOf(row, now) }));
+  // A stored failure can read as cancelled (`recordOf`): an ended launch, not listed.
+  const entries = rows.map((row) => ({ row, answer: summaryOf(row, now) })).filter((entry) => entry.answer.state !== "cancelled");
   await withSignInFacts(env, entries, deps);
   const answer: CloudLaunchList = { launches: entries.map((entry) => entry.answer) };
   return json(answer);
@@ -3540,6 +3612,8 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
     logCloud("cloud.launch_join_mint_failed", { launchId, error: link.error, rejoin });
     await env.DB.prepare(`update ${table} set join_used_at = ?, join_user_code = ?, join_rejoins = join_rejoins - ? where ${idColumn} = ? and join_used_at = ?`)
       .bind(row.join_used_at, row.join_user_code, rejoinCount, launchId, now).run();
+    // The app has a browser fallback without ticket configuration. A join needs it.
+    if (link.status === 503) reportOperationalFailure("cloud.launch_ticket_unconfigured");
     return fail(link.error, MINT_FAILED[link.error] ?? MINT_UNAVAILABLE, link.status);
   }
   // The computer signs in to Clerk next, from this address: Clerk's "new device" email for that sign-in isn't sent
@@ -3598,7 +3672,7 @@ const MADE_NOTHING_AFTER_MS = PENDING_TIMEOUT_MS + 5 * 60_000;
  * How long a launch may sit in its sign-in step with no word from its
  * computer before the server ends it and deletes the computer (each report
  * moves `updated_at`). The real end is the computer's: its wait
- * (`cloudSignInWaitMsFor`, 30 minutes, a cloud Mac 10) reports the timeout,
+ * (`cloudSignInWaitMsFor`, 15 minutes, a cloud Mac 10) reports the timeout,
  * or, from a computer that names `expiresAt`, `CLOUD_SIGN_IN_END_GRACE_MS`
  * after it (`signInEndedSql`). This one is for an older computer gone silent.
  */
@@ -3845,8 +3919,9 @@ export async function failUnjoinedLaunches(
       }
       const computer = await ownedComputer(env, row.user_id, row.instance_id!);
       if (!computer) continue;
-      await markContinuedLaneKept(env, row, computer);
-      await deleteComputer(env, provider, computer, { who: "launch_continue", reason: "launch_continue_failed" }, now);
+      const lane = continuedLaneOf(row, computer);
+      const gone = await deleteThroughGate(env, provider, computer, { who: "launch_continue", reason: "launch_continue_failed" }, { ask: { at: now, save: "none" }, keepLane: lane && { reason: "freed", facts: lane } });
+      if (!gone.ok) continue;
       logCloud("cloud.launch_continue_failed_lane_kept", { userId: row.user_id, launchId: row.launch_id, instanceId: row.instance_id });
     } catch (error) {
       reportCloudFailure("cloud.launch_continue_failed_end_failed", { launchId: row.launch_id, code: error instanceof CloudProviderError ? error.code : "unknown" });

@@ -3,6 +3,7 @@ import type { CloudAccountState } from "../../../shared/adeCloud";
 import type { AiProviderConnections } from "../../../shared/types";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { useRecentStats } from "../projects/ProjectWelcomeHome";
+import { useProvidersReachable } from "../settings/useAccountProviders";
 import { cn } from "../ui/cn";
 import { HeaderCloudPanel } from "./HeaderCloudMeter";
 import { USAGE_NUMERIC_CLASS, USAGE_TEXT } from "./usageDesign";
@@ -34,6 +35,9 @@ export function HeaderUsagePopoverContent({
 }) {
   const stats = useRecentStats();
   const monthStats = stats && stats !== "unavailable" ? stats : null;
+  // The sheet is about the AI plans' limits, so it leads to where they are
+  // connected. With no Providers page to open (no project), to Usage.
+  const providersReachable = useProvidersReachable();
 
   return (
     <div className="usage-cockpit">
@@ -92,11 +96,11 @@ export function HeaderUsagePopoverContent({
         type="button"
         onClick={() => {
           onClose();
-          navigateToAppTarget({ kind: "settings", tab: "stats", anchor: "ade-usage" });
+          navigateToAppTarget(providersReachable ? { kind: "settings", tab: "agents" } : { kind: "settings", tab: "stats", anchor: "ade-usage" });
         }}
         className="usage-popover-foot"
       >
-        Open Usage
+        {providersReachable ? "Manage providers" : "Open Usage"}
         <ArrowSquareOut size={12} weight="regular" />
       </button>
     </div>

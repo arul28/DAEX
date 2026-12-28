@@ -1,3 +1,4 @@
+import * as capture from "../../../shared/sentry/capture";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
@@ -831,6 +832,48 @@ describe("Cursor SDK pool paths", () => {
       .toMatchObject({ payload: { agentSkillDirs: ["/skills/second"] } });
     expect(firstChild.disposeCount).toBe(1);
     releaseCursorSdkConnection(poolKey, second.generation);
+  });
+
+  it("distinguishes a silent worker crash from disposal and a reported exception", async () => {
+    const active = vi.spyOn(capture, "isSentryActive").mockReturnValue(true);
+    const report = vi.spyOn(capture, "captureProblem").mockImplementation(() => {});
+    try {
+      const retiring = new DelayedExitChild();
+      forkMock.mockReturnValueOnce(retiring);
+      const args = poolArgs("retiring-worker");
+      const first = await acquireCursorSdkConnection(args);
+      releaseCursorSdkConnection(args.poolKey, first.generation);
+      retiring.finishExit(null, "SIGKILL");
+      expect(report).not.toHaveBeenCalled();
+
+      const busy = new FakeSdkChild({ send: null });
+      forkMock.mockReturnValueOnce(busy);
+      const { pooled } = await acquireCursorSdkConnection(poolArgs("sending-worker"));
+      const sending = pooled.request("send", {});
+      busy.finishExit(null, "SIGSEGV");
+      await expect(sending).rejects.toThrow("Cursor SDK worker exited");
+      expect(report).not.toHaveBeenCalled();
+
+      const logged = new FakeSdkChild();
+      forkMock.mockReturnValueOnce(logged);
+      await acquireCursorSdkConnection(poolArgs("logged-worker"));
+      logged.emit("message", { type: "log", level: "warn", message: "failure", detail: { origin: "uncaughtException" } });
+      logged.finishExit(1, null);
+      expect(report).toHaveBeenCalledOnce();
+      expect(report.mock.calls[0]?.[1]?.fingerprint).toEqual(["worker", "cursor", "failure"]);
+
+      for (const key of ["silent-worker", "repeated-crash"]) {
+        const child = new FakeSdkChild();
+        forkMock.mockReturnValueOnce(child);
+        await acquireCursorSdkConnection(poolArgs(key));
+        child.finishExit(null, "SIGSEGV");
+      }
+      expect(report).toHaveBeenCalledTimes(2);
+      expect(report.mock.calls[1]?.[1]?.fingerprint).toEqual(["brain", "child_exit", "cursor_signal"]);
+    } finally {
+      active.mockRestore();
+      report.mockRestore();
+    }
   });
 
   it("starts a new worker with requested skill roots after the leased worker exits unexpectedly", async () => {

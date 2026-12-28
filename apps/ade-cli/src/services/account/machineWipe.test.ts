@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import { execFileSync } from "node:child_process";
 import { generateKeyPairSync, sign, verify } from "node:crypto";
 import fs from "node:fs";
@@ -108,6 +109,19 @@ function wipeDeps(args: {
     },
   };
 }
+
+it("reports an unwritable wipe marker and leaves all work in place even if reporting fails", async () => {
+  const data = fixture();
+  const { deps, commands } = wipeDeps({ ...data, projects: [data.project] });
+  fs.mkdirSync(path.join(data.home, "machine-wiped.json"));
+  await withBrainIssueRecorder(async (issues) => {
+    expect(await runMachineWipe(deps, WIPE)).toBeNull();
+    expect(read(path.join(data.home, "ade.db"))).toBe("x");
+    expect(read(path.join(data.project, ".ade", "ade.db"))).toBe("x");
+    expect(commands).toHaveLength(0);
+    expect(issues).toEqual([["brain", "machine_wipe", "marker_unwritable"]]);
+  }, { throwOnCapture: true });
+});
 
 describe("runMachineWipe and the first start after it", () => {
   it("removes only DAEX's entries, keeps the person's, and sends a signed receipt", async () => {

@@ -1,5 +1,6 @@
+import { decodeDeleteLaneRequest } from "../../../shared/laneDeleteFollow";
 import { isProfileProvider } from "../../../shared/providerCapabilities";
-import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
+import { isAutomationChat, parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import {
   askBeforeSettingChange,
@@ -18,6 +19,8 @@ import {
   writeSavedContinueAfterRestart,
 } from "../../../../../ade-cli/src/services/runtime/continueAfterRestartStore";
 import { readSavedUpdateTrack } from "../../../../../ade-cli/src/services/runtime/updateTrackStore";
+import { createAuthTerminal } from "../ipc/ptyIpc";
+import { denyAuthTerminal } from "../pty/authTerminals";
 import { codedError, encodeCodedErrorMessage, isErrnoLikeCode } from "../../../shared/codedError";
 import { LaneShareError } from "../../../../../ade-cli/src/services/sync/laneShareError";
 import type { LaneShareCaller } from "../../../shared/laneShareRights";
@@ -176,6 +179,7 @@ import type {
 } from "../../../shared/types/chat";
 import type { AutomationRule } from "../../../shared/types/config";
 import { collectAcpProviderDiagnostics, requireAcpProvider } from "../ai/acpProviderDiagnostics";
+import { readScheduledWorkIdentity } from "../../../shared/chatActionsGuard";
 import { stripHostOnlyChatMetadata } from "../../../shared/chatAutoResume";
 import { isNewWritingOfPerson } from "../../../shared/chatMessageAuthorship";
 import { isDroppedSteerDeliveryState } from "../../../shared/chatTranscript";
@@ -212,14 +216,16 @@ import type {
   GetLaneDependencyStatusArgs,
   LaneDependencyStatus,
   ArchiveAndReclaimLaneArgs,
-  DeleteLaneArgs,
+  DeleteLaneRequest,
   DeleteLaneResult,
   FileChangeEvent,
   LaneEnvInitProgress,
   LaneListSnapshot,
   LanePreviewInfo,
   ListSessionsArgs,
+  PtyCreateArgs,
   PtyDisposeArgs,
+  PtySendToSessionArgs,
   ListLanesArgs,
   UpdateSessionMetaArgs,
   ReadTranscriptTailArgs,
@@ -271,6 +277,7 @@ import {
   type LaneDependencyStatusDeps,
 } from "../lanes/laneDependencyStatus";
 import {
+  parseAgentChatFileRefs,
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
   parseChatLaunchIdArgs,
@@ -381,6 +388,7 @@ import {
   toRuntimeFileWatchArgs,
 } from "./actionArgs";
 import { createSessionBoardMoveActions } from "./sessionBoardMove";
+import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
 import { noteSessionInputOrigin } from "../chat/sessionInputOrigins";
 import { answerProjectSecretRequestWithSaved, requestProjectSecretFromUser } from "../secrets/projectSecretRequest";
 import { runWithSecrets } from "../secrets/secretExec";
@@ -411,9 +419,15 @@ import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
 import { ADE_CLOUD_HOME_DEVICE_ID, AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../../shared/automationHome";
 import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService, type CloudPhoneStartGate } from "../adeCloud/cloudPhoneService";
 import { cloudPhoneCallerChat } from "../adeCloud/cloudPhoneRun";
-import { captureError, markReportedToSentry } from "../../../shared/sentry/capture";
+import { captureError, captureProblem, markReportedToSentry } from "../../../shared/sentry/capture";
 import { CLOUD_ACCESS_REFUSED } from "../adeCloud/cloudProvider";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
+import { createCloudBrainAccess } from "../adeCloud/cloudBrainAccess";
+import {
+  machineChecksKeyFromSetting,
+  readMachineChecksSetting,
+  type PeerHealthProbeResult,
+} from "../../../shared/machineChecksTrust";
 import { cloudAccessDepsFor, cloudAccessEnabled, cloudNoProviderSentence, cloudServerFor, cloudVaultFromStore, getCloudProvider, requireCloudProvider, type CloudAccessDeps } from "../adeCloud/cloudAccess";
 import { cloudAccessKey } from "../adeCloud/cloudAccessMemory";
 import type { CloudSavedChatList, CloudSavedChatPage } from "../../../shared/cloudSavedChats";
@@ -882,13 +896,68 @@ function buildAccountVaultDomainService(runtime: AccountDomainRuntime): OpaqueSe
  * on/off switch and each computer's entry, whose endpoint key says where the
  * account's calls go. Reads stay. The remote MCP service writes them
  * in-process, never through this domain.
+ *
+ * Also guards `machine.checks-allowed.<machineKey>`: only allowed in scope
+ * `all` and NEVER for a DAEX Cloud computer (fails closed if signed out or
+ * the Cloud computer list cannot be verified).
  */
-function buildAccountSettingsDomainService(runtime: Partial<Pick<AdeRuntime, "accountSettingsStore">>): OpaqueService | null {
+function buildAccountSettingsDomainService(
+  runtime: Partial<Pick<AdeRuntime, "accountSettingsStore" | "accountAuthService" | "logger">>,
+): OpaqueService | null {
   const store = runtime.accountSettingsStore;
   if (!store) return null;
   const guard = (key: unknown): void => {
     if (typeof key === "string" && (splitAccountDeviceSettingKey(key)?.key ?? key).startsWith(REMOTE_MCP_SETTINGS_PREFIX)) {
       throw new AdeExpectedError(ADE_MCP_ACCOUNT_ROWS_REFUSED, "user");
+    }
+  };
+  const assertNotCloudChecksKey = async (scope: unknown, key: unknown, value?: unknown, isRemove = false): Promise<void> => {
+    if (typeof key !== "string") return;
+    const plainKey = splitAccountDeviceSettingKey(key.trim())?.key ?? key.trim();
+    const targetMachineKey = machineChecksKeyFromSetting(plainKey);
+    if (!targetMachineKey) return;
+    if (scope !== ACCOUNT_SCOPE_ALL) {
+      throw new AdeExpectedError("Computer checks settings must be saved in the account scope.", "user");
+    }
+    if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) {
+      throw new AdeExpectedError(`Sign in to ${BRAND.NAME} to change automatic checks for your computers.`, "user");
+    }
+    const cloudAccess = createCloudBrainAccess(cloudAccessDeps(runtime as AccountDomainRuntime));
+    const [cloudKeys, directory] = await Promise.all([
+      cloudAccess.readVerifiedCloudMachineKeys().catch((error: unknown) => {
+        runtime.logger?.warn("account_settings.checks_cloud_verify_failed", { error: getErrorMessage(error) });
+        return null;
+      }),
+      new AccountMachineDirectoryService(runtime.accountAuthService, {
+        appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
+        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+      }).listMachines().catch((error: unknown) => {
+        runtime.logger?.warn("account_settings.checks_directory_verify_failed", { error: getErrorMessage(error) });
+        return { state: "unavailable" as const, machines: [] };
+      }),
+    ]);
+    // Fail closed when Cloud computer list cannot be verified.
+    if (!cloudKeys) {
+      throw new AdeExpectedError(`Couldn't verify whether that computer is a ${BRAND.CLOUD_NAME} computer right now. Try again in a moment.`, "user");
+    }
+    const lower = targetMachineKey.toLowerCase();
+    const dirMatch = directory.state === "ok"
+      ? directory.machines.find((m) => m.machineKey.trim().toLowerCase() === lower) ?? null
+      : null;
+    if (cloudKeys.has(lower) || dirMatch?.cloud != null) {
+      throw new AdeExpectedError(
+        `${BRAND.CLOUD_NAME} computers use credits, so agents always ask before running checks there.`,
+        "user",
+      );
+    }
+    // Enabling auto-checks requires a verified account-directory match on this account
+    // (turning OFF or removing stays allowed so a person can always revoke an old entry).
+    const turningOff = isRemove || readMachineChecksSetting(value).allowed === false;
+    if (!turningOff && (directory.state !== "ok" || !dirMatch)) {
+      throw new AdeExpectedError(
+        `Couldn't verify that computer on your ${BRAND.NAME} account right now. Refresh your computers list and try again.`,
+        "user",
+      );
     }
   };
   type Store = typeof store;
@@ -897,8 +966,13 @@ function buildAccountSettingsDomainService(runtime: Partial<Pick<AdeRuntime, "ac
     deletedKeys: (...args: Parameters<Store["deletedKeys"]>) => store.deletedKeys(...args),
     get: (...args: Parameters<Store["get"]>) => store.get(...args),
     set: (...args: Parameters<Store["set"]>) => {
-      const [scope, key] = args;
+      const [scope, key, value] = args;
       guard(key);
+      const plainKey = splitAccountDeviceSettingKey(typeof key === "string" ? key.trim() : "")?.key
+        ?? (typeof key === "string" ? key.trim() : "");
+      if (machineChecksKeyFromSetting(plainKey)) {
+        return assertNotCloudChecksKey(scope, key, value, false).then(() => store.set(...args));
+      }
       if (scope === "all" && key === MCP_SERVERS_SETTING_KEY && store.hasRelay()
         && store.get(scope, key) === undefined && !store.health().lastSyncedAt) {
         // The caller composed a replacement from an empty cache. If the first
@@ -914,6 +988,11 @@ function buildAccountSettingsDomainService(runtime: Partial<Pick<AdeRuntime, "ac
     },
     remove: (...args: Parameters<Store["remove"]>) => {
       guard(args[1]);
+      const plainKey = splitAccountDeviceSettingKey(typeof args[1] === "string" ? args[1].trim() : "")?.key
+        ?? (typeof args[1] === "string" ? args[1].trim() : "");
+      if (machineChecksKeyFromSetting(plainKey)) {
+        return assertNotCloudChecksKey(args[0], args[1], undefined, true).then(() => store.remove(...args));
+      }
       return store.remove(...args);
     },
     sync: () => store.sync(),
@@ -1359,7 +1438,10 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     // New-lane launches (shared/types/chatLaunch.ts). Brain-owned end to end;
     // payloads go through the same parser as the sync `chat.startLaunch` …
     // commands (chat/chatLaunchArgs.ts), and the service auto-picks an empty model.
-    startLaunch: (args?: unknown) => launches().start(parseChatLaunchArgs(args)),
+    startLaunch: (args?: unknown) => {
+      const { inputOrigin, ...launch } = readObjectActionArg(args, "chat.startLaunch");
+      return launches().start(parseChatLaunchArgs(launch), undefined, parseSessionInputOrigin(inputOrigin) ? { origin: "desktop" } : undefined);
+    },
     getLaunch: (args?: unknown) =>
       runtime.chatLaunchService?.get(parseChatLaunchIdArgs(args, "chat.getLaunch")) ?? null,
     listLaunches: () => runtime.chatLaunchService?.list() ?? [],
@@ -1377,7 +1459,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       );
     },
     launchCli: async (
-      args: AgentChatLaunchCliArgs,
+      args: AgentChatLaunchCliArgs & { inputOrigin?: unknown },
     ): Promise<AgentChatLaunchCliResult> => {
       const spawnCallerId = args?.runtimeActor?.kind === "agent"
         ? args.runtimeActor.chatSessionId?.trim() || null
@@ -1387,6 +1469,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         : null;
       try {
         const result = await launchAgentChatCli(args, {
+          openingSubmit: parseSessionInputOrigin(args.inputOrigin) ? { origin: "desktop" } : undefined,
           laneService: requireService(
             runtime.laneService,
             "Lane service not available.",
@@ -1638,7 +1721,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     messageSession: async (args?: unknown) => {
       const record = readObjectActionArg(args, "chat.messageSession");
       const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
-      const text = requireNonEmptyString(record.text, "text");
+      const text = readSendText(record);
       if (typeof agentChatService.messageSession !== "function") {
         throw new Error("Chat messageSession is not available in this runtime.");
       }
@@ -1666,9 +1749,11 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       return agentChatService.typeIntoAgentCliWhenFree({
         sessionId,
         text,
+        attachments: parseAgentChatFileRefs(record.attachments),
         holdUntilFree: record.holdUntilFree === true,
-        // A `now` line: typed at once, with the sender's stamp on its Enter.
-        ...(record.when === "now" ? { when: "now" as const, inputOrigin } : {}),
+        // Both the Work box and older direct lines carry the preload stamp.
+        inputOrigin,
+        ...(record.when === "now" ? { when: "now" as const } : {}),
         ...(typeof record.clientMessageId === "string" && record.clientMessageId.trim()
           ? { clientMessageId: record.clientMessageId.trim().slice(0, 128) }
           : {}),
@@ -1952,6 +2037,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       return agentChatService.cancelScheduledWork({
         sessionId: requireNonEmptyString(record.sessionId, "sessionId"),
         scheduleId: requireNonEmptyString(record.scheduleId, "scheduleId"),
+        ifUnchanged: readScheduledWorkIdentity(record.ifUnchanged),
       });
     };
   }
@@ -3420,23 +3506,29 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
         ...(record.acknowledgeActiveWork === true ? { acknowledgeActiveWork: true } : {}),
       });
     },
-    archive: async (args?: { laneId?: string }): Promise<void> => {
+    // `automatic` on these three: an automation's step (`scopeAutomationAdeActionArgs`). It only refuses more.
+    archive: async (args?: { laneId?: string; automatic?: boolean }): Promise<void> => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       // Docker teardown runs inside `laneService.archive` via the late-bound
       // env-teardown hook, so every archive path gets it, not just this one.
       // The lane.archived automation runs from the lane's lifecycle event.
-      await runtime.laneService.archive({ laneId });
+      await runtime.laneService.archive({ laneId }, args?.automatic === true ? { automatic: true } : {});
       releaseLaneRuntimeResources(runtime, laneId);
     },
-    delete: async (args?: DeleteLaneArgs): Promise<DeleteLaneResult> => {
-      const laneId = requireNonEmptyString(args?.laneId, "laneId");
-      const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, { includeArchived: true });
+    delete: async (args?: DeleteLaneRequest & { automatic?: boolean }): Promise<DeleteLaneResult> => {
+      const { automatic: automaticFlag, ...decoded } = decodeDeleteLaneRequest(args);
+      const { laneId } = decoded;
+      const automatic = automaticFlag === true ? { automatic: true } : {};
+      const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, {
+        includeArchived: true,
+        skipReconciliation: decoded.expectedSessionIds !== undefined,
+      });
       const release = () => releaseLaneRuntimeResources(runtime, laneId);
       // A background delete answers before it is done: release when it is.
-      if (args?.background === true) {
-        return runtime.laneService.delete({ ...args, laneId }, { teardownEnv, onDeleted: release });
+      if (decoded.background === true) {
+        return runtime.laneService.delete(decoded, { teardownEnv, onDeleted: release, ...automatic });
       }
-      const result = await runtime.laneService.delete({ ...(args ?? {}), laneId }, { teardownEnv });
+      const result = await runtime.laneService.delete(decoded, { teardownEnv, ...automatic });
       release();
       return result;
     },
@@ -3448,7 +3540,7 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       return runtime.laneService.deleteLeftoverWorktree(laneId);
     },
-    archiveAndReclaim: async (args?: ArchiveAndReclaimLaneArgs) => {
+    archiveAndReclaim: async (args?: ArchiveAndReclaimLaneArgs & { automatic?: boolean }) => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       if (args?.confirmation !== "RECLAIM") {
         throw new Error('archiveAndReclaim requires confirmation: "RECLAIM".');
@@ -3464,6 +3556,7 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
         {
           onArchived: () => releaseLaneRuntimeResources(runtime, laneId),
           teardownEnv,
+          ...(args.automatic === true ? { automatic: true } : {}),
         },
       );
       return result;
@@ -4998,18 +5091,23 @@ function buildTerminalDomainService(runtime: AdeRuntime): TerminalDomainService 
       return runtime.ptyService.listTerminals(args as Parameters<typeof runtime.ptyService.listTerminals>[0]);
     },
     read(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.readTerminal(args as Parameters<typeof runtime.ptyService.readTerminal>[0]);
     },
     preview(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.previewTerminal(args as Parameters<typeof runtime.ptyService.previewTerminal>[0]);
     },
     async write(args) {
+      denyAuthTerminal(args);
       return await runtime.ptyService.writeTerminal(args as Parameters<typeof runtime.ptyService.writeTerminal>[0]);
     },
     resize(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.resizeTerminal(args as Parameters<typeof runtime.ptyService.resizeTerminal>[0]);
     },
     signal(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.signalTerminal(args as Parameters<typeof runtime.ptyService.signalTerminal>[0]);
     },
     activeForChat(args) {
@@ -5021,6 +5119,7 @@ function buildTerminalDomainService(runtime: AdeRuntime): TerminalDomainService 
     // Terminal watches run where the chat runs. A runtime without one (no chat
     // service) answers plainly instead of advertising a watch nobody delivers.
     async watch(args) {
+      denyAuthTerminal(args);
       const parsed = readTerminalWatchArgs(args);
       const verifiedRemote = readVerifiedRemoteTerminalWatcher(args);
       return await requireTerminalWatchService(runtime).watch(
@@ -5681,6 +5780,7 @@ function reportCloudPhoneFailure(action: string, error: unknown): void {
  * reported (`reportCloudPhoneFailure`) and then thrown on unchanged.
  */
 type CloudPhoneStartApprover = (args: {
+  check?: () => void;
   approval: CloudApproval;
   device?: CloudPhoneDevice | null;
   projectOrigin?: string | null;
@@ -5713,10 +5813,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     planGuard(args);
     const gate = cloudPhoneStartGateFor(runtime, service, approvePhoneStart, args);
     rememberCloudPhoneChat(args, runtime);
-    await refuseMovedOffCloudIphone(runtime, args);
-    return gate
-      ? await service.withStartApproval(gate, () => run(args))
-      : await run(args);
+    return service.withStartApproval(gate, () => run(args), { args, prepare: () => refuseMovedOffCloudIphone(runtime, args) });
   };
   return {
     ...service,
@@ -5986,11 +6083,12 @@ function cloudPhoneStartGateFor(
   // approval cards, but still enforce any active daily spend cap.
   if (!stamp) {
     if (!runtime.db || !hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger)) return null;
-    const gate: CloudPhoneStartGate = async ({ device: startDevice, slot: startSlot, attach }) => {
+    const gate: CloudPhoneStartGate = async ({ device: startDevice, slot: startSlot, attach, check }) => {
       const device = startDevice ?? requestedDevice;
       const phoneSlot = startSlot ?? requestedSlot;
       const releaseCapLock = await acquireCloudPhoneSpendCapLock(projectId);
       try {
+        check();
         const active = attach || await service.isSessionActive(device, phoneSlot ?? undefined);
         const cap = await enforceCloudPhoneDailySpendCap(runtime, service, args, {
           slot: phoneSlot,
@@ -6021,7 +6119,7 @@ function cloudPhoneStartGateFor(
     ...(stamp.viaAdeMcp === true ? { viaAdeMcp: true } : {}),
     ...(stamp.automation === true ? { automation: true } : {}),
   };
-  return async ({ device: startDevice, slot: startSlot, attach }) => {
+  return async ({ device: startDevice, slot: startSlot, attach, check, generation }) => {
     const level = chatSessionId ? chats?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null : null;
     if (level === "plan") throw planModeRefusal();
     const device = startDevice ?? requestedDevice;
@@ -6036,12 +6134,15 @@ function cloudPhoneStartGateFor(
     // Already running with no spend cap: never ask on taps, screenshots, launches, or follow-up calls. Nor for a
     // command that only uses a running phone: with none, the server refuses it and starts nothing.
     if (!hasSpendCap && (attach || await service.isSessionActive(device, phoneSlot ?? undefined))) return null;
-    const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${phoneSlot ?? "default"}`;
+    check();
+    // A card left open before Stop must not hold up the next intentional start.
+    const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${phoneSlot ?? "default"}:${generation}`;
     // Serialize concurrent calls across all RPC invocations on this brain from
     // check through approval AND phone start, with no `await` between exiting
     // the wait loop and claiming `cloudPhoneApprovalLocks`.
     while (cloudPhoneApprovalLocks.has(lockKey)) {
       await cloudPhoneApprovalLocks.get(lockKey)!.catch(() => undefined);
+      check();
     }
     let releaseLock!: () => void;
     const lockPromise = new Promise<void>((resolve) => { releaseLock = resolve; });
@@ -6071,7 +6172,9 @@ function cloudPhoneStartGateFor(
       if (!active && hasSpendCap) {
         await enforceCloudPhoneDailySpendCap(runtime, service, args, { slot: phoneSlot, reusingLiveSlot: false });
       }
-      if (!active) await approvePhoneStart({ approval, device });
+      check();
+      if (!active) await approvePhoneStart({ approval, device, check });
+      check();
       // Re-check spend-cap presence after approval in case the person saved a cap while the card was open.
       const hasSpendCapNow = hasSpendCap || hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
       let cap: { enforced: boolean; capMinutesPerDay: number | null; maxSessionMinutes: number | null } = {
@@ -6083,6 +6186,7 @@ function cloudPhoneStartGateFor(
         // Canonical lock order: approvalLock -> spendCapLock (never inverted).
         // Released as soon as `phoneStart` commits on the server (`started()`).
         releaseCapLock = await acquireCloudPhoneSpendCapLock(projectId);
+        check();
         cap = await enforceCloudPhoneDailySpendCap(runtime, service, args, {
           slot: phoneSlot,
           reusingLiveSlot: active,
@@ -6212,7 +6316,7 @@ async function resolveChatHolding(
   here: CloudCardChatTarget | null,
   logger?: AccountDomainRuntime["logger"],
 ): Promise<CloudCardChatTarget | null> {
-  if (here && here.chat.permissionLevelOf?.(chatSessionId) != null) return here;
+  if (here && (here.chat.permissionLevelOf?.(chatSessionId) != null || here.chat.isTrackedAgentCliSession?.(chatSessionId))) return here;
   if (!cloudCardChatLocator) return here;
   try {
     return normalizeChatTarget(await cloudCardChatLocator(chatSessionId)) ?? here;
@@ -6230,6 +6334,24 @@ async function requireChatHolding(
   const holder = await resolveChatHolding(chatSessionId, here, logger);
   if (!holder) throw new Error(`Chat session ${chatSessionId} was not found.`);
   return holder;
+}
+
+/**
+ * Whether an automation runs this chat, whoever saved its rule: not a word on
+ * whether the run may spend (`isTrustedAutomationRun`). A chat that can't be
+ * read counts as one.
+ */
+export async function chatRunsInAutomation(
+  runtime: Parameters<typeof localChatHolding>[0] & Pick<AccountDomainRuntime, "logger">,
+  chatSessionId: string,
+): Promise<boolean> {
+  try {
+    const holder = await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger);
+    return isAutomationChat(await holder?.chat.getSessionSummary(chatSessionId));
+  } catch (error) {
+    runtime.logger.warn("chat.automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
+    return true;
+  }
 }
 
 export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
@@ -6277,8 +6399,9 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
         const fallbackName = !explicitBotId && projectDirName ? `${projectDirName} CTO` : null;
         return { kind: "scout", id: canonicalId, label: bot?.name?.trim() || fallbackName };
       }
-      return { kind: "chat", id: chatSessionId, label: summary?.title?.trim() || null };
+      return { kind: "chat", id: chatSessionId, label: summary?.title?.trim() || holder.sessions?.get(chatSessionId)?.title?.trim() || null };
     },
+    isTrackedCli: async (id) => (await chatHolding(id))?.chat.isTrackedAgentCliSession?.(id) === true,
     isAutomationRun: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
@@ -6287,10 +6410,11 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       const automations = (runtime as Partial<AdeRuntime>).automationService;
       return automations ? automations.isTrustedAutomationRun(runId) : Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
     },
+    runsInAutomation: (chatSessionId) => chatRunsInAutomation(runtime, chatSessionId),
     isSubagentChat: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
-      return Boolean((await holder.chat.getSessionSummary(chatSessionId))?.orchestrationParentSessionId);
+      return Boolean(holder.chat.getSessionOrchestrationParentId?.(chatSessionId) || (await holder.chat.getSessionSummary(chatSessionId))?.orchestrationParentSessionId);
     },
     planWorkGroup: async (chatSessionId, { originUrl }) => {
       const holder = await chatHolding(chatSessionId);
@@ -6502,7 +6626,6 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   const cloudSignIns = buildCloudSignInActions({
     vaults: () => cloudSignInVaults(runtime),
     passVault: () => (runtime.accountVaultStore && runtime.accountAuthService?.getStatus().signedIn === true ? claudePassVaultFromStore(runtime.accountVaultStore) : null),
-    accountId: () => runtime.accountAuthService?.getStatus().userId ?? null,
     // Which providers people sign in for cloud machines. A six-hour dedupe per
     // provider: at most 36 accepted events a day.
     onSaved: (id) => runtime.productAnalyticsService?.capture({
@@ -7055,6 +7178,14 @@ function buildUsageDomainService(runtime: AdeRuntime): OpaqueService | null {
   // off and says why in the log, and the limits still come back.
   const chatAccount = async (chatSessionId: string): Promise<{ provider: string; instanceId: string } | null> => {
     try {
+      const row = runtime.sessionService?.get(chatSessionId);
+      if (row?.tracked && isTrackedAgentCliToolType(row.toolType)) {
+        const meta = row.resumeMetadata;
+        if (meta?.presetId || meta?.launch?.presetId || meta?.launch?.routeHomeId || meta?.credentialId || meta?.launch?.credentialId) return null;
+        const provider = meta?.provider ?? row.toolType.replace(/-orchestrated$/, "");
+        const instanceId = resolveChatInstanceId(provider, meta?.launch?.instanceId ?? meta?.instanceId);
+        return instanceId ? { provider, instanceId } : null;
+      }
       const summary = await runtime.agentChatService?.getSessionSummary(chatSessionId);
       const instanceId = summary ? resolveChatInstanceId(summary.provider, summary.instanceId) : null;
       return summary && instanceId ? { provider: summary.provider, instanceId } : null;
@@ -7087,6 +7218,32 @@ function buildProjectHealthDomainService(runtime: AdeRuntime): OpaqueService | n
   };
 }
 
+type PeerHealthReader = (machineKey: string, timeoutMs?: number) => Promise<PeerHealthProbeResult>;
+let registeredPeerHealthReader: PeerHealthReader | null = null;
+
+/** Registers the brain's cross-machine live health reader (`agentMachineBridge.readMachineHealth`). */
+export function registerPeerHealthReader(reader: PeerHealthReader | null): void {
+  registeredPeerHealthReader = reader;
+}
+
+/** Reads a peer machine's live health via the registered brain bridge (fail-closed `unavailable` when unset). */
+export async function readRegisteredPeerHealth(machineKey: string, timeoutMs?: number): Promise<PeerHealthProbeResult> {
+  if (!registeredPeerHealthReader) return { status: "unavailable", reason: "no_health_reader" };
+  try {
+    return await registeredPeerHealthReader(machineKey, timeoutMs);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    captureProblem("Registered peer health reader threw", {
+      level: "warning",
+      handled: true,
+      fingerprint: ["ade_actions", "peer_health_reader_threw"],
+      tags: { area: "machine_checks" },
+      extra: { error: message },
+    });
+    return { status: "unavailable", reason: message };
+  }
+}
+
 type DeviceWork = { plan: ReturnType<typeof buildApplePlanRuntime>; picks: DevicePickService };
 const deviceWorkByRuntime = new WeakMap<AdeRuntime, DeviceWork>();
 
@@ -7094,38 +7251,53 @@ const deviceWorkByRuntime = new WeakMap<AdeRuntime, DeviceWork>();
 async function listAccountComputers(runtime: AdeRuntime): Promise<Array<AccountComputer & { deviceId: string | null; hostname: string | null; sameLan: boolean; modelName: string | null }>> {
   if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) return [];
   try {
-    const result = await new AccountMachineDirectoryService(runtime.accountAuthService, {
-      appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
-    }).listMachines();
+    const cloudAccess = createCloudBrainAccess(cloudAccessDeps(runtime));
+    const [result, verifiedCloudKeys] = await Promise.all([
+      new AccountMachineDirectoryService(runtime.accountAuthService, {
+        appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
+        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+      }).listMachines(),
+      cloudAccess.readVerifiedCloudMachineKeys().catch((error: unknown) => {
+        runtime.logger.warn("device_pick.cloud_keys_verify_failed", { error: getErrorMessage(error) });
+        return null;
+      }),
+    ]);
     if (result.state !== "ok") return [];
     const selfId = getOrCreateLocalAccountMachineIdentity().machineKey;
-    const cloudKeys = new Set<string>();
-    try {
-      const instances = await (await getCloudProvider(cloudAccessDeps(runtime)))?.listInstances() ?? [];
-      for (const inst of instances) {
-        const key = inst.metadata?.[CLOUD_MACHINE_KEY_METADATA];
-        if (typeof key === "string" && key.trim()) cloudKeys.add(key.trim());
-      }
-    } catch {
-      // Fall back to cloudStatus merge + hostname heuristics when cloud instances cannot be listed.
-    }
-    return result.machines.map((m) => ({
-      machineKey: m.machineKey,
-      deviceId: m.deviceId ?? null,
-      name: m.customName ?? m.name ?? "Your computer",
-      hostname: m.name,
-      platform: m.platform,
-      online: m.online,
-      isSelf: m.machineKey === selfId,
-      isCloud: cloudKeys.has(m.machineKey),
-      sameLan: m.reachableEndpoints.some((ep) => ep.kind === "lan"),
-      modelName: m.deviceType ?? m.customName ?? m.name,
-    }));
+    return result.machines.map((m) => {
+      const lower = m.machineKey.trim().toLowerCase();
+      const cloudByDirectory = m.cloud != null;
+      const cloudByInstances = verifiedCloudKeys?.has(lower) ?? false;
+      const isCloud = cloudByDirectory || cloudByInstances;
+      // Fail closed: `verifiedOwn` is true ONLY when Cloud verification succeeded
+      // and confirmed this computer is NOT a DAEX Cloud computer.
+      const verifiedOwn = verifiedCloudKeys !== null && !isCloud;
+      return {
+        machineKey: m.machineKey,
+        deviceId: m.deviceId ?? null,
+        name: m.customName ?? m.name ?? "Your computer",
+        hostname: m.name,
+        platform: m.platform,
+        online: m.online,
+        isSelf: m.machineKey === selfId,
+        isCloud,
+        verifiedOwn,
+        sameLan: m.reachableEndpoints.some((ep) => ep.kind === "lan"),
+        modelName: m.deviceType ?? m.customName ?? m.name,
+      };
+    });
   } catch (error) {
     runtime.logger.warn("device_pick.account_computers_failed", { error: getErrorMessage(error) });
     return [];
   }
+}
+
+/** Fail-closed verification that `machineKey` is a non-Cloud local computer on this signed-in account. */
+async function verifyOwnLocalMachineKey(runtime: AdeRuntime, machineKey: string): Promise<boolean> {
+  const computers = await listAccountComputers(runtime);
+  const lower = machineKey.trim().toLowerCase();
+  const match = computers.find((entry) => entry.machineKey.trim().toLowerCase() === lower);
+  return Boolean(match && match.verifiedOwn === true && !match.isCloud);
 }
 
 /** This computer's account key, or null when it can't be read. */
@@ -7176,6 +7348,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     requestChatInput,
     accountSettings: runtime.accountSettingsStore ?? null,
     selfKey: () => localMachineKeyOrNull(runtime.logger),
+    verifyLocalMachineKey: (machineKey) => verifyOwnLocalMachineKey(runtime, machineKey),
     computers: () => listAccountComputers(runtime),
     cloudStatus: async () => {
       try {
@@ -7271,6 +7444,8 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
         return null;
       }
     },
+    accountSettings: runtime.accountSettingsStore ?? null,
+    readPeerHealth: (machineKey, timeoutMs) => readRegisteredPeerHealth(machineKey, timeoutMs),
     listAccountMachines: async () => (await listAccountComputers(runtime)).map((entry) => ({ ...entry, deviceId: entry.deviceId ?? undefined, adeVersion: null })),
   });
   const work: DeviceWork = { plan, picks };
@@ -7548,6 +7723,17 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
+      create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
+        return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
+      },
+      async sendToSession({ inputOrigin, ...args }: PtySendToSessionArgs & { inputOrigin?: unknown }) {
+        if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");
+        const text = (args.expandMentions || args.attachments?.length) && runtime.agentChatService
+          ? await runtime.agentChatService.expandCliContinuation(args)
+          : args.text;
+        return runtime.ptyService.sendToSession({ ...args, text }, undefined, parseSessionInputOrigin(inputOrigin) ? "desktop" : undefined);
+      },
+      createAuthTerminal: (args: unknown) => createAuthTerminal(runtime.ptyService, args),
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true
           ? runtime.ptyService.disposeWithExitReceipt(args)

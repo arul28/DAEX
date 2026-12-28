@@ -67,6 +67,7 @@ import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import {
   getWebHostCapabilities,
   remotePinMachineName,
+  takenFromBrowser,
   WEB_HOST_CAPABILITIES,
   type WebHostCapabilities,
 } from "./hostCapabilities";
@@ -1087,6 +1088,10 @@ export function createFederatedWebAdapter({
 
   const forgetEnvironment = async (targetId: string): Promise<void> => {
     await manager.forgetEnvironment(targetId);
+    forgetBindings(targetId);
+  };
+
+  const forgetBindings = (targetId: string): void => {
     const removesActiveBinding =
       activeBinding?.targetId === targetId
       || workspace.openBindings.some(
@@ -2016,7 +2021,7 @@ export function createFederatedWebAdapter({
         if (!client) return { supported: null, machineName };
         const descriptors = client.getCommandDescriptors();
         if (descriptors.length === 0) return { supported: null, machineName };
-        return { supported: descriptors.some((descriptor) => descriptor.action === action), machineName };
+        return { supported: takenFromBrowser(descriptors.find((descriptor) => descriptor.action === action)), machineName };
       }
       const activeCapabilities = getWebHostCapabilities(currentAdapter.ade);
       return activeCapabilities
@@ -2060,8 +2065,12 @@ export function createFederatedWebAdapter({
 
   manager.setProtectedTargetId(activeBinding?.targetId ?? null);
   const invalidationDispose = manager.subscribeEnvironmentInvalidation(
-    async ({ targetId }) => {
-      await forgetEnvironment(targetId);
+    async (invalidation) => {
+      if (!(await manager.forgetInvalidatedEnvironment(invalidation))) return;
+      // A new pairing can arrive between manager cleanup and this continuation.
+      const { targetId } = invalidation;
+      if (manager.listEnvironments().some((entry) => entry.envId === targetId)) return;
+      forgetBindings(targetId);
     },
   );
   managerDispose = manager.subscribe((snapshot) => {

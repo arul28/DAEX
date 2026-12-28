@@ -456,7 +456,7 @@ actor ChatThreadEngine {
       work = .rebuild
     }
     if next.optimisticPendingSteers != previous.optimisticPendingSteers
-      || next.optimisticallyAnsweredInputIds != previous.optimisticallyAnsweredInputIds {
+      || next.answeredOccurrenceByItemId != previous.answeredOccurrenceByItemId {
       work = max(work, .presentationOnly)
       urgent = true
     }
@@ -803,7 +803,7 @@ actor ChatThreadEngine {
     // `buildWorkChatTimelineSnapshot`, so every change takes it.
     if timelineWork == .rebuild {
       rebuildTimeline()
-      toolActivity = workTurnToolActivityIndex(from: snapshot.timeline)
+      toolActivity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
     }
 
     // 3. Presentation + frame.
@@ -880,7 +880,8 @@ actor ChatThreadEngine {
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
         usageLimitTurnId: overlays.summary.usageLimitTurnId,
-        isLead: overlays.summary.isLead
+        isLead: overlays.summary.isLead,
+        hasOlderHistory: hasOlderHistory || diskHoldsOlderRows
       )
     } else {
       let healed = workFoldSelfHealedFailures(transcript)
@@ -893,7 +894,8 @@ actor ChatThreadEngine {
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
         usageLimitTurnId: overlays.summary.usageLimitTurnId,
-        isLead: overlays.summary.isLead
+        isLead: overlays.summary.isLead,
+        hasOlderHistory: hasOlderHistory || diskHoldsOlderRows
       )
     }
   }
@@ -924,7 +926,10 @@ actor ChatThreadEngine {
       ? snapshot.latestMessageAssistantId
       : nil
 
-    let presented = workPresentedTimelineEntries(
+    // A Lead keeps its tools in the activity index, but draws only the conversation.
+    // A change in the host's live hint can reveal a short answer without a new event.
+    let lead = summary.isLead ? WorkLeadConversation(snapshot: snapshot, isStreaming: isStreaming) : nil
+    let presented = summary.isLead ? snapshot.timeline : workPresentedTimelineEntries(
       snapshot.timeline,
       provider: summary.effectiveProvider,
       toolActivity: toolActivity,
@@ -936,6 +941,7 @@ actor ChatThreadEngine {
       visibleCount: visibleTimelineCount,
       assistantPreviewCache: assistantPreviewCache,
       streamingAssistantMessageId: streamingAssistantMessageId,
+      lead: lead,
       expandedTurnIds: overlays.expandedTurnIds,
       toolActivity: toolActivity,
       windowStart: windowStart
@@ -958,6 +964,7 @@ actor ChatThreadEngine {
         visibleCount: visibleTimelineCount,
         assistantPreviewCache: assistantPreviewCache,
         streamingAssistantMessageId: streamingAssistantMessageId,
+        lead: lead,
         expandedTurnIds: overlays.expandedTurnIds,
         toolActivity: toolActivity,
         windowStart: windowStart
@@ -1025,9 +1032,10 @@ actor ChatThreadEngine {
     }
 
     let canonicalPending = snapshot.pendingInputQueue.resolved(hostPendingInputItemId: summary.pendingInputItemId)
-    let pending = overlays.optimisticallyAnsweredInputIds.isEmpty
-      ? canonicalPending
-      : canonicalPending.filter { !overlays.optimisticallyAnsweredInputIds.contains($0.itemId) }
+    let pending = canonicalPending.filter { item in
+      guard let answered = overlays.answeredOccurrenceByItemId[item.itemId] else { return true }
+      return snapshot.pendingInputQueue.occurrenceByItemId[item.itemId] != answered
+    }
     let steers = mergeWorkPendingSteers(
       optimistic: overlays.optimisticPendingSteers,
       canonical: snapshot.pendingSteers

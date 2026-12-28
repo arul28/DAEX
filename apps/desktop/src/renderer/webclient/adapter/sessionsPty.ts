@@ -5,6 +5,7 @@ import type {
   ListSessionsOptions,
   PtyCreateResult,
   PtyDisposeResult,
+  PtyReleaseSignInHoldResult,
   PtySendToSessionResult,
   SessionWakeReason,
   TerminalSessionDetail,
@@ -35,7 +36,7 @@ import {
   type SessionLifecyclePatch,
 } from "../../lib/sessionLifecycleOverlay";
 import { SessionLifecycleUnavailableError } from "./sessionLifecycleSupport";
-import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
+import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
 import { previewRowsFromTranscript } from "../../components/terminals/terminalPreviewRows";
 import { BRAND } from "../../../shared/brand";
 
@@ -86,6 +87,10 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       { maxBytes: LIVE_TERMINAL_SUBSCRIBE_MAX_BYTES },
       {
         snapshot: (payload) => {
+          if (payload.cliAdTurn !== undefined) {
+            invalidateSessionLists();
+            events.emit("sessionsChanged", { sessionId: payload.sessionId, reason: "meta-updated" });
+          }
           const resolvedPtyId = terminalRegistry.ptyForSession(payload.sessionId) ?? ptyId;
           if (!resolvedPtyId) return;
           terminalRegistry.register(payload.sessionId, resolvedPtyId);
@@ -101,6 +106,15 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
           });
         },
         data: (payload) => {
+          if (payload.cliAdTurn && !payload.data) {
+            // The live projection rides work.listSessions. Refresh it even on a
+            // terminal-only link. Never feed the metadata chunk to xterm.
+            if (!payload.cliAdTurn.submit) {
+              invalidateSessionLists();
+              events.emit("sessionsChanged", { sessionId: payload.sessionId, reason: "meta-updated" });
+            }
+            return;
+          }
           terminalRegistry.register(payload.sessionId, payload.ptyId);
           events.emit("ptyData", {
             ptyId: payload.ptyId,
@@ -663,6 +677,14 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   // reachable at all — a member that omits it lets JS drop the pin on the floor
   // and serves the call against whichever host this adapter happens to hold.
   const pty: Record<string, unknown> = {
+    createAuthTerminal: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("pty.createAuthTerminal", pin, client);
+      return commands.call("pty.createAuthTerminal", asRecord(args), mutation);
+    },
+    authTerminal: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("pty.authTerminal", pin, client);
+      return commands.call("pty.authTerminal", asRecord(args), mutation);
+    },
     create: async (args: unknown, pin?: RuntimePinArg): Promise<PtyCreateResult> => {
       assertWebRuntimePinRoutable("pty.create", pin, infra);
       const record = asRecord(args);
@@ -710,6 +732,11 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         reason: "created",
       });
       return { ptyId, sessionId, pid: null };
+    },
+    releaseSignInHold: async (args: unknown, pin?: RuntimePinArg): Promise<PtyReleaseSignInHoldResult> => {
+      assertWebRuntimePinRoutable("pty.releaseSignInHold", pin, infra);
+      assertLifecycleAvailable("work.releaseSignInHold");
+      return commands.call<PtyReleaseSignInHoldResult>("work.releaseSignInHold", asRecord(args), mutation);
     },
     resumeSession: async (args: unknown, pin?: RuntimePinArg): Promise<PtySendToSessionResult> => {
       assertWebRuntimePinRoutable("pty.resumeSession", pin, infra);

@@ -4,6 +4,7 @@ import type {
   UsageProviderErrorKind,
   UsageProviderMessage,
   UsageProviderSource,
+  UsageResetCredits,
   UsageSnapshot,
   UsageWindow,
 } from "../../../shared/types";
@@ -12,8 +13,14 @@ export type UsageRefreshReason = "automatic" | "remote" | "user";
 
 export type UsageProviderPollContext = {
   reason: UsageRefreshReason;
+  /** A person pressed Refresh (locally or from Web/iOS), bypassing cached live/unmetered reuse while honoring rate-limit cooldowns. */
+  explicitRefresh?: boolean;
+  /** A disposed tracker releases its interest in a shared native probe. */
+  signal?: AbortSignal;
   /** Last published snapshot, used to retain facts for a preserved account. */
   previousSnapshot?: UsageSnapshot;
+  /** Current active, normal or idle cadence for reusing live turn readings. */
+  pollIntervalMs?: number;
   /**
    * A usage surface is on screen (a demand lease from `noteQuotaDemand`
    * holds). A reader that costs a process start per read (Antigravity) reads
@@ -57,6 +64,13 @@ export type FreshUsageProviderPollResult = {
   accountPlan?: string;
 };
 
+/** Native account probes carry a login verdict only when the CLI confirmed it. */
+export type NativeUsageReading = FreshUsageProviderPollResult & {
+  login?: "ok" | "signed_out";
+  noPlan?: boolean;
+  resetCredits?: UsageResetCredits;
+};
+
 type PreserveUsageProviderPollResult = {
   /** The non-interactive caller could not authoritatively check this provider. */
   disposition: "preserve_previous";
@@ -94,10 +108,14 @@ type AbsentUsageProviderPollResult = {
   accountPlan?: never;
 };
 
-export type UsageProviderPollResult =
+export type UsageProviderPollResult = (
   | FreshUsageProviderPollResult
   | PreserveUsageProviderPollResult
-  | AbsentUsageProviderPollResult;
+  | AbsentUsageProviderPollResult
+) & {
+  /** A sibling may still need its last reading. Exclude only these accounts from carry-forward. */
+  absentAccounts?: ReadonlyArray<{ accountId: string; isDefault: boolean }>;
+};
 
 /**
  * Boundary between the quota scheduler and provider-specific auth/fallback

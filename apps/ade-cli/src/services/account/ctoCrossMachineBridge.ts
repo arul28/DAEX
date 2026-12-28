@@ -43,6 +43,8 @@ import { isLinkedWorktree } from "../../../../desktop/src/shared/linkedWorktree"
 import type { AccountProjectView } from "../../../../desktop/src/shared/accountProject";
 import { sameRepository } from "../../../../desktop/src/shared/repositoryAliases";
 import { EXPECTED_REPOSITORY_PARAM } from "../../../../desktop/src/shared/runtimeClientNames";
+import { containmentPlatformOf } from "../../../../desktop/src/shared/pathContainment";
+import { devicePickKindOfAction } from "../../../../desktop/src/main/services/devicePicks/devicePickActions";
 import { accountMachinePresence } from "../../../../desktop/src/shared/machinePresence";
 import {
   CTO_REMOTE_CLIENT_NAME,
@@ -157,6 +159,34 @@ export type CtoCrossMachineBridgeOptions = {
    * Absent: such a call is refused with a sentence saying so.
    */
   callInProject?: ((project: CtoProjectTarget, call: CtoRemoteActionCall) => Promise<unknown>) | null;
+  /**
+   * Brain-side guard for remote work calls (`ios_simulator`, `android_emulator`,
+   * `mac_desktop`, `app_control`, `pty.create`, `terminal.watch|unwatch|listWatches`):
+   * refuses targeting another lane's private DAEX Cloud computer (failing closed
+   * if Cloud verification is unavailable) and returns `verifiedOwn: true` only
+   * on verified non-Cloud local computers.
+   */
+  checkRemoteWorkTarget?: (
+    machine: AdeAccountMachine,
+    callerChatSessionId: string | null,
+  ) => Promise<{ allowAutoClone?: boolean; forbidWake?: boolean; verifiedOwn?: boolean } | void>;
+  /**
+   * Enforces the person's device picks (and healthy local-computer auto-allow
+   * rules) before sending device work (`ios_simulator`, `android_emulator`,
+   * `mac_desktop`, `app_control`) to another machine. Fails closed when missing.
+   */
+  authorizeDeviceWork?: (input: {
+    machineKey: string;
+    machineName: string;
+    isThisMachine: boolean;
+    onMac: boolean;
+    ownRunner: boolean;
+    isCloud: boolean;
+    verifiedOwn: boolean;
+    domain: string;
+    action: string;
+    callerChatSessionId: string | null;
+  }) => Promise<void>;
   logger?: {
     info(event: string, meta?: Record<string, unknown>): void;
     warn(event: string, meta?: Record<string, unknown>): void;
@@ -339,11 +369,50 @@ export function createCtoCrossMachineBridge(
     machine.machineKey,
   );
 
+  const isCtoRemoteWorkAction = (call: CtoRemoteActionCall): boolean =>
+    (isRecord(call.args) && isRecord(call.args.remoteWork))
+    || call.domain === "ios_simulator"
+    || call.domain === "android_emulator"
+    || call.domain === "mac_desktop"
+    || call.domain === "app_control"
+    || (call.domain === "pty" && call.action === "create")
+    || (call.domain === "terminal" && (call.action === "watch" || call.action === "unwatch" || call.action === "listWatches"));
+
   const callOnMachine = async (
     machine: AdeAccountMachine,
     call: CtoRemoteActionCall,
     wanted?: CtoProjectTarget | null,
   ): Promise<unknown> => {
+    let ownRunner = false;
+    let verifiedOwn = false;
+    if (isCtoRemoteWorkAction(call)) {
+      if (!options.checkRemoteWorkTarget) {
+        throw new Error(
+          `Couldn't verify whether "${machineName(machine)}" is a private ${BRAND.CLOUD_NAME} computer right now. Try again in a moment.`,
+        );
+      }
+      const checked = await options.checkRemoteWorkTarget(machine, call.callerChatSessionId ?? null);
+      ownRunner = checked?.forbidWake === true;
+      verifiedOwn = checked?.verifiedOwn === true && machine.cloud == null;
+    }
+    const onMac = containmentPlatformOf(machine.platform ?? null) === "darwin";
+    if (devicePickKindOfAction(call.domain, call.action, onMac)) {
+      if (!options.authorizeDeviceWork) {
+        throw new Error(`${BRAND.NAME} couldn't verify where this chat's device work is allowed to run. Ask the person first.`);
+      }
+      await options.authorizeDeviceWork({
+        machineKey: machine.machineKey,
+        machineName: machineName(machine),
+        isThisMachine: false,
+        onMac,
+        ownRunner,
+        isCloud: machine.cloud != null,
+        verifiedOwn,
+        domain: call.domain,
+        action: call.action,
+        callerChatSessionId: call.callerChatSessionId ?? null,
+      });
+    }
     const { entry, project } = await connectToProject(machine, wanted);
     const label = `${call.domain}.${call.action}`;
     const value = await requestOnMachine(machine, entry, label, {
@@ -664,7 +733,27 @@ export function createCtoCrossMachineBridge(
 
     async runAction(target, call) {
       // The home machine never goes over the bridge, even when named.
+      // Still enforce the person's device picks locally because `createCtoActionCaller`
+      // uses `CTO_REMOTE_CLIENT_NAME`, which `adeRpcServer` trusts the caller to guard.
       if (target.isThisMachine) {
+        const onMac = process.platform === "darwin";
+        if (devicePickKindOfAction(call.domain, call.action, onMac) && call.callerChatSessionId?.trim()) {
+          if (!options.authorizeDeviceWork) {
+            throw new Error(`${BRAND.NAME} couldn't verify where this chat's device work is allowed to run. Ask the person first.`);
+          }
+          await options.authorizeDeviceWork({
+            machineKey: target.machineId,
+            machineName: target.name,
+            isThisMachine: true,
+            onMac,
+            ownRunner: false,
+            isCloud: false,
+            verifiedOwn: true,
+            domain: call.domain,
+            action: call.action,
+            callerChatSessionId: call.callerChatSessionId.trim(),
+          });
+        }
         if (isOwnProject(target.project)) return await callLocally(call);
         // DAEX Scouts: another project open on this machine.
         if (!options.callInProject) throw new Error(otherProjectHereMessage(target.project!));

@@ -1,0 +1,190 @@
+/* ── Lead thread status avatar morph & dots ───────────────────────────────────
+ * Bare filled-shape ↔ bare activity-icon morph.
+ * Zero container box, zero outline tracing, zero sweeping highlight, zero rAF.
+ */
+
+.ade-lead-morph-slot {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 92%, white);
+  contain: layout style;
+}
+
+.ade-lead-morph-slot[data-lead-contrast="dark"] {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 70%, white);
+}
+
+/* Light theme contrast preservation for every palette color, including Snow and Yellow. */
+[data-theme="light"] .ade-lead-morph-slot {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 82%, var(--color-fg));
+}
+
+[data-theme="light"] .ade-lead-morph-slot[data-lead-contrast="bright"] {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 54%, var(--color-fg));
+}
+
+[data-theme="light"] .ade-lead-morph-slot[data-lead-contrast="pale"] {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 20%, var(--color-fg));
+}
+
+.ade-lead-morph-face,
+.ade-lead-morph-emblem {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ade-lead-morph-face {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0px);
+}
+
+/* Bare icon layer: no box, no backing card, no outline. */
+.ade-lead-morph-emblem {
+  color: var(--ade-lead-emblem-fg);
+  opacity: 0;
+  transform: scale(0.56);
+  filter: blur(2px);
+  pointer-events: none;
+}
+
+.ade-lead-morph-slot--activity .ade-lead-morph-face {
+  opacity: 0;
+  transform: scale(0.54);
+  filter: blur(2px);
+}
+
+.ade-lead-morph-slot--activity .ade-lead-morph-emblem {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0px);
+}
+
+/* Restrained stepped breath while active: compositor-only opacity, matching
+   ade-perf-work's step-end rule so 240 Hz displays never pay per-frame paints. */
+.ade-lead-morph-emblem--alive {
+  animation: ade-lead-emblem-breathe 2.4s step-end infinite;
+}
+
+@keyframes ade-lead-emblem-breathe {
+  0%, 100% { opacity: 1; }
+  12% { opacity: 0.95; }
+  25% { opacity: 0.88; }
+  37% { opacity: 0.82; }
+  50% { opacity: 0.76; }
+  62% { opacity: 0.82; }
+  75% { opacity: 0.88; }
+  87% { opacity: 0.95; }
+}
+
+.ade-lead-morph-icon {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ade-lead-morph-icon--in {
+  animation: ade-lead-icon-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ade-lead-morph-icon--out {
+  animation: ade-lead-icon-out 160ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+@keyframes ade-lead-icon-in {
+  from {
+    opacity: 0;
+    transform: scale(0.62);
+    filter: blur(1.5px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+}
+
+@keyframes ade-lead-icon-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.62);
+    filter: blur(1.5px);
+  }
+}
+
+/* Reduced motion: clean opacity-only swaps, zero scale/blur/pulse loops. */
+.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-face,
+.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-emblem {
+  transition: opacity 100ms ease;
+  transform: none;
+  filter: none;
+}
+
+.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-emblem--alive,
+.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-icon--in,
+.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-icon--out {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-lead-morph-face,
+  .ade-lead-morph-emblem {
+    transition: opacity 100ms ease;
+    transform: none;
+    filter: none;
+  }
+
+  .ade-lead-morph-emblem--alive,
+  .ade-lead-morph-icon--in,
+  .ade-lead-morph-icon--out {
+    animation: none;
+  }
+}
+
+/* The dots after a Lead's helpers-working line. Only `opacity` moves, stepped
+   to keep compositor cost minimal. */
+.ade-lead-dots {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-left: 1px;
+}
+
+.ade-lead-dots > span {
+  opacity: 0.25;
+  animation: ade-lead-dot 1.4s step-end infinite;
+}
+
+.ade-lead-dots > span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.ade-lead-dots > span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes ade-lead-dot {
+  0% { opacity: 0.25; }
+  10% { opacity: 0.5; }
+  20% { opacity: 0.8; }
+  30% { opacity: 1; }
+  40% { opacity: 0.8; }
+  50% { opacity: 0.5; }
+  60%, 100% { opacity: 0.25; }
+}
+
+.ade-lead-dots[data-still] > span {
+  animation: none;
+  opacity: 0.7;
+}

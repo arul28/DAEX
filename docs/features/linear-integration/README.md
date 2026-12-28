@@ -176,13 +176,32 @@ old refresh token.
 
 The phone works through its paired computer with the optional
 `cto.startLinearMobileOAuth`, `cto.completeLinearMobileOAuth`,
-`cto.setLinearToken` and `cto.clearLinearToken`. No paired device may send a pasted
-token (`setLinearToken`); the person's own phone or browser may disconnect
-(`controllerAllowed`). Worker-bounce OAuth: the computer makes the PKCE session with the
+`cto.setLinearToken` and `cto.clearLinearToken`. Only the person's own phone or
+browser may save a key or disconnect (`controllerAllowed`), never another desktop
+or a lane-share guest. Worker-bounce OAuth: the computer makes the PKCE session with the
 webhook relay's `/linear/oauth/callback` as redirect; the phone opens it in an
 `ASWebAuthenticationSession`, the relay forwards the code to
 `daex://linear-oauth`, and the computer exchanges and stores it. Verifier and
 token never leave the computer.
+
+- A sign-in from a chat's connect card (`WorkLinearConnectCard`) runs on that
+  chat's computer and connects that chat's project, not the open one.
+- With no computer online for the project, the phone shows the status from the
+  account and says that a change needs a computer
+  (`computerCanChangeConnections`): it has no write path to a project's
+  connection in the account vault. The phone's Jira page follows the same rule.
+- Both pages are about one project (`stays(with:)`). They close when another
+  project opens, for example from a link. When another computer answers for the
+  same project, they stay if the account keeps the connection, and close if
+  only the first computer keeps it.
+- A sign-in or a key from the Linear pane, which stays open, is refused when
+  another project is open by then (`LinearOAuthTarget`, `isSameProject`).
+- When nobody answers (`checkFailed`), the Linear page says so with **Retry**,
+  and does not offer to connect.
+- **Disconnect** asks first and names its reach (`credentialStorage`). With no
+  computer online, or an older one, it is greyed with the reason. It is never
+  queued. The screen shows the status that the computer answers: a Linear key in
+  the computer's environment still connects, and the screen says so.
 
 ### Connecting from DAEX Web
 
@@ -212,16 +231,18 @@ redirect address on file with Linear:
   tab from DAEX, so a closed tab waits until Cancel or the 5-minute limit. A
   reload of the DAEX tab ends the sign-in: the return page then says to start
   again.
-- A computer with an older DAEX has no `cto.startLinearWebOAuth`; the click says
-  to update it.
+- A computer with an older DAEX has no `cto.startLinearWebOAuth`, or keeps
+  `cto.setLinearToken` for itself: that choice is dimmed and says to update it.
 - Disconnect sends `cto.clearLinearToken` to the same computer and answers with
   the status as it is then (a token from the environment still connects). It ends
   the sign-ins that wait: this browser drops its own, and the computer refuses each
   one that started before the disconnect (`getDisconnects()`), from any window,
   phone or browser. A sign-in that waits on another computer is not ended.
-- The API key form stays off, because `cto.setLinearToken` is for the computer
-  itself. Adding the agent to a workspace has no worker bounce, so it needs the
-  desktop app.
+- The API key goes to the same computer (`cto.setLinearToken`). It saves the key,
+  then answers with Linear's word on it; the browser keeps no copy. A key that
+  Linear refuses stays saved, as in the desktop app, until a new one or a
+  sign-in replaces it.
+- Adding the agent to a workspace has no worker bounce, so it needs the desktop app.
 - Another origin than the two listed ones (a local build) gets no browser sign-in.
 
 ## With no computer

@@ -1110,6 +1110,9 @@ struct WorkSessionDestinationContent: View {
   /// Not observed here: what the chat draws of it is in `syncInputs.account`.
   private var accountCloud: AccountCloudStore { .shared }
   @State var dismiss = SteadyDismiss()
+  #if DEBUG
+  @Environment(\.cliPreview) private var cliPreview
+  #endif
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.duoLayout) private var duoLayout
   @Environment(\.duoWorkFamily) private var duoWorkFamily
@@ -1160,14 +1163,17 @@ struct WorkSessionDestinationContent: View {
     let archivedIds = resolvedWorkArchivedSessionIds(
       localStorage: localArchivedStorage,
       chatSummaries: scopedSummaries,
-      sessions: combined
+      sessions: combined,
+      openPlace: syncService.place(ofSession: sessionId)
     )
     let next = workChatChildRoster(
       parentId: sessionId,
       sessions: combined,
+      parentOnlySessions: chatChildRoster.parentOnlySessions,
       chatSummaries: scopedSummaries,
       archivedSessionIds: archivedIds,
       focusedMachineKey: syncService.focusedMachineKey,
+      sharedChatIds: chatChildRoster.sharedChatIds,
       now: Date()
     )
     if mergedChatChildRoster != next {
@@ -1408,6 +1414,7 @@ struct WorkSessionDestinationContent: View {
   /// Stored via `@State` (not `@StateObject`) so stream ticks NEVER invalidate
   /// `WorkSessionDestinationView.body`.
   @State private var livePillStore = WorkNowLivePillStore()
+  @State var terminalHeader = TerminalHeaderState()
   /// Request presenting the unified Work Tools Drawer sheet on iPhone
   /// (`initialTab == nil` lands on Desktop's 2-column Bento Tool Grid).
   @State var unifiedToolsDrawerRequest: WorkUnifiedToolsDrawerRequest? = nil
@@ -1418,6 +1425,7 @@ struct WorkSessionDestinationContent: View {
   @State var localEchoMessages: [WorkLocalEchoMessage] = []
   /// Picks held while a turn ran (`heldModelPick`).
   @ObservedObject var heldPicks = WorkHeldModelPickStore.shared
+  @ObservedObject private var leadSteps = WorkLeadStepsStore.shared
   /// Post-send reconciliation runs behind the composer rather than in front of
   /// it, so `sending` can drop the moment the host accepts the message. Chained
   /// rather than fire-and-forget: two quick sends must not interleave two
@@ -1436,8 +1444,8 @@ struct WorkSessionDestinationContent: View {
   @State var chatInfoPresented = false
   @State var makeScoutPresented = false
   /// The open Lead's own sheets and questions (`WorkLeadPresentations`).
-  @State var customizeLeadTarget: TerminalSessionSummary?
-  @State var scoutLeadTarget: TerminalSessionSummary?
+  @State var customizeLeadTarget: WorkSessionTarget?
+  @State var scoutLeadTarget: WorkSessionTarget?
   @State var leadDeletePlan: WorkLeadDeletePlan?
   @State var leadErrorMessage: String?
   /// The GitHub issue picker opened from the composer's Issue context menu.
@@ -1527,6 +1535,8 @@ struct WorkSessionDestinationContent: View {
   /// "Restart agent session" was refused mid-turn; asks before stopping it.
   @State var restartStopTurnConfirmPresented = false
   @State var savedCopyDeleteConfirmPresented = false
+  /// Where the chat was as that question opened.
+  @State var savedCopyDeletePlace: SyncPlace?
   @State var sessionActionRenamePresented = false
   @State var sessionActionRenameText = ""
   @State var sessionIdCopied = false
@@ -1629,6 +1639,9 @@ struct WorkSessionDestinationContent: View {
   var sessionDestinationNavigationTitle: String {
     if let navigationTitleOverride {
       return navigationTitleOverride
+    }
+    if let current = session ?? initialSession, !isChatSession(current) {
+      return nonEmptyTrimmed(current.title) ?? workSessionRuntimeLabel(session: current)
     }
     // A restored chat has no live summary yet; the durable cache and the
     // roster still know its name, so the header never reads "Session" for a
@@ -1798,7 +1811,10 @@ struct WorkSessionDestinationContent: View {
   /// The machine name under the header title: the host this phone is
   /// connected to. The project is deliberately not repeated here.
   var sessionDestinationNavigationSubtitle: String? {
-    workChatHeaderSubtitle(
+    #if DEBUG
+    if cliPreview != nil { return "Mac Studio" }
+    #endif
+    return workChatHeaderSubtitle(
       machineName: syncService.chatMachineName(sessionId: sessionId)
     )
   }
@@ -1808,6 +1824,9 @@ struct WorkSessionDestinationContent: View {
   /// computers keep their own computer-power state unless the cloud API itself
   /// is unreachable.
   var sessionHeaderConnectionState: WorkChatHeaderConnectionState {
+    #if DEBUG
+    if cliPreview != nil { return .connected }
+    #endif
     if workChatPreviewForcesReconnecting {
       return .reconnecting
     }
@@ -2180,7 +2199,9 @@ struct WorkSessionDestinationContent: View {
       // the chat's row loads too (an asleep chat with nothing cached).
       CloudLaneHeaderStateButton(
         fleetKey: sessionCloudMachineKey,
-        turnRunning: chatTurnRuns,
+        inTerminal: isTerminalSession,
+        trackedCli: (session ?? initialSession).map(terminalIsAgentCli) == true,
+        turnRunning: isTerminalSession ? nil : chatTurnRuns,
         connectionState: sessionHeaderConnectionState,
         chatId: sessionId
       )
@@ -2190,8 +2211,11 @@ struct WorkSessionDestinationContent: View {
       if let shareState = chatLaneShareState {
         LaneShareHeaderButton(state: shareState)
       }
-      if let session, isChatSession(session) {
-        if currentSideChatSessionId != nil {
+      if let session = session ?? initialSession {
+        if terminalIsAgentCli(session) {
+          TerminalMessageToggle(header: terminalHeader)
+        }
+        if isChatSession(session), currentSideChatSessionId != nil {
           WorkSideChatHeaderButton(answering: currentSideChatStatus.answering) { openSideChatFromActions() }
         }
         sessionHeaderMenu(session, toolbarLabel: false)
@@ -2210,7 +2234,9 @@ struct WorkSessionDestinationContent: View {
     CloudLaneHeaderStateButton(
       fleetKey: sessionCloudMachineKey,
       inToolbar: true,
-      turnRunning: chatTurnRuns,
+      inTerminal: isTerminalSession,
+      trackedCli: (session ?? initialSession).map(terminalIsAgentCli) == true,
+      turnRunning: isTerminalSession ? nil : chatTurnRuns,
       connectionState: sessionHeaderConnectionState,
       chatId: sessionId
     )
@@ -2218,7 +2244,11 @@ struct WorkSessionDestinationContent: View {
     if let shareState = chatLaneShareState {
       LaneShareHeaderButton(state: shareState, inToolbar: true)
     }
-    if let session, isChatSession(session) {
+    if let session = session ?? initialSession {
+      if terminalIsAgentCli(session) {
+        TerminalMessageToggle(header: terminalHeader, inToolbar: true)
+      }
+      let place = syncService.place(ofSession: sessionId)
       WorkChatRailButtons(
         model: headerMenuModel(session),
         session: session,
@@ -2230,7 +2260,7 @@ struct WorkSessionDestinationContent: View {
         onCreatePullRequest: { presentCreateLanePr() },
         onOpenLane: { openSessionLane() },
         onRename: { presentSessionRename() },
-        onDelete: { Task { await deleteCurrentChatSession() } },
+        onDelete: { Task { await deleteCurrentChatSession(at: place) } },
         onCopySessionId: { copyCurrentSessionId() },
         onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
         onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
@@ -2243,7 +2273,8 @@ struct WorkSessionDestinationContent: View {
 
   /// Chat Actions & Info menu (Desktop `flowchart` icon, strictly Chat Info + Chat Actions).
   func sessionHeaderMenu(_ session: TerminalSessionSummary, toolbarLabel: Bool) -> some View {
-    WorkChatHeaderMenu(
+    let place = syncService.place(ofSession: sessionId)
+    return WorkChatHeaderMenu(
       model: headerMenuModel(session),
       session: session,
       onShowChatInfo: { showChatInfo() },
@@ -2252,7 +2283,7 @@ struct WorkSessionDestinationContent: View {
       onCreatePullRequest: { presentCreateLanePr() },
       onOpenLane: { openSessionLane() },
       onRename: { presentSessionRename() },
-      onDelete: { Task { await deleteCurrentChatSession() } },
+      onDelete: { Task { await deleteCurrentChatSession(at: place) } },
       onCopySessionId: { copyCurrentSessionId() },
       onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
       onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
@@ -3091,8 +3122,10 @@ struct WorkSessionDestinationContent: View {
        let lane = nonEmptyTrimmed(shownLaneName(current)) {
       parts.append(lane)
     }
-    let model = shortModelLabel(composerChatSummary?.model)
-    if !model.isEmpty { parts.append(model) }
+    if !isTerminalSession {
+      let model = shortModelLabel(composerChatSummary?.model)
+      if !model.isEmpty { parts.append(model) }
+    }
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 
@@ -3100,6 +3133,7 @@ struct WorkSessionDestinationContent: View {
   /// menu model as the phone's ⋯ (DuoWorkSplit.swift).
   private func duoChatRail(_ pane: DuoWorkPaneModel) -> DuoChatRail {
     let current = session ?? initialSession
+    let place = syncService.place(ofSession: sessionId)
     let menu = current.map(headerMenuModel) ?? WorkChatHeaderMenuModel(
       chatInfoCount: 0,
       artifactCount: 0,
@@ -3127,7 +3161,10 @@ struct WorkSessionDestinationContent: View {
         session: current,
         isChat: isChat,
         prBadge: duoPrLabelInHeader ? chatPrBadgeModel : nil,
-        laneShare: chatLaneShareState
+        laneShare: chatLaneShareState,
+        terminalHeader: isTerminalSession ? terminalHeader : nil,
+        terminalMachineKey: isTerminalSession ? sessionCloudMachineKey : nil,
+        terminalMachineName: isTerminalSession ? sessionDestinationNavigationSubtitle : nil
       ),
       showsSidebarButton: !duoShowsSidebar && onDuoToggleSidebar != nil,
       actions: DuoChatRailActions(
@@ -3143,7 +3180,7 @@ struct WorkSessionDestinationContent: View {
         onCopySessionId: { copyCurrentSessionId() },
         onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
         onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
-        onDelete: { Task { await deleteCurrentChatSession() } }
+        onDelete: { Task { await deleteCurrentChatSession(at: place) } }
       )
     )
   }
@@ -3247,7 +3284,9 @@ struct WorkSessionDestinationContent: View {
         composerChatSummary?.cursorCloudAgentId ?? session.cursorCloudAgentId
       ),
       // Optional on mobile: an older host has no restart, and the item hides.
-      showsRestartAgent: syncService.supportsChatRemoteAction("chat.restartSession", sessionId: session.id),
+      showsRestartAgent: (isChatSession(session) || terminalIsAgentCli(session))
+        && syncService.supportsChatRemoteAction("chat.restartSession", sessionId: session.id),
+      terminalDeleteLabel: isChatSession(session) ? nil : (isStoppableRuntimeSession(session) ? "Stop & delete" : "Delete session"),
       tools: personalChat ? [] : chatToolMenuItems,
       // Only while the account has the ADE Cloud iPhone on (the account
       // server's answer): anyone else sees no button at all.
@@ -3257,7 +3296,7 @@ struct WorkSessionDestinationContent: View {
       canCreatePullRequest: showsLaneActions && !personalChat && !duoHasPullRequest
         && canCreatePullRequestForHeaderLane,
       actionsKey: chatActionsKey(session),
-      sideChatStatus: offersSideChat
+      sideChatStatus: isChatSession(session) && offersSideChat
         ? workSideChatMenuStatus(
           exists: currentSideChatSessionId != nil,
           answering: currentSideChatStatus.answering,
@@ -3265,7 +3304,8 @@ struct WorkSessionDestinationContent: View {
         )
         : nil,
       isLead: chatLead != nil,
-      offersCall: VoicePreferencesStore.shared.value.enabled && syncService.offersVoiceCall(sessionId: session.id)
+      place: syncService.place(ofSession: sessionId),
+      offersCall: isChatSession(session) && VoicePreferencesStore.shared.value.enabled && syncService.offersVoiceCall(sessionId: session.id)
     )
   }
 
@@ -3359,13 +3399,10 @@ struct WorkSessionDestinationContent: View {
 
   /// The chrome this destination draws: the wide column's is the rail around the split.
   private var sessionChromeMode: WorkSessionNavigationChrome {
-    duoUsesPane || isFullScreenTerminalSession ? .embedded : navigationChrome
+    duoUsesPane ? .embedded : navigationChrome
   }
 
-  /// Terminal sessions render `TerminalSessionScreen`, which brings its own
-  /// slim full-bleed top bar — the shared pushed-detail chrome would stack a
-  /// second header on top of it.
-  private var isFullScreenTerminalSession: Bool {
+  var isTerminalSession: Bool {
     guard let current = session ?? initialSession else { return false }
     return !isChatSession(current)
   }
@@ -3560,7 +3597,8 @@ struct WorkSessionDestinationContent: View {
         // The wide column's chrome is the rail around the split (`body`).
         mode: sessionChromeMode,
         title: sessionDestinationNavigationTitle,
-        subtitle: sessionDestinationNavigationSubtitle,
+        subtitle: isTerminalSession ? duoChatSubtitle : sessionDestinationNavigationSubtitle,
+        terminalHeader: isTerminalSession ? terminalHeader : nil,
         // A still face: the footer above the composer shows the work.
         leadAvatar: chatLead.map { LeadAvatarView(lead: $0, seed: sessionId, size: 32, animated: false) },
         onTapLeadAvatar: customizeLeadAction,
@@ -3693,7 +3731,8 @@ struct WorkSessionDestinationContent: View {
       ) {
         Button("Cancel", role: .cancel) {}
         Button("Delete", role: .destructive) {
-          Task { await deleteCurrentChatSession(confirmed: true) }
+          guard let place = savedCopyDeletePlace else { return }
+          Task { await deleteCurrentChatSession(at: place, confirmed: true) }
         }
       } message: {
         let borrowed = syncService.cloudBorrowedInstances(deletingChats: [sessionId])
@@ -4143,16 +4182,12 @@ struct WorkSessionDestinationContent: View {
     return sessionDestinationRootContent
   }
 
-  /// In the Duo's detail column the terminal has no stack to pop: its
-  /// leading control brings the sessions list back, as a chat's does.
-  private var terminalLeadingControl: TerminalLeadingControl {
-    guard duoUsesPane else { return .back }
-    if duoShowsSidebar { return .none }
-    guard let onDuoToggleSidebar else { return .none }
-    return .showChats {
-      ADEHaptics.light()
-      onDuoToggleSidebar()
-    }
+  // Use the same fixed machine and project for the PTY and header actions.
+  private func remoteTerminalContext(_ row: TerminalSessionSummary) -> WorkRemoteTerminalContext? {
+    guard let context = crossProjectContext, let key = context.machineKey else { return nil }
+    return WorkRemoteTerminalContext(
+      machineKey: key, projectId: context.projectId, rootPath: context.projectRootPath ?? "", session: row
+    )
   }
 
   private var sessionDestinationRootContent: some View {
@@ -4171,8 +4206,10 @@ struct WorkSessionDestinationContent: View {
       } else {
         TerminalSessionScreen(
           session: session,
-          laneName: shownLaneName(session),
-          leading: terminalLeadingControl
+          header: terminalHeader,
+          remoteTerminal: remoteTerminalContext(session),
+          openChildSession: openWaitingSession,
+          actionError: $errorMessage
         )
           .environmentObject(syncService)
       }
@@ -4751,6 +4788,7 @@ struct WorkSessionDestinationContent: View {
     actions.onSelectCodexFastMode = selectCodexFastMode
     actions.onSelectCopilotTiers = selectCopilotTiers
     actions.onOpenParentSession = { openParentSession() }
+    actions.onOpenChildSession = openWaitingSession
     actions.loadModelUpgradeCandidates = modelUpgradeCandidatesLoader
     actions.onLoadOlderTranscript = loadOlderTranscriptAction
     actions.onOpenChatInfo = { showChatInfo(origin: .bottomLeading) }
@@ -4887,8 +4925,6 @@ struct WorkSessionDestinationContent: View {
       providerSignInHost: providerSignInHost,
       providerSignInMachineName: providerSignInMachineName,
       providerSignInInstanceId: composerChatSummary?.instanceId,
-      providerSignInIsAdeCloud: providerSignInIsAdeCloud,
-      adeCloudSignInReadHosts: adeCloudSignInReadHosts,
       threadComments: threadCommentsForView,
       threadCommentSaveStates: syncService.threadCommentSaveStates(sessionId: session.id),
       duoPane: duoPane,
@@ -4898,7 +4934,37 @@ struct WorkSessionDestinationContent: View {
     chatView.composerSync = syncInputs.composer
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
-    chatView.leadStatusNote = chatView.leadConfig == nil ? nil : session.statusNote
+    if chatView.leadConfig != nil {
+      let now = Date()
+      let canonical = workCanonicalSessionState(session: session, summary: composerChatSummary, now: now)
+      let interrupted = session.lastTurnInterrupted == true || composerChatSummary?.lastTurnInterrupted == true
+      let leadOwnFailed = canonical.phase == .failed && !interrupted
+      let leadRecoveryAt: Date? = (!leadOwnFailed && !interrupted)
+        ? workParsedDate(composerChatSummary?.idleSinceAt ?? session.chatIdleSinceAt)
+        : nil
+      let unresolvedFailedHelpers = workChatInfoSubagents(subagentSnapshots).filter { helper in
+        guard helper.status == .failed else { return false }
+        if let leadRecoveryAt, let updatedAt = workParsedDate(helper.updatedAt), leadRecoveryAt > updatedAt {
+          return false
+        }
+        return true
+      }
+      chatView.leadStatusNote = session.statusNote
+      chatView.leadWaitsLine = workSessionWaitsLine(session: session, summary: composerChatSummary, now: now)
+      chatView.leadFailureLine = leadOwnFailed
+        ? "Last turn failed"
+        : unresolvedFailedHelpers.count == 1
+          ? "\(workSubagentMeaningfulName(unresolvedFailedHelpers[0])) failed"
+          : unresolvedFailedHelpers.count > 1
+            ? "\(unresolvedFailedHelpers.count) helpers failed"
+            : nil
+      chatView.leadFailureShortTag = unresolvedFailedHelpers.count > 0
+        ? "\(unresolvedFailedHelpers.count) failed"
+        : leadOwnFailed
+          ? "last turn failed"
+          : nil
+      chatView.leadComputerAway = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
+    }
     chatView.leadPromotion = leadPromotion
     chatView.canPageOlderHistoryWhileOffline = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
     chatView.livePillStore = livePillStore
@@ -5305,6 +5371,10 @@ struct WorkSessionDestinationContent: View {
   private func followRemoteRosterTitle(_ rosterTitle: String?) {
     guard let rosterTitle, !rosterTitle.isEmpty, rosterTitle != remoteRosterTitleSeen else { return }
     remoteRosterTitleSeen = rosterTitle
+    if isTerminalSession {
+      if session?.title != rosterTitle { session?.title = rosterTitle }
+      return
+    }
     guard rosterTitle != chatSummary?.title else { return }
     Task { await refreshChatSummaryFromHost() }
   }
@@ -5381,6 +5451,7 @@ struct WorkSessionDestinationContent: View {
 
   @MainActor
   func refreshChatSummaryFromHost() async {
+    guard !isTerminalSession else { return }
     chatSummaryRefreshGeneration &+= 1
     let refreshGeneration = chatSummaryRefreshGeneration
     // A model change heard before this read is in its answer; one heard
@@ -5912,6 +5983,7 @@ struct WorkSessionDestinationContent: View {
       }
       var next = snapshot
       next.needsInput = true
+      next.hasOpenCard = true
       return next
     }
   }
@@ -6012,6 +6084,13 @@ struct WorkSessionDestinationContent: View {
       ?? workChatInfoChildSessionId(snapshot)
     else { return false }
     return openChildChat(childId)
+  }
+
+  @MainActor
+  private func openWaitingSession(_ childId: String) {
+    if !openChildChat(childId) {
+      errorMessage = "This session isn’t listed on this phone yet. Try again in a moment."
+    }
   }
 
   /// Opens a child chat the way `openParentSession()` opens the parent: one
@@ -6414,7 +6493,7 @@ extension WorkSessionDestinationContent {
         modelId: summary?.modelId,
         usageLimitTurnId: usageLimitResume?.isWaiting == true ? usageLimitResume?.turnId : nil,
         hasUsageLimitResume: usageLimitResume != nil,
-        isLead: chatLead != nil,
+        isLead: chatLead != nil && !leadSteps.isShown(sessionId),
         pendingInputItemId: hostPendingInputItemId,
         claudeGoal: summary?.claudeGoal,
         chatGoal: summary?.chatGoal,
@@ -6951,6 +7030,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
   let mode: WorkSessionNavigationChrome
   let title: String
   let subtitle: String?
+  let terminalHeader: TerminalHeaderState?
   let leadAvatar: LeadAvatarView?
   let onTapLeadAvatar: (() -> Void)?
   let connectionState: WorkChatHeaderConnectionState
@@ -6984,6 +7064,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
           WorkChatGlassHeader(
             title: title,
             subtitle: subtitle,
+            terminalHeader: terminalHeader,
             leadAvatar: leadAvatar,
             onTapLeadAvatar: onTapLeadAvatar,
             connectionState: connectionState,
@@ -7025,6 +7106,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
           WorkChatGlassHeader(
             title: title,
             subtitle: subtitle,
+            terminalHeader: terminalHeader,
             leadAvatar: leadAvatar,
             onTapLeadAvatar: onTapLeadAvatar,
             connectionState: connectionState,
@@ -7049,6 +7131,7 @@ extension View {
     mode: WorkSessionNavigationChrome,
     title: String,
     subtitle: String? = nil,
+    terminalHeader: TerminalHeaderState? = nil,
     leadAvatar: LeadAvatarView? = nil,
     onTapLeadAvatar: (() -> Void)? = nil,
     connectionState: WorkChatHeaderConnectionState = .connected,
@@ -7064,6 +7147,7 @@ extension View {
         mode: mode,
         title: title,
         subtitle: subtitle,
+        terminalHeader: terminalHeader,
         leadAvatar: leadAvatar,
         onTapLeadAvatar: onTapLeadAvatar,
         connectionState: connectionState,
@@ -7133,6 +7217,7 @@ func workChatHeaderSubtitle(machineName: String?) -> String? {
 struct WorkChatGlassHeader<TrailingControls: View>: View {
   let title: String
   let subtitle: String?
+  var terminalHeader: TerminalHeaderState? = nil
   /// A Lead's face before its title; nil for any other chat.
   var leadAvatar: LeadAvatarView? = nil
   /// Opens the Lead's avatar editor; nil where its computer can't change it.
@@ -7179,6 +7264,7 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
 
   private var titleCapsule: some View {
     HStack(spacing: 8) {
+      if let terminalHeader { TerminalStatusDot(header: terminalHeader) }
       if let leadAvatar {
         if let onTapLeadAvatar {
           Button(action: onTapLeadAvatar) {

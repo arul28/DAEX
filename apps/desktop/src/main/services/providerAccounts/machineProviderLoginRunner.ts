@@ -1,9 +1,37 @@
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { recheckSignedOutLogins, reportProviderAccountAuthRestored } from "../usage/usageTrackingService";
+import { probeClaudeKeychainLogin, readClaudeFileLogin } from "../ai/providerCredentialSources";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { createProviderLoginRunner, type ProviderLoginRunner } from "./providerLoginRunner";
 
 let runner: ProviderLoginRunner | null = null;
+
+export function claudeTerminalConfigHome(id?: string | null): string | undefined {
+  if (id == null || id === "claude") return undefined;
+  const instance = getMachineProviderInstanceStore().get(id);
+  if (!instance || instance.provider !== "claude" || instance.id !== id) {
+    throw new Error("This Claude account is no longer available.");
+  }
+  return instance.configHome;
+}
+
+/** A mirrored answer is only a notification. Verify this account on the
+ * child computer, without accepting an ambient API key or prompting Keychain. */
+export async function requireSavedClaudeLogin(id?: string | null): Promise<void> {
+  const configHome = claudeTerminalConfigHome(id);
+  if (await readClaudeFileLogin(configHome)) return;
+  if (process.platform === "darwin" && await probeClaudeKeychainLogin(configHome, { bypassCache: true }) === "present") return;
+  throw new Error("Claude hasn’t confirmed sign-in yet.");
+}
+
+export async function refreshClaudeTerminalLogin(configHome?: string): Promise<void> {
+  const store = getMachineProviderInstanceStore();
+  const instanceId = configHome ? store.list("claude").find(item => item.configHome === configHome)?.id : "claude";
+  if (!instanceId) return;
+  await recheckSignedOutLogins({ provider: "claude", instanceId, afterLogin: true }).catch(() => []);
+  await store.refreshAccounts("claude");
+  noteProviderLoginChanged("claude", { restart: { instanceIds: [instanceId] } });
+}
 
 /**
  * The one login runner for this machine's provider accounts, shared by the

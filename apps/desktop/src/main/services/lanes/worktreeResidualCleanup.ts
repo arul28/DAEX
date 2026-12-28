@@ -3,8 +3,26 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
+import { expectedErrorKind } from "../../../shared/expectedError";
 import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { HOT_SPARE_POOL_DIR_NAME } from "./hotSparePool";
+
+// Classify the existing warning only. A failed Git read never proves that
+// a folder is safe to remove, even when Git reports no repository.
+export function laneMaintenanceFailureKind(error: unknown): string {
+  if (!(error instanceof Error)) return "other";
+  if (/^(?:fatal: )?not a git repository(?:$| \(or | up to mount point)/im.test(error.message)) return "non_repo";
+  if (/^fatal: not a git repository:/im.test(error.message)) return "invalid_git_dir";
+  if (error.name === "GitTimeoutError") return "timeout";
+  const expected = expectedErrorKind(error);
+  if (expected) return expected;
+  const code = (error as NodeJS.ErrnoException).code;
+  switch (code) {
+    case "EBUSY": case "ENOTEMPTY": case "EPERM": case "EACCES": case "ENOENT":
+    case "ENOSPC": case "EIO": case "EROFS": case "EMFILE": return code;
+    default: return "other";
+  }
+}
 
 type ResidualCleanupGitWorktreeInfo = {
   path: string;
@@ -261,6 +279,7 @@ export function createWorktreeResidualCleanup({
       } catch (error) {
         logger.warn("lane.residual_worktree_cleanup.git_worktree_list_failed", {
           projectRoot,
+          failureKind: laneMaintenanceFailureKind(error),
           error: error instanceof Error ? error.message : String(error),
         });
         return;
@@ -301,6 +320,7 @@ export function createWorktreeResidualCleanup({
       } catch (error) {
         logger.warn("lane.residual_worktree_cleanup.readdir_failed", {
           projectRoot,
+          failureKind: laneMaintenanceFailureKind(error),
           worktreesDir: normalizedWorktreesDir,
           error: error instanceof Error ? error.message : String(error),
         });
@@ -354,6 +374,9 @@ export function createWorktreeResidualCleanup({
           }
           logger.warn("lane.residual_worktree_cleanup.remove_failed", {
             projectRoot,
+            failureKind: laneMaintenanceFailureKind(error),
+            source: row ? "delete_residual" : "empty_untracked_dir",
+            attempt: !row ? "untracked" : row.attempts === 0 ? "1" : row.attempts === 1 ? "2" : "3+",
             laneId: row?.lane_id ?? null,
             worktreePath: pathKey,
             error: error instanceof Error ? error.message : String(error),

@@ -1029,7 +1029,9 @@ describe("adeRpcServer", () => {
       ownerPid: 54_322,
       chatSessionId: "remote:mac-mini:chat-9",
     };
+    const auth = { ...owned, id: "private-login", ptyId: "private-pty", authOnly: true };
     runtime.sessionService.get.mockImplementation((sessionId: string) => {
+      if (sessionId === auth.id) return auth;
       if (sessionId === owned.id) return owned;
       if (sessionId === peer.id) return peer;
       if (sessionId === foreign.id) return foreign;
@@ -1038,7 +1040,7 @@ describe("adeRpcServer", () => {
     // Started before the newest 200 sessions, so a page that names no limit leaves it out, as the service's does.
     const long = { ...owned, id: "long-session", ptyId: "pty-long", chatSessionId: owned.id };
     runtime.ptyService.list.mockImplementation((args: { laneId?: string; limit?: number | null } = {}) =>
-      [owned, peer, foreign, ...(args.limit === null ? [long] : [])].filter((session) => !args.laneId || session.laneId === args.laneId));
+      [owned, peer, foreign, auth, ...(args.limit === null ? [long] : [])].filter((session) => !args.laneId || session.laneId === args.laneId));
     await initialize(handler, { role: "agent", chatSessionId: owned.id });
 
     await expect(handler({ jsonrpc: "2.0", id: 2, method: "pty.list", params: { args: {} } })).resolves.toEqual({ sessions: [owned] });
@@ -1072,6 +1074,8 @@ describe("adeRpcServer", () => {
     })).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
 
     for (const [method, args, message] of [
+      ["pty.write", { ptyId: auth.ptyId, data: "x" }, "limited to the caller's own"],
+      ["pty.sendToSession", { sessionId: auth.id, text: "x" }, "limited to the caller's own"],
       ["pty.write", { ptyId: peer.ptyId, data: "x" }, "limited to the caller's own"],
       ["pty.resize", { ptyId: peer.ptyId, cols: 100, rows: 30 }, "limited to the caller's own"],
       ["pty.dispose", { ptyId: peer.ptyId, sessionId: owned.id }, "limited to the caller's own"],

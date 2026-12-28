@@ -143,6 +143,7 @@ struct WorkSponsoredReplySlot: View {
   let instanceId: String?
   let sessionId: String
   let turn: CloudSponsoredTurn
+  var cli = false
   @ObservedObject var slot: WorkSponsoredSlotModel
   /// The prompt box is on screen, so a docked card has its place.
   var dockAvailable = false
@@ -170,6 +171,7 @@ struct WorkSponsoredReplySlot: View {
       freeModels: freeModels,
       holdsPhone: holdsPhone,
       instanceId: instanceId,
+      chatId: sessionId,
       chatTitle: chatTitle
     )
   }
@@ -187,8 +189,9 @@ struct WorkSponsoredReplySlot: View {
   /// The format the card is drawn (and asked) in: the account's, or under
   /// the reply when the chat has no place for it.
   private var shownFormat: CloudSponsoredFormat {
+    if cli { return .abovePrompt }
     // A turn already asked visibly stays in that format so `displayAd(for:format:)` stays consistent.
-    // (`sendTurnAdIfNeeded` does not write `askedFormats`, so a stopped `.inline` turn without a reply row falls back to `.belowReply` below.)
+    // Only a filled immediate Send sets a format before reply-end. Inline can still fall back below.
     if let asked = store.askedFormats[turnKey] { return asked }
     switch freeModels?.format ?? sponsored?.format ?? .belowReply {
     case .belowReply: return .belowReply
@@ -212,7 +215,7 @@ struct WorkSponsoredReplySlot: View {
     } else {
       guard cloudChatAdsMayShow() else { return false }
     }
-    return turn.isFresh() && !store.hiddenTurns.contains(turnKey) && store.appActive && slot.chatVisible
+    return turn.isFresh() && !store.sendInFlight.contains(turnKey) && !store.hiddenTurns.contains(turnKey) && store.appActive && slot.chatVisible
   }
 
   /// Another sponsored unit (a pick card, another chat's card) holds the one place.
@@ -287,7 +290,7 @@ struct WorkSponsoredReplySlot: View {
     // The notice, seen (on screen): kept on this reply and saved once as the account's yes.
     .task(id: "\(turnKey)|\(store.holder == sessionId && showing == .consent(notice: true))|\(sponsored?.toldOn == true)|\(slot.onScreen)") {
       // Pricing v3 counts the notice only with an answer (`noticeSeen`), never by being seen.
-      guard pricing == nil, store.holder == sessionId, showing == .consent(notice: true), sponsored?.toldOn == true, slot.onScreen else { return }
+      guard pricing == nil, store.holder == sessionId, showing == .consent(notice: true), sponsored?.toldOn == true, (cli || slot.onScreen) else { return }
       store.showNotice(turnKey: turnKey)
       store.noteNoticeShown()
     }
@@ -319,8 +322,15 @@ struct WorkSponsoredReplySlot: View {
     let delivers = deliversNotice
     guard cardsGranted, wanted, seen, !placeTaken, shownFormat != .abovePrompt || delivers, !store.hasConfirmedTurn(turnKey),
           store.noticeTurns[turnKey] == nil else { return }
+    if !delivers {
+      // Wait for an in-flight Send request before recording `.belowReply` so a fast turn cannot
+      // steal a docked Send placement before its `.abovePrompt` format is recorded.
+      await store.waitForSend(turnKey: turnKey)
+      guard !Task.isCancelled, cardsGranted, wanted, seen, !placeTaken, shownFormat != .abovePrompt,
+            !store.hasConfirmedTurn(turnKey), store.noticeTurns[turnKey] == nil else { return }
+    }
     if delivers { store.noteAdsNoticeTurn(turnKey) }
-    await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: delivers ? .belowReply : shownFormat, freeModels: freeModels, store: store)
+    await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: cli ? .abovePrompt : (delivers ? .belowReply : shownFormat), freeModels: freeModels, store: store, cli: cli)
     // The notice went out with this request (or it failed): read the account so the
     // price and the ads that follow it show.
     if delivers, store.adsNoticeTurn == turnKey {
@@ -338,7 +348,8 @@ func workSponsoredAsk(
   turn: CloudSponsoredTurn,
   format: CloudSponsoredFormat,
   freeModels: CloudFreeModelsState? = nil,
-  store: CloudSponsoredStore
+  store: CloudSponsoredStore,
+  cli: Bool = false
 ) async {
   let key = CloudSponsoredStore.turnKey(chatId: sessionId, turnId: turn.turnId)
   store.noteAsked(turnKey: key, format: format)
@@ -351,7 +362,7 @@ func workSponsoredAsk(
     // Pricing v3: name the live or recently-held cloud iPhone so the request counts as its proof too.
     let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
     do {
-      return try await client.sponsoredAd(instanceId: instanceId, phoneId: phoneId, chatId: sessionId, turn: turn, device: .current, format: format)
+      return try await client.sponsoredAd(instanceId: instanceId, phoneId: phoneId, chatId: sessionId, turn: turn, device: .current, format: format, cli: cli)
     } catch {
       cloudSponsoredLog.notice("sponsored ad ask failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
       return .unavailable
@@ -383,14 +394,16 @@ func workSponsoredAsk(
 /// that format and said yes, the app is in front, the chat is on screen, and
 /// the person didn't hide that turn's card.
 @MainActor
-func workSponsoredPlacedAllowed(_ placed: WorkSponsoredPlacedAd, slot: WorkSponsoredSlotModel, store: CloudSponsoredStore, account: AccountCloudStore, freeModels: CloudFreeModelsState? = nil) -> Bool {
+func workSponsoredPlacedAllowed(_ placed: WorkSponsoredPlacedAd, slot: WorkSponsoredSlotModel, store: CloudSponsoredStore, account: AccountCloudStore, freeModels: CloudFreeModelsState? = nil, cli: Bool = false) -> Bool {
   let held = store.displayAd(for: placed.turnKey, format: placed.format)
   if let freeModels {
-    guard freeModels.granted, freeModels.format == placed.format, held?.id == placed.ad.id else { return false }
+    guard freeModels.granted else { return false }
   } else {
-    guard cloudChatAdsOn(), cloudChatAdsFormat() == placed.format, held?.id == placed.ad.id else { return false }
+    guard cloudChatAdsOn() else { return false }
   }
-  return store.appActive && slot.chatVisible && !store.hiddenTurns.contains(placed.turnKey)
+  let format = cli ? CloudSponsoredFormat.abovePrompt : (freeModels?.format ?? cloudChatAdsFormat())
+  let sendDock = placed.format == .abovePrompt && format != .inline && store.displayedAtSend.contains(placed.turnKey)
+  return (format == placed.format || sendDock) && held?.id == placed.ad.id && store.appActive && slot.chatVisible
 }
 
 /// Gravity's test ads: the ADE Free Models state's flag in their chats, else the Free plan's.
@@ -427,6 +440,7 @@ struct WorkSponsoredInlineOutlet: View {
       freeModels: freeModels,
       holdsPhone: holdsPhone,
       instanceId: instanceId,
+      chatId: sessionId,
       chatTitle: chatTitle
     )
   }
@@ -631,7 +645,7 @@ struct WorkSponsoredConsentCard: View {
       }
     }
     .accessibilityElement(children: .contain)
-    .accessibilityLabel(adWords != nil ? "Ads in \(Brand.cloudName) chats" : "Sponsored cards on \(Brand.cloudName) Free")
+    .accessibilityLabel(adWords != nil ? "Ads in \(Brand.cloudName) sessions" : "Sponsored cards on \(Brand.cloudName) Free")
     .accessibilityIdentifier(adWords != nil ? "Work.Ads.Notice" : "Work.Sponsored.Consent")
     .alert(adWords != nil ? CloudAdPriceWords.confirmTitle : "Turn on sponsored cards?", isPresented: $confirming) {
       Button(adWords != nil ? CloudAdPriceWords.turnOnAds : "Turn on") { answer(CloudSponsoredState.granted, confirmed: true, since: confirmGeneration) }
@@ -863,7 +877,7 @@ struct WorkSponsoredAdCard: View {
   let ad: CloudSponsoredAd
   let test: Bool
   @ObservedObject var slot: WorkSponsoredSlotModel
-  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
+  var whyContext: WorkSponsoredWhyContext = .init(kind: .cloud)
   @ObservedObject private var store = CloudSponsoredStore.shared
   let onHide: () -> Void
 
@@ -909,7 +923,7 @@ struct WorkSponsoredAdCard: View {
 struct WorkSponsoredDockCard: View {
   let ad: CloudSponsoredAd
   let test: Bool
-  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
+  var whyContext: WorkSponsoredWhyContext = .init(kind: .cloud)
   @ObservedObject private var store = CloudSponsoredStore.shared
   let onHide: () -> Void
 
@@ -951,7 +965,7 @@ struct WorkSponsoredInlineLine: View {
   let ad: CloudSponsoredAd
   let test: Bool
   @ObservedObject var slot: WorkSponsoredSlotModel
-  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
+  var whyContext: WorkSponsoredWhyContext = .init(kind: .cloud)
   @ObservedObject private var store = CloudSponsoredStore.shared
   @State private var whyOpen = false
   let onHide: () -> Void
@@ -1000,9 +1014,7 @@ struct WorkSponsoredInlineLine: View {
         else { workSponsoredOpen(url.absoluteString) }
         return .handled
       })
-      .sheet(isPresented: $whyOpen) {
-        WorkSponsoredWhySheet(context: whyContext)
-      }
+      .workSponsoredWhySheet(isPresented: $whyOpen, context: whyContext)
       .accessibilityLabel("Sponsored, \(ad.brand): \(ad.text)")
       .accessibilityAddTraits(.isLink)
       .accessibilityAction { workSponsoredOpen(ad.clickUrl) }
@@ -1077,7 +1089,7 @@ struct WorkSponsoredGravityCard: View {
   /// The chat: the renderer's session (it only labels feedback, which ADE leaves off).
   let sessionId: String
   var place: WorkSponsoredGravityPlace = .transcript
-  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
+  var whyContext: WorkSponsoredWhyContext = .init(kind: .cloud)
   /// The card as its hide names it: with it, the thumbs up and down show.
   var feedback: CloudSponsoredFeedbackTarget? = nil
   let onHide: () -> Void
@@ -1179,11 +1191,11 @@ struct WorkSponsoredGravityCard: View {
 struct WorkSponsoredViewerBeacon: View {
   /// The ADE Cloud lane computer on screen; nil on the person's own machine.
   let instanceId: String?
-  /// The chat's slot, told whether the chat screen is on screen; nil for a terminal.
+  /// The chat's slot, told whether the chat screen is on screen; shared with tracked CLIs.
   var slot: WorkSponsoredSlotModel? = nil
   /// The chat on screen when it runs an ADE Free Models model, on any machine.
   var freeModelsChatId: String? = nil
-  /// Chat id for turn pre-warming (`send` / `prefetch`); nil for terminals.
+  /// Chat id for turn pre-warming (`send` / `prefetch`); also used by tracked CLIs.
   var chatId: String? = nil
   /// Pricing v3: this chat holds (or recently held) the live cloud iPhone.
   var holdsPhone = false
@@ -1195,6 +1207,7 @@ struct WorkSponsoredViewerBeacon: View {
   var freeModels: CloudFreeModelsState? = nil
   /// Whether the dock is available (determines resolved format for `send` / `prefetch`).
   var dockAvailable = false
+  var cli = false
   @ObservedObject private var store = CloudSponsoredStore.shared
   @ObservedObject private var accountStore = AccountCloudStore.shared
   /// The screen that carries this is on screen (appeared and not covered).
@@ -1217,6 +1230,7 @@ struct WorkSponsoredViewerBeacon: View {
   }
 
   private var prewarmFormat: CloudSponsoredFormat {
+    if cli { return .abovePrompt }
     switch freeModels?.format ?? accountStore.account?.sponsored?.format ?? .belowReply {
     case .belowReply: return .belowReply
     case .abovePrompt: return dockAvailable ? .abovePrompt : .belowReply
@@ -1265,7 +1279,9 @@ struct WorkSponsoredViewerBeacon: View {
           turnId: sent.turnId,
           messages: sent.messages,
           format: prewarmFormat,
-          pausedRecovery: freeModels != nil
+          dockVisible: { dockAvailable && slot?.chatVisible == true },
+          pausedRecovery: freeModels != nil,
+          cli: cli
         )
       }
       // Quiet background turn-end `phase: "prefetch"` warm-up when finished while scrolled up or after a send `no_fill`.

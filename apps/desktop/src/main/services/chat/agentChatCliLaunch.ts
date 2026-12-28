@@ -1,3 +1,4 @@
+import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
 import { randomUUID } from "node:crypto";
 import {
   buildCliIdentityResumeMetadata,
@@ -36,6 +37,9 @@ type LoggerForCliLaunch = {
 export type AgentChatCliLaunchDeps = {
   laneService: LaneServiceForCliLaunch;
   ptyService: PtyServiceForCliLaunch;
+  openingSubmit?: import("../../../shared/sessionInputOrigin").CliOpeningSubmit;
+  /** Canonical project root for MCP scoping (falls back to the primary lane's worktree). */
+  projectRoot?: string | null;
   /** False when this runtime has no RPC endpoint that accepts activity reports. */
   sessionActivityReportingEnabled?: boolean;
   logger?: LoggerForCliLaunch | null;
@@ -94,12 +98,13 @@ export async function launchAgentChatCli(
   // undefined tool type/title (a silent misclassification or a cryptic DB error).
   // "shell" is a launch profile but not an agent provider, so reject it too.
   const providerKey = String(provider);
+  assertCliModelAllowed(arg.model);
   if (!isLaunchProfile(providerKey) || providerKey === "shell") {
     throw new Error(`agentChat.launchCli: unsupported provider '${providerKey}'.`);
   }
   // On a cloud computer, the account's sign-in for this provider is written
   // before the CLI starts (P5 §4.4). On a person's own computer this checks the
-  // base login; non-base accounts (including opted-in Claude passes) run below.
+  // base login; non-base accounts run below.
   await awaitCliProviderLogin(providerKey, { event: "agentChat.launchCli.provider_login", logger: deps.logger });
   const kickoffPrompt =
     typeof arg?.kickoffPrompt === "string" ? arg.kickoffPrompt : "";
@@ -126,6 +131,7 @@ export async function launchAgentChatCli(
     presetId: arg.presetId ?? null,
     credentialId: arg.credentialId ?? null,
   });
+  assertCliModelAllowed(trackedPreset?.model);
   const presetPlan = trackedPreset?.preset;
   if (trackedPreset?.gateReason) {
     deps.logger?.info("agentChat.launchCli.preset_gated", {
@@ -162,9 +168,7 @@ export async function launchAgentChatCli(
       logger: deps.logger,
       instanceId: instance.id,
     });
-    // The gate can remove a local pass once a working native login for the
-    // same email is seen; re-resolve the same id without re-picking so smart
-    // balance never double-counts this launch.
+    // Re-resolve after renewal without counting a second smart balance assignment.
     instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
   }
   const presetTarget = arg.presetId
@@ -203,6 +207,8 @@ export async function launchAgentChatCli(
     userMcp: await resolveTrackedCliUserMcp({
       provider,
       cwd: worktreePath,
+      projectRoot: deps.projectRoot,
+      primaryRoot: () => deps.laneService.getPrimaryLane?.()?.worktreePath,
       instance,
       presetEnv: presetPlan?.env ?? null,
     }),
@@ -254,6 +260,7 @@ export async function launchAgentChatCli(
     tracked: true,
     toolType: LAUNCH_PROFILE_TOOL_TYPE[provider],
     startupCommand: launch.startupCommand,
+    firstPrompt: kickoffPrompt,
     ...(issues.length ? { linearIssues: issues } : {}),
     ...(launch.command !== undefined ? { command: launch.command } : {}),
     ...(launch.args !== undefined ? { args: launch.args } : {}),
@@ -267,7 +274,7 @@ export async function launchAgentChatCli(
     ...(launch.customInstructions ? { customInstructions: launch.customInstructions } : {}),
     ...(launch.droidSettings ? { droidSettings: launch.droidSettings } : {}),
     ...(resumeMetadata ? { resumeMetadata } : {}),
-  });
+  }, deps.openingSubmit && !launchedBySessionId ? { openingSubmit: deps.openingSubmit } : undefined);
   accountCommitted = true;
 
   deps.logger?.info("agentChat.launchCli.created", {

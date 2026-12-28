@@ -101,6 +101,8 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   case cloudInvite = "cloud_invite"
   /// How a GitHub connect of the ADE account, started on the phone, ended.
   case githubConnect = "github_connect"
+  /// Successful direct MCP settings write. No account, service or project details.
+  case mcpServers = "mcp_servers"
   /// An ADE Cloud plan landed (bought, or moved up) and the phone said so: `completed` only.
   case cloudPlan = "cloud_plan"
   /// The host took a thread comment made on the phone: `completed` only.
@@ -120,6 +122,24 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   case updates
   /// First-run onboarding and iOS ATT recovery funnel actions on the phone.
   case onboarding
+  /// A "What's new" page that opened by itself was read, or the person opened
+  /// them all from Settings. See `ADEAnalyticsWhatsNewAction`.
+  case whatsNew = "whats_new"
+}
+
+/// The desktop's words (`whatsNewAnalytics.ts`), and one the phone adds:
+/// `opened` counts a visit from Settings once, not each page, because a flip
+/// through all of them would use up the day's events.
+enum ADEAnalyticsWhatsNewAction: String, CaseIterable {
+  case pageViewed = "whats_new_page_viewed"
+  case opened = "whats_new_opened"
+}
+
+/// How a page's reading ended.
+enum ADEAnalyticsWhatsNewEnd: String, CaseIterable {
+  case movedOn = "moved_on"
+  case dismissed
+  case abandoned
 }
 
 /// Closed actions & outcomes for `feature: onboarding` on iOS (`ade_mobile_feature_used`).
@@ -753,6 +773,17 @@ final class DirectPostHogProductAnalyticsSink: ProductAnalyticsSink {
         }
         return ["feature": ADEAnalyticsFeature.updates.rawValue, "action": ADEAnalyticsCanaryFleetOutcome.action, "outcome": outcome]
       }
+      // "What's new": a page by its id from the catalogue, or a visit.
+      if properties["feature"] as? String == ADEAnalyticsFeature.whatsNew.rawValue {
+        guard let action = enumString("action", as: ADEAnalyticsWhatsNewAction.self) else { return nil }
+        if action == ADEAnalyticsWhatsNewAction.opened.rawValue {
+          return ["feature": ADEAnalyticsFeature.whatsNew.rawValue, "action": action, "outcome": ADEAnalyticsOutcome.completed.rawValue]
+        }
+        guard let outcome = enumString("outcome", as: ADEAnalyticsWhatsNewEnd.self),
+              let page = properties["page_id"] as? String,
+              WhatsNewPage.all.contains(where: { $0.id == page }) else { return nil }
+        return ["feature": ADEAnalyticsFeature.whatsNew.rawValue, "action": action, "outcome": outcome, "page_id": page]
+      }
       guard let feature = enumString("feature", as: ADEAnalyticsFeature.self),
             let outcome = enumString("outcome", as: ADEAnalyticsOutcome.self) else {
         return nil
@@ -1262,6 +1293,33 @@ final class ProductAnalytics {
       .featureUsed,
       properties: ["feature": ADEAnalyticsFeature.onboarding.rawValue, "action": action.rawValue, "outcome": outcome],
       foregroundDeduplicationKey: "onboarding:\(action.rawValue):\(outcome)"
+    )
+  }
+
+  /// A "What's new" page that opened by itself, as the person leaves it.
+  func captureWhatsNewPage(_ id: String, end: ADEAnalyticsWhatsNewEnd) {
+    capture(
+      .featureUsed,
+      properties: [
+        "feature": ADEAnalyticsFeature.whatsNew.rawValue,
+        "action": ADEAnalyticsWhatsNewAction.pageViewed.rawValue,
+        "outcome": end.rawValue,
+        "page_id": id,
+      ],
+      foregroundDeduplicationKey: "whats_new:\(id):\(end.rawValue)"
+    )
+  }
+
+  /// "What's new" opened from Settings.
+  func captureWhatsNewOpened() {
+    capture(
+      .featureUsed,
+      properties: [
+        "feature": ADEAnalyticsFeature.whatsNew.rawValue,
+        "action": ADEAnalyticsWhatsNewAction.opened.rawValue,
+        "outcome": ADEAnalyticsOutcome.completed.rawValue,
+      ],
+      foregroundDeduplicationKey: "whats_new:opened"
     )
   }
 

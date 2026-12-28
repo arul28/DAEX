@@ -121,6 +121,7 @@ import { PENDING_VOICE_CALL_TTL_MS, requestPendingVoiceCall } from "../chat/pend
 import { useWorkSendStarts } from "./useWorkSendStarts";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
 import {
+  accountMachineKeyForTargetId,
   loadMoreForeignSettledSessions,
   machineEntryForBinding,
   patchCrossMachineSessionsPinned,
@@ -1307,6 +1308,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const hydratedLocalSessionsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
   /** Retained hydrated IDs queued for authoritative revalidation after Work returns from hidden. */
   const pendingHydratedRevalidationIdsRef = useRef<Set<string>>(new Set());
+  /** Cooldown stamps for background verification of missing retained local rows. */
+  const retainedLocalVerifyAtMsRef = useRef<Map<string, number>>(new Map());
   /** History explicitly loaded while this Work list is visible. */
   const olderLocalRowsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
   const localSettledPagingEpochRef = useRef(0);
@@ -2827,14 +2830,61 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         }
       }
       const pendingRevalidations = pendingHydratedRevalidationIdsRef.current;
+      const pageIds = new Set(rows.map((session) => session.id));
+      for (const presentId of pageIds) {
+        retainedLocalVerifyAtMsRef.current.delete(presentId);
+        // Invalidate any in-flight retained-row verification so an older verify
+        // reply cannot overwrite the fresher row just delivered by sessions.list.
+        if (sessionHydrationGenRef.current.has(presentId)) {
+          bumpSessionHydrationGen(presentId);
+        }
+      }
       if (pendingRevalidations.size > 0) {
-        const pageIds = new Set(rows.map((session) => session.id));
         for (const hydratedId of [...pendingRevalidations]) {
           if (pageIds.has(hydratedId) || !hydratedLocal.has(hydratedId)) {
             pendingRevalidations.delete(hydratedId);
           } else if (!openTabIdsToVerify.includes(hydratedId)) {
             openTabIdsToVerify.push(hydratedId);
           }
+        }
+      }
+      // Revalidate missing Leads / live / unsettled rows in hydratedLocal or olderLocal
+      // (and missing settled hydratedLocal rows on a slower cooldown) so a missed
+      // delete event can never resurrect a deleted chat across full list refreshes.
+      if (hydratedLocal.size > 0 || olderLocal.size > 0) {
+        const nowMs = Date.now();
+        const queued = new Set(openTabIdsToVerify);
+        const missingCandidates: Array<{ id: string; urgent: boolean; verifiedAtMs: number }> = [];
+        const considerMissing = (entry: TerminalSessionSummary, includeSettled: boolean) => {
+          if (pageIds.has(entry.id) || queued.has(entry.id)) return;
+          const urgent = entry.lead != null
+            || entry.runtimeState === "running"
+            || entry.runtimeState === "waiting-input"
+            || Boolean(entry.pendingInputItemId)
+            || !entry.settledAt;
+          if (!urgent && !includeSettled) return;
+          const verifiedAtMs = retainedLocalVerifyAtMsRef.current.get(entry.id) ?? 0;
+          const cooldownMs = urgent ? 30_000 : 60_000;
+          if (verifiedAtMs > 0 && nowMs - verifiedAtMs < cooldownMs) return;
+          queued.add(entry.id);
+          missingCandidates.push({ id: entry.id, urgent, verifiedAtMs });
+        };
+        for (const entry of hydratedLocal.values()) considerMissing(entry, true);
+        for (const entry of olderLocal.values()) considerMissing(entry, false);
+        const urgentMissing = missingCandidates.filter((c) => c.urgent).sort((a, b) => a.verifiedAtMs - b.verifiedAtMs);
+        const settledMissing = missingCandidates.filter((c) => !c.urgent).sort((a, b) => a.verifiedAtMs - b.verifiedAtMs);
+        const settledReserve = settledMissing.length > 0 ? Math.min(2, settledMissing.length) : 0;
+        const urgentTake = Math.min(urgentMissing.length, 6 - settledReserve);
+        const settledTake = Math.min(settledMissing.length, 6 - urgentTake);
+        const selected = [
+          ...urgentMissing.slice(0, urgentTake),
+          ...settledMissing.slice(0, settledTake),
+        ];
+        // Stamp cooldown only for candidates actually queued so slow links don't
+        // re-queue and supersede in-flight reads without starving skipped rows.
+        for (const item of selected) {
+          retainedLocalVerifyAtMsRef.current.set(item.id, nowMs);
+          openTabIdsToVerify.push(item.id);
         }
       }
       if (hydratedLocal.size > 0 || olderLocal.size > 0) {
@@ -2881,17 +2931,22 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
                 return;
               }
               pendingHydratedRevalidationIdsRef.current.delete(verifyId);
+              retainedLocalVerifyAtMsRef.current.set(verifyId, Date.now());
               const verified = fresh && !fresh.archivedAt ? applyPendingLocalWorkGroupToRow(fresh, Date.now()) : null;
               updateRetainedRow(verifyId, verified);
               if (!verified) {
                 hydratedLocalSessionsRef.current.delete(verifyId);
+                retainedLocalVerifyAtMsRef.current.delete(verifyId);
                 setHostSessions((prev) => prev.filter((item) => item.id !== verifyId));
               } else {
-                touchLruMapEntry(hydratedLocalSessionsRef.current, verified.id, verified, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+                if (hydratedLocalSessionsRef.current.has(verifyId)) {
+                  touchLruMapEntry(hydratedLocalSessionsRef.current, verified.id, verified, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+                }
                 setHostSessions((prev) => upsertSessionByStartedAt(prev, verified));
               }
             })
             .catch(() => {
+              retainedLocalVerifyAtMsRef.current.set(verifyId, Date.now());
               // Keep open tab and keep ID in pendingHydratedRevalidationIdsRef for retry on next refresh.
             });
         }
@@ -3429,6 +3484,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     pendingWorkGroupsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
+    retainedLocalVerifyAtMsRef.current.clear();
     olderLocalRowsRef.current.clear();
     boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
@@ -3511,6 +3567,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     pendingWorkGroupsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
+    retainedLocalVerifyAtMsRef.current.clear();
     olderLocalRowsRef.current.clear();
     boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
@@ -3575,6 +3632,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     for (const hydratedId of hydratedLocalSessionsRef.current.keys()) {
       pendingHydratedRevalidationIdsRef.current.add(hydratedId);
     }
+    retainedLocalVerifyAtMsRef.current.clear();
     olderLocalRowsRef.current.clear();
     localSettledCursorRef.current = null;
     localSettledExhaustedRef.current = false;
@@ -4307,6 +4365,23 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     wakeCarryPendingRef.current = false;
     const wakeProtectedIds = new Set<string>();
     const wakeSwaps = new Map<string, string>();
+    // Send and the header wake both refresh the roster. A live row can
+    // arrive before its copy drops, including in another machine's slice.
+    const view = appStore.getState().workViewByProject[projectStateKey];
+    const candidates = new Set([...(view?.openItemIds ?? []), view?.activeItemId, view?.selectedItemId,
+      ...(view?.gridSets ?? []).flatMap((grid) => grid.sessionIds)]);
+    for (const id of candidates) {
+      if (!id) continue;
+      const saved = savedTerminalAddress(id);
+      if (!saved) continue;
+      const live = sessionsById.get(saved.sessionId);
+      if (!live || live.archivedAt || live.cloudSavedCopy) continue;
+      const source = retainedCrossMachineSlices.find((slice) => slice.online && slice.sessions.includes(live));
+      const target = source?.machineId ?? boundRemoteTargetId;
+      if (!target || (!source && !machineOnline(target))) continue;
+      const key = source?.accountMachineKey ?? accountMachineKeyForTargetId(target) ?? savedChatsMachineKey(target);
+      if (key?.toLowerCase() === saved.machineKey.toLowerCase()) wakeSwaps.set(id, live.id);
+    }
     const boundRestingSlice = boundRemoteTargetId
       ? retainedCrossMachineSlices.find((machine) => machine.machineId === boundRemoteTargetId) ?? null
       : null;
@@ -4380,9 +4455,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       || boundRestingRowsRef.current?.projectStateKey !== projectStateKey
       || boundRestingRowsRef.current.targetId !== boundRemoteTargetId
       || !isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
-      || !boundRestingSlice
     ) {
       boundRestingRowsRef.current = null;
+    } else if (!boundRestingSlice) {
+      // The connection snapshot can lag removal of the resting slice.
+      for (const id of candidates) {
+        if (id && boundRestingRowsRef.current.rows.has(id)) wakeProtectedIds.add(id);
+      }
     }
     // Record every session already observed for this project before gating on
     // the local authoritative fetch, so a foreign session that arrived first

@@ -5,12 +5,6 @@
  * service, and a process with no sync (the desktop main, a dev brain) pays
  * one null check.
  *
- * P6 (the Claude pass) builds on these seams: a check before a Claude turn
- * (`providerLoginGate.register`), a hook on each pass (`onProviderLoginPass`),
- * a part of the status (`registerProviderLoginStatusPart`), and a restart
- * limited to some accounts (`restartProviderRuntimesWhenIdle` with
- * `instanceIds`).
- *
  * A failure in one seam never stops the caller; it goes to Sentry (handled)
  * with the seam's name, so a broken gate or hook does not hide.
  */
@@ -21,10 +15,8 @@ import type {
   ProviderLoginGateOptions,
   ProviderLoginGateOutcome,
   ProviderLoginProvider,
-  ProviderLoginStatusParts,
 } from "../../../shared/types/providerLogins";
 
-type Gate = (provider: string) => Promise<void>;
 /** The sync's own gate: what it found, for a caller that shows the person why a turn waits or fails. */
 type BaseGate = {
   (provider: string, options?: ProviderLoginGateOptions): Promise<ProviderLoginGateOutcome | void>;
@@ -43,8 +35,6 @@ function reportSeamFailure(seam: string, error: unknown, provider?: string | nul
     fingerprint: ["provider-login-seam", seam],
   });
 }
-/** Checks before a turn for a provider the carry table does not handle (P6: Claude). */
-const beforeTurnChecks = new Map<string, Set<Gate>>();
 
 /** How long a cloud computer's boot holds turns for the sync's gate (its install loads a few modules). */
 export const PROVIDER_LOGIN_GATE_HOLD_MS = 30_000;
@@ -87,29 +77,6 @@ export function endProviderLoginGateHold(): void {
   if (held && gate === held.gate) installProviderLoginGate(null);
 }
 
-/**
- * Add a check that runs before each turn and each CLI start of `provider`,
- * after the sign-in sync's own gate, and only where that gate applies (a cloud
- * computer with the sync on, or an own computer for carried logins and opted-in
- * Claude pass accounts). The check owns its time limit; a
- * rejection is swallowed, so a check can never stop a turn. Returns the call
- * that removes it. Also reachable as `providerLoginGate.register`.
- */
-export function registerProviderLoginGate(provider: string, beforeTurn: Gate): () => void {
-  const id = provider.trim().toLowerCase();
-  let checks = beforeTurnChecks.get(id);
-  if (!checks) {
-    checks = new Set();
-    beforeTurnChecks.set(id, checks);
-  }
-  checks.add(beforeTurn);
-  return () => {
-    const current = beforeTurnChecks.get(id);
-    current?.delete(beforeTurn);
-    if (current && !current.size) beforeTurnChecks.delete(id);
-  };
-}
-
 async function runGate(
   provider: string,
   base: BaseGate,
@@ -120,29 +87,24 @@ async function runGate(
     reportSeamFailure("gate", error, provider);
     return undefined;
   });
-  // Read after the gate: a check registered while a boot's turn waited runs too.
-  for (const check of [...(beforeTurnChecks.get(provider.trim().toLowerCase()) ?? [])]) {
-    await check(provider).catch((error: unknown) => reportSeamFailure("before_turn_check", error, provider));
-  }
   return outcome ?? null;
 }
 
 /**
  * Before a provider starts or resumes a turn, or a CLI session starts: a
- * promise when a gate or a registered check applies, else null, so the caller
+ * promise when the gate applies, else null, so the caller
  * does not even await. It never throws. The promise holds the sync's outcome
  * (`owner_off` names the computer that did not renew in time); a caller may
  * ignore it, and the turn goes ahead either way. `options.onWait` hears the
  * line to show while the turn waits for a fresh sign-in.
  */
-export const providerLoginGate = Object.assign(
-  (provider: string, options?: ProviderLoginGateOptions): Promise<ProviderLoginGateOutcome | null> | null => {
-    // No installed gate or the gate doesn't apply to this provider/account: nothing runs, not even a registered check.
-    if (!gate || (gate.applies && !gate.applies(provider, options))) return null;
-    return runGate(provider, gate, options);
-  },
-  { register: registerProviderLoginGate },
-);
+export function providerLoginGate(
+  provider: string,
+  options?: ProviderLoginGateOptions,
+): Promise<ProviderLoginGateOutcome | null> | null {
+  if (!gate || (gate.applies && !gate.applies(provider, options))) return null;
+  return runGate(provider, gate, options);
+}
 
 /** The most a CLI start waits for the gate; a phone's request budget is 30 s. */
 export const CLI_PROVIDER_LOGIN_WAIT_MS = 20_000;
@@ -208,7 +170,26 @@ export function registerProviderLoginRuntime(hooks: ProviderLoginRuntimeHooks): 
   };
 }
 
+// Invalidate a running chat's meter immediately, even if its restart has to
+// wait for the turn. A model catalog refresh alone does not change the login.
+let codexGeneration = 0;
+let allCodexLogins = 0;
+const codexLoginChanges = new Map<string, number>();
+
+export function codexLoginGeneration(instanceId: string): number {
+  return codexLoginChanges.get(instanceId) ?? allCodexLogins;
+}
+
 export function restartProviderRuntimesWhenIdle(provider: string, options?: ProviderLoginRestartOptions): void {
+  if (provider === "codex") {
+    codexGeneration += 1;
+    if (options?.instanceIds) {
+      for (const id of options.instanceIds) codexLoginChanges.set(id, codexGeneration);
+    } else {
+      codexLoginChanges.clear();
+      allCodexLogins = codexGeneration;
+    }
+  }
   for (const hooks of [...runtimes]) {
     try {
       hooks.restartProviderRuntimesWhenIdle(provider, options);
@@ -293,31 +274,4 @@ export function notifyProviderLoginPass(info: ProviderLoginPassInfo): void {
       reportSeamFailure("pass_listener", error);
     }
   }
-}
-
-// ── parts of the status that other packages add (P6: `claudePasses`) ────
-
-type StatusPart = (args: { provider: ProviderLoginProvider | null }) => ProviderLoginStatusParts | Promise<ProviderLoginStatusParts>;
-const statusParts = new Set<StatusPart>();
-
-/** Add fields to every `provider_logins.status` answer. Returns the call that removes it. */
-export function registerProviderLoginStatusPart(part: StatusPart): () => void {
-  statusParts.add(part);
-  return () => {
-    statusParts.delete(part);
-  };
-}
-
-/** The fields every registered part adds. A part that fails adds nothing. */
-export async function readProviderLoginStatusParts(provider: ProviderLoginProvider | null): Promise<ProviderLoginStatusParts> {
-  let merged: ProviderLoginStatusParts = {};
-  for (const part of [...statusParts]) {
-    try {
-      merged = { ...merged, ...(await part({ provider })) };
-    } catch (error) {
-      // The rest of the status still answers.
-      reportSeamFailure("status_part", error, provider);
-    }
-  }
-  return merged;
 }

@@ -10,6 +10,14 @@
  */
 import { randomUUID } from "node:crypto";
 import {
+  APPLE_PLAN_ALWAYS_ALLOW_DECLINE_VALUE,
+  APPLE_PLAN_ALWAYS_ALLOW_QUESTION_ID,
+  APPLE_PLAN_ALWAYS_ALLOW_VALUE,
+  evaluateSavedPeerPick,
+  parseSavedPickAtMs,
+  type PeerAutoChecksDecision,
+} from "../../../shared/machineChecksTrust";
+import {
   APPLE_PLAN_CARD_METADATA_KEY,
   APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
   APPLE_PLAN_OPTION_QUESTION_ID,
@@ -44,6 +52,7 @@ import {
   devicePickPriceWords,
   isDevicePickScope,
   isTypedNo,
+  requestsDevicePickRetry,
   machinePlace,
   normalizeDevicePlace,
   placeMachineKey,
@@ -147,6 +156,8 @@ export type DevicePickServiceDeps = {
   };
   /** Saves a simulator model chosen on a restored card after a restart. */
   saveSimulatorModel?: ((line: ApplePlanSimulatorModel, modelId: string) => void) | null;
+  /** Saves an explicit human opt-in to "Always allow checks on <computer> when it has room". */
+  onAlwaysAllowChecks?: ((machineKey: string) => Promise<void> | void) | null;
   track?: ((action: "asked" | "picked" | "no" | "closed" | "changed" | "blocked", kind: DevicePickKind) => void) | null;
   warn: (event: string, data: Record<string, unknown>) => void;
   now?: () => number;
@@ -170,7 +181,7 @@ type OpenAsk = {
   close?: ((saved: ResolvedDevicePick) => void) | null;
 };
 /** `askers`: who asked, so a pick made after the card closed still reaches them. */
-type Hold = { state: "no" | "closed"; until: number; askers: Map<string, Asker> };
+type Hold = DevicePickHold & { until: number; askers: Map<string, Asker>; pendingChoice?: Promise<void> };
 
 export function createDevicePickService(deps: DevicePickServiceDeps) {
   const now = deps.now ?? Date.now;
@@ -197,9 +208,20 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       deps.warn("device_pick.hold_save_failed", { root, kind, error: error instanceof Error ? error.message : String(error) });
     }
   };
-  const setHold = (root: string, kind: DevicePickKind, value: Hold): void => {
-    remember(holds, keyOf(root, kind), value);
-    persistHold(root, kind, { state: value.state, until: Number.isFinite(value.until) ? value.until : null });
+  const setHold = (
+    root: string, kind: DevicePickKind, state: Hold["state"], places: readonly WherePlace[], askers = new Map<string, Asker>(),
+  ): void => {
+    // A chat can resume on a different host. Keep the actual machine key
+    // instead of allowing "here" to point to a different computer there.
+    const self = store.selfKey();
+    const choices = state === "no" ? places.flatMap(({ place, option, priceKey }) => {
+      if (option.unavailable || option.id === "check-again") return [];
+      const id = place === DEVICE_PLACE_HERE ? (self ? machinePlace(self) : null) : place;
+      return id ? [{ place: id, label: option.label, paid: option.requiresSpendConsent || priceKey !== null }] : [];
+    }) : undefined;
+    const until = state === "no" ? null : now() + CLOSED_HOLD_MS;
+    remember(holds, keyOf(root, kind), { state, until: until ?? Number.POSITIVE_INFINITY, askers, choices });
+    persistHold(root, kind, { state, until, choices });
   };
   const clearHold = (root: string, kind: DevicePickKind): void => {
     const had = holds.delete(keyOf(root, kind));
@@ -216,7 +238,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
         persistHold(root, kind, null);
         return null;
       }
-      known = { state: saved.state, until, askers: new Map() };
+      known = { ...saved, until, askers: new Map() };
       remember(holds, key, known);
       return known;
     }
@@ -294,6 +316,18 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
           ],
         }]
         : []),
+      ...(card.where?.kind !== "mac" && card.options.some((option) => option.canAlwaysAllowChecks === true && !option.unavailable)
+        ? [{
+          id: APPLE_PLAN_ALWAYS_ALLOW_QUESTION_ID,
+          header: "Always allow",
+          question: "Always allow checks on this computer when it has room",
+          allowsFreeform: false,
+          options: [
+            { label: "No, keep asking", value: APPLE_PLAN_ALWAYS_ALLOW_DECLINE_VALUE, recommended: true },
+            { label: "Always allow when it has room", value: APPLE_PLAN_ALWAYS_ALLOW_VALUE },
+          ],
+        }]
+        : []),
     ];
   };
 
@@ -302,6 +336,26 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const said = firstAnswer(answers, APPLE_PLAN_REMEMBER_QUESTION_ID).trim().toLowerCase();
     if (isDevicePickScope(said)) return said;
     return said === "once" ? "chat" : card.where!.defaultScope;
+  };
+
+  /**
+   * Explicit opt-in only: NEVER inferred from plain Yes or "Everywhere",
+   * NEVER allowed for Mac desktop/App Control or Cloud computers.
+   * Shared by both live card submission and post-restart card recovery.
+   */
+  const persistAlwaysAllowOptIn = async (
+    kind: DevicePickKind,
+    option: ApplePlanCardOption,
+    answers: Record<string, string[]>,
+  ): Promise<void> => {
+    if (
+      kind !== "mac"
+      && option.canAlwaysAllowChecks === true
+      && option.machineKey
+      && firstAnswer(answers, APPLE_PLAN_ALWAYS_ALLOW_QUESTION_ID).trim() === APPLE_PLAN_ALWAYS_ALLOW_VALUE
+    ) {
+      await deps.onAlwaysAllowChecks?.(option.machineKey);
+    }
   };
 
   /** One card after another until the person answers: a changed price, or Check again, shows a fresh one. */
@@ -362,6 +416,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
               }
               picked = same;
             } else picked = chosen;
+            await persistAlwaysAllowOptIn(ask.kind, picked.option, answers);
             ask.onAnswers?.(picked, answers);
           },
         });
@@ -389,7 +444,9 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     }
   };
 
-  const savePick = (target: DevicePickTarget, place: WherePlace, scope: DevicePickScope): ResolvedDevicePick => {
+  const savePick = (
+    target: DevicePickTarget, place: { place: DevicePlaceId; option: { label: string }; priceKey: string | null }, scope: DevicePickScope,
+  ): ResolvedDevicePick => {
     const pick = { place: place.place, label: place.option.label, price: place.priceKey };
     try {
       return store.save(target, pick, scope, "plan-ask-card");
@@ -406,9 +463,9 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const key = keyOf(entry.root, entry.kind);
     open.delete(key);
     deps.track?.(outcome.state === "waiting" ? "closed" : outcome.state, entry.kind);
-    if (outcome.state === "no") setHold(entry.root, entry.kind, { state: "no", until: Number.POSITIVE_INFINITY, askers: entry.askers });
-    else if (outcome.state === "closed") setHold(entry.root, entry.kind, { state: "closed", until: now() + CLOSED_HOLD_MS, askers: entry.askers });
-    else clearHold(entry.root, entry.kind);
+    if (outcome.state === "no" || outcome.state === "closed") {
+      setHold(entry.root, entry.kind, outcome.state, entry.places, entry.askers);
+    } else clearHold(entry.root, entry.kind);
     for (const [chatSessionId, asker] of entry.askers) {
       // Still waiting in the turn that asked: it reads the answer itself. A turn
       // the person stopped, or that ended, left its command with nobody to read it.
@@ -486,13 +543,19 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
    */
   const authorize = async (input: DevicePickTarget & {
     target: DevicePlaceId;
+    /** Friendly name for `target` (e.g. "Mac Studio") so the chat line never shows raw `machine:<hexkey>`. */
+    targetLabel?: string | null;
     why?: string | null;
     /** The call starts something the person pays for. */
     paid?: boolean;
     /** What it uses is already running with the person's yes: only a pick of another place stops it. */
     approved?: boolean;
-    /** A saved "always allow" of the person covers it. */
-    alwaysAllowed?: (() => Promise<boolean>) | null;
+    /**
+     * A saved or default "always allow" check of the person covers it.
+     * Returning `{ allow: false, notice }` asks with that reason on the card
+     * (e.g. when the target computer is busy or tight on memory).
+     */
+    alwaysAllowed?: (() => Promise<boolean | PeerAutoChecksDecision>) | null;
   }): Promise<{ picked: boolean }> => {
     const { kind, chatSessionId } = input;
     // A person's own terminal, or DAEX itself.
@@ -500,16 +563,43 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const target = normalizeDevicePlace(input.target, store.selfKey()) ?? input.target;
     const root = store.rootOf(chatSessionId);
     const key = keyOf(root, kind);
+    // A helper can start in the same turn as the person's new choice.
+    const pending = holds.get(key)?.pendingChoice;
+    if (pending) await pending;
     const held = heldAnswer(root, kind);
     const activeAsk = open.get(key) ?? null;
     const restoredCard = activeAsk ? null : openCard(root, kind);
     const pick = store.resolve(input);
     // Expo Go on the person's phone is a preview; the work behind it stays where it is.
     const binding = pick && pick.place !== DEVICE_PLACE_EXPO_GO ? pick : null;
+    let cachedAlwaysAllowed: Awaited<ReturnType<NonNullable<typeof input.alwaysAllowed>>> | undefined;
+    let savedSuperseded = false;
+    let notice: string | null = null;
     if (!held && !activeAsk && !restoredCard) {
       if (binding && sameDevicePlace(binding.place, target) && !input.paid) {
-        noteUse(input, binding);
-        return { picked: true };
+        if (input.alwaysAllowed && !input.approved) {
+          const decision = await input.alwaysAllowed();
+          cachedAlwaysAllowed = decision;
+          const decisionObj: PeerAutoChecksDecision = typeof decision === "boolean"
+            ? { allow: decision }
+            : decision;
+          const savedEval = evaluateSavedPeerPick({
+            decision: decisionObj,
+            savedAtMs: parseSavedPickAtMs(binding.at),
+            nowMs: now(),
+            machineName: input.targetLabel?.trim() || binding.label || CLOUD_PLACE_LABEL[target] || target,
+          });
+          if (!savedEval.reuse) {
+            savedSuperseded = true;
+            if (savedEval.notice) notice = savedEval.notice;
+          } else {
+            noteUse(input, binding);
+            return { picked: true };
+          }
+        } else {
+          noteUse(input, binding);
+          return { picked: true };
+        }
       }
       if (!binding && (input.approved || sameDevicePlace(target, DEVICE_PLACE_HERE))) return { picked: false };
     }
@@ -520,14 +610,20 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       deps.track?.("blocked", kind);
       throw new DevicePickRefusal(devicePickConflictMessage(binding, kind, chats.canTell(chatSessionId)), "device_pick_elsewhere");
     }
-    if (!activeAsk && await input.alwaysAllowed?.()) {
-      noteUse(input, binding ?? { place: target, label: CLOUD_PLACE_LABEL[target] ?? target, scope: null });
-      return { picked: Boolean(binding) };
+    if (!activeAsk && input.alwaysAllowed) {
+      const decision = cachedAlwaysAllowed !== undefined ? cachedAlwaysAllowed : await input.alwaysAllowed();
+      const allowed = typeof decision === "boolean" ? decision : decision.allow === true;
+      if (allowed) {
+        noteUse(input, binding ?? { place: target, label: input.targetLabel?.trim() || CLOUD_PLACE_LABEL[target] || target, scope: null });
+        return { picked: Boolean(binding) };
+      }
+      if (typeof decision === "object" && decision.notice?.trim()) {
+        notice = decision.notice.trim();
+      }
     }
 
-    let notice: string | null = null;
     let places = activeAsk?.places ?? null;
-    if (!activeAsk && binding) {
+    if (!activeAsk && binding && !savedSuperseded) {
       // Its yes covers a restart, as long as the place is there at no higher price.
       places = await deps.places(input, { fresh: true });
       const current = places.find((entry) => sameDevicePlace(entry.place, target));
@@ -777,6 +873,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const target = targetOf(sessionId, kind);
     const root = store.rootOf(sessionId);
     const key = keyOf(root, kind);
+    const pending = holds.get(key)?.pendingChoice;
+    if (pending) await pending;
     const held = heldAnswer(root, kind);
     if (held) return heldOutcome(kind, held.state);
     const before = store.resolve(target);
@@ -816,6 +914,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const place = placeOfSource(kind, source);
     if (!place) return;
     const automation = await chats.isAutomationRun(sessionId).catch(() => false);
+    const pending = !automation && holds.get(keyOf(store.rootOf(sessionId), kind))?.pendingChoice;
+    if (pending) await pending;
     const held = automation ? null : heldAnswer(store.rootOf(sessionId), kind);
     if (held) throw refusal(heldOutcome(kind, held.state));
     const pick = store.resolve(targetOf(sessionId, kind));
@@ -876,7 +976,10 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     return null;
   };
 
-  const typedOptions = (options: readonly ApplePlanCardOption[], recommend: boolean): TypedPickOption[] => options.map((option) => ({
+  const typedOptions = (
+    options: readonly Pick<ApplePlanCardOption, "id" | "label" | "recommended" | "requiresSpendConsent" | "unavailable" | "machineKey">[],
+    recommend: boolean,
+  ): TypedPickOption[] => options.map((option) => ({
     id: option.id, label: option.label, recommended: recommend && option.recommended, paid: option.requiresSpendConsent,
     ...(option.unavailable ? { unavailable: option.unavailable } : {}),
     ...(option.machineKey ? { machineKey: option.machineKey } : {}),
@@ -898,8 +1001,58 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     for (const kind of DEVICE_PICK_KINDS) {
       const key = keyOf(root, kind);
       const held = heldAnswer(root, kind);
-      clearHold(root, kind);
-      settled.delete(key);
+      // A newer message supersedes any name lookup still in flight.
+      if (held) delete held.pendingChoice;
+      const target: DevicePickTarget = { kind, chatSessionId: sessionId, laneId: chats.laneOf(sessionId) };
+      const last = lastAsked.get(key);
+      const recent = last && now() - last.at < TYPED_AFTER_CLOSE_MS ? last : null;
+      // A No outlives the ordinary answer window. Retain the names for
+      // a new explicit choice, never a recommendation or a declined price.
+      const choices = (held?.state === "no" ? last : recent)?.places ?? held?.choices?.map(({ place, label, paid }) => ({
+        place: normalizeDevicePlace(place, store.selfKey()) ?? place,
+        priceKey: null,
+        option: { id: place, label, machineKey: placeMachineKey(place) ?? undefined, requiresSpendConsent: paid, recommended: false },
+      }));
+      const typed = choices && (held?.state === "no" || !store.resolve(target))
+        ? readTypedDevicePick(text, typedOptions(choices.map((entry) => entry.option), false), { requireName: !recent })
+        : null;
+      const said = choices && typed ? choices.find((entry) => entry.option.id === typed.optionId) : null;
+      // A refusal is shared with helpers. Discussing it or quoting an old
+      // order must not reopen the picker or restore a wider paid choice.
+      const release = () => {
+        clearHold(root, kind);
+        settled.delete(key);
+        if (held?.state === "no") lastAsked.delete(key);
+      };
+      if (held?.state === "no" && said && typed) {
+        // A declined price never authorizes a later purchase. The next
+        // use must ask again at the current price.
+        if (said.option.requiresSpendConsent || said.priceKey !== null) {
+          named.push(release);
+          continue;
+        }
+        // A saved label can outlive the computer's name. Only lift the
+        // refusal if the same words still uniquely select the same place.
+        named.push(() => {
+          const check: Promise<void> = deps.places(target, { fresh: true }).then((places) => {
+            if (held.pendingChoice !== check || holds.get(key) !== held
+              || store.rootOf(sessionId) !== root || chats.laneOf(sessionId) !== target.laneId) return;
+            const fresh = readTypedDevicePick(text, typedOptions(places.map((entry) => entry.option), false), { requireName: !recent });
+            const current = fresh && places.find((entry) => entry.option.id === fresh.optionId);
+            if (!current || current.option.unavailable || current.option.requiresSpendConsent || current.priceKey !== null
+              || !sameDevicePlace(current.place, said.place)) return;
+            const saved = savePick(target, current, typed.scope ?? defaultDevicePickScope(kind, Boolean(target.laneId)));
+            release();
+            noteUse(target, saved, { fresh: true });
+            tellAskers(held, saved, kind);
+          }).catch((error: unknown) => deps.warn("device_pick.typed_order_failed", { error: error instanceof Error ? error.message : String(error) }))
+            .finally(() => { if (held.pendingChoice === check) delete held.pendingChoice; });
+          held.pendingChoice = check;
+        });
+        continue;
+      }
+      if (held?.state === "no" && !orderedKey && !requestsDevicePickRetry(text)) continue;
+      release();
       const card = openCard(root, kind);
       if (card) {
         const typed = readTypedDevicePick(text, typedOptions(card.card.options, !elsewhere));
@@ -910,12 +1063,6 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
         }
         continue;
       }
-      const target: DevicePickTarget = { kind, chatSessionId: sessionId, laneId: chats.laneOf(sessionId) };
-      const last = lastAsked.get(key);
-      const recent = last && now() - last.at < TYPED_AFTER_CLOSE_MS ? last : null;
-      // No card open: only the place's own name, or an order that names one computer, counts.
-      const typed = recent && !store.resolve(target) ? readTypedDevicePick(text, typedOptions(recent.places.map((entry) => entry.option), false)) : null;
-      const said = recent && typed ? recent.places.find((entry) => entry.option.id === typed.optionId) : null;
       if (said && typed) {
         named.push(() => {
           const saved = savePick(target, said, typed.scope ?? defaultDevicePickScope(kind, Boolean(target.laneId)));
@@ -955,7 +1102,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       .map((option) => ({ place: option.place, priceKey: option.priceKey ?? null, option }));
     if (answers === "no" || answers === "closed") {
       if (cardPlaces.length) remember(lastAsked, key, { places: cardPlaces, at: now(), laneId: target.laneId });
-      setHold(root, where.kind, { state: answers, until: answers === "no" ? Number.POSITIVE_INFINITY : now() + CLOSED_HOLD_MS, askers: new Map() });
+      setHold(root, where.kind, answers, cardPlaces);
       if (chats.canTell(asker)) {
         if (answers === "no") chats.tell(asker, devicePickNoMessage(where.kind));
         else chats.note(asker, devicePickClosedMessage(where.kind));
@@ -977,6 +1124,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     if (card.simulatorModel?.optionIds.includes(option.id)) {
       deps.saveSimulatorModel?.(card.simulatorModel, firstAnswer(answers, APPLE_PLAN_SIM_MODEL_QUESTION_ID));
     }
+    await persistAlwaysAllowOptIn(where.kind, option, answers);
     const pick = savePick(target, { place: option.place, priceKey: option.priceKey ?? null, option }, scopeOf(answers, card));
     clearHold(root, where.kind);
     noteUse(target, pick, { fresh: true });

@@ -89,6 +89,8 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// both; an unknown kind decodes as `.legacyUntyped`, which never nests.
   var spawnKind: AgentChatSpawnKind? = nil
   var orchestrationParentSessionId: String? = nil
+  /// `TerminalSessionSummary.reportingTakenOver`. Older hosts omit it.
+  var reportingTakenOver: Bool? = nil
   var title: String?
   var provider: String?
   var model: String?
@@ -133,6 +135,8 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// The chat's next scheduled wake, from a booted host. A finished chat with a
   /// pending wake files under Waiting. Optional: older hosts omit it.
   var nextWakeAt: String? = nil
+  /// Short human-readable purpose of the next scheduled wake, when known. Optional.
+  var nextWakePurpose: String? = nil
   /// CTO/identity sessions have a dedicated surface and must not enter the
   /// ordinary project roster. The field is optional so older hosts remain
   /// decodable; clients use it to reject stale or legacy leaked rows.
@@ -162,6 +166,8 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// carries (`CloudSavedChatRow.settings`), for its stand-in summary while
   /// its computer rests. Hosts never send it.
   var savedSettings: [String: RemoteJSONValue]? = nil
+  /// Client-only: a saved Lead's whole status line (`TerminalSessionSummary.savedLeadLine`).
+  var savedLeadLine: String? = nil
   /// Stable chat creation timestamp (`TerminalSessionSummary.startedAt`), so
   /// Created-mode sort order does not mutate on every message. Optional for
   /// older hosts that omit it.
@@ -175,9 +181,55 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// Open work count for a live turn (`turnOpenWorkCount`, `0` enables 5m
   /// turn-stall detection on cross-machine chats). Optional for older hosts.
   var turnOpenWorkCount: Int? = nil
+  /// A running row whose foreground turn is over. Absent on older hosts.
+  var restingPrWatch: SessionActivePrWatch? = nil
+  var usageLimitResume: AgentChatUsageLimitResume? = nil
+  var backgroundWork: SessionBackgroundWork? = nil
+  var backgroundWorkSince: String? = nil
 }
 
 extension RemoteRosterChat {
+  /// Only an explicit watch between turns can downgrade a running roster row.
+  var turnStatus: RemoteRosterChatStatus {
+    status == .running && restingPrWatch != nil ? .idle : status
+  }
+
+  /// Work and Activity can receive this roster before the first full summary.
+  func reconcilingWatch(in cached: AgentChatSessionSummary?) -> AgentChatSessionSummary? {
+    guard var summary = cached else {
+      return restingPrWatch != nil || usageLimitResume != nil ? rosterChatSummary : nil
+    }
+    applyRestingWatch(to: &summary)
+    return summary
+  }
+
+  private func applyRestingWatch(to summary: inout AgentChatSessionSummary) {
+    if let usageLimitResume {
+      // Retain the full details when the cached summary already has this limit.
+      if summary.usageLimitResume?.updatedAt != usageLimitResume.updatedAt
+        || summary.usageLimitResume?.state != usageLimitResume.state
+        || summary.usageLimitResume?.fireAt != usageLimitResume.fireAt {
+        summary.usageLimitResume = usageLimitResume
+      }
+      summary.usageLimitResumeWasCleared = false
+    } else if restingPrWatch != nil, summary.usageLimitResume != nil {
+      summary.usageLimitResume = nil
+      summary.usageLimitResumeWasCleared = true
+    }
+    if status == .running, let restingPrWatch {
+      summary.activePrWatch = restingPrWatch
+      summary.backgroundWork = backgroundWork
+      summary.activeBackgroundTaskCount = backgroundWork.map { $0.workingCount + $0.monitoringCount }
+      summary.backgroundWorkSince = backgroundWorkSince
+    } else if (status == .idle || status == .ended) && summary.activePrWatch != nil {
+      // The last watch stopped. Don't revive it from the previous full summary.
+      summary.activePrWatch = nil
+      summary.backgroundWork = nil
+      summary.activeBackgroundTaskCount = nil
+      summary.backgroundWorkSince = nil
+    }
+  }
+
   /// Lifecycle data and agent detail have independent clocks. Older hosts only
   /// sent `lastActivityAt`, which could include a non-null activity report; drop
   /// that report timestamp from the fallback when it is the value that won.
@@ -253,6 +305,7 @@ extension RemoteRosterChat {
     merged.toolType = nonEmptyRosterValue(toolType) ?? local.toolType
     merged.chatSessionId = nonEmptyRosterValue(chatSessionId) ?? local.chatSessionId
     merged.identityKey = nonEmptyRosterValue(identityKey) ?? local.identityKey
+    merged.reportingTakenOver = reportingTakenOver ?? local.reportingTakenOver
     merged.startedAt = nonEmptyRosterValue(startedAt) ?? nonEmptyRosterValue(local.startedAt)
     merged.launchedBySessionId = nonEmptyRosterValue(launchedBySessionId) ?? nonEmptyRosterValue(local.launchedBySessionId)
     // The roster is authoritative here: every host that sends this field omits
@@ -1156,8 +1209,12 @@ extension RemoteRosterChat {
   /// attention (`needsAttention`), not a working tally. A snoozed running
   /// chat is idle on every other Activity surface.
   var countsTowardRunning: Bool {
-    status == .running
-      && !isSessionSnoozed(SessionSnoozeState(snoozedUntil: snoozedUntil, snoozedAt: snoozedAt))
+    status == .running && !isSessionSnoozed(snoozeState)
+  }
+
+  /// The row's snooze. A Lead is never snoozed, whatever an older host sends.
+  var snoozeState: SessionSnoozeState {
+    lead == nil ? SessionSnoozeState(snoozedUntil: snoozedUntil, snoozedAt: snoozedAt) : SessionSnoozeState()
   }
 
   /// Snooze is a visibility overlay and does not bump `lastActivityAt`, so the
@@ -1289,7 +1346,7 @@ extension RemoteRosterChat {
     // Without this, an open shell at its prompt reads as ended.
     let terminalRow = !isWorkChatToolType(toolType)
     switch status {
-    case .running: return ("running", "running")
+    case .running: return ("running", turnStatus == .idle ? "idle" : "running")
     case .awaiting: return terminalRow ? ("running", "waiting-input") : ("awaiting-input", "running")
     case .idle: return terminalRow ? ("running", "idle") : ("idle", "idle")
     case .ended: return ("completed", "exited")
@@ -1346,6 +1403,8 @@ extension RemoteRosterChat {
     )
     session.spawnKind = spawnKind
     session.orchestrationParentSessionId = orchestrationParentSessionId
+    session.reportingTakenOver = reportingTakenOver
+    session.savedLeadLine = savedLeadLine
     session.launchedBySessionId = nonEmptyRosterValue(launchedBySessionId)
     session.workGroup = workGroup
     session.lead = lead
@@ -1359,6 +1418,7 @@ extension RemoteRosterChat {
     session.toolUse = toolUse?.uses
     session.currentTurnStartedAt = currentTurnStartedAt
     session.nextWakeAt = nonEmptyRosterValue(nextWakeAt)
+    session.nextWakePurpose = nonEmptyRosterValue(nextWakePurpose)
     session.awaitingOwnWorkAt = nonEmptyRosterValue(awaitingOwnWorkAt)
     session.turnOpenWorkCount = turnOpenWorkCount
     // The roster says "waiting on you" without the pending item the owning
@@ -1386,7 +1446,7 @@ extension RemoteRosterChat {
     let model = nonEmptyTrimmed(model) ?? ""
     let at = lastActivityAt ?? lifecycleUpdatedAt ?? ""
     let summaryStatus: String
-    switch status {
+    switch turnStatus {
     case .running, .awaiting: summaryStatus = "active"
     case .idle: summaryStatus = "idle"
     case .ended, .failed: summaryStatus = "ended"
@@ -1439,7 +1499,9 @@ extension RemoteRosterChat {
       }
     }
     if let modelId = payload["modelId"] as? String, !modelId.isEmpty, model.isEmpty { payload["model"] = modelId }
-    return rosterDerivedChatSummary(payload)
+    guard var summary = rosterDerivedChatSummary(payload) else { return nil }
+    applyRestingWatch(to: &summary)
+    return summary
   }
 }
 

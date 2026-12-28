@@ -59,6 +59,27 @@ describe("chatWaitRegistry", () => {
     vi.useRealTimers();
   });
 
+  it("keeps a held mobile CLI prompt separate from an agent send claiming the same origin", async () => {
+    const delivered: (string | undefined)[] = [];
+    const { registry, summaries } = harness({ cli: { status: "active" } }, new Set(), {
+      isAgentCliSession: () => true,
+      messageSession: async (_args, origin) => { delivered.push(origin); },
+    });
+    const args = { targetSessionIds: ["cli"], sendToSessionId: "cli", text: "review", sendMetadata: { cliOrigin: "mobile" } };
+    for (const origin of ["mobile", undefined] as const) {
+      const pending = registry.arm(args, origin);
+      await vi.advanceTimersByTimeAsync(150);
+      await pending;
+    }
+    expect(delivered).toEqual([]);
+    summaries.set("cli", { status: "idle" });
+    registry.signal("cli");
+    await vi.advanceTimersByTimeAsync(2_000);
+    registry.signal("cli");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(delivered).toEqual(["mobile", undefined]);
+  });
+
   it("wakes the caller once even when the target's events overlap a check in flight", async () => {
     const { registry, arm, summaries, sent } = harness({ caller: { status: "active" }, worker: { status: "active" } });
     await arm({ callerSessionId: "caller", targetSessionIds: ["worker"], waitFor: "idle" });

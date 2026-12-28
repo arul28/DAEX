@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
+import { enqueueCliInput, setCliInputRoute } from "./cliInputBoxState";
 import type { AgentChatSteerResult } from "../../../shared/types/chat";
 import type { DeviceKind } from "../../../shared/types/deviceSources";
 import { supportsActiveTurnDispatchMode } from "../../../shared/types/chat";
@@ -137,6 +139,14 @@ export function useToolHandoff(args: {
   const askAgent = useCallback(async (text: string): Promise<boolean> => {
     if (!sessionId) return false;
     const chatPin = pinRef.current;
+    if (session?.id === sessionId && session.tracked && isTrackedAgentCliToolType(session.toolType)) {
+      if (!chatPin) return false;
+      // Same serialized, prompt-aware delivery as the CLI input box.
+      setCliInputRoute(sessionId, { pin: chatPin, offline: false });
+      const saved = enqueueCliInput(sessionId, text, []);
+      if (!saved) showToast({ tone: "warning", title: "Queued in this window only", message: "Storage is full. Keep this window open until the CLI receives your request." });
+      return true;
+    }
     if (turnRunningRef.current) {
       const result = await noteToAgent(sessionId, chatPin, text, canTellRef.current ? "inline" : undefined, true);
       if (!result) return false;
@@ -161,7 +171,7 @@ export function useToolHandoff(args: {
       showToast({ tone: "error", title: "Couldn't reach the agent", message: deviceSourceErrorText(error), report: false });
       return false;
     }
-  }, [noteToAgent, sessionId]);
+  }, [noteToAgent, session, sessionId]);
 
   /**
    * Set while a tap, not the button, is what took a tool over: each tool's own

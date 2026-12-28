@@ -137,6 +137,8 @@ private struct PrDetailPage: View, Equatable {
   @State private var githubRateLimitNotice: String?
   @State private var cleanupChoice: PrCleanupChoice = .archive
   @State private var cleanupConfirmationPresented = false
+  /// Where the lane was as that question opened.
+  @State private var cleanupPlace: Result<SyncPlace, Error> = .failure(syncPlaceChangedError)
   @State private var laneLinkItem: GitHubPrListItem?
   @State private var autoMapRequest: PrAutoMapRequest?
   /// Closing a PR from the actions sheet asks first, matching desktop. The
@@ -840,13 +842,12 @@ private struct PrDetailPage: View, Equatable {
           }
         } else {
           Button(action: openCurrentLane) { Label("Open lane", systemImage: "arrow.triangle.branch") }
-          // Archive runs on the lane's computer: none while its ADE Cloud computer is asleep.
-          if !isOpen, !laneRestsOnCloud(currentPr.laneId, sync: syncService) {
+          if !isOpen {
             Button {
-              cleanupChoice = .archive
-              cleanupConfirmationPresented = true
+              askCleanup(.archive)
             } label: { Label("Archive lane…", systemImage: "archivebox") }
-            .disabled(!canRunLaneActions)
+            // The account archives a cloud lane that nothing runs for now.
+            .disabled(!canRunLaneActions && !syncService.accountArchives(currentPr.laneId))
           }
         }
       }
@@ -994,8 +995,7 @@ private struct PrDetailPage: View, Equatable {
         CloudLaneActions.shared.delete(target)
         return
       }
-      cleanupChoice = .deleteBranch
-      cleanupConfirmationPresented = true
+      askCleanup(.deleteBranch)
     case .reopen: reopenCurrentPr()
     case .readyForReview:
       runPrAction("Marking ready for review", success: "Ready for review") { try await syncService.setPullRequestDraft(prId: effectivePrId, draft: false) }
@@ -1835,12 +1835,19 @@ private struct PrDetailPage: View, Equatable {
     }
   }
 
+  private func askCleanup(_ choice: PrCleanupChoice) {
+    cleanupChoice = choice
+    cleanupPlace = Result { try syncService.place(ofLane: currentPr.laneId) }
+    cleanupConfirmationPresented = true
+  }
+
   private func performCleanup() async {
     // A lane of another machine is archived or deleted there, by its
     // namespaced id.
     let laneId = currentPr.laneId
     guard !laneId.isEmpty else { return }
     let choice = cleanupChoice
+    let place = cleanupPlace
     let token = syncService.beginPrAction(
       key: detailActionKey,
       label: choice == .archive ? "Archiving lane" : "Deleting lane and branch"
@@ -1849,9 +1856,9 @@ private struct PrDetailPage: View, Equatable {
     do {
       switch choice {
       case .archive:
-        try await syncService.archiveLane(laneId)
+        try await syncService.setLaneArchived(laneId, archived: true, at: place)
       case .deleteBranch:
-        try await syncService.deleteLane(laneId, deleteBranch: true, deleteRemoteBranch: true)
+        try await syncService.deleteLane(laneId, at: place.get(), deleteBranch: true, deleteRemoteBranch: true)
       }
       toast = ADEToastMessage(text: choice == .archive ? "Lane archived" : "Lane and branch deleted")
     } catch {
@@ -2053,8 +2060,7 @@ private struct PrDetailPage: View, Equatable {
       mergeAnyway: { mergeAnywayConfirmationPresented = true },
       stackMerge: { stackMergeConfirmationPresented = true },
       archiveLane: {
-        cleanupChoice = .archive
-        cleanupConfirmationPresented = true
+        askCleanup(.archive)
       },
       comment: { body in
         submitComment(body) { _ in giveBack(body, to: \.commentDraft) }

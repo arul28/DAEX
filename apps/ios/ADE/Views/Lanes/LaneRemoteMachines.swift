@@ -344,6 +344,8 @@ func laneRemoteKnownSnapshots(
     snapshot.lane.color = row.lane.color
     snapshot.lane.icon = row.lane.icon
     snapshot.lane.emoji = row.lane.emoji
+    // The roster names only active lanes: one restored since the answer is active.
+    snapshot.lane.archivedAt = nil
     return snapshot
   } + lastRead.filter { $0.lane.archivedAt != nil && !named.contains($0.lane.id) }
 }

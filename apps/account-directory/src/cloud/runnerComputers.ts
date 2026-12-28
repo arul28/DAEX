@@ -19,14 +19,11 @@ import type { CloudWaitUntil } from "./analytics";
 import { savedChatTitle } from "./chats";
 import { CLOUD_CHATS_ENDED_QUERY, CLOUD_RUNNER_METADATA, type CloudComputerOs, type CloudRunnerChatMoveResponse } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
-import { isMacRow, type MacDeleteAfterSave } from "./macProvider";
-import { tryOwedDelete, type DeleteOwed } from "./owedDeletes";
+import { isMacRow } from "./macProvider";
 import { isRestingStatus, type CloudSize } from "./plans";
 import type { CloudProvider } from "./provider";
 import {
   PENDING_TIMEOUT_MS,
-  deleteOwedMeterStatements,
-  endLaunchOfComputerStatement,
   logCloud,
   replacedAt,
   reportCloudFailure,
@@ -417,6 +414,15 @@ export async function chatsOnOwnMachines(env: CloudDb, userId: string, chatIds: 
   return rows.map((row) => row.chat_id);
 }
 
+/** Whether a chat whose borrowed computer goes is deleted now: its delete waits for its own computer, or it lives nowhere any more, a lane without a computer included. */
+export async function chatDeletedNow(env: CloudEnv, userId: string, chatId: string): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    select exists (select 1 from cloud_session_edits where user_id = ?1 and session_id = ?2 and deleted_at is not null) as waits,
+      exists (select 1 from ${SAVED_RUNNER_OWNERS_SQL} k join cloud_lanes_without_computer w on w.user_id = k.user_id and w.lane_id = k.lane_id where k.user_id = ?1 and k.chat_id = ?2) as kept
+  `).bind(userId, chatId).first<{ waits: number; kept: number }>();
+  return row?.waits === 1 || (row?.kept !== 1 && (await chatsLivingElsewhere(env, userId, [chatId], undefined)).size === 0);
+}
+
 /** Whether this computer is still the one `chatId` borrowed: a chat that moved on took it along (`handleRunnerChatMove`). */
 export async function isBorrowedBy(env: CloudDb, computer: Pick<ComputerRow, "instance_id" | "user_id">, chatId: string): Promise<boolean> {
   return await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ? and user_id = ? and chat_id = ?")
@@ -424,58 +430,15 @@ export async function isBorrowedBy(env: CloudDb, computer: Pick<ComputerRow, "in
 }
 
 /**
- * Marks a borrowed computer's delete owed (`owedDeletes.ts`), before the
- * provider is asked: from this write it charges nothing and is gone for the
- * person, its unfinished launch ended, and the sweep deletes it whatever the
- * provider says to the first try. `asked`: the computer itself was deleted, so
- * it goes whichever chat holds it; without it, it goes only while the chat it
- * was read with still holds it. Null when another delete took it meanwhile, or
- * that chat moved on. Throws when it can't be written: nothing changed then.
- */
-export async function markBorrowedComputerOwed(env: CloudEnv, computer: ComputerRow, why: MacDeleteAfterSave, now: number, { asked }: { asked: boolean }): Promise<DeleteOwed | null> {
-  const owed: DeleteOwed = {
-    ...why,
-    owed: true,
-    launchId: null,
-    ...(computer.runner_chat_id ? { runnerChatId: computer.runner_chat_id } : {}),
-    ...(asked ? { asked: true } : {}),
-    tries: 0,
-    code: "pending",
-    triedAt: now,
-  };
-  const mark = JSON.stringify(owed);
-  // The mark first and alone: from it on the computer can't move to another chat (`handleRunnerChatMove`), and one that
-  // moved before it keeps its meter and its launch.
-  const marked = await env.DB.prepare(`
-    update cloud_computers set mac_delete_after_save_at = ?, mac_delete_after_save_json = ?
-    where instance_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null
-      and (? = 1 or exists (select 1 from cloud_chat_runners r where r.instance_id = cloud_computers.instance_id and r.user_id = cloud_computers.user_id and r.chat_id = ?))
-  `).bind(now, mark, computer.instance_id, computer.user_id, asked ? 1 : 0, computer.runner_chat_id ?? null).run();
-  if ((marked.meta?.changes ?? 0) !== 1) return null;
-  computer.mac_delete_after_save_at = now;
-  computer.mac_delete_after_save_json = mark;
-  try {
-    await env.DB.batch([...deleteOwedMeterStatements(env, computer, now), endLaunchOfComputerStatement(env, computer.instance_id, now)]);
-  } catch (error) {
-    // Marked all the same: the sweep's next try frees its time (`tryOwedDelete`), and its close ends the launch.
-    reportCloudFailure("cloud.delete_owed_update_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
-    return null;
-  }
-  return owed;
-}
-
-/**
- * Cancels in-flight runner launches and deletes live borrowed computers owned
- * by `chatIds` for `userId`, skipping any chat that still lives on another live
- * cloud computer or on the person's own machine.
- *
- * Marks every live borrowed computer owed in D1 first so billing stops now, it
- * disappears immediately, and `deleteOwedComputers` retries any provider
- * refusal or interrupted background task. Runs provider deletes in `waitUntil`
- * when given so the caller's own delete response never waits on or fails for a
- * borrowed computer. Never throws. False when the chats could not be read or
- * their computers not marked: then keep the saved chats, which are how the next
- * try finds the borrowed computers.
+ * Ends what `chatIds`, which are going, borrowed: cancels their runner
+ * launches, and asks for the delete of their computers
+ * (`cloud_delete_asks`), skipping any chat that still lives on another live
+ * cloud computer or on the person's own machine. The chat's delete is no word
+ * on the work on the computer it borrowed, so the minute cron saves that first
+ * and then deletes it (`runDeleteAsks`); one that can't be saved stays, and
+ * the person can delete it itself. Never throws. False when the chats could not
+ * be read or the ask not written: then keep the saved chats, which are how the
+ * next try finds the borrowed computers.
  */
 export async function releaseBorrowedComputersForChats(
   env: CloudEnv,
@@ -524,33 +487,17 @@ export async function releaseBorrowedComputersForChats(
 
     // The link is all it takes to find them, those of the launches above as well: a reservation and its link are one
     // batch (`reserveComputer`), and the adoption that gives both the real id is one too (`adoptionStatements`).
-    // `cloud_computers` is at D1's 99-column cap, so hydrate `runner_chat_id` via `withBotLinks` instead of joining columns onto `c.*`.
-    const runnerRows = await withBotLinks(
-      env,
-      (await env.DB.prepare(`
-        select * from cloud_computers
-        where instance_id in (select instance_id from cloud_chat_runners where user_id = ?1 and chat_id in (select value from json_each(?2)))
-          and user_id = ?1 and deleted_at is null and mac_delete_after_save_at is null
-          and instance_id not like 'pending:%'
-          and instance_id <> ?3
-      `).bind(userId, releasableJson, excludeInstance).all<ComputerRow>()).results ?? [],
-    );
-
-    const claimed: Array<{ runner: ComputerRow; owed: DeleteOwed }> = [];
-    for (const runner of runnerRows) {
-      // Its chat moved on since the read above: another chat's now.
-      if (!runner.runner_chat_id || !releasable.includes(runner.runner_chat_id)) continue;
-      // What its own brain saved at rest (backups, shells, Git summaries, `@` menus) goes with it: the next tick runs `after`.
-      const after = { personDeletedLane: false, laneId: runner.lane_id ?? null, machineKey: runner.machine_key ?? null };
-      const owed = await markBorrowedComputerOwed(env, runner, { ...OWNER_DELETED, after }, now, { asked: false });
-      if (owed) claimed.push({ runner, owed });
-    }
-
-    if (claimed.length > 0 && provider) {
-      const finish = Promise.all(claimed.map(({ runner, owed }) => tryOwedDelete(env, provider, runner, owed, now)));
-      if (waitUntil) waitUntil(finish);
-      else await finish;
-    }
+    // With the chat's own computer still there, the delete can be undone (`takeBackDelete`): then it must wait still.
+    await env.DB.prepare(`
+      insert into cloud_delete_asks (instance_id, user_id, chat_id, next_at)
+      select r.instance_id, r.user_id, r.chat_id, ?1 from cloud_chat_runners r
+        join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
+      where r.user_id = ?2 and r.chat_id in (select value from json_each(?3))
+        and c.deleted_at is null and c.mac_delete_after_save_at is null and c.instance_id not like 'pending:%' and c.instance_id <> ?4
+        and (exists (select 1 from cloud_session_edits e where e.user_id = r.user_id and e.session_id = r.chat_id and e.deleted_at is not null)
+          or not exists (select 1 from cloud_computers own where own.instance_id = ?4 and own.deleted_at is null and own.mac_delete_after_save_at is null))
+      on conflict (instance_id) do update set chat_id = excluded.chat_id, next_at = case when cloud_delete_asks.asked_at is null then excluded.next_at else cloud_delete_asks.next_at end
+    `).bind(now, userId, releasableJson, excludeInstance).run();
     return true;
   } catch (error) {
     reportCloudFailure("cloud.runner_release_failed", {

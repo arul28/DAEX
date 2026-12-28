@@ -399,7 +399,9 @@ function assertPlausibleSize(asset: string, bytes: Buffer): void {
  */
 async function extractTarGz(archivePath: string, destination: string): Promise<void> {
   try {
-    await execFileAsync(tarExecutable(), ["-xzf", archivePath, "-C", destination], {
+    // Keep local ownership on Linux, including when root lacks CAP_CHOWN.
+    const flags = process.platform === "linux" ? "-xozf" : "-xzf";
+    await execFileAsync(tarExecutable(), [flags, archivePath, "-C", destination], {
       maxBuffer: 8 * 1024 * 1024,
       // Without this a packaged Electron app flashes a console window on every
       // extraction.

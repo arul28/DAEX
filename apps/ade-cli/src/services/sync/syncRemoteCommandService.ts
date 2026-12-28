@@ -1,6 +1,10 @@
+import { assertCliModelAllowed } from "../../../../desktop/src/shared/adeFreeModels";
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
+import { readDeleteLaneTarget } from "../../../../desktop/src/shared/laneDeleteFollow";
+import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
 import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../../desktop/src/shared/lead";
-import { unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
+import { spawnTakeoverMark, unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
   assertVoicePayloadSize,
   parseCodexRealtimeStateArgs,
@@ -232,7 +236,7 @@ import type {
   CreatePrFromLaneArgs,
   CreateGitHubPrStackArgs,
   DeleteLaneArgs,
-  DeletedLaneSnapshot,
+  DeleteLaneResult,
   DeletePrArgs,
   GetDiffChangesArgs,
   GetFileDiffArgs,
@@ -447,7 +451,8 @@ import {
   updateDraft,
 } from "../../../../desktop/src/main/services/chat/draftService";
 import { launchAgentChatCli } from "../../../../desktop/src/main/services/chat/agentChatCliLaunch";
-import { deleteApiKey } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../desktop/src/shared/types/apiCredentials";
+import { deleteApiKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
 import type { AgentCliLoginStartArgs } from "../../../../desktop/src/shared/types/agentCliLogin";
 import type { AntigravitySignInStartArgs } from "../../../../desktop/src/shared/types/config";
 import { resolveCodexComputerUseMcpConfig } from "../../../../desktop/src/main/utils/codexComputerUse";
@@ -511,6 +516,8 @@ import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../des
 import { deriveProjectId } from "../projects/projectRegistry";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { createPrService } from "../../../../desktop/src/main/services/prs/prService";
+import { createAuthTerminal } from "../../../../desktop/src/main/services/ipc/ptyIpc";
+import type { AuthTerminalRequest } from "../../../../desktop/src/shared/types";
 import type { createPtyService } from "../../../../desktop/src/main/services/pty/ptyService";
 import { resolveProviderInstanceForLaunch } from "../providerInstances/providerInstanceStore";
 import { resolveTrackedCliPreset } from "../../../../desktop/src/main/services/chat/harnessPresetLaunch";
@@ -607,6 +614,19 @@ function stableJsonValue(value: unknown): unknown {
   return output;
 }
 
+/** Both sync ingresses derive human CLI input from the host's pairing. */
+export function controllerCommandContext(peer: { pairingRecord: SyncPairingRecord | null }, action: string):
+  Pick<SyncRemoteCommandExecutionContext, "controller" | "cliOrigin"> {
+  if (!isInteractiveControllerPeer(peer)) return {};
+  if (action !== "chat.typeIntoCli" && action !== "terminal_input" && action !== "work.startCliSession" && action !== "chat.startLaunch" && action !== "chat.launchCli" && action !== "work.sendToSession") return { controller: true };
+  return { controller: true, cliOrigin: peer.pairingRecord?.peerDeviceType === "browser" ? "desktop" : "mobile" };
+}
+
+function trustedCliOpening(context: SyncRemoteCommandExecutionContext) {
+  return context.controller && !context.readOnly && !context.author && context.cliOrigin
+    ? { openingSubmit: { origin: context.cliOrigin } } : undefined;
+}
+
 /** Key-order-independent JSON of a command's args. */
 export function stableJsonKey(value: unknown): string {
   return JSON.stringify(stableJsonValue(value)) ?? "null";
@@ -695,6 +715,7 @@ export function commandErrorResult(commandId: string, error: unknown): SyncComma
   if (error instanceof SyncRemoteCommandResultTooLargeError) {
     return { commandId, ok: false, error: error.details };
   }
+  reportBrainFailure("command", error);
   const rawCode = error instanceof Error ? (error as { code?: unknown }).code : null;
   const directCode = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : null;
   return {
@@ -938,10 +959,11 @@ type SyncRemoteCommandServiceArgs = {
   logger: Logger;
 };
 
-// Live subscriptions and voice credentials must never enter either replay ledger.
+// Private sign-in terminals, live subscriptions and voice credentials must never enter either replay ledger.
 // A call syncs every second or two, so its commands would also push people's own
 // sends out of the ledger. A scout's call arrives as `bots.call`: its method decides.
 export function isLiveSessionCommand(action: string, args?: unknown): boolean {
+  if (action === "pty.createAuthTerminal" || action === "pty.authTerminal") return true;
   if (action === "bots.call" && isRecord(args) && typeof args.method === "string") return isLiveSessionCommand(args.method.trim());
   return /GeminiVoice|CodexRealtime/.test(action) || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
 }
@@ -1038,6 +1060,8 @@ export type SyncRemoteCommandExecutionContext = {
    * else (`workTools.readBrowserTabFrame`'s `viewport`). Absent: a viewer.
    */
   controller?: boolean;
+  /** Host pairing identity for chat.typeIntoCli, never read from command arguments. */
+  cliOrigin?: "desktop" | "mobile";
   /**
    * Set only by the host, for `machineDesktop.*`: the invoking peer's pairing
    * record (null when it is not a paired peer), whether it is a lane-share
@@ -2432,12 +2456,19 @@ function parseArchiveLaneArgs(value: Record<string, unknown>, action: string): A
 }
 
 function parseDeleteLaneArgs(value: Record<string, unknown>): DeleteLaneArgs {
+  const extraLocalBranches = asStringArray(value.extraLocalBranches);
+  const extraRemoteBranches = asStringArray(value.extraRemoteBranches);
   return {
-    laneId: requireString(value.laneId, "lanes.delete requires laneId."),
+    ...readDeleteLaneTarget(value),
     deleteBranch: asOptionalBoolean(value.deleteBranch),
     deleteRemoteBranch: asOptionalBoolean(value.deleteRemoteBranch),
     ...(asTrimmedString(value.remoteName) ? { remoteName: asTrimmedString(value.remoteName)! } : {}),
     force: asOptionalBoolean(value.force),
+    ...(value.allowBranchMismatch === true ? { allowBranchMismatch: true } : {}),
+    ...(extraLocalBranches.length > 0 ? { extraLocalBranches } : {}),
+    ...(extraRemoteBranches.length > 0 ? { extraRemoteBranches } : {}),
+    ...(value.keepChats === true ? { keepChats: true } : {}),
+    ...(value.onlyIfArchived === true ? { onlyIfArchived: true } : {}),
   };
 }
 
@@ -2853,11 +2884,20 @@ function projectChatLineage(
 ) {
   return {
     ...session,
+    // A watch survives a restart. A job or usage limit can outlast the watch.
+    ...(session.status === "running" || session.status === "detached" ? {
+      ...(chat.activePrWatch ? { activePrWatch: chat.activePrWatch } : {}),
+      ...(chat.activeBackgroundTaskCount ? { activeBackgroundTaskCount: chat.activeBackgroundTaskCount } : {}),
+      ...(chat.backgroundWork ? { backgroundWork: chat.backgroundWork } : {}),
+      ...(chat.backgroundWorkSince ? { backgroundWorkSince: chat.backgroundWorkSince } : {}),
+      ...(chat.usageLimitResume ? { usageLimitResume: chat.usageLimitResume } : {}),
+    } : {}),
     ...(chat.orchestrationParentSessionId
       ? { orchestrationParentSessionId: chat.orchestrationParentSessionId }
       : {}),
     ...(chat.launchedBySessionId ? { launchedBySessionId: chat.launchedBySessionId } : {}),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
+    ...spawnTakeoverMark(chat),
     // A chat the CTO or a scout started links to that page, never to a chat row.
     ...(chat.parentIdentityKey ? { parentIdentityKey: chat.parentIdentityKey } : {}),
     ...(chat.parentBotId ? { parentBotId: chat.parentBotId } : {}),
@@ -3117,6 +3157,7 @@ function parseSendToSessionArgs(value: Record<string, unknown>): SyncSendToSessi
   const text = requireString(value.text, "work.sendToSession requires text.");
   return {
     sessionId: requireString(value.sessionId, "work.sendToSession requires sessionId."),
+    attachments: parseAgentChatFileRefs(value.attachments),
     text,
     cols: asOptionalNumber(value.cols),
     rows: asOptionalNumber(value.rows),
@@ -3228,6 +3269,7 @@ function parseAgentChatMoveSteerArgs(value: Record<string, unknown>): AgentChatM
     sessionId: requireString(value.sessionId, "chat.moveSteer requires sessionId."),
     steerId: requireString(value.steerId, "chat.moveSteer requires steerId."),
     toIndex,
+    ...(typeof value.inPlaceOfSteerId === "string" && value.inPlaceOfSteerId.trim() ? { inPlaceOfSteerId: value.inPlaceOfSteerId.trim() } : {}),
   };
 }
 
@@ -3442,6 +3484,9 @@ function parseAgentChatSetSpawnKindArgs(value: Record<string, unknown>): AgentCh
   const actingAgentSessionId = typeof value.actingAgentSessionId === "string" ? value.actingAgentSessionId.trim() : "";
   return {
     sessionId: requireString(value.sessionId, "chat.setSpawnKind requires sessionId."),
+    ...(value.expectedParentSessionId !== undefined
+      ? { expectedParentSessionId: requireString(value.expectedParentSessionId, "Expected parent must be a session id.") }
+      : {}),
     spawnKind,
     // The CTO's tool on another machine, releasing a chat it started (checked by the service).
     ...(actingAgentSessionId ? { actingAgentSessionId } : {}),
@@ -4282,7 +4327,7 @@ function resolveLaneWorktreePathForSync(args: SyncRemoteCommandServiceArgs, lane
 async function deleteLaneWithRuntimeCleanup(
   args: SyncRemoteCommandServiceArgs,
   payload: Record<string, unknown>,
-): Promise<{ ok: true; savedWork: DeletedLaneSnapshot | null }> {
+): Promise<{ ok: true } & DeleteLaneResult> {
   const deleteArgs = parseDeleteLaneArgs(payload);
   const teardownEnv = await buildLaneEnvTeardown(
     {
@@ -4293,13 +4338,13 @@ async function deleteLaneWithRuntimeCleanup(
       logger: args.logger,
     },
     deleteArgs.laneId,
-    { includeArchived: true },
+    { includeArchived: true, skipReconciliation: deleteArgs.expectedSessionIds !== undefined },
   );
 
   const result = await args.laneService.delete(deleteArgs, { teardownEnv });
   args.portAllocationService?.release(deleteArgs.laneId);
   // The phone offers to restore what the delete kept.
-  return { ok: true, savedWork: result.savedWork ?? null };
+  return { ok: true, ...result, savedWork: result.savedWork ?? null };
 }
 
 /**
@@ -4859,6 +4904,8 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("lanes.listDeleted", { viewerAllowed: true }, async () => args.laneService.listDeletedLanes());
   register("lanes.restoreDeleted", { viewerAllowed: true }, async (payload) =>
     args.laneService.restoreDeletedLane({ id: requireString(payload.id, "lanes.restoreDeleted requires id.") }));
+  register("lanes.deleteGithubBranch", { viewerAllowed: true }, async (payload) =>
+    args.laneService.deleteGithubBranch({ branchRef: requireString(payload.branchRef, "lanes.deleteGithubBranch requires branchRef.") }));
   register("lanes.removeDeleted", { viewerAllowed: true }, async (payload) =>
     args.laneService.removeDeletedLane({ id: requireString(payload.id, "lanes.removeDeleted requires id.") }));
   // A stop is only worth anything now, so neither is queued.
@@ -5327,6 +5374,10 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       toolType: (parsed.toolType ?? "shell") as TerminalToolType,
     });
   });
+  const privateTerminal = { viewerAllowed: false, controllerAllowed: true, queueable: false };
+  register("pty.createAuthTerminal", privateTerminal, async payload => createAuthTerminal(args.ptyService, payload), "runtime");
+  register("pty.authTerminal", privateTerminal, async payload => args.ptyService.authTerminal(payload as AuthTerminalRequest), "runtime");
+
   // Not queueable: a code block runs when the person confirms it, never later
   // on a reconnect.
   register("work.runShellBlock", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
@@ -5352,8 +5403,9 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       toolType: "shell",
     });
   });
-  register("work.startCliSession", { viewerAllowed: false, controllerAllowed: true, queueable: true }, async (payload) => {
+  register("work.startCliSession", { viewerAllowed: false, controllerAllowed: true, queueable: true }, async (payload, context) => {
     const parsed = parseStartCliSessionArgs(payload);
+    assertCliModelAllowed(parsed.model, parsed.modelId);
     const cols = clampCliDimension(parsed.cols, DEFAULT_CLI_COLS, 20, MAX_CLI_COLS);
     const rows = clampCliDimension(parsed.rows, DEFAULT_CLI_ROWS, 4, MAX_CLI_ROWS);
     const { provider } = parsed;
@@ -5386,6 +5438,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       presetId: parsed.presetId,
       credentialId: parsed.credentialId,
     });
+    assertCliModelAllowed(trackedPreset?.model);
     const remotePreset = trackedPreset?.preset;
     // A named account wins; otherwise a new CLI session starts where a new
     // chat would. A resolved preset or a stored key brings its own sign-in.
@@ -5426,6 +5479,8 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       : await resolveTrackedCliUserMcp({
         provider,
         cwd: resolveLaneWorktreePathForSync(args, parsed.laneId),
+        projectRoot: args.projectRoot,
+        primaryRoot: () => args.laneService?.getPrimaryLane?.()?.worktreePath,
         instance: resolvedInstance,
         presetEnv: remotePreset?.env ?? null,
       });
@@ -5513,7 +5568,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       // so the CLI inherits ADE_LINEAR_* on the machine that owns the lane.
       ...(parsed.linearIssues?.length ? { linearIssues: parsed.linearIssues } : {}),
       ...(resumeMetadata ? { resumeMetadata } : {}),
-    });
+    }, trustedCliOpening(context));
     accountCommitted = true;
     } finally {
       if (!accountCommitted) accountReservation?.release();
@@ -5542,6 +5597,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ptyId: result.ptyId,
       session: enriched,
     } satisfies SyncStartCliSessionResult;
+  });
+  register("work.releaseSignInHold", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const value = (payload ?? {}) as Record<string, unknown>;
+    const sessionId = requireString(value.sessionId, "work.releaseSignInHold requires sessionId.");
+    const action = value.action;
+    if (action !== "signed-in" && action !== "open-anyway") throw new Error("Invalid sign-in action.");
+    if (args.sessionService.get(sessionId)?.authOnly) return { released: false };
+    return args.ptyService.releaseSignInHold({ sessionId, action });
   });
   register("work.resumeCliSession", { viewerAllowed: true, queueable: true }, async (payload) => {
     // Mirror of the desktop resume affordance: relaunch an ended/orphaned
@@ -5592,11 +5655,13 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const result = await resolveExternalSessionsService(args).importExternalSession(parsed);
     return result satisfies SyncImportExternalSessionResult;
   });
-  register("work.sendToSession", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("work.sendToSession", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const parsed = parseSendToSessionArgs(payload);
     const result = await args.ptyService.sendToSession({
       sessionId: parsed.sessionId,
-      text: parsed.text,
+      text: parsed.attachments?.length || (payload.expandMentions === true && args.agentChatService)
+        ? await requireService(args.agentChatService, "Agent chat service not available.").expandCliContinuation(parsed)
+        : parsed.text,
       ...(parsed.cols != null ? { cols: parsed.cols } : {}),
       ...(parsed.rows != null ? { rows: parsed.rows } : {}),
       ...(parsed.model != null ? { model: parsed.model } : {}),
@@ -5606,7 +5671,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(parsed.codexApprovalPolicy != null ? { codexApprovalPolicy: parsed.codexApprovalPolicy } : {}),
       ...(parsed.codexSandbox != null ? { codexSandbox: parsed.codexSandbox } : {}),
       ...(parsed.codexConfigSource != null ? { codexConfigSource: parsed.codexConfigSource } : {}),
-    });
+    }, undefined, trustedCliOpening(context)?.openingSubmit.origin);
     if (result.resumed) {
       try {
         args.agentChatService?.notifyParentOfCliChildSpawn?.(result.sessionId, { resumed: true });
@@ -6076,11 +6141,13 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // Tracked CLI launch (the Linear batch-launch path). Without it the web
   // client's launch resolved to `null` and reported a launch that never
   // spawned a pty.
-  register("chat.launchCli", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("chat.launchCli", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const agentChatService = args.agentChatService;
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
+      ...trustedCliOpening(context),
       laneService: args.laneService,
       ptyService: args.ptyService,
+      projectRoot: args.projectRoot ?? null,
       sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
       logger: args.logger,
       ...(agentChatService
@@ -6109,14 +6176,20 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.listSessions", { viewerAllowed: true }, async (payload) => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
     const parsed = parseAgentChatListArgs(payload);
-    return agentChatService.listSessions(parsed.laneId, {
+    const summaries = await agentChatService.listSessions(parsed.laneId, {
       includeAutomation: parsed.includeAutomation,
       includeArchived: parsed.includeArchived,
       includeIdentity: parsed.includeIdentity,
     });
+    return summaries.map((summary) => ({ ...summary, ...spawnTakeoverMark(summary) }));
   });
-  register("chat.getSummary", { viewerAllowed: true }, async (payload) =>
-    requireService(args.agentChatService, "Agent chat service not available.").getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId));
+  // A peer says whether a person took it out (`spawnTakeoverMark`): a phone
+  // leaves the peer of a computer that does not say a row of its own.
+  register("chat.getSummary", { viewerAllowed: true }, async (payload) => {
+    const summary = await requireService(args.agentChatService, "Agent chat service not available.")
+      .getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId);
+    return summary && { ...summary, ...spawnTakeoverMark(summary) };
+  });
   register("chat.createEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const chat = requireService(args.agentChatService, "Agent chat service not available.");
     return chat.createEventWait(createEventWaitSchema.parse(payload));
@@ -6187,6 +6260,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").cancelScheduledWork({
       sessionId: requireString(payload.sessionId, "chat.cancelScheduledWork requires sessionId."),
       scheduleId: requireString(payload.scheduleId, "chat.cancelScheduledWork requires scheduleId."),
+      ifUnchanged: readScheduledWorkIdentity(payload.ifUnchanged),
     }));
   // Owner-only: unlike cancelling a row, resuming now spends a provider turn.
   register("chat.resumeUsageLimitNow", { viewerAllowed: false, queueable: false }, async (payload) =>
@@ -6482,8 +6556,9 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // minutes later from an offline outbox would surprise everyone.
   const requireChatLaunchService = () => requireService(args.chatLaunchService, "New-lane launches are not available on this host.");
   // The lane it makes is the person's, as for `lanes.create`.
-  register("chat.startLaunch", { viewerAllowed: true }, async (payload) =>
-    requireChatLaunchService().start(parseChatLaunchArgs({ ...withoutClientRuntimeActor(payload), createdBy: { kind: "person" } })));
+  register("chat.startLaunch", { viewerAllowed: true }, async (payload, context) =>
+    requireChatLaunchService().start(parseChatLaunchArgs({ ...withoutClientRuntimeActor(payload), createdBy: { kind: "person" } }),
+      undefined, trustedCliOpening(context)?.openingSubmit));
   register("chat.getLaunch", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().get(parseChatLaunchIdArgs(payload, "chat.getLaunch")));
   register("chat.listLaunches", { viewerAllowed: true }, async () => args.chatLaunchService?.list() ?? []);
@@ -6583,18 +6658,19 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // prompt is free, else held on this host and typed when it is (neither
   // client keeps a queue of its own). Queueable, so an offline phone's send
   // goes out on reconnect. Lane share guests are not offered it.
-  register("chat.typeIntoCli", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("chat.typeIntoCli", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
     const sessionId = requireString(payload.sessionId, "chat.typeIntoCli requires sessionId.");
     const text = requireString(payload.text, "chat.typeIntoCli requires text.");
     const result = await agentChatService.typeIntoAgentCliWhenFree({
       sessionId,
       text,
+      attachments: parseAgentChatFileRefs(payload.attachments),
       holdUntilFree: payload.holdUntilFree !== false,
       ...(typeof payload.clientMessageId === "string" && payload.clientMessageId.trim()
         ? { clientMessageId: payload.clientMessageId.trim().slice(0, 128) }
         : {}),
-    });
+    }, context.controller && !context.readOnly && !context.author && context.cliOrigin ? { trustedOrigin: context.cliOrigin } : undefined);
     return { ok: true, outcome: result.outcome, ...(result.typedAtOnce ? { typedAtOnce: true } : {}) };
   });
   register("chat.cancelSteer", { viewerAllowed: true, queueable: false }, async (payload) => {
@@ -6647,8 +6723,15 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").resumeSession({
       sessionId: requireString(payload.sessionId, "chat.restart requires sessionId."),
     }));
-  register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload) =>
-    requireService(args.agentChatService, "Agent chat service not available.").updateSession(parseAgentChatUpdateSessionArgs(payload)));
+  register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const service = requireService(args.agentChatService, "Agent chat service not available.");
+    const update = parseAgentChatUpdateSessionArgs(payload);
+    if (update.spawnKind) {
+      const cli = await service.updateAgentCliSession(update);
+      if (cli) return cli;
+    }
+    return service.updateSession(update);
+  });
   register("chat.regenerateSessionMetadata", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").regenerateSessionMetadata(
       parseAgentChatRegenerateSessionMetadataArgs(payload),
@@ -8614,13 +8697,11 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       : buildLinearConnectionStatus(args, result.message);
   });
   // Direct credential-store writes. The registry is the gate here, not the
-  // absence of client wiring. `setLinearToken` takes any secret, so no paired
-  // device may send it: a phone or a browser signs in with the interactive
-  // `*LinearMobileOAuth` pair, whose token Linear mints for a host session.
-  // `clearLinearToken` ends the connection: the person's own phone or browser
-  // may, a viewer or a lane-share guest never. Not queueable: a late one could
-  // remove a newer connection.
-  register("cto.setLinearToken", { viewerAllowed: false }, async (payload) => {
+  // absence of client wiring: the person's own phone or browser may save a key
+  // or end the connection, a viewer or a lane-share guest never. Not queueable:
+  // a key never waits in an outbox, and a late disconnect could remove a newer
+  // connection.
+  register("cto.setLinearToken", ctoPersonWrite, async (payload) => {
     const linearCredentialService = requireService(
       args.linearCredentialService,
       "Linear credential service not available.",
@@ -9121,32 +9202,33 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   }, "project");
   const jira = () => requireService(args.getJiraService?.(), "Jira service not available on this machine.");
   register("jira.getConnectionStatus", { viewerAllowed: true, observesAbort: true }, async () => jira().getConnectionStatus());
-  // A project's Jira connection and the account's App Store Connect key are
-  // changed by the person's own phone or browser, never by a viewer or a
-  // lane-share guest. Not queueable: a key never waits in an outbox, and a late
-  // disconnect could remove a newer connection.
-  const connectionWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
-  register("jira.connect", connectionWrite, async (payload) => jira().connect({
+  // A project's Jira connection, its Jira issues and the account's App Store
+  // Connect key are changed by the person's own phone or browser, never by a
+  // viewer or a lane-share guest. Not queueable: a key never waits in an outbox,
+  // a late disconnect could remove a newer connection, and a late edit could
+  // undo a newer one on the issue.
+  const personWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
+  register("jira.connect", personWrite, async (payload) => jira().connect({
     siteUrl: requireString(payload.siteUrl, "jira.connect requires siteUrl."),
     email: requireString(payload.email, "jira.connect requires email."),
     apiToken: requireString(payload.apiToken, "jira.connect requires apiToken."),
   }));
-  register("jira.disconnect", connectionWrite, async () => jira().disconnect());
+  register("jira.disconnect", personWrite, async () => jira().disconnect());
   // The account's App Store Connect key: account-wide, so no project. The
   // .p8 key arrives once with `connect` and goes to Apple's check, then the vault.
   const appStoreConnect = () => requireService(args.getAppStoreConnectService?.(), "App Store Connect is not available on this machine.");
-  const appStoreCheck = { ...connectionWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
+  const appStoreCheck = { ...personWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
   register("appStoreConnect.connect", appStoreCheck, async (payload) => {
     const { migrateDeviceKeys: _ignoreMigrate, pendingKeyId: _ignorePendingKey, ...safePayload } = payload;
     return appStoreConnect().connect(safePayload);
   }, "runtime");
   register("appStoreConnect.verify", appStoreCheck, async (payload) => appStoreConnect().verify(payload), "runtime");
-  register("appStoreConnect.disconnect", connectionWrite, async () => appStoreConnect().disconnect(), "runtime");
-  register("appStoreConnect.setWhere", connectionWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
-  register("appStoreConnect.setDefaultTeam", connectionWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
-  register("appStoreConnect.removeTeam", connectionWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
-  register("appStoreConnect.setProjectTeam", connectionWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
+  register("appStoreConnect.disconnect", personWrite, async () => appStoreConnect().disconnect(), "runtime");
+  register("appStoreConnect.setWhere", personWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
+  register("appStoreConnect.setDefaultTeam", personWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
+  register("appStoreConnect.removeTeam", personWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
+  register("appStoreConnect.setProjectTeam", personWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
   // The App Store Connect home: reads only (asc runs with ASC_READ_ONLY=1).
   const appStoreRead = { viewerAllowed: true, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.listApps", appStoreRead, async (payload) => appStoreConnect().listApps(payload), "runtime");
@@ -9189,11 +9271,11 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     jira().listLabels({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.getCreateMeta", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().getCreateMeta({ projectKey: requireString(payload.projectKey, "jira.getCreateMeta requires projectKey.") }));
-  register("jira.addComment", { viewerAllowed: false }, async (payload) => jira().addComment({
+  register("jira.addComment", personWrite, async (payload) => jira().addComment({
     key: requireString(payload.key, "jira.addComment requires key."),
     body: requireString(payload.body, "jira.addComment requires body."),
   }));
-  register("jira.updateIssue", { viewerAllowed: false }, async (payload) => jira().updateIssue({
+  register("jira.updateIssue", personWrite, async (payload) => jira().updateIssue({
     key: requireString(payload.key, "jira.updateIssue requires key."),
     ...(typeof payload.title === "string" ? { title: payload.title } : {}),
     ...(typeof payload.description === "string" ? { description: payload.description } : {}),
@@ -9206,11 +9288,11 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       ? { dueDate: typeof payload.dueDate === "string" ? payload.dueDate : null }
       : {}),
   }));
-  register("jira.transitionIssue", { viewerAllowed: false }, async (payload) => jira().transitionIssue({
+  register("jira.transitionIssue", personWrite, async (payload) => jira().transitionIssue({
     key: requireString(payload.key, "jira.transitionIssue requires key."),
     transitionId: requireString(payload.transitionId, "jira.transitionIssue requires transitionId."),
   }));
-  register("jira.createIssue", { viewerAllowed: false }, async (payload) => jira().createIssue({
+  register("jira.createIssue", personWrite, async (payload) => jira().createIssue({
     projectKey: requireString(payload.projectKey, "jira.createIssue requires projectKey."),
     issueTypeId: requireString(payload.issueTypeId, "jira.createIssue requires issueTypeId."),
     title: requireString(payload.title, "jira.createIssue requires title."),
@@ -9260,10 +9342,8 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   // change made from the web client resolved to its fallback and persisted
   // nothing while the UI reported success.
   //
-  // `ai.storeApiKey` is deliberately NOT registered: a secret never leaves
-  // the browser, so the web adapter rejects the save itself
-  // (`webclient/adapter/misc.ts`). Adding a key stays a desktop-only
-  // operation, and the web control says so.
+  // The legacy single-key replacement stays on desktop. The sign-in sheet's
+  // controller-only add below never replaces an existing credential.
   // Jev answers like the desktop action: null is "use your own logic", never an error.
   register("ai.jevDecide", { viewerAllowed: true }, async (payload) =>
     args.jevService ? args.jevService.decide(payload as unknown as Parameters<JevService["decide"]>[0]) : null);
@@ -9308,6 +9388,28 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       });
     }
   };
+  register("ai.addProviderApiKey", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async payload => {
+    const provider = requireString(payload.provider, "Choose a provider.");
+    const key = requireString(payload.key, "Enter an API key.");
+    const label = requireString(payload.label, "Name this key.");
+    const envVar = asTrimmedString(payload.envVar);
+    const protocol = payload.protocol;
+    if (envVar && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
+      throw new Error("Unsupported provider key.");
+    }
+    const hasDefault = listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
+    if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");
+    storeApiCredential({
+      provider, label, key,
+      ...(!hasDefault ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
+      ...(envVar ? { envVar } : {}),
+      ...(typeof payload.baseUrl === "string" ? { baseUrl: payload.baseUrl } : {}),
+      ...(protocol === "anthropic" || protocol === "openai-compatible" || protocol === "openai-responses" ? { protocol } : {}),
+      ...(Array.isArray(payload.models) ? { models: payload.models.filter((model): model is string => typeof model === "string") } : {}),
+    });
+    invalidateReadinessAfterSignIn();
+    return { saved: true };
+  }, "runtime");
   register("ai.cliLoginStart", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     (await cliLoginRunner()).start(payload as unknown as AgentCliLoginStartArgs), "runtime");
   register("ai.cliLoginStatus", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {

@@ -244,6 +244,24 @@ protocol ProviderAccountsHost: AnyObject {
 }
 
 extension ProviderAccountsHost {
+  func createAuthTerminal(instanceId: String?, cols: Int, rows: Int) async throws -> String {
+    var args: [String: Any] = ["provider": "claude", "cols": cols, "rows": rows]
+    if let instanceId { args["instanceId"] = instanceId }
+    let result = try await runProviderAccountsCommand("pty.createAuthTerminal", args: args)
+    guard let id = (result as? [String: Any])?["ptyId"] as? String else { throw URLError(.badServerResponse) }
+    return id
+  }
+
+  @discardableResult
+  func authTerminal(_ id: String, _ request: [String: Any]) async throws -> [String: Any] {
+    var args = request
+    args["ptyId"] = id
+    let result = try await runProviderAccountsCommand("pty.authTerminal", args: args)
+    guard let frame = result as? [String: Any] else { throw URLError(.badServerResponse) }
+    return frame
+  }
+
+
   /// A host that cannot say tries the command and reports its failure.
   func supportsProviderAccountsAction(_ action: String) -> Bool { true }
 }

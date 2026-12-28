@@ -43,6 +43,7 @@ struct WorkModelOption: Identifiable, Hashable {
   /// Copilot only: "Retiring", its picker group and price band, as desktop's
   /// picker line says them. Nil for every other provider.
   var copilotFacts: String? = nil
+  var credentialId: String? = nil
 
   init(
     id: String,
@@ -170,6 +171,7 @@ func workModelSupportsCursorAvailabilityMode(
   _ model: WorkModelOption,
   mode: WorkCursorAvailabilityMode
 ) -> Bool {
+  if mode == .cli && workIsAdeFreeModel(model.id) { return false }
   guard let availability = model.cursorAvailability else { return true }
   switch mode {
   case .chat:
@@ -183,6 +185,7 @@ func workAgentChatModelSupportsCursorAvailabilityMode(
   _ model: AgentChatModelInfo,
   mode: WorkCursorAvailabilityMode
 ) -> Bool {
+  if mode == .cli && (workIsAdeFreeModel(model.modelId) || workIsAdeFreeModel(model.id)) { return false }
   guard let availability = model.cursorAvailability else { return true }
   switch mode {
   case .chat:
@@ -262,6 +265,7 @@ func workModelAllowedForAvailabilityMode(
   provider: String,
   mode: WorkCursorAvailabilityMode
 ) -> Bool {
+  if mode == .cli && workIsAdeFreeModel(modelId) { return false }
   let groups = workFilterCatalogForCursorAvailability(
     workModelCatalogGroups(currentModelId: modelId, currentProvider: provider),
     mode: mode
@@ -1050,7 +1054,8 @@ func workModelCatalogGroups(cloudCatalog: CloudModelCatalog) -> [WorkModelCatalo
         isDefault: model.id == entry.defaultModelId,
         reasoningEfforts: model.reasoningTiers.map { AgentChatModelReasoningEffort(effort: $0, description: "") },
         defaultReasoningEffort: model.defaultReasoningEffort,
-        serviceTiers: model.fast ? ["fast"] : []
+        serviceTiers: model.fast ? ["fast"] : [],
+        credentialId: model.credentialId
       )
     }
   }
@@ -1341,6 +1346,7 @@ private func workCatalogModelOption(
   option.longContextWindow = model.longContextWindow
   option.copilotAutoTiers = model.copilotAutoTiers ?? []
   option.copilotFacts = workCopilotModelFacts(model)
+  option.credentialId = model.credentialId
   return option
 }
 
@@ -1617,6 +1623,7 @@ struct WorkModelIdMatcher {
 }
 
 func workKnownModelDisplayName(_ raw: String?) -> String? {
+  if let free = workAdeFreeModel(modelId: raw) { return free.displayName }
   switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "" {
   case "muse/muse-spark-1.3", "muse-spark-1.3", "muse-spark":
     return "Muse Spark 1.3"
@@ -1726,6 +1733,7 @@ private func workProviderDisplayName(
     }
     return workPiProviderLabel(providerKey)
   }
+  if providerKey.lowercased() == "openrouter" { return "API gateway" }
   if let curated = curatedGroups
     .first(where: { $0.key == groupKey })?
     .providers
@@ -1751,7 +1759,6 @@ private func workProviderDisplayName(
   case "xai": return "xAI"
   case "deepseek": return "DeepSeek"
   case "lmstudio": return "LM Studio"
-  case "openrouter": return "OpenRouter"
   case "groq": return "Groq"
   case "ollama": return "Ollama"
   case "together": return "Together"
@@ -1869,6 +1876,7 @@ func workPiProviderLabel(_ provider: String) -> String {
   case "anthropic": return "Anthropic"
   case "openai": return "OpenAI"
   case "openai-codex": return "OpenAI Codex"
+  case "openrouter": return "API gateway"
   case "google": return "Google"
   case "google-gemini-cli": return "Google Gemini CLI"
   case "google-antigravity": return "Google Antigravity"
@@ -2169,6 +2177,7 @@ private func workDynamicModelOption(
   option.longContextWindow = model.longContextWindow
   option.copilotAutoTiers = model.copilotAutoTiers ?? []
   option.copilotFacts = workCopilotModelFacts(model)
+  option.credentialId = model.credentialId
   return option
 }
 

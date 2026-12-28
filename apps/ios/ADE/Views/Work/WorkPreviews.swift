@@ -558,6 +558,7 @@ func workPreviewChatSessionView(
   pendingSettingsAfterBackground: [String]? = nil,
   reasoningEffortChange: AgentChatReasoningEffortChange? = nil,
   transcript: [WorkChatEnvelope] = WorkPreviewData.transcript,
+  isLead: Bool = false,
   isSideChat: Bool = false,
   onOpenSideChat: (() -> Void)? = nil,
   provider: String? = nil,
@@ -636,6 +637,7 @@ func workPreviewChatSessionView(
       artifacts: artifacts,
       provider: WorkPreviewData.chatSummary.provider,
       isStreaming: isStreaming,
+      isLead: isLead,
       chatGoal: chatGoal,
       hasOlderHistory: hasOlderHistory
     ),
@@ -783,6 +785,112 @@ enum WorkProviderRowsPreviewData {
   ]
 }
 
+#Preview("Work CLI · active turn") {
+  WorkCliPreviewHost(state: .active)
+}
+
+#Preview("Work CLI · idle with request") {
+  WorkCliPreviewHost(state: .idle)
+}
+
+enum WorkCliPreviewState {
+  case active, idle, approval
+
+  var transcript: String {
+    let progress: String
+    switch self {
+    case .active: progress = "• Checking the simulator build…"
+    case .idle: progress = "• Choose a simulator to preview the app."
+    case .approval: progress = "• Ready to run the iOS test suite."
+    }
+    return [
+      "\u{1B}[1mCodex\u{1B}[0m  ·  release notes",
+      "",
+      "› Review the changes for this release.",
+      "",
+      "• I checked the last three commits.",
+      "  Two changes affect the iOS app.",
+      "",
+      "  \u{1B}[32m✓\u{1B}[0m Open a lane from a shared link",
+      "  \u{1B}[32m✓\u{1B}[0m Resume a session after reconnecting",
+      "",
+      progress, ""
+    ].joined(separator: "\r\n")
+  }
+
+  @MainActor var requests: [WorkPendingInputItem] {
+    if self == .approval {
+      let detail = """
+      {
+        "request": {
+          "requestId": "cli-approval", "itemId": "cli-approval", "kind": "approval",
+          "source": "codex", "blocking": true, "questions": [], "allowsFreeform": false,
+          "description": "Check the release changes on the iOS simulator.",
+          "providerMetadata": {
+            "tool": "shell", "command": "daex apple test --scheme ADE --only ADETests",
+            "agentCard": {
+              "v": 1, "headline": "Run the iOS tests?", "asker": { "toolName": "shell" },
+              "body": {
+                "kind": "approve", "about": { "kind": "command", "label": "daex" },
+                "subject": { "label": "daex apple test", "verbatim": "daex apple test --scheme ADE --only ADETests" },
+                "choices": [], "allowForChat": { "scope": "command", "label": "Allow this command for this chat" }
+              }
+            }
+          }
+        }
+      }
+      """
+      return derivePendingWorkInputs(from: [
+        WorkPreviewData.envelope(sequence: 1, event: .approvalRequest(
+          description: "Check the release changes on the iOS simulator.", detail: detail, itemId: "cli-approval", turnId: "turn-1"
+        ))
+      ])
+    }
+    guard self == .idle else { return [] }
+    let (question, detail) = WorkApplePlanCardFixtures.detailText("sim-model", blocking: false)
+    return derivePendingWorkInputs(from: [
+      WorkPreviewData.envelope(sequence: 1, event: .approvalRequest(
+        description: question, detail: detail, itemId: "cli-apple-plan", turnId: "turn-1"
+      ))
+    ])
+  }
+}
+
+extension EnvironmentValues {
+  @Entry var cliPreview: WorkCliPreviewState?
+}
+
+private struct WorkCliPreviewHost: View {
+  let state: WorkCliPreviewState
+  var duo = false
+  @StateObject private var pane = DuoWorkPaneModel()
+
+  private var lane: LaneSummary {
+    var lane = WorkPreviewData.iosSimLane
+    lane.name = "iOS"
+    return lane
+  }
+
+  var body: some View {
+    let row = WorkPreviewData.sessionFixture(
+      id: "preview-cli-turn", lane: lane, title: "Release notes",
+      toolType: "codex-orchestrated", status: "running", runtimeState: state == .active ? "running" : "idle",
+      startedAt: WorkPreviewData.timestamp
+    )
+    NavigationStack {
+      WorkSessionDestinationView(
+        sessionId: row.id, initialOpeningPrompt: nil, initialSession: row,
+        initialChatSummary: nil, isLive: false, navigationChrome: .pushedDetail,
+        lanes: [lane], duoPane: duo ? pane : nil
+      )
+    }
+    .environment(\.cliPreview, state)
+    .environmentObject(WorkPreviewData.syncService)
+    .environmentObject(WorkPreviewData.dictationController)
+    .preferredColorScheme(.dark)
+  }
+}
+
 #Preview("Work chat") {
   NavigationStack {
     workPreviewChatSessionView()
@@ -829,6 +937,7 @@ func workPreviewThreadModel(
   artifacts: [ComputerUseArtifactSummary],
   provider: String,
   isStreaming: Bool = false,
+  isLead: Bool = false,
   chatGoal: ChatGoal? = nil,
   hasOlderHistory: Bool = false
 ) -> ChatThreadModel {
@@ -839,14 +948,16 @@ func workPreviewThreadModel(
     fallbackEntries: [],
     artifacts: artifacts,
     localEchoMessages: [],
-    usageLimitTurnId: nil
+    usageLimitTurnId: nil,
+    isLead: isLead
   )
-  let toolActivity = workTurnToolActivityIndex(from: snapshot.timeline)
+  let toolActivity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
   let presentation = makeWorkTimelinePresentation(
-    timeline: workPresentedTimelineEntries(snapshot.timeline, provider: provider, toolActivity: toolActivity),
+    timeline: isLead ? snapshot.timeline : workPresentedTimelineEntries(snapshot.timeline, provider: provider, toolActivity: toolActivity),
     visibleCount: workTimelinePageSize,
     assistantPreviewCache: WorkAssistantPreviewCache(),
     streamingAssistantMessageId: nil,
+    lead: isLead ? WorkLeadConversation(snapshot: snapshot, isStreaming: isStreaming) : nil,
     toolActivity: toolActivity
   )
   let pending = snapshot.pendingInputQueue.resolved(hostPendingInputItemId: nil)
@@ -1114,6 +1225,7 @@ private struct WorkReportBackMenuPreviewHost: View {
         ForEach(chats, id: \.0.id) { session, summary in
           WorkSessionListRow(
             session: session,
+            place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
             lane: WorkPreviewData.lane,
             chatSummary: summary,
             isArchived: false,
@@ -1159,6 +1271,7 @@ private struct WorkPreviewSessionListScreen: View {
 
           WorkSessionListRow(
             session: WorkPreviewData.terminalSession,
+            place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
             lane: WorkPreviewData.lane,
             chatSummary: WorkPreviewData.chatSummary,
             isArchived: false,
@@ -1240,6 +1353,7 @@ private struct WorkRootPreviewHarness: View {
               ForEach(group.sessions) { session in
                 WorkSessionListRow(
                   session: session,
+                  place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
                   lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
                   chatSummary: WorkPreviewData.rootChatSummaries[session.id],
                   isArchived: false,
@@ -1428,6 +1542,7 @@ private struct WorkStreamGroupsPreviewHost: View {
   ) -> some View {
     WorkSessionListRow(
       session: session,
+      place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
       lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
       chatSummary: WorkPreviewData.rootChatSummaries[session.id],
       isArchived: false,
@@ -2116,7 +2231,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A Codex chat with auto-review rows: blocked with "Approve anyway" and
   /// "Why" open (`-adePreviewOpenWhy`), approved, and still checking.
   case chatAutoReview = "chat-auto-review"
-  /// Every What's new page, in the sheet that opens on the Hub.
+  /// Every What's new page, as Settings opens them; `-adePreviewPage <id>`
+  /// starts on one.
   case whatsNew = "whats-new"
   /// The New Chat page with fixture lanes and Claude/Codex limits. See
   /// `WorkNewChatPreviewHost` in `WorkNewChatScreen.swift`.
@@ -2169,6 +2285,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The picker on a machine with nothing signed in: it opens on the Free
   /// page listing OpenCode Zen's free models. See `WorkFreeModelsPreviewHost`.
   case modelPickerFree = "model-picker-free"
+  /// Real `WorkModelPickerSheet` seeded with all 10 DAEX Free Models (3 Unlimited,
+  /// 4 metered Free, 3 Included with Plus) and the daily allowance bar.
+  case modelPickerDaexFree = "model-picker-daex-free"
   /// The Free page on a machine without OpenCode: "Get free models".
   case modelPickerFreeSetup = "model-picker-free-setup"
   /// The Free page while OpenCode downloads: "Getting free models…".
@@ -2304,12 +2423,11 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A Muse chat before anything is sent: the machine says Muse has no login,
   /// so the card shows before a send.
   case chatSignInBeforeSend = "chat-signin-before-send"
-  /// A Claude chat on an ADE Cloud computer whose turn stopped because Claude
-  /// ended the account's pass: the pass card, not a sign-in on the computer.
-  /// See `WorkCloudClaudePassPreviewMachine`.
-  case chatSignInCloudPass = "chat-signin-cloud-pass"
-  /// The same chat before anything is sent: the pass card holds the send.
-  case chatSignInCloudPassBeforeSend = "chat-signin-cloud-pass-before-send"
+  /// A Claude chat after sign-in expires on its cloud computer.
+  case chatSignInCloudTerminal = "chat-signin-cloud-terminal"
+  case chatClaudeCloudChild = "chat-claude-cloud-child"
+  /// The same chat before anything is sent.
+  case chatSignInCloudTerminalBeforeSend = "chat-signin-cloud-terminal-before-send"
   /// Settings › Account signed in, with three account machines. See
   /// `SettingsAccountPreviewHost`.
   case settingsAccount = "settings-account"
@@ -2382,7 +2500,13 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cardAnswerErrorOpen = "card-answer-error-open"
   case cardAnswerErrorClosed = "card-answer-error-closed"
   case settingsIntegrationsMcp = "settings-integrations-mcp"
+  case settingsIntegrationsOffline = "settings-integrations-offline"
+  case settingsJiraConnect = "settings-jira-connect"
+  case settingsJiraConnected = "settings-jira-connected"
+  case settingsJiraBroken = "settings-jira-broken"
+  case settingsLinearUnchecked = "settings-linear-unchecked"
   case settingsMcpDetail = "settings-mcp-detail"
+  case settingsMcpProject = "settings-mcp-project"
   case settingsMcpAdd = "settings-mcp-add"
   /// Settings › Integrations › App Store Connect: a connected key, and no key.
   case settingsAppStore = "settings-appstore"
@@ -2431,13 +2555,41 @@ enum ADEPreviewScreen: String, CaseIterable {
   case turnErrorReconnecting = "turn-error-reconnecting"
   /// The offer to make a chat a Lead. Make Lead stays busy, to see the ring.
   case leadPromotion = "lead-promotion"
+  /// A Lead's thread at rest: the line above the composer says what it waits for.
+  case leadAtRest = "lead-at-rest"
+  /// A chat of the Lead needs the person: the line says what it asks.
+  case leadNeedsYou = "lead-needs-you"
+  /// Delete Lead: closed, one lane open, while it checks, after a failure, one
+  /// chat of the main checkout unticked, chats that are not the Lead's, and 12 lanes.
+  case leadDelete = "lead-delete"
+  case leadDeleteOpen = "lead-delete-open"
+  case leadDeleteChecking = "lead-delete-checking"
+  case leadDeleteFailed = "lead-delete-failed"
+  case leadDeleteMain = "lead-delete-main"
+  case leadDeleteStrangers = "lead-delete-strangers"
+  case leadDeleteNew = "lead-delete-new"
+  case leadDeleteMany = "lead-delete-many"
+  case leadDeleteOff = "lead-delete-off"
+  case leadDeleteAsleep = "lead-delete-asleep"
+  case leadDeleteChatsOnly = "lead-delete-chats-only"
+  /// The fallback chain of an ordinary chat.
+  case chatFallbackChain = "chat-fallback-chain"
   /// The cards for a free model that can't answer: no ads, no GitHub, the day used up.
   case turnErrorFreeModels = "turn-error-free-models"
   /// The "why" sheet of a sponsored card in a DAEX Free Models chat.
   case sponsoredWhyFreeModels = "sponsored-why-free-models"
+  /// A running DAEX Free Models chat with an immediate Send ad docked above the composer.
+  case sponsoredCli = "sponsored-cli"
+  case sponsoredCliRouted = "sponsored-cli-routed"
+  case sponsoredDockRunning = "sponsored-dock-running"
   /// Import session on a lane, and an ended shell that ran two agent sessions.
   case importSession = "import-session"
   case endedShellSessions = "ended-shell-sessions"
+  /// Live terminal chrome with an offline stream fixture.
+  case cliActive = "cli-active"
+  case cliIdle = "cli-idle"
+  case cliApproval = "cli-approval"
+  case cliDuo = "cli-duo"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2820,7 +2972,7 @@ struct ADEPreviewScreenHost: View {
       .environmentObject(WorkPreviewData.syncService)
       .environmentObject(WorkPreviewData.dictationController)
     case .whatsNew:
-      Color.clear.sheet(isPresented: .constant(true)) { WhatsNewSheet(pages: WhatsNewPage.all) }
+      WhatsNewSheet(pages: WhatsNewPage.all, startPage: UserDefaults.standard.string(forKey: "adePreviewPage"))
     case .chatAutoReview:
       NavigationStack {
         workPreviewChatSessionView(
@@ -2879,6 +3031,8 @@ struct ADEPreviewScreenHost: View {
       WorkCopilotAutoPickerPreviewHost()
     case .modelPickerFree:
       WorkFreeModelsPickerPreviewHost(opencode: .ready)
+    case .modelPickerDaexFree:
+      WorkDaexFreeModelsPickerPreviewHost()
     case .modelPickerFreeSetup:
       WorkFreeModelsPickerPreviewHost(opencode: .missing)
     case .modelPickerFreeDownloading:
@@ -2897,6 +3051,12 @@ struct ADEPreviewScreenHost: View {
       WorkDraftSchedulePreviewHost()
     case .importSession:
       WorkImportSessionPreviewHost(endedShell: false)
+    case .cliActive, .cliDuo:
+      WorkCliPreviewHost(state: .active, duo: screen == .cliDuo)
+    case .cliIdle:
+      WorkCliPreviewHost(state: .idle)
+    case .cliApproval:
+      WorkCliPreviewHost(state: .approval)
     case .endedShellSessions:
       WorkImportSessionPreviewHost(endedShell: true)
     case .handoffSheet:
@@ -2936,10 +3096,12 @@ struct ADEPreviewScreenHost: View {
       WorkProviderSignInPreviewHost(recovered: true)
     case .chatSignInBeforeSend:
       WorkProviderSignInPreviewHost(beforeSend: true)
-    case .chatSignInCloudPass:
-      WorkCloudClaudePassPreviewHost(beforeSend: false)
-    case .chatSignInCloudPassBeforeSend:
-      WorkCloudClaudePassPreviewHost(beforeSend: true)
+    case .chatSignInCloudTerminal:
+      WorkCloudClaudeLoginPreviewHost(beforeSend: false)
+    case .chatClaudeCloudChild:
+      WorkCloudClaudeLoginPreviewHost(beforeSend: false, mirrored: true)
+    case .chatSignInCloudTerminalBeforeSend:
+      WorkCloudClaudeLoginPreviewHost(beforeSend: true)
     case .settingsAccount:
       SettingsAccountPreviewHost()
     case .hubAccount:
@@ -3069,6 +3231,24 @@ struct ADEPreviewScreenHost: View {
       .environmentObject(WorkPreviewData.dictationController)
     case .settingsIntegrationsMcp:
       SettingsMcpPreviewHost(kind: .integrations)
+    case .settingsIntegrationsOffline:
+      SettingsMcpPreviewHost(kind: .integrationsOffline)
+    case .settingsJiraConnect:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(connected: false)))
+    case .settingsJiraConnected:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(
+        connected: true, siteUrl: "https://acme.atlassian.net", email: "sam@example.com",
+        account: .init(displayName: "Sam Rivera"), credentialStorage: .init(storage: "account")
+      )))
+    case .settingsJiraBroken:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(
+        connected: false, siteUrl: "https://acme.atlassian.net", email: "sam@example.com",
+        error: .init(message: "Jira rejected the saved email or API token."), credentialStorage: .init(storage: "account")
+      )))
+    case .settingsLinearUnchecked:
+      SettingsMcpPreviewHost(kind: .linear(LinearConnectionStatus(connected: false, checkFailed: true)))
+    case .settingsMcpProject:
+      SettingsMcpPreviewHost(kind: .projectDetail)
     case .settingsMcpDetail:
       SettingsMcpPreviewHost(kind: .detail)
     case .settingsMcpAdd:
@@ -3115,8 +3295,22 @@ struct ADEPreviewScreenHost: View {
     case .devicePickClosed: WorkDevicePickPreview(closed: true)
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     case .leadPromotion: WorkLeadPromotionPreview()
+    case .leadAtRest: NavigationStack { workLeadPreview(WorkListPreviewData.restingLeadId, status: "idle") }
+    case .leadNeedsYou: NavigationStack { workLeadPreview("wl-lead-release", status: "active") }
+    case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteNew, .leadDeleteMany, .leadDeleteOff, .leadDeleteAsleep, .leadDeleteChatsOnly:
+      ADEColor.pageBackground.ignoresSafeArea()
+        .sheet(isPresented: .constant(true)) { WorkLeadDeleteSheet(model: WorkListPreviewData.leadDeleteModel(screen)) }
+    case .chatFallbackChain:
+      CtoFallbackChainEditor(
+        view: WorkListPreviewData.chatFallbackChain, accent: ADEColor.accent, isFixture: true, owner: .chat("preview"), onSave: { _ in nil }
+      )
     case .turnErrorFreeModels: WorkFreeModelErrorPreviewHarness()
-    case .sponsoredWhyFreeModels: WorkSponsoredWhySheet(context: .freeModels)
+    case .sponsoredWhyFreeModels:
+      WorkSponsoredWhyPreviewHost()
+    case .sponsoredCli, .sponsoredCliRouted:
+      WorkSponsoredCliPreviewHost(routed: screen == .sponsoredCliRouted)
+    case .sponsoredDockRunning:
+      WorkSponsoredDockRunningPreviewHost()
     }
   }
 }
@@ -3454,7 +3648,7 @@ private struct WorkComposerModelChipsPreviewHost: View {
     Group {
       if seeded {
         NavigationStack {
-          workPreviewChatSessionView(transcript: WorkPreviewData.transcript)
+          workPreviewChatSessionView(transcript: WorkComposerModelChipsPreviewData.transcript)
         }
         .environmentObject(WorkPreviewData.syncService)
         .environmentObject(WorkPreviewData.dictationController)
@@ -3524,6 +3718,41 @@ private enum WorkComposerModelChipsPreviewData {
     )
   }
 
+  /// `-adePreviewTeam YES`: one task handed to two models with `@`, both
+  /// reported back. The What's New picture for agents that work together.
+  static var isTeam: Bool { UserDefaults.standard.bool(forKey: "adePreviewTeam") }
+
+  static var transcript: [WorkChatEnvelope] {
+    guard isTeam else { return WorkPreviewData.transcript }
+    func at(_ sequence: Int, _ event: WorkChatEvent) -> WorkChatEnvelope {
+      WorkPreviewData.envelope(sequence: sequence, event: event)
+    }
+    func started(_ id: String, _ label: String, _ model: String, _ task: String) -> WorkChatEvent {
+      .subagentStarted(
+        taskId: id, agentId: id, agentType: "general-purpose", parentToolUseId: "tool-\(id)",
+        description: task, background: false, label: label, model: model, reasoningEffort: nil, turnId: "turn-1"
+      )
+    }
+    func reported(_ id: String, _ label: String, _ model: String, _ summary: String) -> WorkChatEvent {
+      .subagentResult(
+        taskId: id, agentId: id, agentType: "general-purpose", parentToolUseId: "tool-\(id)",
+        status: "completed", summary: summary, label: label, model: model, reasoningEffort: nil, turnId: "turn-1"
+      )
+    }
+    return [
+      at(1, .userMessage(
+        text: "Build the checkout page. Give the API to @model:claude-opus-5-5?effort=medium and the design to @model:gpt-5.5-codex?effort=high ",
+        attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: "delivered", processed: true
+      )),
+      at(2, .assistantText(text: "On it. Each one has its own part, and I'll put them together.", turnId: "turn-1", itemId: "msg-1")),
+      at(3, started("team-1", "Checkout API", "claude-opus-5-5", "Build the checkout API")),
+      at(4, started("team-2", "Checkout design", "gpt-5.5-codex", "Design the checkout page")),
+      at(5, reported("team-1", "Checkout API", "claude-opus-5-5", "Orders and payments work, and all 18 tests pass.")),
+      at(6, reported("team-2", "Checkout design", "gpt-5.5-codex", "The page is built for phones and computers.")),
+      at(7, .assistantText(text: "Both reported back. The API and the page are joined up, and a test order went through from start to finish.", turnId: "turn-1", itemId: "msg-2")),
+    ]
+  }
+
   static func seed() {
     let claudeTiers = ["low", "medium", "high", "xhigh", "max", "ultracode"]
     let catalog = AgentChatModelCatalog(
@@ -3548,7 +3777,7 @@ private enum WorkComposerModelChipsPreviewData {
     WorkModelMentionDirectory.shared.record(catalog: catalog)
     let key = WorkComposerDraftStore.chatKey(sessionId: WorkPreviewData.terminalSession.id)
     WorkComposerDraftStore.save(
-      "Let's do just 1 for now, including group c. U can use @model:claude-opus-5-5?effort=medium&perm=default ",
+      isTeam ? "" : "Let's do just 1 for now, including group c. U can use @model:claude-opus-5-5?effort=medium&perm=default ",
       for: key
     )
   }
@@ -3741,7 +3970,10 @@ private struct WorkImportSessionPreviewHost: View {
       if !seeded {
         Color.clear
       } else if endedShell {
-        TerminalSessionScreen(session: Self.shell, laneName: Self.lane.name)
+        WorkSessionDestinationView(
+          sessionId: Self.shell.id, initialOpeningPrompt: nil, initialSession: Self.shell,
+          initialChatSummary: nil, isLive: false, navigationChrome: .pushedDetail, lanes: [Self.lane]
+        )
       } else {
         WorkImportSessionScreen(
           lane: Self.lane,
@@ -4117,12 +4349,13 @@ enum WorkListPreviewData {
     "chat.cancelCrossMachineHandoff", "chat.retryCrossMachineHandoff", "automations.list", "automations.saveDraft", "automations.deleteRule",
     "session.settleSessions", "session.unsettleSessions", "session.setSettleOverride",
     "session.snoozeSession", "session.wakeSession", "work.deleteSession", "lanes.rename", "lanes.updateAppearance",
-    "work.setLead", "work.generateLeadAvatar",
+    "work.setLead", "work.generateLeadAvatar", "lanes.renameBranch", "chat.getFallbackChain", "chat.setFallbackChain",
   ]
 
   static let projectId = "ade-work-list-preview"
   static let parentChatId = "wl-parent-chat"
   static let needsYouChatId = "wl-needs-you"
+  static let restingLeadId = "wl-lead-bugs"
 
   private static func iso(_ minutesAgo: Int) -> String { WorkPreviewData.iso(minutesAgo: minutesAgo) }
 
@@ -4177,27 +4410,253 @@ enum WorkListPreviewData {
     /// The shared goal record on the chat's summary (`chatGoal`).
     var goal: ChatGoal? = nil
     var lead: SessionLeadConfig? = nil
+    var statusNote: String? = nil
+    /// A peer that nobody took over: it stays with the Lead that started it.
+    var isCrewPeer = false
+    /// The settle and snooze an older host still sends.
+    var isQuietOnHost = false
   }
 
   /// `work-list-leads`: a working Lead with a running, a waiting and a finished
-  /// managed chat, a quiet Lead, and a plain chat below the shelf.
+  /// managed chat and a peer, two Leads at rest (an older host settled one and
+  /// snoozed it), and a plain chat below the shelf.
   static func leadsFixture() -> WorkRootPreviewFixture {
     let rows: [Row] = [
       Row(id: "wl-lead-release", lane: primary, title: "Ship the 2.0 release", state: "running", minutesAgo: 1,
-          preview: "Two threads are running; one waits for you.", lead: createDefaultLeadConfig(seed: "rocket release", color: "#4C8DFF")),
+          preview: "Two chats are running; one waits for you.", lead: createDefaultLeadConfig(seed: "rocket release", color: "#4C8DFF")),
       Row(id: "wl-lead-1", lane: hub, title: "Retry failed payments", state: "running", minutesAgo: 1,
           preview: "Writing the retry queue.", parentId: "wl-lead-release"),
       Row(id: "wl-lead-2", lane: sim, title: "Receipt screen on iPhone", state: "needs-you", minutesAgo: 3,
           preview: "Which empty state do you want?", parentId: "wl-lead-release"),
       Row(id: "wl-lead-3", lane: perf, title: "Speed up search", state: "done", minutesAgo: 30,
           preview: "Search answers in 80 ms.", parentId: "wl-lead-release"),
-      Row(id: "wl-lead-bugs", lane: primary, title: "Clear the bug backlog", state: "done", minutesAgo: 20,
-          preview: "All four fixes are merged.", lead: createDefaultLeadConfig(seed: "bug backlog", color: "#F0566B")),
+      Row(id: restingLeadId, lane: primary, title: "Clear the bug backlog", state: "done", minutesAgo: 20,
+          preview: "All four fixes are merged.", lead: createDefaultLeadConfig(seed: "bug backlog", color: "#F0566B"), statusNote: "All four fixes are merged"),
+      Row(id: "wl-lead-5", lane: perf, title: "Fix the login loop", state: "done", minutesAgo: 25,
+          preview: "The fix is merged.", parentId: restingLeadId),
+      Row(id: "wl-lead-docs", lane: docs, title: "Keep the guides current", state: "done", minutesAgo: 90,
+          preview: "The guides match the last release.", lead: createDefaultLeadConfig(seed: "guides", color: "#3ecf8e"),
+          statusNote: "The guides match the last release", isQuietOnHost: true),
+      Row(id: "wl-lead-4", lane: docs, title: "Check the store listing", state: "running", minutesAgo: 2,
+          preview: "Comparing the screenshots.", parentId: "wl-lead-1", isCrewPeer: true),
       Row(id: "wl-lead-plain", lane: docs, title: "Rewrite the lanes guide", state: "running", minutesAgo: 3,
           preview: "Updating the screenshots for the new lane header."),
     ]
     return fixture(rows: rows, lanes: [primary, hub, perf, sim, docs])
   }
+
+  static let chatFallbackChain = AgentChatFallbackChainView(
+    sessionId: "preview",
+    provider: "claude",
+    modelId: "anthropic/claude-opus-5",
+    fallbackChain: AgentChatFallbackChain(
+      steps: [
+        AgentChatFallbackStep(modelId: "openai/gpt-5.5", provider: "codex", reasoningEffort: "high"),
+        AgentChatFallbackStep(modelId: "cursor/composer-2", provider: "cursor"),
+      ],
+      end: "wait",
+      returnWhenReset: true,
+      triggers: [.usageLimit, .overloaded]
+    ),
+    supportedTriggers: AgentChatFallbackTrigger.allCases,
+    detectableTriggers: [.usageLimit, .overloaded, .modelUnavailable, .access]
+  )
+
+  /// Delete Lead over mock lanes, with the words of the desktop's demo.
+  @MainActor
+  static func leadDeleteModel(_ screen: ADEPreviewScreen) -> WorkLeadDeleteModel {
+    let leadId = "wl-del-lead"
+    let place = SyncPlace(machineKey: nil, projectId: projectId, rootPath: nil)
+    var rows: [WorkLeadDeleteRow] = []
+    var listed: [String: [TerminalSessionSummary]] = [:]
+    var work: [String: WorkLeadWorkCheck] = [:]
+
+    /// `chats`: "name", or "name|running", "|settled", "|archived", "|other" (not the Lead's).
+    func add(
+      _ name: String, kind: WorkLeadDeleteRow.Kind = .lane, own: Bool = false, branch: String? = nil,
+      color: String? = nil, emoji: String? = nil, computer: String = "Mac Studio", off: Bool = false,
+      dirty: Bool = false, changedFiles: [String] = [], branchMismatch: Bool = false, checkedOutBranch: String? = nil,
+      relatedBranches: [LaneDeleteBranchInfo]? = nil,
+      commits: Int = 0, ignored: [String] = [], unpushed: Bool = false, resting: Bool = false, asleep: Bool = false, _ chats: [String]
+    ) {
+      let laneBranch = branch ?? name
+      let lane = Self.lane(id: "wl-del-\(name)", name: name, type: kind == .chats ? "primary" : "worktree", branch: laneBranch, color: nil)
+      var sessions = chats.enumerated().map { index, text -> TerminalSessionSummary in
+        let parts = text.split(separator: "|").map(String.init)
+        let state = parts.count > 1 ? parts[1] : ""
+        var chat = fixture(rows: [Row(
+          id: "\(lane.id)-\(index)", lane: lane, title: parts[0], provider: ["claude", "codex", "cursor"][(name.count + index) % 3], state: state == "running" ? "running" : "done",
+          minutesAgo: 60 - index, preview: "", parentId: state == "other" ? nil : leadId
+        )], lanes: [lane]).sessions[0]
+        if state == "settled" { chat.settledAt = iso(5) }
+        if state == "archived" { chat.archivedAt = iso(5) }
+        return chat
+      }
+      if own { sessions.insert(leadDeleteLead, at: 0) }
+      rows.append(WorkLeadDeleteRow(
+        id: name, kind: kind, own: own, name: name, branch: laneBranch, computer: computer,
+        place: place, laneId: lane.id, listedLaneId: lane.id, target: nil,
+        cloud: kind == .cloud
+          ? CloudLaneDeleteTarget(instanceId: "wl-del-cloud", accountMachineKey: nil, laneId: lane.id, laneName: name, unpushed: unpushed)
+          : nil,
+        resting: resting || asleep, asleep: asleep, off: off, color: color, icon: nil, emoji: emoji,
+        machine: kind == .cloud ? .init(facts: "Linux, standard computer, Medium") : nil,
+        crew: sessions.filter { $0.orchestrationParentSessionId == leadId }
+      ))
+      listed[name] = sessions
+      let repoUrl = "https://github.com/acme/checkout"
+      work[name] = kind == .cloud
+        ? .cloud(unpushed: unpushed, restedAt: nil)
+        : .lane(LaneDeleteRisk(
+          branchRef: "refs/heads/\(laneBranch)",
+          dirty: dirty,
+          changedFileCount: changedFiles.isEmpty ? nil : changedFiles.count,
+          changedFiles: changedFiles.isEmpty ? nil : changedFiles,
+          checkedOutBranchRef: checkedOutBranch,
+          branchMismatch: branchMismatch ? true : nil,
+          unpushedCommitCount: commits,
+          remoteBranchExists: true,
+          ignoredFiles: ignored.isEmpty ? nil : .init(names: ignored),
+          relatedBranches: relatedBranches,
+          repoGithubUrl: repoUrl,
+          remoteHostKind: .github
+        ))
+    }
+
+    add(
+      "checkout-page",
+      own: true,
+      branch: "ade/relaunch-checkout",
+      color: "#8b5cf6",
+      dirty: true,
+      changedFiles: ["src/checkout/SummaryCard.tsx", "src/checkout/totals.ts"],
+      commits: 3,
+      ignored: [".env", "dev.db"],
+      ["Review spacing tokens", "Audit cart summary|settled"]
+    )
+    add(
+      "ios-receipt",
+      branch: "feat/ios-receipt",
+      color: "#3b82f6",
+      commits: 2,
+      ["Cache the receipt|running", "Read the old code|settled", "Debug quick test|other"]
+    )
+    let taxBranches: [LaneDeleteBranchInfo] = [
+      LaneDeleteBranchInfo(
+        name: "feat/hotfix-vat",
+        isLaneBranch: false,
+        isCheckedOut: true,
+        existsLocal: true,
+        existsRemote: true,
+        otherLaneNames: [],
+        githubUrl: "https://github.com/acme/checkout/tree/feat/hotfix-vat"
+      ),
+      LaneDeleteBranchInfo(
+        name: "feat/tax-rules",
+        isLaneBranch: true,
+        isCheckedOut: false,
+        existsLocal: true,
+        existsRemote: true,
+        otherLaneNames: [],
+        githubUrl: "https://github.com/acme/checkout/tree/feat/tax-rules"
+      ),
+      LaneDeleteBranchInfo(
+        name: "feat/shared-tax",
+        isLaneBranch: false,
+        isCheckedOut: false,
+        existsLocal: true,
+        existsRemote: true,
+        otherLaneNames: ["iphone-leads"],
+        githubUrl: "https://github.com/acme/checkout/tree/feat/shared-tax"
+      ),
+    ]
+    add(
+      "tax-rules",
+      branch: "feat/tax-rules",
+      color: "#22c55e",
+      dirty: true,
+      changedFiles: ["src/tax/euVat.ts", "src/tax/euVat.test.ts"],
+      branchMismatch: true,
+      checkedOutBranch: "feat/hotfix-vat",
+      relatedBranches: taxBranches,
+      ["Build the tax rules"]
+    )
+    if screen == .leadDeleteStrangers || screen == .leadDeleteMany {
+      add("address-form", color: "#f59e0b", dirty: true, commits: 1, [
+        "Build the address form|running", "Write the tests", "Try a new cart icon|other", "Compare two map services|other",
+        "Read the old code|settled", "Check the texts|settled", "First sketch|archived",
+      ])
+      add("checkout-fix", color: "#ec4899", ["New checkout page|running", "Why does the button jump?|other"])
+    } else {
+      let asleep = [.leadDeleteOff, .leadDeleteAsleep, .leadDeleteChatsOnly].contains(screen)
+      add("checkout-fix", kind: .cloud, color: "#ec4899", asleep: asleep, [asleep ? "New checkout page" : "New checkout page|running"])
+    }
+    if screen == .leadDeleteMany {
+      for (index, name) in ["product-search", "gift-cards", "refund-page", "load-time", "order-emails", "guest-login", "price-labels"].enumerated() {
+        let title = name.replacingOccurrences(of: "-", with: " ")
+        add(name, commits: index % 3, [
+          "Build the \(title)\(index % 2 == 0 ? "|running" : "")", "Review the \(title)", "Update the docs|settled",
+        ] + (index < 2 ? ["Check the texts|archived"] : []))
+      }
+    }
+    if screen == .leadDeleteAsleep {
+      add("android-push", kind: .cloud, color: "#06b6d4", unpushed: true, asleep: true, ["Send the order updates", "Read the old code|settled"])
+      add("gift-cards", kind: .cloud, color: "#f59e0b", resting: true, ["Build the gift cards"])
+      add("load-time", kind: .cloud, color: "#22c55e", asleep: true, ["Measure the first page"])
+    }
+    if screen == .leadDeleteOff {
+      add("gift-cards", color: "#06b6d4", computer: "MacBook Pro", off: true, ["Build the gift cards", "Review the gift cards|settled"])
+      add("order-emails", color: "#f59e0b", computer: "MacBook Pro", off: true, ["Write the order emails"])
+    }
+    add("Main checkout", kind: .chats, [
+      "Speed up the product search", "Tax label follows the store currency", "List the pages that link to the checkout|archived",
+    ])
+
+    let plan = WorkLeadDeletePlan(lead: leadDeleteLead, place: place, threads: [], threadPlaces: [:], threadCount: 0)
+    let firstChatOnMain = "wl-del-Main checkout-1"
+    switch screen {
+    case .leadDeleteOpen:
+      return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed, opened: ["tax-rules"])
+    case .leadDeleteChecking:
+      work["ios-receipt"] = .checking
+      work["tax-rules"] = .checking
+      return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed, reads: true)
+    case .leadDeleteFailed:
+      return WorkLeadDeleteModel(
+        previewPlan: plan, rows: rows, work: work, listed: listed,
+        states: ["ios-receipt": .done, "checkout-fix": .done, "tax-rules": .failed],
+        failures: [WorkLeadDeleteFailure(id: "tax-rules", name: "tax-rules", reason: "A terminal in this lane did not stop.")]
+      )
+    case .leadDeleteOff:
+      return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed, partial: ["checkout-fix"])
+    case .leadDeleteAsleep:
+      return WorkLeadDeleteModel(
+        previewPlan: plan, rows: rows, work: work, listed: listed,
+        partial: ["checkout-fix", "android-push", "gift-cards", "load-time"], ticks: ["load-time": false]
+      )
+    case .leadDeleteChatsOnly:
+      return WorkLeadDeleteModel(
+        previewPlan: plan, rows: rows, work: work, listed: listed, partial: ["checkout-fix", "Main checkout"],
+        ticks: Dictionary(uniqueKeysWithValues: rows.filter { $0.kind != .chats }.map { ($0.id, false) })
+      )
+    case .leadDeleteNew:
+      return WorkLeadDeleteModel(
+        previewPlan: plan, rows: rows, work: work, listed: listed, newChats: ["wl-del-tax-rules-0"],
+        stopped: "1 new chat. Check it, then try again."
+      )
+    case .leadDeleteMain:
+      return WorkLeadDeleteModel(
+        previewPlan: plan, rows: rows, work: work, listed: listed, chatTicks: [firstChatOnMain: false], ticks: ["tax-rules": false]
+      )
+    default:
+      return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed)
+    }
+  }
+
+  private static let leadDeleteLead: TerminalSessionSummary = fixture(rows: [
+    Row(id: "wl-del-lead", lane: hub, title: "Relaunch the checkout", state: "done", minutesAgo: 90, preview: "",
+        lead: createDefaultLeadConfig(seed: "relaunch checkout", color: "#8b5cf6")),
+  ], lanes: [hub]).sessions[0]
 
   /// `work-list-states`: one lane per new row state from the provider work:
   /// a chat the person stopped ("Stopped"), a chat and a CLI that have run no
@@ -4352,7 +4811,10 @@ enum WorkListPreviewData {
       )
       session.lastActivityAt = at
       session.lead = row.lead
-      if snoozed {
+      session.statusNote = row.statusNote
+      if needsYou { session.attentionMessage = preview }
+      if row.isQuietOnHost { session.settledAt = at }
+      if snoozed || row.isQuietOnHost {
         session.snoozedAt = at
         session.snoozedUntil = iso(-180)
       }
@@ -4366,7 +4828,8 @@ enum WorkListPreviewData {
       default: break
       }
       if let parentId = row.parentId {
-        session.spawnKind = .subagent
+        session.spawnKind = row.isCrewPeer ? .peer : .subagent
+        session.reportingTakenOver = row.isCrewPeer ? false : nil
         session.orchestrationParentSessionId = parentId
       }
       sessions.append(session)
@@ -4392,7 +4855,8 @@ enum WorkListPreviewData {
         summary.lastOutputPreview = nil
       }
       if let parentId = row.parentId {
-        summary.spawnKind = .subagent
+        summary.spawnKind = row.isCrewPeer ? .peer : .subagent
+        summary.reportingTakenOver = row.isCrewPeer ? false : nil
         summary.orchestrationParentSessionId = parentId
       }
       summaries[row.id] = summary
@@ -4798,12 +5262,21 @@ private struct WorkProviderSignInPreviewHost: View {
   }
 }
 
-/// `chat-signin-cloud-pass`: a Claude chat on an ADE Cloud computer after
-/// Claude ended the account's pass. The card points at the pass, and its
-/// button opens Settings › Providers › ADE Cloud › Claude.
-private struct WorkCloudClaudePassPreviewHost: View {
+private struct WorkCloudClaudeLoginPreviewHost: View {
   let beforeSend: Bool
-  @StateObject private var machine = WorkCloudClaudePassPreviewMachine()
+  var mirrored = false
+
+  private static let childTranscript: [WorkChatEnvelope] = [
+    WorkPreviewData.envelope(sequence: 1, event: .userMessage(text: "Review the new settings screen on DAEX Cloud.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+    WorkPreviewData.envelope(sequence: 2, event: .assistantText(text: "I started a Claude review on a cloud computer.", turnId: "turn-1", itemId: "a1")),
+    WorkPreviewData.envelope(sequence: 3, event: .approvalRequest(
+      description: "Sign in to Claude",
+      detail: #"{"request":{"kind":"question","providerMetadata":{"claude_cloud_sign_in":{"instanceId":"i_sign_in","launchId":"l_sign_in"}}}}"#,
+      itemId: "claude-child", turnId: "turn-1"
+    )),
+  ]
+
+  @StateObject private var machine = WorkCloudClaudeLoginPreviewMachine()
 
   private static let transcript: [WorkChatEnvelope] = {
     let sessionId = WorkPreviewData.chatSummary.sessionId
@@ -4835,46 +5308,43 @@ private struct WorkCloudClaudePassPreviewHost: View {
   }
 
   private var cloudChat: WorkChatSessionView {
-    var view = workPreviewChatSessionView(
-      transcript: beforeSend ? [] : Self.transcript,
-      provider: "claude",
+    workPreviewChatSessionView(
+      transcript: mirrored ? Self.childTranscript : beforeSend ? [] : Self.transcript,
+      provider: mirrored ? "codex" : "claude",
       providerSignInHost: machine,
-      providerSignInMachineName: "ADE Cloud"
+      providerSignInMachineName: Brand.cloudName,
+      isStreaming: mirrored,
+      artifacts: []
     )
-    view.providerSignInIsAdeCloud = true
-    view.adeCloudSignInReadHosts = [machine]
-    return view
   }
 }
 
-/// The account as an ADE Cloud computer reads it: sign-ins shared with ADE
-/// Cloud, and one Claude pass that Claude ended two days ago.
 @MainActor
-private final class WorkCloudClaudePassPreviewMachine: ObservableObject, ProviderAccountsHost {
+private final class WorkCloudClaudeLoginPreviewMachine: ObservableObject, ProviderAccountsHost {
   var supportsProviderAccounts: Bool { true }
   var canChangeProviderAccounts: Bool { true }
   var providerAccountsConnected: Bool { true }
 
   func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
-    guard action == "providerLogins.status" else { return [String: Any]() }
-    let endedAt = Date().addingTimeInterval(-2 * 86_400).timeIntervalSince1970 * 1000
-    return [
-      "thisComputer": ["capture": "on", "reason": NSNull(), "message": NSNull(), "label": "ADE Cloud", "cloudComputer": true],
-      "cloud": ["enabled": true, "inUse": [String: String]()],
-      "signIns": [Any](),
-      "providers": [Any](),
-      "claudePasses": [[
-        "key": "claude-pass/0123456789ab",
-        "unreadable": false,
-        "label": "Claude pass",
-        "email": "sam@example.com",
-        "on": true,
-        "newChats": true,
-        "endsInDays": 0,
-        "state": "ended",
-        "endedAt": endedAt,
-      ]],
-    ]
+    switch action {
+    case "pty.createAuthTerminal":
+      return ["ptyId": "preview-claude"]
+    case "pty.authTerminal":
+      guard args["offset"] as? Int == 0 else { return ["offset": 1] }
+      // Feed the actual SwiftTerm view and URL parser, without opening a real login.
+      let output = [
+        "\u{1b}[38;5;173m✳ Claude Code\u{1b}[0m", "",
+        "Browser didn't open? Use the URL below", "to sign in:", "",
+        "\u{1b}[36mhttps://claude.ai/oauth/authorize?",
+        "code=true&client_id=demo&redirect_uri=",
+        "https%3A%2F%2Fconsole.anthropic.com%2F",
+        "oauth%2Fcode%2Fcallback&state=demo\u{1b}[0m", "",
+        "Paste code here if prompted > ",
+      ].joined(separator: "\r\n")
+      return ["offset": 1, "output": output] as [String: Any]
+    default:
+      throw URLError(.notConnectedToInternet)
+    }
   }
 }
 
@@ -5588,7 +6058,7 @@ enum WorkNewChatPreviewFixtures {
       ],
       accounts: [
         MobileUsageAccount(id: "claude-personal", provider: "claude", email: "arul@example.com", plan: "Claude Max", machines: machine, url: "https://claude.ai/settings/usage"),
-        MobileUsageAccount(id: "claude-work", provider: "claude", email: "arul@versic.dev", plan: "Claude Team", machines: machine, url: "https://claude.ai/settings/usage"),
+        MobileUsageAccount(id: "claude-work", provider: "claude", email: "ada@work.example", plan: "Claude Team", machines: machine, url: "https://claude.ai/settings/usage"),
         MobileUsageAccount(id: "codex-personal", provider: "codex", email: "arul@example.com", plan: "ChatGPT Pro", machines: machine, url: "https://chatgpt.com/codex/settings/usage"),
         MobileUsageAccount(id: "antigravity-local", provider: "antigravity", email: "arul@example.com", plan: "Antigravity Starter Quota", machines: machine, url: "https://one.google.com/ai/credits"),
       ],
@@ -5715,7 +6185,7 @@ struct WorkApplePlanCardPreview: View {
       WorkPreviewData.envelope(sequence: 3, event: .approvalRequest(description: question, detail: detail, itemId: "apple-plan-1", turnId: "turn-1")),
     ]
     let error = expired ? "These options have expired. That choice isn't available any more." : nil
-    var chatView = workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: error)
+    var chatView = workPreviewChatSessionView(transcript: transcript, provider: "claude", artifacts: [], errorMessage: error)
     if error != nil { chatView.errorNoticeTitle = workCardAnswerErrorTitle }
     chatView.onSteerPlainText = { _ in true }
     return NavigationStack { chatView }
@@ -5884,6 +6354,21 @@ private struct WorkAgentCardPreviewGallery: View {
     about: WorkApprovalAbout(kind: .delete)
   )
 
+  /// An Antigravity subagent waits 60 s (`WorkAgentCardTimeLimit`).
+  private func timed(elapsed: TimeInterval) -> WorkAgentCardModel {
+    WorkAgentCardModel(
+      kind: .approve,
+      headline: "Antigravity wants to run a command",
+      detail: nil,
+      serverName: nil,
+      subjectVerbatim: "npm run test -- --coverage",
+      allowForChatLabel: "Allow this command for this chat",
+      subjectLabel: "npm run test -- --coverage",
+      timeLimit: WorkAgentCardTimeLimit(askedAt: Date().addingTimeInterval(-elapsed), waits: 60, runsCommand: true),
+      about: WorkApprovalAbout(kind: .command, label: "npm")
+    )
+  }
+
   /// Copilot explains a long command itself (`commandSummary`).
   private let copilotSummary = WorkAgentCardModel(
     kind: .approve,
@@ -5947,6 +6432,16 @@ private struct WorkAgentCardPreviewGallery: View {
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
+        WorkAgentCardStrip(itemId: "time-waits", card: timed(elapsed: 5), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
+        WorkAgentCardStrip(itemId: "time-ending", card: timed(elapsed: 46), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
+        WorkAgentCardStrip(
+          itemId: "timed-out",
+          card: timed(elapsed: 60),
+          subagentName: "Test Runner",
+          busy: false,
+          fallbackProvider: "antigravity",
+          timedOut: WorkAgentCardStrip.TimedOutActions(retry: {}, dismiss: {})
+        ) { _ in }
         ForEach(Array(shorts.enumerated()), id: \.offset) { index, entry in
           WorkAgentCardStrip(itemId: "short-\(index)", card: entry.card, busy: false, fallbackProvider: entry.provider) { _ in }
         }
@@ -6278,34 +6773,322 @@ private struct CloudIphoneIdlePreviewHost: View {
   }
 }
 
-/// A free model that can't answer, as the transcript draws it: held for this
-/// connection, held without GitHub, its day over, and every one of them used up.
+/// Helper that seeds `AccountCloudStore.shared` with the full 10-model DAEX Free Models
+/// catalog (7 Free-plan including 3 Unlimited + 3 Plus upgrades) for DEBUG preview harnesses.
+@MainActor
+private func seedDaexFreeModelsPreviewAccount(leftPercent: Int = 78) -> CloudFreeModelsState {
+  let resetMs = workAdeFreeNextReset(after: Date()).timeIntervalSince1970 * 1000
+  let noBarIds = [
+    "opencode/ade-free/glm-5.3-flash",
+    "opencode/ade-free/deepseek-v4.1-flash-1214",
+    "opencode/ade-free/deepseek-v4.1-flash",
+  ]
+  let freeIds = noBarIds + [
+    "opencode/ade-free/muse-ember-1.1",
+    "opencode/ade-free/minimax-m3.1-flash",
+    "opencode/ade-free/gpt-6-luna",
+    "opencode/ade-free/claude-haiku-5-5",
+  ]
+  let upgradeIds = [
+    "opencode/ade-free/particle-1",
+    "opencode/ade-free/gpt-6.1-terra",
+    "opencode/ade-free/gpt-6.2-sol",
+  ]
+  let freeState = CloudFreeModelsState(
+    modelIds: freeIds,
+    available: true,
+    consent: "granted",
+    format: .abovePrompt,
+    test: false,
+    usage: CloudFreeModelsUsage(leftPercent: leftPercent, resetsAt: resetMs),
+    noBarModelIds: noBarIds,
+    upgradeModelIds: upgradeIds
+  )
+  let baseJSON = #"{"plan":"free","planId":"free","hours":{"includedMilli":60000,"leftMilli":45000,"state":"none"}}"#
+  if var account = try? JSONDecoder().decode(CloudPhoneAccount.self, from: Data(baseJSON.utf8)) {
+    account.freeModels = freeState
+    AccountCloudStore.shared.seedPreview(access: nil, account: account)
+  }
+  return freeState
+}
+
+/// `-adePreviewScreen model-picker-daex-free` (+ `-adePreviewFreeBarZero`):
+/// real `WorkModelPickerSheet` seeded with all 10 DAEX Free Models (3 Unlimited,
+/// 4 metered Free, 3 Included with Plus) and the daily allowance bar.
+private struct WorkDaexFreeModelsPickerPreviewHost: View {
+  @StateObject private var machine = WorkFreeModelsPreviewMachine(opencode: .ready)
+  // The same seeded daily usage is visible before and after switching to Chat.
+  @State private var cli = ProcessInfo.processInfo.arguments.contains("-adePreviewFreeCLI")
+
+  init() {
+    let zero = ProcessInfo.processInfo.arguments.contains("-adePreviewFreeBarZero")
+    _ = seedDaexFreeModelsPreviewAccount(leftPercent: zero ? 0 : 78)
+    if let catalog = WorkFreeModelsPreviewData.catalog(includeFree: true) {
+      SyncMenuSafePublisher.shared.service.seedPreviewChatModelCatalog(catalog)
+    }
+  }
+
+  var body: some View {
+    NavigationStack {
+      WorkModelPickerSheet(
+        currentModelId: cli ? WorkFreeModelsPreviewData.defaultFreeModelId : "opencode/ade-free/deepseek-v4.1-flash-1214",
+        currentProvider: "opencode",
+        cursorAvailabilityMode: cli ? .cli : .chat,
+        onSwitchToChat: { cli = false },
+        isBusy: false,
+        freeModelsMachine: .host(machine),
+        onSelect: { _, _, _, _ in }
+      )
+      .environmentObject(WorkPreviewData.syncService)
+    }
+  }
+}
+
+/// `-adePreviewScreen sponsored-why-free-models`: presents the fitted
+/// `WorkSponsoredWhySheet` over a realistic chat screen so its real sheet
+/// height, detents, and surface hierarchy are visible on simulator.
+private struct WorkSponsoredWhyPreviewHost: View {
+  @State private var open = true
+
+  var body: some View {
+    WorkSponsoredDockRunningPreviewHost()
+      .sheet(isPresented: $open) {
+        WorkSponsoredWhySheet(
+          context: .init(kind: .freeModels, chatId: "session-preview-1234", chatTitle: "Review the latest changes", isCurrentChat: false)
+        ) { _ in }
+      }
+  }
+}
+
+/// `-adePreviewScreen sponsored-dock-running`: a running DAEX Free Models chat
+/// with an immediate Send ad docked cleanly above the composer.
+/// Tap the header to toggle the real terminal overlay. Its accessibility value reports grid and focus.
+private struct WorkSponsoredCliPreviewHost: View {
+  @StateObject private var controller = TerminalSessionController()
+  @State private var visible = true
+  private let ad = CloudSponsoredAd(id: "cli-preview", brand: "Vercel", title: "Ship faster with Fluid Compute",
+    text: "Scale TypeScript backends and streaming routes.", cta: "Learn more",
+    clickUrl: "https://trygravity.ai/c/preview", impUrl: nil, test: true)
+
+  init(routed: Bool) {
+    CloudPreviews.seedPaidAccount()
+    var account = AccountCloudStore.shared.account
+    account?.sponsored = CloudSponsoredState(ads: true, consent: CloudSponsoredState.granted, test: true, format: .abovePrompt)
+    account?.sponsoredCards = routed ? CloudSponsoredCardRules(routed: .init(gapMinutes: 15, parentChats: ["preview-cli"])) : nil
+    AccountCloudStore.shared.seedPreview(access: nil, account: account)
+    if !routed {
+      let key = CloudSponsoredStore.turnKey(chatId: "preview-cli", turnId: "cli-running")
+      CloudSponsoredStore.shared.noteAsked(turnKey: key, format: .abovePrompt)
+      CloudSponsoredStore.shared.seedPreview(turnKey: key, ad: ad)
+    }
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      TimelineView(.periodic(from: .now, by: 1)) { _ in
+        HStack {
+          Label("Codex", systemImage: "terminal").font(.headline)
+          Spacer()
+          Label("Cloud", systemImage: "cloud").font(.subheadline)
+        }
+        .padding()
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(controller.previewGrid)
+        .onTapGesture { visible.toggle() }
+      }
+      SwiftTermSessionView(controller: controller)
+        .padding(.horizontal, 6)
+        .overlay(alignment: .top) {
+          if visible {
+            TerminalCliSponsoredOverlay(instanceId: nil, sessionId: "preview-cli", controller: controller)
+              .environment(\.previewCliAd, ad)
+          }
+        }
+    }
+    .background(Color.black.ignoresSafeArea())
+    .preferredColorScheme(.dark)
+    .onAppear {
+      controller.handleStreamEventForTesting(.cliTurn(TerminalCliTurn(
+        turnId: "cli-running", submittedAt: Date().timeIntervalSince1970 * 1000,
+        active: true, endedAt: nil, stopped: nil, submit: false
+      )))
+      let lines = [
+        "",
+        "  >_ OpenAI Codex",
+        "  Model       GPT-5.4",
+        "  Directory   ~/checkout",
+        "",
+        "",
+        "",
+        "› Check payment retries before release",
+        "",
+        "• Exploring checkout",
+        "  └ Read payments.ts, retry.ts",
+        "    Search for idempotencyKey",
+        "",
+        "• A retry after a timeout can send a",
+        "  second charge. I’ll reuse the original",
+        "  key until the payment is confirmed.",
+        "",
+        "• Edited src/checkout/retry.ts (+2 -1)",
+        "  \u{1b}[31m- const key = randomUUID()\u{1b}[0m",
+        "  \u{1b}[32m+ const key = payment.id\u{1b}[0m",
+        "",
+        "• Ran npm test -- checkout",
+        "  └ \u{1b}[32m✓\u{1b}[0m retries use the same key",
+        "    \u{1b}[32m✓\u{1b}[0m refunds keep a separate key",
+        "    \u{1b}[32m✓\u{1b}[0m expired sessions stop retrying",
+        "",
+        "• Checking the timeout path",
+        "  └ Read src/checkout/confirm.ts",
+        "    Read tests/checkout.spec.ts",
+        "",
+        "• The gateway sometimes confirms a payment",
+        "  after the browser has timed out. I’ll",
+        "  cover that case before the release.",
+        "",
+        "• Running checkout integration tests…"
+      ].joined(separator: "\r\n")
+      controller.handleStreamEventForTesting(.hydrate(text: lines, replacing: true, startOffset: 0, endOffset: nil, paintFromScreen: false))
+    }
+  }
+}
+
+private struct WorkSponsoredDockRunningPreviewHost: View {
+  @StateObject private var slot = WorkSponsoredSlotModel()
+  private let sessionId = "preview-dock-chat"
+  private let turnId = "turn-running-1"
+  private let freeState: CloudFreeModelsState
+
+  init() {
+    let state = seedDaexFreeModelsPreviewAccount(leftPercent: 78)
+    self.freeState = state
+    let turnKey = CloudSponsoredStore.turnKey(chatId: "preview-dock-chat", turnId: "turn-running-1")
+    let ad = CloudSponsoredAd(
+      id: "ad-preview-1",
+      brand: "Vercel",
+      title: "Ship faster with Fluid Compute",
+      text: "Zero-config scaling for TypeScript backends and streaming AI routes.",
+      cta: "Learn more",
+      clickUrl: "https://trygravity.ai/c/preview",
+      impUrl: nil,
+      test: false
+    )
+    CloudSponsoredStore.shared.seedPreview(turnKey: turnKey, ad: ad)
+  }
+
+  var body: some View {
+    NavigationStack {
+      VStack(spacing: 0) {
+        ScrollView {
+          VStack(alignment: .leading, spacing: 14) {
+            Text("Refactor the billing webhook handler to retry transient 502s cleanly.")
+              .font(.system(size: 15))
+              .foregroundStyle(ADEColor.textPrimary)
+              .padding(.horizontal, 14)
+              .padding(.vertical, 10)
+              .background(ADEColor.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+              .frame(maxWidth: .infinity, alignment: .trailing)
+
+            VStack(alignment: .leading, spacing: 8) {
+              HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Working · DeepSeek V4.1 Flash 1214")
+                  .font(.caption.weight(.medium))
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+              Text("Checking `apps/account-directory/src/cloud/billing.ts` and the webhook idempotency tests before applying the retry backoff...")
+                .font(.system(size: 15))
+                .foregroundStyle(ADEColor.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          .padding(16)
+        }
+        .background(ADEColor.pageBackground)
+
+        VStack(spacing: 0) {
+          WorkSponsoredDockSlot(
+            instanceId: nil,
+            sessionId: sessionId,
+            turnActive: true,
+            waitingOnPerson: false,
+            turn: nil,
+            slot: slot,
+            freeModels: freeState,
+            holdsPhone: false,
+            chatTitle: "Refactor billing webhook retries",
+            events: [],
+            sentTurn: CloudSponsoredSentTurn(
+              turnId: turnId,
+              startedAt: Date().addingTimeInterval(-34),
+              messages: [CloudSponsoredMessage(role: "user", content: "Refactor the billing webhook handler to retry transient 502s cleanly.")]
+            )
+          )
+          HStack(spacing: 10) {
+            Text("Steer the active turn…")
+              .font(.system(size: 15))
+              .foregroundStyle(ADEColor.textMuted)
+            Spacer()
+            Image(systemName: "stop.circle.fill")
+              .font(.system(size: 24))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 11)
+          .workChatGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+        .background(ADEColor.pageBackground)
+      }
+      .navigationTitle("Refactor billing webhook")
+      .navigationBarTitleDisplayMode(.inline)
+      .onAppear {
+        slot.seedPreviewOnScreen()
+      }
+    }
+  }
+}
+
+/// A free model that can't answer, as the transcript draws it: daily limit with
+/// Unlimited DeepSeek/GLM quick-switches + provider chips, Plus upgrade, and GitHub hold.
 struct WorkFreeModelErrorPreviewHarness: View {
-  /// The card the chat draws for this refusal of a GPT-6.2 Sol turn.
-  private func card(_ code: String, _ message: String) -> WorkEventCardModel? {
+  init() {
+    _ = seedDaexFreeModelsPreviewAccount(leftPercent: 0)
+  }
+
+  /// The card the chat draws for this refusal of a free model turn.
+  private func card(_ code: String, _ message: String, modelId: String = "opencode/ade-free/gpt-6-luna") -> WorkEventCardModel? {
     var card = eventCard(for: WorkChatEnvelope(
       sessionId: "preview", timestamp: "2026-12-18T18:02:00Z", sequence: nil,
       event: .error(message: message, detail: code, category: "rate_limit", turnId: "turn-3", title: "", nextAction: "")
     ))
-    card?.turnModelLabel = prettyWorkChatModelName("opencode/ade-free/gpt-6.2-sol")
+    card?.turnModelLabel = prettyWorkChatModelName(modelId)
     card?.turnDurationLabel = "1.2s"
     return card
   }
 
   private var cards: [WorkEventCardModel] {
     [
-      card(WorkAdeFreeHeldRefusal.noAds.rawValue, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
-      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."),
-      card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "\(Brand.name) has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider."),
-      card("free_models_limit", "You've used today's \(Brand.name) Free Models."),
+      card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "You've used today's allowance for this model. It resets at midnight UTC. Keep coding right now with DeepSeek or GLM, or switch to your own provider."),
+      card(WorkAdeFreeHeldRefusal.planRequired.rawValue, "This free model is included with \(Brand.name) Plus and above, along with 2× daily allowance.", modelId: "opencode/ade-free/gpt-6.2-sol"),
+      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used the smaller daily limit for this model. It resets at midnight UTC. Connect a GitHub account at least 30 days old in Settings to raise it, or switch to another free model or a provider you already have an account for."),
     ].compactMap { $0 }
   }
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
-        ForEach(cards, id: \.title) { card in
-          WorkTurnErrorBlockView(card: card, onRetry: {}, onSwitchModel: {}, onConnectGitHub: {})
+      VStack(alignment: .leading, spacing: 16) {
+        ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
+          WorkTurnErrorBlockView(
+            card: card,
+            onRetry: {},
+            onSwitchModel: {},
+            onPickProvider: { _ in },
+            onSelectFreeModel: { _ in },
+            onConnectGitHub: {}
+          )
         }
       }
       .padding(16)
@@ -6318,6 +7101,53 @@ struct WorkFreeModelErrorPreviewHarness: View {
 /// `Reconnecting…` / `Connected` pill transitions (plus matching cloud status
 /// dot) and the merged compact `WorkTurnErrorBlockView` states (collapsed raw
 /// CLI error, expanded `Details`, and GitHub auth action).
+@MainActor
+private func workLeadPreview(_ leadId: String, status: String) -> some View {
+  let fixture = WorkListPreviewData.leadsFixture()
+  let now = Date()
+  // Run the same raw wake, diagnostics and reply through the Lead thread as
+  // a synced chat. The active preview ends mid-check, the resting one quietly.
+  var events = [
+    #"{"type":"user_message","text":"Keep an eye on the release. Let me know when it ships.","turnId":"a"}"#,
+    #"{"type":"text","text":"I’ll watch the build and check for new issues after publication.","turnId":"a"}"#,
+    #"{"type":"done","status":"completed","turnId":"a"}"#,
+    #"{"type":"user_message","text":"PR merged","metadata":{"prWatchWake":{"card":{"variant":"pr_watch_wake","cardId":"watch"}}},"turnId":"b"}"#,
+    #"{"type":"text","text":"The release notes merged after CI passed. I started the stable release at 6:58 p.m., 27 minutes early.","turnId":"b","metadata":{"leadUserUpdate":true}}"#,
+    #"{"type":"turn_diagnostics","moderationChecks":1,"turnId":"b"}"#,
+    #"{"type":"done","status":"completed","turnId":"b"}"#,
+    #"{"type":"user_message","text":"Check for new issues","metadata":{"scheduledWake":{"kind":"cron","scheduleId":"watch"}},"turnId":"c"}"#,
+    #"{"type":"status","turnStatus":"started","turnId":"c"}"#,
+    #"{"type":"text","text":"Checking five projects.","turnId":"c"}"#,
+    #"{"type":"turn_diagnostics","moderationChecks":1,"turnId":"c"}"#,
+  ]
+  if status == "idle" {
+    events.append(#"{"type":"text","text":"The release is live. No new issues came in.","turnId":"c","metadata":{"leadUserUpdate":true}}"#)
+    events.append(#"{"type":"done","status":"completed","quiet":true,"turnId":"c"}"#)
+  }
+  let jsonl = events.enumerated().map { index, event in
+    let time = ISO8601DateFormatter().string(from: now.addingTimeInterval(Double(index - events.count)))
+    return #"{"sessionId":"\#(workPreviewChatSessionId)","timestamp":"\#(time)","sequence":\#(index + 1),"event":\#(event)}"#
+  }.joined(separator: "\n")
+  var view = workPreviewChatSessionView(
+    transcript: parseWorkChatTranscript(jsonl), isLead: true, isStreaming: status == "active", artifacts: []
+  )
+  view.leadConfig = fixture.sessions.first { $0.id == leadId }?.lead
+  view.resolvedSessionStatus = status
+  view.subagentSnapshots = workChatInfoSubagentsWithChildChats(
+    [],
+    roster: workChatChildRoster(
+      parentId: leadId,
+      sessions: fixture.sessions,
+      chatSummaries: fixture.chatSummaries,
+      focusedMachineKey: nil,
+      now: now
+    ),
+    summary: { fixture.chatSummaries[$0] },
+    now: now
+  )
+  return view
+}
+
 private struct WorkLeadPromotionPreview: View {
   private let titles = ["Fix checkout and write tests", "Speed up product search", "Plan the 1.4 release"]
   /// New on each launch, so a saved "Not now" never hides a card here.

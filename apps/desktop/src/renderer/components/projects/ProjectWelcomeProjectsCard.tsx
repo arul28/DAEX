@@ -19,6 +19,8 @@ import { FitList } from "../home/HomeFitList";
 import { Dialog } from "../ui/dialog";
 import { LaneShareHomeRows } from "../laneShare/guest/LaneShareHomeRows";
 import { WelcomeCardHead } from "./ProjectWelcomeSidePanels";
+import { requestAddProject } from "../../state/addProjectRequest";
+import { BRAND } from "../../../shared/brand";
 import { RecentProjectRow, type WebRowChrome } from "./ProjectWelcomeWebRows";
 import { welcomeDisplayPath } from "./projectPathText";
 import type { HomeProjectRow } from "./homeProjectRows";
@@ -401,11 +403,20 @@ export function ProjectsCard({
           )}
         </div>
       ) : sharedRows.length > 0 && !preview ? null : (
-        <div className="ade-welcome-empty">
-          <strong>No projects yet</strong>
-          {ctx.webMode
-            ? "Describe what you want to build, or open a repository from GitHub."
-            : "Describe what you want to build, or drop a folder anywhere on this page."}
+        <div className="ade-home-empty ade-home-empty-start">
+          <FolderSimple size={22} aria-hidden />
+          <strong>Your projects will show up here</strong>
+          <span>Send a prompt and {BRAND.NAME} sets one up for you, or bring code you already have.</span>
+          {preview ? null : (
+            <button
+              type="button"
+              className="kit-btn"
+              data-size="sm"
+              onClick={() => requestAddProject(ctx.webMode ? "project-clone" : "project-add")}
+            >
+              {ctx.webMode ? "Open from GitHub" : "Add a project"}
+            </button>
+          )}
         </div>
       )}
       {preview ? null : <LaneShareHomeRows rows={sharedRows} />}

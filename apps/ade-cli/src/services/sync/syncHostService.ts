@@ -1,3 +1,4 @@
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
 import type { ChatThreadComment } from "../../../../desktop/src/shared/threadComments";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
@@ -386,6 +387,7 @@ import { enqueueTailscaleServe } from "./tailscaleServeCommand";
 import { registerMachineTailnetRoute } from "./machineConnectionRoutes";
 import {
   commandErrorResult,
+  controllerCommandContext,
   createSyncRemoteCommandService,
   evaluateRemoteCommandPolicy,
   isInteractiveControllerPeer,
@@ -1392,9 +1394,12 @@ export function copyCommandDescriptors() {
   }));
 }
 
+/** Internal only. Client catalogs and broadcasts always include icons. */
+export type SyncProjectCatalogListOptions = { includeIcons?: boolean };
+
 export type SyncProjectCatalogProvider = {
   copyCommand?: (action: string, args: Record<string, unknown>) => Promise<unknown>;
-  listProjects: () => Promise<SyncProjectCatalogPayload>;
+  listProjects: (options?: SyncProjectCatalogListOptions) => Promise<SyncProjectCatalogPayload>;
   prepareProjectConnection: (args: SyncProjectSwitchRequestPayload) => Promise<SyncProjectSwitchResultPayload>;
   completeProjectConnection?: (
     args: SyncProjectSwitchRequestPayload,
@@ -3126,6 +3131,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   // Terminal streams of this project, and of this machine's other open
   // projects when a peer names one (`rosterTerminal`).
   const terminalStreams = createSyncTerminalStreams<PeerState>({
+    inputOrigin: (peer) => controllerCommandContext(peer, "terminal_input").cliOrigin,
     logger: args.logger,
     peers: () => peers,
     isPeerReceiving: (peer) => peer.authenticated && peer.ws.readyState === WebSocket.OPEN,
@@ -5013,16 +5019,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     }
     // Re-prime any roster subscription carried across the host switch: a fresh
     // snapshot (new seq epoch) re-seeds the peer's baseline on this host.
-    if (args.rosterProvider && adopted.some((peer) => peer.rosterSubscribed)) {
-      rosterFanout.ensureSafetyPoll();
-      const projects = await rosterFanout.buildProjects();
-      if (projects != null) {
-        for (const peer of adopted) {
-          if (!peer.rosterSubscribed || peer.ws.readyState !== WebSocket.OPEN) continue;
-          rosterFanout.sendSnapshot(peer, projects);
-        }
-      }
-    }
+    await rosterFanout.reprimePeers(adopted);
     runPollPump();
     // Adopted peers arrive already authenticated and subscribed; the cadence
     // this host inherited may be the idle one, or no timer at all.
@@ -5257,7 +5254,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   const refreshLanDiscoveryProjects = (port: number, projectCatalog?: SyncProjectCatalogPayload): void => {
     if ((!args.projectCatalogProvider && !projectCatalog) || bonjourProjectRefreshInFlight) return;
     bonjourProjectRefreshInFlight = true;
-    void Promise.resolve(projectCatalog ?? buildProjectCatalogPayload())
+    // Bonjour publishes IDs, names and count. Never scan icon directories for TXT records.
+    void Promise.resolve(projectCatalog ?? buildProjectCatalogPayload({ includeIcons: false }))
       .then((catalog) => {
         const projectIds = uniqueStrings(catalog.projects
           .map((project) => project.id)
@@ -6344,11 +6342,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     });
   }
 
-  async function buildProjectCatalogPayload(): Promise<SyncProjectCatalogPayload> {
+  async function buildProjectCatalogPayload(options?: SyncProjectCatalogListOptions): Promise<SyncProjectCatalogPayload> {
     if (!args.projectCatalogProvider) {
       return { projects: [] };
     }
     try {
+      if (options) return await args.projectCatalogProvider.listProjects(options);
       return await args.projectCatalogProvider.listProjects();
     } catch (error) {
       args.logger.warn("sync_host.project_catalog_failed", {
@@ -7300,7 +7299,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         droppedOversizedRecordBytes,
         reachedEof,
         readFailed,
-      } = await readChatTranscriptEventsSince(transcriptPath, startOffset, scanOffset);
+      } = await readChatTranscriptEventsSince(transcriptPath, startOffset, scanOffset, (event) =>
+        peer.chatEventIdsSent.get(sessionId)?.has(chatEventDeliveryKey(event)) === true);
       // Guard against concurrent unsubscribe, re-subscribe, or hydration reset
       // while the transcript read was in flight.
       if (
@@ -8215,6 +8215,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         result,
       });
     } catch (error) {
+      reportBrainFailure("file_request", error);
       respond({
         ok: false,
         action: payload.action,
@@ -8247,6 +8248,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       if (isSyncFileWriteRequest(payload)) args.onRemoteFileWrite?.();
       respond({ ok: true, action: payload.action, result: result as SyncFileResponsePayload["result"] });
     } catch (error) {
+      reportBrainFailure("file_request", error);
       respond({
         ok: false,
         action: payload.action,
@@ -8592,7 +8594,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
                 // Credits an update to the paired device, never the client's claim.
                 ...(payload.action.startsWith("machine.") ? { requester: peer.pairingRecord } : {}),
                 // The pairing decides, as the policy gate above did; never the wire.
-                ...(isInteractiveControllerPeer(peer) ? { controller: true } : {}),
+                ...controllerCommandContext(peer, payload.action),
                 // The machine desktop checks the pairing again and names the device.
                 ...(machineDesktopAction && peer.authenticated
                   ? {
@@ -10154,8 +10156,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         try {
           let appliedCount = 0;
           if (filtered.length > 0) {
-            const applyResult = args.db.sync.applyChanges(filtered);
-            appliedCount = applyResult.appliedCount;
+            try {
+              appliedCount = args.db.sync.applyChanges(filtered).appliedCount;
+            } catch (error) {
+              reportBrainFailure("host_apply", error);
+              throw error;
+            }
             peer.lastAppliedAt = nowIso();
             lastBroadcastAt = nowIso();
             args.onStateChanged?.();
@@ -10914,7 +10920,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       }
       case "roster_chats_request": {
         if (!rosterFanout.enabled) break;
-        send(peer.ws, "roster_chats", await rosterFanout.chatPage(envelope.payload), envelope.requestId);
+        const page = await rosterFanout.chatPage(envelope.payload);
+        // A shared socket can outlive this host. A late empty page would end paging on the phone.
+        if (!isPeerLifecycleCurrent(peer, lifecycleGeneration) || !peer.authenticated) break;
+        send(peer.ws, "roster_chats", page, envelope.requestId);
         break;
       }
       case "macDesktop.streamAck": {

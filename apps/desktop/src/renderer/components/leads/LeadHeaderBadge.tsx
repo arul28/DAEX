@@ -1,6 +1,10 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { SessionLeadConfig } from "../../../shared/lead";
+import type {
+  LeadActivityBucket,
+  LeadScheduledWorkInput,
+} from "../../../shared/leadOperationalState";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
 import {
@@ -9,32 +13,42 @@ import {
   useRootAppStore,
 } from "../../state/appStore";
 import { useTurnStallClock } from "../../lib/useTurnStallClock";
-import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
-import { LeadAvatar, deriveLeadAvatarState, useFreshlyDone } from "./LeadAvatar";
+import { LeadAvatar, deriveLeadAvatarState } from "./LeadAvatar";
 import { LeadCustomizePopover } from "./LeadCustomizePopover";
+import { useLaunchingLeadChildren } from "./leadLaunches";
 import {
-  managedChildrenInSessions,
-  managedChildrenOnOtherMachines,
+  childIndexOfMachines,
+  childIndexOfSessions,
+  crewOf,
   summarizeLeadCrew,
   useActiveTabBinding,
   useEffectiveSessionLead,
   type LeadCrewSummary,
 } from "./leadApi";
 
-const NO_CLOCK_SESSIONS: readonly TerminalSessionSummary[] = [];
+const NO_SESSIONS: readonly TerminalSessionSummary[] = [];
+
+/**
+ * Brief transition grace after the last active helper finishes so child
+ * completion → host report → Lead wake does not flicker through idle.
+ * Cancelled immediately when the Lead starts, fails, asks, or is stopped.
+ */
+const CHILD_TO_LEAD_HANDOFF_GRACE_MS = 1_200;
 
 export type LeadHeaderStatus = LeadCrewSummary & {
   lead: SessionLeadConfig | null;
   sessionSummary: TerminalSessionSummary | null;
-  /** The titles of the child chats at work. */
-  activeManagedTitles: readonly string[];
-  /** The status line of the one child chat at work; null when several work. */
-  onlyThreadNote: string | null;
+  /** True during the brief window between a helper completing and the Lead waking. */
+  handingOff: boolean;
   /** Child chats outside this chat's own lane. */
   managedCount: number;
   /** Known machine binding for `waitingThread` when it lives on the Lead's or active tab's machine. */
   waitingThreadBinding: OpenProjectBinding | null;
+  /** First unresolved failed child thread, if any. */
+  failedThread: TerminalSessionSummary | null;
+  /** Known machine binding for `failedThread` when it lives on the Lead's or active tab's machine. */
+  failedThreadBinding: OpenProjectBinding | null;
 };
 
 /**
@@ -46,11 +60,33 @@ export function useChatLeadStatus(args: {
   binding: OpenProjectBinding | null | undefined;
   rootPath: string | null | undefined;
   isLeadTurnRunning: boolean;
+  compacting?: boolean;
   leadNeedsInput: boolean;
   /** Provider-native subagents at work in this session; they can outlive the turn that started them. */
-  nativeSubagentCount: number;
+  nativeSubagents?: readonly { id: string; name: string; activity?: LeadActivityBucket | null }[];
+  nativeSubagentCount?: number;
+  /** The child chats whose card this thread shows. */
+  shownCardIds?: ReadonlySet<string>;
+  /** Live durable schedules for this open Lead (reflects creates/cancels/pauses immediately). */
+  scheduledWork?: readonly LeadScheduledWorkInput[];
+  scheduledWorkPaused?: boolean;
+  /** Meaningful label of a running monitored background task on the Lead, when known. */
+  runningMonitorLabel?: string | null;
 }): LeadHeaderStatus {
-  const { sessionId, binding, rootPath, isLeadTurnRunning, leadNeedsInput, nativeSubagentCount } = args;
+  const {
+    sessionId,
+    binding,
+    rootPath,
+    isLeadTurnRunning,
+    compacting,
+    leadNeedsInput,
+    nativeSubagents,
+    nativeSubagentCount,
+    shownCardIds,
+    scheduledWork,
+    scheduledWorkPaused,
+    runningMonitorLabel,
+  } = args;
   const pinnedSessions = useSessionsForPin(binding ?? null);
   const boundSessions = useAppStore((state) => {
     if (binding) return null;
@@ -68,91 +104,139 @@ export function useChatLeadStatus(args: {
   const isLeadOnBoundMachine = !binding
     || (tabBindingInfo.binding != null && binding.key === tabBindingInfo.binding.key)
     || (tabBindingInfo.stateKey != null && projectStateKeyForBinding(binding) === tabBindingInfo.stateKey);
-  // Only subscribe to this session's managed children on the active tab's machine
-  // so unrelated local updates never re-render remote/Cloud chat panes.
-  const boundForeign = useAppStore(useShallow((state) => {
-    if (isLeadOnBoundMachine || !sessionId) return managedChildrenInSessions(null, null);
+  const isLead = lead != null;
+  // Of the active tab's machine, only the chats an agent started: unrelated
+  // local updates never re-render remote/Cloud chat panes.
+  const boundChildren = useAppStore(useShallow((state) => {
+    if (isLeadOnBoundMachine || !sessionId) return NO_SESSIONS;
     const key = projectStateKeyForBinding(state.projectBinding, state.project?.rootPath ?? rootPath ?? null);
-    return managedChildrenInSessions(key ? state.sessionsCacheByProject[key] : null, sessionId);
+    const byParent = childIndexOfSessions(key ? state.sessionsCacheByProject[key] : null);
+    return isLead ? [...byParent.values()].flat() : byParent.get(sessionId) ?? NO_SESSIONS;
   }));
+  // Its lanes still in setup are in no list yet. Last, so a listed chat wins over its stand-in.
+  const launching = useLaunchingLeadChildren(sessionId, isLead);
   // Before promotion too: a crew on other machines counts toward offering it.
-  const foreignChildren = useRootAppStore(useShallow((state) =>
-    managedChildrenOnOtherMachines(state.crossMachineLanesByMachineId, sessionId)));
+  const crew = useRootAppStore(useShallow((state) => crewOf(sessionId, [
+    childIndexOfSessions(localSessions),
+    childIndexOfSessions(boundChildren),
+    childIndexOfMachines(state.crossMachineLanesByMachineId),
+    childIndexOfSessions(launching),
+  ], isLead)));
 
   // A wake that comes due or a run that goes stale changes the status with no new data.
-  const clockSessions = useMemo(() => (lead && sessionSummary
-    ? [sessionSummary, ...managedChildrenInSessions(localSessions, sessionId), ...boundForeign, ...foreignChildren]
-    : NO_CLOCK_SESSIONS), [boundForeign, foreignChildren, lead, localSessions, sessionId, sessionSummary]);
+  const clockSessions = useMemo(
+    () => (lead && sessionSummary ? [sessionSummary, ...crew] : NO_SESSIONS),
+    [crew, lead, sessionSummary],
+  );
   const nowMs = useTurnStallClock(clockSessions);
+  const localIds = useMemo(() => new Set(localSessions?.map((session) => session.id)), [localSessions]);
+
+  const summary = useMemo(() => summarizeLeadCrew(sessionSummary, crew, nowMs, {
+    isTurnRunning: isLeadTurnRunning,
+    compacting,
+    needsInput: leadNeedsInput,
+    nativeSubagents,
+    nativeSubagentCount,
+    shownCardIds,
+    scheduledWork,
+    scheduledWorkPaused,
+    runningMonitorLabel,
+  }), [
+    compacting,
+    crew,
+    isLeadTurnRunning,
+    leadNeedsInput,
+    nativeSubagentCount,
+    nativeSubagents,
+    nowMs,
+    runningMonitorLabel,
+    scheduledWork,
+    scheduledWorkPaused,
+    sessionSummary,
+    shownCardIds,
+  ]);
+
+  // Brief handoff grace when the last active helper completes so child-complete
+  // → Lead-wake does not flash idle in between. Never holds after an explicit Stop.
+  // Managed via a ref timer so unrelated re-renders while the grace is active
+  // cannot cancel the timeout and leave `handingOff` stuck at true.
+  const [handingOff, setHandingOff] = useState(false);
+  const handoffTimerRef = useRef<number | null>(null);
+  const prevActiveCrewRef = useRef<{ sessionId: string | null; count: number }>({
+    sessionId: sessionId ?? null,
+    count: 0,
+  });
+  const interrupted = sessionSummary?.lastTurnInterrupted === true || sessionSummary?.status === "disposed";
+  useEffect(() => {
+    const clearHandoffTimer = () => {
+      if (handoffTimerRef.current != null) {
+        window.clearTimeout(handoffTimerRef.current);
+        handoffTimerRef.current = null;
+      }
+    };
+    const currentId = sessionId ?? null;
+    const prev = prevActiveCrewRef.current;
+    const sameSession = prev.sessionId === currentId;
+    const droppedToZero = sameSession && prev.count > 0 && summary.activeCrewCount === 0;
+    prevActiveCrewRef.current = { sessionId: currentId, count: summary.activeCrewCount };
+
+    if (!sameSession || !lead || summary.isLeadRunning || summary.activeCrewCount > 0 || summary.needsYou || summary.hasFailed || interrupted) {
+      clearHandoffTimer();
+      setHandingOff(false);
+      return;
+    }
+    if (!droppedToZero) return;
+    clearHandoffTimer();
+    setHandingOff(true);
+    handoffTimerRef.current = window.setTimeout(() => {
+      handoffTimerRef.current = null;
+      setHandingOff(false);
+    }, CHILD_TO_LEAD_HANDOFF_GRACE_MS);
+  }, [
+    interrupted,
+    lead,
+    sessionId,
+    summary.activeCrewCount,
+    summary.hasFailed,
+    summary.isLeadRunning,
+    summary.needsYou,
+  ]);
+  useEffect(() => () => {
+    if (handoffTimerRef.current != null) {
+      window.clearTimeout(handoffTimerRef.current);
+      handoffTimerRef.current = null;
+    }
+  }, []);
 
   return useMemo<LeadHeaderStatus>(() => {
-    const local = managedChildrenInSessions(localSessions, sessionId);
-    const seenIds = new Set<string>();
-    const localIds = new Set<string>();
-    for (const child of local) {
-      seenIds.add(child.id);
-      localIds.add(child.id);
-      const rawId = savedTerminalAddress(child.id)?.sessionId;
-      if (rawId) {
-        seenIds.add(rawId);
-        localIds.add(rawId);
-      }
-    }
-    const boundForeignIds = new Set<string>();
-    const foreign: TerminalSessionSummary[] = [];
-    for (const child of boundForeign) {
-      const rawId = savedTerminalAddress(child.id)?.sessionId;
-      if (seenIds.has(child.id) || (rawId && seenIds.has(rawId))) continue;
-      seenIds.add(child.id);
-      boundForeignIds.add(child.id);
-      if (rawId) {
-        seenIds.add(rawId);
-        boundForeignIds.add(rawId);
-      }
-      foreign.push(child);
-    }
-    for (const child of foreignChildren) {
-      const rawId = savedTerminalAddress(child.id)?.sessionId;
-      if (seenIds.has(child.id) || (rawId && seenIds.has(rawId))) continue;
-      seenIds.add(child.id);
-      if (rawId) seenIds.add(rawId);
-      foreign.push(child);
-    }
-    const crew = summarizeLeadCrew(sessionSummary, [...local, ...foreign], nowMs, {
-      isTurnRunning: isLeadTurnRunning,
-      needsInput: leadNeedsInput,
-      nativeSubagentCount,
-    });
-    const waitingId = crew.waitingThread?.id ?? null;
-    const waitingThreadBinding = waitingId
-      ? localIds.has(waitingId)
-        ? (binding ?? tabBindingInfo.binding)
-        : boundForeignIds.has(waitingId)
-          ? tabBindingInfo.binding
-          : null
-      : null;
+    const resolveBinding = (targetId: string | null): OpenProjectBinding | null => {
+      if (!targetId) return null;
+      if (localIds.has(targetId)) return binding ?? tabBindingInfo.binding;
+      if (boundChildren.some((child) => child.id === targetId)) return tabBindingInfo.binding;
+      return null;
+    };
+    const waitingId = summary.waitingThread?.id ?? null;
+    const failedThread = summary.unresolvedFailedThreads[0] ?? null;
     return {
-      ...crew,
+      ...summary,
       lead,
       sessionSummary,
-      activeManagedTitles: crew.activeThreads.map(primarySessionLabel),
-      onlyThreadNote: crew.activeCrewCount === 1 ? crew.activeThreads[0]?.statusNote ?? null : null,
-      managedCount: foreign.length
-        + local.filter((child) => sessionSummary?.laneId && child.laneId !== sessionSummary.laneId).length,
-      waitingThreadBinding,
+      handingOff,
+      managedCount: crew.filter((child) => !localIds.has(child.id)
+        || (sessionSummary?.laneId && child.laneId !== sessionSummary.laneId)).length,
+      waitingThreadBinding: resolveBinding(waitingId),
+      failedThread,
+      failedThreadBinding: resolveBinding(failedThread?.id ?? null),
     };
   }, [
     binding,
-    boundForeign,
-    foreignChildren,
-    isLeadTurnRunning,
+    boundChildren,
+    crew,
+    handingOff,
     lead,
-    leadNeedsInput,
-    localSessions,
-    nativeSubagentCount,
-    nowMs,
-    sessionId,
+    localIds,
     sessionSummary,
+    summary,
     tabBindingInfo.binding,
   ]);
 }
@@ -180,10 +264,9 @@ export const LeadHeaderAccessory = React.memo(function LeadHeaderAccessory({
   const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
   // The picker goes with its computer, and doesn't come back by itself with it.
   if (anchor && computerAway) setAnchor(null);
-  const freshlyDone = useFreshlyDone(status.isDone, status.sessionSummary?.lastActivityAt);
   if (!status.lead) return null;
 
-  const { state, mood } = deriveLeadAvatarState({ ...status, isDone: freshlyDone });
+  const { state, mood } = deriveLeadAvatarState({ ...status, isDone: false });
 
   const session = status.sessionSummary;
   return (

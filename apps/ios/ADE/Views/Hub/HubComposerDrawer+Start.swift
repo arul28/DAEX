@@ -209,7 +209,8 @@ extension HubInlineComposer {
       machineName: target.remoteRepo?.machineName,
       projectId: listedProjectId,
       projectRootPath: listedRootPath,
-      originClientId: syncService.pairingDeviceId
+      originClientId: syncService.pairingDeviceId,
+      lead: request.lead
     )
     let syncService = syncService
     let machine = WorkPhoneLaunchMachine.live(
@@ -410,7 +411,7 @@ extension HubInlineComposer {
     errorIsGitHubHold = false
     // A Mac always uses credits, and so does a bigger size picked for a new
     // lane; otherwise the server picks the size and refuses one that needs credits itself.
-    // Before anything starts: the time left, a CLI, or a sign-in only the desktop can make.
+    // Before anything starts: the time left or a sign-in only the desktop can make.
     if let refusal = cloudPick.refusal(opener: opener, cloudStore: cloudStore) {
       errorMessage = refusal
       errorIsGitHubHold = isCloudGitHubHoldActive
@@ -510,9 +511,12 @@ extension HubInlineComposer {
     let launchId = await cloudLaunches.start(
       accountProjectId: project.id,
       origin: origin,
-      prompt: workLaunchChatOpener(opener, issues: issues.filter { $0.contextAttachment == nil }),
+      prompt: workLaunchChatOpener(opener, issues: sessionMode == .cli ? issues : issues.filter { $0.contextAttachment == nil }),
       provider: entry.provider,
       modelId: modelId,
+      cli: sessionMode == .cli || (entry.provider == "claude"
+        && (selectedModelOption?.id != modelId || selectedModelOption?.credentialId == nil)
+        && entry.models.first(where: { $0.id == modelId })?.credentialId == nil),
       effort: reasoningEffort,
       fast: codexFastMode && entry.models.contains { $0.id == modelId && $0.fast },
       runtimeMode: runtimeMode,

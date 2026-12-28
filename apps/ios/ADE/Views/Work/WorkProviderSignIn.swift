@@ -569,6 +569,10 @@ struct WorkProviderSignInCard: View {
   /// A brand-new person on a machine with free models: switch the chat to the
   /// machine's free default instead of signing in. Nil hides the offer.
   let onUseFreeModel: (() -> Void)?
+  private let authHost: ProviderAccountsHost?
+  private let authInstanceId: String?
+  @State private var showTerminal = false
+  @State private var addingKey = false
   @StateObject private var controller: WorkProviderSignInController
   @Environment(\.scenePhase) private var scenePhase
   @State private var code = ""
@@ -591,6 +595,8 @@ struct WorkProviderSignInCard: View {
     self.onSignedIn = onSignedIn
     self.onDismiss = onDismiss
     self.onUseFreeModel = onUseFreeModel
+    authHost = host
+    authInstanceId = instanceId
     _controller = StateObject(wrappedValue: WorkProviderSignInController(provider: provider, host: host, instanceId: instanceId))
   }
 
@@ -599,6 +605,28 @@ struct WorkProviderSignInCard: View {
   private var linkHost: String? { controller.url.flatMap { URL(string: $0)?.host }.map { $0.replacingOccurrences(of: "www.", with: "") } }
 
   var body: some View {
+    if provider == "claude" {
+      ClaudeSignInCard(machineName: machineName, onClose: {
+        controller.close()
+        onDismiss()
+      }) {
+        Button("Sign in to Claude") { showTerminal = true }
+          .buttonStyle(ADEKitButtonStyle(prominent: true))
+          .disabled(authHost?.providerAccountsConnected != true)
+          .sheet(isPresented: $showTerminal) {
+            if let authHost {
+              ClaudeTerminalSignInSheet(host: authHost, machineName: machineName, instanceId: authInstanceId) { _ in onSignedIn() }
+            }
+          }
+        if let onUseFreeModel { freeModelOffer(onUseFreeModel) }
+      }
+      .onDisappear { controller.close() }
+    } else {
+      standardCard
+    }
+  }
+
+  private var standardCard: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 10) {
         WorkProviderLogo(provider: provider, tint: tint, size: 30)
@@ -642,6 +670,14 @@ struct WorkProviderSignInCard: View {
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
+      }
+
+      if let authHost, ProviderSignInKeySheet.supports(provider), controller.phase != .done {
+        Button("Use API key instead") { addingKey = true }
+          .font(.caption).foregroundStyle(.secondary)
+          .sheet(isPresented: $addingKey) {
+            ProviderSignInKeySheet(provider: provider, host: authHost, onSaved: { controller.close(); onDismiss() })
+          }
       }
 
       if let onUseFreeModel, !controller.signingIn, controller.phase != .done {
@@ -751,197 +787,5 @@ struct WorkProviderSignInCard: View {
     }
     .font(.footnote)
     .foregroundStyle(ADEColor.textMuted)
-  }
-}
-
-// MARK: - Claude on ADE Cloud
-
-/// The account's answer on Claude for a chat on an ADE Cloud computer. A
-/// cloud computer takes Claude from the account's Claude pass, never from a
-/// sign-in on that one computer, so this is read from the account
-/// (`providerLogins.status`, the same from every machine of the account),
-/// like desktop's `useAdeCloudSignInNeed`. Only a definite answer is kept.
-enum WorkAdeCloudClaudeRead: Equatable {
-  /// A pass works for ADE Cloud.
-  case passWorks
-  /// ADE Cloud has no Claude pass that works.
-  case needsPass(ProviderCloudClaudePassNeed)
-  /// Sign-ins are off for ADE Cloud: the person signs in on each cloud
-  /// computer, so the computer's own sign-in card applies.
-  case signInsOff
-}
-
-/// One definite account answer, for the chat it was read for.
-struct WorkAdeCloudClaudeReadState: Equatable {
-  let key: String
-  let read: WorkAdeCloudClaudeRead
-  let status: ProviderLoginsPhoneStatus
-}
-
-/// `pass-<id>` → `claude-pass/<id>`: the pass a chat's account is; nil for
-/// any other account (desktop `claudePassKeyOfAccountId`).
-func workClaudePassKey(ofAccountId id: String?) -> String? {
-  guard let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), id.hasPrefix("pass-") else { return nil }
-  let rest = id.dropFirst("pass-".count)
-  guard !rest.isEmpty, rest.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
-  return "claude-pass/\(rest)"
-}
-
-/// The account's status as a Claude answer for ADE Cloud, or nil when the
-/// machine could not read the account. `accountId` is the chat's own
-/// account: a chat on one pass stays on it, so another pass that works does
-/// not fix it.
-func workAdeCloudClaudeRead(_ status: ProviderLoginsPhoneStatus, accountId: String? = nil) -> WorkAdeCloudClaudeRead? {
-  guard status.readsAccount else { return nil }
-  if !status.cloud.enabled { return .signInsOff }
-  // The chat's own pass decides: another pass that works does not fix it.
-  // A pass the account no longer has is not this case: the host runs that
-  // chat on its default account, which takes the "New chats" pass, so the
-  // account-wide answer below applies.
-  if let passKey = workClaudePassKey(ofAccountId: accountId),
-     let pass = status.claudePasses?.first(where: { $0.key == passKey }) {
-    // A pass this brain can't read is not known either way.
-    if pass.unreadable == true { return nil }
-    if pass.state == "ended" { return .needsPass(.ended(at: pass.endedAt.map { Date(timeIntervalSince1970: $0 / 1000) })) }
-    if pass.on == false { return .needsPass(.off) }
-    return pass.state != nil ? .passWorks : nil
-  }
-  if let need = providerCloudClaudePassNeed(status) { return .needsPass(need) }
-  // Passes this brain can't read, or none it knows the state of: not known.
-  guard let passes = status.claudePasses,
-        passes.contains(where: { $0.unreadable != true && $0.state != nil && $0.state != "ended" && $0.on != false })
-  else { return nil }
-  return .passWorks
-}
-
-/// The card in the composer's place for Claude on an ADE Cloud computer: it
-/// points at the account's Claude pass, the one thing that fixes it. The
-/// pass is made and renewed in the ADE desktop app; the button opens
-/// Settings › Providers › ADE Cloud › Claude, which says where and how.
-struct WorkAdeCloudClaudePassCard: View {
-  /// What the account says is wrong; nil when the phone could not read it.
-  let need: ProviderCloudClaudePassNeed?
-  let reason: WorkProviderSignInReason
-  /// The chat runs on one named pass, so the card speaks of that pass.
-  var ownPass = false
-  /// The account now has a pass that works: a stopped turn can go again.
-  let passWorks: Bool
-  let onOpenPass: () -> Void
-  let onSendAgain: () -> Void
-  let onDismiss: () -> Void
-
-  private var tint: Color { providerTint("claude") }
-  private var ready: Bool { passWorks && reason == .failedTurn }
-
-  var title: String {
-    if ready { return "Your Claude pass works again" }
-    switch need {
-    case .ended: return "Claude ended your pass"
-    case .off: return ownPass ? "This chat's Claude pass is off" : "Claude is off"
-    case .noPass: return "Approve a Claude pass"
-    case nil: return "No Claude pass works"
-    }
-  }
-
-  var detail: String {
-    if ready { return "Send your message again to run it on \(Brand.cloudName)." }
-    let again = reason == .failedTurn ? " Then send your message again." : ""
-    switch need {
-    case .ended(let at):
-      return providerCloudPassEndedDetail(at) + again
-    case .off where ownPass:
-      return "This chat runs on a Claude pass that is off for \(Brand.cloudName). Turn that pass on in the \(Brand.name) desktop app, in Settings › Providers › \(Brand.cloudName) › Claude." + again
-    case .off:
-      return "Every Claude pass is off for \(Brand.cloudName). Turn one on in the \(Brand.name) desktop app, in Settings › Providers › \(Brand.cloudName) › Claude." + again
-    case .noPass:
-      return "\(Brand.cloudName) never uses Claude's own login. One approve in the \(Brand.name) desktop app lets your cloud chats use your Claude plan for about a year." + again
-    case nil:
-      return "Cloud computers use your account's Claude pass, not a sign-in on the computer. Renew the pass in the \(Brand.name) desktop app, in Settings › Providers › \(Brand.cloudName) › Claude." + again
-    }
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 10) {
-        WorkProviderLogo(provider: "claude", tint: tint, size: 30)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(title)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .fixedSize(horizontal: false, vertical: true)
-          Text("on \(Brand.cloudName)")
-            .font(.caption)
-            .foregroundStyle(ADEColor.textMuted)
-        }
-        Spacer(minLength: 0)
-        Button(action: onDismiss) {
-          Image(systemName: "xmark")
-            .font(.system(size: 12, weight: .bold))
-            .foregroundStyle(ADEColor.textMuted)
-            .frame(width: 28, height: 28)
-        }
-        .accessibilityLabel("Not now")
-      }
-
-      Text(detail)
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-
-      Button(action: ready ? onSendAgain : onOpenPass) {
-        Text(ready ? "Send again" : "Open Claude pass")
-          .font(.subheadline.weight(.semibold))
-          .frame(maxWidth: .infinity)
-          .frame(height: 40)
-      }
-      .buttonStyle(.borderedProminent)
-      .tint(tint)
-      .accessibilityIdentifier(ready ? "Work.SignIn.CloudPass.SendAgain" : "Work.SignIn.CloudPass.Open")
-    }
-    .padding(14)
-    .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(tint.opacity(0.35), lineWidth: 1))
-    .accessibilityElement(children: .contain)
-  }
-}
-
-/// Settings › Providers › ADE Cloud › Claude in a sheet, opened from a
-/// chat's pass card. The account's sign-ins, read on the machine the phone
-/// drives (account-wide, so any of the person's machines answers the same).
-struct WorkAdeCloudClaudePassSheet: View {
-  @StateObject private var model: ProviderLoginsModel
-  @Environment(\.dismiss) private var dismiss
-  private let loads: Bool
-
-  init(syncService: SyncService) {
-    _model = StateObject(wrappedValue: ProviderLoginsModel(host: syncService))
-    loads = true
-  }
-
-  /// On the machine that answered the chat's read, starting from its answer.
-  init(readHost: ProviderAccountsHost, status: ProviderLoginsPhoneStatus?, changes: SyncService?) {
-    _model = StateObject(wrappedValue: ProviderLoginsModel(readHost: readHost, status: status, changes: changes))
-    loads = true
-  }
-
-  #if DEBUG
-  init(fixture: ProviderLoginsPhoneStatus) {
-    _model = StateObject(wrappedValue: ProviderLoginsModel(fixture: fixture))
-    loads = false
-  }
-  #endif
-
-  var body: some View {
-    NavigationStack {
-      ProviderCloudProviderPage(model: model, provider: "claude")
-        .toolbar {
-          ToolbarItem(placement: .topBarTrailing) {
-            Button("Done") { dismiss() }
-          }
-        }
-    }
-    .task {
-      if loads { await model.load() }
-    }
   }
 }

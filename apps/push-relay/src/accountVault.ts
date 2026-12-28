@@ -58,6 +58,8 @@ import {
   type AttentionRelayEnv,
 } from "./attentionShared";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
+import { CLAUDE_PASS_RETIRED, isRetiredClaudeSignIn } from "../../desktop/src/shared/cloudSignIns";
+import { reportRelayFailure } from "./sentry";
 
 /**
  * The key this Worker seals vault values with. Required: a vault that silently
@@ -124,7 +126,10 @@ async function sealValue(key: CryptoKey, value: string, aad: Uint8Array<ArrayBuf
 
 async function openValue(key: CryptoKey, stored: string, aadV2: Uint8Array<ArrayBuffer>): Promise<string | null> {
   const parts = stored.split(".");
-  if (parts.length !== 3 || (parts[0] !== "v1" && parts[0] !== "v2")) return null;
+  if (parts.length !== 3 || (parts[0] !== "v1" && parts[0] !== "v2")) {
+    reportRelayFailure("vault_unreadable", "open_value", "invalid_envelope");
+    return null;
+  }
   const additionalData = parts[0] === "v2" ? aadV2 : VAULT_AAD_V1;
   try {
     const opened = await crypto.subtle.decrypt(
@@ -137,11 +142,13 @@ async function openValue(key: CryptoKey, stored: string, aadV2: Uint8Array<Array
     // A row this key cannot open is reported as unreadable rather than dropped:
     // a rotated key must look like "ADE cannot read this", never like "you
     // never saved it", or a client would helpfully overwrite it.
+    reportRelayFailure("vault_unreadable", "open_value", "open_failed");
     return null;
   }
 }
 
 function vaultUnavailable(): Response {
+  reportRelayFailure("vault_not_configured", "vault_access");
   return json(
     {
       ok: false,
@@ -342,6 +349,7 @@ function checkWriteItem(value: unknown): ItemVerdict {
   if (!kind || !ITEM_KINDS.has(kind)) return { ok: false, reason: "unknown kind" };
   const key = parseItemKey(value.key);
   if (!key) return { ok: false, reason: "invalid key" };
+  if (isRetiredClaudeSignIn(kind, key)) return { ok: false, reason: CLAUDE_PASS_RETIRED };
   const plaintext = typeof value.value === "string" ? value.value : "";
   if (!plaintext) return { ok: false, reason: "empty value" };
   if (plaintext.length > (MAX_VALUE_CHARS_BY_KIND.get(kind) ?? MAX_VALUE_CHARS)) {

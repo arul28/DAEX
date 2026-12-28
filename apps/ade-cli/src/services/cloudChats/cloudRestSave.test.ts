@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -5,11 +6,12 @@ import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { CLOUD_CAPSULE_MAX_BYTES, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_PR_WAKE_MAX_PER_COMPUTER } from "../../../../account-directory/src/cloud/contract";
-import { createCloudApiClient, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, createCloudApiClient, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { createComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import { openFreshKvDb } from "../../../../desktop/src/test/freshKvDb";
 import type { AdeRuntime } from "../../bootstrap";
 import type { CloudChatUploadPendingResult } from "./cloudChatUploader";
+import { replayCloudTerminal } from "../../../../desktop/src/main/services/pty/cloudTerminalSnapshot";
 import { createCloudRestSave, eventWakeSubscriptions, splitCapsule } from "./cloudRestSave";
 import { ROUTINE_EVENT_FILTERS_PER_TOPIC, ROUTINE_EVENT_NUMBERS_MAX, type RoutineEventFilter } from "../../../../desktop/src/shared/routineEventFilter";
 import type { PrWatchRestSnapshot } from "../../../../desktop/src/main/services/prs/prWatchService";
@@ -109,6 +111,7 @@ describe("createCloudRestSave capsules", () => {
     });
     const idleSave = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => idle });
     return {
+      api,
       adeHome,
       chat,
       hangPrepare: (next: boolean) => {
@@ -129,6 +132,42 @@ describe("createCloudRestSave capsules", () => {
       },
     };
   };
+
+  it("retries a refused pre-rest capsule and reports only a malformed request", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const rest = setup();
+      vi.mocked(rest.api.commitCapsule)
+        .mockRejectedValueOnce(new CloudApiError("busy", "unavailable", 503))
+        .mockRejectedValueOnce(new CloudApiError("private-fixture", "bad_request", 400));
+      expect((await rest.idleSave()).capsules).toBe(0);
+      expect(issues).toEqual([]);
+      expect((await rest.idleSave()).capsules).toBe(0);
+      expect(issues).toEqual([["brain", "cloud_save", "capsule_bad_request"]]);
+      expect((await rest.idleSave()).capsules).toBe(1);
+    });
+  });
+
+  // A delete and an archive take the computer on that word: a save that couldn't read an archived lane's sessions never says it.
+  it.each([["saves everything", true, 0], ["can read the lanes", false, 0], ["saves a shell behind 500 newer chats", true, 500]])("says that all is saved only when it %s", async (_label, readable, chats) => {
+    const told: unknown[] = [];
+    const rows = chats === 0 ? [] : [...Array.from({ length: chats }, (_, index) => ({ id: `chat-${index}`, toolType: "claude-chat" })), { id: "shell", toolType: "shell", tracked: true, transcriptPath: "/unread", startedAt: "2026-01-01" }];
+    const runtime = {
+      projectId: "project-1", projectRoot: "/nowhere", sessionService: { list: ({ limit }: { limit: number | null }) => rows.slice(0, limit ?? rows.length) }, agentChatService: null,
+      laneService: { list: async () => { if (!readable) throw new Error("database is locked"); return []; } },
+    } as unknown as AdeRuntime;
+    const saver = createCloudRestSave({
+      adeHome: fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-save-")), instanceId: "instance-1", logger: { info: () => {}, warn: () => {} }, machineKey: () => "machine-1",
+      api: async () => ({
+        laneBackups: async () => [], putEventWakes: async () => null, setPrWakes: async () => null,
+        reportLaneBackups: async (report: { allSaved?: boolean }) => { told.push(report.allSaved === true); return { state: "current" }; },
+      }) as unknown as CloudApiClient,
+      openRuntimes: async () => [{ projectId: "project-1", runtime }], accountUserId: () => null,
+      flushChats: async () => ({ remaining: 0, timedOut: false }) as CloudChatUploadPendingResult,
+      backupLanes: async () => ({ complete: true, lanes: [], archivedAt: 5, lanesInUse: [] }),
+    });
+    expect((await saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true })).backups).toMatchObject({ state: "current" });
+    expect(told).toEqual(readable && chats === 0 ? [false, true] : [false]);
+  });
 
   it("the idle step saves a changed chat's history once, and again only after the chat changes", async () => {
     const rest = setup();
@@ -1008,6 +1047,18 @@ describe("createCloudRestSave PR wakes", () => {
     ]);
   });
 
+  it("fits long CLI history to the byte budget while preserving the active TUI, colors and whole characters", async () => {
+    const history = "first line\r\n" + "\x1b[36mhistory ✓\x1b[0m\r\n".repeat(1500);
+    const alt = "\x1b[?1049h\x1b[H\x1b[?1003h\x1b[?2004h\x1b[32mcurrent ✓\x1b[0m";
+    const saved = await replayCloudTerminal(history + alt, 2048, 80, 24);
+    expect(Buffer.byteLength(saved)).toBeLessThanOrEqual(2048);
+    expect(saved).not.toContain("first line");
+    expect(saved).toContain("history ✓");
+    expect(saved).toContain("\x1b[32mcurrent ✓");
+    expect(saved).not.toContain("\x1b[?");
+    expect(saved).not.toContain("\uFFFD");
+  });
+
   it("uploads spawnKind and chatSessionId on saved CLI subagents and attached shells and re-saves when lineage changes", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-save-nesting-"));
     try {
@@ -1044,11 +1095,13 @@ describe("createCloudRestSave PR wakes", () => {
           chatSessionId: "chat-parent-1",
         },
       ];
+      let live: string | null = null;
+      let ready = false;
       const runtime = {
         projectId: "project-1",
         projectRoot: dir,
         sessionService: {
-          list: () => sessions,
+          list: () => [...sessions, { ...sessions[1], id: "private-login", authOnly: true }],
           get: (id: string) => sessions.find((entry) => entry.id === id) ?? null,
         },
         laneService: {
@@ -1057,14 +1110,18 @@ describe("createCloudRestSave PR wakes", () => {
         ptyService: {
           getTranscriptWindow: () => ({ endOffset: 12 }),
           terminalSnapshotPath: (id: string) => path.join(dir, `${id}.snap.json`),
-          readTranscriptTail: async () => "finished cleanly\n",
+          readCloudTerminalSnapshot: async () => live,
+          readTranscriptTail: async ({ raw }: { raw: boolean }) => !ready ? "" : raw
+            ? "old progress\r\x1b[K\x1b[32mfinished cleanly\x1b[0m\r\n\x1b[31mBearer abcdefghijklmnop\x1b[0m"
+            : "finished cleanly\n",
         },
       } as unknown as AdeRuntime;
 
-      const uploads: Array<{ sessionId: string; row: Record<string, unknown> }> = [];
+      const uploads: Array<{ sessionId: string; row: Record<string, unknown>; text: string; format: string }> = [];
       const api = {
-        putSessionCopy: vi.fn(async (_machine: string, sessionId: string, payload: { row: Record<string, unknown> }) => {
-          uploads.push({ sessionId, row: payload.row });
+        reportCliActivity: vi.fn(async () => ({ ok: true })),
+        putSessionCopy: vi.fn(async (_machine: string, sessionId: string, payload: Omit<typeof uploads[number], "sessionId">) => {
+          uploads.push({ sessionId, ...payload });
           return { ok: true };
         }),
       } as unknown as CloudApiClient;
@@ -1083,8 +1140,29 @@ describe("createCloudRestSave PR wakes", () => {
       });
 
       const run = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+      const saveLive = (id: string, edge: "start" | "end") => saver.saveCli(runtime, "registry-id", id, edge);
+      sessions[0]!.tracked = false;
+      await saveLive("cli-sub-1", "start");
+      await saveLive("shell-1", "end");
+      expect(uploads).toHaveLength(0);
+      sessions[0]!.tracked = true;
+      await saveLive("private-login", "start");
+      expect(api.reportCliActivity).not.toHaveBeenCalled();
+      await saver.saveCli(runtime, "registry-id", "cli-sub-1", "start", "human-turn");
+      ready = true;
+      await Promise.all([saveLive("cli-sub-1", "end"), saveLive("cli-sub-1", "end")]);
+      expect(api.reportCliActivity).toHaveBeenCalledTimes(2);
+      expect(api.reportCliActivity).toHaveBeenCalledWith("mk-1", "cli-sub-1", "inst-1", "human-turn");
+      expect(uploads).toHaveLength(0);
+      // Only the ordinary rest pass can upload a screen.
       await run();
       expect(uploads).toHaveLength(2);
+      const cold = uploads.find((u) => u.sessionId === "cli-sub-1")!;
+      expect(cold.format).toBe("xterm");
+      expect(cold.text).toContain("\x1b[32mfinished cleanly");
+      expect(cold.text).toContain("\x1b[31m[REDACTED]");
+      expect(cold.text).not.toMatch(/old progress|abcdefghijklmnop/);
+      expect(uploads.some((u) => u.sessionId === "private-login")).toBe(false);
       expect(uploads.find((u) => u.sessionId === "cli-sub-1")?.row).toMatchObject({
         kind: "cli",
         parentChatId: "chat-parent-1",
@@ -1129,6 +1207,21 @@ describe("createCloudRestSave PR wakes", () => {
       await run();
       await run();
       expect(uploads.map((upload) => upload.row.workGroup)).toEqual([{ id: "wg-1", name: "Group" }]);
+
+      // A checkpoint from an older brain may contain interactive modes and a
+      // credential split across SGR boundaries. No transcript offset changes.
+      uploads.length = 0;
+      fs.writeFileSync(path.join(dir, "cli-sub-1.snap.json"), JSON.stringify({
+        serialized: "\x1b[36mcheckpoint\x1b[0m\r\nBearer abcde\x1b[31mfghijklmnop\x1b[0m" +
+          "\x1b]52;c;clipboard\x07\x1b[6n\x1b[c\x1b[>c" +
+          [1000, 1002, 1003, 1004, 1005, 1006, 1015, 2004].map((n) => "\x1b[?" + n + "h").join(""),
+      }));
+      await run();
+      expect(uploads[0]?.text).toBe("\x1b[36mcheckpoint\x1b[0m\r\n\x1b[0m[REDACTED]");
+      live = "\x1b[32mnewest paint\x1b[0m";
+      await run();
+      await run();
+      expect(uploads.slice(1)).toMatchObject([{ format: "xterm", text: live }]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

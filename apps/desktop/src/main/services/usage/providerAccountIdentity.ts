@@ -9,12 +9,9 @@
  * both providers expose locally, so the poller stamps it onto the per-provider
  * status and every client (desktop, iOS, web) renders the same line.
  *
- * Nothing here reads or returns a token. Codex's `auth.json` holds an OIDC
- * `id_token` whose payload carries `email`; we decode the payload (base64url,
- * no signature check — we are reading a file we already trust, not accepting a
- * bearer assertion) and keep only the address. Claude's credential file has no
- * email at all; the CLI records the signed-in account in `.claude.json` under
- * `oauthAccount.emailAddress`, which is plain config, not a secret.
+ * Codex quota readings use the native account/read identity. The connection
+ * status and account registry still use the display claims from the local
+ * ID token. No caller receives credential material from the profile readers.
  *
  * Windows/Linux parity: every path comes from `os.homedir()` (or the provider's
  * own env override) and no branch depends on the macOS Keychain. Claude's
@@ -58,7 +55,7 @@ const ACCOUNT_EMAIL_TTL_MS = 5 * 60_000;
 
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function normalizeEmail(value: unknown): string | undefined {
+export function normalizeEmail(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 254) return undefined;
@@ -68,11 +65,7 @@ function normalizeEmail(value: unknown): string | undefined {
 /**
  * The `email` claim of a JWT, read from the payload segment only.
  *
- * Deliberately does not verify the signature: the token came out of a file in
- * the user's own home directory that we are already trusting for the access
- * token, and we are extracting a display string, not authorizing anything. A
- * malformed token yields `undefined`, never a throw — this runs inside the
- * poll loop.
+ * These are display claims only. They never authorize a request.
  */
 export function decodeJwtClaims(token: string | undefined | null): Record<string, unknown> | null {
   if (typeof token !== "string") return null;
@@ -236,11 +229,6 @@ export function claudeAccountCandidatePaths(home: string = os.homedir(), configH
     : [path.join(home, ".claude.json"), path.join(home, ".claude", ".claude.json")];
 }
 
-export function claudeCredentialPath(home: string = os.homedir(), configHome?: string): string {
-  const configDir = configHome?.trim() || process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(home, ".claude");
-  return path.join(configDir, ".credentials.json");
-}
-
 /** Claude's signed-in account, from the CLI's own config. */
 export async function readClaudeAccount(
   home: string = os.homedir(),
@@ -260,23 +248,11 @@ export async function readClaudeAccount(
     if (email || plan) {
       return {
         ...(email ? { email } : {}),
-        ...(plan ? { plan } : { ...(await claudeCredentialPlan(home, configHome)) }),
+        ...(plan ? { plan } : {}),
       };
     }
   }
-  return { ...(await claudeCredentialPlan(home, configHome)) };
-}
-
-/**
- * The tier recorded next to the OAuth credentials, used when the CLI config has
- * no account block. Only `subscriptionType`/`rateLimitTier` are read — the
- * tokens in that file are never touched.
- */
-async function claudeCredentialPlan(home: string, configHome?: string): Promise<ProviderAccountIdentity> {
-  const parsed = await readJsonFile(claudeCredentialPath(home, configHome));
-  const oauth = parsed && isRecord(parsed.claudeAiOauth) ? parsed.claudeAiOauth : null;
-  const plan = formatClaudePlan(oauth?.subscriptionType ?? oauth?.rateLimitTier);
-  return plan ? { plan } : {};
+  return {};
 }
 
 /**
@@ -331,6 +307,7 @@ function isCacheFresh(
  */
 export async function resolveProviderAccounts(
   nowMs: number = Date.now(),
+  { includeCodex = true } = {},
 ): Promise<ProviderAccountResolution> {
   const identities: Partial<Record<UsageProvider, ProviderAccountIdentity>> = {};
   const unreadable: Partial<Record<UsageProvider, boolean>> = {};
@@ -343,10 +320,12 @@ export async function resolveProviderAccounts(
     {
       provider: "claude",
       read: readClaudeAccount,
-      sources: [...claudeAccountCandidatePaths(), claudeCredentialPath()],
+      sources: claudeAccountCandidatePaths(),
     },
-    { provider: "codex", read: readCodexAccount, sources: [codexAuthPath()] },
   ];
+  // Connection status still uses the on-disk identity. Quota polling gets
+  // this identity directly from Codex, including for keyring-backed logins.
+  if (includeCodex) readers.push({ provider: "codex", read: readCodexAccount, sources: [codexAuthPath()] });
   // Total by construction: this is the ONE guard for account identity. Callers
   // (the usage poller, `buildProviderConnections`) used to wrap it in a catch
   // each, which is two guards for a call that already swallows every IO and

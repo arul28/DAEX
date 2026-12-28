@@ -399,14 +399,16 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
     label: string,
     method: string,
     payload: JsonObject,
-    formatter: FormatterId,
+    formatter: FormatterId | undefined,
     adjust: (payload: JsonObject, status: unknown) => JsonObject,
+    exitCodeFromResult?: (result: unknown) => number,
   ): CliPlan => {
     const base = collectGenericObjectArgs(args, payload);
     return {
       kind: "execute" as const,
       label,
       formatter,
+      exitCodeFromResult,
       steps: [
         macDesktopStep("status", "getStatus", { ...claimArgs }),
         {
@@ -415,7 +417,9 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
             macDesktopStep("result", method, adjust(base, values.status)).params as JsonObject,
         },
       ],
-      shapeResult: (values: JsonObject) => values.result,
+      // Keep the single-step wait/batch output shape after the preflight.
+      shapeResult: (values: JsonObject) =>
+        method === "batch" || method === "wait" ? unwrapActionEnvelope(values.result) : values.result,
     };
   };
   const desktopAction = (
@@ -440,8 +444,34 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
 
   if (sub === "do") return desktopAction("screen do", "do",
     { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), ...readCuaGoal(args) }, undefined, { exitCodeFromResult: batchExitCode });
-  if (sub === "batch") return desktopAction("screen batch", "batch",
-    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), steps: readCuaSteps(args), ...(localPoints() ? { local: true } : {}) }, undefined, { exitCodeFromResult: batchExitCode });
+  // The local fast path already requires an identical brain build. Check
+  // before sending any steps to a remote or independently updated brain.
+  const requireWindowWait = (payload: JsonObject, status: unknown): JsonObject => {
+    requireMacDesktopBrainCapability(status, "wait.windowId", "--window on waits", "a different window could satisfy the wait");
+    return payload;
+  };
+  const waitPayload = (fields: JsonObject) => {
+    const requested = windowId();
+    const payload = collectGenericObjectArgs(args, {
+      ...laneClaim(), ...(requested == null ? {} : { windowId: requested }), ...fields,
+    });
+    if (requested != null && requested !== payload.windowId) {
+      throw new CliUsageError("The window ID conflicts with --window.");
+    }
+    if (payload.windowId != null && (typeof payload.windowId !== "number"
+      || !Number.isSafeInteger(payload.windowId) || payload.windowId <= 0)) {
+      throw new CliUsageError("Expected a positive window ID.");
+    }
+    return payload;
+  };
+  if (sub === "batch") {
+    const payload = waitPayload({ steps: readCuaSteps(args), ...(localPoints() ? { local: true } : {}) });
+    if (payload.windowId != null && Array.isArray(payload.steps)
+        && payload.steps.some((s) => isRecord(s) && s.action === "wait" && s.ms == null && s.durationMs == null)) {
+      return desktopActionAfterStatus("screen batch", "batch", payload, undefined, requireWindowWait, batchExitCode);
+    }
+    return desktopAction("screen batch", "batch", payload, undefined, { exitCodeFromResult: batchExitCode });
+  }
   if (sub === "status")
     return desktopAction("screen status", "getStatus", { ...claimArgs }, "mac-desktop-status");
   if (sub === "show" || sub === "reveal") {
@@ -780,13 +810,15 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
         "screen wait requires --text \"<t>\", --gone \"<t>\", or --window-title \"<t>\".",
       );
     }
-    return desktopAction("screen wait", "wait", {
-      ...laneClaim(),
+    const payload = waitPayload({
       ...(text ? { text } : {}),
       ...(gone ? { gone } : {}),
       ...(windowTitle ? { windowTitle } : {}),
       timeoutMs: readNumberOption(args, ["--timeout-ms", "--timeout"]),
-    }, "mac-desktop-action");
+    });
+    return payload.windowId != null
+      ? desktopActionAfterStatus("screen wait", "wait", payload, "mac-desktop-action", requireWindowWait, batchExitCode)
+      : desktopAction("screen wait", "wait", payload, "mac-desktop-action");
   }
   if (sub === "watch") {
     const pattern = readValue(args, ["--pattern", "--text-regex", "--text", "--label"]);

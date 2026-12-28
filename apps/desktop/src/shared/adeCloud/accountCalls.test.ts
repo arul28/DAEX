@@ -3,6 +3,7 @@ import type { CloudApiClient } from "../cloudApiClient";
 import { connectSentry, type SentryApi } from "../sentry/capture";
 import { runAdeCloudAccountCall } from "./accountCalls";
 import { createAdeCloudAccountReader } from "./accountReader";
+import { createAdeCloudIntegrationReads } from "./integrationReads";
 
 /**
  * The account calls the web client and the desktop's main process both send:
@@ -51,6 +52,32 @@ describe("account calls", () => {
     const answer = await runAdeCloudAccountCall(api, { call: "macView", ...given });
     expect(answer).toMatchObject({ ok: false, code: "invalid", status: 400 });
     expect(api.macView).not.toHaveBeenCalled();
+  });
+});
+
+describe("Jira with no computer", () => {
+  // Jira Cloud's own rule: 400 for a search with no restriction.
+  const unbounded = (jql: string) => /^\s*(order\s+by\b|$)/i.test(jql);
+  const connected = (jql: string) => unbounded(jql)
+    ? { ok: false as const, code: "integration_failed", status: 502, message: "Jira didn't answer that request. Try again soon." }
+    : { ok: true as const, result: { siteUrl: "https://acme.atlassian.net", issues: [], nextPageToken: null } };
+  const refused = (code: string, message: string) => () => ({ ok: false as const, code, status: 409, message });
+
+  it.each([
+    ["a working connection", connected, { connected: true, siteUrl: "https://acme.atlassian.net", error: null }],
+    ["a token Jira refuses", refused("jira_refused", "Jira refused it."), { connected: false, error: { reason: "unauthenticated", message: "Jira refused it." } }],
+    ["nothing saved", refused("jira_not_connected", "Not connected."), { connected: false, error: null }],
+  ])("the project's status says %s, and every issue list is a search Jira takes", async (_name, jira, expected) => {
+    const sent: string[] = [];
+    const reads = createAdeCloudIntegrationReads(() => (async (input: { jql: string }) => {
+      sent.push(input.jql);
+      return jira(input.jql);
+    }) as never);
+    const ask = (action: string, args?: unknown) => reads.answer({ origin: "github.com/acme/widgets" }, { domain: "jira", action, args });
+    expect(await ask("getConnectionStatus")).toMatchObject({ handled: true, result: expected });
+    await Promise.allSettled((["open", "done", "all"] as const).map((state) => ask("listIssues", { state })));
+    expect(sent).toHaveLength(4);
+    expect(sent.filter(unbounded)).toEqual([]);
   });
 });
 

@@ -27,9 +27,8 @@ import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { accountTokenStaleResponse } from "../machineGrants";
 import { isCloudBlocked } from "./blocks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
-import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
-import { claimComputerDelete, cleanupBusy } from "./jobs";
-import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
+import { deleteThroughGate } from "./deleteGate";
+import { cleanupBusy } from "./jobs";
 import { askedSize, isLegacySize, launchSizeFields } from "./plans";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { logCloud, ownedComputer, reportCloudFailure } from "./store";
@@ -775,6 +774,9 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
       // The first message's id is the run's (the launch id), as a client that leaves it out gets.
       messageId: run.run_id,
     },
+    // Preserve the run identity through boot so the receiving computer checks
+    // its own credentials, including for rules saved by older clients.
+    launch: { chat: { create: { automationId: rule.rule_id, automationRunId: run.run_id } } },
     madeBy: { kind: "automation", ruleId: rule.rule_id },
     // The registering ADE's track: a Beta ADE's rule runs on the Beta image, which knows the join.
     channel: spec.channel === "beta" ? "beta" : "stable",
@@ -906,7 +908,7 @@ export async function noteAutomationLaunchProgress(env: RelayEnv, record: CloudL
 
 /**
  * After the run: its computer's chats are saved and each lane's work is
- * saved as a lane backup (`saveBeforeDelete`: no wake, nothing pushed), then
+ * saved as a lane backup (`deleteGate.ts`: no wake, nothing pushed), then
  * the computer is deleted and its lane kept as a lane without a computer.
  * Anything short of "every lane saved" keeps the computer and says why. While a
  * move, a copy, a resize or an update works on it, the run waits for its end.
@@ -922,7 +924,8 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
     if (!rule) await env.DB.prepare("delete from cloud_automation_runs where run_id = ?").bind(run.run_id).run();
   };
   const computer = run.instance_id ? await ownedComputer(env, run.user_id, run.instance_id) : null;
-  if (!computer) return end(null, null);
+  // One whose delete is owed is gone too: the sweep finishes it.
+  if (!computer || computer.mac_delete_after_save_at != null) return end(null, null);
   if (rule?.keep_computer === 1) return end("kept", "This rule keeps its computer after a run.");
   // A blocked account's computer stays as it is.
   if (await isCloudBlocked(env, run.user_id)) return end("kept", "Its computer stays: DAEX Cloud is turned off for this account.");
@@ -933,20 +936,11 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
   };
   try {
     if (await cleanupBusy(env, computer.instance_id)) return await wait();
-    const saved = await saveBeforeDelete(env, provider, computer, "automation_run");
-    if (!saved.ok) return end("kept", `Its computer stays: ${saved.reason}`);
-    if (saved.resting && !(await stillRestsWithBackups(env, computer.instance_id))) return end("kept", "Its computer stays: someone started it while DAEX saved it.");
-    const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(saved.metadata));
-    const laneKept = namesLane(lane);
-    // As every delete: what began on it during the save is asked in the same write, and nothing starts on it from here on.
-    const now = Date.now();
-    if (await claimComputerDelete(env, computer.instance_id, now, { waits: true })) {
-      if (!saved.resting) await unfreezeComputer(env, provider, computer.instance_id);
-      return await wait();
-    }
-    await deleteClaimedComputer(env, provider, computer, { who: "automation", reason: "automation_run_done" },
-      { claimedAt: now, keepLane: laneKept ? { lane, reason: "freed" } : null, frozen: !saved.resting });
-    logCloud("cloud.automation_run_freed", { runId: run.run_id, instanceId: computer.instance_id, keptLane: laneKept });
+    const gone = await deleteThroughGate(env, provider, computer, { who: "automation", reason: "automation_run_done" }, { ask: { at: Date.now(), waits: true, save: "make" }, keepLane: { reason: "freed" } });
+    if (!gone.ok) return gone.code === "computer_busy" || gone.code === "computer_deleting" ? await wait() : end("kept", `Its computer stays: ${gone.reason}`);
+    // Deleted already: there is no computer to keep.
+    if (gone.proof === "gone") return end(null, null);
+    logCloud("cloud.automation_run_freed", { runId: run.run_id, instanceId: computer.instance_id, keptLane: gone.laneKept });
     return end("freed", null);
   } catch (error) {
     // Deleted already: there is no computer to keep, and the tick that finds it gone closes its row.

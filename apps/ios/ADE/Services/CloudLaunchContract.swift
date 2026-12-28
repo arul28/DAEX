@@ -163,6 +163,13 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// A cancel kept the computer because someone used it (`error` says so);
   /// nil when it was deleted, and from an older server.
   let keptComputerId: String?
+  /// It ended because its computer went away: `failed` when nobody deleted it
+  /// (Retry makes a new one), else its lane was deleted (`laneDeleted`). Nil
+  /// from an older server.
+  let computerDeleted: Bool?
+  /// The computer its lane was on last is deleted, by the `person` or by something `other`. Only on a launch read by
+  /// its id, after it ended. Nil while that computer is there.
+  let computerDeletedBy: String?
   /// The size its computer is now (`small`, `medium`, ...): a Medium once the
   /// server started a default Small bigger (`autoSize`). Nil from an older server.
   let sizeId: String?
@@ -176,7 +183,7 @@ struct CloudLaunchRecord: Decodable, Equatable {
   let snapshot: CloudLaunchSnapshotInfo?
 
   private enum CodingKeys: String, CodingKey {
-    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
+    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId, computerDeleted, computerDeletedBy
     case os, mac, sizeId, shapeId, autoSize, autoSizeShape, snapshot
   }
   private struct BotRef: Decodable { let botId: String? }
@@ -190,13 +197,17 @@ struct CloudLaunchRecord: Decodable, Equatable {
       let attachments: [File]?
     }
     let chat: Chat?
+    let cli: Chat?
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     launchId = try c.decode(String.self, forKey: .launchId)
     state = c.lenient(String.self, forKey: .state) ?? "making"
-    kind = c.lenient(String.self, forKey: .kind)
+    let launch = c.lenient(Request.self, forKey: .request)
+    let wireKind = c.lenient(String.self, forKey: .kind)
+    let summaryProvider = c.lenient(String.self, forKey: .provider)
+    kind = launch?.cli != nil || (wireKind == "lane" && summaryProvider != nil) ? "cli" : wireKind
     botId = c.lenient(BotRef.self, forKey: .bot)?.botId.flatMap { nonEmptyTrimmed($0) }
     projectOrigin = c.lenient(String.self, forKey: .projectOrigin)
     laneId = c.lenient(String.self, forKey: .laneId)
@@ -207,11 +218,11 @@ struct CloudLaunchRecord: Decodable, Equatable {
     error = c.lenient(String.self, forKey: .error)
     signIn = c.lenient(CloudLaunchSignIn.self, forKey: .signIn)
     // `request` twice: its chat fields for the row, and all of it, as sent, for a Retry.
-    let chatRequest = c.lenient(Request.self, forKey: .request)
-    provider = c.lenient(String.self, forKey: .provider) ?? chatRequest?.chat?.provider
-    modelId = c.lenient(String.self, forKey: .modelId) ?? chatRequest?.chat?.modelId
-    prompt = chatRequest?.chat?.prompt
-    requestFiles = (chatRequest?.chat?.attachments ?? []).compactMap { file in
+    let opening = launch?.chat ?? launch?.cli
+    provider = summaryProvider ?? opening?.provider
+    modelId = c.lenient(String.self, forKey: .modelId) ?? opening?.modelId
+    prompt = opening?.prompt
+    requestFiles = (opening?.attachments ?? []).compactMap { file in
       file.name.flatMap { nonEmptyTrimmed($0) }.map { AgentChatFileRef(path: $0, type: "file") }
     }
     request = c.lenient(RemoteJSONValue.self, forKey: .request)
@@ -220,6 +231,8 @@ struct CloudLaunchRecord: Decodable, Equatable {
     endNote = c.lenient(String.self, forKey: .endNote).flatMap { nonEmptyTrimmed($0) }
     computerInUse = c.lenient(Bool.self, forKey: .computerInUse)
     keptComputerId = c.lenient(String.self, forKey: .keptComputerId).flatMap { nonEmptyTrimmed($0) }
+    computerDeleted = c.lenient(Bool.self, forKey: .computerDeleted)
+    computerDeletedBy = c.lenient(String.self, forKey: .computerDeletedBy)
     os = c.lenient(String.self, forKey: .os)
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     sizeId = c.lenient(String.self, forKey: .sizeId).flatMap { nonEmptyTrimmed($0) }
@@ -241,6 +254,17 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// Failed, or cancelled from some device.
   var failed: Bool { state == "failed" || state == "cancelled" }
   var cancelled: Bool { state == "cancelled" }
+  /// Desktop `cloudLaunchComputerGone`: the server says so. A list that leaves the computer out proves nothing. A launch
+  /// that the person cancelled is only cancelled, although its computer went with it.
+  var computerGone: Bool { computerDeleted == true || (computerDeletedBy != nil && (state != "cancelled" || agentStarted)) }
+  /// Its lane was deleted, before or after the agent started: nothing failed, and nothing is left to open.
+  var laneDeleted: Bool { computerGone && (state != "failed" || agentStarted) }
+  /// Desktop `cloudLaunchAgentStarted`: the agent took its first message.
+  var agentStarted: Bool { state == "done" || stages.contains { $0.id == "agent" && ($0.status == "done" || $0.status == "warning") } }
+  /// Its agent had begun, on a computer that is gone or still there: no prompt runs twice, so it has no Retry.
+  var retryRefused: Bool { state == "failed" && agentBegan }
+  /// Desktop `cloudLaunchAgentBegan`: the prompt may have reached the agent.
+  var agentBegan: Bool { stages.contains { $0.id == "agent" && $0.status != "pending" && $0.status != "skipped" } }
   /// The computer runs it: a chat launch's chat, a lane launch's lane.
   var reachedRunning: Bool { state == "running" || state == "done" }
   /// Waits for the person: the computer's sign-in to confirm, or the provider's.
@@ -251,6 +275,33 @@ struct CloudLaunchRecord: Decodable, Equatable {
     sessionId == nil && !["draft", "done", "failed", "cancelled", "retrying"].contains(state)
   }
 }
+
+/// Where the Retry of a failed launch goes, by the server's answer to it (desktop `cloudLaunchRetryRoute`). Every app
+/// reads the launch first: only the server knows if the prompt went out, and if another device was first.
+enum CloudLaunchRetryRoute: Equatable {
+  /// It goes on (another device was first), or it ended: the card takes that answer, and nothing starts.
+  case follow
+  /// Its agent may have taken the prompt, or the server has no such launch any more.
+  case refused
+  /// The server makes a new computer, or starts what it only has as a draft.
+  case server
+}
+
+/// `held`: the launch as this phone has it. `server`: as the server has it now; nil when it has none.
+func cloudLaunchRetryRoute(held: CloudLaunchRecord, server: CloudLaunchRecord?) -> CloudLaunchRetryRoute {
+  // A start that made no computer can have no launch there.
+  guard let server else { return held.instanceId == nil ? .server : .refused }
+  if server.state == "draft" { return .server }
+  if server.laneDeleted || server.state != "failed" { return .follow }
+  if let before = held.instanceId, let now = server.instanceId, before != now { return .follow }
+  return server.agentBegan ? .refused : .server
+}
+
+/// For all that a launch had to send when it ended with its computer (`LAUNCH_CHECK_THE_CHAT` on the desktop). It never
+/// says that nothing was sent: an answer from there can be lost.
+let cloudLaunchCheckTheChat = "Check the chat, and send it again if it isn't there."
+/// Desktop `CLOUD_LAUNCH_UNKNOWN_SENTENCE`, word for word.
+let cloudLaunchUnknownSentence = "\(Brand.cloudName) no longer has this launch. Check the chat, and send the prompt in a new chat if it isn't there."
 
 /// Per-repo warm snapshot metadata on a cloud launch (`CloudLaunchSnapshotInfo` in contract.ts).
 struct CloudLaunchSnapshotInfo: Decodable, Equatable {
@@ -325,7 +376,9 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
   /// A free model's Free page group and tag (`CloudCatalogModel.free`); nil when the model is not free.
   let free: CloudCatalogFree?
 
-  private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free }
+  var credentialId: String? = nil
+
+  private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free, credentialId }
 
   init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?) {
     self.id = id
@@ -344,6 +397,7 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
     defaultReasoningEffort = c.lenient(String.self, forKey: .defaultReasoningEffort)
     fast = c.lenient(Bool.self, forKey: .fast) ?? false
     free = c.lenient(CloudCatalogFree.self, forKey: .free)
+    credentialId = nonEmptyTrimmed(c.lenient(String.self, forKey: .credentialId))
   }
 }
 
@@ -427,20 +481,17 @@ struct CloudAccountSignIns: Decodable, Equatable {
   /// Provider sign-ins carried from ADE desktop to ADE Cloud, by provider
   /// (`carried.antigravity`). Empty when the server left it out.
   let carried: [String: Bool]
-  /// How many Claude passes the account keeps.
-  let claudePasses: Int
   /// Of `carried`, what reaches DAEX Cloud (`CloudCarriedSignInsOn`): nil from
   /// a server that leaves it out, which reads every carried sign-in as on.
   let carriedOn: CloudCarriedSignInsOn?
 
-  private enum CodingKeys: String, CodingKey { case signIns, unknown, carried, claudePasses, carriedOn }
+  private enum CodingKeys: String, CodingKey { case signIns, unknown, carried, carriedOn }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     signIns = c.lenient([CloudAccountSignIn].self, forKey: .signIns) ?? []
     unknown = c.lenient(Bool.self, forKey: .unknown) ?? false
     carried = c.lenient([String: Bool].self, forKey: .carried) ?? [:]
-    claudePasses = c.lenient(Int.self, forKey: .claudePasses) ?? 0
     carriedOn = c.lenient(CloudCarriedSignInsOn.self, forKey: .carriedOn)
   }
 }
@@ -607,6 +658,11 @@ extension CloudServerClient {
   /// Zen's), on the same computer (`POST /cloud/launches/:id/free-model`).
   /// An account call, with no pin.
   /// Refusals: `launch_not_waiting`, `free_models_unavailable`, `free_models_consent`.
+  func switchLaunchModel(_ launchId: String, provider: String, modelId: String) async throws -> CloudLaunchRecord {
+    let body = try JSONEncoder().encode(["provider": provider, "modelId": modelId])
+    return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/model", query: Self.launchQuery(), body: body))
+  }
+
   func startLaunchOnFreeModel(_ launchId: String) async throws -> CloudLaunchRecord {
     try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/free-model", query: Self.launchQuery(), body: Data("{}".utf8)))
   }

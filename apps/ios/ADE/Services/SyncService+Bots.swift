@@ -3402,14 +3402,22 @@ extension SyncService {
   /// chat goes to Recently deleted. Throws the machine's refusal as it is
   /// (a turn running, a project chat, a cloud computer, the account full, a
   /// model a scout can't run on, an older build).
-  func botAdoptChat(sessionId: String, name: String, look: BotLook, machineKey: String?) async throws -> (botId: String, sessionId: String) {
-    guard let key = machineKey ?? focusedMachineKey else {
+  /// `place`: where the chat was when the person asked. Nothing is sent when it is not there now.
+  func botAdoptChat(
+    sessionId: String, name: String, look: BotLook, machineKey: String?, at place: SyncPlace? = nil
+  ) async throws -> (botId: String, sessionId: String) {
+    if let place { _ = try commandTarget(ofSession: sessionId, at: place) }
+    guard let key = place?.machineKey ?? machineKey ?? focusedMachineKey else {
       throw BotRegistryRefusal(message: "That chat's computer isn't connected.")
     }
-    let raw = try await sendBotScreenCommand(
-      "bots.adoptChat",
+    let raw = try await sendCommand(
+      action: "bots.adoptChat",
       args: ["sessionId": sessionId, "name": name, "look": look.record],
-      machineKey: key
+      disconnectOnTimeout: false,
+      // Named for the focused computer too: the chat's id alone could lead to another one.
+      targetProjectId: syncFleetMarkedProjectId(machineKey: key, projectId: ""),
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
     )
     guard let object = raw as? [String: Any],
           let botId = object["botId"] as? String, BotRegistry.isBotId(botId) else {

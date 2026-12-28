@@ -20,7 +20,7 @@ type Operation = "hosted_create" | "cloud_create" | "free_model_turn";
 /**
  * Attempts one network may make an hour, all its unverified accounts together.
  * A model call is one attempt: 1,500 is a few people at full work (a long
- * reply is up to 200 calls), and an account alone may make 50 a minute.
+ * reply is up to 200 calls), and an account alone may make 100 a minute.
  */
 const HOURLY_CAP: Record<Operation, number> = { cloud_create: 10, hosted_create: 15, free_model_turn: 1_500 };
 /** More Free accounts than this on one network in a week make it crowded. */
@@ -47,7 +47,7 @@ export async function clientPrefixHash(env: CloudEnv, request: Request) {
 }
 
 /**
- * The limits of a network's accounts with neither GitHub nor a card, all
+ * The limits of a network's unverified accounts, all
  * together (`soft`: the least a create offers). A request that makes something
  * is also noted as the network of any Free account (`freeNetworks.ts`). A model
  * call isn't: its request is rebuilt from the viewer's address, with nothing to
@@ -97,30 +97,36 @@ export async function unverifiedLimit(
   }
   // A fresh network cannot undo a prior restriction or a recent global trip.
   const soft = week > CROWDED_NETWORK_ACCOUNTS || (kind === "cloud_create" && !hard && await tightUnverifiedCreates(env, account.user_id, now));
-  return { soft, refusal: hard ? fail("unverified_ip_rate_limited", "Connect GitHub or add a card to continue on this network.", 429) : null };
+  return { soft, refusal: hard ? fail("unverified_ip_rate_limited", "This network has reached its limit for unverified accounts. To continue, connect a GitHub account at least 30 days old in Settings.", 429) : null };
 }
 
 /**
  * What holds a Free account's day on DAEX Free Models below the usual bar, in one read.
- * - `unverified`: neither GitHub nor a card, and not exempt.
+ * - `unverified`: no eligible GitHub claim, card, subscription or exemption.
  * - `tight`: its network had more than `CROWDED_NETWORK_ACCOUNTS` Free accounts in the last week, with GitHub or
  *   a card or without (`freeNetworks.ts`); or it is unverified, and the spending backstop tripped in the last day or
  *   that many unverified accounts used its network (`unverifiedLimit`, which also reads networks no device reported).
  * An account the owner exempted is neither, and a paid one never is. A deleted one is held the same while its sign-in token works,
  * by the networks its deletion moved to its hash.
  */
-export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ unverified: boolean; tight: boolean }> {
+export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ paid: boolean; unverified: boolean; tight: boolean }> {
   const crowded = (table: string, at: string, only = "1") => `exists (select 1 from ${table} mine where mine.user_id in (?1, ?4) and mine.${at} >= ?3
     and (select count(*) from ${table} other where other.ip_prefix_hash = mine.ip_prefix_hash and other.${at} >= ?3 and ${only}) > ${CROWDED_NETWORK_ACCOUNTS})`;
   const row = await env.DB.prepare(`
-    select unverified, crowded or (unverified and (tripped or crowded_unverified)) as tight from (
-      select (${unverifiedSql(true)}) as unverified, ${crowded("cloud_free_ip_accounts", "seen_at", `other.counts <> ${NETWORK_COUNTS.copied}`)} as crowded,
-        ${crowded("cloud_unverified_ip_accounts", "created_at")} as crowded_unverified,
-        exists (select 1 from cloud_settings where key = 'unverified_backstop_tripped_at' and updated_at > ?2) as tripped
-      from cloud_accounts where user_id = ?1 and not ${PAID_RULES_SQL} and free_github_exempt = 0
+    select paid, unverified,
+      case when paid or free_github_exempt then 0 else
+        ${crowded("cloud_free_ip_accounts", "seen_at", `other.counts <> ${NETWORK_COUNTS.copied}`)}
+        or (unverified and (
+          exists (select 1 from cloud_settings where key = 'unverified_backstop_tripped_at' and updated_at > ?2)
+          or ${crowded("cloud_unverified_ip_accounts", "created_at")}
+        ))
+      end as tight
+    from (
+      select (${PAID_RULES_SQL}) as paid, free_github_exempt, (${unverifiedSql(true)}) as unverified
+      from cloud_accounts where user_id = ?1
     )
-  `).bind(userId, now - DAY, now - 7 * DAY, await deletedAccountKey(userId)).first<{ unverified: number; tight: number }>();
-  return { unverified: row?.unverified === 1, tight: row?.tight === 1 };
+  `).bind(userId, now - DAY, now - 7 * DAY, await deletedAccountKey(userId)).first<{ paid: number; unverified: number; tight: number }>();
+  return { paid: row?.paid === 1, unverified: row?.unverified === 1, tight: row?.tight === 1 };
 }
 
 /** Whether a new computer of an unverified account gets the least a create offers (`soft`). A verified account is held on DAEX Free Models only (`freeAccountLimits`). */

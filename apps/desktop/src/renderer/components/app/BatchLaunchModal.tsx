@@ -1,3 +1,4 @@
+import { isAdeFreeModelId, ADE_FREE_MODELS_CHAT_ONLY_MESSAGE } from "../../../shared/adeFreeModels";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, GitBranch, GithubLogo, Plus, Rocket, WarningCircle } from "@phosphor-icons/react";
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
@@ -212,9 +213,6 @@ export type BatchLaunchMachine = {
   /** The batch goes to ADE Cloud: a new computer of this size for each lane. */
   adeCloud?: { sizeId: CloudSizeId; os?: "linux" | "mac"; originUrl: string | null } | null;
 };
-
-/** A batch of CLI sessions can't start on ADE Cloud: the composer starts that one. */
-const ADE_CLOUD_NO_CLI_BATCH = `CLI sessions start on ${BRAND.CLOUD_NAME} from the composer, one at a time. Pick Chat for this batch.`;
 
 function launchButtonLabel(laneOnly: boolean, count: number): string {
   if (laneOnly) return count === 1 ? "Create lane" : `Create ${count} lanes`;
@@ -483,6 +481,10 @@ export function BatchLaunchModal({
         targetsAnotherMachine: adeCloudPicked || targetPin?.kind === "remote",
       });
       const target = resolveHarnessLaunchTarget(config.presetId, harnessPresets);
+      if (!laneOnly && config.sessionType === "cli" && (isAdeFreeModelId(config.modelId) || isAdeFreeModelId(target?.launchModelId))) {
+        showToast({ tone: "error", title: ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, message: "Choose a CLI model." });
+        return;
+      }
       if (config.presetId && !target) {
         showToast({
           tone: "error",
@@ -524,10 +526,9 @@ export function BatchLaunchModal({
 
   const conflictCount = includedIssues.filter((issue) => conflicts.has(launchIssueIdentity(issue))).length;
   const launchCount = includedIssues.length;
-  // ADE Cloud: free computers for every lane first, and no CLI session.
-  const cliOnAdeCloud = adeCloudPicked && !laneOnly && includedIssues.some((issue) => {
-    const state = perIssue[launchIssueIdentity(issue)];
-    return (multiIssue ? state?.sessionType : defaultConfig.sessionType) === "cli";
+  const needsModel = !laneOnly && includedIssues.some((issue) => {
+    const config = multiIssue ? perIssue[launchIssueIdentity(issue)] : defaultConfig;
+    return !config?.modelId.trim() || (config.sessionType === "cli" && isAdeFreeModelId(config.modelId));
   });
   const adeCloudTier = adeCloud.tiers.find((tier) => tier.id === adeCloud.tierId) ?? null;
   // On a Mac, each chat's provider as the catalog lists it: one the Mac can't run holds the whole batch, in the server's words.
@@ -536,11 +537,12 @@ export function BatchLaunchModal({
       const modelId = (multiIssue ? perIssue[launchIssueIdentity(issue)]?.modelId : defaultConfig.modelId)?.trim();
       if (!modelId) return null;
       const { provider } = resolveLaunchProviderAndModel(modelId);
-      return cloudMacProviderRefusal(adeCloud.macOffer, provider, "chat", providerDisplayName(provider));
+      const mode = (multiIssue ? perIssue[launchIssueIdentity(issue)]?.sessionType : defaultConfig.sessionType) ?? "chat";
+      return cloudMacProviderRefusal(adeCloud.macOffer, provider, mode, providerDisplayName(provider));
     }).find((refusal): refusal is string => refusal != null) ?? null
     : null;
   const adeCloudProblem = adeCloudPicked
-    ? adeCloudCapacityProblem(adeCloud.account, adeCloud.tierId, adeCloud.os) ?? (cliOnAdeCloud ? ADE_CLOUD_NO_CLI_BATCH : null) ?? macProviderRefusal
+    ? adeCloudCapacityProblem(adeCloud.account, adeCloud.tierId, adeCloud.os, !laneOnly) ?? macProviderRefusal
     : null;
   const adeCloudChoice: AdeCloudLaneChoice | null = adeCloud.offered
     ? {
@@ -901,7 +903,7 @@ export function BatchLaunchModal({
         <Button type="button" variant="outline" casing="sentence" onClick={() => onOpenChange(false)}>
           Cancel
         </Button>
-        <Button type="button" variant="primary" casing="sentence" disabled={launchCount === 0 || !selectedMachineId || Boolean(adeCloudProblem)} onClick={handleLaunch}>
+        <Button type="button" variant="primary" casing="sentence" disabled={launchCount === 0 || needsModel || !selectedMachineId || Boolean(adeCloudProblem)} onClick={handleLaunch}>
           {laneOnly ? <Plus size={13} weight="fill" /> : <Rocket size={13} weight="fill" />}
           {launchButtonLabel(laneOnly, launchCount)}
         </Button>

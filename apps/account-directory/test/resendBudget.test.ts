@@ -86,7 +86,7 @@ function setup() {
     }), env),
     setCap: (value: string) => data.exec("insert or replace into cloud_settings (key, value, updated_at) values ('resend_daily_soft_cap', ?, 1)", value),
     welcomeRows: () => data.rows("select user_id, attempts, claimed_at, outcome from welcome_emails order by user_id"),
-    critical: () => sendCloudEmail(env, { userId: "critical", subject: "Your computer is deleted tomorrow", text: "Open it to keep it.", failure: { event: "cloud.idle_cleanup_email_failed" } }),
+    critical: (kind = "idle_warning") => sendCloudEmail(env, { userId: "critical", kind, subject: "Your computer is deleted tomorrow", text: "Open it to keep it.", failure: { event: "cloud.idle_cleanup_email_failed" } }),
   };
 }
 
@@ -209,9 +209,13 @@ it("Resend's used-up quota stops the emails that can wait at the first refusal, 
   await t.critical();
   vi.setSystemTime(MIDNIGHT + DAY + MINUTE);
   resend = { day: new Date().toISOString().slice(0, 10), used: 100 };
-  await t.critical();
+  await t.critical("private_kind");
   await t.critical();
   expect(reports()).toEqual(Array(3).fill("cloud.email_quota_spent"));
+  expect(sentry.mock.calls.map(([, options]) => [options.tags.failure_kind, options.extra.trackedUsed])).toEqual([
+    ["welcome", 0], ["idle_warning", 3], ["other", 0],
+  ]);
+  expect(JSON.stringify(sentry.mock.calls)).not.toMatch(/private_kind|person\.test|deleted tomorrow/);
   // A failure of any other kind is each sender's own to report.
   answers.push(() => Response.json({ name: "internal_server_error" }, { status: 500 }));
   await t.critical();

@@ -3,7 +3,7 @@ import { useAppStore } from "../../../state/appStore";
 import { useAppearanceStore } from "../../../state/appearanceStore";
 import { usePrefersReducedMotion } from "../../../hooks/usePrefersReducedMotion";
 import { useWindowInFront } from "../../../hooks/useWindowInFront";
-import { ADE_TIPS, runTipAction, settingTipAction, tipActionAvailable, type AdeTipId } from "../../../onboarding/adeTips";
+import { ADE_TIPS, runTipAction, settingTipAction, tipActionAvailable, type AdeTipAction, type AdeTipId } from "../../../onboarding/adeTips";
 import { markTipTried } from "../../../onboarding/situationalSuggestions";
 import { useGoTo } from "../../onboarding/spotlight/useGoTo";
 import "./whatsNewFeature.css";
@@ -47,6 +47,8 @@ type Framed = {
   callouts?: readonly Callout[];
   /** A scout's still (`assets/bots/stills-192`), peeking over the window's top edge. */
   scout?: string;
+  /** A live character floating at the window's top corner, over it (a Lead's own avatar). */
+  character?: ReactNode;
 };
 
 type WhatsNewFeatureProps = {
@@ -57,23 +59,26 @@ type WhatsNewFeatureProps = {
   headline: string;
   sentence: string;
   /**
-   * The button: an ADE Tips entry whose action it runs, or a settings card
-   * (`settingsManifest` id) it goes to and rings, with `hint` on the ring.
+   * The button: an ADE Tips entry whose action it runs, a settings card
+   * (`settingsManifest` id) it goes to and rings, with `hint` on the ring, or
+   * a place of its own.
    */
-  action?: { tipId: AdeTipId; label: string } | { setting: string; hint: string; label: string };
+  action?: { tipId: AdeTipId; label: string } | { setting: string; hint: string; label: string } | { go: AdeTipAction; label: string };
 } & (
   | ({ picture: Picture; recording?: never; scene?: never } & Framed)
   | ({ recording: Recording; picture?: never; scene?: never } & Framed)
   /** A drawn scene in place of a picture; it fills the picture's half. */
-  | { scene: ReactNode; picture?: never; recording?: never; callouts?: never; scout?: never }
+  | { scene: ReactNode; picture?: never; recording?: never; callouts?: never; scout?: never; character?: never }
 );
 
-export function WhatsNewFeature({ close, place, headline, sentence, picture, recording, scene, action, callouts, scout }: WhatsNewFeatureProps) {
+export function WhatsNewFeature({ close, place, headline, sentence, picture, recording, scene, action, callouts, scout, character }: WhatsNewFeatureProps) {
   const goTo = useGoTo();
   const hasProject = useAppStore((state) => state.project != null);
   const tip = action && "tipId" in action ? ADE_TIPS.find((entry) => entry.id === action.tipId) : undefined;
   const setting = action && "setting" in action ? action : null;
-  const target = tip?.action ?? (setting ? settingTipAction(setting.setting, setting.hint) : undefined);
+  const target = tip?.action
+    ?? (action && "go" in action ? action.go : undefined)
+    ?? (setting ? settingTipAction(setting.setting, setting.hint) : undefined);
   const canRun = tipActionAvailable(target);
   const run = useCallback(() => {
     if (!target) return;
@@ -108,6 +113,7 @@ export function WhatsNewFeature({ close, place, headline, sentence, picture, rec
             {callouts?.map((callout, index) => (
               <CalloutCard key={callout.spot} callout={callout} order={index} />
             ))}
+            {character ? <div className="ade-wnf-character">{character}</div> : null}
           </div>
         )}
       </figure>

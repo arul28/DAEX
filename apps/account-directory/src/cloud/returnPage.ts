@@ -170,8 +170,8 @@ function contentFor(kind: ReturnKind, plan: CloudPaidPlanId | null): Content {
       return {
         title: "Card saved",
         eyebrow: "Card saved",
-        heading: "Your free credits are on.",
-        lede: "You weren't charged. They show in DAEX in a moment.",
+        heading: "You weren't charged.",
+        lede: "Return to DAEX to check your account.",
         body: "",
         tiles: [tile(LINKS.firstLane, "lane", "Start your first cloud lane"), tile(LINKS.hours, "hours", "How credits work")],
       };
@@ -180,7 +180,7 @@ function contentFor(kind: ReturnKind, plan: CloudPaidPlanId | null): Content {
         title: "Nothing changed",
         eyebrow: "No card saved",
         heading: "Nothing changed.",
-        lede: "You left before saving a card. Your free credits start when your GitHub account is 30 days old.",
+        lede: "You left before saving a card. You can try again in DAEX.",
         body: "",
         tiles: [tile(LINKS.hours, "hours", "How credits work")],
       };

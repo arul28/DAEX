@@ -68,7 +68,9 @@ between steps rather than in a loop. Common requests:
   `daex chat create --lane <lane> --provider claude --instance <account> --model <id> --prompt "…"`.
 - **Use another machine's accounts.** Read them with `--machine <name>`, then
   start the chat there: `daex chat create --machine <name> --lane <lane there> --provider claude --instance <account> --model <id> …`.
-  An offline machine answers with an error and can't take chats either.
+  For a Claude subscription, choose one of the person's own computers signed
+  in to Claude Code. DAEX Cloud accepts subscriptions in Claude CLI sessions
+  only. An offline machine can't take chats.
 
 The same login on two machines is one quota; `--all-machines` says so under the
 table. Providers without a limits source (Droid, Qwen, Pi, Devin, generic ACP)
@@ -78,7 +80,7 @@ is read only while a usage surface is on screen or during its turns.
 ## Continuing on another account
 
 When the user asks to keep going now on another account, move the same chat
-(same thread, nothing restarted) instead of starting a new one:
+(same conversation, nothing restarted) instead of starting a new one:
 
 ```bash
 daex chat continue-on-account <session>                 # an account that still has room; exit 1 when none has

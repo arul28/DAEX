@@ -16,6 +16,8 @@ let cloudServerLog = Logger(subsystem: "com.ade.ios", category: "cloud")
 final class CloudSavedRosters {
   struct Inputs: Equatable {
     var chats: [CloudSavedChatRow] = []
+    /// Lanes the lists leave out, as a computer's own roster does.
+    var archivedLaneIds: Set<String> = []
     var instances: [CloudServerInstance] = []
     var overviews: [String: CloudProjectOverview] = [:]
     var scoutChatIds: Set<String> = []
@@ -611,6 +613,8 @@ struct CloudPhoneAccount: Decodable, Equatable {
     }
     let instanceId: String
     let name: String?
+    /// A computer a chat borrowed, as a sentence names it. An older server leaves it out.
+    let borrowed: String?
     let deletesAt: Double
     let laneName: String?
     let branch: String?
@@ -630,7 +634,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let held: Held?
 
     private enum CodingKeys: String, CodingKey {
-      case instanceId, name, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
+      case instanceId, name, borrowed, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
     }
 
     init(from decoder: Decoder) throws {
@@ -638,6 +642,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       instanceId = try c.decode(String.self, forKey: .instanceId)
       deletesAt = try c.decode(Double.self, forKey: .deletesAt)
       name = c.lenient(String.self, forKey: .name)
+      borrowed = c.lenient(String.self, forKey: .borrowed)
       laneName = c.lenient(String.self, forKey: .laneName)
       branch = c.lenient(String.self, forKey: .branch)
       idleDays = c.lenient(Int.self, forKey: .idleDays)
@@ -651,6 +656,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
 
     var displayName: String {
       if let laneName, !laneName.isEmpty { return laneName }
+      if let borrowed, !borrowed.isEmpty { return borrowed }
       if let name, !name.isEmpty { return name }
       return "Computer \(instanceId.prefix(6))"
     }
@@ -1396,6 +1402,7 @@ extension SyncService {
     unlistedBorrowersAsked = []
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
+    cloudLaneArchiveEdits = [:]
     cloudSavedChatChanges = []
     accountSessionEdits = AccountSessionEdits()
     sessionEditOrder.forget()
@@ -1596,7 +1603,7 @@ extension SyncService {
   /// For an answer that came after a wait. Signed out or another account since
   /// `owner`: nothing of it may show or stay on this phone, so it throws, and
   /// the screen that asked stops there too.
-  private func requireStillSignedIn(as owner: AccountPairingAuthorization?) throws {
+  func requireStillSignedIn(as owner: AccountPairingAuthorization?) throws {
     if let owner, AccountService.shared.isPairingCommitAuthorized(owner) { return }
     throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: "The account changed before this finished."])
   }
@@ -1757,14 +1764,18 @@ extension SyncService {
       return await Self.fetchCloudInstances(client: client)
     }()
     async let chatsTask: [CloudSavedChatRow]? = Self.fetchCloudSavedChats(client: client)
-    async let overviewTask: Void = {
-      if let origin {
-        await CloudAtRestStore.shared.refreshOverview(origin: origin, client: client)
+    // A lane just archived or restored is read back at once, in its own project.
+    let archiveOrigins = Set(cloudLaneArchiveEdits.values.compactMap(\.origin))
+    async let overviewTask: Set<String> = {
+      var read = Set<String>()
+      for origin in archiveOrigins.union([origin].compactMap { $0 }) {
+        if await CloudAtRestStore.shared.refreshOverview(origin: origin, client: client, force: archiveOrigins.contains(origin)) { read.insert(origin) }
       }
+      return read
     }()
     // Which saved chats are a scout's (`knownIdentitySessionIds`).
     async let scoutsTask: Void = BotsStore.shared.loadOnce()
-    let (instances, chats, _, _, _) = await (instancesTask, chatsTask, overviewTask, accountState, scoutsTask)
+    let (instances, chats, readOrigins, _, _) = await (instancesTask, chatsTask, overviewTask, accountState, scoutsTask)
     if !Task.isCancelled,
        AccountService.shared.isPairingCommitAuthorized(owner),
        let currentOrigin = cloudProjectOrigin,
@@ -1848,6 +1859,9 @@ extension SyncService {
       }
     }
     guard instances != nil || chats != nil else { return }
+    if instances != nil, !AccountCloudStore.shared.lanesWithoutComputerUnread {
+      dropCloudLaneArchiveEdits(readIn: readOrigins, startedAt: startTick)
+    }
     readUnlistedBorrowers()
     // Every computer that saves chats is an ADE Cloud computer: its work
     // always lists. A connected computer's cloud list says the same.
@@ -2146,7 +2160,9 @@ extension SyncService {
       }
     }
     if let activeProject,
-       let activeIdentity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName),
+       // A project DAEX hosts has no owner and name, only its address.
+       let activeIdentity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName)
+         ?? workRepoIdentity(originUrl: rosterProject(for: activeProject)?.repoOriginUrl),
        identities.contains(activeIdentity) {
       out.append(contentsOf: (try? await fetchLanes()) ?? [])
     }
@@ -2351,6 +2367,20 @@ extension SyncService {
             let deviceId = nonEmptyTrimmed(machine.deviceId) else { return false }
       return HiddenMachineStore.fleetKey(deviceId: deviceId) == fleetKey
     }
+  }
+
+  /// Pin the login to the launch computer even if the phone is driving another machine.
+  func claudeAuthHost(instanceId: String, origin: String? = nil) async -> ProviderAccountsHost? {
+    _ = await connectLaunchedCloudComputer(instanceId: instanceId, chatId: nil, origin: origin)
+    return connectedClaudeHost(instanceId: instanceId)
+  }
+
+  private func connectedClaudeHost(instanceId: String) -> ProviderAccountsHost? {
+    guard let key = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else { return nil }
+    let fleetKey = cloudFleetKey(accountMachineKey: key)
+    if focusedMachineKey == fleetKey, routeReaches(currentAddress, accountMachineKey: key) { return self }
+    guard let link = machineFleet?.connection(for: fleetKey), routeReaches(link.liveAddress, accountMachineKey: key) else { return nil }
+    return link
   }
 
   /// Whether a link's route `address` is the computer `accountMachineKey`:
@@ -2562,6 +2592,7 @@ extension SyncService {
   private func currentCloudSavedRosters() -> CloudSavedRosters {
     cloudSavedRosters.update(CloudSavedRosters.Inputs(
       chats: cloudSavedChats,
+      archivedLaneIds: Set(accountArchivedLanes.keys),
       instances: cloudServerInstances,
       overviews: CloudAtRestStore.shared.overviews,
       scoutChatIds: knownIdentitySessionIds
@@ -2576,7 +2607,8 @@ extension SyncService {
       box: saved.laneComputers[machineKey],
       instance: saved.computers[machineKey],
       sessions: saved.sessionsByMachine[machineKey.lowercased()] ?? [],
-      scoutChatIds: saved.inputs.scoutChatIds
+      scoutChatIds: saved.inputs.scoutChatIds,
+      archivedLaneIds: saved.inputs.archivedLaneIds
     )
     saved.projectsByMachine[machineKey] = built
     return built
@@ -2591,8 +2623,12 @@ extension SyncService {
     box: CloudServerInstance?,
     instance: CloudServerInstance?,
     sessions: [CloudSessionRow],
-    scoutChatIds: Set<String>
+    scoutChatIds: Set<String>,
+    archivedLaneIds: Set<String>
   ) -> [RemoteRosterProject] {
+    func isArchived(_ laneId: String?) -> Bool {
+      laneId.map(archivedLaneIds.contains) == true
+    }
     var projects: [RemoteRosterProject] = []
     var indexByOrigin: [String: Int] = [:]
     // Beside each project: the ids it lists and where each of its lanes is.
@@ -2624,7 +2660,7 @@ extension SyncService {
       projects[index].lanes.append(lane)
     }
     // A saved chat does not say it is the CTO's or a scout's.
-    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) where !scoutChatIds.contains(row.chatId) {
+    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) where !scoutChatIds.contains(row.chatId) && !isArchived(row.laneId) {
       guard let origin = row.projectKey.flatMap({ nonEmptyTrimmed($0) })?.lowercased() else { continue }
       let entry = projectIndex(for: origin, projectId: nonEmptyTrimmed(row.projectId), root: nonEmptyTrimmed(row.projectRoot))
       let laneId = nonEmptyTrimmed(row.laneId) ?? "saved-chats"
@@ -2646,11 +2682,14 @@ extension SyncService {
         let computerResting = !computerExists || (computer != nil && computer?.status != "running")
         // A subagent chat files under its parent chat, as on the computer.
         let parent = nonEmptyTrimmed(row.parentChatId)
+        let spawnKind = parent == nil ? nil : AgentChatSpawnKind(wireValue: row.spawnKind ?? "")
+        let leadRests = row.lead != nil && (row.status != "active" || computerResting)
         projects[entry].chats.append(RemoteRosterChat(
           id: row.chatId,
           laneId: laneId,
-          spawnKind: parent == nil ? nil : AgentChatSpawnKind(wireValue: row.spawnKind ?? ""),
+          spawnKind: spawnKind,
           orchestrationParentSessionId: parent,
+          reportingTakenOver: spawnKind == .peer ? row.reportingTakenOver : nil,
           title: nonEmptyTrimmed(row.title) ?? "Saved chat",
           provider: row.provider,
           model: row.model,
@@ -2659,6 +2698,7 @@ extension SyncService {
           pinned: row.pinned ? true : nil,
           lastActivityAt: activity,
           settledAt: nonEmptyTrimmed(row.settledAt),
+          statusNote: nonEmptyTrimmed(row.statusNote),
           // As on desktop: a chat that waits on the person reads Needs you, a
           // turn its computer's sleep or delete cut reads Stopped, and a turn
           // that died on an error reads Failed.
@@ -2668,11 +2708,15 @@ extension SyncService {
           lead: row.lead,
           stoppedForRest: row.status == "interrupted" || (row.status == "active" && computerResting) || (waiting && !computerExists) ? true : nil,
           snoozedUntil: nonEmptyTrimmed(row.snoozedUntil),
-          savedSettings: row.settings
+          savedSettings: row.settings,
+          savedLeadLine: leadRests
+            ? workLeadLineAtRest(restLine: row.restLine, statusNote: row.statusNote, asleep: computerResting && computerExists)
+            : nil,
+          startedAt: nonEmptyTrimmed(row.startedAt)
         ))
       }
     }
-    if let box, let laneId = box.laneId, let origin = box.projectOrigin {
+    if let box, let laneId = box.laneId, let origin = box.projectOrigin, !isArchived(laneId) {
       let entry = projectIndex(for: origin, projectId: nil, root: nil)
       if let index = laneIndexes[entry][laneId] {
         if projects[entry].lanes[index].branchRef == nil { projects[entry].lanes[index].branchRef = box.laneBranch }
@@ -2687,7 +2731,7 @@ extension SyncService {
     }
     // The saved copies of its CLI and shell sessions: read-only rows. Their
     // ids never name a live session, so a tap opens the copy.
-    for copy in sessions {
+    for copy in sessions where !isArchived(copy.laneId) {
       guard let origin = copy.projectKey.flatMap({ nonEmptyTrimmed($0) }) else { continue }
       let entry = projectIndex(for: origin, projectId: nil, root: nil)
       let laneId = nonEmptyTrimmed(copy.laneId) ?? "saved-chats"
@@ -2700,12 +2744,15 @@ extension SyncService {
       let rowId = cloudSessionCopyRowId(machineKey: copy.machineKey, sessionId: copy.sessionId)
       if listedIds[entry].insert(rowId).inserted {
         let parent = nonEmptyTrimmed(copy.parentChatId)
+        let spawnKind = parent == nil ? nil : AgentChatSpawnKind(wireValue: copy.spawnKind ?? "")
         projects[entry].chats.append(RemoteRosterChat(
           id: rowId,
           laneId: laneId,
           chatSessionId: nonEmptyTrimmed(copy.chatSessionId),
-          spawnKind: parent == nil ? nil : AgentChatSpawnKind(wireValue: copy.spawnKind ?? ""),
+          spawnKind: spawnKind,
           orchestrationParentSessionId: parent,
+          // A CLI session has no takeover of its own.
+          reportingTakenOver: spawnKind == .peer ? false : nil,
           title: nonEmptyTrimmed(copy.title) ?? (copy.isShell ? "Shell" : "CLI session"),
           provider: nil,
           model: nil,

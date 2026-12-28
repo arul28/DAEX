@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
-import { CaretLeft, CaretRight } from "@phosphor-icons/react";
+import { AppleLogo, CaretLeft, CaretRight, Clock, Cpu, HardDrive, LinuxLogo, Memory } from "@phosphor-icons/react";
 import { capitalizeCloudPhrase } from "../../../shared/adeCloud";
 import { cloudRateCompactCounted, cloudRateText, cloudTierRateNowMilli, cloudTierRatePair, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
 import {
@@ -8,6 +8,7 @@ import {
   cloudSizeInKind,
   cloudSizeKinds,
   cloudSizeNoun,
+  cloudSizeShortLabel,
   cloudTierFacts,
   cloudTierHoursAt,
   cloudTierUsesHours,
@@ -33,7 +34,7 @@ export type CloudSizesByKind = Map<CloudTier["type"], CloudSizeId>;
  * what the size shown has, runs and costs. The sizes are the ones it is given
  * (the catalog's), so a kind has as many steps as the server offers.
  *
- * The launch shelf's size button, the new-lane dialog, Settings › DAEX Cloud,
+ * The launch shelf's size button, the new-lane dialog,
  * the change-size card and a Scout's computer all use it. Each kind says what
  * it costs from, and the size its kind: a Standard and a Full computer can
  * have the same CPU and memory at very different prices.
@@ -56,7 +57,10 @@ export function CloudSizeStepper({
   extraKind = null,
   disabled = false,
   byKind,
+  compact = false,
 }: {
+  /** The prompt box uses short family labels and a compact hardware summary. */
+  compact?: boolean;
   tiers: readonly CloudTier[];
   /** The size shown. Null (not known yet) shows the first one. */
   value: CloudSizeId | null;
@@ -67,7 +71,7 @@ export function CloudSizeStepper({
   words?: CloudUnitWords;
   /** Pricing v3 (the account has `pricing`): both prices show. Null shows today's one price. */
   priced?: { view: CloudAdsView | null } | null;
-  /** The start pays the full price whatever the ads (a CLI session): every price and the time left are at it. */
+  /** The start pays the full price whatever the ads (for example, a batch): every price and the time left are at it. */
   fullPrice?: boolean;
   /** One size gets a tag: the size the computer has now. */
   markId?: CloudSizeId | null;
@@ -137,7 +141,7 @@ export function CloudSizeStepper({
   };
 
   return (
-    <div className="adecs">
+    <div className="adecs" data-compact={compact || undefined}>
       {kindCards.length > 1 ? (
         <div className="adecs-kinds" role="radiogroup" aria-label="Kind of computer" onKeyDown={kindKeys}>
           {kindCards.map((kind, index) => (
@@ -152,9 +156,18 @@ export function CloudSizeStepper({
               aria-disabled={disabled || undefined}
               onClick={() => pickKind(index)}
             >
-              <b>{kind.label}</b>
-              <span className="adecs-kind-rate kit-num" data-face="ui">{kind.rate}</span>
-              <span>{kind.runs}</span>
+              {compact ? (
+                <>
+                  {kind.key === "extra" ? <AppleLogo size={15} weight="fill" aria-hidden /> : <LinuxLogo size={15} weight="fill" aria-hidden />}
+                  <b>{kind.key === "extra" ? kind.label : `Linux ${kind.label}`}</b>
+                </>
+              ) : (
+                <>
+                  <b>{kind.label}</b>
+                  <span className="adecs-kind-rate kit-num" data-face="ui">{kind.rate}</span>
+                  <span>{kind.runs}</span>
+                </>
+              )}
             </button>
           ))}
         </div>
@@ -179,12 +192,16 @@ export function CloudSizeStepper({
             >
               <span className="adecs-face-title">
                 <CloudSizeIcon tier={shown.id} size={20} />
-                <b>{CLOUD_KIND_LABELS[shown.type]} · {shown.cpu} CPU · {shown.memoryGb} GB</b>
+                <b>{compact ? cloudSizeShortLabel(shown) : `${CLOUD_KIND_LABELS[shown.type]} · ${shown.cpu} CPU · ${shown.memoryGb} GB`}</b>
                 {shown.id === markId ? <span className="kit-tag" data-tone="accent">{markLabel}</span> : null}
               </span>
-              <span className="adecs-face-sub">
-                {[isCloudTierId(shown.id) ? shown.label : null, shown.diskMaxGb != null ? `Disk up to ${shown.diskMaxGb} GB` : null].filter(Boolean).join(" · ")}
-              </span>
+              {compact ? (
+                <CloudHardware cpu={shown.cpu} memoryGb={shown.memoryGb} diskGb={shown.diskMaxGb} />
+              ) : (
+                <span className="adecs-face-sub">
+                  {[isCloudTierId(shown.id) ? shown.label : null, shown.diskMaxGb != null ? `Disk up to ${shown.diskMaxGb} GB` : null].filter(Boolean).join(" · ")}
+                </span>
+              )}
               {/* Its row stays with one step too, so the arrows keep their place from kind to kind. */}
               <span className="adecs-pips" aria-hidden>
                 {steps.length > 1 ? steps.map((step) => <i key={step.id} data-on={step.id === shown.id || undefined} />) : null}
@@ -193,6 +210,7 @@ export function CloudSizeStepper({
             <StepArrow side="bigger" to={steps[at + 1] ?? null} disabled={disabled} onStep={() => pickStep(at + 1)} />
           </div>
           <StepFacts
+            compact={compact}
             id={factsId}
             tier={shown}
             leftMilli={leftMilli}
@@ -250,7 +268,8 @@ function StepArrow({ side, to, disabled, onStep }: { side: "smaller" | "bigger";
 }
 
 /** What the size shown costs, how long the hours left last on it, and what it runs. */
-function StepFacts({ id, tier, leftMilli, words, v3, view, refusal }: {
+function StepFacts({ compact, id, tier, leftMilli, words, v3, view, refusal }: {
+  compact: boolean;
   id: string;
   tier: CloudTier;
   leftMilli: number | null;
@@ -265,17 +284,29 @@ function StepFacts({ id, tier, leftMilli, words, v3, view, refusal }: {
   // The price this start pays now: with ads while they are on, unless it pays the full one.
   const nowMilli = cloudTierRateNowMilli(tier, view);
   const withAds = nowMilli !== tier.multiplierMilli;
-  const price = v3 ? cloudRateText(cloudTierRatePair(tier), view, words) : facts.rateLine;
+  const price = v3 || compact ? cloudRateText(cloudTierRatePair(tier), view, words) : facts.rateLine;
   const left = !cloudTierUsesHours(tier) ? { big: "Unlimited", rest: "hours" }
     : nowMilli <= 0 ? { big: "Unlimited", rest: "with ads" }
     : leftMilli == null ? null
     : { big: cloudTierHoursAt({ multiplierMilli: nowMilli }, leftMilli), rest: withAds ? "left at this size with ads" : "left at this size" };
   return (
     <div id={id} className="adecs-facts">
-      {left ? <span className="adecs-left"><b className="kit-num" data-face="ui">{left.big}</b> {left.rest}</span> : null}
+      {left ? <span className="adecs-left">{compact ? <Clock size={14} aria-hidden /> : null}<b className="kit-num" data-face="ui">{left.big}</b> {compact ? left.big === "Unlimited" ? "" : "left" : left.rest}</span> : null}
       <span className="adecs-price kit-num" data-face="ui">{capitalizeCloudPhrase(price)}</span>
       <span className="adecs-runs">{facts.runs}</span>
       {refusal ? <span style={{ color: noticeTone("warning").text }}>{refusal}</span> : null}
+    </div>
+  );
+}
+
+export function CloudHardware({ cpu, memoryGb, diskGb, mac = false }: {
+  cpu: number; memoryGb: number; diskGb?: number | null; mac?: boolean;
+}) {
+  return (
+    <div className="adecs-hardware">
+      <span><Cpu aria-hidden />{cpu} CPU</span>
+      <span><Memory aria-hidden />{memoryGb} GB RAM</span>
+      {diskGb != null ? <span><HardDrive aria-hidden />{mac ? `${diskGb} GB drive` : `${diskGb} GB max disk`}</span> : null}
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -50,6 +51,18 @@ afterEach(async () => {
 });
 
 describe("providerInstanceStore", () => {
+  it("keeps the defaults and reports only a malformed registry, once across repeated reads", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { store } = makeStore();
+      const defaults = store.list();
+      expect(issues).toEqual([]);
+      fs.writeFileSync(store.registryPath, "{private-fixture");
+      expect(store.list()).toEqual(defaults);
+      expect(store.list()).toEqual(defaults);
+      expect(issues).toEqual([["brain", "provider_registry", "malformed"]]);
+    });
+  });
+
   it("synthesizes one default account per provider with no file on disk", () => {
     const { store, homeDir } = makeStore();
 
@@ -664,43 +677,34 @@ describe("providerInstanceStore", () => {
     expect(store.loginCommand("codex").env).toEqual({});
   });
 
-  // A person's own computer holds the passes they turned on for it, but
-  // "New chats" stays on their own login; a pass default that leaves after the
-  // person signed in to the same email moves to that login.
-  it("keeps a person's own default when passes come and go on their computer", async () => {
-    const { store } = makeStore({
-      readAccount: async (_provider, configHome) => (configHome.includes("provider-homes") && !configHome.includes("pass-") ? { email: "a@example.test" } : {}),
+  it("retires legacy passes without losing chat history or changing a native default", async () => {
+    const { store, adeDir } = makeStore({
+      readAccount: async (_provider, configHome) => configHome.includes("provider-homes") ? { email: "a@example.test" } : {},
     });
-    const pass = {
-      id: "pass-a0a0a0a0a0a1", key: "claude-pass/a0a0a0a0a0a1", email: "a@example.test", check: "match" as const,
-      expiresAt: Date.now() + 86_400_000, createdAt: Date.now() - 60_000,
-    };
-
-    expect(store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: null, preserveLocalDefault: true }).added).toEqual([pass.id]);
-    expect(store.list("claude").map((instance) => instance.id)).toContain(pass.id);
-    expect(store.cloudPassOf(pass.id)?.key).toBe(pass.key);
-    // Pass accounts are managed through the pass setting, never native login/logout/remove.
-    expect(() => store.loginCommand(pass.id)).toThrow(/Claude pass/);
-    expect(() => store.logoutCommand(pass.id)).toThrow(/Claude pass/);
-    expect(() => store.remove(pass.id)).toThrow(/Claude pass/);
-    // No default set means the base account holds it: a pass never takes it.
-    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe("claude");
-
-    // The pass was the default (as a cloud computer sets it), then the person signed in here to the same email.
-    store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: null });
-    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(pass.id);
     const own = store.create({ provider: "claude", label: "Own" }).instance;
     await store.refreshAccounts("claude");
-    const removed = store.syncCloudPasses({ passes: [], defaultId: null, smartBalance: null, preserveLocalDefault: true });
-    expect(removed.removed).toEqual([pass.id]);
-    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(own.id);
-    // Removed pass records its email so existing chats migrate to the same-email native login.
-    expect(store.removedAccount("claude", pass.id)?.label).toBe("a@example.test");
+    store.setProviderSettings("claude", { smartBalance: true });
+    const id = "pass-a0a0a0a0a0a1";
+    const configHome = path.join(adeDir, "provider-homes", "claude", id);
+    const registry = JSON.parse(fs.readFileSync(store.registryPath, "utf8"));
+    registry.instances.push({
+      id, configHome, provider: "claude", label: id, createdAt: new Date().toISOString(),
+      cloudPass: { key: "claude-pass/a0a0a0a0a0a1", email: "a@example.test", check: "match", expiresAt: Date.now() },
+    });
+    registry.defaults.claude = id;
+    fs.writeFileSync(store.registryPath, JSON.stringify(registry));
+    expect(() => store.loginCommand(id)).toThrow(/Claude pass/);
+    expect(() => store.logoutCommand(id)).toThrow(/Claude pass/);
+    expect(() => store.remove(id)).toThrow(/Claude pass/);
 
-    // A pass that comes back never takes "New chats" from that login and clears its removed mark.
-    store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: true, preserveLocalDefault: true });
-    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(own.id);
-    expect(store.removedAccount("claude", pass.id)).toBeNull();
+    store.retireClaudePassAccounts();
+    expect(store.list("claude").map((instance) => instance.id)).not.toContain(id);
+    expect(store.removedAccount("claude", id)).toMatchObject({ label: "a@example.test", configHome });
+    expect(store.getDefault("claude").id).toBe(own.id);
+    expect(store.getProviderSettings("claude").smartBalance).toBe(true);
+    const migrated = fs.readFileSync(store.registryPath, "utf8");
+    store.retireClaudePassAccounts();
+    expect(fs.readFileSync(store.registryPath, "utf8")).toBe(migrated);
   });
 
   it("removes someone else's login from the machine's own account without keeping a trace or using it", async () => {

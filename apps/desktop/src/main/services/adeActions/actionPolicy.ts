@@ -19,6 +19,7 @@ import { splitAccountDeviceSettingKey } from "../../../shared/accountSettingsSco
 import { LANE_SHARE_DEFAULT_RIGHTS_KEY, LANE_SHARE_PERSON_ONLY_MESSAGE } from "../../../shared/laneShareRights";
 import { PASSWORDS_CLOUD_SETTING_KEY } from "../../../shared/types/passwords";
 import { DEVICE_PICK_KINDS, devicePickSettingKey } from "../../../shared/devicePicks";
+import { MACHINE_CHECKS_PERSON_ONLY_MESSAGE, MACHINE_CHECKS_SETTING_PREFIX } from "../../../shared/machineChecksTrust";
 import { AGENT_CLOUD_HOME_FORBIDDEN, AUTOMATION_ACCOUNT_SETTING_PREFIXES } from "../../../shared/automationHome";
 import type { AdeActionDomain } from "./domains";
 import { BRAND } from "../../../shared/brand";
@@ -154,7 +155,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   keep_awake: { only: ["getSnapshot", ...USER_SETTING_WRITES.keep_awake.actions] },
   // The machine's default shell for the user's own terminals is the user's
   // choice. Agents can read it; only user clients change it.
-  pty: { only: [...USER_SETTING_WRITES.pty.actions] },
+  pty: { only: ["createAuthTerminal", "authTerminal", "releaseSignInHold", ...USER_SETTING_WRITES.pty.actions] },
   // A provider sign-in kept for new cloud machines is the person's; agents
   // read which are kept (never a value) and change none.
   cloud: { only: [...USER_SETTING_WRITES.cloud.actions] },
@@ -426,6 +427,7 @@ const ROLE_ORDER: Record<AdeActionRole, number> = {
  * call them; refused to agent callers by the RPC server and to automations.
  */
 export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly string[]>> = {
+  pty: ["createAuthTerminal", "authTerminal", "releaseSignInHold"],
   ios_simulator: APPLE_USER_ONLY_ACTIONS,
   // The view link drives the phone from a window.
   cloud_phone: CLOUD_PHONE_USER_ONLY_ACTIONS,
@@ -456,9 +458,9 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   cto_memory: ["undoLearned", "updateNotes", "writeSkill", "deleteSkill", "recallArchived", "tidy"],
   // Deleting a scout is final for every client (a tombstone), so only the person does it.
   bots: ["deleteBot"],
-  // Promoting/demoting a DAEX Lead and drawing its avatar are the person's
-  // calls: an agent must not turn a chat into a Lead or spend helper turns
-  // generating avatars.
+  // Changing or ending a DAEX Lead and drawing its avatar are the person's
+  // calls. An agent may only make its own chat a Lead, which the action server
+  // allows by itself (`agentSetLeadArgs`), but not for an automation's own chat.
   session: ["setLead", "generateLeadAvatar"],
   // Dropping a deleted lane's saved work means it can no longer be restored.
   lane: ["removeDeletedLane"],
@@ -590,8 +592,14 @@ export function personOnlyAccountSettingRefusal(
   }
   // One computer's own copy of a setting is guarded like the setting.
   const plainKey = splitAccountDeviceSettingKey(key.trim())?.key ?? key.trim();
+  if (plainKey === "mcp.access" || plainKey.startsWith("mcp.access.") || plainKey === "mcp.off" || plainKey === "mcp.servers") {
+    return { kind: "policy", message: "Use the MCP connection card or let the person manage connections in Settings." };
+  }
   if (PERSON_ONLY_ACCOUNT_SETTINGS.has(plainKey)) {
     return { kind: "policy", message: LANE_SHARE_PERSON_ONLY_MESSAGE };
+  }
+  if (plainKey.startsWith(MACHINE_CHECKS_SETTING_PREFIX)) {
+    return { kind: "policy", message: MACHINE_CHECKS_PERSON_ONLY_MESSAGE };
   }
   if (AUTOMATION_ACCOUNT_SETTING_PREFIXES.some((prefix) => plainKey.startsWith(prefix))) {
     return { kind: "policy", message: AGENT_CLOUD_HOME_FORBIDDEN };
@@ -1025,6 +1033,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "refreshSnapshots",
     "removeDeletedLane",
     "restoreDeletedLane",
+    "deleteGithubBranch",
     "rebaseAbort",
     "rebasePush",
     "rebaseRollback",
@@ -1867,6 +1876,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "writeWorkspaceText",
   ],
   pty: [
+    "createAuthTerminal", "authTerminal",
     "create",
     "dispose",
     "getShellSettings",

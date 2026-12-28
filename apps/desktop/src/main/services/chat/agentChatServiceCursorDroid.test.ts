@@ -447,7 +447,7 @@ describe("createAgentChatService", () => {
       return;
     }
     expect(mockState.cursorSdkSendCalls.length).toBe(sendCallCountBeforeAnswer + 1);
-    expect(mockState.cursorSdkSendCalls.at(-1)?.promptText).toContain(followup);
+    expect(String(mockState.cursorSdkSendCalls.at(-1)?.promptText).split(followup)).toHaveLength(2);
     // The follow-up is model-only: it never shows as something the user typed.
     expect(events.some((event) => event.event.type === "user_message" && event.event.text.includes(followup))).toBe(false);
   });
@@ -900,19 +900,20 @@ describe("createAgentChatService", () => {
     }
   });
 
-  // A decline with an allow option beside it (`--deny --answers-json`) still cancels.
   it.each([
     ["an accept", { decision: "accept" }, "proceed_once"],
+    ["an accept with a typed refusal", { decision: "accept", responseText: "cancel" }, "cancel"],
+    ["an allow pick with a typed refusal", { decision: "accept", answers: { decision: "proceed_once" }, responseText: "cancel" }, "cancel"],
+    ["a retry with an explicit remembered pick", { decision: "accept", answers: { decision: "proceed_always" } }, "proceed_always"],
     ["a decline with an allow pick", { decision: "decline", answers: { decision: ["proceed_once"] } }, "cancel"],
   ] as const)("lists and resolves a live Droid SDK permission card on %s", async (_label, reply, selectedOption) => {
     let finishTurn = () => {};
     mockState.droidPromptGate = new Promise<void>((resolve) => { finishTurn = resolve; });
-    const { service } = createService();
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
     const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "droid",
-      model: "custom:claude-sonnet-5-thinking-32000",
-      modelId: "droid/custom:claude-sonnet-5-thinking-32000",
+      laneId: "lane-1", provider: "droid",
+      model: "custom:claude-sonnet-5-thinking-32000", modelId: "droid/custom:claude-sonnet-5-thinking-32000",
     });
 
     try {
@@ -925,39 +926,37 @@ describe("createAgentChatService", () => {
         expect(typeof mockState.droidPooled?.bridge.onPermissionRequest).toBe("function");
       });
 
+      const itemId = "droid-permission-card";
+      const remembered = selectedOption === "proceed_always";
+      const allow = remembered ? { label: "Always allow", value: "proceed_always" } : { label: "Allow once", value: "proceed_once" };
       const permissionResponse = mockState.droidPooled.bridge.onPermissionRequest({
-        id: "droid-permission-card",
+        id: itemId,
         title: "Read file",
         summary: "Read README.md",
         toolName: "Read",
         toolInput: { filePath: "README.md" },
         toolUseIds: ["tool-use-1"],
-        options: [
-          { label: "Allow once", value: "proceed_once" },
-          { label: "Cancel", value: "cancel" },
-        ],
+        options: [allow, { label: "Cancel", value: "cancel" }],
         raw: { filePath: "README.md" },
       });
-
+      const receipts = () => events.flatMap(({ event }) =>
+        event.type === "pending_input_resolved" && event.itemId === itemId ? [event.resolution] : []);
+      if (remembered) {
+        await expect(service.respondToInput({ sessionId: session.id, itemId, decision: "accept" }))
+          .rejects.toMatchObject({ adeExpected: "user" });
+        await expect(service.respondToInput({ sessionId: session.id, itemId, decision: "accept", responseText: "proceed_always" }))
+          .rejects.toMatchObject({ adeExpected: "user" });
+        expect(receipts()).toEqual([]);
+      }
       expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([
         expect.objectContaining({
-          itemId: "droid-permission-card",
-          source: "droid",
-          kind: "permissions",
-          blocking: true,
-          options: expect.arrayContaining([
-            expect.objectContaining({ label: "Allow once", value: "proceed_once" }),
-          ]),
+          itemId, source: "droid", kind: "permissions", blocking: true,
+          options: expect.arrayContaining([expect.objectContaining(allow)]),
         }),
       ]);
-
-      await service.respondToInput({
-        sessionId: session.id,
-        itemId: "droid-permission-card",
-        ...reply,
-      } as Parameters<typeof service.respondToInput>[0]);
-
+      await service.respondToInput({ sessionId: session.id, itemId, ...reply } as Parameters<typeof service.respondToInput>[0]);
       await expect(permissionResponse).resolves.toEqual({ selectedOption });
+      expect(receipts()).toEqual([selectedOption === "cancel" ? "declined" : "accepted"]);
       expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
       finishTurn();
       await expect(turnPromise).resolves.toBeUndefined();

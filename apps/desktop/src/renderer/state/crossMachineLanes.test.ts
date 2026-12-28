@@ -19,6 +19,7 @@ import {
   cancelCrossMachineOptimisticChatSession,
   patchCrossMachineSessionsWorkGroup,
   reconcileCrossMachineOptimisticSessions,
+  refreshCrossMachineSessionsForBinding,
   resetCrossMachineLaneSyncForTest,
   retainCrossMachineHydratedSession,
   selectOtherMachineBranchStates,
@@ -1210,6 +1211,98 @@ describe("a change of another machine's sessions that names none (ADE Web's sync
     await vi.advanceTimersByTimeAsync(500);
     expect(listReads).toEqual(["target-studio", "target-studio", "target-studio"]);
     feeds.disposeSessionFeeds();
+  });
+
+  it("evicts deleted remote rows immediately across coalesced/hidden bursts and revalidates vanished hydrated Leads on full reads", async () => {
+    vi.useFakeTimers();
+    const binding = { kind: "remote", key: "remote:target-studio:proj", targetId: "target-studio", projectId: "proj", runtimeName: "Studio", transport: "paired", rootPath: "/repo", displayName: "repo" } as OpenProjectBinding;
+    let changed!: (event: TerminalSessionChangedEvent) => void;
+    let chatEvent!: (envelope: { sessionId: string; event: { type: string } }) => void;
+    const dropped: string[][] = [];
+    let visible = true;
+    const deletedLead = makeSession({
+      id: "lead-deleted",
+      status: "running",
+      runtimeState: "running",
+      lead: { enabled: true } as unknown as TerminalSessionSummary["lead"],
+    });
+    const aliveOffPage = makeSession({
+      id: "settled-alive",
+      status: "running",
+      runtimeState: "idle",
+      settledAt: "2026-07-19T08:00:00.000Z",
+    });
+    const liveRow = makeSession({ id: "live-1", status: "running", runtimeState: "idle" });
+    const getSession = vi.fn(async (id: string) => (id === "settled-alive" ? aliveOffPage : null));
+    const listSessions = vi.fn(async () => [liveRow]);
+    window.ade = {
+      agentChat: {
+        onEvent: vi.fn((cb: typeof chatEvent) => {
+          chatEvent = cb;
+          return () => {};
+        }),
+      },
+      sessions: {
+        onChanged: vi.fn((cb: typeof changed) => {
+          changed = cb;
+          return () => {};
+        }),
+        get: getSession,
+        list: listSessions,
+      },
+    } as never;
+
+    const feeds = createSessionFeeds({
+      attached: () => true,
+      visible: () => visible,
+      generation: () => 1,
+      slice: () => useAppStore.getState().crossMachineLanesByMachineId["target-studio"],
+      connection: () => ({ target: { id: "target-studio" }, connectedAt: "2026-07-20T10:00:00.000Z", state: "connected" } as never),
+      readTimeoutMs: () => 5_000,
+      withTimeout: (promise) => promise,
+      trackCall: (_machineId, promise) => promise,
+      callInFlight: () => false,
+      bindingForSlot: () => binding,
+      mergeSessions: () => undefined,
+      onSessionsDropped: (_binding, ids) => dropped.push([...ids]),
+      readSlot: () => undefined,
+      coalesceMs: 100,
+    });
+    feeds.syncSessionFeeds(new Map([[binding.key, { slotId: "target-studio", binding }]]));
+
+    // Chat lifecycle event + deleted event in the same window, plus delete while hidden:
+    // both must drop immediately before runEventReads coalesces or clears.
+    chatEvent({ sessionId: "lead-deleted", event: { type: "turn_completed" } });
+    changed({ sessionId: "lead-deleted", reason: "deleted" });
+    visible = false;
+    changed({ sessionId: "child-deleted-hidden", reason: "deleted" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(dropped).toEqual([["lead-deleted"], ["child-deleted-hidden"]]);
+    feeds.disposeSessionFeeds();
+
+    // Even when a delete event was completely missed, a full refresh revalidates
+    // missing retained rows via sessions.get, evicts the gone Lead, and keeps live off-page rows.
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      targetId: "target-studio",
+      projectId: "proj",
+      binding,
+      online: true,
+      lanes: [makeLane()],
+      sessions: [liveRow],
+    });
+    retainCrossMachineHydratedSession(deletedLead, binding);
+    retainCrossMachineHydratedSession(aliveOffPage, binding);
+    expect(useAppStore.getState().crossMachineLanesByMachineId["target-studio"]?.sessions.map((s) => s.id)).toContain("lead-deleted");
+
+    refreshCrossMachineSessionsForBinding(binding);
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    const afterIds = useAppStore.getState().crossMachineLanesByMachineId["target-studio"]?.sessions.map((s) => s.id) ?? [];
+    expect(afterIds).toContain("live-1");
+    expect(afterIds).toContain("settled-alive");
+    expect(afterIds).not.toContain("lead-deleted");
   });
 });
 

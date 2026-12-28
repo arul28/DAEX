@@ -1,3 +1,5 @@
+import { isLaunchProfile, isTrackedCliPermissionMode, trackedCliNativeModes, validateLaunchProfilePermissionMode } from "../../../shared/cliLaunch";
+import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
 import {
   AGENT_CHAT_ACP_PERMISSION_MODE_VALUES,
   AGENT_CHAT_COPILOT_CONTEXT_TIER_VALUES,
@@ -24,7 +26,7 @@ import { normalizeCopilotAutoTier } from "../../../shared/copilotAutoTier";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { normalizeHarnessPreset } from "../../../shared/harnessPresets";
 import { normalizeLaneCreator } from "../../../shared/laneCreator";
-import { normalizeSessionLeadConfig } from "../../../shared/lead";
+import { leadMadeByAgent, normalizeSessionLeadConfig } from "../../../shared/lead";
 import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
 import { parseLaneJiraIssueValue } from "../../../shared/laneJiraIssue";
 import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
@@ -200,8 +202,8 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   if (presetSnapshot && presetSnapshot.id === parsed.presetId) parsed.presetSnapshot = presetSnapshot;
   const workGroup = readRequestedWorkGroup(value.workGroup);
   if (workGroup !== undefined) parsed.workGroup = workGroup;
-  if (value.lead != null && !parsed.runtimeActor) {
-    const lead = normalizeSessionLeadConfig(value.lead);
+  if (value.lead != null) {
+    const lead = parsed.runtimeActor ? leadMadeByAgent(value.lead) : normalizeSessionLeadConfig(value.lead);
     if (!lead) throw new AdeExpectedError("lead must be a valid Lead configuration.", "user");
     parsed.lead = lead;
   }
@@ -280,8 +282,14 @@ function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
   requireString(rawCreate.provider, "chat.startLaunch requires chat.create.provider.");
   if (typeof rawMessage.text !== "string") throw new Error("chat.startLaunch requires chat.message.text.");
   // An empty model is fine: the launch service auto-picks one (same as chat.create).
+  const automationId = asTrimmedString(rawCreate.automationId);
+  const automationRunId = asTrimmedString(rawCreate.automationRunId);
   const create: ChatLaunchChatArgs["create"] = {
     ...parseAgentChatCreateFields(rawCreate),
+    // Cloud runs open on the Work surface. The receiving brain needs their
+    // run identity to enforce unattended sign-in rules on every turn.
+    ...(automationId ? { automationId } : {}),
+    ...(automationRunId ? { automationRunId } : {}),
     ...(asTrimmedString(rawCreate.credentialId) ? { credentialId: asTrimmedString(rawCreate.credentialId)! } : {}),
     // A title the caller chose for the chat (`daex chat launch --title`); the
     // chat keeps it instead of an AI title. The launch's own `title` is only its label.
@@ -385,6 +393,30 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
   const kind = chatLaunchKindOf(record.kind);
   const attachments = parseAgentChatFileRefs(record.attachments);
   const chat = kind === "chat" ? parseChatLaunchChat(record.chat) : undefined;
+  let cli: ChatLaunchArgs["cli"];
+  if (kind === "cli") {
+    const raw = record.cli == null ? {} : requireRecord(record.cli, "chat.startLaunch");
+    const provider = asTrimmedString(record.provider);
+    if (!isLaunchProfile(provider) || provider === "shell") throw new Error("Choose a CLI provider.");
+    const permissionMode = asTrimmedString(raw.permissionMode) ?? "default";
+    if (!isTrackedCliPermissionMode(permissionMode)) throw new Error("Choose a valid CLI permission mode.");
+    validateLaunchProfilePermissionMode(provider, permissionMode);
+    assertCliModelAllowed(asTrimmedString(record.modelId), asTrimmedString(raw.model));
+    // Only the boot host may restore a parent, spawn kind or report mode from its grant.
+    const workGroup = readRequestedWorkGroup(raw.workGroup);
+    cli = {
+      ...(workGroup !== undefined ? { workGroup } : {}),
+      permissionMode,
+      ...trackedCliNativeModes(provider, raw),
+      model: asTrimmedString(raw.model) ?? asTrimmedString(record.modelId),
+      reasoningEffort: asTrimmedString(raw.reasoningEffort),
+      ...(typeof raw.fastMode === "boolean" ? { fastMode: raw.fastMode } : {}),
+      ...(raw.fastTier === "ultrafast" ? { fastTier: "ultrafast" } : {}),
+      ...(asTrimmedString(raw.presetId) ? { presetId: asTrimmedString(raw.presetId)! } : {}),
+      ...(asTrimmedString(raw.credentialId) ? { credentialId: asTrimmedString(raw.credentialId)! } : {}),
+      ...(asTrimmedString(raw.instanceId) ? { instanceId: asTrimmedString(raw.instanceId)! } : {}),
+    };
+  }
   const laneConfig = parseChatLaunchLaneConfig(record.laneConfig);
   // An ADE Cloud launch's desktop stages, for any kind. A `cloud` target is
   // the desktop's to act on, so a brain never parses one.
@@ -409,6 +441,7 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
     ...(asTrimmedString(record.title) ? { title: asTrimmedString(record.title) } : {}),
     ...(asTrimmedString(record.originClientId) ? { originClientId: asTrimmedString(record.originClientId) } : {}),
     ...(chat ? { chat } : {}),
+    ...(cli ? { cli } : {}),
     ...(priorStages.length ? { priorStages } : {}),
     ...(record.startFetched === true ? { startFetched: true } : {}),
     ...(setupStartedAt && Number.isFinite(Date.parse(setupStartedAt)) ? { setupStartedAt } : {}),

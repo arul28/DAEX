@@ -102,8 +102,6 @@ jobs:
           KEY: ${{ steps.nm_win.outputs.key }}
         run: |
           scripts/ci/prune-cache-entries.sh "nm-core-v4-${RUNNER_OS}-" "$KEY"
-          scripts/ci/prune-cache-entries.sh "nm-core-v3-${RUNNER_OS}-" "nm-core-v3-${RUNNER_OS}-none" || true
-          scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "nm-core-v2-${RUNNER_OS}-none" || true
 
       - name: Save Windows node_modules cache
         if: matrix.group == 'ade-cli' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nm_win.outputs.cache-hit != 'true' && steps.prune_win.outputs.save != 'false'
@@ -142,6 +140,7 @@ jobs:
           src/services/runtime/brainCleanIdleExit.test.ts
           src/services/runtime/brainQuietAutoUpdater.test.ts
           src/services/runtime/localIpcListenOptions.test.ts
+          src/services/sync/rosterBuilder.test.ts
           src/services/sync/sharedSyncListener.test.ts
           src/services/sync/syncHostSingleton.test.ts
           src/services/sync/syncLoopbackCollision.test.ts
@@ -182,6 +181,7 @@ jobs:
           cd apps/desktop && npx vitest run
           src/main/packagedRuntimeSmoke.test.ts
           src/main/services/localRuntime/localRuntimeConnectionPool.test.ts
+          src/main/services/localRuntime/localRuntimeRepair.test.ts
           src/main/services/chat/cursorSdkPool.test.ts
           src/main/services/chat/piSdkPool.test.ts
           src/main/services/adeCloud/cloudPhonePack.test.ts

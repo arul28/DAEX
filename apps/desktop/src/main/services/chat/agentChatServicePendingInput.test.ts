@@ -17,6 +17,8 @@ import { addBrainRunStopIntent } from "../runtime/brainUnplannedRestart";
 import { describe, expect, it, test, vi } from "vitest";
 import { answerProjectSecretRequestWithSaved, requestProjectSecretFromUser } from "../secrets/projectSecretRequest";
 import { PROJECT_SECRET_VALUE_QUESTION_ID } from "../../../shared/projectSecretRequest";
+import { connectSentry, wasReportedToSentry, type SentryApi } from "../../../shared/sentry/capture";
+import { forwardLogToSentry } from "../../../shared/sentry/logBridge";
 import {
   LIVE_QUESTION_DECLINED_MODEL_MESSAGE,
   QUESTION_DECLINED_MODEL_MESSAGE,
@@ -24,80 +26,90 @@ import {
 
 describe("createAgentChatService", () => {
   describe("pending input", () => {
-    // OpenCode stays parked on its ask until it takes the reply. A reply it
-    // refuses must not close the card: the answer call fails with why, the card
-    // stays open, and answering again reaches OpenCode.
-    // The shared delivery path (`localPendingInputs[].deliver`), which Muse's
-    // and OpenCode's question cards ride: a reply the provider refuses keeps
-    // the card open with why, never a closed card over a parked agent.
-    it("keeps an OpenCode question open when OpenCode refuses its answer, and a second answer reaches it", async () => {
+    async function startOpenCode(plan = false) {
       const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const { service, logger } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/openai/gpt-5.4",
+        laneId: "lane-1", provider: "opencode", model: "", modelId: "opencode/openai/gpt-5.4",
+        ...(plan ? { opencodePermissionMode: "plan" as const } : {}),
       });
       await service.sendMessage({ sessionId: session.id, text: "hello" }, { awaitDispatch: true });
-      await vi.waitFor(() => {
-        expect(events.some((entry) => entry.event.type === "done")).toBe(true);
-      });
+      await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done")).toBe(true));
       const { client, publish } = mockState.openCodeServer!;
       const openCodeSessionId = (await client.session.create.mock.results[0]!.value).id as string;
-      publish({
-        type: "form.created",
-        data: {
-          form: {
-            id: "form-1",
-            sessionID: openCodeSessionId,
-            fields: [{ key: "scope", type: "string", title: "Scope", options: [{ label: "UI", value: "ui" }, { label: "API", value: "api" }] }],
-          },
-        },
-      });
-      let itemId = "";
-      await vi.waitFor(() => {
-        const open = service.listPendingInputs({ sessionId: session.id }).requests;
-        expect(open).toHaveLength(1);
-        itemId = open[0]!.itemId ?? open[0]!.requestId;
-      });
+      return { events, service, session, logger, client, publish, openCodeSessionId };
+    }
 
-      client.session.form.reply.mockRejectedValueOnce(new Error("form expired"));
-      await expect(service.respondToInput({ sessionId: session.id, itemId, decision: "accept", answers: { scope: "ui" } }))
-        .rejects.toThrow(/OpenCode didn't take this answer: form expired/);
-      expect(service.listPendingInputs({ sessionId: session.id }).requests.map((request) => request.itemId)).toEqual([itemId]);
-      expect(events.filter((entry) => entry.event.type === "pending_input_resolved")).toEqual([]);
+    it("keeps rejected OpenCode answers retryable without copying private form details into warnings or breadcrumbs", async () => {
+      const { events, service, session, logger, client, publish, openCodeSessionId } = await startOpenCode();
+      const fields = [{
+        key: "private-choice", type: "string", title: "private-title", required: true, custom: false,
+        options: [{ label: "UI", value: "private-ui" }, { label: "API", value: "private-api" }],
+      }];
+      publish({ type: "form.created", data: { form: { id: "private-form", sessionID: openCodeSessionId, fields } } });
+      const pending = () => service.listPendingInputs({ sessionId: session.id }).requests;
+      await vi.waitFor(() => expect(pending()).toHaveLength(1));
+      const card = pending()[0]!;
+      const itemId = card.itemId ?? card.requestId;
+      const reply = (answers?: Record<string, string>) => service.respondToInput({ sessionId: session.id, itemId, decision: "accept", answers });
+      const logs = vi.fn();
+      const crumbs = vi.fn();
+      const captureException = vi.fn();
+      const warnings = ["agent_chat.opencode_question_reply_failed", "agent_chat.pending_input_delivery_failed"];
+      connectSentry({
+        withScope: (run) => run({ setTag() {}, setExtras() {}, setFingerprint() {}, setLevel() {} }),
+        captureException, addBreadcrumb: crumbs, logger: { warn: logs, error: vi.fn() },
+      });
+      logger.warn.mockImplementation((event, meta) => {
+        if (warnings.includes(event)) forwardLogToSentry("warn", event, meta);
+      });
+      try {
+        for (const [error, answers] of [
+          [Object.assign(new Error("Missing required form field: private-choice"), { _tag: "FormInvalidAnswerError" }), { "private-choice": "private-api" }],
+          [new Error("form expired private-provider private-ui"), { "private-choice": "private-ui" }],
+        ] as const) {
+          client.session.form.reply.mockRejectedValueOnce(error);
+          const failure = await reply(answers).catch((caught) => caught);
+          expect(failure).toEqual(new Error("OpenCode couldn’t accept this answer. Check your answers and try again."));
+          expect(failure).not.toHaveProperty("adeExpected");
+          expect(wasReportedToSentry(failure)).toBe(false);
+          expect(client.session.form.reply).toHaveBeenLastCalledWith(expect.objectContaining({ answer: answers }));
+          expect(pending().map((request) => request.itemId)).toEqual([itemId]);
+          expect(events.filter((entry) => entry.event.type === "pending_input_resolved")).toEqual([]);
+        }
+        const delivery = [warnings[1], { source: "opencode", stage: "form", outcome: "retryable" }];
+        const expected = [
+          [warnings[0], { operation: "reply", reason: "missing_required", fieldKind: "visible", inputState: "submitted" }],
+          delivery,
+          [warnings[0], { operation: "reply", reason: "other" }],
+          delivery,
+        ];
+        expect(logger.warn.mock.calls.filter(([event]) => warnings.includes(event))).toEqual(expected);
+        expect(logs.mock.calls).toEqual(expected);
+        expect(crumbs.mock.calls).toEqual(expected.map(([message, data]) => [{ category: "log", level: "warning", message, data }]));
+        expect(captureException).not.toHaveBeenCalled();
+      } finally {
+        logger.warn.mockReset();
+        connectSentry(null as unknown as SentryApi);
+      }
 
       // OpenCode announces the reply before its own call returns: that event
       // must not cancel the card the reply is about to close as answered.
       client.session.form.reply.mockImplementationOnce(async () => {
-        publish({ type: "form.replied", data: { id: "form-1", sessionID: openCodeSessionId } });
+        publish({ type: "form.replied", data: { id: "private-form", sessionID: openCodeSessionId } });
         return {};
       });
-      await service.respondToInput({ sessionId: session.id, itemId, decision: "accept", answers: { scope: "ui" } });
-      expect(client.session.form.reply).toHaveBeenCalledTimes(2);
-      expect(client.session.form.reply).toHaveBeenLastCalledWith(expect.objectContaining({ formID: "form-1", answer: { scope: "ui" } }));
+      await reply({ "private-choice": "private-api" });
+      expect(client.session.form.reply).toHaveBeenCalledTimes(3);
+      expect(client.session.form.reply).toHaveBeenLastCalledWith(expect.objectContaining({ formID: "private-form", answer: { "private-choice": "private-api" } }));
       expect(client.session.form.cancel).not.toHaveBeenCalled();
-      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
+      expect(pending()).toEqual([]);
       expect(events.filter((entry) => entry.event.type === "pending_input_resolved").map((entry) => entry.event))
         .toEqual([expect.objectContaining({ itemId, resolution: "accepted" })]);
     });
 
     it("keeps an OpenCode approval open when OpenCode refuses the reply, and a second answer reaches it", async () => {
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/openai/gpt-5.4",
-      });
-      await service.sendMessage({ sessionId: session.id, text: "hello" }, { awaitDispatch: true });
-      await vi.waitFor(() => {
-        expect(events.some((entry) => entry.event.type === "done")).toBe(true);
-      });
-      const { client, publish } = mockState.openCodeServer!;
-      const openCodeSessionId = (await client.session.create.mock.results[0]!.value).id as string;
+      const { events, service, session, client, publish, openCodeSessionId } = await startOpenCode();
       publish({
         type: "permission.asked",
         data: { id: "perm-1", sessionID: openCodeSessionId, action: "shell", resources: ["rm -rf build"], message: "Run rm -rf build" },
@@ -121,20 +133,7 @@ describe("createAgentChatService", () => {
     });
 
     it("respects OpenCode policy changes after a chat-wide grant and a mandatory read-only ask in Plan", async () => {
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/openai/gpt-5.4",
-        opencodePermissionMode: "plan",
-      });
-      const sessionId = session.id;
-      await service.sendMessage({ sessionId, text: "hello" }, { awaitDispatch: true });
-      await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done")).toBe(true));
-      const { client, publish } = mockState.openCodeServer!;
-      const sessionID = (await client.session.create.mock.results[0]!.value).id as string;
+      const { service, session: { id: sessionId }, client, publish, openCodeSessionId: sessionID } = await startOpenCode(true);
       const ask = async (id: string, command: string, policy: { save?: string[]; metadata?: { required: boolean } }) => {
         publish({ type: "permission.asked", data: { id, sessionID, action: "shell", resources: [command], ...policy } });
         await vi.waitFor(() => {

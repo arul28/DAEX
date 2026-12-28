@@ -1,5 +1,7 @@
+import { Link } from "react-router-dom";
 import { Moon, Smartphone } from "lucide-react";
 import { formatCount } from "../../lib/cloudPricing";
+import { ALL_PLAN_MODELS, UNLIMITED_FREE_MODELS } from "../../lib/freeModels";
 import { MARKETING_CTA_POSITIONS } from "../../lib/marketingAnalytics";
 import type { PricingView } from "../../lib/pricingView";
 import { AppleMark, LinuxMark, WindowsMark } from "../home/marks";
@@ -7,11 +9,9 @@ import { ProviderMark, providerById } from "../home/providers";
 import { DownloadButton } from "./ctas";
 
 const AGENTS = ["claude", "codex", "cursor", "copilot", "grok", "opencode", "kimi", "qwen", "droid", "antigravity"];
-const FREE_MODELS = [
-  { id: "x-openai", name: "GPT-6" },
-  { id: "deepseek", name: "DeepSeek" },
-  { id: "x-zhipu-color", name: "GLM" },
-];
+const FREE_MODEL_MAKERS = Array.from(
+  new Map(ALL_PLAN_MODELS.map((model) => [model.logo, { id: model.logo, name: model.maker }])).values(),
+);
 
 /** What costs nothing on any plan, as `/pricing`'s selling section: your own computers, then AI, Free Models and sleep. */
 export function FreeForever({ view }: { view: PricingView }) {
@@ -59,15 +59,19 @@ export function FreeForever({ view }: { view: PricingView }) {
         </li>
         <li className="dx-glide">
           <div className="free-forever-art free-forever-models">
-            {FREE_MODELS.map((model) => (
-              <span key={model.id}>
-                <ProviderMark provider={providerById(model.id)} className="h-[22px] w-[22px]" />
-                {model.name}
+            {FREE_MODEL_MAKERS.map((maker) => (
+              <span key={maker.id}>
+                <ProviderMark provider={providerById(maker.id)} className="h-[18px] w-[18px] shrink-0" />
+                {maker.name}
               </span>
             ))}
           </div>
-          <h3>Free Models</h3>
-          <p>No key, fresh every day. US, Canada, UK &amp; Australia.</p>
+          <h3>
+            <Link to="/free" className="transition-colors hover:text-[color:var(--dx-violet-ink)]">
+              Free Models
+            </Link>
+          </h3>
+          <p>{ALL_PLAN_MODELS.length} models ({UNLIMITED_FREE_MODELS.length} unlimited), no key. US, Canada, UK &amp; Australia.</p>
         </li>
         <li className="dx-glide">
           <div className="free-forever-art free-forever-sleep">

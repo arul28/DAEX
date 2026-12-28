@@ -149,6 +149,7 @@ struct WorkApplePlanTile: View {
 
 struct WorkApplePlanCard: View {
   let card: WorkApplePlanCardModel
+  let provider: String?
   let busy: Bool
   /// Ceiling for the whole card; the list scrolls inside it. 0 until measured.
   var maxCardHeight: CGFloat = 0
@@ -181,6 +182,8 @@ struct WorkApplePlanCard: View {
   @State private var rememberChoice: Bool?
   /// How far the pick reaches, on a card that asks where work runs; nil keeps the brain's default.
   @State private var scopeChoice: WorkDevicePickScope?
+  /// Explicit opt-in checkbox when the selected local peer currently has auto-checks OFF.
+  @State private var alwaysAllowMachine = false
   @State private var refreshState: RefreshState = .ready
   @State private var setupOpen: String?
   @State private var tipOpen: String?
@@ -195,6 +198,7 @@ struct WorkApplePlanCard: View {
 
   init(
     card: WorkApplePlanCardModel,
+    provider: String?,
     busy: Bool,
     maxCardHeight: CGFloat = 0,
     onAnswer: @escaping @MainActor ([String: AgentChatInputAnswerValue]) async -> Bool,
@@ -207,6 +211,7 @@ struct WorkApplePlanCard: View {
   ) {
     // The person is holding the iPhone the card talks about.
     self.card = UIDevice.current.userInterfaceIdiom == .phone ? card.onThisIphone(macName: macName) : card
+    self.provider = provider
     self.busy = busy
     self.maxCardHeight = maxCardHeight
     self.onAnswer = onAnswer
@@ -275,13 +280,11 @@ struct WorkApplePlanCard: View {
   private var regular: Bool { sizeClass == .regular }
   private var question: String { WorkApplePlanWords.question(card) }
   private var mainInk: (fill: Color, label: Color) { WorkPromptCard.mainInk(colorScheme) }
-  /// A scout asks by name; any other agent's card says what it asks.
-  private var askerLine: String? {
+  private var askerLine: String {
     if let info = card.asksWhere, info.helper {
       return info.askerName.map { "\($0), a helper" } ?? "A helper asks"
     }
-    guard let name = scoutAvatar?.name, !name.isEmpty else { return card.asksWhere == nil ? nil : "Your agent asks" }
-    return "\(name) asks"
+    return workCardAskerLine(scoutAvatar, provider: provider)
   }
   /// A helper is not the scout this chat belongs to: no face for it.
   private var asker: CtoBotAvatarContext? { card.asksWhere?.helper == true ? nil : scoutAvatar }
@@ -305,7 +308,7 @@ struct WorkApplePlanCard: View {
 
   private var bodyHeight: CGFloat {
     let budget = maxCardHeight > 0 ? maxCardHeight : 520
-    let top = showsScene ? WorkPromptCard.sceneHeight + Self.footerGap : askerLine == nil ? 0 : askerHeight + Self.footerGap
+    let top = (showsScene ? WorkPromptCard.sceneHeight : askerHeight) + Self.footerGap
     let cap = max(64, budget - top - footerHeight - Self.footerGap - Self.padding * 2)
     guard let measuredBody else { return cap }
     return max(1, min(measuredBody, cap))
@@ -322,7 +325,7 @@ struct WorkApplePlanCard: View {
   private var choices: some View {
     VStack(alignment: .leading, spacing: Self.footerGap) {
       if showsScene {
-        WorkPromptScene(asker: askerLine ?? "Your agent asks", provider: nil, closeLabel: "Close without answering", busy: locked, onClose: close) {
+        WorkPromptScene(asker: askerLine, provider: provider, closeLabel: "Close without answering", busy: locked, onClose: close) {
           if card.asksWhere?.kind == .mac {
             WorkMacArt()
           } else {
@@ -330,9 +333,9 @@ struct WorkApplePlanCard: View {
           }
         }
         .environment(\.ctoBotAvatar, asker)
-      } else if let askerLine {
+      } else {
         HStack(spacing: 8) {
-          WorkPromptAsker(line: askerLine, provider: nil).environment(\.ctoBotAvatar, asker)
+          WorkPromptAsker(line: askerLine, provider: provider).environment(\.ctoBotAvatar, asker)
           Spacer(minLength: 0)
           if let close { closeButton(close) }
         }
@@ -470,6 +473,29 @@ struct WorkApplePlanCard: View {
         if let simLine {
           simulatorLine(simLine)
             .padding(.leading, 4)
+        }
+        if let info = card.asksWhere, info.kind != .mac,
+           let selected, selected.canAlwaysAllowChecks, !setupOnly {
+          Button {
+            ADEHaptics.light()
+            alwaysAllowMachine.toggle()
+          } label: {
+            HStack(spacing: 8) {
+              Image(systemName: alwaysAllowMachine ? "checkmark.square.fill" : "square")
+                .font(font(18))
+                .foregroundStyle(alwaysAllowMachine ? WorkApplePlanInk.accent : WorkApplePlanInk.ink3)
+              Text("Always allow checks on \(WorkApplePlanWords.cleanTitle(selected.label)) when it has room")
+                .font(font(13.5))
+                .foregroundStyle(WorkApplePlanInk.ink2)
+                .multilineTextAlignment(.leading)
+            }
+            .frame(minHeight: 32, alignment: .leading)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .disabled(locked)
+          .accessibilityAddTraits(alwaysAllowMachine ? .isSelected : [])
+          .padding(.leading, 4)
         }
         // A card whose rows are all ready still offers the rescan it was sent with.
         if checkAgain != nil, !rows.contains(where: { $0.unavailable != nil }) {
@@ -1081,6 +1107,7 @@ struct WorkApplePlanCard: View {
     ADEHaptics.light()
     selectedId = option.id
     rememberChoice = nil
+    alwaysAllowMachine = false
     keep()
   }
 
@@ -1121,6 +1148,11 @@ struct WorkApplePlanCard: View {
     var answers: [String: AgentChatInputAnswerValue] = [WorkApplePlanAnswerKey.option: .string(optionId)]
     if let info = card.asksWhere {
       answers[WorkApplePlanAnswerKey.remember] = .string((scopeChoice ?? info.defaultScope).rawValue)
+      if info.kind != .mac, let chosen = card.options.first(where: { $0.id == optionId }), chosen.canAlwaysAllowChecks {
+        answers[WorkApplePlanAnswerKey.alwaysAllowMachine] = .string(
+          alwaysAllowMachine ? WorkApplePlanAnswerKey.alwaysAllowValue : WorkApplePlanAnswerKey.alwaysAllowDeclineValue
+        )
+      }
     } else if card.canRemember {
       let scope = card.rememberScopeLabel.range(of: "project", options: .caseInsensitive) != nil ? "project" : "lane"
       answers[WorkApplePlanAnswerKey.remember] = .string(remember ? scope : "once")

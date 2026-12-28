@@ -2,6 +2,8 @@ import { parseGitWorktreePorcelain, type GitWorktreeInfo } from "./gitWorktreePo
 import fs from "node:fs";
 import os from "node:os";
 import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
+import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
+import { parseCodeHostRemote, type CodeHostKind } from "../../../shared/codeHost";
 import { DELETED_LANE_KEEP_DAYS } from "../../../shared/laneCleanup";
 import { normalizeLaneBranchVarValues, stripDefaultLaneBranchPrefix } from "../../../shared/laneBranchName";
 import path from "node:path";
@@ -33,7 +35,7 @@ import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } fro
 import { isGitObjectId, readHeadSymbolicRefViaFs, readRefShaViaFs, resolveGitDirViaFs } from "../git/gitHeadFs";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { reviewIgnoredLaneFiles } from "../git/ignoredWorktreeFiles";
-import { describeUnsavedWorktreeWork, describeWorkInOtherRepos, readWorktreeDirty, UNCOMMITTED_CHANGES_REASON } from "../git/worktreeState";
+import { describeUnsavedWorktreeWork, describeWorkInOtherRepos, readWorktreeDirty, readWorktreeWork, readWorktreeWorkDetails, UNCOMMITTED_CHANGES_REASON } from "../git/worktreeState";
 import {
   applySavedLaneFiles,
   createRestoredLaneBranches,
@@ -53,9 +55,9 @@ import { runGitPushOrThrow } from "../git/gitPushFailure";
 import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import { findBuiltOnMergedPr, listRecentMergedPrHeads, rebaseArgsFor } from "./laneBuiltOnMerged";
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
-import { changesAlreadyIn, hasLocalBranch } from "../git/branchSafety";
+import { hasLocalBranch } from "../git/branchSafety";
+import { commitsNotOnGithub, type CommitsNotOnGithub, type LanePullRequestHead } from "../git/savedOnGithub";
 import { hasNoCommitYet } from "../git/firstCommit";
-import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { detachPullRequestRowsForLane, deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
 import { isWithinDir, normalizeBranchName, parseDiffNameOnly, pathEntryExists, resolvePathWithinRoot } from "../shared/utils";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
@@ -78,6 +80,15 @@ import {
   worktreeRemovalRefusal,
 } from "./laneFolderRemoval";
 import {
+  checkLaneMerge,
+  clearInterruptedLeadDelete,
+  guardLeadLaneSessions,
+  keepInterruptedLeadLane,
+  leadLaneMustStay,
+  LEAD_DELETE_PREFIX,
+} from "./leadLaneSessions";
+import { LaneKeptError, laneDeleteGuard, refuseLaneWithOpenLead } from "./openLeadGuard";
+import {
   HOT_SPARE_POOL_DIR_NAME,
   isPathInsideHotSparePool,
   type HotSparePoolStatus,
@@ -91,6 +102,7 @@ import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { detectConflictKind } from "../git/gitConflictState";
 import { invalidateProjectPathInspectionCache } from "../projects/projectPathInspector";
 import { branchNameFromLaneRef, localBranchNamesOfLaneRef } from "../../../shared/laneBaseResolution";
+import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { readLaneCompareBase } from "./laneCompareBase";
 import { PRIMARY_LANE_COLOR, allocateLaneColor, laneColorFromId } from "../../../shared/laneColorPalette";
 import { linearIssueBranchName } from "../../../shared/linearIssueBranch";
@@ -115,7 +127,7 @@ import type { IssueRef } from "../../../shared/issueRefs";
 import type { LaneJiraIssue } from "../../../shared/types/jira";
 import type { createOperationService } from "../history/operationService";
 import type { Logger } from "../logging/logger";
-import { createWorktreeResidualCleanup } from "./worktreeResidualCleanup";
+import { createWorktreeResidualCleanup, laneMaintenanceFailureKind } from "./worktreeResidualCleanup";
 import { assertLaneIdArg, describeArgType } from "./laneIdArg";
 import { laneWorktreeFolderName, legacyLaneWorktreeFolderName } from "./laneWorktreeNaming";
 import { createLaneWorktreeLockService } from "./laneWorktreeLockService";
@@ -133,6 +145,8 @@ import type {
   ArchiveAndReclaimLaneArgs,
   ArchiveAndReclaimLaneResult,
   CreateLaneArgs,
+  DeleteGithubBranchArgs,
+  DeleteGithubBranchResult,
   DeleteLaneArgs,
   DeleteLaneResult,
   DeletedLaneSnapshot,
@@ -141,6 +155,7 @@ import type {
   RestoreDeletedLaneResult,
   RestoredLaneChats,
   RestoredLaneChatsArgs,
+  LaneDeleteBranchInfo,
   LaneDeleteEvent,
   LaneDeleteLeftoverWorktree,
   LaneLifecycleEvent,
@@ -1609,6 +1624,8 @@ function isTerminalLaneDeleteProgress(progress: LaneDeleteProgress): boolean {
 
 /** What the host that runs a lane delete adds to it. */
 export type LaneDeleteRuntimeOptions = {
+  /** A rule or an automation deletes it, not a person: refused while a Lead is open in the lane. */
+  automatic?: boolean;
   teardownEnv?: () => Promise<void>;
   /** Runs once the lane is deleted, also when the caller stopped waiting (`background`). */
   onDeleted?: () => void;
@@ -1981,6 +1998,14 @@ export function createLaneService({
       ],
     );
   };
+
+  /** The pull requests DAEX recorded for the lane, unlinked ones too: GitHub keeps what they hold either way. */
+  const lanePullRequestHeads = (laneId: string): LanePullRequestHead[] =>
+    db.all<{ github_pr_number: number }>(
+      "select github_pr_number from pull_requests where project_id = ? and lane_id = ?",
+      [projectId, laneId],
+    ).map((pull) => ({ number: Number(pull.github_pr_number) }));
+
 
   const getLaneRow = (laneId: string | null) => {
     // Action callers (agents, the CLI, other machines) reach this with args
@@ -3221,6 +3246,8 @@ export function createLaneService({
     return !(await gitAdminDirStillExists(target));
   };
 
+  let failedReconciles = 0;
+  let failedSnapshotPrunes = 0;
   const residualWorktreeCleanup = createWorktreeResidualCleanup({
     db,
     projectId,
@@ -3539,6 +3566,10 @@ export function createLaneService({
         const releaseCloudRunners = prepareCloudRunnerRelease(row.id, "deleted");
         db.run("begin immediate");
         try {
+          if (leadLaneMustStay(db, row.id)) {
+            db.run("commit");
+            continue;
+          }
           cleanupLaneDatabaseRows(row.id);
           db.run("commit");
         } catch (error) {
@@ -3588,6 +3619,7 @@ export function createLaneService({
        * repair and the create-path raced-adoption absorb.
    */
   const mergeDuplicateLaneInto = (keeperId: string, duplicateId: string): void => {
+    checkLaneMerge(db, keeperId, duplicateId);
     // Sessions and their session-scoped Linear links follow the lane.
     db.run("update claude_sessions set lane_id = ? where lane_id = ?", [keeperId, duplicateId]);
     db.run("update terminal_sessions set lane_id = ? where lane_id = ?", [keeperId, duplicateId]);
@@ -4197,9 +4229,13 @@ export function createLaneService({
     // needs it: a leftover folder is not a git worktree, and the sweep runs
     // one at a time.
     void residualWorktreeCleanup.retry().catch((err: unknown) => {
-      logger.warn("laneService.residualWorktreeCleanup_failed", { error: err instanceof Error ? err.message : String(err) });
+      logger.warn("laneService.residualWorktreeCleanup_failed", {
+        failureKind: laneMaintenanceFailureKind(err),
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     if (!noRepository) {
+      let stage = "list_worktrees";
       try {
         // One `git worktree list` feeds both directions of the reconcile: adopt
         // worktrees that have no lane, drop lanes whose worktree is gone. If git
@@ -4208,13 +4244,22 @@ export function createLaneService({
         const gitWorktrees = await listGitWorktrees();
         canonicalPathPass = new Map();
         try {
+          stage = "recover_rows";
           await recoverManagedWorktreeRows(gitWorktrees);
+          stage = "reconcile_missing";
           removeVanishedWorktreeLanes(gitWorktrees, await resolveWorktreeOwnershipScope());
+          failedReconciles = 0;
         } finally {
           canonicalPathPass = null;
         }
       } catch (err) {
-        logger.warn("laneService.reconcileWorktreeLanes_failed", { error: err instanceof Error ? err.message : String(err) });
+        failedReconciles = Math.min(3, failedReconciles + 1);
+        logger.warn("laneService.reconcileWorktreeLanes_failed", {
+          stage,
+          failureKind: laneMaintenanceFailureKind(err),
+          streak: failedReconciles === 3 ? "3+" : String(failedReconciles),
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
     try {
@@ -4834,6 +4879,7 @@ export function createLaneService({
   const deleteProgressByLaneId = new Map<string, LaneDeleteProgress>();
   /** A delete running for a lane: its outcome, and the answer a `background` join waits for. */
   type LaneDeleteInFlight = {
+    choices: string;
     result: Promise<DeleteLaneResult>;
     accepted: Promise<DeleteLaneResult>;
   };
@@ -4920,7 +4966,7 @@ export function createLaneService({
   };
   const laneReclaimInFlight = new Set<string>();
   /** Branch of each delete running now, by lane: they do not keep a commit safe. */
-  const branchesBeingDeleted = new Map<string, string>();
+  const branchesBeingDeleted = new Map<string, string[]>();
   const laneStorageWorktreeLocks = createLaneWorktreeLockService({ db, logger });
   let gitWorktreeMutationQueue: Promise<void> = Promise.resolve();
   const gitWorktreeMutationOwner = new AsyncLocalStorage<boolean>();
@@ -4929,8 +4975,9 @@ export function createLaneService({
     laneId: string;
     worktreePath: string;
     ownerLabel: string;
+    deletingLead?: boolean;
   }) => {
-    const operationToken = randomUUID();
+    const operationToken = (args.deletingLead ? LEAD_DELETE_PREFIX : "") + randomUUID();
     const acquired = laneStorageWorktreeLocks.acquire({
       ...args,
       worktreePath: canonicalPath(args.worktreePath),
@@ -5929,8 +5976,17 @@ export function createLaneService({
   const archiveLaneCore = async (
     laneId: string,
     row: LaneRow,
-    options: { afterStopWork?: () => Promise<void>; autoArchive?: LaneLifecycleEvent["autoArchive"] } = {},
+    options: {
+      afterStopWork?: () => Promise<void>;
+      autoArchive?: LaneLifecycleEvent["autoArchive"];
+      /** As in `LaneDeleteRuntimeOptions`. */
+      automatic?: boolean;
+    } = {},
   ): Promise<void> => {
+    const refuseOpenLead = (): void => {
+      if (options.automatic) refuseLaneWithOpenLead(db, laneId);
+    };
+    refuseOpenLead();
     // Before the status write, so a failure leaves the lane visible and still
     // owned rather than hidden with live processes behind it.
     await stopLaneRuntimeWork(laneId);
@@ -5938,6 +5994,7 @@ export function createLaneService({
     if (row.lane_type !== "primary" && row.worktree_path) {
       await evictAndReapLaneFolderProcesses(laneId, row.worktree_path, "lane archived", "lane.archive");
     }
+    refuseOpenLead();
 
     const now = new Date().toISOString();
     db.run("update lanes set status = 'archived', archived_at = ? where id = ? and project_id = ?", [now, laneId, projectId]);
@@ -6117,6 +6174,7 @@ export function createLaneService({
           untrack();
         }
         invalidateLanePathCaches();
+        clearInterruptedLeadDelete(db, laneId);
         logger.info("lane.worktree_recreated", { laneId, worktreePath: targetPath, branch: branchName });
         return { recreated: true, worktreePath: targetPath, branch: branchName };
       });
@@ -6164,6 +6222,36 @@ export function createLaneService({
     broadcastLifecycleEvent,
   });
 
+  /** False when the remote doesn't have the branch. */
+  const deleteBranchOnRemote = async (remote: string, branch: string, expectedSha?: string): Promise<boolean> => {
+    const remoteCheck = await runGit(["remote", "get-url", remote], { cwd: projectRoot, timeoutMs: 8_000 });
+    if (remoteCheck.exitCode !== 0) {
+      throw new AdeExpectedError(`Remote '${remote}' is not configured for this repository`, "user");
+    }
+    const found = await runGitWithGithubAuthFallback(["ls-remote", "--heads", remote, `refs/heads/${branch}`], { cwd: projectRoot, timeoutMs: 30_000 });
+    if (found.exitCode !== 0) {
+      throw new Error((found.stderr || found.stdout).trim() || `Unable to check ${remote}/${branch}`);
+    }
+    if (found.stdout.trim().length === 0) return false;
+    const lease = expectedSha ? [`--force-with-lease=refs/heads/${branch}:${expectedSha}`] : [];
+    await runGitWithGithubAuthFallbackOrThrow(["push", ...lease, remote, "--delete", branch], { cwd: projectRoot, timeoutMs: 45_000 });
+    return true;
+  };
+
+  const canKeepChats = () => onDeletedLaneRestored != null && laneServiceApi.getPrimaryLane() != null;
+
+  /** The delete put the lane's chats in Recently deleted; they go on in the main checkout. The lane is gone either way. */
+  const keepChatsOfDeletedLane = async (laneId: string): Promise<RestoredLaneChats | null> => {
+    const toLaneId = laneServiceApi.getPrimaryLane()?.laneId;
+    if (!toLaneId || !onDeletedLaneRestored) return null;
+    try {
+      return await onDeletedLaneRestored({ fromLaneId: laneId, toLaneId });
+    } catch (error) {
+      logger.warn("lane.delete.keep_chats_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+      return null;
+    }
+  };
+
   /**
    * The lane delete itself. `onAccepted` runs once its checks passed and it
    * starts to stop and remove things: a `background` caller answers there.
@@ -6187,6 +6275,23 @@ export function createLaneService({
     if (branchMove) await Promise.race([branchMove, new Promise((resolve) => { setTimeout(resolve, 10_000).unref?.(); })]);
     const row = getLaneRow(laneId);
     if (!row) throw new Error(`Lane not found: ${laneId}`);
+    const checkChoices = (current: LaneRow | null | undefined) => {
+      if (args.expectedBranchRef !== undefined && (branchMovesRunning.has(laneId) || !current || current.branch_ref !== args.expectedBranchRef)) {
+        throw new LaneKeptError("The lane's branch changed or is moving. Open Delete again to check it.");
+      }
+      if (args.keepChats && !canKeepChats()) {
+        throw new LaneKeptError("This computer can't move the chats to the main checkout.");
+      }
+    };
+    checkChoices(row);
+    if (args.onlyIfArchived === true && row.status !== "archived") throw new LaneKeptError("Kept: it was restored.");
+    const checkKept = laneDeleteGuard(db, { laneId, wasArchived: row.status === "archived", automatic: runtimeOpts?.automatic });
+    let checkSessions: (() => void) | undefined;
+    const refuseIfKept = () => {
+      checkSessions?.();
+      checkChoices(args.expectedBranchRef === undefined ? row : getLaneRow(laneId));
+      checkKept();
+    };
     if (laneReclaimInFlight.has(laneId)) {
       throw new Error("Archive & Reclaim is already running for this lane.");
     }
@@ -6195,6 +6300,35 @@ export function createLaneService({
     }
     if (row.lane_type === "primary") {
       throw new Error("Primary lane cannot be deleted");
+    }
+    // A checkout outside DAEX can move before the lane row catches up.
+    // Detached HEAD has no substitute branch. Its work is saved as usual.
+    // Callers that explicitly surface a switched branch to the user pass
+    // `allowBranchMismatch: true`, which only permits a readable local branch
+    // ref (`refs/heads/...`) — an unreadable, empty, or non-branch HEAD still refuses.
+    const checkCheckout = async (stage: "pre_delete" | "git_status" | "post_save") => {
+      const head = (await readHeadSymbolicRef(row.worktree_path))?.trim();
+      if (args.allowBranchMismatch === true && head != null && head.startsWith("refs/heads/")) return;
+      if (head !== "HEAD" && head !== "refs/heads/" + branchNameForDelete(row.branch_ref, remoteName)) {
+        try {
+          // Classify the refusal from this read alone. A literal local branch can start with the remote's name.
+          const expected = branchNameForDelete(row.branch_ref, remoteName);
+          const literal = row.branch_ref.trim().replace(/^refs\/heads\//, "");
+          const reason = head == null ? "head_unread"
+            : !head ? "head_empty"
+            : !head.startsWith("refs/heads/") ? "non_branch_ref"
+            : !expected ? "expected_empty"
+            : head === "refs/heads/" + literal && literal.startsWith((remoteName.trim() || "origin") + "/") ? "literal_remote_prefix"
+            : head.toLowerCase() === "refs/heads/" + expected.toLowerCase() ? "case_mismatch"
+            : "other_branch";
+          forwardSignalToSentry("lane.delete.checkout_mismatch", { stage, reason }, `${stage}:${reason}`);
+        } catch { /* Diagnostics must never replace the refusal. */ }
+        throw new LaneKeptError("The checked-out branch doesn't match the lane. Check it before deleting.");
+      }
+    };
+    if (args.expectedBranchRef !== undefined && row.worktree_path && fs.existsSync(row.worktree_path)) {
+      if (await isExpectedGitWorktreeRoot(row.worktree_path)) await checkCheckout("pre_delete");
+      refuseIfKept();
     }
     const deleteOperation = (() => {
       try {
@@ -6245,12 +6379,45 @@ export function createLaneService({
     const stepNames: LaneDeleteStepName[] = [];
     if (hasWorktree) stepNames.push("git_status");
     stepNames.push("stop_chats", "stop_ptys", "stop_watchers", "cleanup_env");
+    const primaryBranchName = (() => {
+      const primary = laneServiceApi.getPrimaryLane();
+      return primary?.branchRef ? branchNameForDelete(primary.branchRef, remoteName) : null;
+    })();
+    const protectedBranchNames = new Set<string>(["main", "master"]);
+    if (primaryBranchName) protectedBranchNames.add(primaryBranchName);
+    if (row.base_ref) protectedBranchNames.add(branchNameForDelete(row.base_ref, remoteName));
+    const laneBranchNameForDelete = row.branch_ref ? branchNameForDelete(row.branch_ref, remoteName) : "";
+    const canDeletePrimaryBranch = Boolean(deleteBranch && row.branch_ref && !protectedBranchNames.has(laneBranchNameForDelete));
+    const canDeletePrimaryRemoteBranch = Boolean(deleteRemoteBranch && row.branch_ref && !protectedBranchNames.has(laneBranchNameForDelete));
+    const isSafeExtraBranchRef = (name: string): boolean => (
+      name.length > 0
+      && name !== "HEAD"
+      && !name.startsWith("-")
+      && !name.startsWith("/")
+      && !name.endsWith("/")
+      && !name.endsWith(".")
+      && !name.endsWith(".lock")
+      && !name.includes("..")
+      && !name.includes("//")
+      && !name.includes("@{")
+      && !/[\x00-\x20\x7f~^:?*[\\\]]/.test(name)
+    );
+    const normalizedExtraLocalBranches = Array.from(new Set(
+      (Array.isArray(args.extraLocalBranches) ? args.extraLocalBranches : [])
+        .map((name) => (typeof name === "string" ? branchNameForDelete(name, remoteName) : ""))
+        .filter((name) => isSafeExtraBranchRef(name) && name !== laneBranchNameForDelete && !protectedBranchNames.has(name)),
+    ));
+    const normalizedExtraRemoteBranches = Array.from(new Set(
+      (Array.isArray(args.extraRemoteBranches) ? args.extraRemoteBranches : [])
+        .map((name) => (typeof name === "string" ? branchNameForDelete(name, remoteName) : ""))
+        .filter((name) => isSafeExtraBranchRef(name) && name !== laneBranchNameForDelete && !protectedBranchNames.has(name)),
+    ));
     if (hasWorktree) stepNames.push("git_worktree_remove");
-    if (deleteBranch && row.branch_ref) stepNames.push("git_branch_delete");
+    if (canDeletePrimaryBranch || normalizedExtraLocalBranches.length > 0) stepNames.push("git_branch_delete");
     // The remote branch is a network call. Unless the caller requires it, it
     // runs after the local delete, and a failure there retries in the
     // background instead of holding the lane in the list.
-    const remoteBranchStep = deleteRemoteBranch && Boolean(row.branch_ref);
+    const remoteBranchStep = canDeletePrimaryRemoteBranch || normalizedExtraRemoteBranches.length > 0;
     const remoteBranchAfterLocal = !requireRemoteBranchDelete;
     if (remoteBranchStep && !remoteBranchAfterLocal) stepNames.push("git_remote_branch_delete");
     stepNames.push("pack_dir_remove", "database_cleanup");
@@ -6286,20 +6453,23 @@ export function createLaneService({
       await new Promise<void>((resolve) => setImmediate(resolve));
       const t0 = Date.now();
       try {
+        // A progress notification yields to other writers before the stop.
+        if (name === "stop_chats" || name === "stop_ptys") checkSessions?.();
         const result = await work();
         step.detail = result?.detail;
         step.status = "completed";
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        step.status = fatal ? "failed" : "warning";
+        const stop = fatal || (checkSessions != null && error instanceof LaneKeptError);
+        step.status = stop ? "failed" : "warning";
         step.errorMessage = errorMessage;
         step.completedAt = new Date().toISOString();
         step.durationMs = Date.now() - t0;
-        if (!fatal) {
+        if (!stop) {
           recordNonFatalFailure(name, errorMessage);
         }
         broadcastDeleteEvent(progress);
-        if (fatal) throw error;
+        if (stop) throw error;
         return;
       }
       step.completedAt = new Date().toISOString();
@@ -6328,6 +6498,7 @@ export function createLaneService({
         laneId,
         worktreePath: row.worktree_path,
         ownerLabel: `Delete: ${row.name}`,
+        deletingLead: args.expectedSessionIds !== undefined,
       });
     } catch (error) {
       finishDeleteOperation("failed", { error: error instanceof Error ? error.message : String(error) });
@@ -6351,9 +6522,18 @@ export function createLaneService({
 
     let endCursorWorkspaceRetire: ((outcome: "deleted" | "kept") => void) | null = null;
     let laneDeleted = false;
+    let deletedBranch: { name: string; tip: string } | null = null as { name: string; tip: string } | null;
     try {
-      if (deleteBranch && row.branch_ref) {
-        branchesBeingDeleted.set(laneId, branchNameForDelete(row.branch_ref, remoteName.trim() || "origin"));
+      if (args.expectedSessionIds !== undefined) {
+        if (!hasWorktree) keepInterruptedLeadLane(db, laneId);
+        checkSessions = guardLeadLaneSessions(db, laneId, storageLock.token, args.expectedSessionIds);
+      }
+      const deletingLocalBranches = [
+        ...(canDeletePrimaryBranch ? [laneBranchNameForDelete] : []),
+        ...normalizedExtraLocalBranches,
+      ];
+      if (deletingLocalBranches.length > 0) {
+        branchesBeingDeleted.set(laneId, deletingLocalBranches);
       }
       const { adeDir: packAdeDir, lanePackDir } = lanePackDirectory(projectRoot, laneId);
       if (await hasSymlinkInManagedPath(packAdeDir, lanePackDir)) {
@@ -6375,10 +6555,12 @@ export function createLaneService({
             // An answer for the user, not a defect: keep it out of Sentry issues.
             throw new AdeExpectedError(`${unsavedWork} Enable force delete after confirming warnings.`, "user");
           }
+          if (args.expectedBranchRef !== undefined) await checkCheckout("git_status");
           return { detail: unsavedWork ? "dirty (force enabled)" : "clean" };
         });
       }
 
+      refuseIfKept();
       // The checks passed: from here the delete stops and removes things, and
       // it finishes here even when the caller that started it is gone.
       onAccepted();
@@ -6386,6 +6568,7 @@ export function createLaneService({
       // removed, so it cannot recreate a remote branch this delete removes or
       // push from a folder being deleted.
       await settleUpstreamPush(laneId, { stop: true });
+      refuseIfKept();
 
       // Stopping a chat drops its agent's id from the chat's record, and
       // Recently deleted needs that id to bring the chat back with the lane.
@@ -6551,6 +6734,7 @@ export function createLaneService({
         return tip.exitCode === 0 ? tip.stdout.trim() : "";
       };
       let savedRemoteBranchTip = "";
+      const savedExtraRemoteTips = new Map<string, string>();
       let savedWorkPromise: Promise<void> | null = null;
       const ensureWorkSaved = (): Promise<void> => {
         savedWorkPromise ??= (async () => {
@@ -6558,9 +6742,18 @@ export function createLaneService({
             && fs.existsSync(row.worktree_path)
             && await isExpectedGitWorktreeRoot(row.worktree_path);
           try {
-            const remoteGoes = deleteRemoteBranch && row.branch_ref ? (remoteName.trim() || "origin") : null;
-            if (remoteGoes) {
+            const resolvedRemote = remoteName.trim() || "origin";
+            const remoteGoes = (canDeletePrimaryRemoteBranch || normalizedExtraRemoteBranches.length > 0)
+              ? resolvedRemote
+              : null;
+            if (remoteGoes && canDeletePrimaryRemoteBranch && row.branch_ref) {
               savedRemoteBranchTip = await refreshRemoteTrackingBranch(remoteGoes, branchNameForDelete(row.branch_ref, remoteGoes));
+            }
+            if (remoteGoes && normalizedExtraRemoteBranches.length > 0) {
+              for (const extraRemote of normalizedExtraRemoteBranches) {
+                const extraTip = await refreshRemoteTrackingBranch(remoteGoes, extraRemote);
+                if (extraTip) savedExtraRemoteTips.set(extraRemote, extraTip);
+              }
             }
             progress.savedWork = await saveDeletedLaneSnapshot({
               projectRoot,
@@ -6568,12 +6761,20 @@ export function createLaneService({
               laneName: row.name,
               branchName: row.branch_ref ? branchNameForDelete(row.branch_ref, remoteGoes ?? "origin") : null,
               worktreePath: worktreeIsCheckout ? row.worktree_path : null,
-              branchGoes: deleteBranch,
-              otherBranchesGoing: [...branchesBeingDeleted.entries()].filter(([otherLaneId]) => otherLaneId !== laneId).map(([, branch]) => branch),
+              branchGoes: canDeletePrimaryBranch,
+              otherBranchesGoing: [...branchesBeingDeleted.entries()]
+                .filter(([otherLaneId]) => otherLaneId !== laneId)
+                .flatMap(([, branches]) => branches),
+              extraLocalBranches: normalizedExtraLocalBranches,
               remoteGoes,
+              branchRemoteGoes: canDeletePrimaryRemoteBranch,
               // The same commit the retry lease uses; the snapshot reads the
               // ref itself only when the capture came back empty.
               remoteTip: savedRemoteBranchTip || null,
+              extraRemoteBranches: normalizedExtraRemoteBranches.map((name) => ({
+                name,
+                tip: savedExtraRemoteTips.get(name) ?? null,
+              })),
             });
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -6591,13 +6792,24 @@ export function createLaneService({
             });
             await laneServiceApi.pruneDeletedLanes();
           }
+          if (args.expectedBranchRef !== undefined && worktreeIsCheckout) await checkCheckout("post_save");
         })();
         return savedWorkPromise;
       };
 
       // Without a folder the branch steps are the first to save, and their
       // failures are only warnings: a failed save must stop the delete.
-      if (!hasWorktree && (deleteBranch || deleteRemoteBranch)) await ensureWorkSaved();
+      if (!hasWorktree) {
+        refuseIfKept();
+        if (
+          deleteBranch
+          || deleteRemoteBranch
+          || normalizedExtraLocalBranches.length > 0
+          || normalizedExtraRemoteBranches.length > 0
+        ) {
+          await ensureWorkSaved();
+        }
+      }
 
       if (hasWorktree) {
         // The one slow step with no progress to watch, so the user can stop
@@ -6605,6 +6817,7 @@ export function createLaneService({
         // git writes.
         await runStep("git_worktree_remove", async () => {
           await ensureWorkSaved();
+          refuseIfKept();
           const targetPath = normAbs(row.worktree_path);
           // Rails that must hold for ANY worktree path, not just the ones ADE
           // created: never the repository itself, never the worktrees folder,
@@ -6654,6 +6867,7 @@ export function createLaneService({
               }
             }
           }
+          if (checkSessions) keepInterruptedLeadLane(db, laneId);
           setDeleteStoppable(true);
           return runGitWorktreeMutation(async () => {
             setDeleteStoppable(false);
@@ -6672,6 +6886,7 @@ export function createLaneService({
             const removeResidualDirectory = async (detail: string, failurePrefix?: string) => {
               // Read first: the delete can take the folder's `.git` pointer and then stop.
               const ownRecord = findOwnWorktreeRecord(row.worktree_path, projectRoot);
+              checkSessions?.();
               try {
                 await removeWorktreeDirectoryWithRecovery(row.worktree_path);
               } catch (rmError) {
@@ -6765,8 +6980,12 @@ export function createLaneService({
                     // at once to a removal that stops at the first held file.
                     // Elsewhere a rename is refused only for a reason
                     // waiting does not fix (permissions), so it is tried once.
-                    return await moveLaneFolderAsideWhenReleased(folder, { waitMs: isWindows ? LANE_DELETE_FOLDER_RELEASE_WAIT_MS : 0 });
+                    return await moveLaneFolderAsideWhenReleased(folder, {
+                      waitMs: isWindows ? LANE_DELETE_FOLDER_RELEASE_WAIT_MS : 0,
+                      beforeRename: async () => refuseIfKept(),
+                    });
                   } catch (error) {
+                    if (error instanceof LaneKeptError) throw error;
                     // A handle still open inside the tree blocks the rename.
                     folderHeld = error instanceof LaneFolderBusyError;
                     keptReason = error instanceof Error ? error.message : String(error);
@@ -6843,6 +7062,7 @@ export function createLaneService({
             };
             const renamedAside = await renameAsideWorktree();
             if (renamedAside) return renamedAside;
+            refuseIfKept();
             // On Windows `git worktree remove` never gets a folder that exists
             // (see `removeWorktreeCheckout`). DAEX deletes a folder of its own
             // in place; one of the user's stays whole, with the reason.
@@ -6862,6 +7082,7 @@ export function createLaneService({
             // future deletes.
             // English messages, so the submodule refusal below matches on any locale.
             setDeleteStoppable(true);
+            checkSessions?.();
             const removeRes = await runGit(removeArgs, {
               cwd: projectRoot,
               timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS,
@@ -6897,6 +7118,7 @@ export function createLaneService({
             if (!force && /containing submodules/i.test(original)) {
               await refuseWorkWrittenSince();
               setDeleteStoppable(true);
+              checkSessions?.();
               const forcedRes = await runGit(
                 ["worktree", "remove", "--force", row.worktree_path],
                 { cwd: projectRoot, timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS, signal: deleteGitWrite.signal },
@@ -6946,77 +7168,258 @@ export function createLaneService({
         setDeleteStoppable(false);
       }
 
-      if (deleteBranch && row.branch_ref) {
+      if (canDeletePrimaryBranch || normalizedExtraLocalBranches.length > 0) {
+        refuseIfKept();
         await runStep("git_branch_delete", async () => {
           await ensureWorkSaved();
-          const branchName = branchNameForDelete(row.branch_ref, remoteName);
-          const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
-            cwd: projectRoot,
-            timeoutMs: 8_000,
-          });
-          if (refCheck.exitCode !== 0) return { detail: "ref not found" };
-          await runGitOrThrow(["branch", "-D", branchName], { cwd: projectRoot, timeoutMs: 30_000 });
-          return { detail: branchName };
+          const deletedNames: string[] = [];
+          const skippedReasons: string[] = [];
+          if (canDeletePrimaryBranch && row.branch_ref) {
+            const branchName = branchNameForDelete(row.branch_ref, remoteName);
+            const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
+              cwd: projectRoot,
+              timeoutMs: 8_000,
+            });
+            if (refCheck.exitCode === 0) {
+              const tip = (await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`], { cwd: projectRoot, timeoutMs: 8_000 })).stdout.trim();
+              checkSessions?.();
+              await runGitOrThrow(
+                branchName.startsWith("-") ? ["branch", "-D", "--", branchName] : ["branch", "-D", branchName],
+                { cwd: projectRoot, timeoutMs: 30_000 },
+              );
+              if (tip) deletedBranch = { name: branchName, tip };
+              deletedNames.push(branchName);
+            }
+          }
+          if (normalizedExtraLocalBranches.length > 0) {
+            let worktreesKnown = true;
+            const activeWorktrees = await listGitWorktrees().catch((error: unknown) => {
+              worktreesKnown = false;
+              logger.warn("lane.delete.list_worktrees_failed", {
+                laneId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return [] as GitWorktreeInfo[];
+            });
+            const otherLaneRows = db.all<{ id: string; name: string; branch_ref: string | null }>(
+              "select id, name, branch_ref from lanes where project_id = ? and id != ?",
+              [projectId, laneId],
+            );
+            const ownedByOtherLane = new Map<string, string>();
+            for (const other of otherLaneRows) {
+              const otherBranch = other.branch_ref ? branchNameForDelete(other.branch_ref, remoteName) : "";
+              if (otherBranch && !ownedByOtherLane.has(otherBranch)) {
+                ownedByOtherLane.set(otherBranch, other.name);
+              }
+            }
+            const checkedOutElsewhere = new Set(
+              activeWorktrees
+                .map((wt) => (wt.branch ? branchNameForDelete(wt.branch, remoteName) : ""))
+                .filter(Boolean),
+            );
+            for (const extraName of normalizedExtraLocalBranches) {
+              const ownerName = ownedByOtherLane.get(extraName);
+              if (ownerName) {
+                skippedReasons.push(`${extraName} is used by lane ${ownerName}`);
+                continue;
+              }
+              if (!worktreesKnown) {
+                skippedReasons.push(`${extraName} was kept because active worktrees could not be checked`);
+                continue;
+              }
+              if (checkedOutElsewhere.has(extraName)) {
+                skippedReasons.push(`${extraName} is checked out in another lane`);
+                continue;
+              }
+              const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${extraName}`], {
+                cwd: projectRoot,
+                timeoutMs: 8_000,
+              });
+              if (refCheck.exitCode !== 0) continue;
+              try {
+                await runGitOrThrow(["branch", "-D", "--", extraName], { cwd: projectRoot, timeoutMs: 30_000 });
+                deletedNames.push(extraName);
+              } catch (error) {
+                skippedReasons.push(`${extraName}: ${error instanceof Error ? error.message : String(error)}`);
+              }
+            }
+          }
+          if (skippedReasons.length > 0) {
+            recordNonFatalFailure("git_branch_delete", skippedReasons.join("; "));
+          }
+          return { detail: deletedNames.length ? deletedNames.join(", ") : "ref not found" };
         }, { fatal: requireRemoteBranchDelete });
       }
 
       const remote = remoteName.trim() || "origin";
       const remoteBranchName = row.branch_ref ? branchNameForDelete(row.branch_ref, remote) : "";
+      let primaryRemoteDone = !canDeletePrimaryRemoteBranch || !remoteBranchName;
+      const extraRemoteDone = new Set<string>();
+      const findReusingLaneId = (targetBranch: string): string | null => {
+        const activeRows = db.all<{ id: string; branch_ref: string | null }>(
+          "select id, branch_ref from lanes where project_id = ? and id != ?",
+          [projectId, laneId],
+        );
+        for (const active of activeRows) {
+          if (active.branch_ref && branchNameForDelete(active.branch_ref, remote) === targetBranch) {
+            return active.id;
+          }
+        }
+        return null;
+      };
       /**
-       * Deletes the branch on the remote. With `expectedSha`, only while the
-       * remote still has that commit: a background retry must never delete a
-       * branch someone pushed again since.
+       * Deletes pending remote branches. Enforces other-lane ownership and
+       * active worktree checks for every extra remote branch on both initial
+       * and retry passes; with `useLeases = true` (background retry), every
+       * target — primary AND extra — also requires its pre-saved tip lease.
        */
-      const deleteRemoteBranchOnce = async (expectedSha?: string): Promise<{ detail: string }> => {
-        const remoteCheck = await runGit(["remote", "get-url", remote], { cwd: projectRoot, timeoutMs: 8_000 });
-        if (remoteCheck.exitCode !== 0) {
-          throw new AdeExpectedError(`Remote '${remote}' is not configured for this repository`, "user");
+      const deletePendingRemoteBranches = async (useLeases: boolean): Promise<{ detail: string }> => {
+        const details: string[] = [];
+        let primaryError: unknown = null;
+        const extraErrors: Array<{ branch: string; error: unknown }> = [];
+        if (!primaryRemoteDone && remoteBranchName) {
+          try {
+            if (useLeases) {
+              const reusedId = findReusingLaneId(remoteBranchName);
+              if (reusedId) {
+                primaryRemoteDone = true;
+                details.push(`kept: lane ${reusedId} uses ${remote}/${remoteBranchName} again`);
+              } else if (!savedRemoteBranchTip) {
+                primaryRemoteDone = true;
+                details.push(`kept: ${remote}/${remoteBranchName} has no saved tip lease`);
+              } else {
+                const deleted = await deleteBranchOnRemote(remote, remoteBranchName, savedRemoteBranchTip);
+                primaryRemoteDone = true;
+                details.push(`${remote}/${remoteBranchName}${deleted ? "" : " not found"}`);
+              }
+            } else {
+              const deleted = await deleteBranchOnRemote(remote, remoteBranchName);
+              primaryRemoteDone = true;
+              details.push(`${remote}/${remoteBranchName}${deleted ? "" : " not found"}`);
+            }
+          } catch (error) {
+            primaryError = error;
+          }
         }
-        const remoteRefCheck = await runGitWithGithubAuthFallback(["ls-remote", "--heads", remote, `refs/heads/${remoteBranchName}`], {
-          cwd: projectRoot,
-          timeoutMs: 30_000,
-        });
-        if (remoteRefCheck.exitCode !== 0) {
-          const detail = (remoteRefCheck.stderr || remoteRefCheck.stdout).trim();
-          throw new Error(detail || `Unable to check ${remote}/${remoteBranchName}`);
+        let extraWorktreesKnown = true;
+        let extraCheckedOutElsewhere = new Set<string>();
+        if (normalizedExtraRemoteBranches.some((branch) => !extraRemoteDone.has(branch))) {
+          const activeWorktrees = await listGitWorktrees().catch((error: unknown) => {
+            extraWorktreesKnown = false;
+            logger.warn("lane.delete.remote_list_worktrees_failed", {
+              laneId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return [] as GitWorktreeInfo[];
+          });
+          extraCheckedOutElsewhere = new Set(
+            activeWorktrees
+              .map((wt) => (wt.branch ? branchNameForDelete(wt.branch, remote) : ""))
+              .filter(Boolean),
+          );
         }
-        if (remoteRefCheck.stdout.trim().length === 0) {
-          return { detail: `${remote}/${remoteBranchName} not found` };
+        for (const extraRemote of normalizedExtraRemoteBranches) {
+          if (extraRemoteDone.has(extraRemote)) continue;
+          try {
+            const reusedId = findReusingLaneId(extraRemote);
+            if (reusedId) {
+              extraRemoteDone.add(extraRemote);
+              details.push(`kept: lane ${reusedId} uses ${remote}/${extraRemote}`);
+              continue;
+            }
+            if (!extraWorktreesKnown) {
+              extraRemoteDone.add(extraRemote);
+              details.push(`kept: ${remote}/${extraRemote} (active worktrees could not be checked)`);
+              continue;
+            }
+            if (extraCheckedOutElsewhere.has(extraRemote)) {
+              extraRemoteDone.add(extraRemote);
+              details.push(`kept: ${remote}/${extraRemote} is checked out in another lane`);
+              continue;
+            }
+            if (useLeases) {
+              const extraSha = savedExtraRemoteTips.get(extraRemote);
+              if (!extraSha) {
+                extraRemoteDone.add(extraRemote);
+                details.push(`kept: ${remote}/${extraRemote} has no saved tip lease`);
+                continue;
+              }
+              const deletedExtra = await deleteBranchOnRemote(remote, extraRemote, extraSha);
+              extraRemoteDone.add(extraRemote);
+              details.push(`${remote}/${extraRemote}${deletedExtra ? "" : " not found"}`);
+            } else {
+              const deletedExtra = await deleteBranchOnRemote(remote, extraRemote);
+              extraRemoteDone.add(extraRemote);
+              details.push(`${remote}/${extraRemote}${deletedExtra ? "" : " not found"}`);
+            }
+          } catch (error) {
+            extraErrors.push({ branch: extraRemote, error });
+          }
         }
-        const lease = expectedSha ? [`--force-with-lease=refs/heads/${remoteBranchName}:${expectedSha}`] : [];
-        await runGitWithGithubAuthFallbackOrThrow(["push", ...lease, remote, "--delete", remoteBranchName], { cwd: projectRoot, timeoutMs: 45_000 });
-        return { detail: `${remote}/${remoteBranchName}` };
+        if (primaryError) {
+          for (const extra of extraErrors) {
+            if (!useLeases && !(remoteBranchAfterLocal && savedExtraRemoteTips.has(extra.branch) && !(extra.error instanceof AdeExpectedError))) {
+              recordNonFatalFailure(
+                "git_remote_branch_delete",
+                `${remote}/${extra.branch}: ${extra.error instanceof Error ? extra.error.message : String(extra.error)}`,
+              );
+            }
+          }
+          throw primaryError;
+        }
+        if (extraErrors.length > 0) {
+          if (useLeases) {
+            const first = extraErrors[0]!;
+            throw first.error instanceof Error ? first.error : new Error(String(first.error));
+          }
+          const retryableExtras = remoteBranchAfterLocal
+            ? extraErrors.filter((entry) => !(entry.error instanceof AdeExpectedError) && savedExtraRemoteTips.has(entry.branch))
+            : [];
+          for (const entry of extraErrors) {
+            if (!retryableExtras.includes(entry)) {
+              recordNonFatalFailure(
+                "git_remote_branch_delete",
+                `${remote}/${entry.branch}: ${entry.error instanceof Error ? entry.error.message : String(entry.error)}`,
+              );
+            }
+          }
+          if (retryableExtras.length > 0) {
+            const summary = retryableExtras
+              .map((entry) => `${remote}/${entry.branch}: ${entry.error instanceof Error ? entry.error.message : String(entry.error)}`)
+              .join("; ");
+            throw new Error(summary);
+          }
+        }
+        return { detail: details.join(", ") || "none" };
       };
       const runRemoteBranchStep = (): Promise<void> => runStep("git_remote_branch_delete", async () => {
         await ensureWorkSaved();
-        if (!remoteBranchAfterLocal) return deleteRemoteBranchOnce();
+        if (!remoteBranchAfterLocal) return deletePendingRemoteBranches(false);
         try {
-          return await deleteRemoteBranchOnce();
+          return await deletePendingRemoteBranches(false);
         } catch (error) {
           if (error instanceof AdeExpectedError) throw error;
           const message = error instanceof Error ? error.message : String(error);
-          // The commit the remote had when the delete saved the lane's work.
-          const expectedSha = savedRemoteBranchTip;
-          if (!expectedSha) throw error;
+          const retryableBranches = [
+            ...(!primaryRemoteDone && remoteBranchName && savedRemoteBranchTip ? [`${remote}/${remoteBranchName}`] : []),
+            ...normalizedExtraRemoteBranches
+              .filter((extra) => !extraRemoteDone.has(extra) && savedExtraRemoteTips.has(extra))
+              .map((extra) => `${remote}/${extra}`),
+          ];
+          if (retryableBranches.length === 0) throw error;
           retryRemoteBranchDeleteInBackground({
             laneId,
-            branch: `${remote}/${remoteBranchName}`,
-            attempt: () => {
-              // A lane made since on the same branch keeps it.
-              const reused = db.get<{ id: string }>(
-                "select id from lanes where project_id = ? and branch_ref = ? limit 1",
-                [projectId, row.branch_ref],
-              );
-              if (reused) return Promise.resolve({ detail: `kept: lane ${reused.id} uses the branch again` });
-              return deleteRemoteBranchOnce(expectedSha);
-            },
+            branch: retryableBranches.join(", "),
+            attempt: () => deletePendingRemoteBranches(true),
             logger,
           });
           throw new Error(`${message} ${BRAND.NAME} will try again in the background.`);
         }
       }, { fatal: requireRemoteBranchDelete });
 
+      refuseIfKept();
       if (remoteBranchStep && !remoteBranchAfterLocal) await runRemoteBranchStep();
+      refuseIfKept();
 
       // The MCP files DAEX wrote into the lane folder went with it; their
       // ownership records and Git exclude rules live outside it, and so do
@@ -7037,6 +7440,7 @@ export function createLaneService({
         if (await hasSymlinkInManagedPath(packAdeDir, lanePackDir)) {
           throw new Error(`${BRAND.NAME} will not delete generated lane data through a symbolic link.`);
         }
+        checkSessions?.();
         try {
           await fs.promises.rm(lanePackDir, { recursive: true, force: true });
           return { detail: lanePackDir };
@@ -7060,6 +7464,8 @@ export function createLaneService({
         const releaseCloudRunners = prepareCloudRunnerRelease(laneId, "deleted");
         db.run("begin immediate");
         try {
+          // The last word: nothing can restore the lane or a Lead in it between this and the commit.
+          refuseIfKept();
           cleanupLaneDatabaseRows(laneId, { chatRecordsBeforeStop });
           db.run("commit");
         } catch (error) {
@@ -7107,6 +7513,10 @@ export function createLaneService({
           laneName: stored.laneName,
         };
       }
+      // Before the end is announced: a caller on another computer reads the answer from the progress.
+      const keptChats = args.keepChats === true ? await keepChatsOfDeletedLane(laneId) : null;
+      if (keptChats) progress.keptChats = keptChats;
+      if (nonFatalFailures.length) progress.warnings = nonFatalFailures;
       finalize(nonFatalFailures.length > 0 ? "completed_with_warnings" : "completed");
       broadcastLifecycleEvent({
         type: "lane-deleted",
@@ -7138,9 +7548,21 @@ export function createLaneService({
           durationMs: totalMs
         });
       }
-      return { leftoverWorktree: progress.leftoverWorktree ?? null, savedWork: progress.savedWork ?? null };
+      return { leftoverWorktree: progress.leftoverWorktree ?? null, savedWork: progress.savedWork ?? null, ...(nonFatalFailures.length ? { warnings: nonFatalFailures } : {}), ...(keptChats ? { keptChats } : {}) };
     } catch (error) {
       progress.leftoverWorktree = null;
+      if (args.expectedSessionIds !== undefined && fs.existsSync(row.worktree_path)) {
+        try {
+          clearInterruptedLeadDelete(db, laneId);
+        } catch (cause) {
+          logger.warn("lane.delete.clear_interrupted_failed", { laneId, error: String(cause) });
+        }
+      }
+      if (error instanceof LaneKeptError && deletedBranch) {
+        // The lane stays, so its branch comes back.
+        const back = await runGit(["branch", deletedBranch.name, deletedBranch.tip], { cwd: projectRoot, timeoutMs: 8_000 });
+        if (back.exitCode !== 0) logger.error("lane.delete.kept_lane_branch_restore_failed", { laneId, error: back.stderr.trim() });
+      }
       const stoppedByUser = error instanceof Error && error.message === LANE_DELETE_CANCEL_MESSAGE;
       // A caller that follows the progress, not the call, reads why here.
       progress.errorMessage = error instanceof Error ? error.message : String(error);
@@ -9320,7 +9742,9 @@ export function createLaneService({
       if (unmerged || deleteRisk.hasUnpushedCommits) {
         blockedReasons.push({
           code: "unmerged_work",
-          message: "The branch has work that is not merged or pushed. The branch is kept, but review it before reclaiming.",
+          message: deleteRisk.unpushedUnchecked
+            ? `${BRAND.NAME} could not check whether this branch's work is on GitHub. The branch is kept, but review it before reclaiming.`
+            : "The branch has work that is not merged or pushed. The branch is kept, but review it before reclaiming.",
           disposition: "confirmation_required",
         });
       }
@@ -9349,8 +9773,13 @@ export function createLaneService({
       runtimeOpts?: {
         onArchived?: () => void;
         teardownEnv?: () => Promise<void>;
+        /** As in `LaneDeleteRuntimeOptions`. */
+        automatic?: boolean;
       },
     ): Promise<ArchiveAndReclaimLaneResult> {
+      const refuseOpenLead = (): void => {
+        if (runtimeOpts?.automatic) refuseLaneWithOpenLead(db, args.laneId);
+      };
       if (args.confirmation !== "RECLAIM") {
         throw new AdeExpectedError('Type "RECLAIM" to confirm removing this lane folder.', "user");
       }
@@ -9409,11 +9838,12 @@ export function createLaneService({
         if (await hasSymlinkInManagedPath(packAdeDir, lanePackDir)) {
           throw new Error(`${BRAND.NAME} will not reclaim generated data through a symbolic link.`);
         }
+        refuseOpenLead();
         // `teardownEnv` below already runs the environment cleanup for this
         // path, so this goes straight to the core and never fires the archive
         // hook — otherwise `compose down` would run twice.
         const archivableRow = readArchivableLaneRow(args.laneId);
-        if (archivableRow) await archiveLaneCore(args.laneId, archivableRow);
+        if (archivableRow) await archiveLaneCore(args.laneId, archivableRow, { automatic: runtimeOpts?.automatic });
         runtimeOpts?.onArchived?.();
         db.run(
           `insert into local_lane_storage_state(
@@ -9537,10 +9967,15 @@ export function createLaneService({
               }
               let trashPath: string;
               if (risk.finishRemoval) {
-                trashPath = await moveLaneFolderAsideWhenReleased(normalizedWorktree);
+                trashPath = await moveLaneFolderAsideWhenReleased(normalizedWorktree, { beforeRename: async () => refuseOpenLead() });
               } else {
                 const aside = await moveWorktreeAsideAndUnregister(normalizedWorktree, {
-                  moveAside: (folder) => moveLaneFolderAsideWhenReleased(folder, { beforeRename: recheckIgnoredFiles }),
+                  moveAside: (folder) => moveLaneFolderAsideWhenReleased(folder, {
+                    beforeRename: async () => {
+                      await recheckIgnoredFiles();
+                      refuseOpenLead();
+                    },
+                  }),
                   dropRecord: () => dropGoneWorktreeRecord(normalizedWorktree),
                   isListed: () => isListedGitWorktree(normalizedWorktree),
                 });
@@ -9566,6 +10001,7 @@ export function createLaneService({
               void sweepLaneDeletingTrash(path.dirname(normalizedWorktree), logger);
             } else {
               await recheckIgnoredFiles();
+              refuseOpenLead();
               const remove = await runGit(
                 ["worktree", "remove", "--force", normalizedWorktree],
                 { cwd: projectRoot, timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS },
@@ -9652,6 +10088,8 @@ export function createLaneService({
           warnings,
         };
       } catch (error) {
+        // Kept, not failed: the next check frees it up once the Lead is gone.
+        if (error instanceof LaneKeptError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof LaneFolderBusyError) {
           // Nothing was removed, or what is left is a leftover reclaim can
@@ -9719,8 +10157,8 @@ export function createLaneService({
     async archive(
       { laneId }: { laneId: string },
       // Set by the storage doctor's archive rules only: the toast says why
-      // and offers Undo.
-      opts: { autoArchive?: LaneLifecycleEvent["autoArchive"] } = {},
+      // and offers Undo. `automatic`: as in `LaneDeleteRuntimeOptions`.
+      opts: { autoArchive?: LaneLifecycleEvent["autoArchive"]; automatic?: boolean } = {},
     ): Promise<void> {
       // Guards first: a lane that cannot be archived must not have its Docker
       // stack pulled out from under it on the way to the error.
@@ -9732,6 +10170,7 @@ export function createLaneService({
       const teardownEnv = onLaneArchivedEnvTeardown;
       await archiveLaneCore(laneId, row, {
         ...(opts.autoArchive ? { autoArchive: opts.autoArchive } : {}),
+        automatic: opts.automatic === true || Boolean(opts.autoArchive),
         // Docker services the lane's env init started come down with it,
         // keeping archive symmetric with the `compose up` unarchive re-runs.
         //
@@ -9924,11 +10363,24 @@ export function createLaneService({
     ): Promise<DeleteLaneResult> {
       const laneId = args.laneId;
       const background = args.background === true;
+      const expectedSessionIds = args.expectedSessionIds === undefined ? undefined : [...new Set(args.expectedSessionIds)].sort();
+      const remoteForKey = args.remoteName ?? "origin";
+      const extraLocalKey = [...new Set((args.extraLocalBranches ?? []).map((b) => branchNameForDelete(b, remoteForKey)).filter(Boolean))].sort();
+      const extraRemoteKey = [...new Set((args.extraRemoteBranches ?? []).map((b) => branchNameForDelete(b, remoteForKey)).filter(Boolean))].sort();
+      // Background changes only how the caller waits. Join only the same
+      // confirmed operation, including the distinction between unbound and null.
+      const choices = JSON.stringify([
+        args.expectedBranchRef !== undefined, args.expectedBranchRef,
+        args.deleteBranch ?? true, args.deleteRemoteBranch ?? false, args.requireRemoteBranchDelete ?? false,
+        remoteForKey, args.force ?? false, args.keepChats ?? false,
+        args.onlyIfArchived ?? false, runtimeOpts?.automatic ?? false, expectedSessionIds,
+        args.allowBranchMismatch === true, extraLocalKey, extraRemoteKey,
+      ]);
       const running = deleteInFlightByLaneId.get(laneId);
       if (running) {
-        // The first call's options (force, branches) stand, and so does its
-        // answer: a background join waits for the same checks, so a refusal
-        // reaches it as a refusal and not as `accepted`.
+        if (running.choices !== choices) {
+          throw new LaneKeptError("Another delete with different choices is running for this lane.");
+        }
         return background ? await running.accepted : await running.result;
       }
       if (background && !getLaneRow(laneId)) {
@@ -9938,13 +10390,13 @@ export function createLaneService({
       const accepted = new Promise<null>((resolve) => {
         markAccepted = () => resolve(null);
       });
-      const run = runLaneDelete(args, runtimeOpts, () => markAccepted());
+      const run = runLaneDelete({ ...args, expectedSessionIds }, runtimeOpts, () => markAccepted());
       // `accepted` resolves after the checks; `run` rejects when one of them
       // refuses. Racing them answers `accepted` early without hiding a refusal.
       const acceptedResult = Promise.race([accepted, run]).then(
         (result): DeleteLaneResult => result ?? { leftoverWorktree: null, savedWork: null, accepted: true },
       );
-      const inFlight: LaneDeleteInFlight = { result: run, accepted: acceptedResult };
+      const inFlight: LaneDeleteInFlight = { choices, result: run, accepted: acceptedResult };
       // A non-background caller never reads `acceptedResult`; keep its refusal
       // from going unhandled.
       void acceptedResult.catch(() => undefined);
@@ -9990,8 +10442,14 @@ export function createLaneService({
     async pruneDeletedLanes(): Promise<void> {
       try {
         await pruneDeletedLaneSnapshots(projectRoot);
+        failedSnapshotPrunes = 0;
       } catch (error) {
-        logger.warn("lane.deleted_snapshot.prune_failed", { error: error instanceof Error ? error.message : String(error) });
+        failedSnapshotPrunes = Math.min(3, failedSnapshotPrunes + 1);
+        logger.warn("lane.deleted_snapshot.prune_failed", {
+          failureKind: laneMaintenanceFailureKind(error),
+          streak: failedSnapshotPrunes === 3 ? "3+" : String(failedSnapshotPrunes),
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
       try {
         const removed = pruneKeptDeletedChatFiles(db, resolveAdeLayout(projectRoot), logger);
@@ -10092,6 +10550,21 @@ export function createLaneService({
       };
     },
 
+    /** Not the branch that the project starts from, nor one a lane here is on. */
+    async deleteGithubBranch(args: DeleteGithubBranchArgs): Promise<DeleteGithubBranchResult> {
+      const branch = typeof args?.branchRef === "string" ? branchNameForDelete(args.branchRef, "origin") : "";
+      if (!branch || (await runGit(["check-ref-format", "--branch", branch], { cwd: projectRoot, timeoutMs: 8_000 })).exitCode !== 0) {
+        throw new AdeExpectedError("branchRef is not a branch name.", "user");
+      }
+      const head = await runGit(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { cwd: projectRoot, timeoutMs: 8_000 });
+      const inUse = db.all<{ branch_ref: string | null }>("select branch_ref from lanes where project_id = ? and branch_ref is not null", [projectId]);
+      const kept = [defaultBaseRef, head.stdout.trim(), ...inUse.map((lane) => lane.branch_ref ?? "")];
+      if (kept.some((ref) => ref && branchNameForDelete(ref, "origin") === branch)) {
+        throw new AdeExpectedError(`${branch} is in use, so it stays on GitHub.`, "user");
+      }
+      return { deleted: await deleteBranchOnRemote("origin", branch) };
+    },
+
     /** Stops the git checkout of a create, import or branch switch started with this operation id. */
     cancelGitWrite(args: CancelLaneGitWriteArgs): CancelLaneGitWriteResult {
       const operationId = typeof args?.operationId === "string" ? args.operationId.trim() : "";
@@ -10158,35 +10631,275 @@ export function createLaneService({
       const cwd = worktreeUsable ? row.worktree_path : projectRoot;
       // Side by side: the dialog waits for these, and ls-remote is a network
       // round trip that needs nothing from the two local reads.
-      const [dirty, unpushed, remoteCheck] = await Promise.all([
-        worktreeUsable ? readWorktreeDirty(row.worktree_path, 6_000) : false,
-        riskBranchName
-          ? runGit(["rev-list", "--count", riskBranchName, "--not", "--remotes"], { cwd, timeoutMs: 8_000 })
+      const [work, headSymbolicRef, reflogBranches, localBranchesRead, worktreesRead, originUrlRes] = await Promise.all([
+        worktreeUsable
+          ? readWorktreeWorkDetails(row.worktree_path, 6_000)
+          : { dirty: false, files: 0, changedFiles: [] as string[], nestedRepoWarning: null as string | null },
+        worktreeUsable ? readHeadSymbolicRef(row.worktree_path) : null,
+        worktreeUsable
+          ? runGit(["reflog", "show", "--format=%gs", "-n", "40", "HEAD"], { cwd: row.worktree_path, timeoutMs: 4_000 })
+              .then((res) => {
+                if (res.exitCode !== 0) return [] as string[];
+                const found: string[] = [];
+                for (const line of res.stdout.split(/\r?\n/)) {
+                  const match = /^checkout:\s+moving from\s+(\S+)\s+to\s+(\S+)/.exec(line.trim());
+                  if (!match) continue;
+                  for (const candidate of [match[2]!, match[1]!]) {
+                    const cleaned = branchNameForDelete(candidate, "origin");
+                    if (!cleaned || /^[0-9a-f]{7,40}$/i.test(cleaned) || cleaned === "HEAD") continue;
+                    if (!found.includes(cleaned)) found.push(cleaned);
+                  }
+                }
+                return found;
+              }, (error: unknown) => {
+                logger.warn("lane.delete_risk.reflog_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+                return [] as string[];
+              })
+          : Promise.resolve([] as string[]),
+        runGit(["for-each-ref", "--format=%(refname:short)", "refs/heads/"], { cwd: projectRoot, timeoutMs: 4_000 })
+          .then((res) => (
+            res.exitCode === 0
+              ? { known: true as const, branches: new Set(res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) }
+              : { known: false as const, branches: new Set<string>() }
+          ), (error: unknown) => {
+            logger.warn("lane.delete_risk.for_each_ref_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+            return { known: false as const, branches: new Set<string>() };
+          }),
+        listGitWorktrees().then(
+          (worktrees) => ({ known: true as const, worktrees }),
+          (error: unknown) => {
+            logger.warn("lane.delete_risk.list_worktrees_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+            return { known: false as const, worktrees: [] as GitWorktreeInfo[] };
+          },
+        ),
+        runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 4_000 })
+          .then(
+            (res) => (res.exitCode === 0 ? { configured: true as const, url: res.stdout.trim() } : { configured: false as const, url: "" }),
+            (error: unknown) => {
+              logger.warn("lane.delete_risk.remote_url_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+              return { configured: true as const, url: "" };
+            },
+          ),
+      ]);
+      const localBranchesKnown = localBranchesRead.known;
+      const localBranchSet = localBranchesRead.branches;
+      const worktreesKnown = worktreesRead.known;
+      const activeWorktrees = worktreesRead.worktrees;
+      const trimmedHead = headSymbolicRef?.trim() ?? "";
+      const expectedHeadRef = riskBranchName ? `refs/heads/${riskBranchName}` : null;
+      // Only a readable local branch ref different from the lane's branch is a
+      // branch mismatch that the user can review and confirm. Unreadable, empty,
+      // or non-branch HEADs are NOT classified as branchMismatch so delete still refuses.
+      const branchMismatch = Boolean(
+        worktreeUsable
+        && expectedHeadRef
+        && trimmedHead.startsWith("refs/heads/")
+        && trimmedHead !== expectedHeadRef,
+      );
+      const checkedOutBranchRef = worktreeUsable && expectedHeadRef
+        ? (trimmedHead.startsWith("refs/heads/")
+          ? trimmedHead.slice("refs/heads/".length)
+          : trimmedHead === "HEAD"
+            ? null
+            : trimmedHead || null)
+        : undefined;
+
+      // Protected branches (base/main/master/primary) are never auto-deleted.
+      const primaryLane = laneServiceApi.getPrimaryLane();
+      const protectedBranches = new Set<string>(["main", "master"]);
+      if (primaryLane?.branchRef) protectedBranches.add(branchNameForDelete(primaryLane.branchRef, "origin"));
+      if (row.base_ref) protectedBranches.add(branchNameForDelete(row.base_ref, "origin"));
+
+      // Build ordered list of branches worked on in this lane:
+      // 1) Checked-out branch (if switched), 2) Lane's recorded branch, 3) Recent reflog branches that still exist locally.
+      const candidateBranches: string[] = [];
+      const addBranchCandidate = (name: string | null | undefined) => {
+        const clean = name ? branchNameForDelete(name, "origin") : "";
+        if (!clean || candidateBranches.includes(clean)) return;
+        candidateBranches.push(clean);
+      };
+      if (checkedOutBranchRef) addBranchCandidate(checkedOutBranchRef);
+      if (riskBranchName) addBranchCandidate(riskBranchName);
+      for (const reflogName of reflogBranches) {
+        if (candidateBranches.length >= 6) break;
+        if ((localBranchesKnown && !localBranchSet.has(reflogName)) || protectedBranches.has(reflogName)) continue;
+        addBranchCandidate(reflogName);
+      }
+
+      // Compute other lanes using each candidate branch (via SQLite lanes table + active git worktrees).
+      const otherLaneRows = db.all<{ id: string; name: string; branch_ref: string | null; worktree_path: string | null }>(
+        "select id, name, branch_ref, worktree_path from lanes where project_id = ? and id != ?",
+        [projectId, laneId],
+      );
+      const otherLanesByBranch = new Map<string, Set<string>>();
+      const recordOtherLane = (branch: string | null | undefined, label: string) => {
+        const clean = branch ? branchNameForDelete(branch, "origin") : "";
+        if (!clean) return;
+        let set = otherLanesByBranch.get(clean);
+        if (!set) {
+          set = new Set();
+          otherLanesByBranch.set(clean, set);
+        }
+        set.add(label);
+      };
+      for (const other of otherLaneRows) recordOtherLane(other.branch_ref, other.name);
+      const selfPathKey = row.worktree_path ? pathKey(canonicalPath(normAbs(row.worktree_path))) : null;
+      for (const wt of activeWorktrees) {
+        if (!wt.branch || wt.isBare) continue;
+        const wtPathKey = pathKey(canonicalPath(normAbs(wt.path)));
+        if (selfPathKey && wtPathKey === selfPathKey) continue;
+        const matched = otherLaneRows.find((other) => other.worktree_path && pathKey(canonicalPath(normAbs(other.worktree_path))) === wtPathKey);
+        recordOtherLane(wt.branch, matched?.name ?? path.basename(wt.path));
+      }
+
+      const remoteHostKind: CodeHostKind | undefined = originUrlRes.configured
+        ? (originUrlRes.url ? (parseCodeHostRemote(originUrlRes.url)?.kind ?? "other_git") : undefined)
+        : "local";
+      const hasRemoteOrigin = remoteHostKind !== "local";
+
+      // Side by side: unpushed commit check + one batched ls-remote across all candidate branches.
+      const [unpushed, remoteCheck] = await Promise.all([
+        (riskBranchName || checkedOutBranchRef)
+          ? (async (): Promise<CommitsNotOnGithub & { folderOnly?: number }> => {
+              const refs: string[] = [];
+              if (riskBranchName && (localBranchSet.has(riskBranchName) || await hasLocalBranch(cwd, riskBranchName))) {
+                refs.push(`refs/heads/${riskBranchName}`);
+              }
+              if (checkedOutBranchRef && checkedOutBranchRef !== riskBranchName && (localBranchSet.has(checkedOutBranchRef) || await hasLocalBranch(cwd, checkedOutBranchRef))) {
+                refs.push(`refs/heads/${checkedOutBranchRef}`);
+              }
+              // A folder on no branch (a stopped rebase): only the folder holds its commits.
+              if (worktreeUsable && (await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd, timeoutMs: 8_000 })).exitCode === 1) refs.push("HEAD");
+              if (!hasRemoteOrigin) {
+                // Local-only project (no remote yet): count commits on these refs not yet in the base/primary branch
+                // or any other surviving local branch. Never count full repo history or treat git failure as 0.
+                const baseCandidate = row.base_ref
+                  ? branchNameForDelete(row.base_ref, "origin")
+                  : (primaryLane?.branchRef ? branchNameForDelete(primaryLane.branchRef, "origin") : null);
+                const baseRef = baseCandidate ? `refs/heads/${baseCandidate}` : null;
+                const baseExists = Boolean(
+                  baseCandidate
+                  && baseRef
+                  && !refs.includes(baseRef)
+                  && (localBranchSet.has(baseCandidate) || await hasLocalBranch(cwd, baseCandidate)),
+                );
+                const fallbackCompareRefs = !baseExists
+                  ? [...localBranchSet].map((name) => `refs/heads/${name}`).filter((ref) => !refs.includes(ref))
+                  : [];
+                const compareRefs = baseExists && baseRef ? [baseRef] : fallbackCompareRefs;
+                if (compareRefs.length === 0) {
+                  return { count: 0, unchecked: true };
+                }
+                const results = await Promise.all(refs.map(async (ref) => {
+                  const res = await runGit(["rev-list", "--count", ref, "--not", ...compareRefs], { cwd, timeoutMs: 8_000 });
+                  if (res.exitCode !== 0) return { count: 0, unchecked: true };
+                  const parsed = Number.parseInt(res.stdout.trim(), 10);
+                  if (!Number.isFinite(parsed)) return { count: 0, unchecked: true };
+                  return { count: parsed, unchecked: false };
+                }));
+                const maxCount = Math.max(0, ...results.map((r) => r.count));
+                const anyUnchecked = results.some((r) => r.unchecked);
+                let folderOnly: number | undefined;
+                if (refs.at(-1) === "HEAD") {
+                  const headRes = results.at(-1)!;
+                  if (headRes.count > 0 || headRes.unchecked) {
+                    const besides = await runGit(
+                      ["rev-list", "--count", "HEAD", "--not", ...(refs.length > 1 ? refs.slice(0, -1) : compareRefs)],
+                      { cwd, timeoutMs: 8_000 },
+                    );
+                    folderOnly = besides.exitCode === 0
+                      ? (Number.parseInt(besides.stdout.trim(), 10) || 0)
+                      : Math.max(1, headRes.count);
+                  }
+                }
+                return { count: maxCount, unchecked: anyUnchecked, ...(folderOnly ? { folderOnly } : {}) };
+              }
+              const pullRequests = lanePullRequestHeads(laneId);
+              const answers = await Promise.all(refs.map((ref) => commitsNotOnGithub({
+                cwd, ref, timeoutMs: 8_000, pullRequests,
+                baseBranch: row.base_ref ? branchNameForDelete(row.base_ref, "origin") : null,
+              })));
+              const all = { count: Math.max(0, ...answers.map(({ count }) => count)), unchecked: answers.some(({ unchecked }) => unchecked) };
+              const folder = refs.at(-1) === "HEAD" ? answers.at(-1)! : null;
+              if (!folder || (folder.count === 0 && !folder.unchecked)) return all;
+              const besides = await runGit(["rev-list", "--count", "HEAD", ...(refs.length > 1 ? ["--not", refs[0]!] : ["--not", "--remotes"])], { cwd, timeoutMs: 8_000 });
+              return { ...all, folderOnly: besides.exitCode === 0 ? Number.parseInt(besides.stdout.trim(), 10) || 0 : Math.max(1, folder.count) };
+            })().catch((error: unknown): CommitsNotOnGithub & { folderOnly?: number } => {
+              logger.warn("lane.delete_risk_commits_unread", { laneId, error: error instanceof Error ? error.message : String(error) });
+              return { count: 0, unchecked: true };
+            })
           : null,
-        riskBranchName
+        hasRemoteOrigin && candidateBranches.length > 0
           ? runGitWithGithubAuthFallback(
-              ["ls-remote", "--heads", "origin", `refs/heads/${riskBranchName}`],
-              { cwd: projectRoot, timeoutMs: 8_000 }
+              ["ls-remote", "--heads", "origin", ...candidateBranches.map((name) => `refs/heads/${name}`)],
+              { cwd: projectRoot, timeoutMs: 8_000 },
             )
           : null,
       ]);
-      const unpushedCommitCount = unpushed?.exitCode === 0 ? Number.parseInt(unpushed.stdout.trim(), 10) || 0 : 0;
-      const hasUnpushedCommits = unpushedCommitCount > 0;
-      const remoteBranchExists = remoteCheck?.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
+
+      const remoteFoundRefs = new Set<string>();
+      if (remoteCheck?.exitCode === 0) {
+        for (const line of remoteCheck.stdout.split(/\r?\n/)) {
+          const tab = line.indexOf("\t");
+          if (tab < 0) continue;
+          const ref = line.slice(tab + 1).trim();
+          if (ref.startsWith("refs/heads/")) remoteFoundRefs.add(ref.slice("refs/heads/".length));
+        }
+      }
+      const githubSlug = parseGithubRemoteUrl(originUrlRes.url || null);
+      const repoGithubUrl = githubSlug ? `https://github.com/${githubSlug.owner}/${githubSlug.repo}` : null;
+      const remoteBranchUnchecked = hasRemoteOrigin && remoteCheck != null && remoteCheck.exitCode !== 0;
+      const remoteBranchExists = hasRemoteOrigin && Boolean(riskBranchName) && remoteCheck?.exitCode === 0 && remoteFoundRefs.has(riskBranchName);
+      const relatedBranches: LaneDeleteBranchInfo[] = candidateBranches.map((name) => {
+        const existsRemote = !hasRemoteOrigin
+          ? false
+          : remoteCheck == null ? null : remoteBranchUnchecked ? null : remoteFoundRefs.has(name);
+        const githubUrl = repoGithubUrl && existsRemote === true
+          ? `${repoGithubUrl}/tree/${name.split("/").map(encodeURIComponent).join("/")}`
+          : null;
+        return {
+          name,
+          ...(checkedOutBranchRef === name ? { isCheckedOut: true } : {}),
+          ...(riskBranchName === name ? { isLaneBranch: true } : {}),
+          existsLocal: localBranchesKnown ? localBranchSet.has(name) : null,
+          existsRemote,
+          otherLaneNames: [...(otherLanesByBranch.get(name) ?? [])],
+          ...(!worktreesKnown ? { otherLanesUnchecked: true } : {}),
+          ...(protectedBranches.has(name) ? { isProtected: true } : {}),
+          ...(githubUrl ? { githubUrl } : {}),
+        };
+      });
+      const unpushedCommitCount = unpushed?.count ?? 0;
+      // Not checked is not saved: every reader of this flag asks before it goes on.
+      const hasUnpushedCommits = unpushedCommitCount > 0 || unpushed?.unchecked === true;
       const activeChatCount = teardownDeps?.agentChatService?.countActiveForLane(laneId) ?? 0;
       const activePtyCount = teardownDeps?.ptyService?.countActiveForLane(laneId) ?? 0;
       const activeWatcherCount = teardownDeps?.fileWatcherService?.countActiveForWorkspace(laneId) ?? 0;
       return {
         laneId,
         branchRef: row.branch_ref ?? null,
-        dirty,
+        dirty: work.dirty,
+        ...(work.files > 0 ? { changedFileCount: work.files } : {}),
+        ...(work.changedFiles.length > 0 ? { changedFiles: work.changedFiles } : {}),
+        ...(checkedOutBranchRef !== undefined ? { checkedOutBranchRef } : {}),
+        ...(branchMismatch ? { branchMismatch: true } : {}),
+        ...(relatedBranches.length > 0 ? { relatedBranches } : {}),
+        ...(repoGithubUrl ? { repoGithubUrl } : {}),
+        ...(remoteHostKind ? { remoteHostKind } : {}),
+        ...(work.nestedRepoWarning ? { nestedRepoWarning: work.nestedRepoWarning } : {}),
         hasUnpushedCommits,
         unpushedCommitCount,
+        ...(unpushed?.unchecked ? { unpushedUnchecked: true } : {}),
+        ...(unpushed?.folderOnly ? { folderOnlyCommitCount: unpushed.folderOnly } : {}),
         remoteBranchExists,
+        ...(remoteBranchUnchecked ? { remoteBranchUnchecked: true } : {}),
         activeChatCount,
         activePtyCount,
         activeWatcherCount,
-        envInitialized: false
+        envInitialized: false,
+        canKeepChats: canKeepChats(),
+        canBindBranch: true,
+        canBindSessions: true,
       };
     },
 
@@ -10209,17 +10922,20 @@ export function createLaneService({
      * Whether the lane holds work that is on no remote, read now and uncached,
      * for `ade cloud push-work` before a cloud computer is freed. `dirty` is an
      * uncommitted or untracked file. `unpushedCommits` counts commits on the
-     * branch, and on what the folder has checked out, that no remote-tracking
-     * branch has: a lane whose branch is its base (the primary lane) is
-     * measured against GitHub, not against itself. Commits whose changes are
-     * already all in the remote's base branch count as saved: a branch that
-     * was squash-merged and then deleted on GitHub has no tracking ref left,
-     * but nothing on it would be lost. `setAside`: Archive & Reclaim kept
-     * uncommitted files of the lane in this repository and no push carries
-     * them. Throws when any of it can't be read, so "unreadable" is never
-     * taken for "nothing to save".
+     * branch, and on what the folder has checked out, that GitHub doesn't have
+     * now: a lane whose branch is its base (the primary lane) is measured
+     * against GitHub, not against itself. Commits whose changes are already all
+     * in GitHub's base branch count as saved, and so does what a pull request
+     * on GitHub holds (`savedOnGithub.ts`): nothing on it would be lost.
+     * `unchecked`: GitHub couldn't be read, so nothing says that the commits
+     * are there. `changedFiles`: how many files `dirty` means, when it is files.
+     * `forDisplay`: commits this clone saw on GitHub count as saved, with no
+     * request; never for a delete.
+     * `setAside`: Archive & Reclaim kept uncommitted files of the lane in this
+     * repository and no push carries them. Throws when any of it can't be
+     * read, so "unreadable" is never taken for "nothing to save".
      */
-    async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number; setAside: boolean }> {
+    async readUnsavedWork(laneId: string, options: { forDisplay?: boolean } = {}): Promise<{ dirty: boolean; unpushedCommits: number; setAside: boolean; changedFiles?: number; unchecked?: true }> {
       const row = getLaneRow(laneId);
       if (!row) throw new Error(`Lane not found: ${laneId}`);
       const hasFolder = Boolean(row.worktree_path) && pathEntryExists(row.worktree_path);
@@ -10228,34 +10944,25 @@ export function createLaneService({
       }
       // A lean main folder hides work put there from git until this.
       if (hasFolder) await revealLeanPrimaryWork(row.worktree_path, logger);
-      const notOnRemotes = async (ref: string, cwd: string): Promise<number> => {
-        const result = await runGit(["rev-list", "--count", ref, "--not", "--remotes"], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-        if (result.exitCode === 0) {
-          const count = Number.parseInt(result.stdout.trim(), 10) || 0;
-          // The first commit DAEX makes in an empty project holds no work.
-          return count === 1 && (await runGit(["rev-parse", ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS })).stdout.trim() === FIRST_COMMIT.oid ? 0 : count;
-        }
+      /** Null: there is no commit to look for. */
+      const notSeenOnGithub = async (ref: string, cwd: string): Promise<number | null> => {
+        const result = await runGit(["rev-list", "--count", ref, "--not", "--remotes=origin"], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
+        if (result.exitCode === 0) return Number.parseInt(result.stdout.trim(), 10) || 0;
         // A main folder with no commit yet: its files, if any, show as uncommitted work.
-        if (ref === "HEAD" && row.lane_type === "primary" && await hasNoCommitYet(cwd, UNSAVED_WORK_GIT_TIMEOUT_MS)) return 0;
+        if (ref === "HEAD" && row.lane_type === "primary" && await hasNoCommitYet(cwd, UNSAVED_WORK_GIT_TIMEOUT_MS)) return null;
         // A branch that no longer exists holds no commits; any other failure is unreadable.
-        if (ref.startsWith("refs/heads/") && !(await hasLocalBranch(cwd, ref.slice("refs/heads/".length)))) return 0;
+        if (ref.startsWith("refs/heads/") && !(await hasLocalBranch(cwd, ref.slice("refs/heads/".length)))) return null;
         const reason = result.timedOut ? "timed out" : result.stderr.trim().split(/\r?\n/, 1)[0] || `exit ${result.exitCode}`;
         throw new Error(`${BRAND.NAME} couldn't count the commits on ${ref} that GitHub doesn't have (${reason}).`);
       };
-      // The remote's base branch, where a merged lane's changes landed.
-      const baseOnRemote = async (cwd: string): Promise<string | null> => {
-        const baseName = row.base_ref ? branchNameForDelete(row.base_ref, "origin") : "";
-        for (const candidate of ["refs/remotes/origin/HEAD", ...(baseName ? [`refs/remotes/origin/${baseName}`] : [])]) {
-          const found = await runGit(["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-          if (found.exitCode === 0 && found.stdout.trim()) return found.stdout.trim();
-        }
-        return null;
-      };
+      const pullRequests = lanePullRequestHeads(laneId);
+      let unchecked = false;
       const unsavedCommits = async (ref: string, cwd: string): Promise<number> => {
-        const count = await notOnRemotes(ref, cwd);
-        if (count === 0) return 0;
-        const base = await baseOnRemote(cwd);
-        return base && (await changesAlreadyIn(cwd, base, ref, UNSAVED_WORK_GIT_TIMEOUT_MS)) ? 0 : count;
+        const count = await notSeenOnGithub(ref, cwd);
+        if (count == null || (count === 0 && options.forDisplay)) return 0;
+        const left = await commitsNotOnGithub({ cwd, ref, baseBranch: row.base_ref ? branchNameForDelete(row.base_ref, "origin") : null, pullRequests, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
+        if (left.unchecked) unchecked = true;
+        return left.count;
       };
       // Files a reclaim set aside when it removed the folder: git holds them, no branch does.
       const setAside = async (): Promise<boolean> => {
@@ -10264,17 +10971,24 @@ export function createLaneService({
         }
         return false;
       };
-      const [filesSetAside, dirtyAtStart, branchCommits, folderCommits] = await Promise.all([
+      const readFolder = async () => (hasFolder ? await readWorktreeWork(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : { dirty: false, files: 0 });
+      const [filesSetAside, atStart, branchCommits, folderCommits] = await Promise.all([
         setAside(),
-        hasFolder ? readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false,
+        readFolder(),
         Promise.all(localBranchNamesOfLaneRef(row.branch_ref).map((branch) => unsavedCommits(`refs/heads/${branch}`, projectRoot)))
           .then((counts) => Math.max(0, ...counts)),
         hasFolder ? unsavedCommits("HEAD", row.worktree_path) : 0,
       ]);
       // The commit reads can take a while on a cold disk; a file changed
       // meanwhile shows in one more read of the tree after them.
-      const dirty = dirtyAtStart || (hasFolder ? await readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false);
-      return { dirty, unpushedCommits: Math.max(branchCommits, folderCommits), setAside: filesSetAside };
+      const work = atStart.dirty ? atStart : await readFolder();
+      return {
+        dirty: work.dirty,
+        unpushedCommits: Math.max(branchCommits, folderCommits),
+        setAside: filesSetAside,
+        ...(work.files > 0 ? { changedFiles: work.files } : {}),
+        ...(unchecked ? { unchecked: true as const } : {}),
+      };
     },
 
     /**

@@ -3,6 +3,7 @@ import path from "node:path";
 import type { UsageWindow } from "../../../shared/types";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../../../shared/parentAgentEnv";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { PROVIDER_INSTANCE_ENV_KEY } from "../../../shared/types/providerInstances";
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
@@ -11,12 +12,28 @@ import type { Logger } from "../logging/logger";
 import { backgroundPtyReady, hostedPtySpawner, stopBackgroundPty } from "../pty/backgroundPty";
 import { loadNodePty } from "../shared/lazyPackages";
 import { ensureNodePtySpawnHelperExecutable } from "../pty/nodePtySpawnHelper";
+import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { resolveCliSpawnInvocation } from "../shared/processExecution";
 import { computeResetsInMs } from "./providerQuotaParsers";
 
 // The Claude CLI `/usage` probe: starts `claude` in a PTY, asks for `/usage`,
 // and reads the session and weekly windows off its panel. The usage poller
-// falls back to it when the OAuth usage endpoint cannot answer.
+// falls back to it only for a CLI without the get_usage control request.
+
+/** Keep the base CLI's API/cloud configuration out of scoped subscription probes. */
+export function claudeUsageEnv(configHome?: string): NodeJS.ProcessEnv {
+  const env = userProcessEnv();
+  stripParentClaudeSessionEnv(env);
+  stripInheritedProviderHomeEnv(env);
+  for (const key of Object.keys(env)) {
+    if (/^(?:CLAUDECODE|CLAUDE_CODE_(?:OAUTH_TOKEN.*|SESSION_ACCESS_TOKEN))$/i.test(key)
+      || (configHome && /^(?:CLAUDE_CODE_USE_.*|ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL))$/i.test(key))) {
+      delete env[key];
+    }
+  }
+  if (configHome) env[PROVIDER_INSTANCE_ENV_KEY.claude] = configHome;
+  return { ...env, ...providerSelfUpdateEnv("claude") };
+}
 
 const CLAUDE_CLI_USAGE_TIMEOUT_MS = 16_000;
 /** Output silence that means the CLI finished drawing a screen. */
@@ -183,12 +200,7 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
   }
   const nodePty = hostedPtySpawner(logger) ?? await loadNodePty();
   const resolved = requireInstalledPinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable());
-  const env = {
-    ...process.env,
-    ...providerSelfUpdateEnv("claude"),
-    TERM: "xterm-256color",
-    ...(configHome ? { [PROVIDER_INSTANCE_ENV_KEY.claude]: configHome } : {}),
-  };
+  const env = { ...claudeUsageEnv(configHome), TERM: "xterm-256color" };
   const invocation = resolveCliSpawnInvocation(resolved.path, [], env);
   const ptyArgs = invocation.windowsVerbatimArguments ? invocation.args.join(" ") : invocation.args;
   const cwd = path.join(resolveDefaultAdeHome(null), "cache", "claude-usage-probe");

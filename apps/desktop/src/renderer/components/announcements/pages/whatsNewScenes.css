@@ -199,6 +199,53 @@
   color: rgba(233, 228, 255, 0.62);
 }
 
+/* ── A text thread ────────────────────────────────────────────────────── */
+
+.wns-texts {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 18px;
+  height: 100%;
+  max-width: 460px;
+  margin: 0 auto;
+}
+.wns-texts-who {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 13px;
+  color: rgba(246, 243, 255, 0.88);
+}
+.wns-texts-who img {
+  width: 76px;
+  height: 76px;
+  padding: 9px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #a8b4ff 0%, #6d6bd8 100%);
+  box-shadow: 0 14px 34px -12px rgba(4, 2, 16, 0.9), 0 0 60px -10px rgba(124, 58, 237, 0.7);
+}
+.wns-texts-who b { font-weight: 600; }
+.wns-texts-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.wns-texts-thread li { display: flex; }
+.wns-texts-thread li[data-from="me"] { justify-content: flex-end; }
+.wns-texts-thread li[data-follows] { margin-top: -8px; }
+.wns-texts-thread .ade-txt-bubble {
+  max-width: 78%;
+  text-wrap: pretty;
+  box-shadow: 0 16px 34px -18px rgba(4, 2, 16, 0.9);
+  animation-delay: calc(var(--wn-intro, 0ms) + 500ms + var(--wns-order, 0) * 620ms);
+}
+
 /* ── The notch ─────────────────────────────────────────────────────── */
 
 .wns-notch {
@@ -799,6 +846,9 @@
   .wns-ship-screen { height: 250px; padding-top: 34px; gap: 5px; }
   .wns-ship-item[data-extra] { display: none; }
   .wns-grid-detail { font-size: 12px; }
+  .wns-texts { gap: 12px; }
+  .wns-texts-who img { width: 52px; height: 52px; padding: 6px; }
+  .wns-texts-thread { gap: 9px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

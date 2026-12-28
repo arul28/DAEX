@@ -8,6 +8,8 @@ import { sessionElapsedAnchor } from "../../../shared/sessionStatusPresentation"
 import { focusWorkSession, openWorkSessionMenu } from "../../lib/workSessionRequests";
 import { cn } from "../ui/cn";
 import { SessionStatusLabel } from "../terminals/SessionStatusLabel";
+import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
 
 /** Rows the section shows before it folds the rest behind "N more". */
 export const SHELLS_ACTIVE_CAP = 6;
@@ -160,10 +162,17 @@ export function ChatTerminalsReadNotice({
  * still answers "what is this?" on hover.
  */
 function ShellRow({ shell, pin }: { shell: TerminalSessionSummary; pin: OpenProjectBinding | null }) {
+  const availability = useChatActionsAvailabilityContext();
+  const computerGone = availability.gone;
+  const computerAsleep = availability.asleep;
+  const computerDisconnected = availability.disconnected;
+  const computerAway = computerGone || computerAsleep || computerDisconnected;
   const attentionInput = useMemo(() => canonicalInputFromSummary(shell), [shell]);
   const presentation = sessionStatusDisplay(attentionInput);
   const canonical = useMemo(() => sessionCanonicalUiState(attentionInput), [attentionInput]);
   const elapsedSince = sessionElapsedAnchor(shell, canonical.phase, canonical.liveness);
+  const shellPausedByAway = computerAway
+    && (canonical.phase === "running" || canonical.phase === "starting" || canonical.phase === "stale");
   const label = (shell.goal ?? shell.title).trim() || "Shell";
   const lastLine = typeof shell.lastOutputPreview === "string"
     ? shell.lastOutputPreview.trim().split(/\r?\n/).filter(Boolean).at(-1)?.trim() ?? ""
@@ -184,13 +193,25 @@ function ShellRow({ shell, pin }: { shell: TerminalSessionSummary; pin: OpenProj
         className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 text-left"
       >
         <span className="min-w-0 truncate font-sans text-[12.5px] leading-5 text-fg/75">{label}</span>
-        <SessionStatusLabel
-          presentation={presentation}
-          elapsedSince={elapsedSince}
-          futureAt={shell.nextWakeAt}
-          timestampLabel=""
-          compact
-        />
+        {shellPausedByAway ? (
+          <span
+            data-shell-status={computerGone ? "ended" : computerAsleep ? "paused" : "last_seen_running"}
+            className={cn(
+              "shrink-0 font-sans text-[10.5px] leading-4",
+              computerGone ? "text-fg/40" : computerAsleep ? "text-amber-300/75" : "text-fg/50",
+            )}
+          >
+            {computerGone ? "Ended" : computerAsleep ? "Paused" : "Last seen running"}
+          </span>
+        ) : (
+          <SessionStatusLabel
+            presentation={presentation}
+            elapsedSince={elapsedSince}
+            futureAt={shell.nextWakeAt}
+            timestampLabel=""
+            compact
+          />
+        )}
       </button>
       <button
         type="button"

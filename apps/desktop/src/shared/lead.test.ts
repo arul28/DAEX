@@ -20,6 +20,7 @@ import {
   validateLeadAvatarSpec,
   type LeadAvatarSpec,
 } from "./lead";
+import { leadLineAtRest, leadRestLine } from "./leadRestLine";
 import { buildWorkNesting, indexNestedSubagents, type SpawnNestingSession } from "./sessionSpawnNesting";
 
 function makeSession(overrides: Partial<SpawnNestingSession> & { id: string; laneId: string }): SpawnNestingSession {
@@ -315,6 +316,21 @@ describe("parseSetSessionLeadArgs & parseGenerateLeadAvatarArgs", () => {
 describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
   const nowMs = Date.parse("2026-12-24T10:00:00.000Z");
 
+  it("tells a sleeping Lead's own note as the past, after who or what it waits for", () => {
+    const rest = (statusNote: string | null, extra: Partial<Parameters<typeof leadRestLine>[0]> = {}) => leadLineAtRest({
+      statusNote,
+      restLine: leadRestLine({ hasNote: Boolean(statusNote), needsPerson: false, crewAtWork: 0, waitsFor: null, stopped: false, ...extra }),
+    }, true);
+    // The question at the end of a note as long as one can be is still there.
+    const note = "All staging deployment and integration checks passed. Ship to prod?";
+    expect(rest(note)).toBe(`Asleep. Last note: ${note}`);
+    expect(rest(note, { stopped: true })).toBe(`Asleep. Last note: ${note}`);
+    expect(rest("Login fix merged", { waitsFor: "Waiting for PR #12" })).toBe("Waiting for PR #12");
+    expect(rest("Login fix merged", { crewAtWork: 2 })).toBe("Waiting for 2 chats");
+    expect([rest(null), rest(null, { stopped: true })]).toEqual(["Done", null]);
+    expect(leadLineAtRest({ statusNote: "Running tests" })).toBe("Last note: Running tests");
+  });
+
   it("nests cross-lane subagents under a Lead parent, but not under a regular chat", () => {
     const leadConfig = createDefaultLeadConfig({ seed: "lead-1", promotedAt: "2026-12-24T09:00:00.000Z" });
     const leadParent = makeSession({ id: "lead-1", laneId: "lane-main", lead: leadConfig });
@@ -384,7 +400,33 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(index.nestedChildIds.has("peer-a")).toBe(false);
   });
 
-  it("pulls up active or needs-you children when their Lead parent is settled or snoozed, while keeping done children filed", () => {
+  it("keeps everything a Lead's crew starts under the Lead, except what a person took out", () => {
+    const lead = makeSession({ id: "lead", laneId: "main", lead: createDefaultLeadConfig({ seed: "lead" }) });
+    const plain = makeSession({ id: "plain", laneId: "main" });
+    const started = (id: string, parent: string, over: Partial<SpawnNestingSession> = {}) => makeSession({
+      id, laneId: `lane-${id}`, spawnKind: "peer", reportingTakenOver: false, orchestrationParentSessionId: parent, ...over,
+    });
+    const sessions = [
+      lead,
+      plain,
+      started("member", "lead", { spawnKind: "subagent" }),
+      started("peer", "remote:device:member"),
+      started("deep", "peer", { runtimeState: "waiting-input" }),
+      started("taken", "member", { reportingTakenOver: true }),
+      started("under-taken", "taken"),
+      started("older-host", "member", { reportingTakenOver: undefined }),
+      started("plain-peer", "plain", { laneId: "main" }),
+      started("lost-parent", "gone"),
+    ];
+    const filed = (list: SpawnNestingSession[]) => Object.fromEntries(indexNestedSubagents(list, { nowMs }).nestedChildToRootParentId);
+
+    expect(filed(sessions)).toEqual({ member: "lead", peer: "lead", deep: "lead" });
+    // Never hidden: with the Lead away, each stands on its own.
+    expect(filed(sessions.filter((session) => session !== lead))).toEqual({});
+    expect(filed(sessions.map((session) => (session === lead ? { ...lead, archivedAt: "2026-12-24T09:30:00.000Z" } : session)))).toEqual({});
+  });
+
+  it("keeps every child under a Lead that an older computer still marks settled", () => {
     const leadConfig = createDefaultLeadConfig({ seed: "lead-quiet", promotedAt: "2026-12-24T09:00:00.000Z" });
     const settledLead = makeSession({
       id: "lead-quiet",
@@ -421,12 +463,12 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
 
     const index = indexNestedSubagents([settledLead, runningChild, needsYouChild, doneChild], { nowMs });
 
-    expect(index.nestedChildIds.has("child-running")).toBe(false);
-    expect(index.nestedChildIds.has("child-needs-you")).toBe(false);
-    expect(index.nestedChildToRootParentId.get("child-done")).toBe("lead-quiet");
+    for (const id of ["child-running", "child-needs-you", "child-done"]) {
+      expect(index.nestedChildToRootParentId.get(id), id).toBe("lead-quiet");
+    }
   });
 
-  it("tucks cross-machine and foreign cross-lane subagents under a Lead via parentSessions without tucking non-Lead cross-machine peers, colliding lane ids, or active children of a settled Lead", () => {
+  it("tucks cross-machine and foreign cross-lane subagents under a Lead via parentSessions without tucking non-Lead cross-machine peers, or colliding lane ids", () => {
     const leadConfig = createDefaultLeadConfig({ seed: "lead-mac", promotedAt: "2026-12-24T09:00:00.000Z" });
     const cloudLeadConfig = createDefaultLeadConfig({ seed: "lead-cloud", promotedAt: "2026-12-24T09:05:00.000Z" });
     const macLead = makeSession({ id: "lead-mac", laneId: "lane-main", lead: leadConfig });
@@ -579,12 +621,12 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(filteredFanoutNesting.excludedTopLevelIds.has("shell-cloud-1")).toBe(true);
     expect(filteredFanoutNesting.attachedShellsByParentId.get("child-cloud-1")?.map((s) => s.id)).toEqual(["shell-cloud-1"]);
 
-    // 6. Settled cross-machine Lead pulls up running Cloud children while keeping done children tucked
+    // 6. A cross-machine Lead that its older computer marks settled keeps its Cloud children
     const settledLeadNesting = buildWorkNesting([runningCloudChildOfSettledLead, doneCloudChildOfSettledLead], {
       parentSessions: combinedRosterById,
       nowMs,
     });
-    expect(settledLeadNesting.excludedTopLevelIds.has("child-cloud-running")).toBe(false);
+    expect(settledLeadNesting.nestedChildToRootParentId.get("child-cloud-running")).toBe("lead-settled-mac");
     expect(settledLeadNesting.excludedTopLevelIds.has("child-cloud-done")).toBe(true);
     expect(settledLeadNesting.nestedChildToRootParentId.get("child-cloud-done")).toBe("lead-settled-mac");
   });
@@ -622,8 +664,8 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(activeNesting.subagentsByParentId.has("outer")).toBe(false);
     expect(activeNesting.attachedShellsByParentId.get("nested-lead-active")?.map((s) => s.id)).toEqual(["cli-of-active-lead"]);
 
-    // Settled nested Lead still nests under `outer`, while its done subagents and
-    // attached shells stop at the Lead (and an asking CLI or running grandchild pulls up).
+    // A Lead marked settled by an older computer is a Lead like any other: top-level,
+    // with its crew and attached shells under it.
     const settledNestedLead = makeSession({
       ...activeNestedLead,
       id: "nested-lead-settled",
@@ -665,40 +707,36 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
       [outer, settledNestedLead, doneSubOfSettledLead, runningGrandchild, askingCliOfSettledLead, runningCliOfSettledLead],
       { nowMs },
     );
-    expect(settledNesting.nestedChildToRootParentId.get("nested-lead-settled")).toBe("outer");
+    expect(settledNesting.nestedChildIds.has("nested-lead-settled")).toBe(false);
     expect(settledNesting.nestedChildToRootParentId.get("sub-done-of-settled-lead")).toBe("nested-lead-settled");
-    expect(settledNesting.nestedChildIds.has("grandchild-running")).toBe(false);
-    expect(settledNesting.excludedTopLevelIds.has("cli-asking-settled-lead")).toBe(false);
-    expect(settledNesting.attachedShellsByParentId.get("nested-lead-settled")?.map((s) => s.id)).toEqual(["cli-running-settled-lead"]);
+    expect(settledNesting.nestedChildToRootParentId.get("grandchild-running")).toBe("nested-lead-settled");
+    expect(settledNesting.excludedTopLevelIds.has("cli-asking-settled-lead")).toBe(true);
+    expect(settledNesting.attachedShellsByParentId.get("nested-lead-settled")?.map((s) => s.id)).toEqual(["cli-asking-settled-lead", "cli-running-settled-lead"]);
 
     // Optimistic demotion (`isLead: () => false`) forwards to `groupAttachedShellsByParentId` too.
     const demotedNesting = buildWorkNesting([outer, settledNestedLead, runningCliOfSettledLead], { nowMs, isLead: () => false });
     expect(demotedNesting.attachedShellsByParentId.get("outer")?.map((s) => s.id)).toEqual(["cli-running-settled-lead"]);
     expect(demotedNesting.attachedShellsByParentId.has("nested-lead-settled")).toBe(false);
 
-    // Pinned + settled unsnoozed nested Lead stays top-level (matching `filesAsSettled`)
-    // and remains an active parent in `isQuietParent` so its running subagent stays nested.
-    const pinnedSettledLead = makeSession({ ...settledNestedLead, id: "nested-lead-pinned-settled", pinned: true });
-    const runningChildOfPinnedLead = makeSession({
-      id: "sub-running-of-pinned-settled-lead",
+    // The same for a snooze.
+    const snoozedLead = makeSession({ ...settledNestedLead, id: "nested-lead-snoozed", settledAt: null, snoozedUntil: "2026-12-24T12:00:00.000Z" });
+    const runningChildOfSnoozedLead = makeSession({
+      id: "sub-running-of-snoozed-lead",
       laneId: "lane-other",
       spawnKind: "subagent",
-      orchestrationParentSessionId: "nested-lead-pinned-settled",
+      orchestrationParentSessionId: "nested-lead-snoozed",
       runtimeState: "running",
     });
-    const pinnedLeadNesting = buildWorkNesting([outer, pinnedSettledLead, runningChildOfPinnedLead], { nowMs });
-    expect(pinnedLeadNesting.nestedChildIds.has("nested-lead-pinned-settled")).toBe(false);
-    expect(pinnedLeadNesting.nestedChildToRootParentId.get("sub-running-of-pinned-settled-lead")).toBe("nested-lead-pinned-settled");
-    // Snooze still outranks pin, so a snoozed pinned Lead ejects its running subagent.
-    const snoozedPinnedLead = makeSession({ ...pinnedSettledLead, snoozedUntil: "2026-12-24T12:00:00.000Z" });
-    expect(buildWorkNesting([outer, snoozedPinnedLead, runningChildOfPinnedLead], { nowMs }).nestedChildIds.has("sub-running-of-pinned-settled-lead")).toBe(false);
+    const snoozedNesting = buildWorkNesting([outer, snoozedLead, runningChildOfSnoozedLead], { nowMs });
+    expect(snoozedNesting.nestedChildIds.has("nested-lead-snoozed")).toBe(false);
+    expect(snoozedNesting.nestedChildToRootParentId.get("sub-running-of-snoozed-lead")).toBe("nested-lead-snoozed");
 
-    // Corrupted parent cycle passing through a settled Lead refuses to nest either node.
+    // A corrupted parent cycle through a Lead never hides the Lead.
     const cycLead = makeSession({ ...settledNestedLead, id: "cyc-lead", orchestrationParentSessionId: "cyc-other" });
     const cycOther = makeSession({
       id: "cyc-other", laneId: "lane-main", spawnKind: "subagent",
       orchestrationParentSessionId: "cyc-lead", settledAt: "2026-12-24T09:20:00.000Z",
     });
-    expect(indexNestedSubagents([cycLead, cycOther], { nowMs }).nestedChildIds.size).toBe(0);
+    expect(indexNestedSubagents([cycLead, cycOther], { nowMs }).nestedChildIds.has("cyc-lead")).toBe(false);
   });
 });

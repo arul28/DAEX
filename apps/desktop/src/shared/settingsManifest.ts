@@ -24,6 +24,9 @@ import { PROVIDER_DISPLAY_NAME } from "./providers";
 import { type SettingScope, type SettingWebScope } from "./types/settingsScope";
 import { BRAND } from "./brand";
 import { THIS_MACHINE_ID } from "./machineIdentity";
+import { SETTINGS_PROJECT_PARAM } from "./settingsLinkParams";
+
+export { SETTINGS_PROJECT_PARAM };
 export type { SettingScope, SettingWebScope } from "./types/settingsScope";
 
 export const SETTINGS_TAB_IDS = [
@@ -92,6 +95,8 @@ export type SettingsTab = {
    * title is scaffolding, not information.
    */
   description?: string;
+  /** What else people call the page, for `daex settings find`. Its label is searched too. */
+  keywords?: readonly string[];
   group: SettingsGroupId;
   /**
    * The page this one opens from. It has no sidebar row of its own, Back goes
@@ -192,38 +197,38 @@ export function isMachineSelectableSettingsTab(tab: SettingsTabId): boolean {
 
 export const SETTINGS_TABS: readonly SettingsTab[] = [
   // The sidebar draws this row as the person's picture and name.
-  { id: "general", label: "Account & updates", group: "top" },
-  { id: "machines", label: "Your computers", group: "top" },
+  { id: "general", label: "Account & updates", keywords: ["account", "general", "profile"], group: "top" },
+  { id: "machines", label: "Your computers", keywords: ["computers", "machines", "devices", "my computers"], group: "top" },
   // Shown only to an account DAEX Cloud lets in: every entry on it is a DAEX
   // Cloud entry, and those exist only with access (`isSettingAvailable`).
-  { id: "ade-cloud", label: `${BRAND.CLOUD_NAME}`, description: "Your plan, cloud computers and lanes, and the sign-ins they use.", group: "top" },
+  { id: "ade-cloud", label: `${BRAND.CLOUD_NAME}`, description: "Your plan, cloud computers and lanes, and the sign-ins they use.", keywords: ["cloud"], group: "top" },
 
-  { id: "appearance", label: "Appearance", description: `How ${BRAND.NAME} looks.`, group: "you" },
-  { id: "notifications", label: "Notifications", description: `What ${BRAND.NAME} tells you, where, and when it stays quiet.`, group: "you" },
-  { id: "keyboard", label: "Keyboard", description: "Shortcuts, Quick slots and screen capture.", group: "you" },
-  { id: "stats", label: "Usage", description: "What you use and spend, and the most agents may spend.", group: "you" },
+  { id: "appearance", label: "Appearance", description: `How ${BRAND.NAME} looks.`, keywords: ["look", "looks", "display"], group: "you" },
+  { id: "notifications", label: "Notifications", description: `What ${BRAND.NAME} tells you, where, and when it stays quiet.`, keywords: ["alerts"], group: "you" },
+  { id: "keyboard", label: "Keyboard", description: "Shortcuts, Quick slots and screen capture.", keywords: ["shortcuts", "keyboard shortcuts", "hotkeys", "keybindings"], group: "you" },
+  { id: "stats", label: "Usage", description: "What you use and spend, and the most agents may spend.", keywords: ["usage", "spend", "stats", "statistics"], group: "you" },
 
   { id: "chat", label: "Chat", description: "How chats look, and what helps while you type.", group: "agents" },
   { id: "voice", label: "Voice", description: "Talk to agents, or type with your voice.", group: "agents" },
-  { id: "agents", label: "Providers", group: "agents" },
+  { id: "agents", label: "Providers", keywords: ["providers", "ai providers", "ai tools"], group: "agents" },
   { id: "integrations", label: "Integrations", description: `Apps and services your ${BRAND.NAME} agents can use.`, group: "agents" },
   // One MCP server for the account: one URL reaches every computer you
   // include. The id stays `ade-mcp`, so old links still land here.
-  { id: "ade-mcp", label: `${BRAND.NAME} MCP`, description: `Let AI apps like claude.ai, ChatGPT and Cursor use ${BRAND.NAME} on your computers.`, group: "agents" },
-  { id: "passwords", label: "Passwords & Secrets", description: "Agents use these but never see them. They follow your account.", group: "agents" },
+  { id: "ade-mcp", label: `${BRAND.NAME} MCP`, description: `Let AI apps like claude.ai, ChatGPT and Cursor use ${BRAND.NAME} on your computers.`, keywords: ["daex mcp"], group: "agents" },
+  { id: "passwords", label: "Passwords & Secrets", description: "Agents use these but never see them. They follow your account.", keywords: ["passwords", "secrets", "vault"], group: "agents" },
   { id: "browser", label: "Browser", description: `Where links open, and how agents use the ${BRAND.NAME} browser.`, group: "agents" },
 
-  { id: "projects", label: "Your projects", description: "Every project on your account, and its copy on each computer.", group: "projects" },
-  { id: "location", label: "This project", description: "Its name, where it lives, and anything that needs fixing there.", group: "projects", parent: "projects" },
-  { id: "lanes-git", label: "Lanes & pull requests", description: "How new lanes start, what goes on a pull request, and your lanes.", group: "projects" },
+  { id: "projects", label: "Your projects", description: "Manage each project’s connections and copies on your computers.", keywords: ["projects", "my projects"], group: "projects" },
+  { id: "location", label: "This project", description: "Its name, where it lives, and anything that needs fixing there.", keywords: ["project settings", "project page"], group: "projects", parent: "projects" },
+  { id: "lanes-git", label: "Lanes & pull requests", description: "How new lanes start, what goes on a pull request, and your lanes.", keywords: ["lanes", "pull requests", "git"], group: "projects" },
   { id: "sharing", label: "Sharing", description: "Who can open your lanes, and lanes shared with you.", group: "projects" },
-  { id: "deleted", label: "Deleted & Archived", description: "Lanes and chats to bring back, from every computer.", group: "projects" },
-  { id: "storage", label: "Disk space", group: "projects" },
+  { id: "deleted", label: "Deleted & Archived", description: "Lanes and chats to bring back, from every computer.", keywords: ["deleted", "archived", "archive", "trash"], group: "projects" },
+  { id: "storage", label: "Disk space", keywords: ["disk", "storage", "space"], group: "projects" },
 
-  { id: "simulators", label: "Simulators", description: "What recordings and the phone panes show.", group: "more" },
-  { id: "apple", label: "iPhone simulators", description: "Xcode, simulators and their disk space on each Mac.", group: "more", parent: "simulators" },
-  { id: "android", label: "Android emulators", description: "The Android SDK and emulators on each computer.", group: "more", parent: "simulators" },
-  { id: "advanced", label: "Repair & reset", description: `The service behind ${BRAND.NAME}, the ${BRAND.CLI} command, reports and reset.`, group: "more" },
+  { id: "simulators", label: "Simulators", description: "What recordings and the phone panes show.", keywords: ["emulators"], group: "more" },
+  { id: "apple", label: "iPhone simulators", description: "Xcode, simulators and their disk space on each Mac.", keywords: ["ios", "ios simulator", "xcode"], group: "more", parent: "simulators" },
+  { id: "android", label: "Android emulators", description: "The Android SDK and emulators on each computer.", keywords: ["android", "android sdk"], group: "more", parent: "simulators" },
+  { id: "advanced", label: "Repair & reset", description: `The service behind ${BRAND.NAME}, the ${BRAND.CLI} command, reports and reset.`, keywords: ["repair", "reset", "advanced", "troubleshooting"], group: "more" },
 ] as const;
 
 /**
@@ -264,6 +269,8 @@ export type SettingEntry = {
   webOnly?: true;
   /** Read and saved through an open project, so it has no card in Settings with none open. */
   needsProject?: true;
+  /** On the web, the card shows only for an open project with a GitHub repository. */
+  webNeedsGithubRepo?: true;
   /** Only macOS has this capability; elsewhere nav, search and the palette never offer it. */
   macOnly?: true;
   /** On a computer's own page (Your computers › one computer), so a link needs a computer: this one unless it names another. */
@@ -383,6 +390,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Projects",
   },
 
+  {
+    id: "projects.connections",
+    label: "Project connections",
+    keywords: ["MCP", "accounts", "exceptions", "access", "project defaults", "only selected", "project connections", "computers", "credentials"],
+    tab: "projects",
+    anchor: "projects-connections",
+    scope: "account",
+    web: "account",
+    group: "Projects",
+  },
+
   // ── Connected apps (Composio + unified catalogue) ────────────────────────
   {
     id: "integrations.apps",
@@ -461,7 +479,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "general",
     anchor: "at-a-glance",
     scope: "machine",
-    web: "hidden",
+    web: "account",
     group: "Overview",
   },
 
@@ -611,6 +629,29 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Your computers",
   },
   {
+    id: "machines.checks-allowed",
+    label: "Let agents run checks here without asking",
+    keywords: ["checks", "simulator", "emulator", "auto allow", "without asking", "agents using my mac", "agents use my computer", "stop agents", "trust", "peer", "other computer", "approval", "nag", "popups", "ios", "android"],
+    tab: "machines",
+    onMachinePage: true,
+    anchor: "checks-allowed",
+    scope: "account",
+    // On a computer's own page, which the web app does not draw.
+    web: "hidden",
+    group: "Your computers",
+  },
+  {
+    id: "machines.disk",
+    label: "Free disk space on this computer",
+    keywords: ["available storage", "local drive", "free space"],
+    tab: "machines",
+    onMachinePage: true,
+    anchor: "machine-disk",
+    scope: "machine",
+    web: "hidden",
+    group: "This computer",
+  },
+  {
     id: "machines.memory",
     label: "Memory",
     keywords: ["ram", "memory", "slow", "busy", "cpu", "what uses memory", "swap", "mac slow", "computer slow", "slow computer"],
@@ -643,8 +684,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     onMachinePage: true,
     anchor: "terminal-shell",
     scope: "machine",
-    // Read and saved through the machine's runtime, which a hosted tab drives too.
-    web: "machine",
+    // On a computer's own page, which the web app does not draw.
+    web: "hidden",
     group: "This computer",
   },
   {
@@ -1713,7 +1754,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "storage.usage",
     label: "What takes room",
-    keywords: ["space", "size", "clean", "reclaim", "gb", "free", "disk", "storage", "usage", "clean up safely", "disk full", "free up space", "disk space", "running out of space", "storage full", "what takes space", "folder size", "clear cache", "clear caches", "whole computer", "all projects"],
+    keywords: ["space", "size", "clean", "reclaim", "gb", "free", "disk", "storage", "usage", "clean up safely", "disk full", "free up space", "free up disk space", "disk space", "running out of space", "storage full", "what takes space", "folder size", "clear cache", "clear caches", "whole computer", "all projects"],
     tab: "storage",
     anchor: "storage",
     scope: "machine-repo",
@@ -1936,8 +1977,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "github-reminders",
     scope: "machine-repo",
-    web: "hidden",
+    web: "browser",
     group: "GitHub",
+    webNeedsGithubRepo: true,
   },
   {
     id: "integrations.github",
@@ -1956,7 +1998,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "github-connect-mode",
     scope: "machine",
-    web: "hidden",
+    web: "account",
     group: "GitHub",
   },
   {
@@ -2014,16 +2056,6 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "ade-cloud",
     anchor: "cloud-sign-ins",
     // The provider sign-ins ADE Cloud uses: one line and one off switch (Settings › Providers › ADE Cloud has the rest).
-    scope: "account",
-    web: "account",
-    group: `${BRAND.CLOUD_NAME}`,
-  },
-  {
-    id: "ade-cloud.own-provider",
-    label: "Use your own cloud account",
-    keywords: ["bring your own", "byo", "aws", "own provider", "api key", "fly", "e2b", "modal"],
-    tab: "ade-cloud",
-    anchor: "cloud-own-provider",
     scope: "account",
     web: "account",
     group: `${BRAND.CLOUD_NAME}`,
@@ -2120,7 +2152,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "github-issues-top-bar",
     scope: "machine",
-    web: "hidden",
+    web: "browser",
     group: "GitHub",
   },
   // ── Notifications ───────────────────────────────────────────────────────
@@ -2269,7 +2301,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "passwords.logins",
     label: "Saved logins",
-    keywords: ["password", "login", "sign in", "site", "username", "vault", "credential", "authenticator", "2fa"],
+    keywords: ["password", "login", "sign in", "site", "username", "vault", "credential", "authenticator", "2fa", "2fa code"],
     tab: "passwords",
     anchor: "passwords-logins",
     scope: "account",
@@ -2329,7 +2361,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "stats",
     anchor: "ade-usage",
     scope: "account",
-    web: "machine",
+    // The web reads every computer's usage through the account.
+    web: "account",
     group: "Usage",
   },
   // ── ADE MCP: the account's one MCP server ────────────────────────────
@@ -2348,7 +2381,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "ade-mcp.connect",
     label: `Connect an AI app to ${BRAND.NAME}`,
-    keywords: ["mcp", "connect", "setup", "custom connector", "claude.ai", "chatgpt", "claude code", "codex", "grok", "grok bot", "cursor", "vs code", "copilot", "gemini", "perplexity", "le chat", "windsurf", "zed", "goose", "opencode", "amp", "factory", "raycast", "xai api", "openai api"],
+    keywords: ["mcp", "connect", "setup", "custom connector", "control from another app", "use daex from", "claude.ai", "chatgpt", "claude code", "codex", "grok", "grok bot", "cursor", "vs code", "copilot", "gemini", "perplexity", "le chat", "windsurf", "zed", "goose", "opencode", "amp", "factory", "raycast", "xai api", "openai api"],
     tab: "ade-mcp",
     anchor: "ade-mcp-connect",
     scope: "account",
@@ -2358,7 +2391,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "ade-mcp.computers",
     label: "AI apps can use it",
-    keywords: ["mcp", "machines", "computers", "include", "leave out", "exclude", "online", "answering", "not answering", "offline"],
+    keywords: ["mcp", "machines", "computers", "stop ai apps using my mac", "ai apps use my computer", "include", "leave out", "exclude", "online", "answering", "not answering", "offline"],
     tab: "machines",
     onMachinePage: true,
     anchor: "ade-mcp-computers",
@@ -2494,11 +2527,22 @@ export const LEGACY_TAB_ANCHORS: Readonly<Record<string, string>> = {
   "session-lifecycle": "session-lifecycle",
   "project-location": "project-location",
   "project-agents": "budget-cap",
+  // One integration's page opens from its card.
+  github: "github-connection",
+  linear: "linear-connection",
+  jira: "jira-connection",
+  mcp: "mcp-servers",
+  "mcp-servers": "mcp-servers",
 };
+
+/** A link can name anything (`constructor`): only the list's own keys count. */
+function legacyName(names: Readonly<Record<string, string>>, key: string): string | null {
+  return Object.prototype.hasOwnProperty.call(names, key) ? names[key]! : null;
+}
 
 export function legacyTabAnchor(value: string | null | undefined): string | null {
   const raw = value?.trim().toLowerCase() ?? "";
-  return raw ? (LEGACY_TAB_ANCHORS[raw] ?? null) : null;
+  return raw ? legacyName(LEGACY_TAB_ANCHORS, raw) : null;
 }
 
 /**
@@ -2534,6 +2578,8 @@ export const LEGACY_HASH_ALIASES: Readonly<Record<string, string>> = {
   "cloud-ready": "integrations.ade-cloud-spending",
   // Legacy Browser settings anchor.
   "browser-settings": "general.browser-settings",
+  // The card is not built yet (`BRING_YOUR_OWN_CLOUD_ENABLED`).
+  "cloud-own-provider": "integrations.ade-cloud",
 };
 
 /** ADE Cloud's settings: they do not exist for an account not on its access list. */
@@ -2544,11 +2590,14 @@ export function isAdeCloudSettingEntry(entry: Pick<SettingEntry, "group">): bool
 }
 
 /** Entry ids in chips and `ade://settings/<id>` links that another entry took over. */
-const LEGACY_ENTRY_ALIASES: Readonly<Record<string, string>> = {
+export const LEGACY_ENTRY_ALIASES: Readonly<Record<string, string>> = {
   "account.computers": "machines.list",
+  // The card is not built yet (`BRING_YOUR_OWN_CLOUD_ENABLED`).
+  "ade-cloud.own-provider": "integrations.ade-cloud",
 };
 
-const ENTRIES_BY_ID = new Map(SETTINGS_ENTRIES.map((entry) => [entry.id, entry]));
+// By lowercase id: a link's id arrives in lowercase, and two ids have capitals.
+const ENTRIES_BY_ID = new Map(SETTINGS_ENTRIES.map((entry) => [entry.id.toLowerCase(), entry]));
 const ENTRIES_BY_ANCHOR = new Map(SETTINGS_ENTRIES.map((entry) => [entry.anchor, entry]));
 
 export function isSettingsTabId(value: string): value is SettingsTabId {
@@ -2556,7 +2605,8 @@ export function isSettingsTabId(value: string): value is SettingsTabId {
 }
 
 export function settingsEntryById(id: string): SettingEntry | null {
-  return ENTRIES_BY_ID.get(id) ?? ENTRIES_BY_ID.get(LEGACY_ENTRY_ALIASES[id] ?? "") ?? null;
+  const raw = id.trim().toLowerCase();
+  return ENTRIES_BY_ID.get(raw) ?? ENTRIES_BY_ID.get(legacyName(LEGACY_ENTRY_ALIASES, raw) ?? "") ?? null;
 }
 
 /**
@@ -2567,7 +2617,7 @@ export function resolveSettingsTab(value: string | null | undefined): SettingsTa
   const raw = value?.trim().toLowerCase() ?? "";
   if (!raw) return null;
   if (isSettingsTabId(raw)) return raw;
-  return LEGACY_TAB_ALIASES[raw] ?? null;
+  return legacyName(LEGACY_TAB_ALIASES, raw) as SettingsTabId | null;
 }
 
 /**
@@ -2579,8 +2629,58 @@ export function resolveSettingsHash(hash: string | null | undefined): SettingEnt
   if (!raw) return null;
   const direct = ENTRIES_BY_ANCHOR.get(raw);
   if (direct) return direct;
-  const aliased = LEGACY_HASH_ALIASES[raw];
-  return aliased ? (ENTRIES_BY_ID.get(aliased) ?? null) : null;
+  const aliased = legacyName(LEGACY_HASH_ALIASES, raw);
+  return aliased ? settingsEntryById(aliased) : null;
+}
+
+/** What `daex://settings/<id>` names: one card, or a whole page. */
+export type SettingsLink =
+  | { kind: "card"; entry: SettingEntry }
+  | { kind: "page"; tab: SettingsTabId };
+
+/**
+ * Reads the `<id>` of a settings link. A card's id has a dot
+ * (`appearance.theme`), a page's id has none (`appearance`), so the two never
+ * meet. A page's older names open it too, and one that was a single card's
+ * page (`archive`) opens that card. Null for an id this build does not have.
+ */
+export function resolveSettingsLink(id: string): SettingsLink | null {
+  const card = settingsEntryById(id) ?? (resolveSettingsTab(id) && !isSettingsTabId(id.trim().toLowerCase()) ? resolveSettingsHash(legacyTabAnchor(id)) : null);
+  if (card) return { kind: "card", entry: card };
+  const tab = resolveSettingsTab(id);
+  return tab ? { kind: "page", tab } : null;
+}
+
+export function settingsLinkTab(link: SettingsLink): SettingsTabId {
+  return link.kind === "card" ? link.entry.tab : link.tab;
+}
+
+/** Where a link goes, as the sidebar names it: `Your projects`, `Notifications › Quiet hours`. */
+export function settingsLinkLabelPath(link: SettingsLink, machineName?: string | null): string[] {
+  if (link.kind === "card") return settingsEntryLabelPath(link.entry, machineName);
+  const machine = isMachineSelectableSettingsTab(link.tab) ? machineName?.trim() : null;
+  return ["Settings", settingsTabLabel(link.tab), ...(machine ? [machine] : [])];
+}
+
+/** The param that names the link itself, so Settings can say why it can't show it. */
+export const SETTINGS_LINK_PARAM = "link";
+
+/**
+ * The `/settings` route a `daex://settings/<id>` link opens. Settings reads
+ * the `link` param once: an id this build does not have, or a card this
+ * window can't show, gets a short message instead of silence.
+ */
+export function settingsLinkRoute(target: { entryId: string; machineId?: string | null; projectId?: string | null }): `/${string}` {
+  const id = target.entryId.trim().toLowerCase();
+  const link = resolveSettingsLink(id);
+  const path = link?.kind === "card"
+    ? settingsEntryPath(link.entry, target.machineId ?? undefined)
+    : link
+      ? `/settings?tab=${link.tab}${target.machineId && isMachineSelectableSettingsTab(link.tab) ? `&machine=${encodeURIComponent(target.machineId)}` : ""}`
+      : `/settings?tab=${DEFAULT_SETTINGS_TAB}`;
+  const [query, hash] = path.split("#");
+  const project = target.projectId && link && settingsLinkTab(link) === "projects" ? `&${SETTINGS_PROJECT_PARAM}=${encodeURIComponent(target.projectId)}` : "";
+  return `${query}${project}&${SETTINGS_LINK_PARAM}=${encodeURIComponent(id)}${hash ? `#${hash}` : ""}` as `/${string}`;
 }
 
 /**

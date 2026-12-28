@@ -7,6 +7,122 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.156] - 2026-12-28
+
+DAEX 1.2.156 makes DAEX Cloud backups more reliable, keeps your place in long chats and gives you clearer control over one-time approvals.
+
+### Improved
+
+- DAEX Cloud can back up a lane’s branch when its clean checkout is still on an earlier commit of that branch (#4144).
+- DAEX stays more responsive while searching files and loading project data (#4144).
+
+### Fixed
+
+- You can scroll back through a reply as it streams without losing your place (#4146).
+- Guests in shared lanes can approve a request once when that option is available, while lasting permissions stay with the owner (#4147).
+- Droid and OpenCode honor a typed refusal option even if you also selected an approval option (#4147).
+- DAEX recovers interrupted chats in the background during startup (#4147).
+- Closing a stale connection in DAEX Web no longer removes its replacement pairing or closes its tabs (#4147).
+- When DAEX keeps an oversized simulator recording, the proof explains why without exposing local filenames or decoder errors (#4148).
+
+### iOS
+
+- You can switch between requests that block work and optional questions without losing your draft (#4147).
+- Accept all approves eligible requests once and leaves requests that require lasting access pending (#4147).
+
+### Windows
+
+- Password setup explains what to do when Remote Desktop reports sign-in error 2055 (#4144).
+- A temporary background process can exit during repair without disconnecting its replacement (#4147).
+
+### Linux
+
+- Remote setup works with SSH servers that allow only one session at a time and can recover after an interrupted installation (#4144).
+
+## [1.2.155] - 2026-12-27
+
+DAEX 1.2.155 keeps your drafts safe on the web, makes long chat lists more responsive and restores access to remote lists after a project ID changes.
+
+### Improved
+
+- DAEX stays responsive while loading long chat lists and checking projects on other computers (#4141).
+
+### Fixed
+
+- DAEX Web keeps your draft when a computer rejects a chat setting or a background download needs a refresh (#4141).
+- Reopening a stale Claude conversation no longer marks the whole provider as unavailable (#4141).
+- Remote lane, session and pull request lists can recover when a project’s ID changes and the computer confirms the same checkout (#4141).
+- Android setup accepts the selected SDK licenses and shows completion for the right installation (#4141).
+
+### Windows
+
+- Claude account checks stay responsive while DAEX starts syncing skills (#4141).
+
+### Linux
+
+- Runtime installations and updates work in more restricted containers by keeping local file ownership (#4141).
+
+## [1.2.154] - 2026-12-27
+
+DAEX 1.2.154 introduces Leads. Give a Lead a goal and it can split up the work, coordinate agents across computers and bring their questions back to one chat. You can also choose which accounts agents use in each project and see exactly which chats a deletion affects.
+
+### New
+
+- If Home shows sample prompts before you open a project, choose one to fill the message box and edit it before sending (#4130).
+- Start a Lead from Work to coordinate several agents and follow their progress in one conversation (#3802).
+- Turn an existing chat into a Lead without starting the conversation over (#3973).
+- Choose which connected MCP accounts agents can use in each project (#4091).
+- Copy a link to a Settings page or an individual setting and share it with someone else (#4106).
+- See each chat before you delete a Lead, choose which chats to keep and retry only the parts that failed (#4123).
+- Choose from a larger catalog of free models and look for the Unlimited badge to see which ones normally leave your daily allowance untouched (#4110).
+- Ask a chat to let you know when a GitHub Actions run finishes (#3937).
+
+### Improved
+
+- What’s New highlights up to two pages per update, with all available pages in Help (#4131).
+- In Work, see separate counts for pull requests a chat is watching and shipping (#4128).
+- Get short updates from your Lead when a pull request opens or merges, even while other work continues (#4124).
+- See each request for input once in the nearest Lead’s chat, in the words of the agent that needs your answer (#4121).
+- See pictures from helpers on other computers in the Lead’s conversation (#4066).
+- Read a summary of a long command above the full command before you approve it (#4049).
+- Choose what happens to your chats and GitHub branch in the same Delete window for local and Cloud lanes (#4112).
+- Restore saved work from a deleted DAEX Cloud lane for up to 30 days in Settings under Deleted & Archived (#4065).
+- Choose among eight Linux computer sizes on DAEX Cloud (#4000).
+- See which chats and lanes use each Cloud computer and open them from Settings (#4061).
+- Find your project across computers under the same DAEX account (#4041).
+- Sign in to supported providers from Settings in DAEX Web using a DAEX Cloud computer (#4132).
+- Load the models available from a custom provider without typing their names (#4051).
+- Connect Linear and update Jira issues directly from DAEX Web (#4082).
+
+### Fixed
+
+- Low disk warnings open the affected computer’s settings and identify which drive needs space (#4129).
+- Leads can recover reports from interrupted helpers after a restart, including helpers in other projects or on other computers (#4124).
+- Keep your place in a long chat while a reply streams in (#4099).
+- Avoid duplicate Codex follow-ups and keep seeing Lead progress while the conversation is condensed (#4115).
+- Get a report when an agent’s pull request passes its checks, even while the agent keeps watching it (#4119).
+- Get a warning when a DAEX Cloud restore is incomplete or cleanup is blocked (#4127).
+- See a deleted Cloud lane marked as deleted instead of getting a request to fix its launch (#4103).
+- Open links to desktop-only settings in DAEX Web without landing on an empty page (#4118).
+- Use Settings before opening your first project and see which options need one (#4122).
+- Pressing Enter in chat no longer approves a deletion (#4074).
+
+### iOS
+
+- Browse What’s New on iPhone and iPad under Settings > General (#4131).
+- Call a Scout or chat by voice for up to ten minutes at a time (#3705).
+- Control Mac and Windows screens from the same iPhone Duo layout (#3778).
+- Open a Lead’s own menu and keep its crew together between tasks (#4096).
+- Choose a DAEX Cloud computer size on your phone and move between Standard and Full (#3941).
+- Keep Linear, Jira and saved chats with the right project across your computers (#4095).
+- Deleting a Lead or lane in one copy of a project leaves the other copy alone (#4001).
+
+### Windows
+
+- Restore a locked display without disconnecting another viewer’s virtual display (#3927).
+- Programs started by Claude no longer linger after a crash (#3836).
+- Run commands on another Windows computer and use pipes in Git Bash (#3795).
+
 ## [1.2.153] - 2026-12-24
 
 DAEX Cloud and chat reliability: wakes, backups, sign-ins, updates and starts that no longer get stuck, honest chat and helper states, sign-ins that survive a restart, Scouts with their own browser and screen, and live video of apps and browser tabs.
@@ -3236,7 +3352,10 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.153...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.156...HEAD
+[1.2.156]: https://github.com/arul28/DAEX/compare/v1.2.155...v1.2.156
+[1.2.155]: https://github.com/arul28/DAEX/compare/v1.2.154...v1.2.155
+[1.2.154]: https://github.com/arul28/DAEX/compare/v1.2.153...v1.2.154
 [1.2.153]: https://github.com/arul28/DAEX/compare/v1.2.152...v1.2.153
 [1.2.152]: https://github.com/arul28/DAEX/compare/v1.2.151...v1.2.152
 [1.2.151]: https://github.com/arul28/DAEX/compare/v1.2.150...v1.2.151

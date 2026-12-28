@@ -1164,10 +1164,10 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     expect(w64SettledUngroupedRun.m1Area.desk.has("m1-other-done")).toBe(true);
     expect(w64SettledUngroupedRun.m1Area.desk.has("s1-nested-lead-cli")).toBe(false);
 
-    // - Busy outer Workstream Group + settled nested Lead: an overdue-wake subagent
-    //   (local M1 or remote M2) and remote asking CLI stop at the quiet Lead (never
-    //   falsely unfolding `outerGroup`) and reach `desk` via `rescuedNested`; a local
-    //   asking CLI pulls up cleanly in `lane-m1-other` while keeping `outerGroup` folded.
+    // - Busy outer Workstream Group + a nested Lead an older computer marks settled,
+    //   which counts as any other Lead: an overdue-wake subagent (local M1 or remote M2)
+    //   and an asking CLI stop at the Lead (never falsely unfolding `outerGroup`) and
+    //   reach `desk` via `rescuedNested`, as in `w64Asking`.
     const m1SettledUnderOuterGroup = makeSession({
       ...m1ActiveNestedLead,
       settledAt: "2026-12-25T11:58:00.000Z",
@@ -1205,7 +1205,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     );
     expect(w64SettledM1Ask.groupFocus.foldsByGroupKey.get(workGroupKey(outerGroup))).toBe(true);
     expect(w64SettledM1Ask.m1Area.desk.has("s1-nested-lead-cli")).toBe(true);
-    expect(w64SettledM1Ask.m1Area.desk.has("m1-other-done")).toBe(true);
+    expect(w64SettledM1Ask.m1Area.desk.has("m1-other-done")).toBe(false);
   });
 
   it("honors optimistic Lead demotion via isLead in collectOwnedOutsideLaneIds", () => {

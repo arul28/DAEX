@@ -41,6 +41,7 @@ import type {
   AutomationIngressStatus,
   AutomationWebhookGatewayStatus,
   AutomationManualTriggerRequest,
+  ModelConfig,
   AutomationRunRequester,
   AutomationRule,
   AutomationRuleOrigin,
@@ -113,7 +114,10 @@ import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
-import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
+import { resolveAutomationModelRoute } from "./automationModelRoute";
+import { unattendedClaudeModelRefusal, unattendedClaudeTurnRefusal } from "../bots/unattendedClaude";
+import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
 import { cursorPermissionFromMisfiledOpenCode } from "../../../shared/cursorModes";
@@ -579,11 +583,7 @@ type WatchedFileRoot = {
   branchRef?: string;
 };
 
-/** Read on use: the app-wide default can move with model-manifest.json. */
-export const defaultAutomationChatModelId = (): string =>
-  getAppDefaultModelDescriptor()?.id
-  ?? getDefaultModelDescriptor("opencode")?.id
-  ?? "anthropic/claude-sonnet-5";
+export const defaultAutomationChatModelId = defaultUnattendedModelId;
 
 type AutomationRunRow = {
   id: string;
@@ -992,6 +992,15 @@ export function scopeAutomationAdeActionArgs(
   personSaved = true,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
+  if (domain === "chat" || domain === "cloud") {
+    // An automation's own step makes no Lead: the args of a new chat, alone, with a message or in a launch.
+    for (const candidate of candidates) {
+      if (!isRecord(candidate)) continue;
+      for (const create of [candidate, candidate.create, isRecord(candidate.chat) ? candidate.chat.create : null]) {
+        if (isRecord(create)) delete create.lead;
+      }
+    }
+  }
   if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action ?? "")) {
     // A step that starts a rule is an agent asking, whatever its args say: a
     // forged `{ by: "person" }` would skip the runaway guards and limits.
@@ -1012,6 +1021,11 @@ export function scopeAutomationAdeActionArgs(
       if (domain === "automations" && action === "webhookCreateAutomation") {
         delete candidate.callerChatSessionId;
       }
+    }
+  } else if (domain === "lane" && (action === "archive" || action === "delete" || action === "archiveAndReclaim")) {
+    // Refused while a Lead is open in the lane, as the `delete-lane` step is.
+    for (const candidate of candidates) {
+      if (isRecord(candidate)) candidate.automatic = true;
     }
   } else if (domain === "chat") {
     for (const candidate of candidates) {
@@ -3157,7 +3171,7 @@ export function createAutomationService({
       if (!lanes.some((lane) => lane.id === cleanup.laneId)) {
         output = `Scheduled cleanup ${cleanup.id}: lane ${cleanup.laneId} was already deleted.`;
       } else {
-        await laneService.delete({ laneId: cleanup.laneId, ...cleanup.options });
+        await laneService.delete({ laneId: cleanup.laneId, ...cleanup.options }, { automatic: true });
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -4150,6 +4164,11 @@ export function createAutomationService({
       const result = Array.isArray(resolvedArgs)
         ? await callable(...resolvedArgs)
         : await callable(resolvedArgs);
+      // A hold owns the prompt but has not submitted it. A later turn or
+      // exit is not its completion, and an automatic retry could duplicate it.
+      if (startsCliTurn && isRecord(result) && result.outcome === "held_for_sign_in") {
+        return { status: "failed", retryable: false, output: "The CLI is holding this message for sign-in. Sign in on the session before continuing." };
+      }
       const cliSessionId = waitForCliTurn ? cliSessionIdOfActionResult(result, resolvedArgs) : null;
       if (cliSessionId && agentChatServiceRef?.waitForCliTurn) {
         const turn = await agentChatServiceRef.waitForCliTurn({
@@ -4280,7 +4299,7 @@ export function createAutomationService({
           }),
         };
       }
-      await laneService.delete({ laneId, ...options });
+      await laneService.delete({ laneId, ...options }, { automatic: true });
       return {
         status: "succeeded",
         output: JSON.stringify({ status: "deleted", laneId }),
@@ -4334,6 +4353,12 @@ export function createAutomationService({
       }
       const rendered = resolvePlaceholders(action.promptTemplate ?? "", trigger);
       const handoffNote = typeof rendered === "string" ? rendered.trim() : "";
+      // A brief or a prompted fork sends a turn in a new Work chat. Check
+      // before creating the lane, including rules saved by older clients.
+      if (mode === "brief" || handoffNote) {
+        const refusal = unattendedClaudeModelRefusal(targetModelId, projectRoot);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
       let targetLaneId: string | null = null;
       let createdLaneName: string | null = null;
       // Only set when THIS branch created the lane, so the compensating delete
@@ -4468,8 +4493,9 @@ export function createAutomationService({
         isWebhookTrigger(trigger) ? `${WEBHOOK_UNTRUSTED_NOTICE}\n\n${filledPrompt}` : filledPrompt,
         trigger,
       );
-      const { modelId, modelDescriptor, providerGroup } = resolveAutomationModelDescriptor(rule, action);
+      const { modelId, modelDescriptor, providerGroup, route } = resolveAutomationModelDescriptor(action.modelConfig ?? rule.modelConfig);
       const resolvedChat = resolveChatProviderForDescriptor(modelDescriptor);
+      await checkAutomationRoute(resolvedChat.provider, route, laneId);
       const fastMode = action.fastMode === true
         && modelSupportsFastMode(modelDescriptor);
       const permissionConfig = buildPermissionConfig(rule, { publishPhase: false }, action);
@@ -4484,6 +4510,7 @@ export function createAutomationService({
           provider: resolvedChat.provider,
           model: resolvedChat.model,
           modelId,
+          ...route?.selection,
           sessionProfile: "workflow",
           reasoningEffort,
           permissionMode,
@@ -4993,15 +5020,29 @@ export function createAutomationService({
     }
   };
 
-  const resolveAutomationModelDescriptor = (rule: AutomationRule, action?: AutomationAction | null) => {
-    const requestedModelId = action?.modelConfig?.modelId ?? rule.modelConfig?.modelId;
-    if (requestedModelId && !getModelById(requestedModelId)) {
-      throw new Error(`Unknown model '${requestedModelId}'. ${unknownModelHint()}`);
-    }
-    const modelId = requestedModelId ?? defaultAutomationChatModelId();
+  // The selected key or preset patches the host environment. Read project
+  // settings from the target lane, or the project before making a new lane.
+  const checkAutomationRoute = async (
+    provider: string,
+    route: ReturnType<typeof resolveAutomationModelRoute>,
+    laneId: string | null,
+  ) => {
+    if (provider !== "claude") return;
+    const refusal = await unattendedClaudeTurnRefusal(
+      provider,
+      { ...process.env, ...route?.env },
+      laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
+    );
+    if (refusal) throw new AdeExpectedError(refusal, "user");
+  };
+
+  const resolveAutomationModelDescriptor = (config: ModelConfig | undefined) => {
+    const route = resolveAutomationModelRoute(config);
+    const modelId = route?.descriptor.id ?? config?.modelId ?? defaultAutomationChatModelId();
     // Nobody watches an automation's chat, and an ADE Free Model runs only in one someone has open.
     if (isAdeFreeModelId(modelId)) throw new Error(ADE_FREE_MODELS_UNWATCHED_MESSAGE);
-    const modelDescriptor = getModelById(modelId) ?? getDefaultModelDescriptor("opencode");
+    const modelDescriptor = route?.descriptor ?? getModelById(modelId)
+      ?? (config?.modelId ? undefined : getDefaultModelDescriptor("opencode"));
     if (!modelDescriptor) {
       throw new Error(`Unknown model '${modelId}'. ${unknownModelHint()}`);
     }
@@ -5010,6 +5051,7 @@ export function createAutomationService({
       modelId,
       modelDescriptor,
       providerGroup,
+      route,
       budgetProvider: (providerGroup === "claude" || providerGroup === "codex" ? providerGroup : "any") as BudgetCapProvider,
     };
   };
@@ -5118,7 +5160,11 @@ export function createAutomationService({
       throw new Error("Agent chat service is unavailable");
     }
 
-    const { modelId, modelDescriptor, providerGroup, budgetProvider } = resolveAutomationModelDescriptor(args.rule);
+    // A bound chat keeps its own model and credentials, even when the
+    // computer no longer has a key referenced by the standalone rule.
+    const boundChatId = args.trigger.linearAgent ? null : args.rule.execution?.session?.chatSessionId?.trim() || null;
+    const { modelId, modelDescriptor, providerGroup, budgetProvider, route } =
+      resolveAutomationModelDescriptor(boundChatId ? undefined : args.rule.modelConfig);
     const resolvedChat = resolveChatProviderForDescriptor(modelDescriptor);
     const confidence = computeConfidence(args.rule);
     const existingRunRow = args.existingRunId ? loadRunRow(args.existingRunId) : null;
@@ -5132,9 +5178,6 @@ export function createAutomationService({
           summary: args.rule.prompt?.trim() || `${args.rule.name} agent session dispatched`,
           ingressEventId: args.trigger.ingressEventId ?? null,
         });
-    // A rule bound to one chat runs there: no new chat, and no new lane either
-    // (the chat already lives in one).
-    const boundChatId = args.trigger.linearAgent ? null : args.rule.execution?.session?.chatSessionId?.trim() || null;
     const chatService = agentChatServiceRef;
     // The spend cap (account-wide, `budgetCapService.checkSpendCap`): a cap
     // set to block automations stops the run, and the run's history says why;
@@ -5169,6 +5212,8 @@ export function createAutomationService({
         ? (decision.message ?? "The spend cap stopped this automation run.")
         : null;
     };
+    // Bound chats and Cloud check the route on the executing computer.
+    const cloudTarget = args.trigger.linearAgent ? null : automationCloudTarget(args.rule.execution);
     const capRefusal = await spendCapRefusal();
     reportRunId?.(run.id);
     if (capRefusal) {
@@ -5180,14 +5225,16 @@ export function createAutomationService({
 
     // On ADE Cloud the lane is made with the chat, on its own computer (below).
     // A Linear agent run answers in its own lane here.
-    const cloudTarget = args.trigger.linearAgent ? null : automationCloudTarget(args.rule.execution);
     let laneId: string | null;
     try {
+      const newLane = !boundChatId && !cloudTarget && createsLaneForRun(args.rule);
+      if (newLane) await checkAutomationRoute(resolvedChat.provider, route, null);
       await hooks?.beforeRun?.({ rule: args.rule, trigger: args.trigger, runId: run.id });
       laneId = boundChatId || cloudTarget
         ? null
         : laneForAutomationChat((await hooks?.resolveLane?.({ rule: args.rule, trigger: args.trigger, runId: run.id }))
           ?? await resolveExecutionLaneId(args.rule, args.trigger, null, run.id));
+      if (laneId && !newLane) await checkAutomationRoute(resolvedChat.provider, route, laneId);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       updateRun(run.id, { ended_at: nowIso(), status: "failed", error_message: message });
@@ -5224,6 +5271,7 @@ export function createAutomationService({
         provider: resolvedChat.provider,
         model: resolvedChat.model,
         modelId,
+        ...route?.selection,
         sessionProfile: "workflow",
         reasoningEffort,
         permissionMode,
@@ -5235,6 +5283,8 @@ export function createAutomationService({
         ...(args.rule.execution?.session?.title?.trim() ? { title: args.rule.execution.session.title.trim() } : {}),
         // The chat lives on the computer with its lane; the Work list there is where the person finds it.
         surface: "work",
+        automationId: args.rule.id,
+        automationRunId: run.id,
       } as unknown as NonNullable<ChatLaunchArgs["chat"]>["create"];
       try {
         updateRun(run.id, {
@@ -5371,6 +5421,7 @@ export function createAutomationService({
         provider: resolvedChat.provider,
         model: resolvedChat.model,
         modelId,
+        ...route?.selection,
         sessionProfile: "workflow",
         reasoningEffort,
         permissionMode,
@@ -6877,7 +6928,7 @@ export function createAutomationService({
       if (problem) return { problem };
       let resolved: ReturnType<typeof resolveAutomationModelDescriptor>;
       try {
-        resolved = resolveAutomationModelDescriptor(rule);
+        resolved = resolveAutomationModelDescriptor(rule.modelConfig);
       } catch (error) {
         return { problem: error instanceof Error ? error.message : String(error) };
       }

@@ -1,4 +1,5 @@
 import { appGrantAllowsCapability, appInstallationGrantForOwner } from "../../../shared/github/githubAppGrant";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import { GITHUB_APP_INSTALL_URL } from "../../../shared/github/githubAppIdentity";
 import { encodeCodedErrorMessage, isCodedError } from "../../../shared/codedError";
 import type {
@@ -145,7 +146,10 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
       }
       const body = await response.json().catch(() => null);
       checkScope();
-      if (response.status >= 500) throw unconfirmedRepoError();
+      if (response.status >= 500) {
+        reportPersistenceFailure("web_project_create", "outcome_unknown");
+        throw unconfirmedRepoError();
+      }
       const limited = githubRateLimitError(response, body);
       if (response.status >= 400) forgetPendingGithubRepo(record);
       if (limited) throw limited;

@@ -1,4 +1,5 @@
 import { copyOperations, type ProjectOperations } from "../../../shared/projectCopyPlan";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import { assertWebRuntimePinRoutable } from "./runtimePinGuard";
 import { createManagedVoice } from "./voice";
 import type { AutoUpdateSnapshot, ProjectInfo } from "../../../shared/types";
@@ -75,7 +76,7 @@ import type { AdapterEvents, AdapterInfra } from "./types";
 import { guardPreloadPassPinnedMembers } from "./preloadPassPins";
 import { createSearchNamespace } from "./search";
 import { BRAND } from "../../../shared/brand";
-import { remotePinMachineName, WEB_HOST_CAPABILITIES, type WebHostCapabilities } from "./hostCapabilities";
+import { remotePinMachineName, takenFromBrowser, WEB_HOST_CAPABILITIES, type WebHostCapabilities } from "./hostCapabilities";
 
 export type AdeWebAdapter = {
   ade: Window["ade"];
@@ -195,7 +196,7 @@ export function createAdeWebAdapter(
         || client.getStatus().hostName?.trim()
         || null;
       if (!commands.knowsActions()) return { supported: null, machineName };
-      return { supported: commands.hasAction(action), machineName };
+      return { supported: takenFromBrowser(commands.getDescriptor(action)), machineName };
     },
   };
 
@@ -214,7 +215,9 @@ export function createAdeWebAdapter(
       createHosted: async (args) => {
         const requestId = (args as { requestId?: string }).requestId;
         const body = requestId ? { ...args, requestId } : args;
-        return await accountClient.projectRequest("/account/projects/hosted", body) as Awaited<ReturnType<ProjectOperations["createHosted"]>>;
+        const created = await accountClient.projectRequest("/account/projects/hosted", body) as Awaited<ReturnType<ProjectOperations["createHosted"]>>;
+        if (!created?.project?.id || !created.remoteUrl) reportPersistenceFailure("web_project_create", "invalid_response");
+        return created;
       },
       async nameFromPrompt(args, pin) {
         if (pin && commands.hasAction("projects.nameFromPrompt")) {

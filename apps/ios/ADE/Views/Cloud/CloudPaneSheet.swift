@@ -218,13 +218,9 @@ struct CloudSettingsPage: View {
   }
 }
 
-/// A cloud lane's "Manage computer": the same `CloudMachineScreen` as ADE
-/// Cloud's dashboard, for one computer. It shows the computer's state, size,
-/// disk and last run; opens the lane's work (at rest when the computer is
-/// asleep); sleeps or wakes it; changes its size; frees its computer (the
-/// lane stays); clears its caches; deletes the lane (with its computer, from
-/// the account, no wake); and downloads the lane's saved work. All of it
-/// works with no computer of the person's own.
+/// The page of a computer that holds no lane, as a sheet: a scout's, or one
+/// that a chat borrowed. The same `CloudMachineScreen` as on the dashboard. A
+/// lane's computer is a tab of Manage lane (`LaneManageSheet`).
 struct CloudLaneManageSheet: View {
   @StateObject private var store: CloudPaneStore
   let instanceId: String
@@ -682,42 +678,8 @@ final class CloudPaneStore: ObservableObject {
       return
     }
     await act(on: machine, title: "Deleted \(displayName(for: machine))", gone: true) { client in
-      try await cloudDeleteComputer(instanceId: machine.instanceId, machineKey: machine.machineKey, isBorrowed: machine.isBorrowed, client: client)
+      await cloudDeleteComputer(instanceId: machine.instanceId, machineKey: machine.machineKey, isBorrowed: machine.isBorrowed, client: client)
     }
-  }
-
-  /// "Keep the lane, free its computer": the work is pushed, the computer
-  /// goes, the lane and its chats stay. It takes minutes.
-  func freeComputer(_ machine: CloudPhoneMachine) async {
-    let name = machine.displayName
-    var reason: String?
-    let worked = await act(on: machine, title: CloudComputerActionWords.freed(name, mac: machine.isMac), failureTitle: CloudComputerActionWords.kept(name, mac: machine.isMac), gone: true) { client in
-      let outcome = await client.freeLane(instanceId: machine.instanceId)
-      if !outcome.ok { reason = cloudPhoneWords(outcome.message) }
-      return outcome
-    }
-    freeFailures[machine.instanceId] = worked ? nil : (reason ?? "")
-  }
-
-  /// Computers whose free (push the work, then delete) failed this run, with
-  /// the free's own reason ("" when it gave none): their page offers the
-  /// plain delete, so a computer that can't push (a Mac that can't tell
-  /// whether its agent works) can still go.
-  @Published private(set) var freeFailures: [String: String] = [:]
-
-  /// "Delete anyway" after a failed free: an account delete by the
-  /// computer's id. It never wakes the computer and pushes nothing; the lane
-  /// and its chats stay (the server takes the lane's branch from its row).
-  func deleteWithoutSaving(_ machine: CloudPhoneMachine) async {
-    let what = machine.isMac ? "the Mac of \(machine.displayName)" : "\(machine.displayName)'s computer"
-    let next = machine.isMac ? "Your next message starts a new Mac." : "Your next message makes a new computer."
-    let worked = await act(on: machine, title: "Deleted \(what)", gone: true) { client in
-      guard try await client.deleteInstanceConfirmed(machine.instanceId, keepLane: machine.lane != nil) else {
-        return CloudComputerOutcome(ok: false, message: "\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if it is still there, delete it again.")
-      }
-      return CloudComputerOutcome(ok: true, message: machine.lane != nil ? "The lane and its chats stay. \(next)" : "")
-    }
-    if worked { freeFailures[machine.instanceId] = nil }
   }
 
   /// A size of the same kind, now: the computer restarts on it.
@@ -747,7 +709,7 @@ final class CloudPaneStore: ObservableObject {
   /// delete, since the server refuses to keep a lane it doesn't have.
   func deleteHeld(_ machine: CloudPhoneMachine, words: CloudIdleHeldWords) async {
     await act(on: machine, title: words.deletedTitle, gone: true) { client in
-      guard try await client.deleteInstanceConfirmed(machine.instanceId, keepLane: words.hasLane) else {
+      guard try await client.deleteInstanceConfirmed(machine.instanceId, keepLane: words.hasLane, keepChats: !words.hasLane) else {
         return CloudComputerOutcome(ok: false, message: "Try again in a moment.")
       }
       return words.deletedDetail.map { CloudComputerOutcome(ok: true, message: $0) }

@@ -26,16 +26,20 @@ import {
 } from "../../../shared/adeCloud";
 import { CLOUD_MACHINE_KEY_METADATA, cloudMachineOfInstance as toCloudMachine } from "../../../shared/cloudMachineOfInstance";
 import { getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer } from "../../../shared/cloudPhone";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CLOUD_ACCESS_REFUSED, CloudProviderError, type CloudProvider, type CloudInstance } from "./cloudProvider";
 import { deleteCloudInstanceConfirmed, lookUpCloudInstance } from "./cloudPendingCreates";
+import { cancelPendingWakes, orderWakeTransition, sendWake, withPendingWake } from "./cloudPendingWakes";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { wakeThroughTransition } from "./cloudInstanceOps";
 import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../shared/wokenMachine";
 import { getErrorMessage } from "../shared/utils";
 import { withDeadline } from "../shared/withTimeout";
-import { pushWorkCommand } from "../../../../../account-directory/src/cloud/computerCommands";
-import type { CloudRunnerChatMoveRequest, CloudRunnerChatMoveResponse } from "../../../../../account-directory/src/cloud/contract";
+import { cloudWorkLanesOf, type CloudLaneWorkLane } from "../../../shared/cloudLaneLife";
+import { pushWorkCommand, readPushWorkTally } from "../../../../../account-directory/src/cloud/computerCommands";
+import { CLOUD_WORK_NOT_SAVED_CODE, type CloudRunnerChatMoveRequest, type CloudRunnerChatMoveResponse } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 
 type Logger = {
@@ -144,58 +148,11 @@ const PUSH_WORK_CHECK_COMMAND = pushWorkCommand(true);
 const WORK_CHECK_UNKNOWN = /unknown (cloud )?command|method not found|can't read this computer's work/i;
 const WORK_CHECK_TOO_OLD = `This computer's ${BRAND.NAME} is too old to say what isn't pushed.`;
 
-/** One lane as `ade cloud push-work` left it (`CloudPushWorkLane` in the CLI). Older computers leave the list out. */
-export type CloudPushWorkLane = {
-  laneId: string;
-  laneName: string;
-  branchRef: string;
-  primary: boolean;
-  dirty: boolean;
-  ahead: number;
-  state: "clean" | "pushed" | "failed" | "unpushed";
-  /** Why GitHub stopped a failed lane (`pushWorkGithubProblem`); null when it didn't. */
-  reason: string | null;
-};
-
-export type CloudPushWorkTally = { pushed: number; failed: number; skipped: number; lanes: CloudPushWorkLane[] | null };
-
-const PUSH_WORK_LANE_STATES = new Set<CloudPushWorkLane["state"]>(["clean", "pushed", "failed", "unpushed"]);
-
-function readPushWorkLanes(raw: unknown): CloudPushWorkLane[] | null {
-  if (!Array.isArray(raw)) return null;
-  const lanes: CloudPushWorkLane[] = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== "object") continue;
-    const lane = entry as Record<string, unknown>;
-    if (typeof lane.laneId !== "string") continue;
-    const state = PUSH_WORK_LANE_STATES.has(lane.state as CloudPushWorkLane["state"]) ? lane.state as CloudPushWorkLane["state"] : "unpushed";
-    lanes.push({
-      laneId: lane.laneId,
-      laneName: typeof lane.laneName === "string" ? lane.laneName : "",
-      branchRef: typeof lane.branchRef === "string" ? lane.branchRef : "",
-      primary: lane.primary === true,
-      dirty: lane.dirty === true,
-      ahead: Number(lane.ahead) || 0,
-      state,
-      reason: typeof lane.reason === "string" ? lane.reason : null,
-    });
-  }
-  return lanes;
-}
+export type CloudPushWorkTally = { pushed: number; failed: number; skipped: number; lanes: CloudLaneWorkLane[] | null };
 
 function readPushAllTally(stdout: string): CloudPushWorkTally | null {
-  try {
-    const parsed = JSON.parse(stdout.trim()) as { result?: Record<string, unknown> } & Record<string, unknown>;
-    const tally = parsed.result ?? parsed;
-    return {
-      pushed: Number(tally.pushed) || 0,
-      failed: Number(tally.failed) || 0,
-      skipped: Number(tally.skipped) || 0,
-      lanes: readPushWorkLanes(tally.lanes),
-    };
-  } catch {
-    return null;
-  }
+  const tally = readPushWorkTally(stdout);
+  return tally ? { ...tally, lanes: tally.lanes && cloudWorkLanesOf(tally.lanes) } : null;
 }
 
 function pushAllWorkResult(exitCode: number, tally: { pushed: number; failed: number; skipped: number } | null): CloudMachineActionResult {
@@ -526,7 +483,27 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     });
   }
 
-  async function run(args: CloudMachineActionArgs): Promise<CloudMachineActionResult> {
+  async function run(args: CloudMachineActionArgs, options?: {
+    beforeWake?: () => void;
+    /** Completing a previous Stop must not cancel a later intentional wake. */
+    lateRunnerCleanup?: () => void;
+  }): Promise<CloudMachineActionResult> {
+    const scope = deps.accountId?.()?.trim() || run;
+    const id = typeof args?.instanceId === "string" ? args.instanceId.trim() : "";
+    if (args?.action === "wake" && id) {
+      return withPendingWake(scope, (check) => runAction(args, options, () => check(id)));
+    }
+    if (id && ((args.action === "sleep" && !options?.lateRunnerCleanup) || args.action === "delete")) cancelPendingWakes(scope, id, args.action);
+    if (id && args.action === "delete") {
+      return orderWakeTransition(scope, id, "delete", () => runAction(args, options), (result) => result.ok);
+    }
+    if (id && args.action === "sleep" && options?.lateRunnerCleanup) {
+      return orderWakeTransition(scope, id, "cleanup", () => runAction(args, options));
+    }
+    return runAction(args, options);
+  }
+
+  async function runAction(args: CloudMachineActionArgs, options: Parameters<typeof run>[1], checkWake?: () => void): Promise<CloudMachineActionResult> {
     inFlightList = null;
     inFlightInstances = null;
     const client = await deps.client();
@@ -538,8 +515,13 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     try {
       const lifecycle = await runCloudMachineLifecycleAction({
         computer: (id) => client.getInstance(id),
-        sleep: (id) => client.sleepInstance(id),
-        wake: (id, origin) => client.startInstance(id, origin ? { origin } : undefined),
+        sleep: (id) => {
+          options?.lateRunnerCleanup?.();
+          return client.sleepInstance(id, options?.lateRunnerCleanup);
+        },
+        wake: (id, origin) => sendWake(client, id, {
+          origin, beforeSend: () => { checkWake?.(); options?.beforeWake?.(); },
+        }, deps.accountId?.()?.trim() || run),
         resize: (id, resources, computerIdle, origin) => client.resizeInstance(id, resources, computerIdle || origin ? { ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) } : undefined),
         backup: (id) => client.createBackup(id),
         update: (id) => client.updateInstance(id),
@@ -552,12 +534,14 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
             const keepLane = args.keepLane ? { branchRef: args.keepLane.branchRef ?? null } : null;
             await client.deleteInstance(instanceId, {
               who: args.who ?? null,
-              reason: keepLane ? "freed" : "user",
+              reason: keepLane ? "freed" : args.moved ? "moved" : "user",
               ...(keepLane ? { keepLane } : {}),
               ...(args.keepChats ? { keepChats: true } : {}),
               ...(typeof args.onlyIfRestedAt === "number" ? { onlyIfRestedAt: args.onlyIfRestedAt } : {}),
+              ...(args.withoutCopy ? { withoutCopy: true } : {}),
             });
           } catch (error) {
+            if (error instanceof CloudProviderError && error.code === CLOUD_WORK_NOT_SAVED_CODE) return { ok: false, blocker: null, notSaved: true, message: getErrorMessage(error) };
             // A box already gone is what a delete wants.
             if (!(error instanceof CloudProviderError && error.status === 404)) throw error;
           }
@@ -579,6 +563,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
               await deps.removeAccountMachine(machineKey);
             } catch (error) {
               logger.warn?.("cloud.deleted_box_account_row_left", { instanceId, error: getErrorMessage(error) });
+              reportDesktopFailure("cloud_machine", "remove_account_row", error, { outcome: "account_row_left" });
               return {
                 ok: true,
                 blocker: null,
@@ -593,7 +578,12 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
           return { ok: false, blocker: null, message: `${BRAND.NAME} can't do that to a computer.` };
       }
     } catch (error) {
+      if (error instanceof AdeExpectedError) {
+        if (options?.beforeWake) throw error;
+        return { ok: false, blocker: null, message: error.message };
+      }
       logger.warn?.("cloud.machine_action_failed", { instanceId, action, error: getErrorMessage(error) });
+      reportDesktopFailure("cloud_machine", action, error);
       return cloudMachineRefusal(action, {
         message: getErrorMessage(error),
         code: error instanceof CloudProviderError ? error.code : null,
@@ -614,6 +604,10 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       const client = await deps.client();
       if (!client) throw new Error((await deps.whyNoClient?.()) ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.`);
       return await client.moveRunnerChat(ask);
+    },
+    /** What these archived chats borrowed may go once it rests with nothing to lose; `archived` false: they came back. */
+    runnerChatsArchived: async (chatIds: readonly string[], archived: boolean): Promise<void> => {
+      await (await deps.client())?.runnerChatsArchived(chatIds, archived);
     },
     /**
      * One computer's live status (`GET .../status`): never a wake. Null when
@@ -643,9 +637,13 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
         logger.info?.("cloud.push_work_ran", { instanceId, check: options.check, exitCode: ran.exitCode, pushed: tally?.pushed, failed: tally?.failed });
         if (tally) return { tally, error: null };
         if (options.check && ran.exitCode !== 0 && WORK_CHECK_UNKNOWN.test(`${ran.stderr}\n${ran.stdout}`)) return { tally: null, error: WORK_CHECK_TOO_OLD };
+        reportDesktopFailure("cloud_work", options.check ? "check" : "push", undefined, {
+          reason: ran.exitCode === 0 ? "invalid_tally" : "exit", outcome: "unknown",
+        });
         return { tally: null, error: `${BRAND.NAME} couldn't read this computer's work.` };
       } catch (error) {
         logger.warn?.("cloud.push_work_failed", { instanceId, check: options.check, error: getErrorMessage(error) });
+        reportDesktopFailure("cloud_work", options.check ? "check" : "push", error, { outcome: "unknown" });
         return { tally: null, error: getErrorMessage(error) };
       }
     },
@@ -658,9 +656,15 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
         const ran = await client.exec(instanceId, PUSH_ALL_WORK_COMMAND, { timeoutMs: PUSH_ALL_WORK_TIMEOUT_MS });
         const tally = readPushAllTally(ran.stdout);
         logger.info?.("cloud.push_all_work", { instanceId, exitCode: ran.exitCode, ...(tally ?? {}) });
+        if (ran.exitCode !== 0 || !tally) {
+          reportDesktopFailure("cloud_work", "push_all", undefined, {
+            reason: ran.exitCode === 0 ? "invalid_tally" : "exit", outcome: "unknown",
+          });
+        }
         return pushAllWorkResult(ran.exitCode, tally);
       } catch (error) {
         logger.warn?.("cloud.push_all_work_failed", { instanceId, error: getErrorMessage(error) });
+        reportDesktopFailure("cloud_work", "push_all", error, { outcome: "unknown" });
         return { ok: false, blocker: null, message: getErrorMessage(error) };
       }
     },

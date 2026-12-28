@@ -9,9 +9,9 @@ import {
 import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, fail, json, readJson } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
 import { laneWorkOfRow } from "./diskUsage";
-import { claimComputerDelete, cleanupBusy } from "./jobs";
+import { deleteThroughGate } from "./deleteGate";
+import { cleanupBusy } from "./jobs";
 import { laneFactsOfRow } from "./lanesWithoutComputer";
-import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
 import { cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
@@ -20,7 +20,7 @@ import { listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudE
  * Delete the cloud computers of one project (C10, plan-final decision 5):
  * Lane L's Delete project window calls it. Every computer of this account
  * whose lane facts name the origin. Each goes only when every lane's work is
- * saved as a lane backup (`saveBeforeDelete`, as the plan cleanup): a
+ * saved as a lane backup (`deleteGate.ts`, as the plan cleanup): a
  * resting computer is never woken for it and nothing is pushed. A computer
  * whose lanes are not all saved stays, with why, and the caller offers
  * "Delete anyway".
@@ -147,26 +147,19 @@ async function wait(env: CloudEnv, row: JobRow): Promise<void> {
 /** One computer: its lanes saved (no wake), then deleted. Anything short of "every lane saved" keeps it. */
 async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Promise<void> {
   const computer = await ownedComputer(env, row.user_id, row.instance_id);
-  if (!computer) return settle(env, row, "gone", null);
+  // One whose delete is owed is gone too: the sweep finishes it.
+  if (!computer || computer.mac_delete_after_save_at != null) return settle(env, row, "gone", null);
   try {
     // A move or a copy works on it: deleting one end while the other holds half the files could lose both. Nor does it cut a resize or an update.
     const busy = await cleanupBusy(env, computer.instance_id);
     if (busy) return await (busy.code === "computer_deleting" ? wait(env, row) : settle(env, row, "kept", busy.message));
-    const work = await saveBeforeDelete(env, provider, computer, "project_delete");
-    if (!work.ok) {
-      logCloud("cloud.project_delete_computer_kept", { instanceId: computer.instance_id, code: work.code });
-      return settle(env, row, "kept", work.reason);
+    const gone = await deleteThroughGate(env, provider, computer, { who: "project_delete", reason: "project_delete" }, { ask: { at: Date.now(), waits: true, save: "make" } });
+    if (!gone.ok) {
+      if (gone.code === "computer_deleting") return await wait(env, row);
+      logCloud("cloud.project_delete_computer_kept", { instanceId: computer.instance_id, code: gone.code });
+      return settle(env, row, "kept", gone.reason);
     }
-    // A start since the check takes it out of rest: its lanes may have changed.
-    if (work.resting && !(await stillRestsWithBackups(env, computer.instance_id))) return settle(env, row, "kept", "Someone started this computer while DAEX saved it.");
-    // The save took minutes, so a move may have begun meanwhile.
-    const now = Date.now();
-    const held = await claimComputerDelete(env, computer.instance_id, now, { waits: true });
-    if (held) {
-      if (!work.resting) await unfreezeComputer(env, provider, computer.instance_id);
-      return await (held.code === "computer_deleting" ? wait(env, row) : settle(env, row, "kept", held.message));
-    }
-    await deleteClaimedComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, { claimedAt: now, frozen: !work.resting });
+    if (gone.proof === "gone") return settle(env, row, "gone", null);
     logCloud("cloud.project_delete_computer_deleted", { instanceId: computer.instance_id });
     return settle(env, row, "deleted", null);
   } catch (error) {

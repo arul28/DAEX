@@ -9,6 +9,7 @@ import {
   type ExternalParentWake,
 } from "./externalChats";
 import { MAC_DESKTOP_INPUT_LEASE_METADATA_KEY } from "../../../shared/types/macDesktop";
+import { resolvePendingInputResponse } from "../../../shared/pendingInputCommand";
 import {
   AgentChatEventEnvelope,
   PendingInputRequest,
@@ -3974,70 +3975,59 @@ describe("createAgentChatService", () => {
       const { service, session, events, opts } = await openClaudeApprovalHarness("sdk-session-option-answer");
       const raisedCards = () => events.filter((event) => event.event.type === "approval_request");
 
-      const denied = opts!.canUseTool!(
-        "Bash",
-        { command: "rm -rf ./build" },
-        { signal: new AbortController().signal, toolUseID: "tool-option-answer-1" },
+      const ask = (toolUseID: string) => opts!.canUseTool!(
+        "Bash", { command: "echo still asking" }, { signal: new AbortController().signal, toolUseID },
       );
-      const deniedCard = await waitForEvent(
-        events,
-        (event): event is AgentChatEventEnvelope & {
-          event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
-        } => event.event.type === "approval_request",
-      );
+      const nextCard = async (count: number) => {
+        await waitForCondition(() => raisedCards().length === count, "the same command must ask again");
+        return raisedCards()[count - 1]!.event as Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      };
+      const receipt = (itemId: string) => events.find(({ event }) =>
+        event.type === "pending_input_resolved" && event.itemId === itemId)?.event;
+
+      const denied = ask("deny-chip");
+      const deniedCard = await nextCard(1);
       await service.respondToInput({
-        sessionId: session.id,
-        itemId: deniedCard.event.itemId,
-        decision: "accept",
-        answers: { tool_decision: "deny" },
+        sessionId: session.id, itemId: deniedCard.itemId, decision: "accept",
+        answers: { tool_decision: "deny" }, responseText: "allow_session",
       });
       await expect(denied).resolves.toMatchObject({ behavior: "deny" });
-      // The durable receipt records the effective decision, not the raw
-      // `accept`, or the transcript disagrees with what the tool did.
-      const deniedReceipt = events.find((event) =>
-        event.event.type === "pending_input_resolved"
-        && (event.event as { itemId?: string }).itemId === deniedCard.event.itemId)?.event as
-        { resolution?: string } | undefined;
-      expect(deniedReceipt?.resolution).toBe("declined");
+      expect(receipt(deniedCard.itemId)).toMatchObject({ resolution: "declined" });
 
-      // A typed answer rides the same channel: iOS freeform-only submissions
-      // send `answers: nil` with the text in `responseText`.
-      const typedDeny = opts!.canUseTool!(
-        "Bash",
-        { command: "rm -rf ./build" },
-        { signal: new AbortController().signal, toolUseID: "tool-option-answer-typed" },
-      );
-      await waitForCondition(() => raisedCards().length >= 2, "a card for the typed answer");
-      const typedCard = raisedCards()[1]!.event as Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      // Older iOS sends a typed denial without a keyed answer.
+      const typed = ask("deny-text");
+      const typedCard = await nextCard(2);
       await service.respondToInput({
-        sessionId: session.id,
-        itemId: typedCard.itemId,
-        decision: "accept",
-        responseText: "deny",
+        sessionId: session.id, itemId: typedCard.itemId, decision: "accept", responseText: "deny",
       });
-      await expect(typedDeny).resolves.toMatchObject({ behavior: "deny" });
-      expect(raisedCards()).toHaveLength(2);
+      await expect(typed).resolves.toMatchObject({ behavior: "deny" });
+      expect(receipt(typedCard.itemId)).toMatchObject({ resolution: "declined" });
 
-      // The session-wide chip persists the same override the desktop button
-      // would: the next ask for the same command is answered without a card.
-      const sessionWide = opts!.canUseTool!(
-        "Bash",
-        { command: "echo still asking" },
-        { signal: new AbortController().signal, toolUseID: "tool-option-answer-2" },
-      );
-      await waitForCondition(() => raisedCards().length >= 3, "a third card for the session-wide chip");
-      const sessionWideCard = raisedCards()[2]!.event as Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      // CLI --option 1 --text allow_session and --approve --text allow_session.
+      for (const [index, options] of [["1"], []].entries()) {
+        const once = ask(`once-${index}`);
+        const card = await nextCard(3 + index);
+        const request = (card.detail as { request: PendingInputRequest }).request;
+        const reply = resolvePendingInputResponse([request], true, {
+          sessionId: session.id, options, decision: options.length ? null : "accept", text: "allow_session",
+        });
+        await service.respondToInput({ sessionId: session.id, ...reply });
+        await expect(once).resolves.toMatchObject({ behavior: "allow" });
+        expect(receipt(card.itemId)).toMatchObject({ resolution: "accepted" });
+        if (options.length) expect(receipt(card.itemId)).toMatchObject({ answers: { tool_decision: "allow" } });
+        else expect(receipt(card.itemId)).not.toHaveProperty("answers");
+        expect(readPersistedChatState(session.id).approvalOverrides ?? []).toEqual([]);
+      }
+
+      const sessionWide = ask("session-chip");
+      const sessionWideCard = await nextCard(5);
       await service.respondToInput({
-        sessionId: session.id,
-        itemId: sessionWideCard.itemId,
-        decision: "accept",
-        answers: { tool_decision: "allow_session" },
+        sessionId: session.id, itemId: sessionWideCard.itemId, decision: "accept",
+        answers: { tool_decision: "allow_session" }, responseText: "allow",
       });
       await expect(sessionWide).resolves.toMatchObject({ behavior: "allow" });
-      await expect(
-        opts!.canUseTool!("Bash", { command: "echo still asking" }, { signal: new AbortController().signal, toolUseID: "tool-option-answer-3" }),
-      ).resolves.toMatchObject({ behavior: "allow" });
-      expect(raisedCards()).toHaveLength(3);
+      await expect(ask("session-repeat")).resolves.toMatchObject({ behavior: "allow" });
+      expect(raisedCards()).toHaveLength(5);
     });
 
     it("does not read an AskUserQuestion option named deny as an approval verdict", async () => {

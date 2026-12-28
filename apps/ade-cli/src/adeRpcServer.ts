@@ -1,5 +1,7 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
+import { assertCliModelAllowed } from "../../desktop/src/shared/adeFreeModels";
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
+import { resolveCodeHostKindForCwd } from "../../desktop/src/main/services/ai/tools/systemPrompt";
 import {
   attachVerifiedRemoteTerminalWatcher,
   readVerifiedRemoteTerminalWatcher,
@@ -28,7 +30,7 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
-import { withoutLeadConfig } from "../../desktop/src/shared/lead";
+import { ALREADY_LEAD_REFUSAL, leadMadeByAgent, withAgentMadeLead, withoutLeadConfig } from "../../desktop/src/shared/lead";
 import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
 import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
@@ -137,6 +139,7 @@ import {
   devicePicksOfChat,
   deviceWorkFor,
   getAdeActionInputContract,
+  chatRunsInAutomation,
   getAdeActionDomainServices,
   pushAndRefreshPulls,
   isAllowedAdeAction,
@@ -2103,7 +2106,7 @@ async function scenePreviewData(runtime: AdeRuntime, source: string): Promise<Sc
   const payload: SceneDataPayload = { at: new Date().toISOString() };
   try {
     if (wanted.has("lanes")) payload.lanes = projectSceneLanes(await runtime.laneService.list({ includeStatus: true }));
-    if (wanted.has("sessions")) payload.sessions = projectSceneSessions(await Promise.resolve(runtime.sessionService.list({ limit: SCENE_DATA_MAX_SESSIONS })));
+    if (wanted.has("sessions")) payload.sessions = projectSceneSessions((await Promise.resolve(runtime.sessionService.list({ limit: SCENE_DATA_MAX_SESSIONS }))).filter((row) => !row.authOnly));
     if (wanted.has("prs")) payload.prs = projectScenePrs(runtime.prService?.listAll() ?? []);
   } catch {
     // A preview without data still checks the layout; the empty state shows.
@@ -3838,6 +3841,7 @@ async function prepareCallerWorkCopy(
     answer = await workCopiesFor(runtime).prepareWithin(owner, {
       head: asOptionalTrimmedString(remoteWork.head) ?? "",
       fetchRef: asOptionalTrimmedString(remoteWork.fetchRef),
+      bundleBase64: typeof remoteWork.bundleBase64 === "string" ? remoteWork.bundleBase64 : null,
       patchBase64: typeof remoteWork.patchBase64 === "string" ? remoteWork.patchBase64 : null,
       branch: asOptionalTrimmedString(remoteWork.branch),
       machineName,
@@ -4630,7 +4634,22 @@ function authorizedPtyLaneIds(runtime: AdeRuntime, session: SessionState): Set<s
   return laneIds;
 }
 
+/** Private login PTYs are outside every agent scope, including CTO callers. */
+function rejectAuthOnlyTerminal(runtime: AdeRuntime, session: SessionState, method: string, input: unknown): void {
+  const args = isRecord(input) ? input : { sessionId: input };
+  if (args.authOnly) ptyAccessDenied(method, session);
+  for (const raw of [args.sessionId, args.terminalId, args.ptyId, args.chatSessionId]) {
+    const id = asOptionalTrimmedString(raw);
+    if (!id) continue;
+    if (runtime.ptyService?.isAuthOnlyTerminal?.(id) || getPtySessionForAuthorization(runtime, id)?.authOnly
+      || ((raw === args.ptyId || raw === args.terminalId) && !runtime.ptyService?.isAuthOnlyTerminal && findPtySessionByPtyId(runtime, id)?.authOnly)) {
+      ptyAccessDenied(method, session);
+    }
+  }
+}
+
 function isPtySessionAuthorized(runtime: AdeRuntime, session: SessionState, target: TerminalSessionSummary): boolean {
+  if (target.authOnly) return false;
   if (callerHasRoleAtLeast(session.identity.role, "cto")) return true;
   const targetSessionId = asOptionalTrimmedString(target.id);
   const targetLaneId = asOptionalTrimmedString(target.laneId);
@@ -4706,7 +4725,7 @@ function listAuthorizedPtySessions(
   ptyArgs: Record<string, unknown>,
 ): TerminalSessionSummary[] {
   if (callerHasRoleAtLeast(session.identity.role, "cto")) {
-    return runtime.ptyService.list(ptyArgs as Parameters<typeof runtime.ptyService.list>[0]);
+    return runtime.ptyService.list(ptyArgs as Parameters<typeof runtime.ptyService.list>[0]).filter((row) => !row.authOnly);
   }
 
   const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
@@ -5259,23 +5278,51 @@ const RUNTIME_ACTOR_CHAT_ACTIONS = new Set([
   "setFallbackChain",
 ]);
 
-/** Chat create/launch actions whose `lead` config is reserved for the person's own clients, mapped to their arg strippers. */
-const LEAD_CREATE_STRIPPERS: Readonly<Record<string, (args: Record<string, unknown>) => Record<string, unknown>>> = {
-  createSession: withoutLeadConfig,
-  launchHeadless: withoutLeadConfig,
-  createSessionAndSend: (args) => (isRecord(args.create) ? { ...args, create: withoutLeadConfig(args.create) } : args),
-  startLaunch: (args) => {
+type CreateReader = (create: Record<string, unknown>) => Record<string, unknown>;
+
+/**
+ * Chat create/launch actions that can start a Lead, and where each has the
+ * create args. A `lead` not sent by the desktop is read as an agent's plain
+ * one (`withAgentMadeLead`), or dropped for a chat that an automation runs.
+ */
+const LEAD_CREATE_READERS: Readonly<Record<string, (args: Record<string, unknown>, read: CreateReader) => Record<string, unknown>>> = {
+  createSession: (args, read) => read(args),
+  launchHeadless: (args, read) => read(args),
+  createSessionAndSend: (args, read) => (isRecord(args.create) ? { ...args, create: read(args.create) } : args),
+  startLaunch: (args, read) => {
     const chat = isRecord(args.chat) ? args.chat : null;
     const create = chat && isRecord(chat.create) ? chat.create : null;
-    return chat && create ? { ...args, chat: { ...chat, create: withoutLeadConfig(create) } } : args;
+    return chat && create ? { ...args, chat: { ...chat, create: read(create) } } : args;
   },
 };
 
-const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_CREATE_STRIPPERS));
+const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_CREATE_READERS));
 
-/** Strips any `lead` field from a Lead-creating chat action's arguments. */
-function stripChatCreateLead(action: string, args: Record<string, unknown>): Record<string, unknown> {
-  return LEAD_CREATE_CHAT_ACTIONS.has(action) ? LEAD_CREATE_STRIPPERS[action]!(args) : args;
+/**
+ * `session.setLead` from an agent: only its own chat, only to become a Lead.
+ * A chat it starts is made one at the start (`lead` on the create). Changing
+ * or ending any Lead, and drawing its avatar, stay the person's. An
+ * automation's own chat doesn't become one this way.
+ */
+async function agentSetLeadArgs(runtime: AdeRuntime, session: SessionState, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const method = "run_ade_action:session.setLead";
+  const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+  const requestedSessionId = asOptionalTrimmedString(args.sessionId) ?? callerChatSessionId;
+  if (!callerChatSessionId || requestedSessionId !== callerChatSessionId) {
+    chatAccessDenied(method, { callerChatSessionId, requestedSessionId });
+  }
+  if (await chatRunsInAutomation(runtime, callerChatSessionId)) {
+    throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "A chat that an automation runs can't become a Lead.");
+  }
+  // Read after the wait, in which the person can make it one. `byAgent` has the chat service look again at the write.
+  const lead = args.clearLead === true ? null : leadMadeByAgent(args.lead);
+  if (!lead || runtime.sessionService.get(callerChatSessionId)?.lead) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.policyDenied,
+      lead ? ALREADY_LEAD_REFUSAL : "Only the user can end a Lead.",
+    );
+  }
+  return { sessionId: callerChatSessionId, lead, byAgent: true };
 }
 
 /**
@@ -8356,6 +8403,10 @@ async function runTool(args: {
     }
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     let scopedObjectArgs = rawObjectArgs;
+    if (domain === "terminal" || domain === "pty" || domain === "session" || (domain === "chat" && action === "typeIntoCli")) {
+      const input = firstDispatchedAdeActionArg({ argsList, hasScalarArg, scalarArg: toolArgs.arg, objectArgs: rawObjectArgs });
+      rejectAuthOnlyTerminal(runtime, session, `run_ade_action:${domain}.${action}`, input);
+    }
     // `localCaller` (may name an Apple folder outside its lane) is set only by
     // the agent scoping below (`withAppleAgentCaller`), never by any caller:
     // not a person's client, not an outside AI app at the cto role.
@@ -8381,9 +8432,13 @@ async function runTool(args: {
     let undoBrowserActivityOnFailure: (() => void) | null = null;
     let result: unknown;
     const isUserClient = isUserClientSession(session);
+    // The one user-only action an agent has a narrow form of (`agentSetLeadArgs`).
+    const agentSetsLead = domain === "session" && action === "setLead" && !mayUseUserOnlyActions(session)
+      && Boolean(asOptionalTrimmedString(session.identity.chatSessionId));
     if (
       isUserOnlyAdeAction(domain, action)
       && !mayUseUserOnlyActions(session)
+      && !agentSetsLead
       && !(ADE_MCP_PERSON_SECRET_ACTIONS.has(`${domain}.${action}`) && isVerifiedAdeMcpWriteRun(session, callerCtx))
     ) {
       // Deleting a simulator is the user's call, made from the device picker.
@@ -8905,6 +8960,12 @@ async function runTool(args: {
           { callerIsCtoThread },
         );
       }
+    } else if (agentSetsLead) {
+      scopedObjectArgs = await agentSetLeadArgs(
+        runtime,
+        session,
+        requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, rawObjectArgs),
+      );
     } else if (
       !callerIsCto
       && domain === "session"
@@ -9309,7 +9370,9 @@ async function runTool(args: {
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
       if (nonDesktopLeadCreate) {
-        scopedObjectArgs = stripChatCreateLead(action, scopedObjectArgs);
+        const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+        const byAutomation = callerChatSessionId != null && await chatRunsInAutomation(runtime, callerChatSessionId);
+        scopedObjectArgs = LEAD_CREATE_READERS[action]!(scopedObjectArgs, byAutomation ? withoutLeadConfig : withAgentMadeLead);
       }
       if (action === "respondToInput") {
         scopedObjectArgs = withRespondToInputAttribution(scopedObjectArgs, !unattributedAnswer);
@@ -9374,6 +9437,14 @@ async function runTool(args: {
     // scalar `arg` object, or positional `argsList[0]`).
     let dispatchArgsList = argsList;
     let dispatchScalarArg: unknown = toolArgs.arg;
+    if (agentCaller) {
+      const first = dispatchArgsList ? dispatchArgsList[0] : dispatchScalarArg;
+      if (isRecord(first) && "inputOrigin" in first) {
+        const { inputOrigin: _untrusted, ...clean } = first;
+        if (dispatchArgsList) dispatchArgsList = [clean, ...dispatchArgsList.slice(1)];
+        else dispatchScalarArg = clean;
+      }
+    }
     let laneCreateAdmission: AgentLaneCreateReservation | null = null;
     let claimedActiveLaunchId: string | null = null;
     let claimedAdmissionScope: LaunchLaneAdmissionScope | null = null;
@@ -9680,6 +9751,10 @@ async function runTool(args: {
     }
     // Any model-driven caller, whatever its role (a CTO, a run, an outside AI
     // app on ADE MCP), reads the screen as text; a person's client keeps the grid.
+    if (domain === "terminal" || domain === "pty" || domain === "session" || (domain === "chat" && action === "listCliChildSessions")) {
+      if (Array.isArray(result)) result = result.filter((row) => !isRecord(row) || !row.authOnly);
+      else if (isRecord(result) && result.authOnly) ptyAccessDenied(action, session);
+    }
     if (domain === "terminal" && action === "preview" && activityCaller(session) === "agent") result = agentTerminalPreview(result);
     if (domain === "pty" && (action === "resumeSession" || action === "sendToSession") && isRecord(result) && result.resumed === true) {
       const sessionId = typeof result.sessionId === "string"
@@ -9897,6 +9972,7 @@ async function runTool(args: {
     const rows = clampInteger(toolArgs.rows, DEFAULT_PTY_ROWS, 4, 200);
     const initialInput = asOptionalTrimmedString(toolArgs.initialInput)?.slice(0, 20_000) ?? null;
     const model = asOptionalTrimmedString(toolArgs.model) ?? asOptionalTrimmedString(toolArgs.modelId);
+    assertCliModelAllowed(model, asOptionalTrimmedString(toolArgs.modelId));
     if (!mayUseUserOnlyActions(session)) {
       assertCliLaunchModelNamed(model, provider);
       assertFullModelName(model, provider);
@@ -9944,6 +10020,7 @@ async function runTool(args: {
         : null;
       await prepareHarnessLaunch({ provider, presetId, credentialId });
       const trackedPreset = resolveTrackedCliPreset(provider, { presetId, credentialId });
+      assertCliModelAllowed(trackedPreset?.model);
       const launchPreset = trackedPreset?.preset;
       if (trackedPreset?.gateReason) {
         runtime.logger?.info?.("start_cli_session.preset_gated", {
@@ -9970,6 +10047,7 @@ async function runTool(args: {
       const userMcp = await resolveTrackedCliUserMcp({
         provider,
         cwd: laneWorktreePath,
+        projectRoot: runtime.projectRoot,
         instance: launchInstance,
         presetEnv: trackedPreset?.preset?.env ?? null,
       });
@@ -10019,6 +10097,7 @@ async function runTool(args: {
             }
             : {}),
           machineGuidance: cloudMacCliGuidance(),
+          codeHostKind: resolveCodeHostKindForCwd(laneWorktreePath),
         });
       })();
       const toolType = LAUNCH_PROFILE_TOOL_TYPE[provider];
@@ -10041,6 +10120,10 @@ async function runTool(args: {
             ...(spawnKind ? { spawnKind } : {}),
           }
         : null;
+      const groupParent = orchestrationParentSessionId || launchedBySessionId;
+      const plan = groupParent && isCliProvider(provider) && toolArgs.tracked !== false
+        ? runtime.agentChatService?.planAutoWorkGroupForParent?.(groupParent, { allowCreateForCrossLane: true, childLaneId: laneId })
+        : null;
       created = await ptyService.create({
         ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
         ...(preassignedSessionId ? { allowNewSessionId: true } : {}),
@@ -10055,11 +10138,17 @@ async function runTool(args: {
         ...(asOptionalTrimmedString(toolArgs.cwd) ? { cwd: asOptionalTrimmedString(toolArgs.cwd)! } : {}),
         ...(requestedChatSessionId ? { chatSessionId: requestedChatSessionId } : {}),
         ...launchFields,
+        ...(plan ? { env: { ...launchFields.env, ADE_WORK_GROUP_ID: plan.group.id, ADE_WORK_GROUP_NAME: plan.group.name } } : {}),
         // Names the session from the person's prompt, wherever the launch put it.
         ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
       });
       accountCommitted = true;
       cliSpawnReservation?.commit();
+      if (plan && groupParent) {
+        const group = runtime.sessionService.get(groupParent)?.workGroup ?? plan.group;
+        if (plan.createdForParent && group === plan.group) runtime.sessionService.setWorkGroup(groupParent, group);
+        runtime.sessionService.setWorkGroup(created.sessionId, group);
+      }
     } finally {
       if (!accountCommitted) accountReservation?.release();
       cliSpawnReservation?.release();
@@ -10095,7 +10184,7 @@ async function runTool(args: {
 
     // A parented agent CLI is a PTY session, not a chat, so the chat create
     // path never tells the parent. Land the same spawn chip + subagent card a
-    // chat child gets; the child's PTY exit closes that card later. After the
+    // chat child gets; the child's turn or exit closes that card. After the
     // title/goal patch above, so the card is named like the sidebar row.
     if (isCliProvider(provider) && orchestrationParentSessionId) {
       try {
@@ -10119,7 +10208,7 @@ async function runTool(args: {
       droidPermissionMode: droidPermissionMode ?? null,
       musePermissionMode: musePermissionMode ?? null,
       ...(provider === "devin" ? { devinPermissionMode: devinPermissionMode ?? null } : {}),
-      model: provider === "claude" ? model ?? null : null,
+      model: enrichedSession?.resumeMetadata?.launch?.model ?? model ?? null,
       ptyId: created.ptyId,
       sessionId: created.sessionId,
       startupCommand: launchFields.startupCommand ?? null,
@@ -10132,6 +10221,7 @@ async function runTool(args: {
   if (name === "send_to_session") {
     const sessionId = assertNonEmptyString(toolArgs.sessionId, "sessionId");
     const text = assertNonEmptyString(toolArgs.text, "text");
+    rejectAuthOnlyTerminal(runtime, session, name, toolArgs);
     const result = await runtime.ptyService.sendToSession({
       sessionId,
       text,
@@ -12491,6 +12581,7 @@ export function createAdeRpcRequestHandler(args: {
       if (isCtoOnlyAdeAction("pty", ptyAction) && !callerHasRoleAtLeast(session.identity.role, "cto")) {
         throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported PTY method: ${method}`);
       }
+      rejectAuthOnlyTerminal(runtime, session, method, ptyArgs);
       if (method === "pty.create") {
         ensurePtyCreateAuthorized(runtime, session, method, ptyArgs);
         const result = await runtime.ptyService.create(ptyArgs as Parameters<typeof runtime.ptyService.create>[0]);

@@ -19,14 +19,15 @@ import { clearDroidCliModelsCache } from "../chat/droidModelsDiscovery";
 import { invalidateCliAuthStatusCache } from "./authDetector";
 import { resetAcpAuthProbeCache } from "./acpAuthProbe";
 import { resetProviderRuntimeHealth, type ProviderRuntimeHealthProvider } from "./providerRuntimeHealth";
-import { invalidateCachedClaudeCredentials } from "./providerCredentialSources";
+import { clearKeptKeychainAnswers } from "./providerCredentialSources";
 import { clearProviderAccountCache } from "../usage/providerAccountIdentity";
 import { restartProviderRuntimesWhenIdle, type ProviderLoginRestartOptions } from "../providerLogins/providerLoginHooks";
 
 let generation = 0;
 /** Moved only by `noteProviderModelsChanged`: the sum of the per-provider generations below. */
 let modelsGeneration = 0;
-const loginChangedListeners = new Set<(provider: string) => void>();
+type LoginChangedListener = (provider: string, instanceIds?: readonly string[]) => void;
+const loginChangedListeners = new Set<LoginChangedListener>();
 const providerGenerations = new Map<string, number>();
 
 const RUNTIME_HEALTH_PROVIDERS: ReadonlySet<string> = new Set<ProviderRuntimeHealthProvider>([
@@ -95,7 +96,7 @@ export function noteProviderLoginChanged(
   const id = provider.trim().toLowerCase();
   invalidateCliAuthStatusCache();
   if (isRuntimeHealthProvider(id)) resetProviderRuntimeHealth(id);
-  if (id === "claude") invalidateCachedClaudeCredentials();
+  if (id === "claude") clearKeptKeychainAnswers();
   if (id === "claude" || id === "codex") clearProviderAccountCache();
   if (isAcpProvider(id)) resetAcpAuthProbeCache(id);
   if (id === "antigravity") {
@@ -110,7 +111,7 @@ export function noteProviderLoginChanged(
   }
   for (const listener of loginChangedListeners) {
     try {
-      listener(id);
+      listener(id, options?.restart ? options.restart.instanceIds : undefined);
     } catch {
       // A listener's failure is its own; the caches above are already reset.
     }
@@ -123,7 +124,7 @@ export function noteProviderLoginChanged(
  * sign-in sync uses it to look at that provider's login file soon, instead of
  * on its next tick. Returns the unsubscribe.
  */
-export function onProviderLoginChanged(listener: (provider: string) => void): () => void {
+export function onProviderLoginChanged(listener: LoginChangedListener): () => void {
   loginChangedListeners.add(listener);
   return () => {
     loginChangedListeners.delete(listener);

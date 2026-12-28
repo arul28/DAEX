@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { CloudMachine } from "../../../shared/adeCloud";
 import type { AdeAccountMachine } from "../../../shared/types/account";
+import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
+import { dashLanes } from "../settings/cloudDashboard/cloudDashboardModel";
 import { isDeletedCloudRow, matchCloudBoxes } from "./cloudMachineModel";
 
 function box(instanceId: string, machineKey: string | null): CloudMachine {
@@ -68,5 +70,46 @@ describe("isDeletedCloudRow", () => {
     expect(isDeletedCloudRow(machine, deleted)).toBe(want);
     // Without a list that was read, nothing is marked.
     expect(isDeletedCloudRow(machine, [])).toBe(false);
+  });
+});
+
+describe("dashLanes", () => {
+  // "Safe to delete" invites a delete nobody can undo, so each missing, older
+  // or incomplete part of the proof must take the advice away.
+  const SAVED_AT = 1_800_000_000_000;
+  const checkedAt = SAVED_AT + 1_000;
+  const proven = (): CloudLaneMachine => ({
+    ...(box("aaaa0000", "key-a") as CloudLaneMachine),
+    status: "sleeping",
+    state: "asleep",
+    lane: { laneId: "lane-1", laneName: "docs", projectOrigin: null },
+    backups: { saved: true, problems: [], restedAt: SAVED_AT + 2_000, savedAt: SAVED_AT },
+    laneWork: { checkedAt, unpushed: false, prState: "merged", prs: [{ laneId: "lane-1", state: "merged", number: 1 }], dockerData: false },
+    ignoredFiles: { checkedAt, paths: [], more: 0, rebuildable: 3 },
+  });
+  const safe = (machine: CloudLaneMachine) => dashLanes({ machines: [machine], account: null, without: [], now: SAVED_AT })[0]!.safe;
+
+  it("says a lane is safe to delete only with a full, fresh check that nothing would be lost", () => {
+    expect(safe(proven())).toBe(true);
+    const work = proven().laneWork!;
+    const ignored = proven().ignoredFiles!;
+    const backups = proven().backups!;
+    const unproven: Record<string, Partial<CloudLaneMachine>> = {
+      awake: { status: "running", state: "running" },
+      "not saved": { backups: { ...backups, saved: false, restedAt: null } },
+      "a server that sends no save time": { backups: { ...backups, savedAt: undefined } },
+      "work checked before this rest": { laneWork: { ...work, checkedAt: SAVED_AT - 60_000 } },
+      "unpushed work": { laneWork: { ...work, unpushed: true } },
+      "Docker data": { laneWork: { ...work, dockerData: true } },
+      "Docker unread": { laneWork: { ...work, dockerData: undefined } },
+      "only another lane's pull request merged": { laneWork: { ...work, prs: [{ laneId: "lane-2", state: "merged", number: 1 }] } },
+      "a computer that names no lane": { laneWork: { ...work, prs: undefined } },
+      "an ignored file": { ignoredFiles: { ...ignored, paths: ["prisma/dev.db"] } },
+      "more ignored files than listed": { ignoredFiles: { ...ignored, more: 1 } },
+      "ignored files read in part": { ignoredFiles: { ...ignored, incomplete: true } },
+      "ignored files read before this rest": { ignoredFiles: { ...ignored, checkedAt: SAVED_AT - 60_000 } },
+      "ignored files never read": { ignoredFiles: null },
+    };
+    expect(Object.entries(unproven).filter(([, change]) => safe({ ...proven(), ...change })).map(([name]) => name)).toEqual([]);
   });
 });

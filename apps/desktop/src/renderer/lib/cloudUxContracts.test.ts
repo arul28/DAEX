@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CloudMachine } from "../../shared/adeCloud";
 import type { RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
 import { describeAppleError, makeAppleWakeRefusalError } from "../components/apple/appleErrors";
+import { retryRoutedNotCloud } from "../components/chat/sponsored/sponsoredTurn";
 import { resolveCloudTurnCutShort } from "../components/chat/chatTurnState";
 import { inlineCodeWorkspacePath, looksLikeWorkspacePath } from "../components/chat/chatWorkspacePaths";
 import { shouldGateCloudTool } from "../components/terminals/cloudToolGate";
@@ -340,4 +341,14 @@ describe("Cloud open UX: cut-short suppression while awaiting live history & 0 m
       (globalThis as { window?: unknown }).window = prevWindow;
     }
   });
+});
+
+it("bounds routed not_cloud retries for a CLI with no chat events", () => {
+  const turn = { turnId: "turn", submittedAt: 1000, active: true, origin: "cloud" as const };
+  expect(retryRoutedNotCloud(3, [], null, 2000)).toBe(true);
+  expect(retryRoutedNotCloud(4, [], null, 2000)).toBe(false);
+  expect(retryRoutedNotCloud(4, [], turn, 2000)).toBe(true);
+  expect(retryRoutedNotCloud(4, [], { ...turn, endedAt: 1500 }, 2000)).toBe(false);
+  expect(retryRoutedNotCloud(4, [], turn, 1000 + 15 * 60_000)).toBe(false);
+  expect(retryRoutedNotCloud(4, [], undefined, 2000)).toBe(true);
 });

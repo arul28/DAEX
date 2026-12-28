@@ -37,11 +37,13 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
  */
 export function McpRefreshChip({
   sessionId,
+  cli = false,
   runtimePin = null,
   turnActive,
   pendingInputItemId,
 }: {
   sessionId: string;
+  cli?: boolean;
   /** The chat's machine; null for the tab's own. */
   runtimePin?: OpenProjectBinding | null;
   turnActive: boolean;
@@ -52,7 +54,7 @@ export function McpRefreshChip({
   const status = answer?.sessionId === sessionId ? answer : null;
   const hidden = useBannerDismissals();
   const { signingIn, signIn } = useMcpSignIn({
-    signedIn: "This chat picks it up with your next message. New chats get it too, with every provider.",
+    signedIn: cli ? "Signed in. Relaunch the CLI to load this connection." : "Sign-in saved for this connection. Check whether the chat needs a refresh.",
   });
   const [settingsTick, setSettingsTick] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
@@ -122,6 +124,14 @@ export function McpRefreshChip({
     />
   ) : null;
   if (!added.length && !changed.length && !removed.length) return signInChip;
+  if (cli) return <>{signInChip}<StatusChip
+    tone="accent"
+    icon={<Plugs size={10} weight="bold" />}
+    label={`MCP unavailable · ${added.length}`}
+    help={`This CLI could not load ${added.join(", ")}. Check MCP servers in Settings and relaunch the CLI.`}
+    actions={[]}
+    hide={{ id: "mcp-refresh", content: JSON.stringify(added) }}
+  /></>;
   const help = [
     added.length ? `New: ${nameList(added)}.` : "",
     changed.length ? `Changed: ${nameList(changed)}.` : "",
@@ -179,13 +189,16 @@ function McpSignInChip({ names, signingIn, onSignIn, onHide }: {
         </>
       )}
       actions={canSignIn ? [{
-        label: signingIn === name ? "Waiting for browser…" : "Sign in",
-        disabled: signingIn != null,
+        label: signingIn === name ? "Cancel sign-in" : "Sign in",
+        disabled: signingIn != null && signingIn !== name,
         testId: "chat-mcp-sign-in",
-        onClick: () => onSignIn(name),
+        onClick: () => {
+          if (signingIn === name) void window.ade?.mcpRegistry?.cancelSignIn({ server: name });
+          else onSignIn(name);
+        },
       }] : []}
       help={canSignIn
-        ? "Signs in once in your browser, for every agent on every computer. This chat picks it up with your next message."
+        ? "Opens your browser to sign in to this connection. Project and computer access still apply."
         : "Sign in to it from Settings › Integrations in the desktop app."}
       onDismiss={() => onHide(name)}
       hideTooltip="Hide. Sign in later in Settings"

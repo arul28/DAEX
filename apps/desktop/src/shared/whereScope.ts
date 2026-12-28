@@ -1,5 +1,7 @@
 export {
   DAEX_CLOUD_WHERE_KEY,
+  MAX_MACHINES_IN_LIST,
+  MAX_PROJECTS_IN_LIST,
   DEFAULT_PROJECTS_SCOPE,
   DEFAULT_WHERE_SCOPE,
   WHERE_AS_BEFORE_KEY,
@@ -10,6 +12,7 @@ export {
   isScopeRestricted,
   normalizeLocalProjectKey,
   normalizeProjectsScope,
+  normalizeProjectScopeKey,
   normalizeWhereScope,
   projectsAllowsProject,
   projectsScopeAllowsPersonalChats,

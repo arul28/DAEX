@@ -23,14 +23,14 @@
  *      per launch). The last one is retried with a backoff, and a later boot
  *      sends it when it still couldn't land.
  *
- * A chat whose provider isn't signed in here pauses before its start
+ * A chat or CLI whose provider isn't signed in here pauses before its start
  * (`waiting_for_sign_in`): this brain starts the provider's own sign-in for
  * a person on another screen (or names the key or ADE desktop step), reports
  * it, and goes on by itself once the provider can run. Messages the person
  * sent while the chat didn't exist are kept by the server; once the chat
  * started with the first one, each is claimed, sent once, and reported.
  *
- * Never a password and never a provider sign-in: the person's own account
+ * No credentials in the request: the person's own account
  * approves the computer, and their providers come from the account vault.
  * The join code leaves this process's env as soon as it is read, so nothing
  * this brain starts inherits it. A server copy's fork, which can't be given
@@ -54,6 +54,7 @@ import {
   CLOUD_AUTOMATION_RUN_STAGE,
   CLOUD_LAUNCH_ENV,
   CLOUD_LAUNCH_JOIN_FILE,
+  CLOUD_LAUNCH_MAX_PROMPT_CHARS,
   CLOUD_LAUNCH_MAX_STAGES,
   SNAPSHOT_REFRESH_COMMIT_DRIFT,
 } from "../../../../account-directory/src/cloud/contract";
@@ -61,9 +62,10 @@ import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../
 import { joinCloudBootLaunch } from "./cloudBootJoin";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { cloudGrantReportMode, readCloudParentGrant } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
-import { withoutLeadConfig } from "../../../../desktop/src/shared/lead";
+import { withAgentMadeLead, withoutLeadConfig } from "../../../../desktop/src/shared/lead";
 import { rememberChildWakeToken, rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
+import { isProviderSlashCommandInput } from "../../../../desktop/src/shared/chatSlashCommands";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "../cloudChats/cloudAttachmentFiles";
 import {
@@ -144,7 +146,7 @@ export type CloudBootLaunchDeps = {
   fillCloneHistory?: (rootPath: string) => void;
   /** This brain's own launch pipeline in that project. */
   launches: (projectId: string) => Promise<{
-    start: (args: ChatLaunchArgs) => Promise<ChatLaunchSnapshot>;
+    start: ChatLaunchService["start"];
     get: (launchId: string) => Promise<ChatLaunchSnapshot | null>;
     /** Stops a launch the person cancelled on the server; its finished lane and its chat stay. */
     cancelKeepingLane?: (launchId: string) => Promise<unknown>;
@@ -180,10 +182,10 @@ export type CloudBootLaunchDeps = {
     /** Stops a sign-in the wait started, once the wait ends. Left out: it runs to its own timeout. */
     cancel?: (jobId: string) => Promise<void>;
   };
-  /** Pulls the account vault now, so a key or a pass saved on another screen is read. */
+  /** Pulls the account vault now, so a key saved on another screen is read. */
   refreshVault?: () => Promise<void>;
   /**
-   * Waits (bounded by the caller) for the account's first provider-login / Claude-pass
+   * Waits (bounded by the caller) for the account's first provider-login
    * sync to apply on this cloud computer before deciding a sign-in card is needed.
    */
   waitForProviderLoginSync?: (provider: string) => Promise<void>;
@@ -197,7 +199,7 @@ export type CloudBootLaunchDeps = {
    * Types a queued message at a restored CLI's prompt (`typeIntoAgentCliWhenFree`
    * with `holdUntilFree`): a CLI row takes no chat send.
    */
-  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string }) => Promise<"delivered" | "held" | "deferred" | "ended">;
+  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string; onSignInSettled?: (submitted: boolean) => void }) => Promise<import("../../../../desktop/src/shared/types/sessions").AgentCliTypeOutcome>;
   /** Fork-continue: the person's picked settings, applied to the restored chat before its message (the queue's own apply). */
   applyChatSettings?: ApplyChatSettings;
   /**
@@ -249,6 +251,7 @@ export type LaunchAgent = { kind: "chat" | "cli"; provider: string };
  * cloud`) and a shell.
  */
 export function launchAgentOf(request: CloudServerLaunchRequest): LaunchAgent | null {
+  if (request.cli?.provider && request.cli.provider !== "shell") return { kind: "cli", provider: request.cli.provider };
   const provider = request.chat?.provider?.trim();
   if (provider) return { kind: request.continueChat?.kind === "cli" ? "cli" : "chat", provider };
   const base = request.launch && typeof request.launch === "object" ? request.launch : null;
@@ -455,7 +458,8 @@ function takenFileLaunch(adeDir: string, env: NodeJS.ProcessEnv, logger: Logger)
   const launchId = typeof parsed.launchId === "string" && isUuid(parsed.launchId) ? parsed.launchId : null;
   const host = env[HOST_INSTANCE_ENV]?.trim();
   const boot = launchId ? readState(path.join(adeDir, BOOT_STATE_FILE), logger) : null;
-  const ended = boot?.launchId === launchId && boot?.phase === "ended";
+  // A finished launch can still owe a CLI prompt after a restart during sign-in.
+  const ended = boot?.launchId === launchId && boot?.phase === "ended" && !boot.messagesOwed;
   if (!launchId || !host || parsed.host !== host || ended) {
     fs.rmSync(noted, { force: true });
     return null;
@@ -597,7 +601,7 @@ function laneConfigOf(request: CloudServerLaunchRequest): ChatLaunchLaneConfig {
  */
 function underGrantedParent(args: ChatLaunchArgs, appArgs: unknown): ChatLaunchArgs {
   const grant = readCloudParentGrant(appArgs);
-  if (!grant || !args.chat) return args;
+  if (!grant || !(args.kind === "cli" ? args.cli : args.chat)) return args;
   rememberExternalChat(grant.parentSessionId, {
     scope: null,
     machineKey: grant.machineKey,
@@ -605,17 +609,22 @@ function underGrantedParent(args: ChatLaunchArgs, appArgs: unknown): ChatLaunchA
     permissionLevel: grant.permissionLevel,
     ...cloudGrantReportMode(grant),
   });
-  // The chat's id is the launch's.
+  // Both chat and CLI sessions reserve the launch id.
   rememberChildWakeToken(args.launchId, grant.wakeToken);
+  const lineage = {
+    orchestrationParentSessionId: grant.parentSessionId,
+    spawnKind: grant.spawnKind,
+    ...cloudGrantReportMode(grant),
+  };
+  if (args.kind === "cli" && args.cli) return { ...args, cli: { ...args.cli, ...lineage } };
+  if (!args.chat) return args;
   return {
     ...args,
     chat: {
       ...args.chat,
       create: {
-        ...withoutLeadConfig(args.chat.create),
-        orchestrationParentSessionId: grant.parentSessionId,
-        spawnKind: grant.spawnKind,
-        ...cloudGrantReportMode(grant),
+        ...withAgentMadeLead(args.chat.create),
+        ...lineage,
       },
     },
   };
@@ -673,17 +682,22 @@ function launchPayloadOf(
     ),
   );
   // Defense-in-depth alongside `cloudAgentActions.ts` and `withCloudParentGrant`:
-  // only a person-made launch (without a non-person `createdBy` stamp; iOS and
-  // web omit `createdBy`) may carry `lead` onto the cloud computer.
+  // a person-made launch (without a non-person `createdBy` stamp; iOS and web
+  // omit `createdBy`) carries `lead` onto the cloud computer as it is, an
+  // agent's only the plain one, an automation's or an unnamed maker's none.
   const rawCreatedBy = base?.createdBy;
   const createdByAllowed = rawCreatedBy == null
     || (typeof rawCreatedBy === "object"
       && !Array.isArray(rawCreatedBy)
       && (rawCreatedBy as { kind?: unknown }).kind === "person");
   const allowLead = request.madeBy?.kind === "person" && createdByAllowed;
-  const baseCreateForKeep = baseCreate
-    ? (allowLead ? baseCreate : withoutLeadConfig(baseCreate as Record<string, unknown> & { lead?: unknown }))
-    : null;
+  const createdByKind = createdByAllowed ? null : (rawCreatedBy as { kind?: unknown }).kind;
+  const agentLead = !allowLead
+    && ((request.madeBy?.kind === "agent" && request.madeBy.agent !== "automation") || request.madeBy?.kind === "person")
+    && (createdByAllowed || createdByKind === "agent" || createdByKind === "cli");
+  const heldLead = (create: Record<string, unknown> & { lead?: unknown }): Record<string, unknown> =>
+    allowLead ? create : agentLead ? withAgentMadeLead(create) : withoutLeadConfig(create);
+  const baseCreateForKeep = baseCreate ? heldLead(baseCreate) : null;
   // When the user switched models or providers during sign-in, drop the old
   // model's effort/fast options so the replacement model starts cleanly.
   const keptBaseCreate = baseCreateForKeep
@@ -701,7 +715,7 @@ function launchPayloadOf(
         ...topClean,
         chat: {
           ...baseChat,
-          create: withoutLeadConfig(baseCreate as Record<string, unknown> & { lead?: unknown }),
+          create: heldLead(baseCreate),
         },
       };
     }
@@ -739,14 +753,24 @@ function launchPayloadOf(
   return {
     ...(baseWithoutLead ?? {}),
     // A CLI launch reaches the server as the lane, with `cli` kept in the app's own args.
-    kind: request.kind === "lane" && base?.kind === "cli" ? "cli" : request.kind,
+    kind: request.cli || (request.kind === "lane" && base?.kind === "cli") ? "cli" : request.kind,
+    ...(request.cli ? {
+      provider: request.cli.provider,
+      modelId: request.cli.modelId,
+      // A provider switch keeps the permission ceiling, never a preset,
+      // credential, or native flags from the previous provider.
+      ...(request.cli.switchedFrom ? { cli: {
+        permissionMode: (base?.cli as ChatLaunchArgs["cli"])?.permissionMode,
+        workGroup: (base?.cli as ChatLaunchArgs["cli"])?.workGroup,
+      } } : {}),
+    } : {}),
     mode: "background",
     launchId,
     // The server's launch start: the card's total counts making the computer, the join and the clone too.
     ...(Number.isFinite(record.createdAt) ? { setupStartedAt: new Date(record.createdAt).toISOString() } : {}),
     laneId: request.lane.id,
     laneName: request.lane.name,
-    prompt: chat?.prompt ?? (typeof base?.prompt === "string" ? base.prompt : ""),
+    prompt: request.cli?.prompt ?? chat?.prompt ?? (typeof base?.prompt === "string" ? base.prompt : ""),
     attachments: [...attachments, ...links(base?.attachments)],
     laneConfig,
     ...(chat ? { provider: chat.provider, modelId: chat.modelId } : {}),
@@ -757,6 +781,109 @@ function launchPayloadOf(
     // The clone just fetched the default branch a new lane starts from: no second fetch. Always
     // written, so an app's own args never carry one in.
     startFetched: options.startFetched === true && facts.mode === "new" && facts.start?.from === "default" ? true : undefined,
+  };
+}
+
+/** The account has one launch record. Serialize writes and merge the latest
+ * setup rows with any active sign-in so neither can hide the other. */
+function beginLaunchSignIn(
+  deps: CloudBootLaunchDeps,
+  request: CloudServerLaunchRequest,
+  startStages: CloudLaunchStage[],
+  report: ReportStages,
+  sleep: (ms: number) => Promise<void>,
+) {
+  // Claude SDK routes use the host's key checks. Only a CLI can prompt for a subscription.
+  const target = request.chat?.provider === "claude" && request.continueChat?.kind !== "cli"
+    ? null : request.chat ?? request.cli;
+  const controller = new AbortController();
+  let progress = startStages;
+  let waiting: CloudLaunchStagesUpdate | null = null;
+  let reports = Promise.resolve(true);
+  let attempt = new AbortController();
+  let checking = Boolean(target && deps.providerReady);
+  const send = (update: CloudLaunchStagesUpdate, reporter = report) => {
+    reports = reports.then(() => reporter(update));
+    return reports;
+  };
+  const setupReport = (update: CloudLaunchStagesUpdate, reporter = report) => {
+    progress = update.stages ?? progress;
+    if (update.state === "failed" || update.state === "done") {
+      attempt.abort();
+      waiting = null;
+    } else if (waiting) {
+      const row = waiting.stages?.find((stage) => stage.id === SIGN_IN_STAGE);
+      return send({ ...update, state: "waiting_for_sign_in", signIn: waiting.signIn,
+        stages: row ? [...progress, row] : progress }, reporter);
+    } else if (checking) {
+      // A fast clone can finish before the initial login sync. The account
+      // still owns the card until it knows whether to show sign-in.
+      return send({ ...update, stages: [...progress, { id: SIGN_IN_STAGE, status: "pending" }] }, reporter);
+    }
+    return send(update, reporter);
+  };
+  const check = async (current: AbortController): Promise<void> => {
+    const signal = AbortSignal.any([controller.signal, current.signal]);
+    if (!target || !deps.providerReady) return;
+    const signInReport: ReportStages = (update) => {
+      if (signal.aborted) return Promise.resolve(false);
+      waiting = update.state === "waiting_for_sign_in" ? update : null;
+      const row = update.stages?.find((stage) => stage.id === SIGN_IN_STAGE);
+      return send({ ...update, stages: row ? [...progress, row] : progress });
+    };
+    const waitMs = cloudSignInWaitMsFor(request);
+    const deadline = Date.now() + waitMs;
+    const run = async () => {
+      // Every provider choice shares the original wait deadline.
+      for (let switches = 0; switches <= 6; switches++) {
+        const outcome: SignInWait = await waitForProviderSignIn(deps, target.provider, signInReport,
+          startStages, sleep, target.modelId, Math.max(0, deadline - Date.now()), signal);
+        if (signal.aborted || outcome.kind === "cancelled") throw new Error(STOPPED_ON_COMPUTER);
+        if (outcome.kind === "failed") throw new Error(outcome.error);
+        if (outcome.kind === "ready") {
+          if (switches && !outcome.waited) {
+            await signInReport({ state: "joined", stages: [doneStage(SIGN_IN_STAGE, target.provider)] });
+          }
+          return;
+        }
+        target.switchedFrom ??= { provider: target.provider, modelId: target.modelId };
+        target.provider = outcome.provider;
+        target.modelId = outcome.model;
+        if (request.chat) {
+          request.chat.effort = null;
+          request.chat.fast = false;
+        }
+      }
+      throw new Error("Too many model switches during sign-in. Start again with the model you want.");
+    };
+    deps.onSignInWait?.(true);
+    try {
+      await (deps.holdFor?.("provider_sign_in", waitMs + 10 * 60_000, run) ?? run());
+    } finally {
+      if (attempt === current) {
+        checking = false;
+        deps.onSignInWait?.(false);
+      }
+    }
+  };
+  // Capture a rejection even if the clone is still running. A retry after a
+  // setup failure starts a fresh check instead of using an aborted one.
+  const start = () => check(attempt)
+    .then(() => null, (error: unknown) => new Error(errorText(error)));
+  let signIn = start();
+  return {
+    controller, setupReport, settled: () => reports,
+    ready: async (signal: AbortSignal) => {
+      if (signal.aborted || controller.signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
+      if (attempt.signal.aborted) {
+        attempt = new AbortController();
+        checking = true;
+        signIn = start();
+      }
+      signal.addEventListener("abort", () => controller.abort(), { once: true });
+      const error = await signIn;
+      if (error) throw error;
+    },
   };
 }
 
@@ -876,6 +1003,14 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       return;
     }
     const request = record.request;
+    const legacy = request.launch;
+    if (!request.cli && request.kind === "lane" && legacy?.kind === "cli" && typeof legacy.provider === "string") {
+      request.cli = {
+        provider: legacy.provider,
+        modelId: typeof legacy.modelId === "string" ? legacy.modelId : "",
+        prompt: typeof legacy.prompt === "string" ? legacy.prompt : "",
+      };
+    }
     // A new computer has no agent tools yet: the launch's own downloads now,
     // beside the clone and the setup, not inside the first turn.
     const agent = launchAgentOf(request);
@@ -890,7 +1025,10 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     const joinStage = doneStage("join");
     const github = request.project.origin.startsWith("github.com/");
     const repository = repositoryLabel(request.project.origin);
-    await report({ state: "joined", stages: [computerStage, joinStage, { id: "clone", status: "running", detail: repository }] });
+    const startStages: CloudLaunchStage[] = [computerStage, joinStage, { id: "clone", status: "running", detail: repository }];
+    await report({ state: "joined", stages: startStages });
+    const providerGate = beginLaunchSignIn(deps, request, startStages, report, sleep);
+    const { controller, setupReport } = providerGate;
 
     let project: { projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null };
     const primary = cloudCheckoutModeOf(request) === "primary";
@@ -898,6 +1036,8 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     try {
       project = await setUpProject(`https://${request.project.origin}.git`, { partialClone: !primary });
     } catch (error) {
+      controller.abort();
+      await providerGate.settled();
       const raw = errorText(error);
       const kind = expectedErrorKind(error);
       const sentence = github && /repository not found|authentication failed|could not read username|permission denied|access denied|returned error: 40[34]/i.test(raw)
@@ -942,6 +1082,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     // branch that a saved copy brought have no such step.
     const cloneStage = clonedStage(repository, snapshotDelta !== null
       && (primary ? !snapshotDelta.ok : branchFetch === "failed"));
+    startStages[2] = cloneStage;
     // Past the clone, anything that stops the hand-off is the launch's failure, reported as one.
     let pendingContinue: PendingContinue | null = null;
     // A lane that comes back (its branch is kept, or a chat of it continues) brings its other chats.
@@ -957,99 +1098,52 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         });
       }
       const fallbackIntents = readCloudLaunchFileIntents(request.launch);
-      const rawLaunchFiles = request.chat?.attachments?.length
-        ? request.chat.attachments
+      const uploaded = request.chat?.attachments ?? request.cli?.attachments;
+      const rawLaunchFiles = uploaded?.length
+        ? uploaded
         : readCloudLaunchUploadedFiles(request.launch);
       const launchFiles = rawLaunchFiles.map((file, index) => (
         file.intent === "user_prompt" || fallbackIntents[index] !== "user_prompt"
           ? file
           : { ...file, intent: "user_prompt" as const }
       ));
+      // Chat expands folded pastes on send. A CLI goes straight to the PTY,
+      // so expand from the uploaded bytes here, never a client-supplied path.
+      // Leave oversized pastes as files for CLIs that launch via argv.
+      const filesToStage: typeof launchFiles = [];
+      const pastes: string[] = [];
+      const pasteLabel = "Pasted text:\n";
+      let remaining = CLOUD_LAUNCH_MAX_PROMPT_CHARS - Buffer.byteLength(request.cli?.prompt ?? "");
+      for (const file of launchFiles) {
+        const size = file.sizeBytes + pasteLabel.length + 2;
+        if (request.cli && file.intent === "user_prompt" && !file.contentType.startsWith("image/") && size <= remaining) {
+          const bytes = Buffer.from(await api.readLaunchFile(launchId, file.fileId));
+          if (bytes.includes(0)) throw new Error("The pasted prompt is not plain text. Paste it again and retry.");
+          pastes.push(pasteLabel + bytes.toString("utf8"));
+          remaining -= size;
+        } else {
+          filesToStage.push(file);
+        }
+      }
+      if (request.cli && pastes.length) {
+        const text = request.cli.prompt;
+        request.cli.prompt = (isProviderSlashCommandInput(text) ? [text, ...pastes] : [...pastes, text]).filter(Boolean).join("\n\n");
+      }
       const attachments = await saveCloudFiles(
         path.join(resolveProjectAdeDir(project.rootPath), "attachments", `launch-${launchId}`),
-        launchFiles,
+        filesToStage,
         (file) => api.readLaunchFile(launchId, file.fileId),
         "launch",
       );
-      // A chat whose provider isn't signed in here waits for the person's sign-in first.
-      const startStages = [computerStage, joinStage, cloneStage];
-      if (request.chat && deps.providerReady) {
-        // The wait can outlast `hold`'s limit: one shared hold and one shared
-        // deadline cover any mid-wait switches so switching providers cannot
-        // stretch the VM keep-alive past the launch's wait window.
-        const waitMs = cloudSignInWaitMsFor(request);
-        const deadlineMs = Date.now() + waitMs;
-        const MAX_SIGN_IN_MODEL_SWITCHES = 6;
-        const runSignInLoop = async (): Promise<
-          | { kind: "ready"; completed: boolean }
-          | { kind: "cancelled" }
-          | { kind: "failed"; error: string }
-        > => {
-          deps.onSignInWait?.(true);
-          let switchedAny = false;
-          let waitedAny = false;
-          try {
-            for (let attempt = 0; attempt <= MAX_SIGN_IN_MODEL_SWITCHES; attempt += 1) {
-              const remainingWaitMs = Math.max(0, deadlineMs - Date.now());
-              const provider: string = request.chat!.provider;
-              const modelId: string | null = request.chat!.modelId ?? null;
-              const waited: SignInWait = await waitForProviderSignIn(
-                deps,
-                provider,
-                report,
-                startStages,
-                sleep,
-                modelId,
-                remainingWaitMs,
-              );
-              if (waited.kind === "cancelled") return { kind: "cancelled" };
-              if (waited.kind === "failed") return { kind: "failed", error: waited.error };
-              if (waited.kind === "switched") {
-                switchedAny = true;
-                request.chat = { ...request.chat!, provider: waited.provider, modelId: waited.model, effort: null, fast: false };
-                if (attempt < MAX_SIGN_IN_MODEL_SWITCHES) continue;
-                return { kind: "failed", error: "Too many model switches during sign-in. Start a new chat with the model you want." };
-              }
-              if (waited.waited) waitedAny = true;
-              // If the launch switched to a free or already-signed-in provider,
-              // report `joined` now that readiness is verified.
-              if (switchedAny && !waited.waited) {
-                await report({ state: "joined", stages: [...startStages, doneStage(SIGN_IN_STAGE, request.chat!.provider)] });
-              }
-              return { kind: "ready", completed: switchedAny || waitedAny };
-            }
-            return { kind: "failed", error: "Too many model switches during sign-in. Start a new chat with the model you want." };
-          } finally {
-            deps.onSignInWait?.(false);
-          }
-        };
-        const outcome = await (deps.holdFor?.("provider_sign_in", waitMs + 10 * 60_000, runSignInLoop) ?? runSignInLoop());
-        if (outcome.kind === "cancelled") {
-          writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId });
-          return;
-        }
-        if (outcome.kind === "failed") {
-          // No `agent` row: nothing of the agent ran, so a cancel still deletes the computer.
-          const update: CloudLaunchStagesUpdate = {
-            state: "failed",
-            stages: [...startStages, { id: SIGN_IN_STAGE, status: "failed", error: outcome.error }],
-            error: outcome.error,
-          };
-          const landed = await reportFinal(report, update, sleep);
-          if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: "sign_in_failed" });
-          writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId, ...(landed ? {} : { unsent: update }) });
-          return;
-        }
-        if (outcome.completed) startStages.push(doneStage(SIGN_IN_STAGE, request.chat.provider));
-      }
       // Fork-continue: the launch makes the lane only; the chat is the restored one, not a new one.
       // `follow` restores it once the lane is ready, so the setup's stages are reported meanwhile.
       const continuing = request.continueChat && request.chat && deps.continueChat ? request.continueChat : null;
       const payloadRequest: CloudServerLaunchRequest = continuing ? { ...request, kind: "lane", chat: undefined } : request;
-      const args = parseChatLaunchArgs(launchPayloadOf(launchId, record, payloadRequest, attachments, startStages, {
+      const buildArgs = () => parseChatLaunchArgs(launchPayloadOf(launchId, record, payloadRequest, attachments, startStages, {
         // Not after a long wait for the person's sign-in: the origin can have new commits by then.
         startFetched: (project.freshClone === true || project.snapshotSync?.ok === true) && Date.now() - fetchedAt < START_FETCH_STANDS_MS,
       }));
+      const args = buildArgs();
       const launches = await deps.launches(project.projectId);
       // The clone, the files and a sign-in take minutes. A launch cancelled meanwhile starts nothing on a computer the
       // person keeps. A read that fails stops nothing.
@@ -1058,10 +1152,18 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         return null;
       });
       if (latest?.state === "cancelled") {
+        controller.abort();
         writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId });
         return;
       }
-      await launches.start(continuing ? args : underGrantedParent(args, request.launch));
+      const beforeAgent = async (signal: AbortSignal) => {
+        await providerGate.ready(signal);
+        return underGrantedParent(buildArgs(), request.launch);
+      };
+      await launches.start(continuing ? args : underGrantedParent(args, request.launch),
+        agent && deps.providerReady ? beforeAgent : undefined,
+        request.cli && (!request.madeBy || request.madeBy.kind === "person")
+          ? { origin: "cloud", messageId: request.cli.messageId ?? launchId } : undefined);
       if (continuing && request.chat) {
         pendingContinue = {
           fromMachineKey: continuing.machineKey,
@@ -1077,6 +1179,8 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       }
     } catch (error) {
       const raw = errorText(error);
+      controller.abort();
+      await providerGate.settled();
       logger.warn("cloud_boot_launch.start_failed", { launchId, error: raw });
       // No `agent` row: nothing of the agent ran, so a cancel still deletes the computer.
       const sentence = `${BRAND.NAME} couldn't start the lane on the new computer: ${raw}`.slice(0, 400);
@@ -1095,7 +1199,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     });
     logger.info("cloud_boot_launch.handed_off", { launchId, projectId: project.projectId, msSinceClone: Date.now() - setupStartedAt });
     // Followed at once: the machine key can take a minute, and a cancel during it must reach the start.
-    handedOff = { projectId: project.projectId, followed: follow(deps, project.projectId, report, "", afterJoinDone) };
+    handedOff = { projectId: project.projectId, followed: follow(deps, project.projectId, setupReport, "", afterJoinDone, setupReport).finally(() => controller.abort()) };
     handedOff.followed.catch(() => {}); // Thrown where it is awaited, below.
     await afterJoinDone;
   });
@@ -1205,22 +1309,45 @@ async function reportFinal(report: ReportStages, update: CloudLaunchStagesUpdate
   return false;
 }
 
+// Boot recovery, the launch follower and a late sign-in share one journal.
+const messageDrains = new Map<string, Promise<boolean>>();
+
 /**
  * Sends a chat's queued messages, tried again with a backoff; once all are
  * sent, the state file stops naming them. True when nothing is left.
  */
 async function deliverOwedMessages(deps: CloudBootLaunchDeps, projectId: string, owed: { sessionId: string; kind?: "cli" }, sleep: (ms: number) => Promise<void>): Promise<boolean> {
-  const done = await deliverQueuedMessagesWithRetry(deps, projectId, owed, sleep).catch((error: unknown) => {
+  const active = messageDrains.get(deps.stateFile);
+  if (active) return active;
+  const onSignInSettled = () => {
+    // A sign-in can outlast every scheduled retry. Let the current round
+    // finish writing its journal before checking whether we still owe it.
+    return drain.then(async (done) => {
+      if (done) return;
+      const state = readState(deps.stateFile, deps.logger);
+      if (state?.launchId === deps.launchId && state.messagesOwed?.sessionId === owed.sessionId) {
+        await deliverOwedMessages(deps, projectId, owed, sleep);
+      }
+    }).catch((error: unknown) => { reportFailure(error); });
+  };
+  const reportFailure = (error: unknown) => {
     deps.logger.warn("cloud_boot_launch.messages_failed", { launchId: deps.launchId, error: errorText(error) });
     return false;
-  });
-  if (!done) return false;
-  const current = readState(deps.stateFile, deps.logger);
-  if (current?.launchId === deps.launchId && current.messagesOwed) {
-    const { messagesOwed: _sent, ...rest } = current;
-    writeState(deps.stateFile, rest);
-  }
-  return true;
+  };
+  const drain: Promise<boolean> = deliverQueuedMessagesWithRetry(deps, projectId, owed, sleep, onSignInSettled)
+    .then((done) => {
+      if (!done) return false;
+      const current = readState(deps.stateFile, deps.logger);
+      if (current?.launchId === deps.launchId && current.messagesOwed?.sessionId === owed.sessionId) {
+        const { messagesOwed: _sent, ...rest } = current;
+        writeState(deps.stateFile, rest);
+      }
+      return true;
+    })
+    .catch(reportFailure)
+    .finally(() => { messageDrains.delete(deps.stateFile); });
+  messageDrains.set(deps.stateFile, drain);
+  return drain;
 }
 
 /** True when the environment stage (if present) finished cleanly so snapshot refresh is safe. */
@@ -1246,6 +1373,7 @@ async function follow(
   reported: string,
   /** Settles once this computer is known to the account: the launch ends (and a saved chat comes back) only then. */
   joined: Promise<void> = Promise.resolve(),
+  mergeProgress?: (update: CloudLaunchStagesUpdate, reporter: ReportStages) => Promise<boolean>,
 ): Promise<FollowOutcome> {
   const { launchId, logger } = deps;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -1347,7 +1475,7 @@ async function follow(
     const sessionId = chatOf(snapshot);
     if (messagesSent || delivery || !sessionId || snapshot.phase !== "completed") return;
     // A restored CLI keeps its kind: its messages are typed, never sent as a chat's.
-    owed = sessionId === continued && continuedKind === "cli" ? { sessionId, kind: "cli" } : { sessionId };
+    owed = snapshot.kind === "cli" || (sessionId === continued && continuedKind === "cli") ? { sessionId, kind: "cli" } : { sessionId };
     const current = readState(deps.stateFile, logger);
     if (current?.launchId === launchId) save(current);
     delivery = deliverOwedMessages(deps, projectId, owed, sleep).then((done) => {
@@ -1417,7 +1545,7 @@ async function follow(
       ...(error ? { error } : {}),
     };
     if (!terminal) {
-      if (await reportRunning(update)) sendQueued(snapshot);
+      if (await (mergeProgress ? mergeProgress(update, reportRunning) : reportRunning(update))) sendQueued(snapshot);
       if (savedFailure) {
         save({ launchId, phase: "handed_off", projectId });
         savedFailure = false;
@@ -1529,7 +1657,7 @@ export type CloudBootLaunchHost = {
   onMachineKeyRecorded?: () => void;
   /** An automation's run (C9): resolves when the run's chat ends (`CloudBootLaunchDeps.waitForChatEnd`). */
   waitForChatEnd?: CloudBootLaunchDeps["waitForChatEnd"];
-  /** A chat whose provider isn't signed in waits for the person's sign-in (`CloudBootLaunchDeps`). */
+  /** A chat or CLI whose provider isn't signed in waits for the person's sign-in (`CloudBootLaunchDeps`). */
   providerReady?: CloudBootLaunchDeps["providerReady"];
   remoteSignIn?: CloudBootLaunchDeps["remoteSignIn"];
   refreshVault?: CloudBootLaunchDeps["refreshVault"];
@@ -1716,7 +1844,7 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
         const service = await host.chatLaunchService(projectId);
         if (!service) throw new Error(`This ${BRAND.NAME} runtime can't run a lane launch.`);
         return {
-          start: (args) => service.start(args),
+          start: service.start,
           get: async (launchId) => service.get({ launchId }),
           cancelKeepingLane: (launchId) => service.cancel({ launchId }, { keepLane: true }),
           holdFirstMessage: (launchId, serverAnswered) => service.holdFirstMessage(launchId, serverAnswered),

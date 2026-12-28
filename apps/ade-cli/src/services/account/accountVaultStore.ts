@@ -31,6 +31,7 @@ import {
   ACCOUNT_VAULT_NO_REVISION,
   type AccountVaultWriteOptions,
 } from "../../../../desktop/src/shared/types/accountVault";
+import { isRetiredClaudeSignIn } from "../../../../desktop/src/shared/cloudSignIns";
 import type { WhereScope } from "../../../../desktop/src/shared/whereScope";
 
 /**
@@ -378,7 +379,17 @@ export function createAccountVaultStore(args: {
       itemsParked: "account.vault_items_parked",
       writesSuperseded: "account.vault_writes_superseded",
     },
-    readFile: readCacheFile,
+    readFile: (file) => {
+      const loaded = readCacheFile(file);
+      // Discard offline and hourly parked uploads from older versions before
+      // scheduling sync. Keep the rows visible for cleanup and preserve deletes.
+      if (isRecord(loaded) && Array.isArray(loaded.pending)) {
+        loaded.pending = loaded.pending.filter((entry) => !isRecord(entry) || entry.deleted === true
+          || typeof entry.kind !== "string" || typeof entry.key !== "string"
+          || !isRetiredClaudeSignIn(entry.kind, entry.key));
+      }
+      return loaded;
+    },
     writeFile: writeCacheFile,
     hasRelay: () => args.relay !== null,
     relayId: () => args.relay?.baseUrl ?? null,
@@ -735,6 +746,7 @@ export function createAccountVaultStore(args: {
     value: string | null,
     options: AccountVaultStoreWriteOptions | undefined,
   ): AccountVaultWriteAnswer => {
+    if (value !== null && isRetiredClaudeSignIn(kind, key)) return "refused";
     const expectedRevision = options?.expectedRevision;
     let stale = false;
     const queued = cache.mutate((current, queue) => {
@@ -801,7 +813,7 @@ export function createAccountVaultStore(args: {
 
   /**
    * The cached items' keys, split and sorted by key, for each scope and for
-   * all of them. Every provider login pass, Claude pass check, Jira read and
+   * all of them. Every provider login pass, Jira read and
    * project secret read lists the vault, and each list split every key again.
    * Built once per cache revision (any write, pull, reset or account switch
    * changes it); the items themselves are always read live.

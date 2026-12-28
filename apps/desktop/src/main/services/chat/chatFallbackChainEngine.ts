@@ -81,7 +81,7 @@ export type PendingUsageLimitMove = {
   fallbackTimer: ReturnType<typeof setTimeout> | null;
 } & (
   | { kind: "account"; alternate: AgentChatUsageLimitAlternateAccount }
-  | { kind: "chain"; limitedModelKey: string; failure?: FallbackFailure }
+  | { kind: "chain"; limitedModelKey: string; failure?: FallbackFailure; routineOwnsRetry?: boolean }
 );
 
 /** A trigger other than a usage limit: no reset is published, so it counts for `FALLBACK_CHAIN_RETRY_MS`. */
@@ -352,7 +352,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
    * Queues the move for when the limited turn ends, the way the account move
    * waits: the runtime it stops must not still be writing the thread.
    */
-  const queueMove = (managed: M, turnId: string | null, failure: FallbackFailure | null = null): void => {
+  const queueMove = (
+    managed: M,
+    turnId: string | null,
+    options: { failure?: FallbackFailure; routineOwnsRetry?: boolean },
+  ): void => {
     const turnActive = managed.session.status === "active";
     const fallbackTimer = turnActive
       ? setTimeout(() => deps.runPendingUsageLimitMove(managed), deps.usageLimitMoveWaitMs)
@@ -361,14 +365,14 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // The move sends the queue on the next model (`releaseUsageLimitQueue`).
     managed.usageLimitQueueHold = true;
     const limitedModelKey = sessionModelKey(managed);
-    pendingUsageLimitMoves.set(managed.session.id, {
-      kind: "chain",
+    const move = {
       turnId,
-      fallbackTimer,
       limitedModelKey,
-      ...(failure ? { failure } : {}),
-    });
-    setPendingMove(managed, { turnId, since: nowIso(), limitedModelKey, ...(failure ? { failure } : {}) });
+      ...(options.failure ? { failure: options.failure } : {}),
+      ...(options.routineOwnsRetry ? { routineOwnsRetry: true } : {}),
+    };
+    pendingUsageLimitMoves.set(managed.session.id, { kind: "chain", fallbackTimer, ...move });
+    setPendingMove(managed, { ...move, since: nowIso() });
     if (!turnActive) deps.runPendingUsageLimitMove(managed);
   };
 
@@ -394,11 +398,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     if (deps.hasCrossMachineMoveLock(sessionId)) return false;
     if (turnId && (endAnsweredTurn(turnId) || deps.usageLimitMovedTurnIds.has(turnId))) return false;
     logger.info("agent_chat.fallback_chain_failure", { sessionId, failure });
-    queueMove(managed, turnId, failure);
+    queueMove(managed, turnId, { failure });
     return true;
   };
 
-  /** Lets the held queue go after a failure (not a limit) the chain did not move on. */
+  /** Lets the held queue go when the chain has no chat continuation to arm. */
   const releaseAfterFailure = async (managed: M): Promise<void> => {
     await releaseHoldWithoutContinue(managed).catch((error) => {
       logger.warn("agent_chat.fallback_chain_release_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
@@ -439,8 +443,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       // Nothing continues the failed turn: a report held for the parent goes
       // out before the limit (or a pause) takes over.
       deps.onChainMoveSettled(managed, { continued: false });
-      // A failure that is not a limit leaves nothing to pause at.
-      if (pending.failure) {
+      if (pending.failure || pending.routineOwnsRetry) {
         void releaseAfterFailure(managed);
         return;
       }
@@ -456,6 +459,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       fallbackTimer: null,
       limitedModelKey: pending.limitedModelKey,
       ...(pending.failure ? { failure: pending.failure } : {}),
+      ...(pending.routineOwnsRetry ? { routineOwnsRetry: true } : {}),
     });
     deps.runPendingUsageLimitMove(managed);
   };
@@ -478,7 +482,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // The chat moved away mid-move: it re-queues here, so the move is not
     // settled (a held report waits for the copy that runs it).
     let retrying = false;
-    void moveDown(managed, turnId, pending.limitedModelKey, failure ? { failure } : {}, progress).catch(async (error) => {
+    void moveDown(managed, turnId, pending.limitedModelKey, pending, progress).catch(async (error) => {
       if (isMovedAwayChatError(error)) {
         retrying = true;
         const retry = { ...pending, fallbackTimer: setTimeout(() => deps.runPendingUsageLimitMove(managed), 0) };
@@ -492,7 +496,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       // The chat already runs on the next model: the limit no longer holds
       // it, so the queue is let go rather than armed to resume the old one.
       // A failure that is not a limit has no limit to arm a resume for either.
-      if (progress.switched || failure) {
+      if (progress.switched || failure || pending.routineOwnsRetry) {
         await releaseAfterFailure(managed);
         return;
       }
@@ -724,7 +728,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     managed: M,
     turnId: string | null,
     limitedModelKey: string | null,
-    options: { trigger?: "limit" | "chain_set"; failure?: FallbackFailure | null } = {},
+    options: { trigger?: "limit" | "chain_set"; failure?: FallbackFailure | null; routineOwnsRetry?: boolean } = {},
     progress: { switched: boolean; continued?: boolean } = { switched: false },
   ): Promise<void> => {
     const sessionId = managed.session.id;
@@ -749,7 +753,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // move waited: a limit waits as usual; another failure lets the chat go.
     if (!chain?.steps.length || !applies(managed) || (failure && !fallbackChainTriggers(chain).includes(failure))) {
       settlePending();
-      if (failure) {
+      if (failure || options.routineOwnsRetry) {
         if (!onChainSet) await releaseAfterFailure(managed);
         return;
       }
@@ -938,6 +942,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       lastMove: { at: nowIso(), outcome, from: from.label, toStepIndex: null, to: null, skipped },
     });
     logger.info("agent_chat.fallback_chain_ended", { sessionId, end, skipped: skipped.length, ...(failure ? { failure } : {}) });
+    // Try eligible steps as usual, but leave the next scheduled run to the routine.
+    if (options.routineOwnsRetry) {
+      await releaseAfterFailure(managed);
+      return;
+    }
     if (failure) {
       // No limit to wait at: `stop` lets the chat go as a failed turn does
       // with no chain; `wait` tries this model again once, after

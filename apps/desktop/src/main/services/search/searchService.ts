@@ -13,7 +13,7 @@ import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import type { LaneSummary } from "../../../shared/types/lanes";
 import type { GitBranchSummary, GitCommitSummary } from "../../../shared/types/git";
 import type { PrSummary } from "../../../shared/types/prs";
-import type { TerminalSessionSummary } from "../../../shared/types/sessions";
+import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../../shared/types/sessions";
 import type {
   SearchDocKind,
   SearchIndexStatus,
@@ -24,6 +24,7 @@ import type {
 import type { MaintenanceStepResult } from "../../../shared/types/storage";
 import type { Logger } from "../logging/logger";
 import {
+  SEARCH_INDEX_BUSY_MS,
   SEARCH_INDEX_SCHEMA_VERSION,
   clearSearchIndex,
   compactSearchIndex,
@@ -52,6 +53,7 @@ import {
 import { laneCandidate, resolveSearchLane, searchFileWorkspace } from "./searchLanes";
 import { hydrateFtsSnippets } from "./searchSnippets";
 import { chunkTerminalTranscript, sanitizeIndexedText } from "./terminalChunking";
+import { retrySqliteBusy } from "../state/sqliteErrors";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 
 /**
@@ -105,6 +107,8 @@ export type SearchServiceDeps = {
   cacheDir: string;
   transcriptsDir: string;
   chatTranscriptsDir: string;
+  /** A chat's history generation, which each rewrite of its transcript raises; null when not known. */
+  chatHistoryGeneration?: (sessionId: string) => number | null;
   logger?: Logger | null;
   repoSlug?: () => Promise<{ owner: string; name: string } | null>;
   /** This computer and project, so a result's chat link opens here from any computer. Never throws. */
@@ -163,6 +167,12 @@ function isChatToolType(toolType: string | null | undefined): boolean {
   // Cursor SDK chats are recorded as plain "cursor" (the CLI variant is
   // "cursor-cli"); every other chat provider uses a "-chat" suffix.
   return normalized === "cursor" || normalized.endsWith("-chat");
+}
+
+// A tracked agent CLI is searchable with chats, but retains the raw
+// terminal reader, byte offsets, source cursor and stable document ids.
+function isAgentCli(session: TerminalSessionSummary): boolean {
+  return session.tracked && isTrackedAgentCliToolType(session.toolType);
 }
 
 function clampBody(text: string): string {
@@ -276,7 +286,7 @@ export function createSearchService(deps: SearchServiceDeps) {
    */
   let unavailable: SearchIndexFts5UnavailableError | null = null;
 
-  const ensureDb = (): SearchIndexDb => {
+  const ensureDb = (busyTimeoutMs = SEARCH_INDEX_BUSY_MS): SearchIndexDb => {
     // A source processor resuming from an await after dispose() must not
     // re-open the just-closed database (handle leak + writes after teardown);
     // the throw is caught and logged by the queue drain's per-source catch.
@@ -284,7 +294,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (unavailable) throw unavailable;
     if (!index) {
       try {
-        index = openSearchIndexDb(deps.cacheDir);
+        index = openSearchIndexDb(deps.cacheDir, busyTimeoutMs);
       } catch (error) {
         if (error instanceof SearchIndexFts5UnavailableError) {
           unavailable = error;
@@ -655,6 +665,8 @@ export function createSearchService(deps: SearchServiceDeps) {
     path?: string;
     mtimeMs?: number;
     compressedSize?: number;
+    /** The chat's history generation the cursor is a place in; absent means 1. */
+    history?: number;
     metaHash?: string;
     metaUpdatedAt?: string;
   };
@@ -713,7 +725,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     deepLink: string,
     precomputed?: ReturnType<typeof sessionMetaFields>
   ): void => {
-    const prefix = kind === "chat" ? "chat" : "term";
+    const prefix = kind === "chat" && !isAgentCli(session) ? "chat" : "term";
     const fields = precomputed ?? sessionMetaFields(session, kind, deepLink);
     upsertDoc({
       docId: `${prefix}:${session.id}:meta`,
@@ -857,7 +869,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     const isInvalidated = (): boolean => disposed || ingestionToken.invalidated;
 
     try {
-      const prefix = kind === "chat" ? "chat" : "term";
+      const prefix = kind === "chat" && !isAgentCli(session) ? "chat" : "term";
       const metaDocId = `${prefix}:${session.id}:meta`;
       const metaFields = sessionMetaFields(session, kind, baseLink);
 
@@ -866,11 +878,22 @@ export function createSearchService(deps: SearchServiceDeps) {
       let metaDirty = priorState?.metaHash !== metaFields.metaHash;
       let metaTimestampDirty = !metaDirty && priorState?.metaUpdatedAt !== metaFields.updatedAt;
       let pendingResetBeforeFirstWrite = false;
+      const priorHistory = priorState?.history ?? 1;
+      const history = sourceKind === "chat-session" ? deps.chatHistoryGeneration?.(session.id) ?? priorHistory : 1;
+      const sameArchive = filePath?.endsWith(".gz") === true && priorState?.path === filePath;
+      if (history !== priorHistory && source.cursor > 0 && !sameArchive) {
+        // The transcript was rewritten: the cursor is no place in it any more. An archive never is.
+        withTransaction(() => {
+          deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
+        });
+        source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
+      }
 
       const withMetaFields = (
         extra: Omit<SessionSourceState, "metaHash" | "metaUpdatedAt"> = {}
       ): SessionSourceState => ({
         ...extra,
+        ...(history > 1 ? { history } : {}),
         metaHash: metaFields.metaHash,
         metaUpdatedAt: metaFields.updatedAt,
       });
@@ -881,6 +904,11 @@ export function createSearchService(deps: SearchServiceDeps) {
           pendingResetBeforeFirstWrite = false;
         }
         if (metaDirty) {
+          if (sourceKind === "terminal-session" && source.exists) {
+            // Migrate older indexed scrollback without re-reading its file.
+            ensureDb().prepare("UPDATE docs SET kind = ? WHERE session_id = ? AND kind <> ? AND doc_id LIKE 'term:%'")
+              .run(kind, session.id, kind);
+          }
           upsertSessionMetaDoc(session, kind, baseLink, metaFields);
           metaDirty = false;
           metaTimestampDirty = false;
@@ -1249,6 +1277,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     // legacy value like "other" — never index it as a terminal.
     if (isChatSession(session)) return;
     const sourceId = `term:${sessionId}`;
+    const kind = isAgentCli(session) ? "chat" : "terminal";
     const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
     const filePath = terminalTranscriptPathFor(session);
 
@@ -1272,7 +1301,7 @@ export function createSearchService(deps: SearchServiceDeps) {
           if (!chunk.text) continue;
           upsertDoc({
             docId: `term:${sessionId}:${seq}`,
-            kind: "terminal",
+            kind,
             laneId: session.laneId || null,
             laneName: session.laneName || null,
             sessionId,
@@ -1293,7 +1322,7 @@ export function createSearchService(deps: SearchServiceDeps) {
 
     await indexSessionTranscript({
       session,
-      kind: "terminal",
+      kind,
       sourceKind: "terminal-session",
       sourceId,
       filePath,
@@ -1326,13 +1355,28 @@ export function createSearchService(deps: SearchServiceDeps) {
     });
   };
 
+  // Scope the zero timeout to synchronous work, including a cold open.
+  // Other users of this connection keep their usual timeout across awaits.
+  const tryPrIndex = (work: () => void): void => {
+    const db = ensureDb(0).db;
+    db.exec("PRAGMA busy_timeout = 0");
+    try {
+      work();
+    } finally {
+      db.exec(`PRAGMA busy_timeout = ${SEARCH_INDEX_BUSY_MS}`);
+    }
+  };
+
   /**
    * Re-write the chat meta docs whose PR terms just changed. The terms are read
    * by `upsertSessionMetaDoc`, which otherwise runs only when the chat itself
    * changes — so without this, "find a chat by its PR number" worked only when
    * the PR happened to be indexed before the chat.
    */
-  const reindexChatsForChangedPrTerms = async (changedSessionIds: Set<string>): Promise<void> => {
+  const reindexChatsForChangedPrTerms = async (
+    changedSessionIds: Set<string>,
+    committed: Map<string, string[]>,
+  ): Promise<void> => {
     if (changedSessionIds.size === 0) return;
     const sessions = await deps.sessions.list();
     const affected = sessions.filter((session) => changedSessionIds.has(session.id) && isChatSession(session));
@@ -1341,16 +1385,23 @@ export function createSearchService(deps: SearchServiceDeps) {
       const link = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
       const metaFields = sessionMetaFields(session, "chat", link);
       const sourceId = `chat:${session.id}`;
-      const source = getSource(sourceId);
-      const priorState = parseSessionSourceState(source.state);
-      const nextState = serializeSessionSourceState({
-        ...(priorState ?? {}),
-        metaHash: metaFields.metaHash,
-        metaUpdatedAt: metaFields.updatedAt,
-      });
-      withTransaction(() => {
-        upsertSessionMetaDoc(session, "chat", link, metaFields);
-        putSourceIfChanged(source, sourceId, "chat-session", source.cursor, source.docSeq, nextState);
+      tryPrIndex(() => {
+        const source = getSource(sourceId);
+        const priorState = parseSessionSourceState(source.state);
+        const nextState = serializeSessionSourceState({
+          ...(priorState ?? {}),
+          metaHash: metaFields.metaHash,
+          metaUpdatedAt: metaFields.updatedAt,
+        });
+        withTransaction(() => {
+          upsertSessionMetaDoc(session, "chat", link, metaFields);
+          putSourceIfChanged(source, sourceId, "chat-session", source.cursor, source.docSeq, nextState);
+        });
+        // Each chat has its own transaction. A later failure cannot roll
+        // this one back, even if the next snapshot undoes the link change.
+        const terms = prTermsByChatSession.get(session.id);
+        if (terms) committed.set(session.id, terms);
+        else committed.delete(session.id);
       });
     }
   };
@@ -1358,14 +1409,9 @@ export function createSearchService(deps: SearchServiceDeps) {
   /**
    * Publish a new PR-term map and rewrite the chat meta docs it changes.
    *
-   * The map has to be live BEFORE the rewrite, because `upsertSessionMetaDoc`
-   * reads it — so the commit cannot simply follow the writes. Instead the old
-   * map is restored when the rewrite throws, which is what keeps the failure
-   * RETRYABLE: the next PR event recomputes the same changed set and tries
-   * again. Leaving the new map published would make every retry a no-op,
-   * because `changedPrTermSessions` would compare the new map against itself
-   * and find nothing — stranding those chat docs with stale or missing PR
-   * terms for the life of the process.
+   * The rewrite reads the published map. On failure, restore the terms
+   * actually committed per chat so the next snapshot retries unfinished
+   * writes and reconciles any links that changed during the retry delay.
    */
   const syncPrTermsByChatSession = async (summaries: readonly PrSummary[]): Promise<void> => {
     const next = computePrTermsByChatSession(summaries);
@@ -1375,12 +1421,12 @@ export function createSearchService(deps: SearchServiceDeps) {
       publishPrTermsByChatSession(next);
       return;
     }
-    const previous = new Map(prTermsByChatSession);
+    const committed = new Map(prTermsByChatSession);
     publishPrTermsByChatSession(next);
     try {
-      await reindexChatsForChangedPrTerms(changed);
+      await reindexChatsForChangedPrTerms(changed, committed);
     } catch (error) {
-      publishPrTermsByChatSession(previous);
+      publishPrTermsByChatSession(committed);
       throw error;
     }
   };
@@ -1401,12 +1447,31 @@ export function createSearchService(deps: SearchServiceDeps) {
     return prSummariesPass;
   };
 
-  const processPr = async (prId: string): Promise<void> => {
-    if (!deps.prs) return;
-    const summaries = await prSummariesForPass(deps.prs);
+  // The desktop and brain can index the same project. A locked schema can
+  // block even a SELECT. Retry the whole operation with fresh summaries, and
+  // restore the normal timeout before yielding the connection to other work.
+  const withPrIndex = async (indexRows: (summaries: PrSummary[]) => void): Promise<void> => {
+    const prs = deps.prs;
+    if (!prs) return;
+    await retrySqliteBusy(async () => {
+      if (disposed) return;
+      const summaries = await prSummariesForPass(prs);
+      try {
+        tryPrIndex(() => indexRows(summaries));
+      } catch (error) {
+        prSummariesPass = null;
+        throw error;
+      }
+    });
+  };
+
+  const processPr = (prId: string): Promise<void> => withPrIndex((summaries) => {
     const summary = summaries.find((pr) => pr.id === prId);
+    const docId = `pr:${prId}`;
     if (!summary) {
-      withTransaction(() => deleteDocsWhere("doc_id = ?", [`pr:${prId}`]));
+      if (getRow("SELECT 1 FROM docs WHERE doc_id = ?", [docId])) {
+        withTransaction(() => deleteDocsWhere("doc_id = ?", [docId]));
+      }
       return;
     }
     // Index local PR rows only. `getDetail` / `getComments` hit GitHub REST
@@ -1432,36 +1497,39 @@ export function createSearchService(deps: SearchServiceDeps) {
     } catch {
       deepLink = summary.githubUrl;
     }
+    // Sweeps enqueue every PR. Compare the actual indexed fields (including
+    // FTS content) so a deleted then restored PR or a same-timestamp edit
+    // cannot be skipped because an old source row survived the deletion.
+    const title = `#${summary.githubPrNumber} ${summary.title}`;
+    const laneId = summary.laneId || null;
+    const snippetSource = summary.title.slice(0, 240);
+    if (getRow(
+      `SELECT 1 FROM docs d JOIN docs_fts f ON f.rowid = d.id
+       WHERE d.doc_id = ? AND d.kind = 'pr' AND d.lane_id IS ? AND d.title = ?
+         AND d.rank_title = ? AND d.snippet_source = ? AND d.deep_link = ? AND d.updated_at = ?
+         AND f.rank_title = ? AND f.body = ?`,
+      [docId, laneId, title, summary.title, snippetSource, deepLink, summary.updatedAt, summary.title, clampBody(body)]
+    )) return;
     withTransaction(() => {
       upsertDoc({
-        docId: `pr:${prId}`,
-        kind: "pr",
-        laneId: summary.laneId || null,
-        laneName: null,
-        sessionId: null,
-        title: `#${summary.githubPrNumber} ${summary.title}`,
-        rankTitle: summary.title,
-        snippetSource: summary.title.slice(0, 240),
-        deepLink,
-        updatedAt: summary.updatedAt,
-        body
+        docId, kind: "pr", laneId, laneName: null, sessionId: null,
+        title, rankTitle: summary.title, snippetSource, deepLink, updatedAt: summary.updatedAt, body
       });
-      putSource(`pr:${prId}`, "pr", 0, 0, null);
+      putSource(docId, "pr", 0, 0, null);
     });
-  };
+  });
 
-  const processPrSweep = async (): Promise<void> => {
-    if (!deps.prs) return;
-    const summaries = await prSummariesForPass(deps.prs);
+  const processPrSweep = (): Promise<void> => withPrIndex((summaries) => {
     const liveIds = new Set(summaries.map((pr) => `pr:${pr.id}`));
     const indexed = all<{ doc_id: string }>("SELECT doc_id FROM docs WHERE kind = 'pr'");
-    withTransaction(() => {
-      for (const row of indexed) {
-        if (!liveIds.has(row.doc_id)) deleteDocsWhere("doc_id = ?", [row.doc_id]);
-      }
-    });
+    const stale = indexed.filter((row) => !liveIds.has(row.doc_id));
+    if (stale.length) {
+      withTransaction(() => {
+        for (const row of stale) deleteDocsWhere("doc_id = ?", [row.doc_id]);
+      });
+    }
     for (const summary of summaries) enqueue("pr", summary.id, 0);
-  };
+  });
 
   const processLaneGit = async (laneId: string): Promise<void> => {
     if (!deps.git || !deps.lanes) return;
@@ -1988,7 +2056,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (parsed.sessionId && matchAll && !excludeSessionContent) {
       const session = await resolveSession(parsed.sessionId);
       if (session) {
-        const kind: "chat" | "terminal" = isChatSession(session) ? "chat" : "terminal";
+        const kind: "chat" | "terminal" = isChatSession(session) || isAgentCli(session) ? "chat" : "terminal";
         const scopeAllowsSession = !scopeChatSessionId
           || session.id === scopeChatSessionId
           || session.chatSessionId === scopeChatSessionId;
@@ -1997,7 +2065,7 @@ export function createSearchService(deps: SearchServiceDeps) {
         const sinceMatches = !parsed.sinceIso || sessionUpdatedAt(session) >= parsed.sinceIso;
         if (scopeAllowsSession && laneMatches && kindMatches && sinceMatches) {
           delegated.push({
-            docId: `${kind === "chat" ? "chat" : "term"}:${session.id}:meta`,
+            docId: `${kind === "chat" && !isAgentCli(session) ? "chat" : "term"}:${session.id}:meta`,
             kind,
             title: session.title,
             rankTitle: session.title,

@@ -93,7 +93,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "acknowledgeDependencyStatus", "archive", "archiveAndReclaim", "attachLinearIssueToSession", "attachGitHubIssueToSession",
       "attachJiraIssueToSession",
       "cancelDelete", "cancelGitWrite", "create", "pushCloudStartBranch",
-      "delete", "deleteLeftoverWorktree", "deleteTemplate", "detachLinearIssueFromSession",
+      "delete", "deleteGithubBranch", "deleteLeftoverWorktree", "deleteTemplate", "detachLinearIssueFromSession",
       "detachGitHubIssueFromSession", "diagnosticsActivateFallback",
       "detachJiraIssueFromSession",
       "diagnosticsDeactivateFallback", "diagnosticsRunFullCheck", "diagnosticsRunHealthCheck",
@@ -609,7 +609,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "list", "getShellSettings",
     ],
     write: [
-      "create", "dispose", "resize", "resumeSession", "sendToSession", "write", "setDefaultShell", "releaseSignInHold",
+      "createAuthTerminal", "authTerminal", "create", "dispose", "resize", "resumeSession", "sendToSession", "write", "setDefaultShell", "releaseSignInHold",
     ],
   },
   terminal: {
@@ -862,7 +862,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   provider_logins: {
     read: ["status"],
-    write: ["captureNow", "allowKeychain", "use", "setCloud", "setCloudAll", "setCloudBalance", "remove", "setOnComputer", "chooseComputers", "signOutEverywhere"],
+    write: ["captureNow", "allowKeychain", "use", "setCloud", "setCloudAll", "remove", "setOnComputer", "chooseComputers", "signOutEverywhere"],
   },
 };
 

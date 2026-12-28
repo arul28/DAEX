@@ -1,3 +1,4 @@
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { isClaudePromptCacheTtl, type ClaudePromptCacheTtl } from "../../../../desktop/src/shared/claudePromptCache";
 import { normalizeCompactionSettings, type ProviderCompactionSettings } from "../../../../desktop/src/shared/compactionSettings";
 import fs from "node:fs";
@@ -92,12 +93,7 @@ type StoredInstance = {
   claudeLoginEndsAt?: string;
   /** The login this config home held before a different one replaced it. */
   replacedAccount?: ProviderInstanceReplacedAccount;
-  /**
-   * A Claude pass of the ADE account (claudePassSync.ts), on a cloud computer
-   * or an opted-in own computer. The config home holds no login: the pass token
-   * is added to the Claude process env at its spawn (claudePassLaunch.ts),
-   * never written here.
-   */
+  /** Legacy metadata retained until startup migrates the account and its history. */
   cloudPass?: StoredCloudPass;
   /**
    * The base account only: the login in the machine's own config home is one
@@ -119,40 +115,14 @@ export type ProviderConnectionSignals = {
   removedDefaultProviders: ReadonlySet<string>;
 };
 
-/** What the registry keeps of one Claude pass: never its token. */
-export type StoredCloudPass = {
-  /** The vault key, `claude-pass/<12 hex>` or `claude-pass/legacy`. */
-  key: string;
-  email: string | null;
-  check: "match" | "kept_other" | "unchecked";
-  /** Epoch ms; an estimate until Claude says. A past estimate does not end the pass. */
-  expiresAt: number;
-  /** Epoch ms when Claude refused the pass as no longer valid. Absent while it works. */
-  endedAt?: number;
-};
-
-/** One pass as the reconcile hands it to `syncCloudPasses`. */
-export type CloudPassAccount = StoredCloudPass & {
-  /** `pass-<12 hex>` or `pass-legacy`. */
-  id: string;
-  /** Epoch ms of the pass's first save, for the account's order and its name without an email. */
-  createdAt: number;
-};
-
-const CLOUD_PASS_CHECKS: readonly StoredCloudPass["check"][] = ["match", "kept_other", "unchecked"];
+/** Keep only the metadata needed to migrate chats to a native account. */
+type StoredCloudPass = { email: string | null };
 
 function decodeCloudPass(value: unknown): StoredCloudPass | undefined {
   if (!isRecord(value)) return undefined;
   const key = trimmedString(value.key);
-  const expiresAt = typeof value.expiresAt === "number" && Number.isFinite(value.expiresAt) ? value.expiresAt : null;
-  if (!key || !isClaudePassKey(key) || expiresAt == null) return undefined;
-  return {
-    key,
-    email: trimmedString(value.email) ?? null,
-    check: CLOUD_PASS_CHECKS.includes(value.check as StoredCloudPass["check"]) ? value.check as StoredCloudPass["check"] : "unchecked",
-    expiresAt,
-    ...(typeof value.endedAt === "number" && Number.isFinite(value.endedAt) ? { endedAt: value.endedAt } : {}),
-  };
+  if (!key || !isClaudePassKey(key) || typeof value.expiresAt !== "number" || !Number.isFinite(value.expiresAt)) return undefined;
+  return { email: trimmedString(value.email) ?? null };
 }
 
 type RegistryFile = {
@@ -474,7 +444,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * (`writeFileAtomic`), which changes its inode and mtime. The text is parsed
    * again on each call, so each caller still gets its own copy to change.
    */
-  let cachedText: { ino: number; mtimeMs: number; size: number; raw: string } | null = null;
+  let cachedText: { ino: number; mtimeMs: number; size: number; raw: string; malformed?: boolean } | null = null;
 
   function readRegistryText(): string | null {
     let stat: fs.Stats;
@@ -521,9 +491,15 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       // A torn or hand-edited file must not wedge every provider launch. The
       // machine still has its base identity, so an unreadable registry degrades
       // to "one default account per provider" rather than to an error.
+      parsed = null;
+    }
+    if (!isRecord(parsed)) {
+      if (cachedText && !cachedText.malformed) {
+        cachedText.malformed = true;
+        reportBrainServiceProblem("provider_registry", "malformed");
+      }
       return emptyFile();
     }
-    if (!isRecord(parsed)) return emptyFile();
     const instances: StoredInstance[] = [];
     const seen = new Set<string>();
     for (const entry of Array.isArray(parsed.instances) ? parsed.instances : []) {
@@ -606,8 +582,9 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    */
   function pickStandIn(provider: ProviderInstanceProvider, file: RegistryFile): StoredInstance | undefined {
     const others = file.instances.filter((instance) => instance.provider === provider && instance.id !== provider
+      && !isClaudePassAccountId(instance.id)
       && !isRemovedOwnLogin(file, provider, instance.account));
-    const known = others.filter((instance) => Boolean(instance.cloudPass || instance.account?.email || instance.account?.plan));
+    const known = others.filter((instance) => Boolean(instance.account?.email || instance.account?.plan));
     return known.find((instance) => !loginBrokenOf(instance)) ?? known[0] ?? others[0];
   }
 
@@ -664,12 +641,12 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     if (record) emit({ reason: "login", provider: record.provider, instanceId: id });
   }
 
-  /** The login cannot run a chat: its check failed, or Claude ended its pass. */
+  /** A retired login cannot run a chat, even before the startup purge. */
   function loginBrokenOf(record: StoredInstance): boolean {
-    return brokenLogins.has(record.id) || record.cloudPass?.endedAt != null;
+    return brokenLogins.has(record.id) || isClaudePassAccountId(record.id);
   }
 
-  /** `sameLoginOwner`'s check for `holders`: an ended pass has no quota to share either. */
+  /** `sameLoginOwner`'s check for `holders`: retired accounts cannot share quota. */
   function brokenAmong(holders: readonly StoredInstance[]): (id: string) => boolean {
     return (id) => {
       const holder = holders.find((record) => record.id === id);
@@ -690,10 +667,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         ownLoginRemoved: true,
       };
     }
-    const pass = stored.cloudPass;
-    // A pass is a login by itself, with or without an email. Only Claude's
-    // refusal ends it (`endedAt`); a past estimate of its year does not.
-    const known = Boolean(pass || stored.account?.email || stored.account?.plan);
+    const known = Boolean(stored.account?.email || stored.account?.plan);
     const loginBroken = known && loginBrokenOf(stored);
     const signedIn = known && !loginBroken;
     const siblings = allRecords(file).filter((record) => record.provider === stored.provider);
@@ -715,12 +689,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       ...(stored.mainPromptCacheTtl ? { mainPromptCacheTtl: stored.mainPromptCacheTtl } : {}),
       ...(stored.onExtraUsage ? { onExtraUsage: stored.onExtraUsage } : {}),
       ...(stored.claudeLoginEndsAt ? { claudeLoginEndsAt: stored.claudeLoginEndsAt } : {}),
-      ...(pass ? { claudeLoginEndsAt: new Date(pass.expiresAt).toISOString() } : {}),
       provider: stored.provider,
-      // An account is named by its login, never its id or a typed name: the
-      // email once it has signed in (`providerAccountName`). A pass without
-      // an email is named by its date.
-      label: pass && !pass.email ? `Claude pass from ${stored.createdAt.slice(0, 10)}` : providerAccountName(stored),
+      label: providerAccountName(stored),
       ...(stored.accentColor ? { accentColor: stored.accentColor } : {}),
       configHome: stored.configHome,
       isDefault: defaultIdFor(stored.provider, file) === stored.id,
@@ -743,9 +713,6 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    */
   function allRecords(file: RegistryFile): StoredInstance[] {
     const records: StoredInstance[] = [];
-    // Pass accounts show on every computer: a cloud computer's passes, and the
-    // passes a person turned on for their own computer. The reconcile
-    // (claudePassSync.ts) removes any this computer should not hold.
     for (const provider of PROVIDER_INSTANCE_PROVIDERS) {
       records.push(baseInstanceRecord(provider, file));
       for (const instance of file.instances) {
@@ -894,7 +861,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     `You removed this computer's own login from ${BRAND.NAME}. Use again in Settings › Providers first.`;
 
   const CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE =
-    "This account uses your Claude pass. Stop using the pass in Settings › Providers, or add a new account to sign in directly.";
+    "This Claude pass is retired. Sign in to Claude Code on this computer.";
 
   /**
    * The exact command that signs THIS account in.
@@ -906,7 +873,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * environment and never has `HOME` rewritten under it.
    */
   function loginCommandFor(instance: ProviderInstance): ProviderInstanceLoginCommand {
-    if (cloudPassOf(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
+    if (isClaudePassAccountId(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     // Someone else's login sits there: a sign-in would replace it, a sign-out end it.
     if (instance.ownLoginRemoved) throw new Error(OWN_LOGIN_REMOVED_MESSAGE);
     return {
@@ -925,7 +892,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   function logoutCommandFor(id: string): { instance: ProviderInstance; command: ProviderInstanceLoginCommand } {
     const instance = get(id);
     if (!instance) throw missingAccountError(String(id ?? "").trim());
-    if (cloudPassOf(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
+    if (isClaudePassAccountId(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     if (instance.isDefault) throw new Error("This account is the default. Make another account the default first.");
     const args = instance.provider === "claude" ? ["auth", "logout"] : ["logout"];
     return { instance, command: { ...loginCommandFor(instance), args } };
@@ -938,7 +905,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     ]);
     // A removed account's config home stays on disk with its old login and
     // history, so its id is never handed to a new account. Pass-shaped ids
-    // (`pass-*`) are reserved for managed Claude passes.
+    // (`pass-*`) remain reserved for retired Claude accounts.
     const free = (candidate: string): boolean =>
       !taken.has(candidate)
       && !isClaudePassAccountId(candidate)
@@ -1092,7 +1059,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     if (isDefaultProviderInstanceId(trimmed)) {
       throw new Error("The machine's own provider login cannot be removed; it is where the provider reads its config.");
     }
-    if (record.cloudPass) {
+    if (record.cloudPass || isClaudePassAccountId(record.id)) {
       throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     }
     if (defaultIdFor(record.provider, file) === trimmed) {
@@ -1253,8 +1220,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * calling this on a cadence does not rewrite the file every cycle.
    */
   async function refreshAccounts(provider?: ProviderInstanceProvider): Promise<ProviderInstance[]> {
-    // A pass account's config home has no login to read; its account comes from the pass.
-    const records = allRecords(readFile()).filter((record) => (!provider || record.provider === provider) && !record.cloudPass);
+    // Never probe a retired account's home during startup.
+    const records = allRecords(readFile()).filter((record) => (!provider || record.provider === provider) && !isClaudePassAccountId(record.id));
     const reads = await Promise.all(records.map(async (record) => ({
       id: record.id,
       read: await readAccountFor(record),
@@ -1267,7 +1234,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     let changed = false;
     for (const { id, read } of reads) {
       const record = current.find((entry) => entry.id === id);
-      if (!record || record.cloudPass || !read.readable) continue;
+      if (!record || isClaudePassAccountId(record.id) || !read.readable) continue;
       const account = read.account;
       const next = {
         ...(account.email ? { email: account.email } : {}),
@@ -1424,7 +1391,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     // Only a stand-in whose folder is still empty goes: one signed in to, even
     // before a refresh read its email, keeps its credentials there and stays.
     const emptyStandIns = file.instances.filter((record) => record.provider === provider && record.ownLoginStandIn
-      && !record.account && !record.cloudPass && removeEmptyHome(record.configHome));
+      && !record.account && !isClaudePassAccountId(record.id) && removeEmptyHome(record.configHome));
     if (emptyStandIns.length) {
       file.instances = file.instances.filter((record) => !emptyStandIns.includes(record));
       if (emptyStandIns.some((record) => record.id === file.defaults[provider])) delete file.defaults[provider];
@@ -1434,157 +1401,42 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     return await refreshAccounts(provider);
   }
 
-  /**
-   * The Claude pass of one account id, or null for any other account.
-   */
-  function cloudPassOf(id: string): StoredCloudPass | null {
-    const trimmed = typeof id === "string" ? id.trim() : "";
-    if (!isClaudePassAccountId(trimmed)) return null;
-    return readFile().instances.find((entry) => entry.id === trimmed)?.cloudPass ?? null;
-  }
-
-  /**
-   * Make the registry's pass accounts exactly `passes` (claudePassSync.ts).
-   * One write, only on a change. A removed pass's config home stays on disk,
-   * as for any removed account (it holds no login).
-   *
-   * - `defaultId`: the pass for new chats, or null. Null moves the default
-   *   back to the base account only when the default was a pass.
-   * - `smartBalance`: the account's ADE Cloud switch; null leaves the setting.
-   * - `preserveLocalDefault`: a person's own computer. A pass never replaces a
-   *   default account that is not a pass; when the default was a pass that
-   *   leaves, it moves to the working account of the same email signed in
-   *   here (the base account when none, or when that is the base one).
-   */
-  function syncCloudPasses(args: {
-    passes: readonly CloudPassAccount[];
-    defaultId: string | null;
-    smartBalance: boolean | null;
-    preserveLocalDefault?: boolean;
-  }): { added: string[]; removed: string[]; changed: string[]; wrote: boolean } {
-    const result = { added: [] as string[], removed: [] as string[], changed: [] as string[], wrote: false };
+  /** Purge retired accounts once. Preserve their conversation homes and the person's native default. */
+  function retireClaudePassAccounts(): void {
     const file = readFile();
     const removedEmails = new Map<string, string | null>();
-    const wanted = new Map(args.passes.filter((pass) => isClaudePassAccountId(pass.id)).map((pass) => [pass.id, pass]));
-    let dirty = false;
     const kept: StoredInstance[] = [];
     for (const entry of file.instances) {
       if (!entry.cloudPass && !isClaudePassAccountId(entry.id)) {
         kept.push(entry);
         continue;
       }
-      const pass = wanted.get(entry.id);
-      if (!pass) {
-        result.removed.push(entry.id);
-        const removedEmail = entry.cloudPass?.email ?? entry.account?.email ?? null;
-        removedEmails.set(entry.id, removedEmail);
-        // Remember the removed pass's email and folder so chats running on it
-        // migrate to a same-email native login when the pass steps aside.
-        file.removed = [
-          ...file.removed.filter((removed) => !(removed.id === entry.id && pathsEqual(removed.configHome, entry.configHome))),
-          {
-            id: entry.id,
-            provider: entry.provider,
-            label: removedEmail?.trim() || entry.label || entry.id,
-            configHome: entry.configHome,
-            removedAt: now().toISOString(),
-          },
-        ].slice(-MAX_REMOVED_RECORDS);
-        brokenLogins.delete(entry.id);
-        dirty = true;
-        continue;
-      }
-      wanted.delete(entry.id);
-      const next = passRecord(pass, entry);
-      if (JSON.stringify(next) !== JSON.stringify(entry)) {
-        result.changed.push(entry.id);
-        dirty = true;
-      }
-      kept.push(next);
-    }
-    for (const pass of wanted.values()) {
-      const configHome = path.join(options.adeDir, INSTANCE_HOMES_DIR, "claude", pass.id);
-      ensurePrivateDirectory(configHome, {
-        platform: options.platform,
-        aclRunner: options.aclRunner,
-        currentUser: options.currentWindowsUser,
-      });
-      kept.push(passRecord(pass, null, configHome));
-      file.removed = file.removed.filter((removed) => removed.id !== pass.id);
-      result.added.push(pass.id);
-      dirty = true;
+      const removedEmail = entry.cloudPass?.email ?? entry.account?.email ?? null;
+      removedEmails.set(entry.id, removedEmail);
+      // Keep the email and folder so old chats can find a matching native login.
+      file.removed = [
+        ...file.removed.filter((removed) => !(removed.id === entry.id && pathsEqual(removed.configHome, entry.configHome))),
+        {
+          id: entry.id,
+          provider: entry.provider,
+          label: removedEmail?.trim() || entry.label || entry.id,
+          configHome: entry.configHome,
+          removedAt: now().toISOString(),
+        },
+      ].slice(-MAX_REMOVED_RECORDS);
+      brokenLogins.delete(entry.id);
     }
     file.instances = kept;
     const currentDefault = file.defaults.claude;
-    if (args.preserveLocalDefault) {
-      if (applyLocalPassDefault(file, removedEmails)) dirty = true;
-    } else if (args.defaultId && kept.some((entry) => entry.id === args.defaultId && entry.cloudPass)) {
-      if (currentDefault !== args.defaultId) {
-        file.defaults.claude = args.defaultId;
-        dirty = true;
-      }
-    } else if (currentDefault && (isClaudePassAccountId(currentDefault) || !kept.some((entry) => entry.id === currentDefault))) {
-      delete file.defaults.claude;
-      dirty = true;
+    if (currentDefault && isClaudePassAccountId(currentDefault)) {
+      const native = workingNativeClaudeForEmail(file, removedEmails.get(currentDefault) ?? null);
+      if (native && native.id !== "claude") file.defaults.claude = native.id;
+      else delete file.defaults.claude;
+    } else if (!removedEmails.size) {
+      return;
     }
-    if (args.smartBalance != null) {
-      const current = { ...DEFAULT_PROVIDER_INSTANCE_SETTINGS, ...(file.settings.claude ?? {}) };
-      if (current.smartBalance !== args.smartBalance) {
-        file.settings.claude = { ...current, smartBalance: args.smartBalance };
-        dirty = true;
-      }
-    }
-    if (!dirty) return result;
     writeFile(file);
-    result.wrote = true;
     emit({ reason: "refresh", provider: "claude" });
-    return result;
-  }
-
-  /**
-   * `syncCloudPasses` on a person's own computer: "New chats" stays on an
-   * account that is not a pass. Returns true when the default changed.
-   */
-  function applyLocalPassDefault(file: RegistryFile, removedEmails: ReadonlyMap<string, string | null>): boolean {
-    const currentDefault = file.defaults.claude;
-    const currentIsPass = Boolean(currentDefault && isClaudePassAccountId(currentDefault));
-    const passHere = (id: string | null | undefined): boolean => Boolean(id && file.instances.some((entry) => entry.id === id && entry.cloudPass));
-    if (!currentDefault || !currentIsPass || passHere(currentDefault)) return false;
-    // The default pass left: the account of the same email signed in here takes over (a pass → own login upgrade).
-    const email = removedEmails.get(currentDefault) ?? null;
-    const native = workingNativeClaudeForEmail(file, email);
-    if (native && native.id !== "claude") file.defaults.claude = native.id;
-    else delete file.defaults.claude;
-    return true;
-  }
-
-  function passRecord(pass: CloudPassAccount, existing: StoredInstance | null, configHome?: string): StoredInstance {
-    const email = pass.email?.trim() || null;
-    const base: StoredInstance = existing
-      ? { ...existing }
-      : {
-        id: pass.id,
-        provider: "claude",
-        label: pass.id,
-        configHome: configHome ?? path.join(options.adeDir, INSTANCE_HOMES_DIR, "claude", pass.id),
-        createdAt: new Date(pass.createdAt).toISOString(),
-      };
-    const next: StoredInstance = {
-      ...base,
-      createdAt: new Date(pass.createdAt).toISOString(),
-      cloudPass: {
-        key: pass.key,
-        email,
-        check: pass.check,
-        expiresAt: pass.expiresAt,
-        ...(pass.endedAt != null ? { endedAt: pass.endedAt } : {}),
-      },
-    };
-    if (email) next.account = { email };
-    else delete next.account;
-    delete next.claudeLoginEndsAt;
-    delete next.replacedAccount;
-    return next;
   }
 
   /**
@@ -1753,8 +1605,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     },
     refreshAccounts,
     setLoginBroken,
-    cloudPassOf,
-    syncCloudPasses,
+    retireClaudePassAccounts,
     /** Every write emits; returns the unsubscribe. */
     onChange(listener: (change: ProviderInstanceStoreChange) => void): () => void {
       listeners.add(listener);

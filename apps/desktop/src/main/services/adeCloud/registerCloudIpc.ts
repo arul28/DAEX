@@ -54,6 +54,7 @@ import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/service
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import { captureError } from "../../../shared/sentry/capture";
+import { failureReason } from "../../sentry/desktopFailure";
 import {
   cloudAccessDepsFor,
   cloudAccessEnabled,
@@ -76,6 +77,7 @@ import { registerCloudLaneBackupIpc } from "./cloudLaneBackupIpc";
 import type { CloudProvider } from "./cloudProvider";
 import { setCloudAsleepCheck, setCloudRestChanged, setCloudUpdateBlocker, setCloudWakeForUse } from "./cloudWakeHook";
 import { startCloudSleepWatch } from "./cloudSleepWatch";
+import { withPendingWake } from "./cloudPendingWakes";
 import { setCloudDesktopActions } from "./cloudDesktopActions";
 import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import type { CloudCopyDeps } from "./cloudMachineCopy";
@@ -133,6 +135,8 @@ export function cloudAccountChanged(): void {
 export function registerCloudIpc(args: {
   /** `list` reads the account's pass store for the end warning (`cloudSignInEndWarning.ts`). */
   vaultBridge: Parameters<typeof cloudVaultFromBridge>[0] & { list?: CloudSignInEndList };
+  /** The projectless machine vault does not expose GitHub sign-ins. */
+  gitVaultBridge: Parameters<typeof cloudVaultFromBridge>[0];
   /** The account setting `providerLogins.cloud`, for the end warning's keys (only keys on for ADE Cloud). */
   readCloudSignInSetting?: CloudSignInSettingRead;
   listAccountMachines: () => Promise<AdeAccountMachinesResult>;
@@ -252,18 +256,11 @@ export function registerCloudIpc(args: {
     }
     return status;
   };
-  const shortString = (value: unknown): string | null =>
-    (typeof value === "string" && value.length <= 320 ? value : null);
   const cloudSignInHandlers: Array<[string, string, (arg: Record<string, unknown> | undefined) => Record<string, unknown> | undefined]> = [
     [IPC.cloudSignInStatus, "cloud_sign_in_status", () => undefined],
-    // Only short strings pass; the action checks the email shape and that a
-    // Renew names a pass of this account.
-    [IPC.cloudSignInClaudeStart, "cloud_sign_in_start", (arg) => ({
-      forEmail: shortString(arg?.forEmail),
-      renewKey: shortString(arg?.renewKey),
-      labelEmail: shortString(arg?.labelEmail),
-    })],
-    [IPC.cloudSignInClaudeCode, "cloud_sign_in_code", (arg) => ({ code: typeof arg?.code === "string" ? arg.code : "" })],
+    // Older clients get the same refusal without forwarding their login details.
+    [IPC.cloudSignInClaudeStart, "cloud_sign_in_start", () => undefined],
+    [IPC.cloudSignInClaudeCode, "cloud_sign_in_code", () => undefined],
     [IPC.cloudSignInClaudeKeep, "cloud_sign_in_keep", () => undefined],
     [IPC.cloudSignInClaudeCancel, "cloud_sign_in_cancel", () => undefined],
     [IPC.cloudSignInSaveKey, "cloud_sign_in_save_key", (arg) => ({ id: arg?.id, key: arg?.key })],
@@ -273,7 +270,7 @@ export function registerCloudIpc(args: {
   const gitPreflight = (originUrl: string | null, options: { publicWithApp?: boolean } = {}): Promise<CloudGitPreflight> =>
     cloudGitPreflight({
       ...options,
-      vault: (key) => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, key) : null),
+      vault: (key) => (credentials.signedIn() ? cloudVaultFromBridge(args.gitVaultBridge, key) : null),
       // The account's GitHub App sign-in also lets the new computer's git clone.
       accountApp: () => accountAppConnection({
         baseUrl: directoryBaseUrl() || null,
@@ -446,6 +443,7 @@ export function registerCloudIpc(args: {
     }
     try {
       return await accountApi().sponsoredSent({
+        ...(arg.cli === true ? { cli: true } : {}),
         instanceId: arg.instanceId,
         ...(arg.phoneId ? { phoneId: arg.phoneId } : {}),
         chatId: arg.chatId,
@@ -676,13 +674,14 @@ export function registerCloudIpc(args: {
   // Remote connections wake a sleeping box the person is about to use. Only a
   // machine known as a cloud box is looked up (`knowsBox`: at most one bounded
   // read for an unknown one), so a Connect to a laptop barely waits.
-  setCloudWakeForUse(async (target, use) => {
+  setCloudWakeForUse((target, use) => withPendingWake(credentials.accountId()?.trim() || machines.run, async (beforeWake) => {
     const machineKey = target.pairedMachine?.machineKey?.trim();
     if (!machineKey || !(await machines.knowsBox(machineKey))) return false;
     const client = await savedClient().catch(() => null);
     if (!client) return false;
     // The start's cause is log truth only (the power log): who may wake and the price stay as they are.
     const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, {
+      beforeWake,
       logger,
       reason: use.reason,
       adProof: use.adProof ?? null,
@@ -706,7 +705,7 @@ export function registerCloudIpc(args: {
     sendToAllWindows(IPC.cloudStatusChanged);
     // A Mac's start takes minutes: the connect waits that long for it.
     return isCloudMacId(result.instanceId) ? { mac: true } : true;
-  });
+  }));
 
   // A call to a sleeping computer times out on a relay tunnel that still looks
   // open. One bounded, coalesced read of the account's computers says whether
@@ -1023,7 +1022,7 @@ export function registerCloudIpc(args: {
       statusReadFailures += 1;
       if (statusReadFailures === 10 ** Math.round(Math.log10(statusReadFailures))) {
         captureError(error, {
-          tags: { area: "ade-cloud", step: "computer_status" },
+          tags: { area: "ade-cloud", step: "computer_status", outcome: "returned_null", reason: failureReason(error) },
           extra: { failuresThisRun: statusReadFailures },
           fingerprint: ["ade-cloud", "computer-status-read"],
           level: "warning",
@@ -1144,7 +1143,7 @@ export function registerCloudIpc(args: {
 
   // The ADE Cloud lane launch makes its computer with these same pieces.
   /** Contract C2's wake before a pairing: a sleeping cloud computer of this account, by machine key. */
-  const wakeForPair = async (machineKey: string): Promise<MachineWakeResult> => {
+  const wakeForPair = (machineKey: string): Promise<MachineWakeResult> => withPendingWake(credentials.accountId()?.trim() || machines.run, async (beforeWake) => {
     // Not `knowsBox`: it answers no until this app has read ADE Cloud access,
     // and a pairing is rare and started by a person. One bounded list read.
     const client = await savedClient().catch((error: unknown) => {
@@ -1152,10 +1151,10 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!client) return { state: "not_cloud" };
-    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_command", notConnected: true });
+    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_command", notConnected: true, beforeWake });
     if (result.state === "woken") sendToAllWindows(IPC.cloudStatusChanged);
     return result.state === "refused" ? { state: "refused", message: result.message } : { state: result.state };
-  };
+  });
   return {
     machineCreatorDeps,
     machines,

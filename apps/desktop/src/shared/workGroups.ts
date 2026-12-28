@@ -242,7 +242,7 @@ export function serializeSessionWorkGroup(group: SessionWorkGroup | null | undef
   return JSON.stringify(normalized);
 }
 
-function fnv1aHashHex(input: string): string {
+export function fnv1aHashHex(input: string): string {
   // Two independent 32-bit FNV-1a passes -> 12-char hex (48 bits) deterministic
   // hash of the full normalized name, avoiding collisions on non-Latin text,
   // punctuation differences, or long names sharing a prefix.
@@ -595,6 +595,26 @@ export type SessionLivingBrief = {
   followUp: MergedPrFollowUpInfo;
 };
 
+/** Only a confirmed Ship order warrants the rocket. Keep both counts on mixed rows. */
+export function prWatchActivity(watch: NonNullable<TerminalSessionSummary["activePrWatch"]>) {
+  const { count, shipCount = 0 } = watch;
+  const shipping = Number.isInteger(shipCount) && shipCount > 0 && shipCount <= count;
+  if (shipping && shipCount < count) {
+    return {
+      shipping,
+      label: `Ship ${shipCount} · Watch ${count - shipCount}`,
+      detail: `Shipping ${shipCount} · Watching ${count - shipCount}`,
+    };
+  }
+  const target = count > 1 ? `${count} PRs` : watch.githubPrNumber != null ? `PR #${watch.githubPrNumber}` : "a PR";
+  const verb = shipping ? "Shipping" : "Watching";
+  return {
+    shipping,
+    label: count > 1 ? `${verb} ×${count}` : verb,
+    detail: `${verb} ${target}`,
+  };
+}
+
 export function buildSessionLivingBrief(args: {
   session: Pick<
     TerminalSessionSummary,
@@ -668,14 +688,9 @@ export function buildSessionLivingBrief(args: {
   }
 
   if (session.activePrWatch) {
-    const watchTarget = session.activePrWatch.count > 1
-      ? `${session.activePrWatch.count} PRs`
-      : session.activePrWatch.githubPrNumber != null
-        ? `PR #${session.activePrWatch.githubPrNumber}`
-        : "PR";
     activeTasks.push({
       id: "pr-watch",
-      label: `Watching ${watchTarget}`,
+      label: prWatchActivity(session.activePrWatch).detail,
       tone: "running",
       detail: "PR watch",
     });

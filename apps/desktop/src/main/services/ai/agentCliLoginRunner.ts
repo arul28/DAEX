@@ -615,7 +615,7 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
     }
     // A login already there may have ended it at once (`launch`).
     if (isLive(record)) {
-      // A cloud start's wait asks for one sign-in that lasts its whole wait (at most 30 minutes).
+      // A cloud launch supplies its sign-in wait. The runner caps any caller's extension separately.
       const limitMs = typeof args.timeoutMs === "number" && args.timeoutMs > timeoutMs ? Math.min(MAX_START_TIMEOUT_MS, args.timeoutMs) : timeoutMs;
       later(record, limitMs, () => {
         if (isLive(record)) finish(record, { state: "failed", message: `The sign-in timed out after ${Math.round(limitMs / 60_000)} minutes.` });

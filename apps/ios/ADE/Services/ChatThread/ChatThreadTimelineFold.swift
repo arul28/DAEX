@@ -23,8 +23,8 @@ import Foundation
 ///   of turns that have any).
 /// - The task-list card is keyed by the whole transcript's session id, which
 ///   the fold passes in.
-/// - Pending inputs and the activity indicator read dense kinds and stay whole-
-///   transcript passes (cheap single scans).
+/// - Pending requests and activity state also read dense events. They resume
+///   from the same checkpoint, including gates awaiting host reconciliation.
 /// - Ranks, sort, id dedupe and the collapse passes run through the same
 ///   `assembleWorkTimeline` the full build uses.
 ///
@@ -76,154 +76,159 @@ struct ChatThreadTimelineFold {
     var activityHiddenLedgerItemIds: Set<String>
   }
 
-  /// Incremental left-fold equivalent of `deriveWorkPendingInputQueue(from:)`
-  /// over an already time-sorted transcript.
-  private struct WorkPendingInputFold {
-    struct RequestRecord {
+  /// Shared by transcript rebuilds and checkpoint resumes. A sweep keeps the
+  /// record for host rescue. A new request after a sweep replaces it in place,
+  /// while an explicit receipt frees the slot for the next request.
+  struct WorkPendingInputFold {
+    private struct RequestRecord {
       let item: WorkPendingInputItem
-      let subagent: WorkPendingSubagent?
-      let wrappedQuestionTexts: Set<String>?
-      let rawToolCallQuestionTexts: Set<String>?
+      let turnId: String?
+      let occurrence: String
+      var subagent: WorkPendingSubagent?
+      var hasTimeLimit = false
+      var outlivesStart = false
+      var outlivesStop = false
+      var wrappedQuestionTexts: Set<String>?
+      var rawToolCallQuestionTexts: Set<String>?
     }
 
-    var approvals: [String: String?] = [:]
-    var questions: [String: String?] = [:]
-    var outlivesTurnStartItemIds: Set<String> = []
-    var outlivesStoppedTurnItemIds: Set<String> = []
-    var swept: Set<String> = []
-    /// First-seen order of candidate request itemIds (matches `seen` in
-    /// `deriveWorkPendingInputQueue`).
-    var firstRequestOrder: [String] = []
-    var firstRequestById: [String: RequestRecord] = [:]
+    private var order: [String] = []
+    private var requests: [String: RequestRecord] = [:]
+    private var swept: Set<String> = []
+    private var timedOut: [RequestRecord] = []
+    private var generationByItemId: [String: Int] = [:]
 
-    private mutating func sweep(_ itemId: String) {
-      guard approvals.keys.contains(itemId) || questions.keys.contains(itemId) else { return }
-      swept.insert(itemId)
+    /// Called only after accepting a request, never when the summary rescues
+    /// a swept gate. A refresh of a live card keeps its drafts and pending reply.
+    private mutating func beginRequest(_ envelope: WorkChatEnvelope, _ itemId: String) -> String {
+      if swept.remove(itemId) != nil {
+        generationByItemId[itemId, default: 0] += 1
+      } else if let current = requests[itemId] {
+        return current.occurrence
+      }
+      // A pinned child can be stamped anew on reconnect. For unsequenced
+      // requests use the generation, never the timestamp. Lengths delimit IDs.
+      let origin = envelope.sequence.map { "s\($0)" } ?? "u\(generationByItemId[itemId, default: 0])"
+      let session = envelope.sessionId
+      return "\(session.utf8.count):\(session)\(itemId.utf8.count):\(itemId):\(origin)"
+    }
+
+    private mutating func upsert(_ record: RequestRecord) {
+      let id = record.item.itemId
+      timedOut.removeAll {
+        $0.item.itemId == id || (record.subagent != nil && $0.subagent?.key == record.subagent?.key)
+      }
+      // Replace the whole record, including the previous kind's retention
+      // rules. Refreshing a live request does not move it behind other cards.
+      if requests.updateValue(record, forKey: id) == nil { order.append(id) }
     }
 
     mutating func consume(_ envelope: WorkChatEnvelope) {
       switch envelope.event {
       case .approvalRequest(let description, let detail, let itemId, let turnId):
-        let question = pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId)
-        if question != nil {
-          questions.updateValue(turnId, forKey: itemId)
-        } else {
-          approvals.updateValue(turnId, forKey: itemId)
-        }
-        if workApprovalOutlivesTurnStart(detail: detail, parsedQuestion: question) {
-          outlivesTurnStartItemIds.insert(itemId)
-        } else {
-          outlivesTurnStartItemIds.remove(itemId)
-        }
-        if workApprovalOutlivesStoppedTurn(detail: detail, parsedQuestion: question) {
-          outlivesStoppedTurnItemIds.insert(itemId)
-        } else {
-          outlivesStoppedTurnItemIds.remove(itemId)
-        }
-        swept.remove(itemId)
-        if firstRequestById[itemId] == nil {
-          let subagent = workPendingSubagent(detail: detail)
-          let item: WorkPendingInputItem
-          var wrappedTexts: Set<String>? = nil
-          if let modelSelection = pendingWorkModelSelectionFromApproval(description: description, detail: detail, itemId: itemId) {
-            item = .modelSelection(modelSelection)
-          } else if let planApproval = pendingWorkPlanApprovalFromApproval(description: description, detail: detail, itemId: itemId) {
-            item = .planApproval(planApproval)
-          } else if let question {
-            if workPendingQuestionWrapsAskUserTool(detail: detail) {
-              wrappedTexts = workPendingQuestionTexts(question)
-            }
-            item = .question(question)
-          } else if let permission = pendingWorkPermissionFromApproval(description: description, detail: detail, itemId: itemId) {
-            item = .permission(permission)
-          } else {
-            item = .approval(WorkPendingApprovalModel(
-              id: itemId,
-              description: description,
-              detail: detail,
-              title: workPendingApprovalTitle(detail: detail),
-              agentCard: workReadApproveAgentCard(detail: detail)
-            ))
+        let subagent = workPendingSubagent(detail: detail)
+        let detailObject = workJSONObject(from: detail)
+        let request = detailObject?["request"] as? [String: Any]
+        let sessionCard = request.flatMap { pendingWorkSessionCard($0, itemId: itemId) }
+        let question = sessionCard == nil ? detailObject.flatMap {
+          pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId, detailObject: $0)
+        } : nil
+        let item: WorkPendingInputItem
+        var wrappedTexts: Set<String>? = nil
+        if let sessionCard {
+          item = sessionCard
+        } else if let modelSelection = pendingWorkModelSelectionFromApproval(description: description, detail: detail, itemId: itemId) {
+          item = .modelSelection(modelSelection)
+        } else if let planApproval = pendingWorkPlanApprovalFromApproval(description: description, detail: detail, itemId: itemId) {
+          item = .planApproval(planApproval)
+        } else if let question {
+          if workPendingQuestionWrapsAskUserTool(detail: detail) {
+            wrappedTexts = workPendingQuestionTexts(question)
           }
-          firstRequestOrder.append(itemId)
-          firstRequestById[itemId] = RequestRecord(
-            item: item,
-            subagent: subagent,
-            wrappedQuestionTexts: wrappedTexts,
-            rawToolCallQuestionTexts: nil
+          item = .question(question)
+        } else if var permission = pendingWorkPermissionFromApproval(description: description, detail: detail, itemId: itemId) {
+          permission.singleUseApproval = workSingleUseApproval(
+            itemId: itemId, description: description, detail: detail, turnId: turnId, card: permission.agentCard
           )
+          item = .permission(permission)
+        } else {
+          let card = workReadApproveAgentCard(detail: detail)
+          item = .approval(WorkPendingApprovalModel(
+            id: itemId,
+            description: description,
+            detail: detail,
+            title: workPendingApprovalTitle(detail: detail),
+            agentCard: card,
+            singleUseApproval: workSingleUseApproval(
+              itemId: itemId, description: description, detail: detail, turnId: turnId, card: card
+            )
+          ))
         }
+        let metadata = subagent == nil ? nil : request?["providerMetadata"] as? [String: Any]
+        let occurrence = beginRequest(envelope, itemId)
+        upsert(RequestRecord(
+          item: item, turnId: turnId, occurrence: occurrence,
+          subagent: subagent,
+          hasTimeLimit: metadata.flatMap(workReadAgentCardTimeLimit) != nil,
+          outlivesStart: sessionCard != nil || workApprovalOutlivesTurnStart(detail: detail, parsedQuestion: question),
+          outlivesStop: workApprovalOutlivesStoppedTurn(detail: detail, parsedQuestion: question),
+          wrappedQuestionTexts: wrappedTexts
+        ))
       case .structuredQuestion(let question, let options, let itemId, let turnId):
-        questions.updateValue(turnId, forKey: itemId)
-        outlivesTurnStartItemIds.remove(itemId)
-        outlivesStoppedTurnItemIds.remove(itemId)
-        swept.remove(itemId)
-        if firstRequestById[itemId] == nil {
-          let entry = WorkPendingQuestion(
-            questionId: "response",
-            question: question,
-            options: options,
-            allowsFreeform: true
-          )
-          let model = WorkPendingQuestionModel(id: itemId, questions: [entry])
-          firstRequestOrder.append(itemId)
-          firstRequestById[itemId] = RequestRecord(
-            item: .question(model),
-            subagent: nil,
-            wrappedQuestionTexts: nil,
-            rawToolCallQuestionTexts: nil
-          )
-        }
+        let entry = WorkPendingQuestion(questionId: "response", question: question, options: options, allowsFreeform: true)
+        let occurrence = beginRequest(envelope, itemId)
+        upsert(RequestRecord(
+          item: .question(WorkPendingQuestionModel(id: itemId, questions: [entry])),
+          turnId: turnId, occurrence: occurrence
+        ))
       case .toolCall(let tool, let argsText, let itemId, _, let turnId):
+        // A raw ask may reuse a swept ID, but never override a live host
+        // gate's choices, subagent, turn or blocking policy.
         guard isQuestionInputToolName(tool),
+              swept.contains(itemId) || requests[itemId] == nil || requests[itemId]?.rawToolCallQuestionTexts != nil,
               let question = pendingWorkQuestionFromAskUserToolCall(argsText: argsText, itemId: itemId)
         else { return }
-        questions.updateValue(turnId, forKey: itemId)
-        outlivesTurnStartItemIds.remove(itemId)
-        outlivesStoppedTurnItemIds.remove(itemId)
+        let occurrence = beginRequest(envelope, itemId)
+        upsert(RequestRecord(
+          item: .question(question), turnId: turnId, occurrence: occurrence,
+          rawToolCallQuestionTexts: workPendingQuestionTexts(question)
+        ))
+      case .pendingInputResolved(let itemId, let resolution, _):
+        // A sequence resume can keep the receipt but replace the old
+        // unsequenced opening with a freshly timestamped pinned card.
+        if timedOut.contains(where: { $0.item.itemId == itemId }) { return }
+        generationByItemId[itemId, default: 0] += 1
+        guard let record = requests.removeValue(forKey: itemId) else { return }
+        order.removeAll { $0 == itemId }
         swept.remove(itemId)
-        if firstRequestById[itemId] == nil {
-          firstRequestOrder.append(itemId)
-          firstRequestById[itemId] = RequestRecord(
-            item: .question(question),
-            subagent: nil,
-            wrappedQuestionTexts: nil,
-            rawToolCallQuestionTexts: workPendingQuestionTexts(question)
-          )
-        }
-      case .pendingInputResolved(let itemId, _, _):
-        approvals.removeValue(forKey: itemId)
-        questions.removeValue(forKey: itemId)
-        outlivesTurnStartItemIds.remove(itemId)
-        outlivesStoppedTurnItemIds.remove(itemId)
-        swept.remove(itemId)
+        if resolution == "timed_out", record.hasTimeLimit { timedOut.append(record) }
       case .toolResult(_, _, let itemId, _, _, _, _, _),
            .command(_, _, _, _, let itemId, _, _, _),
            .fileChange(_, _, _, _, let itemId, _):
-        sweep(itemId)
+        if requests[itemId] != nil { swept.insert(itemId) }
+      case .userMessage:
+        if !envelope.userMessageIsAutomatic { timedOut.removeAll() }
       case .status(let turnStatus, _, let turnId):
-        if turnStatus == "started", envelope.statusSilentTurn != true {
-          let openItemIds = Set(envelope.statusOpenPendingInputItemIds ?? [])
-          for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
-            if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
-              sweep(itemId)
-            }
-          }
-          for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
-            if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
-              sweep(itemId)
-            }
+        guard turnStatus == "started", envelope.statusSilentTurn != true else { return }
+        timedOut.removeAll()
+        let open = Set(envelope.statusOpenPendingInputItemIds ?? [])
+        for (id, record) in requests where !record.outlivesStart && !open.contains(id) {
+          if workPendingInputSupersededByTurnStart(cardTurnId: record.turnId, startedTurnId: turnId) {
+            swept.insert(id)
           }
         }
       case .done(let status, _, _, let turnId, _, _, _):
-        if status == "completed" {
-          for (itemId, itemTurnId) in approvals where itemTurnId == turnId {
-            guard !questions.keys.contains(itemId) else { continue }
-            sweep(itemId)
+        timedOut.removeAll()
+        for (id, record) in requests {
+          if status == "completed" {
+            guard record.turnId == turnId else { continue }
+            switch record.item {
+            case .question, .planApproval, .sessionCard: continue
+            default: swept.insert(id)
+            }
+          } else if !record.outlivesStop {
+            swept.insert(id)
           }
-        } else {
-          for itemId in approvals.keys where !outlivesStoppedTurnItemIds.contains(itemId) { sweep(itemId) }
-          for itemId in questions.keys where !outlivesStoppedTurnItemIds.contains(itemId) { sweep(itemId) }
         }
       default:
         break
@@ -231,47 +236,29 @@ struct ChatThreadTimelineFold {
     }
 
     func finish() -> WorkPendingInputQueue {
-      guard !approvals.isEmpty || !questions.isEmpty else { return .empty }
-      var results: [WorkPendingInputItem] = []
-      var wrappedQuestionTexts = Set<String>()
-      var rawToolCallQuestionTexts: [String: Set<String>] = [:]
-      var subagentByItemId: [String: WorkPendingSubagent] = [:]
-
-      for itemId in firstRequestOrder {
-        guard approvals.keys.contains(itemId) || questions.keys.contains(itemId),
-              let record = firstRequestById[itemId]
-        else { continue }
-        if let subagent = record.subagent {
-          subagentByItemId[itemId] = subagent
-        }
-        if let wrapped = record.wrappedQuestionTexts {
-          wrappedQuestionTexts.formUnion(wrapped)
-        }
-        if let rawTexts = record.rawToolCallQuestionTexts {
-          rawToolCallQuestionTexts[itemId] = rawTexts
-        }
-        results.append(record.item)
+      guard !requests.isEmpty || !timedOut.isEmpty else { return .empty }
+      // Pi can wrap ask_user under a different ID. Only the matching
+      // host-registered gate can accept an answer, never its raw tool row.
+      var wrapped = Set<String>()
+      for record in requests.values {
+        if let texts = record.wrappedQuestionTexts { wrapped.formUnion(texts) }
       }
-
-      let items: [WorkPendingInputItem]
-      if rawToolCallQuestionTexts.isEmpty || wrappedQuestionTexts.isEmpty {
-        items = results
-      } else {
-        items = results.filter { item in
-          guard case .question(let model) = item,
-                let rawTexts = rawToolCallQuestionTexts[model.id]
-          else { return true }
-          return rawTexts.isDisjoint(with: wrappedQuestionTexts)
-        }
+      var queue = WorkPendingInputQueue.empty
+      for id in order {
+        guard let record = requests[id] else { continue }
+        if let raw = record.rawToolCallQuestionTexts, !raw.isDisjoint(with: wrapped) { continue }
+        queue.items.append(record.item)
+        if swept.contains(id) { queue.sweptItemIds.insert(id) }
+        queue.subagentByItemId[id] = record.subagent
+        queue.occurrenceByItemId[id] = record.occurrence
       }
-      guard !swept.isEmpty else {
-        return WorkPendingInputQueue(items: items, sweptItemIds: [], subagentByItemId: subagentByItemId)
+      for record in timedOut {
+        let id = record.item.itemId
+        queue.timedOut.append(record.item)
+        queue.subagentByItemId[id] = record.subagent
+        queue.occurrenceByItemId[id] = record.occurrence
       }
-      return WorkPendingInputQueue(
-        items: items,
-        sweptItemIds: swept.intersection(items.map(\.itemId)),
-        subagentByItemId: subagentByItemId
-      )
+      return queue
     }
   }
 
@@ -330,7 +317,8 @@ struct ChatThreadTimelineFold {
     artifacts: [ComputerUseArtifactSummary],
     localEchoMessages: [WorkLocalEchoMessage],
     usageLimitTurnId: String?,
-    isLead: Bool = false
+    isLead: Bool = false,
+    hasOlderHistory: Bool = false
   ) -> WorkChatTimelineSnapshot {
     let count = transcript.count
     var resume = checkpoint
@@ -358,7 +346,8 @@ struct ChatThreadTimelineFold {
         artifacts: artifacts,
         localEchoMessages: localEchoMessages,
         usageLimitTurnId: usageLimitTurnId,
-        isLead: isLead
+        isLead: isLead,
+        hasOlderHistory: hasOlderHistory
       )
     }
 
@@ -407,16 +396,23 @@ struct ChatThreadTimelineFold {
         ? .full(reason: dropReason ?? "no checkpoint")
         : .resumed(from: start, refolded: componentRefolds)
     }
-    var messages = resume?.messages ?? WorkChatMessageFold(hiddenSteerIds: hiddenSteerIds)
+    var messages = resume?.messages ?? WorkChatMessageFold(
+      hiddenSteerIds: hiddenSteerIds,
+      hasOlderHistory: hasOlderHistory
+    )
     var tools = resume?.tools ?? WorkToolCardFold(suppressedPendingItemIds: suppressedItemIds)
     var turnEnds = resume?.turnEnds ?? WorkTurnEndMarkerFold(usageLimitTurnId: usageLimitTurnId)
     // A component whose whole-transcript input changed refolds the prefix on
     // its own; the others keep their checkpointed state.
-    if messages.hiddenSteerIds != hiddenSteerIds {
+    if messages.hasOlderHistory != hasOlderHistory {
+      messages = WorkChatMessageFold(hiddenSteerIds: hiddenSteerIds, hasOlderHistory: hasOlderHistory)
+      for index in 0..<start { messages.consume(transcript[index]) }
+      componentRefolds.append("messages")
+    } else if messages.hiddenSteerIds != hiddenSteerIds {
       if messages.canAdopt(hiddenSteerIds: hiddenSteerIds) {
         messages.adopt(hiddenSteerIds: hiddenSteerIds)
       } else {
-        messages = WorkChatMessageFold(hiddenSteerIds: hiddenSteerIds)
+        messages = WorkChatMessageFold(hiddenSteerIds: hiddenSteerIds, hasOlderHistory: hasOlderHistory)
         for index in 0..<start { messages.consume(transcript[index]) }
         componentRefolds.append("messages")
       }
@@ -529,7 +525,8 @@ struct ChatThreadTimelineFold {
         from: reasoning.rows,
         suppressedItemIds: suppressedItemIds,
         taskList: taskList,
-        taskListSessionId: transcript.last?.sessionId
+        taskListSessionId: transcript.last?.sessionId,
+        isLead: isLead
       )
         .filter { $0.kind != "toolUseSummary" },
       timing: reasoningTiming
@@ -554,7 +551,7 @@ struct ChatThreadTimelineFold {
       turnEndMarkers: turnEnds.markers(sourceCountsByTurn: sourceList.countsByTurn),
       artifacts: artifacts,
       localEchoMessages: localEchoMessages,
-      leadInternalTurnIds: isLead ? workLeadInternalTurnIds(transcript) : nil
+      isLead: isLead
     )
 
     return makeWorkChatTimelineSnapshot(
@@ -563,7 +560,8 @@ struct ChatThreadTimelineFold {
         artifacts: artifacts,
         localEchoMessages: localEchoMessages,
         usageLimitTurnId: usageLimitTurnId,
-        isLead: isLead
+        isLead: isLead,
+        hasOlderHistory: hasOlderHistory
       ),
       pendingInputQueue: pendingInputQueue,
       pendingSteers: pendingSteers,
@@ -578,8 +576,7 @@ struct ChatThreadTimelineFold {
       sourceList: sourceList,
       taskList: taskList,
       timeline: timeline,
-      isLead: isLead,
-      endedTurnIds: isLead ? workEndedTurnIds(from: sparse) : []
+      leadTurns: isLead ? WorkLeadTurns(transcript) : nil
     )
   }
 

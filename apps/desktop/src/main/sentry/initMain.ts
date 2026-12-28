@@ -87,7 +87,7 @@ export function initMainSentry(options: {
     beforeSendSpan: hooks.beforeSendSpan,
     beforeSendLog: hooks.beforeSendLog,
   });
-  connectSentry(Sentry);
+  connectSentry(Sentry, { packaged });
   Sentry.setTags({
     ...sentryProcessTags({ processName: "main", surface: "desktop", releaseChannel }),
     shell_version: shellVersion,

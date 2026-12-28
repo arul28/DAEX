@@ -308,75 +308,75 @@ describe("sessionService resume metadata", () => {
     const service = createSessionService({ db });
 
     service.create({
-      sessionId: "session-lineage",
-      laneId: "lane-1",
-      ptyId: null,
-      tracked: true,
-      title: "Codex CLI child",
+      sessionId: "session-lineage", laneId: "lane-1", ptyId: null, tracked: true, title: "Codex CLI child",
       startedAt: "2026-07-18T04:10:54.789Z",
       transcriptPath: "/tmp/session-lineage.log",
       toolType: "codex",
       resumeMetadata: {
         provider: "codex",
-        targetKind: "thread",
-        targetId: null,
-        launch: { permissionMode: "default" },
+        targetKind: "thread", targetId: null, launch: { permissionMode: "default" },
         orchestrationParentSessionId: "parent-session-1",
         spawnKind: "subagent",
       },
     });
 
-    expect(service.list({ laneId: "lane-1" })).toEqual([
-      expect.objectContaining({
-        id: "session-lineage",
-        chatSessionId: null,
-        orchestrationParentSessionId: "parent-session-1",
-        spawnKind: "subagent",
-      }),
-    ]);
-
+    const child = {
+      id: "session-lineage", chatSessionId: null, orchestrationParentSessionId: "parent-session-1", spawnKind: "subagent",
+    };
+    expect(service.list({ laneId: "lane-1" })).toMatchObject([child]);
     service.setResumeCommand("session-lineage", "codex resume thread-1");
-    expect(service.get("session-lineage")).toEqual(expect.objectContaining({
-      chatSessionId: null,
-      orchestrationParentSessionId: "parent-session-1",
-      spawnKind: "subagent",
-      resumeMetadata: expect.objectContaining({
-        targetId: "thread-1",
-        orchestrationParentSessionId: "parent-session-1",
-        spawnKind: "subagent",
-      }),
-    }));
+    expect(service.get(child.id)).toMatchObject({
+      ...child,
+      resumeMetadata: { targetId: "thread-1", orchestrationParentSessionId: child.orchestrationParentSessionId, spawnKind: "subagent" },
+    });
+
+    const parent = child.orchestrationParentSessionId;
+    service.setCliLineage(child.id, { orchestrationParentSessionId: parent, spawnKind: "peer", reportingTakenOver: true });
+    service.setCliLineage(child.id, { orchestrationParentSessionId: parent, spawnKind: "subagent" });
+    const raw = db.get<{ meta: string }>("select resume_metadata_json as meta from terminal_sessions where id = ?", [child.id]);
+    expect(JSON.parse(raw!.meta)).not.toHaveProperty("reportingTakenOver");
 
     // A CLI ADE cannot resume (Devin: no resume metadata) keeps its parent
     // from create on, and across the resume hint its exit prints.
     service.create({
-      sessionId: "session-devin-child",
-      laneId: "lane-1",
-      ptyId: null,
-      tracked: true,
+      sessionId: "session-devin-child", laneId: "lane-1", ptyId: null, tracked: true,
       title: "Devin CLI child",
       startedAt: "2026-07-18T04:11:00.000Z",
       transcriptPath: "/tmp/session-devin-child.log",
       toolType: "devin",
       resumeMetadata: {
-        provider: "devin",
-        targetKind: "session",
-        targetId: null,
-        launch: {},
+        provider: "devin", targetKind: "session", targetId: null, launch: {},
         orchestrationParentSessionId: "parent-session-1",
         launchedBySessionId: "parent-session-1",
         spawnKind: "subagent",
       },
     });
     const devinLineage = {
-      chatSessionId: null,
-      orchestrationParentSessionId: "parent-session-1",
-      launchedBySessionId: "parent-session-1",
-      spawnKind: "subagent",
+      chatSessionId: null, orchestrationParentSessionId: parent, launchedBySessionId: parent, spawnKind: "subagent",
     };
+    // A record from a different host may contain launch data this one cannot project.
+    const hidden = { provider: "devin", launch: { model: "future-model" } };
+    db.run("update terminal_sessions set resume_metadata_json = ? where id = 'session-devin-child'", [JSON.stringify({ ...hidden, ...devinLineage })]);
     expect(service.get("session-devin-child")).toEqual(expect.objectContaining({ ...devinLineage, resumeMetadata: null }));
     service.setResumeCommand("session-devin-child", "devin --resume 3f2a9c");
     expect(service.get("session-devin-child")).toEqual(expect.objectContaining(devinLineage));
+
+    // A takeover must survive a resume hint and a reload. A subsequent
+    // relink must remove the old index entry, even with no provider target.
+    service.setCliLineage("session-devin-child", {
+      orchestrationParentSessionId: "parent-session-1", spawnKind: "peer", reportingTakenOver: true,
+    });
+    service.setResumeCommand("session-devin-child", "devin --resume 3f2a9c");
+    const reopened = createSessionService({ db });
+    expect(reopened.get("session-devin-child")).toMatchObject({ spawnKind: "peer", reportingTakenOver: true });
+    expect(reopened.listIndexedSubagentIds("parent-session-1")).toEqual(["session-lineage"]);
+    reopened.setCliLineage("session-devin-child", { orchestrationParentSessionId: "session-lineage", spawnKind: "subagent" });
+    expect(reopened.listIndexedSubagentIds("session-lineage")).toEqual(["session-devin-child"]);
+    reopened.setCliLineage("session-devin-child", {});
+    expect(reopened.listIndexedSubagentIds("session-lineage")).toEqual([]);
+    expect(reopened.get("session-devin-child")?.orchestrationParentSessionId).toBeFalsy();
+    const stored = db.get<{ meta: string }>("select resume_metadata_json as meta from terminal_sessions where id = 'session-devin-child'");
+    expect(JSON.parse(stored!.meta)).toMatchObject(hidden);
   });
 
   it("preserves Codex approval and sandbox settings when rebuilding the resume command", async () => {
@@ -1109,7 +1109,7 @@ describe("sessionService resume metadata", () => {
     expect(page1.find((row) => row.id === "parent-a")?.settledSubagentCount).toBe(3);
     expect(service.get("parent-a")?.settledSubagentCount).toBe(3);
     // Cross-lane live attached CLI rescues even a non-Lead settled parent (while an ended CLI does not);
-    // promoting `sub-a1` to a Lead stops `parent-a`'s CTE recursion (2 / 1), pinning lifts it out (1) and makes a pinned settled parent active in `parent_quiet`.
+    // promoting `sub-a1` to a Lead stops `parent-a`'s CTE recursion and takes off its settle (1 / 1); a pinned settled parent is active in `parent_quiet`.
     const metaUpdates: string[] = [];
     const unsubMeta = service.onChanged((ev) => { if (ev.reason === "meta-updated" && ev.sessionId) metaUpdates.push(ev.sessionId); });
     const compactPage = () => listSessionsWithChatProjection(chatServices, { limit: 50, settledLimit: 2, includeArchived: false, excludeSettledSubagents: true });
@@ -1119,10 +1119,8 @@ describe("sessionService resume metadata", () => {
     expect((await compactPage()).map((r) => r.id)).not.toContain("sub-a1");
     service.deleteSession("lead-cli-live");
     service.setLead("sub-a1", { v: 1, promotedAt: "2026-03-17T09:05:00.000Z", avatar: { definition: null, color: "#ff6a1a", material: "flat" }, quietBackgroundWakes: true, childReportMode: "on_milestone" });
-    expect({ notified: metaUpdates.includes("parent-a"), parent: service.get("parent-a")?.settledSubagentCount, lead: service.get("sub-a1")?.settledSubagentCount }).toEqual({ notified: true, parent: 2, lead: 1 });
-    metaUpdates.length = 0;
-    service.updateMeta({ sessionId: "sub-a1", pinned: true });
-    expect({ notified: metaUpdates.includes("parent-a"), parent: service.get("parent-a")?.settledSubagentCount, listed: (await compactPage()).map((r) => r.id).includes("sub-a1") }).toEqual({ notified: true, parent: 1, listed: true });
+    expect({ notified: metaUpdates.includes("parent-a"), parent: service.get("parent-a")?.settledSubagentCount, lead: service.get("sub-a1")?.settledSubagentCount }).toEqual({ notified: true, parent: 1, lead: 1 });
+    expect((await compactPage()).map((r) => r.id)).toContain("sub-a1");
     service.create({ sessionId: "grandchild-under-live", laneId: "lane-1", ptyId: null, tracked: true, toolType: "claude-chat", title: "grandchild-under-live", startedAt: "2026-03-17T09:03:30.000Z", transcriptPath: "/tmp/gcl.log" });
     db.run("update terminal_sessions set settled_at = ?, last_output_at = ? where id = ?", ["2026-03-17T09:03:30.000Z", "2026-03-17T09:03:30.000Z", "grandchild-under-live"]);
     service.upsertSpawnLineage([{ sessionId: "grandchild-under-live", orchestrationParentSessionId: "live-sub-a", spawnKind: "subagent", isHidden: false }]);
@@ -1130,7 +1128,8 @@ describe("sessionService resume metadata", () => {
     service.updateMeta({ sessionId: "parent-a", pinned: true });
     expect(service.get("parent-a")?.settledSubagentCount).toBe(2);
     service.updateMeta({ sessionId: "parent-a", pinned: false }); service.deleteSession("grandchild-under-live");
-    unsubMeta(); service.updateMeta({ sessionId: "sub-a1", pinned: false }); service.setLead("sub-a1", null);
+    unsubMeta(); service.setLead("sub-a1", null);
+    db.run("update terminal_sessions set settled_at = ? where id = ?", ["2026-03-17T10:03:00.000Z", "sub-a1"]);
 
     // Page 2 via keyset cursor walks the remaining top-level settled rows (orphan-sub + cto-child-settled) with no duplicates.
     const cursorRow = page1.find((row) => row.id === "cross-lane-sub")!;

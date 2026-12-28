@@ -17,6 +17,7 @@ import {
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { createDefaultLeadConfig } from "../../../shared/lead";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import { acpCallNamesMcpTool, acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
@@ -318,11 +319,12 @@ describe("Antigravity chats", () => {
       await vi.waitFor(() => expect(ofType("done").length).toBe(before + 1), { timeout: 10_000 });
       return ofType("done").at(-1)!;
     };
-    return { service, ofType, prompts, turn };
+    return { agent, service, ofType, prompts, turn };
   }
 
   it("runs a call allowed for the chat without a card, and asks for every other call", async () => {
     const calls = [
+      { CommandLine: "npm test", toolSummary: "Allow just this call" },
       { CommandLine: "npm test", toolSummary: "Run the tests" },
       { CommandLine: "npm test", toolSummary: "Run them again" },
       { CommandLine: "npm test && git push" },
@@ -346,14 +348,140 @@ describe("Antigravity chats", () => {
       await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(card));
       await service.respondToInput({ sessionId, itemId: ofType("approval_request")[card - 1]!.itemId, decision });
     };
-    await answer(1, "accept_for_session");
-    // The second call is the one the person allowed: the next card is the third call's.
-    await answer(2, "decline");
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    await service.respondToInput({
+      sessionId, itemId: "call-0", decision: "accept_for_session", answers: { decision: "allow" },
+    });
+    // An explicit once wins. Only the next generic session button covers a repeat.
+    await answer(2, "accept_for_session");
     await answer(3, "decline");
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(4));
+    await service.respondToInput({ sessionId, itemId: "call-4", decision: "accept", responseText: "deny" });
     await vi.waitFor(() => expect(ofType("done")).toHaveLength(1));
     await send;
-    expect(ofType("approval_request").map((event) => event.itemId)).toEqual(["call-0", "call-2", "call-3"]);
-    expect(answers).toEqual(["allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+    expect(ofType("approval_request").map((event) => event.itemId)).toEqual(["call-0", "call-1", "call-3", "call-4"]);
+    expect(ofType("pending_input_resolved")).toContainEqual(expect.objectContaining({ itemId: "call-4", resolution: "declined" }));
+    expect(answers).toEqual(["allow", "allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+  });
+
+  it("keeps an ACP remembered-only approval pending until a real option is chosen", async () => {
+    const answers: unknown[] = [];
+    const { service, ofType } = open(async (agent, sessionId) => {
+      answers.push(await agent.callClient("session/request_permission", {
+        sessionId, toolCall: { toolCallId: "remember", title: "run_command", kind: "execute", rawInput: { CommandLine: "npm test" } },
+        options: [{ optionId: "save-rule", name: "Always allow", kind: "allow_always" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      }));
+    });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    const send = service.sendMessage({ sessionId, text: "test it" });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    const reply = { sessionId, itemId: "remember", decision: "accept" } as const;
+    await expect(service.respondToInput({ ...reply, responseText: "save-rule" })).rejects.toMatchObject({ adeExpected: "user" });
+    expect(service.listPendingInputs({ sessionId }).requests).toContainEqual(expect.objectContaining({ itemId: reply.itemId }));
+    expect(ofType("pending_input_resolved")).toHaveLength(0);
+    expect(answers).toHaveLength(0);
+    await service.respondToInput({ ...reply, answers: { decision: "save-rule" } });
+    await send;
+    await vi.waitFor(() => expect(answers).toEqual([{ outcome: { outcome: "selected", optionId: "save-rule" } }]));
+    expect(ofType("pending_input_resolved").map((event) => event.resolution)).toEqual(["accepted"]);
+  });
+
+  // agy stops waiting on a subagent's question after a minute, sends no cancel, and ignores a later answer.
+  it("closes a subagent's question that agy stopped waiting on, and lets a late answer send and save nothing", async () => {
+    const childCall = "0f3c2a1b-1111-4222-8333-444455556666:call-1";
+    const rawInput = { CommandLine: "npm test" };
+    const options = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }];
+    const answered: string[] = [];
+    let timeOut = () => {};
+    let goOn = () => {};
+    const { service, ofType } = open(async (agent, sessionId) => {
+      const ask = (toolCallId: string) => agent.callClient("session/request_permission", {
+        sessionId, toolCall: { toolCallId, title: "run_command", kind: "execute", rawInput }, options,
+      }).then(() => { answered.push(toolCallId); });
+      timeOut = () => {
+        agent.emitUpdate(sessionId, { sessionUpdate: "tool_call_update", toolCallId: childCall, status: "in_progress" });
+        agent.emitUpdate(sessionId, {
+          sessionUpdate: "tool_call_update", toolCallId: childCall, status: "failed",
+          content: [{ type: "content", content: { type: "text", text: "Permission prompt timed out waiting for user response after 60s" } }],
+        });
+      };
+      goOn = () => {
+        for (let index = 0; index < 600; index += 1) {
+          agent.emitUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId: `later-${index}`, title: "view_file", kind: "read", status: "completed" });
+        }
+      };
+      void ask(childCall);
+      // The same command, asked by the main agent: "Allow for this chat" on the late card must not cover it.
+      await vi.waitFor(() => expect(ofType("pending_input_resolved")).toHaveLength(1));
+      await ask("main-call");
+    });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    const send = service.sendMessage({ sessionId, text: "test it" });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    timeOut();
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(2));
+    const [child, main] = ofType("approval_request").map((event) => event.detail.request);
+    expect(child).toMatchObject({ subagent: { key: childCall.split(":")[0] }, providerMetadata: { timeLimit: { waitsMs: 60_000 } } });
+    expect([main.subagent, main.providerMetadata?.timeLimit]).toEqual([undefined, undefined]);
+    // The late answer also finds the receipt once newer work has pushed it out of the short history window.
+    goOn();
+    await vi.waitFor(() => expect(ofType("tool_result").length).toBeGreaterThanOrEqual(600));
+
+    await expect(service.respondToInput({ sessionId, itemId: childCall, decision: "accept_for_session" })).rejects.toThrow("timed out");
+    await service.respondToInput({ sessionId, itemId: "main-call", decision: "decline" });
+    await vi.waitFor(() => expect(ofType("done")).toHaveLength(1));
+    await send;
+    expect(ofType("pending_input_resolved").filter((event) => event.itemId === childCall))
+      .toEqual([expect.objectContaining({ resolution: "cancelled", answers: { __closed: "timed_out" } })]);
+    expect(answered).toEqual(["main-call"]);
+  });
+
+  // The start that heard the question is replaced, so nothing hears agy stop waiting on it.
+  it("refuses a late answer on a question that a replaced start passed on, and saves no grant", async () => {
+    const childCall = "0f3c2a1b-1111-4222-8333-444455556666:call-1";
+    const ask = {
+      sessionId: "agy-1",
+      toolCall: { toolCallId: childCall, title: "run_command", kind: "execute", rawInput: { CommandLine: "npm test" } },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    };
+    const { agent, service, ofType, turn } = open();
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    await turn(sessionId, "one");
+    const reopened: Array<() => void> = [];
+    const answer = { result: { sessionId: "agy-1", configOptions: [modelOption] } };
+    for (const method of ["session/load", "session/resume"]) {
+      agent.on(method, () => new Promise((resolve) => { reopened.push(() => resolve(answer)); }));
+    }
+    await service.updateSession({ sessionId, acpPermissionMode: "auto-edit" });
+    const first = service.sendMessage({ sessionId, text: "two" }).catch(() => undefined);
+    await vi.waitFor(() => expect(reopened).toHaveLength(1));
+    let answered: unknown = null;
+    void agent.callClient("session/request_permission", ask).then((value) => { answered = value; });
+    await service.restartSession({ sessionId, stopFirst: true });
+    reopened[0]!();
+    await first;
+    // The next start gets the question. The message itself waits behind the card.
+    void service.sendMessage({ sessionId, text: "three" }).catch(() => undefined);
+    await vi.waitFor(() => expect(reopened).toHaveLength(2));
+    reopened[1]!();
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      await expect(service.respondToInput({ sessionId, itemId: childCall, decision: "accept_for_session" })).rejects.toThrow("timed out");
+    } finally { now.mockRestore(); }
+    expect(ofType("pending_input_resolved").map((event) => event.answers)).toEqual([{ __closed: "timed_out" }]);
+    await vi.waitFor(() => expect(answered).toEqual({ outcome: { outcome: "cancelled" } }));
+    // The same command asks again: no grant was saved.
+    void agent.callClient("session/request_permission", { ...ask, toolCall: { ...ask.toolCall, toolCallId: "main-call" } });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(2));
+    await service.respondToInput({ sessionId, itemId: "main-call", decision: "decline" });
   });
 
   it("runs a read in plan mode without a card, except when the host's policy asks", async () => {
@@ -473,6 +601,68 @@ describe("Antigravity chats", () => {
     await turn(session.id, "and now?");
     expect(prompts().at(-1)).toContain("OLD-START");
     expect(readPersistedChatState(session.id).pendingTranscriptReplay ?? null).toBeNull();
+  });
+
+  it("gives an Antigravity Lead its missed reports only in bytes that the message leaves free, once", async () => {
+    let started = false;
+    let hold: Promise<void> | null = null;
+    const { agent, service, ofType, prompts, turn } = open(async () => { await hold; });
+    agent.on("session/new", () => started
+      ? { result: { sessionId: "agy-1", configOptions: [modelOption] } }
+      : { error: { code: -32603, message: "The agent did not start." } });
+    const lead = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon",
+      lead: createDefaultLeadConfig({ seed: "missed" }),
+    });
+    const report = async (child: string, summary: string) => {
+      const before = ofType("done").length;
+      await service.deliverExternalChildCompletion({
+        parentSessionId: lead.id, childSessionId: child, childTitle: child, childProvider: "claude",
+        spawnKind: "subagent", resultStatus: "completed", summary, wakeText: summary,
+        spawnCompletion: { childSessionId: child, childTitle: child, childTurnId: `turn-${child}`, spawnKind: "subagent", status: "completed", summary },
+      });
+      await vi.waitFor(() => expect(ofType("done")).toHaveLength(before + 1), { timeout: 10_000 });
+      expect(ofType("done").at(-1)!.status).toBe("failed");
+    };
+    // More bytes than characters: a room counted in characters would take this one.
+    const large = `RESULT large ${"é".repeat(1_400)}`;
+    await report("large", large);
+    await report("small", "RESULT small");
+    expect(prompts()).toEqual([]);
+    started = true;
+
+    // A command stays first in its prompt. A message queued behind it starts the next turn.
+    let release = () => {};
+    hold = new Promise<void>((resolve) => { release = resolve; });
+    await service.sendMessage({ sessionId: lead.id, text: "/status" });
+    await vi.waitFor(() => expect(prompts()).toHaveLength(1), { timeout: 10_000 });
+    const notes = path.join(tmpRoot, "notes.txt");
+    const file = `FILE ${"ñ".repeat(500)} END`;
+    fs.writeFileSync(notes, file);
+    // Leaves about 2,000 bytes: room for the small report only.
+    const message = `START ${"ü".repeat(94_250)} END`;
+    expect(await service.steer({ sessionId: lead.id, text: message, attachments: [{ path: notes, type: "file" }] }))
+      .toMatchObject({ queued: true });
+    release();
+    await vi.waitFor(() => expect(prompts()).toHaveLength(2), { timeout: 10_000 });
+    await vi.waitFor(() => expect(ofType("done").at(-1)!.status).toBe("completed"));
+    await turn(lead.id, "short");
+    await turn(lead.id, "again");
+
+    const [command, queued, short, again] = prompts();
+    expect(command).toContain("/status");
+    expect(command).not.toContain("RESULT");
+    expect(queued!.match(/RESULT \w+/g)).toEqual(["RESULT small"]);
+    expect(queued).toContain(message);
+    expect(queued).toContain(file);
+    expect(Buffer.byteLength(queued!, "utf8")).toBeLessThanOrEqual(ANTIGRAVITY_PROMPT_MAX_BYTES);
+    expect(short!.match(/RESULT \w+/g)).toEqual(["RESULT large"]);
+    expect(short).toContain(large);
+    expect(again).not.toContain("RESULT");
+    // The reports added no rows: each has its own, and the message reads as sent.
+    const rows = ofType("user_message").map((event) => event.text);
+    for (const text of [large, "RESULT small"]) expect(rows.filter((row) => row.includes(text))).toHaveLength(1);
+    expect(rows).toContain(message);
   });
 
   it("refuses a model the account does not have, at creation and before a turn, and runs the default and listed ones", async () => {

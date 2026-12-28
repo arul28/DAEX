@@ -5,7 +5,7 @@ description: "Launch chat, CLI session or subagent with any model/harness (`--vi
 
 # DAEX harnesses: picking what a session runs on
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 Two words, kept apart:
 
@@ -14,9 +14,11 @@ Two words, kept apart:
   `kimi`, `grok`, `copilot`, `devin`, `antigravity`.
 - **Where the model runs**: the harness's own sign-in, or a source DAEX routes
   it to with `--via`: a provider signed in to OpenCode (OpenCode Go, Zen, or
-  any provider connected there), a stored API key, or a Claude, Codex, Grok,
-  Kimi, Devin or Muse sign-in already on this machine, which DAEX's proxy runs
-  in any other harness.
+  any provider connected there), a stored API key, or an eligible Codex,
+  Grok, Kimi, Devin or Muse sign-in on this machine through DAEX's proxy.
+  A Claude account is native to Claude Code. Never route it through the proxy.
+  Claude Code can still run other models with a key or a compatible provider
+  through `ANTHROPIC_BASE_URL`.
 
 **Every launch passes `--model <id>`.** DAEX never picks a model for an agent;
 a launch without one is refused with the command that lists the ids.
@@ -71,7 +73,8 @@ daex chat create --lane <lane> --provider claude --instance you@example.com --mo
 
 `--via` takes `opencode-go`, `opencode` (Zen), `opencode:<provider>`,
 `key:<provider>[:<credentialId>]`, `account:<claude|codex>:<accountId>` (one
-named account), or `subscription:<claude|codex|grok|kimi|devin|muse>` (that
+named account, Claude only with `--provider claude`), or
+`subscription:<codex|grok|kimi|devin|muse>` (that
 provider's sign-in on this machine; the only form for Grok, Kimi, Devin and
 Muse). Model ids in this file are examples; `daex harness routes --text` has
 the current ones.

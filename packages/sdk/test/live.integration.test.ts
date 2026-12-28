@@ -653,8 +653,17 @@ describe.skipIf(!LIVE_BINARY)("live seam: SDK 0.2 host configuration, approvals 
     // Outside `home` on purpose: the SDK refuses a cwd inside its own state
     // root, and so does the engine. This is where the host-owned directories go.
     scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sdk-seam-work-"));
+    // A fresh, isolated Claude home should start signed out. Keep a host's
+    // environment credentials out of the probe unless testing real turns.
+    const env = { ...process.env };
+    if (!LIVE_SPEND) {
+      delete env.ANTHROPIC_API_KEY;
+      delete env.ANTHROPIC_AUTH_TOKEN;
+      delete env.CLAUDE_CODE_OAUTH_TOKEN;
+    }
     client = await createAdeChat({
       home,
+      env,
       binaryPath: LIVE_BINARY,
       logger: () => {},
       startupTimeoutMs: BOOT_TIMEOUT_MS,
@@ -716,9 +725,8 @@ describe.skipIf(!LIVE_BINARY)("live seam: SDK 0.2 host configuration, approvals 
       // plausible record, and only this tells the two apart.
       expect(entry!.source, `"${name}" was not probed`).toBe("probed");
       expect(Number.isNaN(Date.parse(entry!.checkedAt))).toBe(false);
-      // Remediation is what a setup screen renders when `installed` is false.
-      // A null here is a dead-end error message for the embedder's user.
-      expect(entry!.installCommand, `"${name}" has no installCommand`).toBeTruthy();
+      // DAEX downloads its pinned CLIs. The setup screen offers sign-in only.
+      expect(entry!.installCommand).toBeNull();
       expect(entry!.loginCommand, `"${name}" has no loginCommand`).toBeTruthy();
       if (entry!.installed) {
         expect(entry!.binaryPath, `"${name}" is installed with no binaryPath`).toBeTruthy();
@@ -729,23 +737,15 @@ describe.skipIf(!LIVE_BINARY)("live seam: SDK 0.2 host configuration, approvals 
       }
     }
 
-    // Claude's credential is the one an embedder's setup screen actually gates
-    // on, and it is the one the probe has to work hardest for: the token can
-    // live in a credentials file, in `~/.claude.json`, or only behind the CLI's
-    // own verdict, and the probe may not open the Keychain to find it. Reporting
-    // "not logged in" for a working Claude sends a user to re-run a login they
-    // already did, so a false negative here is a real product failure, not a
-    // cosmetic one.
-    //
-    // Guarded on `installed` rather than asserted flat: a CI machine with no
-    // Claude at all is a legitimate configuration, and this case is about the
-    // probe's honesty, not about the machine having a login.
-    if (status.claude?.installed) {
+    expect(status.claude?.loginCommand).toBe("claude auth login");
+    expect(status.claude?.isolation).toBe("isolated");
+    if (!LIVE_SPEND) {
+      expect(status.claude).toMatchObject({ authenticated: false, authMethod: null });
+    } else if (status.claude?.installed) {
       expect(
         status.claude.authenticated,
-        "claude is installed but the probe reports it unauthenticated. If you really are logged "
-          + "out, run `claude setup-token` and rerun; otherwise the auth ladder missed a "
-          + "credential source it should read.",
+        "Claude Code is installed but reports no sign-in. If signed out, run `claude auth login` "
+          + "on this computer and retry. Otherwise check the provider status probe.",
       ).toBe(true);
       // A verdict with no method behind it is a guess wearing a boolean.
       expect(status.claude.authMethod, "claude is authenticated with no authMethod").toBeTruthy();

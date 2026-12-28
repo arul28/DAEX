@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 import UIKit
 import AVKit
 import OSLog
@@ -266,8 +267,14 @@ func workTurnErrorAuthAction(
   return nil
 }
 
-func buildWorkChatMessages(from transcript: [WorkChatEnvelope]) -> [WorkChatMessage] {
-  var fold = WorkChatMessageFold(hiddenSteerIds: workSteerIdsWithLatestQueuedRow(from: transcript))
+func buildWorkChatMessages(
+  from transcript: [WorkChatEnvelope],
+  hasOlderHistory: Bool = false
+) -> [WorkChatMessage] {
+  var fold = WorkChatMessageFold(
+    hiddenSteerIds: workSteerIdsWithLatestQueuedRow(from: transcript),
+    hasOlderHistory: hasOlderHistory
+  )
   for envelope in transcript {
     fold.consume(envelope)
   }
@@ -441,6 +448,7 @@ func workUserMessageResolutionsBySteerId(
 /// otherwise the caller refolds the messages from index 0.
 struct WorkChatMessageFold {
   private(set) var hiddenSteerIds: Set<String>
+  let hasOlderHistory: Bool
   /// Steer ids of every non-queued user row consumed so far (hidden or not).
   private var consumedSettledSteerIds: Set<String> = []
   private(set) var messages: [WorkChatMessage] = []
@@ -523,8 +531,9 @@ struct WorkChatMessageFold {
     return false
   }
 
-  init(hiddenSteerIds: Set<String> = []) {
+  init(hiddenSteerIds: Set<String> = [], hasOlderHistory: Bool = false) {
     self.hiddenSteerIds = hiddenSteerIds
+    self.hasOlderHistory = hasOlderHistory
   }
 
   /// Whether the prefix folded so far is exactly what a fold started with
@@ -645,6 +654,20 @@ struct WorkChatMessageFold {
         addReactionKey(envelope.userMessageReactionKey, to: duplicateIndex)
         targetMessageId = messages[duplicateIndex].id
       } else {
+        // Partial tail window: a Codex turn-end or resume can append a late
+        // `processed`/`unprocessed` steer status row whose original `accepted`
+        // bubble sits above the loaded tail window. Suppress that orphan status
+        // transition until its original row loads so it does not materialize as
+        // a ghost bubble at the bottom of the thread (matches desktop
+        // `chatTranscriptRows.ts`). Unread opening prompts use `steerId == turnId`
+        // and stay visible.
+        if hasOlderHistory,
+           let trimmedSteerId = steerId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedSteerId.isEmpty,
+           trimmedSteerId != turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           (deliveryState == "processed" || deliveryState == "unprocessed") {
+          return
+        }
         metadataTurnKeys.append([])
         reactionKeys.append(envelope.userMessageReactionKey.map { [$0] } ?? [])
         messages.append(WorkChatMessage(
@@ -1742,7 +1765,10 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     }(),
     sourceOffset: entry.sourceOffset
   )
+  envelope.userMessageTurnId = entry.userMessageTurnId
+  envelope.isGeneratedMedia = entry.isGeneratedMedia
   envelope.userMessageWrittenByAde = entry.userMessageWrittenByAde
+  envelope.userMessageIsAutomatic = entry.userMessageIsAutomatic
   envelope.userMessageFromSideChat = entry.userMessageFromSideChat
   envelope.userMessageAdeReason = entry.userMessageAdeReason
   envelope.userMessageAdeReasonLabel = entry.userMessageAdeReasonLabel
@@ -2134,6 +2160,128 @@ private func mergedWorkChatEnvelope(existing: WorkChatEnvelope, incoming: WorkCh
   }
 }
 
+enum WorkPendingSection: CaseIterable {
+  case optional, blocking
+
+  var title: String { self == .blocking ? "Needs decision" : "Optional" }
+}
+
+/// Identities only. Payload refreshes never reset the selection or the keyboard.
+struct WorkPendingSections: Equatable {
+  let head: String?
+  private var ids: [WorkPendingSection: [String]] = [:]
+
+  init(_ items: [WorkPendingInputItem], identity: (WorkPendingInputItem) -> String) {
+    head = items.first.map(identity)
+    for item in items {
+      ids[item.blocksComposer ? .blocking : .optional, default: []].append(identity(item))
+    }
+  }
+
+  subscript(_ section: WorkPendingSection) -> [String] { ids[section] ?? [] }
+  var bothCoexist: Bool { ids.count == 2 }
+}
+
+struct WorkPendingStripState: Equatable {
+  private(set) var expanded: WorkPendingSection?
+  private(set) var selected: [WorkPendingSection: String] = [:]
+  private var typing: String?
+  private var blockers: Set<String> = []
+
+  /// Resolve before rendering as well as on change. A replaced occurrence
+  /// must never inherit the selection or focus of the previous card.
+  func resolved(for queue: WorkPendingSections) -> Self {
+    guard queue.head != nil else { return Self() }
+    var next = self
+    for section in WorkPendingSection.allCases {
+      let ids = queue[section]
+      if let current = selected[section], ids.contains(current) { continue }
+      next.selected[section] = ids.first
+    }
+    if next.selected[.optional] != typing { next.typing = nil }
+    next.blockers = Set(queue[.blocking])
+    let newBlocker = !next.blockers.isSubset(of: blockers)
+    if newBlocker && (expanded == nil || (blockers.isEmpty && next.typing == nil)) {
+      next.expanded = .blocking
+    } else if let expanded {
+      if next.selected[expanded] == nil {
+        next.expanded = next.blockers.isEmpty ? .optional : .blocking
+      }
+    } else if selected != next.selected {
+      // First display, or a minimized card was replaced or resolved.
+      next.expanded = next.blockers.isEmpty ? .optional : .blocking
+    }
+    return next
+  }
+
+  mutating func show(_ section: WorkPendingSection, id: String) {
+    if expanded != section || selected[section] != id { typing = nil }
+    selected[section] = id
+    expanded = section
+  }
+
+  mutating func minimize() {
+    typing = nil
+    expanded = nil
+  }
+
+  mutating func focusChanged(_ focused: Bool, id: String) {
+    guard expanded == .optional, selected[.optional] == id else { return }
+    typing = focused ? id : nil
+  }
+
+  func showsAcceptAll(head: String?, eligible: Bool) -> Bool {
+    eligible && expanded == .blocking && head != nil && selected[.blocking] == head
+  }
+}
+
+/// Each mounted card holds its own reference. Pruning detaches that reference
+/// so late disappear callbacks cannot put an old draft back in the session.
+@MainActor
+final class WorkPendingDrafts {
+  final class Draft {
+    var secretSelections: [String: Set<String>] = [:]
+    var secretText: [String: String] = [:]
+    var feedback: String?
+    var denyNote: String?
+    var model: (request: WorkPendingModelSelectionModel, option: WorkModelOption,
+                provider: String, effort: String, fast: Bool)?
+  }
+
+  /// Only the returned value crosses the persistence boundary. If malformed
+  /// fields share an ID, a secret declaration wins over a public one.
+  static func publicSnapshot(
+    questions: [WorkPendingQuestion], selections: [String: Set<String>], text: [String: String],
+    page: Int, keepingSecretsIn draft: Draft?
+  ) -> WorkQuestionDraftStore.Snapshot {
+    let secret = Set(questions.filter(\.isSecret).map(\.questionId))
+    let allowed = Set(questions.map(\.questionId)).subtracting(secret)
+    draft?.secretSelections = selections.filter { secret.contains($0.key) }
+    draft?.secretText = text.filter { secret.contains($0.key) }
+    return .init(
+      selections: selections.filter { allowed.contains($0.key) },
+      freeform: text.filter { allowed.contains($0.key) },
+      page: page
+    )
+  }
+
+  private var drafts: [String: Draft] = [:]
+
+  func entry(for occurrence: String) -> Draft {
+    if let draft = drafts[occurrence] { return draft }
+    let draft = Draft()
+    drafts[occurrence] = draft
+    return draft
+  }
+
+  func remove(_ occurrence: String) { drafts[occurrence] = nil }
+
+  func retain(_ canonical: [String]) {
+    let live = Set(canonical)
+    drafts = drafts.filter { live.contains($0.key) }
+  }
+}
+
 enum WorkPendingInputItem: Identifiable, Equatable {
   case approval(WorkPendingApprovalModel)
   case question(WorkPendingQuestionModel)
@@ -2142,6 +2290,7 @@ enum WorkPendingInputItem: Identifiable, Equatable {
   /// Approve & Implement or Reject & Revise before acting.
   case planApproval(WorkPendingPlanApprovalModel)
   case modelSelection(WorkPendingModelSelectionModel)
+  case sessionCard(id: String, title: String, card: WorkPendingSessionCard)
 
   var id: String {
     switch self {
@@ -2149,6 +2298,7 @@ enum WorkPendingInputItem: Identifiable, Equatable {
     case .question(let model): return "question:\(model.id)"
     case .permission(let model): return "permission:\(model.id)"
     case .planApproval(let model): return "plan-approval:\(model.id)"
+    case .sessionCard(let id, _, _): return "session-card:\(id)"
     case .modelSelection(let model): return "model-selection:\(model.id)"
     }
   }
@@ -2159,13 +2309,17 @@ enum WorkPendingInputItem: Identifiable, Equatable {
     case .question(let model): return model.id
     case .permission(let model): return model.id
     case .planApproval(let model): return model.id
+    case .sessionCard(let id, _, _): return id
     case .modelSelection(let model): return model.id
     }
   }
 
-  /// Codex steering (`blocking: false`) keeps the composer open. Everything else gates it.
+  /// Non-blocking requests (Apple plans, mirrored helper or subagent cards,
+  /// and Codex steering) keep the composer live. Only blocking requests hide it.
   var blocksComposer: Bool {
     switch self {
+    case .sessionCard:
+      return false
     case .question(let model):
       return model.blocking
     case .approval, .permission, .planApproval, .modelSelection:
@@ -2174,10 +2328,178 @@ enum WorkPendingInputItem: Identifiable, Equatable {
   }
 }
 
+/// A plain Allow must exist without selecting a named alternative. Match the
+/// host's first nonempty question and the offered option IDs, never labels.
+private func workOffersSingleUse(_ request: [String: Any], metadata: [String: Any]) -> Bool {
+  guard let questions = (request["questions"] ?? []) as? [[String: Any]] else { return false }
+  let question = questions.first { ($0["options"] as? [Any])?.isEmpty == false }
+  let options = question?["options"] ?? request["options"]
+  guard let offered = (options ?? []) as? [[String: Any]] else { return false }
+  let values = offered.compactMap { $0["value"] as? String }
+  guard values.count == offered.count, Set(values).count == values.count else { return false }
+  let source = request["source"] as? String
+  if let kinds = metadata["optionKinds"] {
+    // The host chooses the first generic allow. ACP can also stamp an
+    // unrecognized choice allow_once with kindFromWire=false for manual use.
+    guard source == "acp" || source == "muse",
+          let entries = kinds as? [[String: Any]],
+          let once = entries.first(where: {
+            $0["kind"] as? String == "allow_once" && workBoolValue($0["explicitOnly"]) != true
+          }),
+          let id = once["optionId"] as? String, !id.isEmpty,
+          let index = values.firstIndex(of: id),
+          entries.filter({ $0["optionId"] as? String == id }).count == 1,
+          workBoolValue(once["kindFromWire"]) != false,
+          !workIsModeSwitchOption(value: id, label: offered[index]["label"] as? String ?? "")
+    else { return false }
+    return true
+  }
+  // A legacy approval with no offered choices has only its ordinary Allow.
+  guard !offered.isEmpty else {
+    switch source {
+    case nil, "codex", "opencode", "pi", "claude": return true
+    default: return false
+    }
+  }
+  switch source {
+  case "claude", "pi": return values.contains("allow")
+  case "cursor": return values.contains("allow_once")
+  case "copilot": return values.contains("approve-once")
+  case "droid": return values.contains("proceed_once")
+  case "opencode": return values.contains("once")
+  default: return false
+  }
+}
+
+/// Computed during the fold, before a permission loses its raw request.
+/// Only a comparison digest and the host deadline accompany the display model.
+func workSingleUseApproval(
+  itemId: String, description: String, detail: String?, turnId: String?, card: WorkAgentCardModel?
+) -> WorkSingleUseApproval? {
+  guard !itemId.hasPrefix("child_card:") else { return nil }
+  let parsed = workJSONObject(from: detail)
+  if parsed == nil, detail?.trimmingCharacters(in: .whitespacesAndNewlines).first == "{" { return nil }
+  let object = parsed ?? [:]
+  if object["request"] != nil && !(object["request"] is [String: Any]) { return nil }
+  let request = object["request"] as? [String: Any] ?? object
+  guard let metadata = (request["providerMetadata"] ?? [:]) as? [String: Any] else { return nil }
+  if let kind = request["kind"], !["approval", "permissions", "permission"].contains(kind as? String ?? "") {
+    return nil
+  }
+  guard metadata["mirroredChildCard"] == nil,
+        workBoolValue(metadata["autoModeUnchecked"]) != true,
+        workBoolValue((metadata["metadata"] as? [String: Any])?["required"]) != true
+  else { return nil }
+  if workBoolValue(metadata["mcpElicitation"]) == true,
+     metadata["mode"] as? String == "url" || optionalString(metadata["url"]) != nil { return nil }
+  if let card {
+    guard card.kind == .approve, card.allow else { return nil }
+  } else {
+    // An unrecognized descriptor is not evidence of a legacy plain approval.
+    guard metadata["agentCard"] == nil else { return nil }
+  }
+  let timeLimit = workReadAgentCardTimeLimit(metadata)
+  guard metadata["timeLimit"] == nil || timeLimit != nil,
+        workOffersSingleUse(request, metadata: metadata),
+        let bytes = try? JSONEncoder().encode([description, detail, turnId] as [String?])
+  else { return nil }
+  return WorkSingleUseApproval(
+    fingerprint: Data(SHA256.hash(data: bytes)), timeLimit: timeLimit
+  )
+}
+
+struct WorkBulkAcceptTarget: Equatable {
+  enum Kind: Equatable { case approval, permission }
+  let kind: Kind
+  let itemId: String
+  let occurrence: String
+  let fingerprint: Data
+}
+
+/// The visible set is already reconciled with the host. Also check immediate
+/// optimistic hides, which can precede the corresponding engine frame.
+@MainActor
+struct WorkBulkAcceptPlan {
+  let eligible: [WorkBulkAcceptTarget]
+  let displayed: [WorkBulkAcceptTarget]
+
+  init(
+    sessionId: String, canonicalHead: WorkPendingInputItem?, visible: [WorkPendingInputItem],
+    occurrences: [String: String], answered: [String: String]
+  ) {
+    let targets = visible.compactMap { item -> WorkBulkAcceptTarget? in
+      let kind: WorkBulkAcceptTarget.Kind
+      let approval: WorkSingleUseApproval?
+      switch item {
+      case .approval(let model):
+        kind = .approval
+        approval = model.singleUseApproval
+      case .permission(let model):
+        kind = .permission
+        approval = model.singleUseApproval
+      default: return nil
+      }
+      guard let approval, let occurrence = occurrences[item.itemId], answered[item.itemId] != occurrence,
+            (approval.timeLimit?.remaining(sessionId: sessionId) ?? 1) > 0 else { return nil }
+      return WorkBulkAcceptTarget(
+        kind: kind, itemId: item.itemId, occurrence: occurrence, fingerprint: approval.fingerprint
+      )
+    }
+    eligible = targets
+    let offersHead = canonicalHead == visible.first && targets.first?.itemId == canonicalHead?.itemId
+    displayed = offersHead && targets.count >= 2 ? targets : []
+  }
+}
+
+/// A mounted thread owns one sweep. SwiftUI view values captured by a Task
+/// are snapshots, so invalidate the task when its answerable lifetime ends.
+@MainActor @Observable
+final class WorkBulkAccept {
+  struct Scope: Equatable {
+    let sessionId: String
+    let thread: ObjectIdentifier
+  }
+
+  private var scope: Scope?
+  private var task: Task<Void, Never>?
+  var running: Bool { task != nil }
+
+  func bind(_ next: Scope?) {
+    guard next != scope else { return }
+    task?.cancel()
+    scope = next
+  }
+
+  @discardableResult
+  func start(
+    _ displayed: [WorkBulkAcceptTarget], in owner: Scope,
+    current: @escaping @MainActor () -> WorkBulkAcceptPlan?,
+    send: @escaping @MainActor (WorkBulkAcceptTarget, AgentChatApprovalDecision) async -> Bool
+  ) -> Task<Void, Never>? {
+    guard scope == owner, !running, displayed.count >= 2,
+          let live = current()?.displayed, live.first == displayed.first else { return nil }
+    let frozen = displayed.filter { live.contains($0) }
+    guard frozen.count >= 2 else { return nil }
+    let sweep = Task<Void, Never> { @MainActor in
+      defer { self.task = nil }
+      guard !Task.isCancelled, self.scope == owner, let ready = current()?.displayed,
+            ready.first == frozen.first else { return }
+      let batch = frozen.filter { ready.contains($0) }
+      guard batch.count >= 2, await send(batch[0], .accept) else { return }
+      for target in batch.dropFirst() {
+        guard !Task.isCancelled, self.scope == owner, let plan = current() else { return }
+        guard plan.eligible.contains(target) else { continue }
+        guard await send(target, .accept) else { return }
+      }
+    }
+    task = sweep
+    return sweep
+  }
+}
+
 /// Title stated by the host for a plain approval gate, if any. Read from the
 /// approval detail's `request.title`, which is where every provider that names
-/// its ask puts it. Returns nil (not an empty string) when absent, so the card
-/// falls back to its generic "Approval" header.
+/// its ask puts it. Absent titles leave the card to describe the action.
 func workPendingApprovalTitle(detail: String?) -> String? {
   guard let detailObject = workJSONObject(from: detail) else { return nil }
   let request = detailObject["request"] as? [String: Any] ?? [:]
@@ -2203,12 +2525,12 @@ func workPendingQuestionWrapsAskUserTool(detail: String?) -> Bool {
 func workPendingInputProvider(_ item: WorkPendingInputItem) -> String? {
   switch item {
   case .question(let model):
-    let source = model.source?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let source = model.askerSource
     return source?.isEmpty == false ? source : nil
   case .planApproval(let model):
     let source = model.source.trimmingCharacters(in: .whitespacesAndNewlines)
     return source.isEmpty ? nil : source
-  case .approval, .permission, .modelSelection:
+  case .approval, .permission, .modelSelection, .sessionCard:
     return nil
   }
 }
@@ -2237,6 +2559,8 @@ func workPendingInputCollapsedSummary(_ item: WorkPendingInputItem) -> String {
     let tool = model.tool.trimmingCharacters(in: .whitespacesAndNewlines)
     if !tool.isEmpty { return "Permission: \(tool)" }
     return firstNonEmpty([model.description, model.detail]) ?? "Permission requested"
+  case .sessionCard(_, let title, _):
+    return title
   case .modelSelection(let model):
     return model.title
   }
@@ -2302,9 +2626,7 @@ func workBoolValue(_ value: Any?) -> Bool? {
 /// The agent card descriptor on a provider-raised card
 /// (`providerMetadata.agentCard`, v1): an approval from any provider, an MCP
 /// sign-in link, a question, a plan. Nil for a missing or malformed
-/// descriptor, or a newer version: the caller keeps the card it drew before
-/// (an older host). Like the desktop reader, a link is openable only when it
-/// is http or https, whatever the host says.
+/// descriptor, or a newer version. Only HTTP and HTTPS links are openable.
 func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
   guard let detailObject = workJSONObject(from: detail),
         let request = detailObject["request"] as? [String: Any],
@@ -2320,7 +2642,8 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     kind: kind,
     headline: headline,
     detail: optionalString(card["detail"]),
-    serverName: optionalString(asker?["serverName"])
+    serverName: optionalString(asker?["serverName"]),
+    timeLimit: workReadAgentCardTimeLimit(metadata)
   )
   switch kind {
   case .link:
@@ -2334,7 +2657,9 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     let subject = body["subject"] as? [String: Any]
     model.subjectLabel = optionalString(subject?["label"])
     model.subjectVerbatim = optionalString(subject?["verbatim"])
-    model.allowForChatLabel = optionalString((body["allowForChat"] as? [String: Any])?["label"])
+    let allowForChat = body["allowForChat"] as? [String: Any]
+    model.allowForChatLabel = optionalString(allowForChat?["label"])
+    model.allowSavesRule = workBoolValue(allowForChat?["savesRule"]) == true
     if let rawChoices = body["choices"] as? [Any] {
       model.choices = rawChoices.compactMap { entry -> WorkAgentCardChoice? in
         guard let choice = entry as? [String: Any],
@@ -2363,14 +2688,9 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
        let text = optionalString(summary["text"]) {
       model.summary = WorkAgentCardCommandSummary(label: label, text: text, note: optionalString(summary["note"]))
       // The descriptor's copy of a very long command is cut; the request's is whole.
-      let input = metadata["input"] as? [String: Any]
-      var commands: [String] = []
-      for key in ["command", "cmd", "CommandLine"] {
-        guard let command = input?[key] as? String, command.contains(where: { !$0.isWhitespace }),
-              !commands.contains(command) else { continue }
-        commands.append(command)
+      if let command = workApprovalInputCommand(metadata["input"] as? [String: Any]) {
+        model.subjectVerbatim = command
       }
-      if !commands.isEmpty { model.subjectVerbatim = commands.joined(separator: "\n") }
     }
     if workBoolValue(body["allow"]) == false {
       model.allow = false
@@ -2380,6 +2700,65 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     break
   }
   return model
+}
+
+/// Some tools supply multiple command fields. Show every distinct command
+/// verbatim, with the same masking and hidden-character checks in the strip.
+private func workApprovalInputCommand(_ input: [String: Any]?) -> String? {
+  var commands: [String] = []
+  for key in ["command", "cmd", "CommandLine"] {
+    guard let command = input?[key] as? String, command.contains(where: { !$0.isWhitespace }),
+          !commands.contains(command) else { continue }
+    commands.append(command)
+  }
+  return commands.isEmpty ? nil : commands.joined(separator: "\n")
+}
+
+extension WorkPendingApprovalModel {
+  /// Like desktop's agentCardForRequest, keep older hosts on the agent card.
+  /// Derive only presentation here. The original request remains authoritative
+  /// for routing, explicit choices, and eligibility for bulk approval.
+  func displayCard(fallbackProvider: String) -> WorkAgentCardModel {
+    if let agentCard { return agentCard }
+    let object = workJSONObject(from: detail) ?? [:]
+    let request = object["request"] as? [String: Any] ?? object
+    let metadata = request["providerMetadata"] as? [String: Any] ?? [:]
+    let input = metadata["input"] as? [String: Any]
+    let tool = optionalString(metadata["tool"]) ?? optionalString(metadata["toolName"])
+      ?? optionalString(request["tool"]) ?? optionalString(request["toolName"])
+    let command: String?
+    if let text = metadata["command"] as? String, !text.isEmpty {
+      command = text
+    } else if let parts = metadata["command"] as? [String], !parts.isEmpty {
+      command = parts.joined(separator: " ")
+    } else {
+      command = workApprovalInputCommand(input)
+    }
+    let paths = metadata["paths"] as? [String] ?? []
+    let path = paths.isEmpty
+      ? optionalString(input?["file_path"]) ?? optionalString(input?["path"]) ?? optionalString(metadata["blockedPath"])
+      : paths.joined(separator: "\n")
+    let subject = command ?? optionalString(metadata["subjectText"]) ?? path
+    // A free-form title can quote a command. Keep hidden characters in the
+    // scanned text below the header, never in an unmarked headline.
+    let safeTitle = workHasHiddenApprovalChars(title) ? nil : title.map(workRedactCommandLine)
+    let headline = safeTitle ?? (command == nil ? "Allow this action?" : "Run this command?")
+    // A plain Codex approval supports a session grant. Don't infer one for
+    // an MCP server or another provider from the presence of an Allow button.
+    let source = optionalString(request["source"]) ?? fallbackProvider
+    let codex = providerFamilyKey(source) == "codex" && workBoolValue(metadata["mcpElicitation"]) != true
+    let canRemember = workBoolValue(metadata["persistenceSupported"]) ?? codex
+    let rememberLabel = command == nil ? WorkAgentCardLabels.allowServerForChat : WorkAgentCardLabels.allowCommandForChat
+    return WorkAgentCardModel(
+      kind: .approve, headline: headline, detail: safeTitle == nil ? title : nil,
+      serverName: optionalString(metadata["serverName"]),
+      subjectVerbatim: subject,
+      allowForChatLabel: canRemember ? rememberLabel : nil,
+      subjectLabel: tool,
+      timeLimit: workReadAgentCardTimeLimit(metadata),
+      about: WorkApprovalAbout(kind: command == nil ? .agent : .command)
+    )
+  }
 }
 
 /// An option that switches the agent's mode instead of answering this call
@@ -2410,7 +2789,7 @@ func workReadMcpAgentCard(detail: String?) -> WorkAgentCardModel? {
 }
 
 /// An approval or permission the agent card frame draws (its descriptor's
-/// `approve` or `link` body). Nil on an older host, which keeps its old card.
+/// `approve` or `link` body). Older approvals derive a display card separately.
 func workReadApproveAgentCard(detail: String?) -> WorkAgentCardModel? {
   workReadAgentCard(detail: detail).flatMap { $0.kind == .link || $0.kind == .approve ? $0 : nil }
 }
@@ -2478,6 +2857,7 @@ func workPendingQuestionEntry(
   fallbackQuestionText: String? = nil
 ) -> WorkPendingQuestion {
   let questionId = optionalString(object["id"])
+    ?? optionalString(object["questionId"])
     ?? optionalString(fallback["id"])
     ?? (index == 0 ? "response" : "response-\(index)")
   let questionText = optionalString(object["question"])
@@ -2504,7 +2884,7 @@ func workPendingQuestionEntry(
     questionId: questionId,
     question: questionText,
     options: options,
-    allowsFreeform: allowsFreeform,
+    allowsFreeform: optionalString(fallback["kind"])?.lowercased() == "approval" ? false : allowsFreeform,
     header: header,
     defaultAssumption: defaultAssumption,
     impact: impact,
@@ -2566,12 +2946,68 @@ func workReadCloudLaneApproval(_ request: [String: Any]) -> WorkCloudLaneApprova
   )
 }
 
+/// A connect card (`IntegrationConnectRequestCard` in
+/// apps/desktop/src/shared/integrationConnect.ts). The host's questions ask
+/// only for keys: a sign-in is not a question, the card runs it and answers
+/// with the method alone.
+func workReadConnectCard(_ request: [String: Any]) -> WorkConnectCardModel? {
+  guard let metadata = request["providerMetadata"] as? [String: Any],
+        let card = metadata["integrationConnectRequest"] as? [String: Any],
+        let provider = optionalString(card["provider"]) else { return nil }
+  // No list: every method.
+  let methods = card["methods"] as? [String]
+  return WorkConnectCardModel(
+    reason: optionalString(card["reason"]),
+    offersLinearSignIn: provider == "linear" && methods?.contains("oauth") != false,
+    staysOnComputer: optionalString(card["savedNote"]) != nil
+  )
+}
+
+/// A launch may also carry its launch ID as cliWaitSessionId. It has no child to open yet.
+func pendingWorkSessionCard(_ request: [String: Any], itemId: String) -> WorkPendingInputItem? {
+  guard let metadata = request["providerMetadata"] as? [String: Any] else { return nil }
+  func decode<T: Decodable>(_ type: T.Type, _ raw: Any) -> T? {
+    guard let object = raw as? [String: Any],
+          let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+    return try? JSONDecoder().decode(type, from: data)
+  }
+  let card: WorkPendingSessionCard
+  if let raw = metadata["cloudLaunchSignIn"], !(raw is NSNull) {
+    if let launch = decode(WorkPendingSessionCard.Launch.self, raw),
+       nonEmptyTrimmed(launch.launchId) != nil, nonEmptyTrimmed(launch.signIn.provider) != nil {
+      card = .signIn(launch)
+    } else {
+      card = .unavailable
+    }
+  } else if let child = metadata["cliWaitSessionId"] as? String {
+    card = nonEmptyTrimmed(child).map(WorkPendingSessionCard.openSession) ?? .unavailable
+  } else if let raw = metadata["cliCard"], !(raw is NSNull) {
+    if let payload = decode(AgentChatAdeCardPayload.self, raw) {
+      card = .display(makeWorkAdeCardModel(from: payload))
+    } else {
+      card = .unavailable
+    }
+  } else {
+    return nil
+  }
+  let title = optionalString(request["title"]) ?? optionalString(request["description"]) ?? "Session needs you"
+  return .sessionCard(id: itemId, title: title, card: card)
+}
+
 func pendingWorkQuestionFromApproval(
   description: String,
   detail: String?,
   itemId: String
 ) -> WorkPendingQuestionModel? {
   guard let detailObject = workJSONObject(from: detail) else { return nil }
+  if let request = detailObject["request"] as? [String: Any],
+     pendingWorkSessionCard(request, itemId: itemId) != nil { return nil }
+  return pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId, detailObject: detailObject)
+}
+
+func pendingWorkQuestionFromApproval(
+  description: String, detail: String?, itemId: String, detailObject: [String: Any]
+) -> WorkPendingQuestionModel? {
   if let request = detailObject["request"] as? [String: Any] {
     let kind = optionalString(request["kind"])?.lowercased() ?? ""
     let rawQuestions = request["questions"] as? [[String: Any]] ?? []
@@ -2585,19 +3021,10 @@ func pendingWorkQuestionFromApproval(
        let card = workReadApproveAgentCard(detail: detail), card.kind == .approve, card.choices != nil {
       return nil
     }
-    // An `approval` request whose questions offer nothing to pick is a verdict,
-    // not a question: Pi's bash/edit/write gate ships exactly one freeform entry
-    // and expects accept / accept-for-session / decline back. Rendering it as a
-    // question card would replace those controls with a text field where any
-    // typed answer submits as `accept` — an allow the user never chose. Claude's
-    // approvals carry Allow / Allow for Session / Deny as options and keep the
-    // question card, which is where those controls come from.
-    let hasSelectableOptions = rawQuestions.contains { ($0["options"] as? [Any])?.isEmpty == false }
-      || (request["options"] as? [Any])?.isEmpty == false
-    if kind == "approval", !hasSelectableOptions { return nil }
-    guard kind == "question" || kind == "structured_question" || !rawQuestions.isEmpty else {
-      return nil
-    }
+    // Only older approval cards with explicit choices use this renderer.
+    // A questions array alone never makes a permission or plan a question.
+    let legacyChoices = kind == "approval" && !rawQuestions.isEmpty
+    guard kind == "question" || kind == "structured_question" || legacyChoices else { return nil }
     let source: [[String: Any]] = rawQuestions.isEmpty ? [[:]] : rawQuestions
     let questions = source.enumerated().map { index, raw in
       workPendingQuestionEntry(
@@ -2607,6 +3034,7 @@ func pendingWorkQuestionFromApproval(
         fallbackQuestionText: description
       )
     }
+    if legacyChoices, questions.contains(where: { $0.options.isEmpty }) { return nil }
     return WorkPendingQuestionModel(
       id: itemId,
       questions: questions,
@@ -2621,8 +3049,10 @@ func pendingWorkQuestionFromApproval(
       dismissible: workReadIsDismissible([request]),
       isCloudApproval: workReadIsCloudApproval(request),
       cloudLaneApproval: workReadCloudLaneApproval(request),
+      claudeCloudSignIn: ((request["providerMetadata"] as? [String: Any])?["claude_cloud_sign_in"] as? [String: Any])?.compactMapValues { $0 as? String },
       applePlanCard: workReadApplePlanCard(request),
-      scoutTextingCard: workReadScoutTextingCard(request)
+      scoutTextingCard: workReadScoutTextingCard(request),
+      connectCard: workReadConnectCard(request)
     )
   }
 
@@ -2632,7 +3062,7 @@ func pendingWorkQuestionFromApproval(
     ?? optionalString(request["toolName"])
     ?? ""
   let questionText = optionalString(detailObject["question"]) ?? description
-  guard isQuestionInputToolName(tool), !questionText.isEmpty else {
+  guard workAllowsLegacyQuestion(detailObject), isQuestionInputToolName(tool), !questionText.isEmpty else {
     return nil
   }
   let options = (detailObject["options"] as? [Any] ?? [])
@@ -2659,6 +3089,13 @@ func pendingWorkQuestionFromApproval(
   )
 }
 
+/// Legacy question tools can omit the kind, but cannot override an explicit gate.
+private func workAllowsLegacyQuestion(_ object: [String: Any]) -> Bool {
+  guard let raw = object["kind"] else { return true }
+  let kind = optionalString(raw)?.lowercased()
+  return kind == "question" || kind == "structured_question"
+}
+
 /// Fallback parser for ask_user invocations that arrive as raw `tool_call` envelopes
 /// without a wrapping `approval_request`. Returns nil unless the call is still pending
 /// (no matching tool_result yet).
@@ -2671,6 +3108,7 @@ func pendingWorkQuestionFromAskUserToolCall(
   // (same shape as desktop approval detail), so read both legacy flat shape
   // and the nested shape used by current request handlers.
   let request = object["request"] as? [String: Any] ?? [:]
+  guard workAllowsLegacyQuestion(object), workAllowsLegacyQuestion(request) else { return nil }
   let sourceObject = !request.isEmpty ? request : object
   let rawQuestions = sourceObject["questions"] as? [[String: Any]] ?? []
   let source: [[String: Any]] = rawQuestions.isEmpty ? [sourceObject] : rawQuestions
@@ -2825,16 +3263,6 @@ func pendingWorkModelSelectionFromApproval(
   )
 }
 
-/// Raw pending-input derivation: every gate the transcript still implies, in the
-/// order it was requested, together with the subset that was swept at a turn
-/// boundary (or by its tool resolving) WITHOUT a `pending_input_resolved`
-/// receipt to prove it.
-///
-/// Mirrors the desktop `DerivedPendingInput.sweptWithoutReceipt` split in
-/// `pendingInput.ts`. Nothing renders this directly — every reader goes through
-/// `resolved(hostPendingInputItemId:)`, because only the session summary can say
-/// whether a receipt-less sweep was right. See "Pending input derivation" in
-/// `docs/features/chat/README.md`.
 /// Who raised a card inside a chat: one of its provider-native subagents. The
 /// card still belongs to the chat and is answered there. Desktop parity:
 /// `PendingInputSubagent` in `shared/types/chat.ts`.
@@ -2874,12 +3302,19 @@ func workWaitingSubagentKeys(
   return Set(open.compactMap { queue.subagentByItemId[$0.itemId]?.key })
 }
 
+/// A sweep retains the record so the host can still name it as blocking.
+/// Transcript-only readers use liveItems. The session view reconciles the
+/// same records against the host, matching Desktop's resolvePendingInputs.
 struct WorkPendingInputQueue: Equatable {
   var items: [WorkPendingInputItem]
   var sweptItemIds: Set<String>
   /// The provider-native subagent that raised each card (`detail.request.subagent`),
   /// by item id. A card missing here is the chat's own agent's.
   var subagentByItemId: [String: WorkPendingSubagent] = [:]
+  /// Local identities include swept and timed-out cards. RPCs still use itemId.
+  var occurrenceByItemId: [String: String] = [:]
+  /// Closed cards that still say "Timed out". Never answerable.
+  var timedOut: [WorkPendingInputItem] = []
 
   static let empty = WorkPendingInputQueue(items: [], sweptItemIds: [])
 
@@ -2897,9 +3332,8 @@ struct WorkPendingInputQueue: Equatable {
   /// `pendingInputItemId` can rescue a card swept without a receipt, so a gate
   /// the host has stopped claiming stays swept — that is what keeps a genuinely
   /// stale provider approval (its tool resolved, leaving no receipt) out of the
-  /// strip. The host names at most one item, so two live-at-once swept cards
-  /// reveal one at a time; harmless, because the strip draws `first` and the
-  /// "needs you" row badge reads the session's own pending/attention state.
+  /// strip. The host can rescue at most one swept item. That claim alone
+  /// does not start a new occurrence.
   func resolved(hostPendingInputItemId: String?) -> [WorkPendingInputItem] {
     guard !sweptItemIds.isEmpty else { return items }
     let trimmed = hostPendingInputItemId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2917,93 +3351,9 @@ func derivePendingWorkInputs(from transcript: [WorkChatEnvelope]) -> [WorkPendin
 }
 
 func deriveWorkPendingInputQueue(from transcript: [WorkChatEnvelope]) -> WorkPendingInputQueue {
-  let sweepState = workPendingInputSweepState(from: transcript)
-  let openIds = sweepState.allItemIds
-  var seen = Set<String>()
-  var results: [WorkPendingInputItem] = []
-  // Question text of every gate that arrived wrapped in an `approval_request` /
-  // `structured_question`, and of every one derived from a bare `tool_call`.
-  // A host that wraps its ask still emits the raw tool call for it under a
-  // DIFFERENT item id — Pi does: the SDK's `tool_execution_start` carries the
-  // tool-call id while its UI bridge registers the gate under a fresh request
-  // id — so id-based dedupe cannot see they are one ask. The raw card is the
-  // unanswerable one (no gate is registered under the tool-call id, so a reply
-  // is discarded), and it sorts first, which is why it must be dropped rather
-  // than merely deprioritised.
-  var wrappedQuestionTexts = Set<String>()
-  var rawToolCallQuestionTexts: [String: Set<String>] = [:]
-  var subagentByItemId: [String: WorkPendingSubagent] = [:]
-  for envelope in sortedWorkChatEnvelopes(transcript) {
-    switch envelope.event {
-    case .approvalRequest(let description, let detail, let itemId, _):
-      guard openIds.contains(itemId), !seen.contains(itemId) else { continue }
-      seen.insert(itemId)
-      if let subagent = workPendingSubagent(detail: detail) {
-        subagentByItemId[itemId] = subagent
-      }
-      if let modelSelection = pendingWorkModelSelectionFromApproval(description: description, detail: detail, itemId: itemId) {
-        results.append(.modelSelection(modelSelection))
-      } else if let planApproval = pendingWorkPlanApprovalFromApproval(description: description, detail: detail, itemId: itemId) {
-        results.append(.planApproval(planApproval))
-      } else if let question = pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId) {
-        if workPendingQuestionWrapsAskUserTool(detail: detail) {
-          wrappedQuestionTexts.formUnion(workPendingQuestionTexts(question))
-        }
-        results.append(.question(question))
-      } else if let permission = pendingWorkPermissionFromApproval(description: description, detail: detail, itemId: itemId) {
-        results.append(.permission(permission))
-      } else {
-        results.append(.approval(WorkPendingApprovalModel(
-          id: itemId,
-          description: description,
-          detail: detail,
-          title: workPendingApprovalTitle(detail: detail),
-          agentCard: workReadApproveAgentCard(detail: detail)
-        )))
-      }
-    case .structuredQuestion(let question, let options, let itemId, _):
-      guard openIds.contains(itemId), !seen.contains(itemId) else { continue }
-      seen.insert(itemId)
-      let entry = WorkPendingQuestion(
-        questionId: "response",
-        question: question,
-        options: options,
-        allowsFreeform: true
-      )
-      let model = WorkPendingQuestionModel(id: itemId, questions: [entry])
-      results.append(.question(model))
-    case .toolCall(let tool, let argsText, let itemId, _, _):
-      guard openIds.contains(itemId), !seen.contains(itemId) else { continue }
-      guard isQuestionInputToolName(tool) else { continue }
-      guard let question = pendingWorkQuestionFromAskUserToolCall(argsText: argsText, itemId: itemId) else { continue }
-      seen.insert(itemId)
-      rawToolCallQuestionTexts[itemId] = workPendingQuestionTexts(question)
-      results.append(.question(question))
-    default:
-      continue
-    }
-  }
-  let items: [WorkPendingInputItem]
-  if rawToolCallQuestionTexts.isEmpty || wrappedQuestionTexts.isEmpty {
-    items = results
-  } else {
-    items = results.filter { item in
-      guard case .question(let model) = item,
-            let rawTexts = rawToolCallQuestionTexts[model.id]
-      else {
-        return true
-      }
-      return rawTexts.isDisjoint(with: wrappedQuestionTexts)
-    }
-  }
-  guard !sweepState.sweptItemIds.isEmpty else {
-    return WorkPendingInputQueue(items: items, sweptItemIds: [], subagentByItemId: subagentByItemId)
-  }
-  return WorkPendingInputQueue(
-    items: items,
-    sweptItemIds: sweepState.sweptItemIds.intersection(items.map(\.itemId)),
-    subagentByItemId: subagentByItemId
-  )
+  var fold = ChatThreadTimelineFold.WorkPendingInputFold()
+  for envelope in sortedWorkChatEnvelopes(transcript) { fold.consume(envelope) }
+  return fold.finish()
 }
 
 /// Comparable question text for one gate, used to recognise the same ask
@@ -3146,8 +3496,11 @@ private func computeNormalizedWorkToolIdentity(_ tool: String) -> String {
 /// Ordered list of queued steer messages (user messages with `deliveryState == "queued"` and a
 /// `steerId`). Removed once a `system_notice` referencing the same steerId arrives (desktop emits
 /// one for both "cancelled" and "delivering") or once the event graduates out of the queued state.
+/// A message that DAEX itself put in the queue (a wake, a child's report) is left out: the person
+/// did not queue it.
 func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendingSteerModel] {
   var queue: [String: WorkPendingSteerModel] = [:]
+  var automatic = Set<String>()
   var order: [String] = []
   var resolved = Set<String>()
   var queuedSteerIdsByText: [String: Set<String>] = [:]
@@ -3166,6 +3519,7 @@ func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendin
     case .userMessage(let text, let attachments, let turnId, let steerId, let deliveryState, _):
       if let steerId, deliveryState == "queued", !resolved.contains(steerId) {
         if queue[steerId] == nil, !order.contains(steerId) { order.append(steerId) }
+        if envelope.userMessageIsAutomatic { automatic.insert(steerId) }
         queue[steerId] = WorkPendingSteerModel(
           id: steerId,
           text: text,
@@ -3217,6 +3571,7 @@ func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendin
         resolved.remove(steer.steerId)
         order.removeAll { $0 == steer.steerId }
         order.append(steer.steerId)
+        if steer.automatic { automatic.insert(steer.steerId) }
         let normalizedText = normalizedQueuedSteerText(steer.text)
         if !normalizedText.isEmpty {
           queuedSteerIdsByText[normalizedText, default: []].insert(steer.steerId)
@@ -3254,7 +3609,7 @@ func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendin
       continue
     }
   }
-  return order.compactMap { queue[$0] }
+  return order.compactMap { automatic.contains($0) ? nil : queue[$0] }
 }
 
 private extension Dictionary where Key == String, Value == Set<String> {
@@ -3281,7 +3636,7 @@ func workIsRestoredQueueRecovery(kind: String, message: String) -> Bool {
 }
 
 /// The steers a restored `queue_recovery` put back (`restoredSteers` in its detail).
-func workRestoredQueueSteers(from detail: String?) -> [(steerId: String, text: String, attachments: [AgentChatFileRef]?)] {
+func workRestoredQueueSteers(from detail: String?) -> [(steerId: String, text: String, attachments: [AgentChatFileRef]?, automatic: Bool)] {
   guard let restored = workJSONObject(from: detail)?["restoredSteers"] as? [[String: Any]] else { return [] }
   return restored.compactMap { steer in
     guard let steerId = steer["steerId"] as? String, !steerId.isEmpty else { return nil }
@@ -3289,7 +3644,7 @@ func workRestoredQueueSteers(from detail: String?) -> [(steerId: String, text: S
       guard let path = ref["path"] as? String, let type = ref["type"] as? String else { return nil }
       return AgentChatFileRef(path: path, type: type, url: ref["url"] as? String)
     }
-    return (steerId, steer["text"] as? String ?? "", attachments?.isEmpty == false ? attachments : nil)
+    return (steerId, steer["text"] as? String ?? "", attachments?.isEmpty == false ? attachments : nil, steer["automatic"] as? Bool == true)
   }
 }
 
@@ -3364,25 +3719,11 @@ func workSystemNoticeResolvesQueuedSteer(_ message: String) -> Bool {
     || normalized.contains("no longer queued")
 }
 
-/// Ids the transcript still implies are open, split by how sure it is.
-///
-/// `openItemIds` is proof: nothing in the transcript says the gate is over.
-/// `sweptItemIds` is only evidence — a turn boundary passed, or the tool sharing
-/// the gate's itemId resolved — with no `pending_input_resolved` receipt to
-/// confirm it. A swept id is dead to every transcript-only reader and revivable
-/// by exactly one thing: the session summary's `pendingInputItemId`.
-struct WorkPendingInputSweepState: Equatable {
-  var openItemIds: Set<String>
-  var sweptItemIds: Set<String>
-
-  var allItemIds: Set<String> { openItemIds.union(sweptItemIds) }
-}
-
 /// Ids of pending inputs the transcript can prove are still open. Swept-without-
 /// receipt ids are deliberately excluded: callers with no session summary to
 /// reconcile against must not treat mere evidence as proof.
 func pendingWorkInputItemIds(from transcript: [WorkChatEnvelope]) -> Set<String> {
-  workPendingInputSweepState(from: transcript).openItemIds
+  Set(derivePendingWorkInputs(from: transcript).map(\.itemId))
 }
 
 /// True when an approval/question card intentionally outlives a later parent
@@ -3434,125 +3775,13 @@ func workApprovalOutlivesStoppedTurn(detail: String?, parsedQuestion: WorkPendin
 }
 
 /// True when a non-silent turn start (`status: started`) supersedes an earlier
-/// blocking card from a previous turn (different or missing `turnId`). Shared
-/// by `workPendingInputSweepState` and `ChatThreadTimelineFold.WorkPendingInputFold`.
+/// blocking card from a previous turn (different or missing turnId).
 func workPendingInputSupersededByTurnStart(cardTurnId: String?, startedTurnId: String?) -> Bool {
   let cardTrimmed = cardTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
   let startedTrimmed = startedTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
   let cardNonEmpty = (cardTrimmed?.isEmpty == false) ? cardTrimmed : nil
   let startedNonEmpty = (startedTrimmed?.isEmpty == false) ? startedTrimmed : nil
   return cardNonEmpty == nil || startedNonEmpty == nil || cardNonEmpty != startedNonEmpty
-}
-
-func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPendingInputSweepState {
-  var approvals: [String: String?] = [:]
-  var questions: [String: String?] = [:]
-  var outlivesTurnStartItemIds = Set<String>()
-  var outlivesStoppedTurnItemIds = Set<String>()
-  // Recorded, not applied. Cleared by a re-request under the same id (a fresh
-  // ask is not a swept one) and by a receipt (which deletes outright).
-  var swept = Set<String>()
-
-  func sweep(_ itemId: String) {
-    guard approvals.keys.contains(itemId) || questions.keys.contains(itemId) else { return }
-    swept.insert(itemId)
-  }
-
-  for envelope in sortedWorkChatEnvelopes(transcript) {
-    switch envelope.event {
-    case .approvalRequest(let description, let detail, let itemId, let turnId):
-      let parsedQuestion = pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId)
-      if parsedQuestion != nil {
-        questions.updateValue(turnId, forKey: itemId)
-      } else {
-        approvals.updateValue(turnId, forKey: itemId)
-      }
-      if workApprovalOutlivesTurnStart(detail: detail, parsedQuestion: parsedQuestion) {
-        outlivesTurnStartItemIds.insert(itemId)
-      } else {
-        outlivesTurnStartItemIds.remove(itemId)
-      }
-      if workApprovalOutlivesStoppedTurn(detail: detail, parsedQuestion: parsedQuestion) {
-        outlivesStoppedTurnItemIds.insert(itemId)
-      } else {
-        outlivesStoppedTurnItemIds.remove(itemId)
-      }
-      swept.remove(itemId)
-    case .structuredQuestion(_, _, let itemId, let turnId):
-      questions.updateValue(turnId, forKey: itemId)
-      outlivesTurnStartItemIds.remove(itemId)
-      outlivesStoppedTurnItemIds.remove(itemId)
-      swept.remove(itemId)
-    case .toolCall(let tool, let argsText, let itemId, _, let turnId):
-      if isQuestionInputToolName(tool),
-         pendingWorkQuestionFromAskUserToolCall(argsText: argsText, itemId: itemId) != nil {
-        questions.updateValue(turnId, forKey: itemId)
-        outlivesTurnStartItemIds.remove(itemId)
-        outlivesStoppedTurnItemIds.remove(itemId)
-        swept.remove(itemId)
-      }
-    case .pendingInputResolved(let itemId, _, _):
-      // A hard delete, not a sweep: this is an explicit receipt.
-      approvals.removeValue(forKey: itemId)
-      questions.removeValue(forKey: itemId)
-      outlivesTurnStartItemIds.remove(itemId)
-      outlivesStoppedTurnItemIds.remove(itemId)
-      swept.remove(itemId)
-    case .toolResult(_, _, let itemId, _, _, _, _, _),
-         .command(_, _, _, _, let itemId, _, _, _),
-         .fileChange(_, _, _, _, let itemId, _):
-      // A provider approval shares its tool call's itemId, so the tool resolving
-      // moots it — but leaves no receipt, so this is evidence and not proof.
-      sweep(itemId)
-    case .status(let turnStatus, _, let turnId):
-      // A later non-silent turn starting is evidence that any earlier turn's
-      // receiptless blocking card is over (older hosts could clear a
-      // restart-preserved wait without writing `pending_input_resolved`). Only
-      // a sweep — the host's `pendingInputItemId` still brings back any active
-      // card.
-      if turnStatus == "started", envelope.statusSilentTurn != true {
-        let openItemIds = Set(envelope.statusOpenPendingInputItemIds ?? [])
-        for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
-          if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
-            sweep(itemId)
-          }
-        }
-        for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
-          if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
-            sweep(itemId)
-          }
-        }
-      }
-    case .done(let status, _, _, let turnId, _, _, _):
-      if status == "completed" {
-        // Approvals only, and only this turn's; questions outlive their turn.
-        // An id that is ALSO registered as a question keeps that registration —
-        // matching the pre-sweep code, which dropped the approvals entry and
-        // left the questions one standing.
-        //
-        // Narrower than desktop's `keepAfterCompletedTurn`, which also spares a
-        // `plan_approval` (Codex raises one AFTER its turn completes). Here a
-        // plan gate is classified as an approval and so gets swept — which is
-        // now safe rather than wrong, because the host naming it in
-        // `pendingInputItemId` brings it straight back.
-        for (itemId, itemTurnId) in approvals where itemTurnId == turnId {
-          guard !questions.keys.contains(itemId) else { continue }
-          sweep(itemId)
-        }
-      } else {
-        for itemId in approvals.keys where !outlivesStoppedTurnItemIds.contains(itemId) { sweep(itemId) }
-        for itemId in questions.keys where !outlivesStoppedTurnItemIds.contains(itemId) { sweep(itemId) }
-      }
-    default:
-      continue
-    }
-  }
-
-  let all = Set(approvals.keys).union(questions.keys)
-  return WorkPendingInputSweepState(
-    openItemIds: all.subtracting(swept),
-    sweptItemIds: swept.intersection(all)
-  )
 }
 
 func sortedWorkChatEnvelopes(_ transcript: [WorkChatEnvelope]) -> [WorkChatEnvelope] {

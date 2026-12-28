@@ -596,6 +596,59 @@ describe("createSyncRemoteCommandService", () => {
       );
       expect(cleanupLaneEnvironment).toHaveBeenCalledWith(lane, envInitConfig);
       expect(release).toHaveBeenCalledWith("lane-1");
+
+      const checked = { checkedLaneId: "lane-1", keepChats: true, deleteRemoteBranch: true };
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", checked))).rejects.toThrow(/confirmed branch/);
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", { ...checked, expectedBranchRef: "feature/a" }));
+      expect(laneService.delete).toHaveBeenCalledTimes(2);
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({ laneId: "lane-1", expectedBranchRef: "feature/a", keepChats: true, deleteRemoteBranch: true }),
+        { teardownEnv: expect.any(Function) },
+      );
+
+      // Whole-lane Delete Lead requests bind expectedSessionIds strictly through checkedLeadLaneId.
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: ["s-1"],
+      }))).rejects.toThrow(/checkedLeadLaneId/);
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLeadLaneId: "lane-1", laneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: ["s-1"],
+      }))).rejects.toThrow(/one laneId/);
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLeadLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: ["s-1", ""],
+      }))).rejects.toThrow(/valid session IDs/);
+      expect(laneService.delete).toHaveBeenCalledTimes(2);
+
+      // A list can remove vanished lanes before the host checks the confirmed roster.
+      laneService.list.mockClear();
+      laneService.getSummary.mockResolvedValue(lane);
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLeadLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: [], keepChats: true,
+      }));
+      expect(laneService.list).not.toHaveBeenCalled();
+      expect(laneService.getSummary).toHaveBeenCalledWith("lane-1", { includeStatus: false });
+      expect(laneService.delete).toHaveBeenCalledTimes(3);
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({ laneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: [], keepChats: true }),
+        { teardownEnv: expect.any(Function) },
+      );
+      expect(laneService.delete.mock.calls[2]![0]).not.toHaveProperty("checkedLeadLaneId");
+
+      // Multi-branch & branch-mismatch delete args forward cleanly across mobile/web sync RPC.
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        laneId: "lane-1",
+        allowBranchMismatch: true,
+        extraLocalBranches: ["feat/hotfix", "  ", 42],
+        extraRemoteBranches: ["feat/hotfix"],
+      }));
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          laneId: "lane-1",
+          allowBranchMismatch: true,
+          extraLocalBranches: ["feat/hotfix"],
+          extraRemoteBranches: ["feat/hotfix"],
+        }),
+        { teardownEnv: expect.any(Function) },
+      );
     });
   });
 
@@ -853,6 +906,7 @@ describe("createSyncRemoteCommandService", () => {
           command: "codex",
           startupCommand: expect.stringContaining("codex"),
         }),
+        undefined,
       );
       const createCall = ptyService.create.mock.calls.at(-1)?.[0];
       expect(createCall?.args).toEqual(expect.arrayContaining(["--model", "gpt-5.5", "-c", "model_reasoning_effort=\"xhigh\"", "-c", "service_tier=\"default\""]));
@@ -926,6 +980,7 @@ describe("createSyncRemoteCommandService", () => {
         expect.not.objectContaining({
           startupCommand: "rm -rf nope",
         }),
+        undefined,
       );
       expect(ptyService.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -933,6 +988,7 @@ describe("createSyncRemoteCommandService", () => {
           title: "Shell",
           toolType: "shell",
         }),
+        undefined,
       );
       const call = ptyService.create.mock.calls.at(-1)?.[0];
       expect(call?.command).toBeTruthy();

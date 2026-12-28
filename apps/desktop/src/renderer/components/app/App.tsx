@@ -27,8 +27,10 @@ import { AppShell } from "./AppShell";
 import {
   ACCOUNT_SETTINGS_ROUTE,
   isMachineSelectableSettingsTab,
+  resolveSettingsLink,
   resolveSettingsTab,
-  settingsEntryById,
+  settingsLinkRoute,
+  settingsLinkTab,
 } from "../settings/settingsManifest";
 import { openPlaceById } from "../../../shared/openPlaces";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
@@ -116,8 +118,10 @@ import { linearIssueRef } from "../../../shared/issueRefs";
 import { openIssueRef } from "../../lib/issueNavigation";
 import { openLaneInLanesTabPath, openLaneOnMachinePath } from "../../lib/laneNavigation";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { withOptionalChunkImport } from "../../lib/staleChunkReload";
+import { captureError } from "../../../shared/sentry/capture";
 import { whenBootPriorityOpen } from "../../webclient/adapter/infra/bootPriority";
-import { preloadRoute, registerRoutePreload, scheduleQuietRoutePreload } from "../../lib/routePreload";
+import { createRouteChunkLoader, preloadRoute, registerRoutePreload, scheduleQuietRoutePreload } from "../../lib/routePreload";
 import { hydrateFastModeEnabled } from "../../lib/fastModePolicy";
 import { cn } from "../ui/cn";
 import { isInParkedSurface, parkedSurfaceProps, useParkedSurfaceFocus } from "../../lib/parkedSurface";
@@ -136,20 +140,24 @@ import {
   subscribeProjectOriginMemory,
 } from "../lanes/laneMachines";
 
+// Vite fires preloadError before the import rejects. A speculative download
+// must not reload the page while someone is working on a different screen.
+function warmRouteChunk<T>(load: () => Promise<T>): Promise<T> {
+  if (!isWebClientMode()) return load();
+  return withOptionalChunkImport(load).catch((error) => {
+    captureError(error, { handled: true, level: "warning", tags: { area: "route_preload" } });
+    throw error;
+  });
+}
+
 function createPreloadableRoute<TProps extends object>(
   loadModule: () => Promise<{ default: React.ComponentType<TProps> }>,
 ) {
   let resolved: React.ComponentType<TProps> | null = null;
-  let loadPromise: Promise<{ default: React.ComponentType<TProps> }> | null = null;
-  const load = () => {
-    if (!loadPromise) {
-      loadPromise = loadModule().then((module) => {
-        resolved = module.default;
-        return module;
-      });
-    }
-    return loadPromise;
-  };
+  const { load, preload } = createRouteChunkLoader(() => loadModule().then((module) => {
+    resolved = module.default;
+    return module;
+  }), warmRouteChunk);
   const LazyComponent = React.lazy(load);
   const Component = (props: TProps) => {
     const Resolved = resolved;
@@ -158,12 +166,12 @@ function createPreloadableRoute<TProps extends object>(
       ? React.createElement(Resolved as React.ComponentType<object>, routeProps)
       : React.createElement(LazyComponent as unknown as React.ComponentType<object>, routeProps);
   };
-  return { Component, preload: load };
+  return { Component, preload };
 }
 
 // "What's new" (its pages and the bundled release notes) loads after the first
 // paint settles, or at once when something asks for it (`whatsNewEvents`).
-const AnnouncementsHost = React.lazy(() =>
+const { Component: AnnouncementsHost, preload: preloadAnnouncementsHost } = createPreloadableRoute<Record<string, never>>(() =>
   import("../announcements/AnnouncementsHost").then((m) => ({ default: m.AnnouncementsHost }))
 );
 
@@ -181,15 +189,26 @@ function AnnouncementsHostLoader() {
       requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
       cancelIdleCallback?: (handle: number) => void;
     };
+    let cancelled = false;
+    const mount = () => {
+      if (!cancelled) setLoad(true);
+    };
+    const onIdle = () => {
+      // A failed idle download stays unmounted. An explicit request can
+      // still mount the host and invoke the normal chunk recovery path.
+      if (isWebClientMode()) void preloadAnnouncementsHost().then(mount, () => undefined);
+      else mount();
+    };
     let cancelScheduled: () => void;
     if (typeof idleWindow.requestIdleCallback === "function") {
-      const handle = idleWindow.requestIdleCallback(() => setLoad(true), { timeout: 3_000 });
+      const handle = idleWindow.requestIdleCallback(onIdle, { timeout: 3_000 });
       cancelScheduled = () => idleWindow.cancelIdleCallback?.(handle);
     } else {
-      const handle = window.setTimeout(() => setLoad(true), 1_500);
+      const handle = window.setTimeout(onIdle, 1_500);
       cancelScheduled = () => window.clearTimeout(handle);
     }
     return () => {
+      cancelled = true;
       unsubscribe();
       cancelScheduled();
     };
@@ -699,18 +718,29 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
   }, [onNewChatPage]);
   React.useEffect(() => {
     if (!onNewChatPage) return undefined;
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      if (!ctoWarm) React.startTransition(() => setCtoWarm(true));
-      else {
+      if (!ctoWarm) {
+        const mount = () => {
+          if (!cancelled) React.startTransition(() => setCtoWarm(true));
+        };
+        // The hidden Scout mounts before the idle route preloads. Let the
+        // optional loader own its import, leaving recovery to an explicit open.
+        if (isWebClientMode()) void preloadCtoPage().then(mount, () => undefined);
+        else mount();
+      } else {
         const root = workSurfaceRef.current?.querySelector("[data-work-draft-surface]") ?? null;
-        void import("../work/startModeCarry").then((m) => {
+        void warmRouteChunk(() => import("../work/startModeCarry").then((m) => {
           if (root?.isConnected && !isInParkedSurface(root)) m.rehearseStartModeSwitch(root);
-        }).catch(() => {
-          // Optional GPU warmup; ignore chunk-load or runtime failures.
+        })).catch(() => {
+          // The optional rehearsal failed. Web already reported it in warmRouteChunk.
         });
       }
     }, ctoWarm ? 1_000 : 1_500);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [ctoWarm, onNewChatPage]);
   // A control in a held list that opens something on its page (a new chat, the
   // new-lane dialog) brings that page back first, the way a chat row does.
@@ -2579,15 +2609,18 @@ function AppNavigationBridge() {
       // owns its tab and anchor. A Computer page also names its machine, so a
       // chip in a chat on another machine opens that machine's page; a machine
       // this window does not know lands on no machine's page (SettingsPage).
-      const entry = target.entryId ? settingsEntryById(target.entryId) : null;
-      const tab = entry?.tab ?? resolveSettingsTab(target.tab ?? null);
-      const anchor = entry?.anchor ?? target.anchor?.trim();
-      const params = new URLSearchParams();
+      const link = target.entryId ? resolveSettingsLink(target.entryId) : null;
+      const linked = target.entryId
+        ? new URL(settingsLinkRoute({ entryId: target.entryId, projectId: target.settingsProjectId }), "http://ade.local")
+        : null;
+      const tab = link ? settingsLinkTab(link) : resolveSettingsTab(target.tab ?? null);
+      const anchor = linked?.hash.slice(1) || target.anchor?.trim();
+      const params = new URLSearchParams(linked?.search);
       if (tab) params.set("tab", tab);
       const machineId = target.machineId?.trim();
       // Providers with no machine shows every computer, so a link to one
       // provider on This computer names it.
-      const namesMachine = machineId !== THIS_MACHINE_ID || entry?.id.startsWith("agents.provider.") === true;
+      const namesMachine = machineId !== THIS_MACHINE_ID || (link?.kind === "card" && link.entry.id.startsWith("agents.provider."));
       if (tab && machineId && namesMachine && isMachineSelectableSettingsTab(tab)) params.set("machine", machineId);
       // `ade://invite/<CODE>`: Settings › Account reads `invite` and fills its code box.
       const inviteCode = target.inviteCode?.trim();

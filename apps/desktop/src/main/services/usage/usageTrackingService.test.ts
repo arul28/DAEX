@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,61 +13,19 @@ const mockState = vi.hoisted(() => ({
   spawnSync: vi.fn(),
   resolveCodexExecutable: vi.fn(),
   ptySpawn: vi.fn(),
-  securityExitCode: 44,
-  securitySecretExitCode: null as number | null,
-  keychainUnlockState: "unlocked" as "unlocked" | "locked" | "unreadable",
-  securityCalls: [] as string[][],
-  osascriptCalls: 0,
-  onSecuritySpawn: null as ((argv: string[], finish: () => void) => void) | null,
+  probeClaude: vi.fn(),
 }));
 
 vi.mock("node:child_process", async () => {
   const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
-  const { EventEmitter } = await import("node:events");
   return {
     ...actual,
-    spawn: (...args: unknown[]) => {
-      // Claude's keychain login read: exit 44 by default (no such item, so the
-      // file login is used), or a test-configured code (e.g. 0 = metadata present,
-      // 36 = unreadable). No pid, so the reaper signals no real process group.
-      if (args[0] === "/usr/bin/security") {
-        const argv = Array.isArray(args[1]) ? (args[1] as string[]) : [];
-        mockState.securityCalls.push(argv);
-        const isSecretRead = argv.includes("-w");
-        const code = isSecretRead && mockState.securitySecretExitCode !== null
-          ? mockState.securitySecretExitCode
-          : mockState.securityExitCode;
-        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
-        const child = Object.assign(new EventEmitter(), { stdout: stream(), stderr: stream(), pid: undefined, kill: () => true });
-        const finish = () => {
-          child.emit("exit", code);
-          child.emit("close", code);
-        };
-        if (mockState.onSecuritySpawn) {
-          mockState.onSecuritySpawn(argv, finish);
-        } else {
-          queueMicrotask(finish);
-        }
-        return child;
-      }
-      if (args[0] === "/usr/bin/osascript") {
-        mockState.osascriptCalls += 1;
-        const verdict = mockState.keychainUnlockState;
-        const stdout = Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
-        const stderr = Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
-        const child = Object.assign(new EventEmitter(), { stdout, stderr, pid: undefined, kill: () => true });
-        queueMicrotask(() => {
-          stdout.emit("data", Buffer.from(`${verdict}\n`));
-          child.emit("exit", 0);
-          child.emit("close", 0);
-        });
-        return child;
-      }
-      return mockState.spawn(...args);
-    },
+    spawn: (...args: unknown[]) => mockState.spawn(...args),
     spawnSync: (...args: unknown[]) => mockState.spawnSync(...args),
   };
 });
+
+vi.mock("./claudeSdkUsageProbe", () => ({ probeClaudeSdkUsage: mockState.probeClaude }));
 
 // The Claude CLI `/usage` probe runs in a pty: the process boundary.
 vi.mock("node-pty", () => {
@@ -80,8 +38,10 @@ vi.mock("../ai/codexExecutable", () => ({
 }));
 
 import { adeProviderUsageHomes } from "./providerUsageHomes";
-import { claudePollAllowsKeychain, createUsageTrackingService, isAccountRollupFetchResult, recheckSignedOutLogins, reportProviderAccountAuthFailure, reportProviderAccountAuthRestored, _testing } from "./usageTrackingService";
+import { ingestClaudeStatusLineUsage } from "./claudeStatusLineUsage";
+import { noteLiveCodexRateLimit, noteLiveClaudeRateLimit, createUsageTrackingService, isAccountRollupFetchResult, recheckSignedOutLogins, reportProviderAccountAuthFailure, reportProviderAccountAuthRestored, _testing } from "./usageTrackingService";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import type { AdeUsageRollup, UsageSnapshot } from "../../../shared/types/usage";
 import type { ProviderInstance } from "../../../shared/types/providerInstances";
 import type { ProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
@@ -95,15 +55,11 @@ import { createTurnUsageLedger, createTurnUsageLedgerStore } from "./turnUsageLe
 import { runLedgerScanWithCompleteness, usageLedgerTranscriptRootExists, usageLedgerTranscriptRoots } from "./ledgers/localUsageLedgers";
 import { usageLedgerScanners } from "./usageLedgerScanners";
 import { clearProviderAccountCache } from "./providerAccountIdentity";
-import { clearClaudeCredentialCache } from "../ai/providerCredentialSources";
 import type { AdeTurnUsageRecord } from "../../../shared/types";
 
 const {
   calculatePacing,
-  isCodexTokenStale,
-  isTokenExpiredOrExpiring,
   buildProviderWindows,
-  fetchJsonWithRetry,
   pollCodexUsage,
   pollCodexViaCliRpc,
   scanClaudeLogs,
@@ -224,6 +180,7 @@ function createFakeCodexChild({
 }
 
 beforeEach(() => {
+  mockState.probeClaude.mockReset().mockResolvedValue({ windows: [], errors: [], login: "signed_out", errorKind: "auth" });
   mockState.spawn.mockReset();
   mockState.ptySpawn.mockReset();
   mockState.spawnSync.mockReset();
@@ -244,35 +201,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
-});
-
-describe("claudePollAllowsKeychain", () => {
-  it.each([
-    { reason: "automatic", home: undefined, readBefore: false, allowed: false },
-    { reason: "user", home: undefined, readBefore: false, allowed: true },
-    // Once a poll read the default login there, background polls may again:
-    // the cached token expires after about eight hours.
-    { reason: "automatic", home: undefined, readBefore: true, allowed: true },
-    { reason: "automatic", home: "/tmp/claude-1028", readBefore: false, allowed: true },
-    { reason: "automatic", home: "  ", readBefore: false, allowed: false },
-  ] as const)("$reason poll, home $home, read before $readBefore: Keychain $allowed", ({ reason, home, readBefore, allowed }) => {
-    expect(claudePollAllowsKeychain(reason, home, readBefore)).toBe(allowed);
-  });
-});
-
-describe("claudeCliFallbackFitsStatus", () => {
-  it("refuses the CLI fallback for the statuses the account itself caused", () => {
-    // A throttle or a permission refusal is answered the same way for the same
-    // token by `claude /usage`, so the pty fallback would only add a second
-    // request to an account that just asked us to back off.
-    expect(_testing.claudeCliFallbackFitsStatus(429)).toBe(false);
-    expect(_testing.claudeCliFallbackFitsStatus(403)).toBe(false);
-    // Everything else is what the bounded fallback exists for: auth repair,
-    // server faults, transport, and an unrecognized body.
-    expect(_testing.claudeCliFallbackFitsStatus(401)).toBe(true);
-    expect(_testing.claudeCliFallbackFitsStatus(500)).toBe(true);
-    expect(_testing.claudeCliFallbackFitsStatus(0)).toBe(true);
-  });
 });
 
 describe("per-account rate-limit ladder", () => {
@@ -305,47 +233,6 @@ describe("per-account rate-limit ladder", () => {
       errors: [],
     }, 0);
     expect(_testing.accountRateLimitNextAttemptAtMs("claude:ladder", 1)).toBe(0);
-  });
-});
-
-// ── isCodexTokenStale ────────────────────────────────────────────
-
-describe("isCodexTokenStale", () => {
-  it("returns false when no lastRefresh", () => {
-    expect(isCodexTokenStale({ accessToken: "tok" })).toBe(false);
-  });
-
-  it("returns false when token is fresh", () => {
-    expect(
-      isCodexTokenStale({ accessToken: "tok", lastRefresh: Date.now() - 1000 })
-    ).toBe(false);
-  });
-
-  it("returns true when token is older than 8 days", () => {
-    const nineDaysAgo = Date.now() - 9 * 24 * 60 * 60 * 1000;
-    expect(
-      isCodexTokenStale({ accessToken: "tok", lastRefresh: nineDaysAgo })
-    ).toBe(true);
-  });
-});
-
-// ── isTokenExpiredOrExpiring ──────────────────────────────────────
-
-describe("isTokenExpiredOrExpiring", () => {
-  it("returns false when no expiresAt", () => {
-    expect(isTokenExpiredOrExpiring({ accessToken: "tok" })).toBe(false);
-  });
-
-  it("returns false when token is fresh", () => {
-    expect(isTokenExpiredOrExpiring({ accessToken: "tok", expiresAt: Date.now() + 3_600_000 })).toBe(false);
-  });
-
-  it("returns true when token is expired", () => {
-    expect(isTokenExpiredOrExpiring({ accessToken: "tok", expiresAt: Date.now() - 1000 })).toBe(true);
-  });
-
-  it("returns true when token expires within 5 minutes", () => {
-    expect(isTokenExpiredOrExpiring({ accessToken: "tok", expiresAt: Date.now() + 2 * 60_000 })).toBe(true);
   });
 });
 
@@ -414,8 +301,8 @@ describe("pollCodexViaCliRpc", () => {
         id: 1,
         result: {
           rateLimits: {
-            primary: { usedPercent: 17, resetsAt: 1773446952 },
-            secondary: { usedPercent: 64, resetsAt: 1773853354 },
+            primary: { usedPercent: 17, resetsAt: "unknown" },
+            secondary: { usedPercent: 64, reset_at: 1e30 },
           },
         },
       })}\n`,
@@ -439,8 +326,11 @@ describe("pollCodexViaCliRpc", () => {
     expect(fake.written[0]).toMatch(/\n$/);
     expect(fake.written[0]).not.toMatch(/\n\n$/);
     expect(result.errors).toEqual([]);
-    expect(result.windows).toHaveLength(2);
-    expect(result.windows.find((window) => window.windowType === "five_hour")?.percentUsed).toBe(17);
+    expect(result.windows).toMatchObject([
+      { windowType: "five_hour", percentUsed: 17, resetsAt: "", resetsInMs: 0 },
+      { windowType: "weekly", percentUsed: 64, resetsAt: "", resetsInMs: 0 },
+    ]);
+    expect(calculatePacing(result.windows)).toMatchObject({ resetsInHours: 0, etaHours: null });
   });
 
   it("keeps app-server stdin open until a delayed rate-limit reply arrives", async () => {
@@ -450,14 +340,12 @@ describe("pollCodexViaCliRpc", () => {
     const stdinEmitter = new EventEmitter() as any;
     let replyDelivered = false;
     let stdinEndedBeforeReply = false;
-    let replyTimer: ReturnType<typeof setTimeout> | null = null;
 
     stdinEmitter.write = vi.fn(() => true);
     stdinEmitter.end = vi.fn(() => {
       if (!replyDelivered) {
         // A real app-server aborts the in-flight request and exits on EOF.
         stdinEndedBeforeReply = true;
-        if (replyTimer) clearTimeout(replyTimer);
         child.emit("close", 0);
       }
     });
@@ -478,7 +366,8 @@ describe("pollCodexViaCliRpc", () => {
       "data",
       Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id: 0, result: {} })}\n`),
     );
-    replyTimer = setTimeout(() => {
+    stdoutEmitter.emit("data", Buffer.from('{"id":2,"result":{"account":{"type":"chatgpt"}}}\n'));
+    queueMicrotask(() => {
       replyDelivered = true;
       stdoutEmitter.emit(
         "data",
@@ -494,7 +383,7 @@ describe("pollCodexViaCliRpc", () => {
         })}\n`),
       );
       child.emit("close", 0);
-    }, 20);
+    });
 
     const result = await pending;
 
@@ -518,11 +407,8 @@ describe("pollCodexViaCliRpc", () => {
     const result = await pollCodexViaCliRpc(logger as any);
 
     expect(result.windows).toEqual([]);
-    expect(result.errors[0]).toContain("codex: CLI RPC error:");
-    expect(logger.warn).toHaveBeenCalledWith(
-      "usage.poll.codex_cli_rpc_stdin_failed",
-      expect.objectContaining({ error: "EPIPE" }),
-    );
+    expect(result.errorKind).toBe("unavailable");
+    expect(fake.child.kill).toHaveBeenCalledWith("SIGKILL");
   });
 
   it("logs non-zero exits after parsing close output", async () => {
@@ -543,245 +429,50 @@ describe("pollCodexViaCliRpc", () => {
     expect(result.errors).toContain("codex: CLI RPC exited with non-zero code");
     expect(logger.warn).toHaveBeenCalledWith(
       "usage.poll.codex_cli_rpc_non_zero_exit",
-      expect.objectContaining({ exitCode: 1, stderr: "codex said no\n" }),
+      { exitCode: 1 },
     );
   });
 
-  it("preserves Codex HTTP auth failures when CLI fallback cannot return windows", async () => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "expired-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: false,
-      status: 401,
-      json: async () => ({}),
-    }));
-    const fake = createFakeCodexChild({
-      closeCode: 1,
-      stderr: "rpc unavailable\n",
-    });
-    mockState.resolveCodexExecutable.mockReturnValue({
-      path: "codex.exe",
-      source: "tools-cache",
-    });
-    mockState.spawn.mockReturnValue(fake.child);
-
+  it("aborts a real stalled child when its last caller leaves", async () => {
+    setPlatform(originalPlatform);
+    const { spawn } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { detached: originalPlatform !== "win32" });
+    const exited = once(child, "exit");
+    mockState.spawn.mockReturnValue(child);
+    mockState.resolveCodexExecutable.mockReturnValue({ path: process.execPath, source: "path" });
+    const first = new AbortController();
+    const second = new AbortController();
+    const instances = [{ id: "work", label: "Work", isDefault: true, configHome: "/work" }];
+    const poll = (signal: AbortSignal) => pollCodexUsage(createLogger() as any, { reason: "user", signal }, instances);
     try {
-      const logger = createLogger();
-      const result = await pollCodexUsage(logger as any);
-
-      expect(result.windows).toEqual([]);
-      expect(result.errors).toContain("codex: API returned 401");
-      expect(result.errors).toContain("codex: CLI RPC exited with non-zero code");
-    } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it.each([403, 409, 429] as const)("does not spawn the CLI fallback for Codex HTTP %s", async (status) => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "rate-limited-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: false,
-      status,
-      json: async () => ({}),
-    }));
-
-    try {
-      const logger = createLogger();
-      const result = await pollCodexUsage(logger as any);
-
-      expect(result.windows).toEqual([]);
-      expect(result.errors).toEqual([`codex: API returned ${status}`]);
-      expect(result.errorKind).toBe(status === 403 ? "forbidden" : status === 409 ? "conflict" : "rate_limited");
-      expect(mockState.spawn).not.toHaveBeenCalled();
-    } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to Codex RPC after retryable HTTP server errors", async () => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "ok-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 503,
-      json: async () => ({}),
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    const fake = createFakeCodexChild({
-      stdout: `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        result: {
-          rateLimits: {
-            primary: { usedPercent: 17, resetsAt: 1773446952 },
-            secondary: { usedPercent: 64, resetsAt: 1773853354 },
-          },
-        },
-      })}\n`,
-    });
-    mockState.resolveCodexExecutable.mockReturnValue({ path: "/ade-test/tools/codex", source: "path" });
-    mockState.spawn.mockReturnValue(fake.child);
-
-    try {
-      const result = await pollCodexUsage(createLogger() as any);
-
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(result.windows).toHaveLength(2);
-      expect(result.source).toBe("cli");
-      expect(result.errors).toEqual([]);
+      const firstPoll = poll(first.signal);
+      const secondPoll = poll(second.signal);
+      first.abort();
+      expect((await firstPoll).disposition).toBe("preserve_previous");
+      expect(child.killed).toBe(false);
+      second.abort();
+      expect((await secondPoll).disposition).toBe("preserve_previous");
+      await exited;
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
       expect(mockState.spawn).toHaveBeenCalledTimes(1);
     } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }
   });
 
-  it("falls back to the Codex RPC when a successful HTTP response drifts", async () => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "ok-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ renamed_rate_limit: {} }),
-    }));
-    const fake = createFakeCodexChild({
-      stdout: `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        result: {
-          rateLimits: {
-            primary: { usedPercent: 17, resetsAt: 1773446952 },
-            secondary: { usedPercent: 64, resetsAt: 1773853354 },
-          },
-        },
-      })}\n`,
-    });
-    mockState.resolveCodexExecutable.mockReturnValue({ path: "/ade-test/tools/codex", source: "path" });
-    mockState.spawn.mockReturnValue(fake.child);
-
+  it("kills a hung app-server at the deadline", async () => {
+    vi.useFakeTimers();
     try {
-      const result = await pollCodexUsage(createLogger() as any);
-
-      expect(result.windows).toHaveLength(2);
-      expect(result.source).toBe("cli");
-      expect(mockState.spawn).toHaveBeenCalledTimes(1);
+      const fake = createFakeCodexChild({});
+      fake.stdinEmitter.write.mockImplementation(() => true);
+      mockState.spawn.mockReturnValue(fake.child);
+      mockState.resolveCodexExecutable.mockReturnValue({ path: "codex.exe", source: "tools-cache" });
+      const pending = pollCodexViaCliRpc(createLogger() as any);
+      await vi.advanceTimersByTimeAsync(10_001);
+      expect((await pending).errorKind).toBe("timeout");
+      expect(fake.child.kill).toHaveBeenCalledWith("SIGKILL");
     } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it("does not launch app-server when HTTP returns complete rate-limit windows", async () => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "ok-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        rate_limit: {
-          spend_control_reached: true,
-          primary_window: { used_percent: 15, reset_at: 1773446952 },
-          secondary_window: { used_percent: 63, reset_at: 1773853354 },
-        },
-      }),
-    }));
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const fake = createFakeCodexChild({
-      stdout: [
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          result: {
-            dailyUsageBuckets: [
-              { startDate: today.toISOString(), tokens: 123 },
-            ],
-          },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 3,
-          result: {
-            messages: [
-              {
-                messageId: "msg-1",
-                messageType: "headline",
-                messageBody: "Native usage ready",
-                createdAt: 1773446952,
-              },
-            ],
-          },
-        }),
-      ].join("\n") + "\n",
-    });
-    mockState.resolveCodexExecutable.mockReturnValue({
-      path: "codex.exe",
-      source: "tools-cache",
-    });
-    mockState.spawn.mockReturnValue(fake.child);
-
-    try {
-      const logger = createLogger();
-      const result = await pollCodexUsage(logger as any);
-
-      expect(result.errors).toEqual([]);
-      expect(result.windows).toHaveLength(2);
-      expect(result.source).toBe("http");
-      expect(result.spendControlReached).toBe(true);
-      expect(result.dailyUsage7d).toBeUndefined();
-      expect(result.providerMessages).toBeUndefined();
-      expect(mockState.spawn).not.toHaveBeenCalled();
-    } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      vi.useRealTimers();
     }
   });
 });
@@ -839,7 +530,11 @@ describe("Claude CLI /usage probe", () => {
   it("takes Yes on a trust menu that defaults to 'No, exit' and reads a cursor-placed panel", async () => {
     // Claude Code 2.1 as ConPTY draws it: words placed with cursor moves, no
     // spaces, the pointer on "No, exit". Enter there quits the CLI.
-    const poll = _testing.pollClaudeViaCli(createLogger() as never, path.join(tempHome, "claude-home"));
+    mockState.probeClaude.mockResolvedValueOnce(null); // This binary lacks get_usage.
+    const configHome = path.join(tempHome, "claude-home");
+    const poll = _testing.pollClaudeUsage(createLogger(), { reason: "automatic" }, [
+      { id: "legacy", label: "Older CLI", configHome, isDefault: true },
+    ]);
     await vi.waitFor(() => expect(terminals).toHaveLength(1));
     const tui = terminals[0]!;
     tui.onWrite = (chunk) => {
@@ -870,6 +565,7 @@ describe("Claude CLI /usage probe", () => {
 
     await vi.advanceTimersByTimeAsync(5_000);
     const result = await poll;
+    expect(mockState.ptySpawn.mock.calls[0]![2].env.CLAUDE_CONFIG_DIR).toBe(configHome);
     expect(tui.writes.filter((chunk) => chunk === "/usage\r")).toHaveLength(1);
     expect(result.errors).toEqual([]);
     expect(result.windows.map((window) => [window.windowType, window.percentUsed])).toEqual([
@@ -2398,93 +2094,6 @@ describe("usage reliability: non-destructive merge", () => {
   });
 });
 
-describe("fetchJsonWithRetry", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it("retries a transient 5xx and then succeeds", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({ ok: false, status: 503, json: async () => ({}) })
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ five_hour: { percent_used: 5 } }) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.ok).toBe(true);
-    expect(res.status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("retries a network/timeout abort and then succeeds", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("The operation was aborted"))
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.ok).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("does NOT retry a 429 — backs off instead of amplifying the throttle", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 429, json: async () => ({}) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.status).toBe(429);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("preserves Retry-After metadata for provider backoff", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 429,
-      headers: { get: (name: string) => name.toLowerCase() === "retry-after" ? "120" : null },
-      json: async () => ({}),
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.retryAfterMs).toBe(120_000);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not retry a 429 with an empty or non-JSON body", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 429,
-      json: async () => {
-        throw new SyntaxError("Unexpected end of JSON input");
-      },
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res).toEqual({ ok: false, status: 429, data: null });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not retry a 409 conflict", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({}) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.status).toBe(409);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not retry a non-transient 401 (defers to the refresh path)", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({}) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.status).toBe(401);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-});
-
 describe("ADE database usage aggregation", () => {
   const roots: string[] = [];
   const databases: AdeDb[] = [];
@@ -2641,12 +2250,6 @@ describe("per-account quota attribution", () => {
     writeJson(path.join(home, ".claude.json"), { oauthAccount: { emailAddress: email } });
   }
 
-  function writeClaudeCredentials(configHome: string, accessToken: string): void {
-    writeJson(path.join(configHome, ".credentials.json"), {
-      claudeAiOauth: { accessToken, expiresAt: Date.now() + 8 * 60 * 60_000 },
-    });
-  }
-
   /**
    * The ledger-scanner stubs every service in this block needs.
    *
@@ -2667,10 +2270,13 @@ describe("per-account quota attribution", () => {
     };
   }
 
-  function claudeUsageBody(fiveHourPercent: number) {
+  function reading(fiveHour: number, weekly = 5) {
     return {
-      five_hour: { utilization: fiveHourPercent, resets_at: "2099-03-14T02:00:00+00:00" },
-      seven_day: { utilization: 5, resets_at: "2099-03-20T03:00:00+00:00" },
+      source: "cli", login: "ok", errors: [],
+      windows: [
+        { provider: "claude", windowType: "five_hour", percentUsed: fiveHour, resetsAt: "2099-03-14T02:00:00Z", resetsInMs: 0 },
+        { provider: "claude", windowType: "weekly", percentUsed: weekly, resetsAt: "2099-03-20T03:00:00Z", resetsInMs: 0 },
+      ],
     };
   }
 
@@ -2698,78 +2304,291 @@ describe("per-account quota attribution", () => {
       else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
     };
     clearProviderAccountCache();
-    clearClaudeCredentialCache();
   });
 
   afterEach(() => {
     restoreHomedir();
     restoreClaudeConfigDir();
     clearProviderAccountCache();
-    clearClaudeCredentialCache();
     vi.unstubAllGlobals();
     fs.rmSync(tempHome, { recursive: true, force: true });
   });
 
-  it("polls each Claude account from its own config home and attributes its windows", async () => {
-    writeClaudeCredentials(path.join(tempHome, ".claude"), "default-token");
-    writeClaudeCredentials(workHome, "work-token");
-    const seen: string[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { headers: Record<string, string> }) => {
-      const token = init.headers.Authorization.replace("Bearer ", "");
-      seen.push(token);
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        json: async () => claudeUsageBody(token === "work-token" ? 60 : 20),
-      };
-    }));
+  function codexChild(account: unknown, result: unknown, error?: unknown) {
+    mockState.resolveCodexExecutable.mockReturnValue({ path: "/ade-test/tools/codex", source: "path" });
+    const fake = createFakeCodexChild({
+      stdout: [
+        JSON.stringify({ id: 2, result: { account, requiresOpenaiAuth: true } }),
+        JSON.stringify({ id: 1, result, error }),
+      ].join("\n") + "\n",
+    });
+    mockState.spawn.mockReturnValueOnce(fake.child);
+    return fake;
+  }
 
-    const result = await _testing.pollClaudeUsage(
-      logger as never,
-      { reason: "automatic" },
-      [defaultInstance(), workInstance()],
-    );
+  const chatgpt = { type: "chatgpt", email: "scoped@example.com", planType: "pro" };
+  const limits = { primary: { usedPercent: 28 }, secondary: { usedPercent: 62 } };
 
-    expect(seen.sort()).toEqual(["default-token", "work-token"]);
-    expect(result.errors).toEqual([]);
-    const byAccount = new Map(result.windows
-      .filter((window) => window.windowType === "five_hour")
-      .map((window) => [window.accountId, window.percentUsed]));
-    expect(byAccount.get("claude:claude")).toBe(20);
-    expect(byAccount.get("claude:work")).toBe(60);
+  it("shares native reads, isolates a promoted keyring account and keeps its reset summary across sparse updates", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const baseHome = path.join(tempHome, "custom", "base");
+    vi.stubEnv("CODEX_HOME", baseHome);
+    vi.stubEnv("OPENAI_API_KEY", "fixture");
+    const base = { ...defaultInstance(), id: "codex", isDefault: false };
+    const work: {
+      id: string; label: string; isDefault: boolean; configHome: string;
+      accentColor?: string; signedIn?: boolean; account?: { email?: string; plan?: string };
+    } = { ...workInstance(), isDefault: true, configHome: path.join(tempHome, "provider-homes", "codex", "work") };
+    const instances = [base, work];
+    codexChild({ type: "apiKey" }, { rateLimits: limits });
+    const scoped = codexChild(chatgpt, {
+      rateLimits: { ...limits, spendControlReached: true },
+      rateLimitsByLimitId: { codex: limits, other: { primary: { usedPercent: 99 } } },
+      rateLimitResetCredits: { availableCount: 3, credits: [{ status: "available", expiresAt: 4102444800 }] },
+    });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "codex" ? instances : [] },
+    });
+    try {
+      const [result, concurrent] = await Promise.all([
+        pollCodexUsage(logger, { reason: "automatic" }, instances),
+        pollCodexUsage(logger, { reason: "remote" }, instances),
+      ]);
+      expect(result.windows).toEqual(concurrent.windows);
+      expect(result.absentAccounts).toEqual([{ accountId: "codex:codex", isDefault: false }]);
+      expect(mockState.spawn.mock.calls.map(([, , { env }]) => [env.CODEX_HOME, env.OPENAI_API_KEY]))
+        .toEqual([[baseHome, "fixture"], [work.configHome, undefined]]);
+      expect(process.env.CODEX_HOME).toBe(baseHome);
+      expect(scoped.written[0]).toContain("account/rateLimits/read");
+      const snapshot = await service.poll();
+      expect(snapshot.providerStatus?.codex).toMatchObject({ source: "cli", accountEmail: chatgpt.email, accountPlan: "ChatGPT Pro" });
+      expect(snapshot.spendControlReached).toBe(true);
+      expect(snapshot.accounts?.filter((a) => a.provider === "codex")).toMatchObject([
+        { id: "codex:work", login: "ok", resetCredits: { availableCount: 3 } },
+      ]);
+      expect(noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 47 } } })).toBe(true);
+      expect(noteLiveCodexRateLimit("work", { rateLimits: { secondary: { usedPercent: null } } })).toBe(false);
+      const live = service.getOwnLiveQuota();
+      expect(live.windows.map((w) => [w.accountId, w.percentUsed])).toEqual([["codex:work", 47], ["codex:work", 62]]);
+      expect(live.accounts.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(3);
+      expect(mockState.spawn).toHaveBeenCalledTimes(2);
+      // A scoped sign-in must leave the other account's live window and credits intact.
+      service.start();
+      await service.poll();
+      codexChild({ type: "apiKey" }, { rateLimits: limits });
+      noteProviderLoginChanged("codex", { restart: { instanceIds: ["codex"] } });
+      const sibling = await service.poll();
+      expect(sibling.windows.map((w) => w.percentUsed)).toEqual([47, 62]);
+      expect(sibling.accounts?.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(3);
+      expect(mockState.spawn).toHaveBeenCalledTimes(3);
+      // A provider-wide recheck invalidates cached quota even if the email matches.
+      work.account = { email: chatgpt.email };
+      codexChild({ type: "apiKey" }, { rateLimits: limits });
+      codexChild(
+        { type: "chatgpt", email: "next@example.com", planType: "plus" },
+        { rateLimits: { primary: { usedPercent: 12 }, secondary: { usedPercent: 19 } } },
+      );
+      noteProviderLoginChanged("codex", { refreshModels: false, restart: false });
+      const refreshed = await service.poll();
+      expect(refreshed.spendControlReached).toBeUndefined();
+      expect(refreshed.accounts?.find((a) => a.id === "codex:work")?.resetCredits).toBeUndefined();
+      expect(refreshed.providerStatus?.codex).toMatchObject({ accountEmail: "next@example.com", accountPlan: "ChatGPT Plus" });
+      expect(refreshed.windows.map((w) => w.percentUsed)).toEqual([12, 19]);
+      expect(mockState.spawn).toHaveBeenCalledTimes(5);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
   });
 
-  it("polls a promoted secondary default from its own config home", async () => {
-    writeClaudeCredentials(path.join(tempHome, ".claude"), "default-token");
-    writeClaudeCredentials(workHome, "work-token");
-    const seen: string[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { headers: Record<string, string> }) => {
-      const token = init.headers.Authorization.replace("Bearer ", "");
-      seen.push(token);
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        json: async () => claudeUsageBody(token === "work-token" ? 60 : 20),
-      };
-    }));
+  it("refreshes stale siblings and honors manual checks without overwriting a newer turn", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "codex" ? [workInstance()] : [] },
+    });
+    try {
+      const start = Date.now();
+      const poll = (reason: UsageProviderPollContext["reason"]) =>
+        pollCodexUsage(logger, { reason, pollIntervalMs: 60_000 }, [workInstance()]);
+      noteLiveCodexRateLimit("work", { rateLimits: { ...limits, primary: { usedPercent: 28, resetsAt: start + 60_000 } } });
+      expect((await poll("automatic")).windows.map((w) => w.percentUsed)).toEqual([28, 62]);
+      expect(mockState.spawn).not.toHaveBeenCalled();
+      vi.setSystemTime(start + 60_001);
+      noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 32, resetsAt: "unknown" } } });
+      expect(service.getOwnLiveQuota().windows).toMatchObject([{ percentUsed: 32, resetsAt: "", resetsInMs: 0 }, { percentUsed: 62 }]);
+      codexChild(chatgpt, { rateLimits: { ...limits, secondary: { usedPercent: 71 } } });
+      const pending = poll("automatic");
+      noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 49 } } });
+      expect((await pending).windows.map((w) => w.percentUsed)).toEqual([49, 71]);
+      codexChild(chatgpt, { rateLimits: limits });
+      expect((await poll("user")).windows.map((w) => w.percentUsed)).toEqual([28, 62]);
+      // A rolling push renews both windows but never the reset inventory.
+      noteLiveCodexRateLimit("work", { rateLimits: limits, rateLimitResetCredits: { availableCount: 2 } });
+      const creditsDue = Date.now() + 15 * 60_000;
+      vi.setSystemTime(creditsDue - 1);
+      noteLiveCodexRateLimit("work", { rateLimits: limits });
+      expect((await service.poll()).accounts?.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(2);
+      expect(mockState.spawn).toHaveBeenCalledTimes(2);
+      vi.setSystemTime(creditsDue);
+      noteLiveCodexRateLimit("work", { rateLimits: limits });
+      codexChild(chatgpt, { rateLimits: limits, rateLimitResetCredits: { availableCount: 0 } });
+      const refreshed = await service.poll({ reason: "remote" });
+      expect(refreshed.accounts?.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(0);
+      await poll("automatic");
+      expect(mockState.spawn).toHaveBeenCalledTimes(3);
+      // Explicit remote refresh (Web/iOS) bypasses live cache reuse just like local manual refresh.
+      codexChild(chatgpt, { rateLimits: { primary: { usedPercent: 39 }, secondary: { usedPercent: 64 } }, rateLimitResetCredits: { availableCount: 1 } });
+      const remoteExplicit = await service.forceRefresh({ allowInteractiveAuth: false });
+      expect(remoteExplicit.windows.map((w) => w.percentUsed)).toEqual([39, 64]);
+      expect(remoteExplicit.accounts?.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(1);
+      expect(mockState.spawn).toHaveBeenCalledTimes(4);
+      // A weekly-only plan is complete, but a stale weekly window never is.
+      codexChild(chatgpt, { rateLimits: { primary: { usedPercent: 15, windowDurationMins: 10080 } } });
+      await poll("user");
+      expect((await poll("remote")).windows).toMatchObject([{ windowType: "weekly", percentUsed: 15 }]);
+      expect(mockState.spawn).toHaveBeenCalledTimes(5);
+    } finally {
+      service.dispose();
+      vi.useRealTimers();
+    }
+  });
 
-    const result = await _testing.pollClaudeUsage(
-      logger as never,
-      { reason: "automatic" },
-      [
-        { ...defaultInstance(), isDefault: false },
-        { ...workInstance(), isDefault: true },
-      ],
-    );
+  it("keeps an unused login absent, carries a throttled sibling and drops its throttle on auth recovery", async () => {
+    const instances = [{ ...defaultInstance(), id: "codex" }, { ...workInstance(), signedIn: true }];
+    const poll = (previousSnapshot?: UsageSnapshot) => pollCodexUsage(logger, { reason: "user", previousSnapshot }, instances);
+    codexChild(null, undefined, { message: "authentication required" });
+    codexChild(chatgpt, { rateLimits: limits });
+    const previous = await poll();
+    expect(previous.absentAccounts).toEqual([{ accountId: "codex:codex", isDefault: true }]);
+    const snapshot: UsageSnapshot = {
+      windows: previous.windows, pacing: calculatePacing(previous.windows), lastPolledAt: new Date().toISOString(),
+      extraUsage: [], costs: [], errors: [],
+    };
+    codexChild(null, undefined);
+    codexChild(chatgpt, undefined, { code: 429, message: "sensitive" });
+    const throttled = await poll(snapshot);
+    expect(throttled.errorKind).toBe("rate_limited");
+    expect(JSON.stringify(throttled)).not.toContain("sensitive");
+    const singleService = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "codex" ? [instances[1]!] : [] },
+    });
+    try {
+      // A sparse live chat update publishes live percentages without clearing the 429 cooldown.
+      const spawnsBeforePush = mockState.spawn.mock.calls.length;
+      expect(noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 45 } } })).toBe(true);
+      expect(_testing.accountRateLimitNextAttemptAtMs("codex:work")).toBeGreaterThan(Date.now());
+      expect(singleService.getOwnLiveQuota().windows).toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
+      expect((await singleService.poll()).windows).toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
+      expect((await singleService.forceRefresh({ allowInteractiveAuth: false })).windows)
+        .toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
+      expect((await singleService.forceRefresh()).windows)
+        .toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
+      expect(mockState.spawn).toHaveBeenCalledTimes(spawnsBeforePush);
+    } finally {
+      singleService.dispose();
+    }
+    codexChild(chatgpt, { rateLimits: limits });
+    const carried = await poll(snapshot);
+    expect(carried.windows.map((w) => w.accountId)).toEqual(["codex:codex", "codex:codex", "codex:work", "codex:work"]);
+    expect(carried).toMatchObject({ freshWindowCount: 2 });
+    reportProviderAccountAuthFailure("codex", "work");
+    reportProviderAccountAuthRestored("codex", "work");
+    codexChild(null, undefined);
+    codexChild(chatgpt, { rateLimits: { primary: { usedPercent: 88 } } });
+    expect((await poll(snapshot)).windows[0]).toMatchObject({ accountId: "codex:work", percentUsed: 88 });
+  });
 
-    expect(seen.sort()).toEqual(["default-token", "work-token"]);
-    const byAccount = new Map(result.windows
-      .filter((window) => window.windowType === "five_hour")
-      .map((window) => [window.accountId, window.percentUsed]));
-    expect(byAccount.get("claude:claude")).toBe(20);
-    expect(byAccount.get("claude:work")).toBe(60);
+  it("keeps an unused default absent across polls but marks the loss of a previously metered login", async () => {
+    const instance = { ...defaultInstance(), loginBroken: false };
+    const store = getMachineProviderInstanceStore();
+    const setBroken = vi.spyOn(store, "setLoginBroken").mockImplementation((_id, broken) => {
+      instance.loginBroken = broken;
+    });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "claude" ? [instance] : [] },
+    });
+    try {
+      for (const reason of ["automatic", "user", "user"] as const) {
+        const snapshot = await service.poll({ reason });
+        expect(snapshot.providerStatus?.claude).toBeUndefined();
+        expect(snapshot.accounts?.some((account) => account.login === "signed_out")).toBeFalsy();
+      }
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(3);
+      expect(setBroken).not.toHaveBeenCalled();
+      mockState.probeClaude.mockResolvedValueOnce(reading(50));
+      await service.poll({ reason: "user" });
+      await service.poll({ reason: "user" });
+      expect(setBroken).toHaveBeenLastCalledWith("claude", true);
+    } finally {
+      service.dispose();
+      setBroken.mockRestore();
+    }
+  });
+
+  it("rechecks an unmetered login after 15 minutes or an explicit refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const start = Date.now();
+      const poll = (reason: UsageProviderPollContext["reason"]) => _testing.pollClaudeUsage(logger, { reason }, [workInstance()]);
+      mockState.probeClaude.mockResolvedValue({ login: "ok", noPlan: true, windows: [], errors: [] });
+      expect((await poll("automatic")).disposition).toBe("not_signed_in");
+      vi.setSystemTime(start + 15 * 60_000 - 1);
+      expect((await poll("remote")).disposition).toBe("not_signed_in");
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(start + 15 * 60_000);
+      await poll("automatic");
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(2);
+      mockState.probeClaude.mockResolvedValueOnce({ errorKind: "unavailable", windows: [], errors: ["offline"] });
+      expect((await poll("user")).errorKind).toBe("unavailable");
+      vi.setSystemTime(start + 16 * 60_000);
+      mockState.probeClaude.mockResolvedValueOnce(reading(31));
+      expect((await poll("automatic")).windows[0]?.percentUsed).toBe(31);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops Claude throttles and same-email unmetered results when a login changes", async () => {
+    const accounts = [{ ...defaultInstance(), account: { email: "base@example.com" } }, workInstance()];
+    const limited = { windows: [], errors: ["slow down"], errorKind: "rate_limited" } as const;
+    mockState.probeClaude.mockImplementation(async (home) => home ? limited : {
+      login: "ok", accountEmail: "base@example.com", noPlan: true, windows: [], errors: [],
+    });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "claude" ? accounts : [] },
+    });
+    try {
+      service.start();
+      await service.poll();
+      expect(_testing.accountRateLimitNextAttemptAtMs("claude:work")).toBeGreaterThan(Date.now());
+      _testing.noteAccountPollOutcome("codex:work", { ...limited, windows: [], errors: [] });
+      mockState.probeClaude.mockImplementation(async (home) => reading(home ? 15 : 32));
+      noteProviderLoginChanged("claude", { refreshModels: false, restart: false });
+      expect(_testing.accountRateLimitNextAttemptAtMs("claude:work")).toBe(0);
+      expect(_testing.accountRateLimitNextAttemptAtMs("codex:work")).toBeGreaterThan(Date.now());
+      const result = await service.poll();
+      expect(result.windows.filter((w) => w.windowType === "five_hour").map((w) => w.percentUsed)).toEqual([32, 15]);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("shares overlapping checks by account and keeps a promoted default on its own home", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    mockState.probeClaude.mockImplementation(async (home) => home === workHome ? reading(60) : reading(20));
+    const accounts = [{ ...defaultInstance(), isDefault: false }, { ...workInstance(), isDefault: true }];
+    const [result, concurrent] = await Promise.all([
+      _testing.pollClaudeUsage(logger, { reason: "automatic" }, accounts),
+      _testing.pollClaudeUsage(logger, { reason: "remote" }, accounts),
+    ]);
+    expect(mockState.probeClaude.mock.calls).toEqual([[undefined], [workHome]]);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(mockState.spawn).not.toHaveBeenCalled();
+    expect(result.windows).toEqual(concurrent.windows);
+    expect(result.windows.filter((window) => window.windowType === "five_hour")
+      .map((window) => [window.accountId, window.percentUsed])).toEqual([["claude:claude", 20], ["claude:work", 60]]);
   });
 
   it("stamps every account row from its own home when a secondary holds the default", async () => {
@@ -2806,1339 +2625,230 @@ describe("per-account quota attribution", () => {
       .toBe("work@example.com");
   });
 
-  it("lets an account with no login contribute nothing rather than an error", async () => {
-    writeClaudeCredentials(path.join(tempHome, ".claude"), "default-token");
-    vi.stubGlobal("fetch", vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      headers: { get: () => null },
-      json: async () => claudeUsageBody(20),
-    })));
-
-    const result = await _testing.pollClaudeUsage(
-      logger as never,
-      { reason: "automatic" },
-      [defaultInstance(), workInstance()],
-    );
-
-    expect(result.errors).toEqual([]);
-    expect(result.windows.every((window) => window.accountId === "claude:claude")).toBe(true);
-  });
-
-  it("does not resend a Claude token the usage API rejected, and reads the CLI's replacement", async () => {
-    const credentials = (accessToken: string) => ({
-      claudeAiOauth: { accessToken, refreshToken: "refresh", expiresAt: Date.now() + 60 * 60_000 },
-    });
-    writeJson(path.join(workHome, ".credentials.json"), credentials("rejected"));
-    vi.stubEnv("CLAUDE_CODE_EXECUTABLE_PATH", "/fake/claude");
-    const sent: string[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { headers: Record<string, string> }) => {
-      const token = init.headers.Authorization.replace("Bearer ", "");
-      sent.push(token);
-      return token === "rejected"
-        ? { ok: false, status: 401, headers: { get: () => null }, json: async () => ({}) }
-        : { ok: true, status: 200, headers: { get: () => null }, json: async () => claudeUsageBody(40) };
+  it("uses live SDK and statusLine readings for Smart Balance and peer quota without a second process", async () => {
+    const instances: ProviderInstance[] = [defaultInstance(), workInstance()].map((instance) => ({
+      ...instance, provider: "claude", signedIn: true, createdAt: new Date(0).toISOString(),
     }));
-    // The CLI cannot refresh it this time.
-    mockState.ptySpawn.mockImplementation(() => {
-      throw new Error("claude is not installed");
-    });
-    const poll = () => _testing.pollClaudeUsage(logger as never, { reason: "automatic" }, [workInstance()]);
-
-    const first = await poll();
-    expect(sent).toEqual(["rejected"]);
-    expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
-    expect(first.errors).toEqual(["claude: API returned 401"]);
-
-    // The same token is answered locally, with the same error.
-    const second = await poll();
-    expect(sent).toEqual(["rejected"]);
-    expect(second.errors).toEqual(["claude: API returned 401"]);
-
-    // A new token in the login is read and sent.
-    writeJson(path.join(workHome, ".credentials.json"), credentials("renewed"));
-    const third = await poll();
-    expect(sent).toEqual(["rejected", "renewed"]);
-    expect(third.windows.find((window) => window.windowType === "five_hour")?.percentUsed).toBe(40);
-    vi.unstubAllEnvs();
-  });
-
-  it("keeps signed_out across usage polls with a locally readable but revoked token until a live poll succeeds", async () => {
-    vi.stubEnv("ADE_USAGE_FORCE_POLL", "1");
-    writeClaudeAccount(workHome, "work@example.com");
-    const credentials = (token: string) => ({
-      claudeAiOauth: {
-        accessToken: token,
-        expiresAt: Date.now() + 60 * 60_000,
-      },
-    });
-    writeJson(path.join(workHome, ".credentials.json"), credentials("revoked"));
-    const sent: string[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { headers: Record<string, string> }) => {
-      const token = init.headers.Authorization.replace("Bearer ", "");
-      sent.push(token);
-      return token === "revoked"
-        ? { ok: false, status: 401, headers: { get: () => null }, json: async () => ({}) }
-        : { ok: true, status: 200, headers: { get: () => null }, json: async () => claudeUsageBody(35) };
+    let smartBalance = false;
+    const list = (provider?: string) => provider === "claude" ? instances : [];
+    mockState.probeClaude.mockImplementation(async (home) => ({
+      ...reading(home ? 95 : 20, home ? 20 : 40),
+      accountEmail: home ? "work@example.com" : "base@example.com", accountPlan: "Claude Max",
+      extraUsage: { provider: "claude", isEnabled: true, usedCreditsUsd: home ? 4 : 2, monthlyLimitUsd: 10, utilization: 20, currency: "usd" },
     }));
-    mockState.ptySpawn.mockImplementation(() => {
-      throw new Error("claude is not installed");
-    });
-
-    const work: ProviderInstance = {
-      ...workInstance(),
-      provider: "claude",
-      createdAt: "2026-01-01T00:00:00.000Z",
-      signedIn: true,
-      account: { email: "work@example.com" },
-    };
     const service = createUsageTrackingService({
-      logger: logger as never,
+      logger,
       dependencies: {
-        pollCodexUsage: vi.fn(async () => ({ windows: [] as never[], errors: [] as never[] })),
-        scanClaudeLogs: vi.fn(async () => [] as never[]),
-        scanCodexLogs: vi.fn(async () => [] as never[]),
-        scanCursorLogs: vi.fn(async () => [] as never[]),
-        scanCursorAgentLogs: vi.fn(async () => [] as never[]),
-        scanOpenClawLogs: vi.fn(async () => [] as never[]),
-        scanOpenCodeLogs: vi.fn(async () => [] as never[]),
-        scanDroidLogs: vi.fn(async () => [] as never[]),
-        scanCopilotLogs: vi.fn(async () => [] as never[]),
-        scanGeminiLogs: vi.fn(async () => [] as never[]),
-        listProviderInstances: (provider) => (provider === "claude" ? [work] : []),
-        providerInstanceStore: {
-          getProviderSettings: (provider: string) => ({
-            smartBalance: provider === "claude",
-            autoStartWindows: false,
-          }),
-          list: (provider?: string) => (provider === "claude" ? [work] : []),
-        },
-        pollClaudeUsage: (ctx) => _testing.pollClaudeUsage(logger as never, ctx, [work]),
+        ...scannerStubs(), listProviderInstances: list,
+        providerInstanceStore: { list, getProviderSettings: () => ({ smartBalance, autoStartWindows: false }) },
       },
     });
     try {
-      reportProviderAccountAuthFailure("claude", "work");
-      await service.forceRefresh({ allowInteractiveAuth: false });
-
-      // Local credentials read returned "ok" and HTTP returned 401 — signed_out MUST persist.
-      let snap = service.getUsageSnapshot();
-      expect(sent).toEqual(["revoked"]);
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-
-      // Once a fresh valid token returns HTTP 200 with windows, signed_out clears to "ok".
-      writeJson(path.join(workHome, ".credentials.json"), credentials("renewed"));
-      await service.forceRefresh({ allowInteractiveAuth: false });
-      snap = service.getUsageSnapshot();
-      expect(sent).toEqual(["revoked", "renewed"]);
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
-      expect(snap.windows.find((w) => w.accountId === "claude:work" && w.windowType === "five_hour")?.percentUsed).toBe(35);
+      const first = await service.poll();
+      expect(first.providerStatus?.claude).toMatchObject({ accountEmail: "base@example.com", accountPlan: "Claude Max" });
+      expect(first.accounts?.find((a) => a.id === "claude:work")?.email).toBe("work@example.com");
+      expect(service.peekBalancedInstance("claude")).toBeNull();
+      smartBalance = true;
+      expect(service.peekBalancedInstance("claude")?.instanceId).toBe("claude");
+      const reset = Math.floor(Date.now() / 1000) + 3600;
+      expect(noteLiveClaudeRateLimit("claude", { rateLimitType: "five_hour", utilization: 0.98, resetsAt: reset })).toBe(true);
+      expect(ingestClaudeStatusLineUsage("work", JSON.stringify({ rate_limits: {
+        five_hour: { used_percentage: 0.5, resets_at: reset }, seven_day: { used_percentage: 31.5, resets_at: reset + 36000 },
+      } }))).toBe(true);
+      expect(service.peekBalancedInstance("claude")?.instanceId).toBe("work");
+      const live = service.getOwnLiveQuota().windows;
+      expect(live.find((w) => w.accountId === "claude:work" && w.windowType === "five_hour"))
+        .toMatchObject({ percentUsed: 0.5, resetsAt: new Date(reset * 1000).toISOString() });
+      expect(live.find((w) => w.accountId === "claude:work" && w.windowType === "weekly")?.percentUsed).toBe(31.5);
+      noteLiveClaudeRateLimit("claude", { rateLimitType: "overage", utilization: 0.25, overageResetsAt: reset });
+      noteLiveClaudeRateLimit("work", { rateLimitType: "overage", utilization: 0.42, overageResetsAt: reset });
+      expect(service.getUsageSnapshot().extraUsage[0]?.utilization).toBe(25);
+      expect(service.getOwnLiveQuota().windows.find((w) => w.accountId === "claude:work" && w.windowType === "monthly"))
+        .toMatchObject({ percentUsed: 42, resetsAt: new Date(reset * 1000).toISOString() });
+      const refreshed = await service.poll();
+      expect(refreshed.windows.filter((w) => w.accountId === "claude:claude").map((w) => w.percentUsed)).toEqual([98, 40, 25]);
+      expect(refreshed.extraUsage[0]).toMatchObject({ usedCreditsUsd: 2, utilization: 25 });
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(2);
+      const manual = await service.forceRefresh();
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(4);
+      expect(manual.windows.filter((w) => w.windowType === "five_hour").map((w) => w.percentUsed)).toEqual([20, 95]);
+      // Explicit remote refresh (Web/iOS) also bypasses Claude's cached live windows.
+      const remoteExplicit = await service.forceRefresh({ allowInteractiveAuth: false });
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(6);
+      expect(remoteExplicit.windows.filter((w) => w.windowType === "five_hour").map((w) => w.percentUsed)).toEqual([20, 95]);
+      expect(ingestClaudeStatusLineUsage("work", "{")).toBe(false);
+      expect(ingestClaudeStatusLineUsage("work", { rate_limits: { five_hour: { used_percentage: null } } })).toBe(false);
+      expect(noteLiveClaudeRateLimit("work", { rateLimitType: "five_hour", utilization: 0.5, resetsAt: 1 })).toBe(false);
     } finally {
-      _testing.resetAccountRateLimitsForTest();
       service.dispose();
-      vi.unstubAllEnvs();
     }
   });
 
-  it("never turns usage exhaustion (429), a locked Keychain, or a failed Keychain secret read into a confirmed signed_out or unauthed state", async () => {
-    vi.stubEnv("ADE_USAGE_FORCE_POLL", "1");
-    vi.stubEnv("CLAUDE_CODE_EXECUTABLE_PATH", "/fake/claude");
-    writeClaudeAccount(workHome, "work@example.com");
-    const realPlatform = process.platform;
-    const work: ProviderInstance = {
-      ...workInstance(),
-      provider: "claude",
-      createdAt: "2026-01-01T00:00:00.000Z",
-      signedIn: true,
-      account: { email: "work@example.com" },
-    };
-    const makeService = (instances: ProviderInstance[]) => createUsageTrackingService({
-      logger: logger as never,
-      dependencies: {
-        pollCodexUsage: vi.fn(async () => ({ windows: [] as never[], errors: [] as never[] })),
-        scanClaudeLogs: vi.fn(async () => [] as never[]),
-        scanCodexLogs: vi.fn(async () => [] as never[]),
-        scanCursorLogs: vi.fn(async () => [] as never[]),
-        scanCursorAgentLogs: vi.fn(async () => [] as never[]),
-        scanOpenClawLogs: vi.fn(async () => [] as never[]),
-        scanOpenCodeLogs: vi.fn(async () => [] as never[]),
-        scanDroidLogs: vi.fn(async () => [] as never[]),
-        scanCopilotLogs: vi.fn(async () => [] as never[]),
-        scanGeminiLogs: vi.fn(async () => [] as never[]),
-        listProviderInstances: (provider) => (provider === "claude" ? instances : []),
-        providerInstanceStore: {
-          getProviderSettings: (provider: string) => ({
-            smartBalance: provider === "claude",
-            autoStartWindows: false,
-          }),
-          list: (provider?: string) => (provider === "claude" ? instances : []),
-        },
-        pollClaudeUsage: (ctx) => _testing.pollClaudeUsage(logger as never, ctx, instances),
-      },
-    });
-    const services: Array<ReturnType<typeof makeService>> = [];
+  it("fills missing or expired limits during a stream of partial turns and ages each baseline independently", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      // 1. Usage exhaustion / rate limit (HTTP 429) on its own service instance:
-      // stays ok with rate-limit notice, never signed_out.
-      writeJson(path.join(workHome, ".credentials.json"), {
-        claudeAiOauth: { accessToken: "valid-token", expiresAt: Date.now() + 60 * 60_000 },
+      const start = Date.now();
+      const live = () => noteLiveClaudeRateLimit("work", {
+        rateLimitType: "five_hour", utilization: 0.32, resetsAt: start / 1000 + 3600,
       });
-      let usageFetchCalls = 0;
-      vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-        if (url.endsWith("/api/oauth/usage")) usageFetchCalls += 1;
-        return {
-          ok: false,
-          status: 429,
-          headers: { get: () => "120" },
-          json: async () => ({}),
-        };
-      }));
-      const rateLimitService = makeService([work]);
-      services.push(rateLimitService);
-      await rateLimitService.forceRefresh({ allowInteractiveAuth: false });
-      expect(usageFetchCalls).toBe(1);
-      let snap = rateLimitService.getUsageSnapshot();
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.notice?.message).toBe("Rate-limited");
-      expect(snap.balanceIssues ?? []).toEqual([]);
-
-      // 2. Locked macOS Keychain (metadata exits 0, SecKeychainGetStatus reports "locked")
-      // on a fresh service instance with no preceding provider backoff: CLI fails with auth,
-      // attribute + unlock probe run, and neither signed_out nor unauthed is recorded.
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
-      Object.defineProperty(process, "platform", { value: "darwin" });
-      mockState.securityExitCode = 0;
-      mockState.securitySecretExitCode = null;
-      mockState.keychainUnlockState = "locked";
-      mockState.securityCalls = [];
-      mockState.osascriptCalls = 0;
-      writeJson(path.join(workHome, ".credentials.json"), {
-        claudeAiOauth: { accessToken: "expired-token", refreshToken: "ref", expiresAt: Date.now() - 60_000 },
+      const poll = () => _testing.pollClaudeUsage(logger, { reason: "automatic", pollIntervalMs: 60_000 }, [workInstance()]);
+      const partial = reading(0, 12);
+      partial.windows = partial.windows.filter((window) => window.windowType === "weekly");
+      partial.windows[0]!.resetsAt = new Date(start + 10_000).toISOString();
+      mockState.probeClaude.mockResolvedValueOnce(partial).mockResolvedValueOnce(reading(33, 13)).mockResolvedValueOnce(reading(36, 16));
+      live();
+      expect((await poll()).windows).toMatchObject([
+        { windowType: "weekly", percentUsed: 12 }, { windowType: "five_hour", percentUsed: 32 },
+      ]);
+      vi.setSystemTime(start + 10_001);
+      live();
+      expect((await poll()).windows.map((w) => w.percentUsed)).toEqual([33, 13]);
+      vi.setSystemTime(start + 40_000);
+      live();
+      noteLiveClaudeRateLimit("work", { rateLimitType: "seven_day_opus", utilization: 0.9 });
+      expect((await poll()).windows.find((w) => w.windowType === "weekly")).toMatchObject({
+        readAt: new Date(start + 10_001).toISOString(), percentUsed: 13, modelBreakdown: { opus: 90 },
       });
-      mockState.ptySpawn.mockReset();
-      mockState.ptySpawn.mockImplementation(() => {
-        throw new Error("Claude CLI sign-in is required.");
-      });
-      const lockedService = makeService([work]);
-      services.push(lockedService);
-      await lockedService.forceRefresh({ allowInteractiveAuth: true });
-      expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
-      expect(mockState.securityCalls.some((argv) => !argv.includes("-w"))).toBe(true);
-      expect(mockState.osascriptCalls).toBeGreaterThanOrEqual(1);
-      snap = lockedService.getUsageSnapshot();
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.login).not.toBe("signed_out");
-      expect(snap.providerStatus?.claude?.state).not.toBe("unauthed");
-      expect(snap.balanceIssues ?? []).toEqual([]);
-
-      // 3. Attributes-readable & unlocked Keychain whose secret read (-w) fails (exit 36)
-      // while a stale expired `.credentials.json` exists: CLI auth error must NOT mark signed_out
-      // or publish `unauthed`.
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
-      mockState.securityExitCode = 0;
-      mockState.securitySecretExitCode = 36;
-      mockState.keychainUnlockState = "unlocked";
-      mockState.ptySpawn.mockReset();
-      mockState.ptySpawn.mockImplementation(() => {
-        throw new Error("Claude CLI sign-in is required.");
-      });
-      const secretFailService = makeService([work]);
-      services.push(secretFailService);
-      await secretFailService.forceRefresh({ allowInteractiveAuth: true });
-      expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
-      snap = secretFailService.getUsageSnapshot();
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.login).not.toBe("signed_out");
-      expect(snap.providerStatus?.claude?.state).not.toBe("unauthed");
-      expect(snap.balanceIssues ?? []).toEqual([]);
-
-      // 4. Default account with unreadable Keychain and no file login on user refresh:
-      // even a raw CLI `authentication error` message must stay inconclusive instead
-      // of publishing `unauthed` via buildProviderWindows text matching.
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
-      mockState.securityExitCode = 36;
-      mockState.securitySecretExitCode = 36;
-      mockState.ptySpawn.mockReset();
-      mockState.ptySpawn.mockImplementation(() => {
-        throw new Error("authentication error: please run /login");
-      });
-      const def: ProviderInstance = {
-        ...defaultInstance(),
-        provider: "claude",
-        createdAt: "2026-01-01T00:00:00.000Z",
-        signedIn: true,
-        account: { email: "default@example.com" },
-      };
-      const unreadableDefaultService = makeService([def]);
-      services.push(unreadableDefaultService);
-      await unreadableDefaultService.forceRefresh({ allowInteractiveAuth: true });
-      expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
-      snap = unreadableDefaultService.getUsageSnapshot();
-      expect(snap.accounts?.find((a) => a.id === "claude:claude")?.login).not.toBe("signed_out");
-      expect(snap.providerStatus?.claude?.state).not.toBe("unauthed");
-      expect(snap.balanceIssues ?? []).toEqual([]);
-
-      // 5. Cached file-fallback provenance: first read fails Keychain secret (-w exit 36)
-      // and caches a file token on a 429 poll; a second poll hits the cache, gets HTTP 401
-      // and CLI `authentication error` while Keychain attributes/unlock look healthy — must
-      // STILL preserve `keychainFailed` and avoid both `signed_out` and `unauthed`.
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
-      mockState.securityExitCode = 0;
-      mockState.securitySecretExitCode = 36;
-      mockState.keychainUnlockState = "unlocked";
-      writeJson(path.join(workHome, ".credentials.json"), {
-        claudeAiOauth: { accessToken: "cached-file-token", refreshToken: "ref", expiresAt: Date.now() + 60 * 60_000 },
-      });
-      let phase5Attempt = 0;
-      vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-        if (url.endsWith("/api/oauth/usage")) phase5Attempt += 1;
-        return {
-          ok: false,
-          status: phase5Attempt === 1 ? 429 : 401,
-          headers: { get: () => (phase5Attempt === 1 ? "120" : null) },
-          json: async () => ({}),
-        };
-      }));
-      mockState.ptySpawn.mockReset();
-      mockState.ptySpawn.mockImplementation(() => {
-        throw new Error("authentication error: please run /login");
-      });
-      const firstFallbackService = makeService([work]);
-      services.push(firstFallbackService);
-      await firstFallbackService.forceRefresh({ allowInteractiveAuth: false });
-      expect(phase5Attempt).toBe(1);
-      // Cooldown elapses while the module-level credential cache stays warm (no Keychain re-read);
-      // second poll hits the cached file fallback and receives HTTP 401 + CLI authentication error.
-      _testing.resetAccountRateLimitsForTest();
-      const secretReadsBeforeCacheHit = mockState.securityCalls.filter((argv) => argv.includes("-w")).length;
-      const cachedFallbackService = makeService([work]);
-      services.push(cachedFallbackService);
-      await cachedFallbackService.forceRefresh({ allowInteractiveAuth: true });
-      expect(phase5Attempt).toBe(2);
-      expect(mockState.securityCalls.filter((argv) => argv.includes("-w")).length).toBe(secretReadsBeforeCacheHit);
-      expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
-      snap = cachedFallbackService.getUsageSnapshot();
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.login).not.toBe("signed_out");
-      expect(snap.providerStatus?.claude?.state).not.toBe("unauthed");
-      expect(snap.balanceIssues ?? []).toEqual([]);
-
-      // 6. Genuine auth failure (Keychain readable & item absent) with raw CLI `authentication error`
-      // MUST still classify as `signed_out` and `unauthed`.
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
-      mockState.securityExitCode = 44;
-      mockState.securitySecretExitCode = 44;
-      writeJson(path.join(workHome, ".credentials.json"), {
-        claudeAiOauth: { accessToken: "expired-genuine", refreshToken: "ref", expiresAt: Date.now() - 60_000 },
-      });
-      mockState.ptySpawn.mockReset();
-      mockState.ptySpawn.mockImplementation(() => {
-        throw new Error("authentication error: please run /login");
-      });
-      const genuineAuthFailService = makeService([work]);
-      services.push(genuineAuthFailService);
-      await genuineAuthFailService.forceRefresh({ allowInteractiveAuth: true });
-      expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
-      snap = genuineAuthFailService.getUsageSnapshot();
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-      expect(snap.providerStatus?.claude?.state).toBe("unauthed");
-
-      // 7. Confirmed Codex HTTP 401 with an unavailable CLI RPC fallback MUST still
-      // preserve `errorKind: "auth"` and publish `unauthed` (reconnect prompt).
-      // Use a non-base instance ID so `scopedConfigHome` actually reads `codexHome/auth.json`.
-      const codexHome = path.join(tempHome, "codex-auth-401");
-      fs.mkdirSync(codexHome, { recursive: true });
-      writeJson(path.join(codexHome, "auth.json"), {
-        tokens: { access_token: "revoked-codex-token" },
-      });
-      mockState.resolveCodexExecutable.mockReset();
-      mockState.resolveCodexExecutable.mockReturnValue(null);
-      const codexAuthHeaders: string[] = [];
-      vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: { headers?: Record<string, string> }) => {
-        const auth = init?.headers?.Authorization ?? init?.headers?.authorization ?? "";
-        codexAuthHeaders.push(auth);
-        return {
-          ok: false,
-          status: 401,
-          headers: { get: () => null },
-          json: async () => ({}),
-        };
-      }));
-      const codexInst = { id: "codex-work", label: "Codex Work", configHome: codexHome, isDefault: true };
-      const codexPoll = await _testing.pollCodexUsage(logger as never, { reason: "user" }, [codexInst]);
-      expect(codexAuthHeaders).toContain("Bearer revoked-codex-token");
-      expect(mockState.resolveCodexExecutable).toHaveBeenCalled();
-      expect(codexPoll.source).toBe("cli");
-      expect(codexPoll.errors).toContain("codex: API returned 401");
-      expect(codexPoll.errorKind).toBe("auth");
-      const codexBuilt = buildProviderWindows(
-        "codex",
-        codexPoll.windows,
-        codexPoll.errors,
-        [],
-        null,
-        new Date().toISOString(),
-        { source: codexPoll.source, errorKind: codexPoll.errorKind },
-      );
-      expect(codexBuilt.status.state).toBe("unauthed");
-
-      // 8. Warm background-cached file token (default account, `keychainFailed` unset)
-      // followed by user refresh HTTP 401 + CLI auth error when Keychain attributes exist
-      // and Keychain is unlocked, BUT secret `-w` read fails (exit 36): must stay inconclusive.
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
-      mockState.securityExitCode = 0;
-      mockState.securitySecretExitCode = 36;
-      mockState.keychainUnlockState = "unlocked";
-      mockState.securityCalls = [];
-      const defaultClaudeDir = path.join(tempHome, ".claude");
-      fs.mkdirSync(defaultClaudeDir, { recursive: true });
-      writeJson(path.join(defaultClaudeDir, ".credentials.json"), {
-        claudeAiOauth: {
-          accessToken: "warm-cached-stale-file-token",
-          refreshToken: "ref-warm",
-          expiresAt: Date.now() + 60 * 60_000,
-        },
-      });
-      // Seed warm cache without opening Keychain (background poll on default account).
-      const warmCacheService = makeService([def]);
-      services.push(warmCacheService);
-      vi.stubGlobal("fetch", vi.fn(async () => ({
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        json: async () => claudeUsageBody(10),
-      })));
-      await warmCacheService.forceRefresh({ allowInteractiveAuth: false });
-      expect(mockState.securityCalls).toEqual([]);
-      // Now user refresh hits the warm cache -> HTTP 401 -> CLI auth error -> live secret probe fails (exit 36).
-      vi.stubGlobal("fetch", vi.fn(async () => ({
-        ok: false,
-        status: 401,
-        headers: { get: () => null },
-        json: async () => ({}),
-      })));
-      mockState.ptySpawn.mockReset();
-      mockState.ptySpawn.mockImplementation(() => {
-        throw new Error("authentication error: please run /login");
-      });
-      const unlockedUnreadableSecretService = makeService([def]);
-      services.push(unlockedUnreadableSecretService);
-      await unlockedUnreadableSecretService.forceRefresh({ allowInteractiveAuth: true });
-      expect(mockState.securityCalls.some((argv) => argv.includes("-w"))).toBe(true);
-      snap = unlockedUnreadableSecretService.getUsageSnapshot();
-      const defaultAcct = snap.accounts?.find((a) => a.id === "claude:claude");
-      expect(defaultAcct).toBeDefined();
-      expect(defaultAcct?.login).not.toBe("signed_out");
-      expect(snap.providerStatus?.claude).toMatchObject({
-        state: "error",
-        errorKind: "unavailable",
-      });
-
-      // 9. Confirmed CLI sign-out on an expired login MUST stay `signed_out` on subsequent
-      // polls that re-read the same expired credentials (even when background refresh is on cooldown
-      // or CLI times out), until a live request succeeds.
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
-      mockState.securityExitCode = 44;
-      mockState.securitySecretExitCode = 44;
-      writeJson(path.join(workHome, ".credentials.json"), {
-        claudeAiOauth: { accessToken: "expired-cli-signed-out", refreshToken: "ref", expiresAt: Date.now() - 60_000 },
-      });
-      mockState.ptySpawn.mockReset();
-      mockState.ptySpawn.mockImplementation(() => {
-        throw new Error("Claude CLI sign-in is required.");
-      });
-      const cliSignOutService = makeService([work]);
-      services.push(cliSignOutService);
-      await cliSignOutService.forceRefresh({ allowInteractiveAuth: true });
-      expect(cliSignOutService.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-      // Next background poll re-reads the same expired credentials (CLI throws timeout / non-auth):
-      // must NOT downgrade `signed_out` back to `expired`.
-      mockState.ptySpawn.mockReset();
-      mockState.ptySpawn.mockImplementation(() => {
-        throw new Error("timed out");
-      });
-      await cliSignOutService.forceRefresh({ allowInteractiveAuth: false });
-      expect(cliSignOutService.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(2);
+      vi.setSystemTime(start + 70_002);
+      live();
+      expect((await poll()).windows.map((w) => w.percentUsed)).toEqual([36, 16]);
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(3);
     } finally {
-      Object.defineProperty(process, "platform", { value: realPlatform });
-      mockState.securityExitCode = 44;
-      mockState.securitySecretExitCode = null;
-      mockState.keychainUnlockState = "unlocked";
-      mockState.securityCalls = [];
-      mockState.osascriptCalls = 0;
-      mockState.onSecuritySpawn = null;
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
-      for (const s of services) s.dispose();
-      vi.unstubAllEnvs();
+      vi.useRealTimers();
     }
   });
 
-  it("prevents stale recheck reads, CLI probes, and older HTTP 401s from overwriting newer confirmed auth state", async () => {
-    vi.stubEnv("ADE_USAGE_FORCE_POLL", "1");
-    vi.stubEnv("CLAUDE_CODE_EXECUTABLE_PATH", "/fake/claude");
-    const realPlatform = process.platform;
-    writeClaudeAccount(workHome, "work@example.com");
-    const work: ProviderInstance = {
-      ...workInstance(),
-      provider: "claude",
-      createdAt: "2026-01-01T00:00:00.000Z",
-      signedIn: true,
-      account: { email: "work@example.com" },
-    };
-    const makeSvc = () => createUsageTrackingService({
-      logger: logger as never,
-      dependencies: {
-        pollCodexUsage: vi.fn(async () => ({ windows: [] as never[], errors: [] as never[] })),
-        scanClaudeLogs: vi.fn(async () => [] as never[]),
-        scanCodexLogs: vi.fn(async () => [] as never[]),
-        scanCursorLogs: vi.fn(async () => [] as never[]),
-        scanCursorAgentLogs: vi.fn(async () => [] as never[]),
-        scanOpenClawLogs: vi.fn(async () => [] as never[]),
-        scanOpenCodeLogs: vi.fn(async () => [] as never[]),
-        scanDroidLogs: vi.fn(async () => [] as never[]),
-        scanCopilotLogs: vi.fn(async () => [] as never[]),
-        scanGeminiLogs: vi.fn(async () => [] as never[]),
-        listProviderInstances: (provider) => (provider === "claude" ? [work] : []),
-        providerInstanceStore: {
-          getProviderSettings: (provider: string) => ({
-            smartBalance: provider === "claude",
-            autoStartWindows: false,
-          }),
-          list: (provider?: string) => (provider === "claude" ? [work] : []),
-        },
-        pollClaudeUsage: (ctx) => _testing.pollClaudeUsage(logger as never, ctx, [work]),
-      },
-    });
-    const services: ReturnType<typeof makeSvc>[] = [];
+  it("keeps a turn newer than the pending probe and resumes probing only after the poll interval", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      Object.defineProperty(process, "platform", { value: "darwin" });
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
+      const ctx = { reason: "automatic" as const, pollIntervalMs: 300_000 };
+      const instances = [workInstance()];
+      const now = Date.now();
+      mockState.probeClaude.mockResolvedValueOnce(reading(21)).mockResolvedValueOnce(reading(50));
+      const check = _testing.pollClaudeUsage(logger, ctx, instances);
+      noteLiveClaudeRateLimit("work", { rateLimitType: "seven_day", utilization: 0.4, resetsAt: now / 1000 + 3600 });
+      expect((await check).windows.map((w) => w.percentUsed)).toEqual([21, 40]);
+      vi.setSystemTime(now + 299_999);
+      expect((await _testing.pollClaudeUsage(logger, ctx, instances)).windows.map((w) => w.percentUsed)).toEqual([21, 40]);
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(now + 300_001);
+      const refresh = _testing.pollClaudeUsage(logger, ctx, instances);
+      noteLiveClaudeRateLimit("work", { rateLimitType: "five_hour", utilization: 0.54, resetsAt: now / 1000 + 3600 });
+      expect((await refresh).windows.map((w) => w.percentUsed)).toEqual([54, 5]);
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
-      // A. Late `recheckSignedOutLogins` read returning `expired` must NOT overwrite a live recovery
-      // (`reportProviderAccountAuthRestored`) that landed while the credential read was pending.
-      writeJson(path.join(workHome, ".credentials.json"), {
-        claudeAiOauth: { accessToken: "old-expired", refreshToken: "ref", expiresAt: Date.now() - 60_000 },
-      });
-      mockState.securityExitCode = 44;
-      mockState.securitySecretExitCode = 44;
+  it("keeps an overlapping quota probe when a healthy turn confirms the existing login", async () => {
+    const instances = [workInstance()];
+    mockState.probeClaude.mockResolvedValueOnce(reading(25)).mockResolvedValueOnce(reading(83));
+    await _testing.pollClaudeUsage(logger, { reason: "user" }, instances);
+    const pending = _testing.pollClaudeUsage(logger, { reason: "user" }, instances);
+    reportProviderAccountAuthRestored("claude", "work");
+    expect((await pending).windows[0]).toMatchObject({ accountId: "claude:work", percentUsed: 83 });
+  });
+
+  it("keeps newer turn verdicts over late checks and verifies a new sign-in through Claude Code", async () => {
+    const instance = { ...workInstance(), signedIn: true };
+    const store = getMachineProviderInstanceStore();
+    const list = vi.spyOn(store, "list").mockReturnValue([{ ...instance, provider: "claude", createdAt: new Date(0).toISOString(), loginBroken: true }]);
+    const setBroken = vi.spyOn(store, "setLoginBroken").mockImplementation(() => {});
+    try {
+      mockState.probeClaude.mockResolvedValueOnce(reading(25));
+      const pending = _testing.pollClaudeUsage(logger, { reason: "user" }, [instance]);
       reportProviderAccountAuthFailure("claude", "work");
-      const store = getMachineProviderInstanceStore();
-      const origList = store.list.bind(store);
-      const origGet = store.get.bind(store);
-      const origSetBroken = store.setLoginBroken.bind(store);
-      let brokenFlag = true;
-      let onSetWorkBroken: ((broken: boolean) => void) | null = null;
-      const listSpy = vi.spyOn(store, "list").mockImplementation((provider?: string) => (
-        provider === "claude" ? [{ ...work, loginBroken: brokenFlag }] : origList(provider as never)
-      ));
-      const getSpy = vi.spyOn(store, "get").mockImplementation((id: string) => (
-        id === "work" ? { ...work, loginBroken: brokenFlag } : origGet(id)
-      ));
-      const setBrokenSpy = vi.spyOn(store, "setLoginBroken").mockImplementation((id: string, broken: boolean) => {
-        if (id === "work") {
-          brokenFlag = broken;
-          onSetWorkBroken?.(broken);
-        } else {
-          origSetBroken(id, broken);
-        }
-      });
-      try {
-        const svcA = makeSvc();
-        services.push(svcA);
-        await svcA.forceRefresh({ allowInteractiveAuth: false });
-        let releaseRecheckRead!: () => void;
-        let markRecheckStarted!: () => void;
-        const recheckReadStarted = new Promise<void>((resolve) => { markRecheckStarted = resolve; });
-        mockState.onSecuritySpawn = (_argv, finish) => {
-          releaseRecheckRead = finish;
-          markRecheckStarted();
-        };
-        const recheckPromise = recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-        await recheckReadStarted;
-        // Live turn recovers while recheck's Keychain read is still in flight.
-        reportProviderAccountAuthRestored("claude", "work");
-        mockState.onSecuritySpawn = null;
-        releaseRecheckRead();
-        const restored = await recheckPromise;
-        expect(restored).toEqual([]);
-        expect(brokenFlag).toBe(false);
-        expect(svcA.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
-
-        // B. CLI auth failure whose Keychain secret probe is pending must NOT overwrite a live
-        // recovery that lands during the probe (even when the account was already `ok`).
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "expired-for-cli-race", refreshToken: "ref", expiresAt: Date.now() - 60_000 },
-        });
-        mockState.ptySpawn.mockReset();
-        mockState.ptySpawn.mockImplementation(() => {
-          throw new Error("Claude CLI sign-in is required.");
-        });
-        let releaseProbe!: () => void;
-        let markProbeStarted!: () => void;
-        const probeStarted = new Promise<void>((resolve) => { markProbeStarted = resolve; });
-        mockState.onSecuritySpawn = (argv, finish) => {
-          // `readClaudeLogin` runs with `-w` (finish immediately); `noteClaudeCliAuthFailure`'s
-          // `probeClaudeKeychainSecret` runs its attribute probe without `-w` (hold at barrier).
-          if (!argv.includes("-w")) {
-            releaseProbe = finish;
-            markProbeStarted();
-            return;
-          }
-          queueMicrotask(finish);
-        };
-        const svcB = makeSvc();
-        services.push(svcB);
-        const cliRacePoll = svcB.forceRefresh({ allowInteractiveAuth: true });
-        await probeStarted;
-        expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
-        // A live turn succeeds while the CLI auth probe is pending (account is currently `ok`).
-        reportProviderAccountAuthRestored("claude", "work");
-        mockState.onSecuritySpawn = null;
-        releaseProbe();
-        await cliRacePoll;
-        expect(brokenFlag).toBe(false);
-        expect(svcB.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).not.toBe("signed_out");
-        expect(svcB.getUsageSnapshot().providerStatus?.claude?.state).not.toBe("unauthed");
-
-        // C. Older HTTP 401 for token A must NOT overwrite a newer real-chat failure bound to token B.
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "token-A", refreshToken: "ref-A", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        let release401!: () => void;
-        let markFetchStarted!: () => void;
-        const fetchStarted = new Promise<void>((resolve) => { markFetchStarted = resolve; });
-        let caseCFetchNum = 0;
-        vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-          if (url.endsWith("/api/oauth/usage")) {
-            caseCFetchNum += 1;
-            if (caseCFetchNum === 1) {
-              return { ok: true, status: 200, headers: { get: () => null }, json: async () => claudeUsageBody(15) };
-            }
-            const wait = new Promise<void>((resolve) => { release401 = resolve; });
-            markFetchStarted();
-            await wait;
-            return { ok: false, status: 401, headers: { get: () => null }, json: async () => ({}) };
-          }
-          return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) };
-        }));
-        const svcC = makeSvc();
-        services.push(svcC);
-        // Seed initial snapshot so `claude:work` is present before the race.
-        await svcC.forceRefresh({ allowInteractiveAuth: false });
-        expect(svcC.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
-        const pollA = svcC.forceRefresh({ allowInteractiveAuth: false });
-        await fetchStarted;
-        // While token-A's usage HTTP request is in flight, token-B arrives, recheck sees it,
-        // and a real chat fails on token-B.
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "token-B", refreshToken: "ref-B", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        await recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-        reportProviderAccountAuthFailure("claude", "work");
-        // Now the older HTTP 401 for token-A lands.
-        release401();
-        await pollA;
-        // Recheck seeing the SAME still-rejected token-B must NOT mistake token-B for a replacement!
-        const falseRestored = await recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-        expect(falseRestored).toEqual([]);
-        expect(brokenFlag).toBe(true);
-        expect(svcC.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-
-        // D. Recheck must NOT clear a confirmed sign-out with an inconclusive file fallback
-        // (`keychainFailed: true`), even if the file holds a token differing from the rejected one.
-        mockState.securityExitCode = 36;
-        mockState.securitySecretExitCode = 36;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "stale-differing-file-token", refreshToken: "ref-stale", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        const inconclusiveRestored = await recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-        expect(inconclusiveRestored).toEqual([]);
-        expect(brokenFlag).toBe(true);
-        expect(svcC.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-
-        // E. A conclusive recheck that accepts a replacement token advances `accountRecoveryRevisions`,
-        // invalidating a pending CLI auth probe so the older probe cannot overwrite the replacement.
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        mockState.securityExitCode = 44;
-        mockState.securitySecretExitCode = 44;
-        brokenFlag = true;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "expired-before-replacement", refreshToken: "ref", expiresAt: Date.now() - 60_000 },
-        });
-        reportProviderAccountAuthFailure("claude", "work");
-        mockState.ptySpawn.mockReset();
-        mockState.ptySpawn.mockImplementation(() => {
-          throw new Error("Claude CLI sign-in is required.");
-        });
-        const svcE = makeSvc();
-        services.push(svcE);
-        // Seed initial snapshot so `claude:work` is present before `oldCliPoll` runs.
-        await svcE.forceRefresh({ allowInteractiveAuth: false });
-        expect(svcE.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-        let releaseRecheckRaceProbe!: () => void;
-        let markRecheckRaceProbeStarted!: () => void;
-        const recheckRaceProbeStarted = new Promise<void>((resolve) => { markRecheckRaceProbeStarted = resolve; });
-        mockState.onSecuritySpawn = (argv, finish) => {
-          if (!argv.includes("-w")) {
-            releaseRecheckRaceProbe = finish;
-            markRecheckRaceProbeStarted();
-            return;
-          }
-          queueMicrotask(finish);
-        };
-        const oldCliPoll = svcE.forceRefresh({ allowInteractiveAuth: true });
-        await recheckRaceProbeStarted;
-        // User signs in with a brand-new token and recheck confirms it while old CLI probe is pending.
-        mockState.onSecuritySpawn = null;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "fresh-replacement-token", refreshToken: "ref-fresh", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        const verifiedRestored = await recheckSignedOutLogins({ provider: "claude", instanceId: "work", afterLogin: true });
-        expect(verifiedRestored).toEqual(["work"]);
-        expect(brokenFlag).toBe(false);
-        // Restore the pre-CLI expired token in the store so `observedToken === tokenBeforeCli`,
-        // ensuring `accountRecoveryRevisions !== recoveryRevBeforeAttempt` is the sole guard
-        // preventing `oldCliPoll` from re-marking `signed_out`.
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "expired-before-replacement", refreshToken: "ref", expiresAt: Date.now() - 60_000 },
-        });
-        releaseRecheckRaceProbe();
-        await oldCliPoll;
-        expect(brokenFlag).toBe(false);
-        expect(svcE.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
-
-        // F. If the store credential changes from token-A to token-B between HTTP 401 and CLI auth
-        // failure, noteClaudeCliAuthFailure leaves the result inconclusive instead of binding token-A.
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "http-token-A", refreshToken: "ref-A", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        let caseFFetchNum = 0;
-        vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-          if (url.endsWith("/api/oauth/usage")) {
-            caseFFetchNum += 1;
-            if (caseFFetchNum === 1) {
-              return { ok: true, status: 200, headers: { get: () => null }, json: async () => claudeUsageBody(18) };
-            }
-          }
-          return { ok: false, status: 401, headers: { get: () => null }, json: async () => ({}) };
-        }));
-        mockState.ptySpawn.mockReset();
-        mockState.ptySpawn.mockImplementation(() => {
-          // Store credential swapped to token-B before/during CLI attempt.
-          writeJson(path.join(workHome, ".credentials.json"), {
-            claudeAiOauth: { accessToken: "store-token-B", refreshToken: "ref-B", expiresAt: Date.now() + 60 * 60_000 },
-          });
-          throw new Error("Claude CLI sign-in is required.");
-        });
-        const svcF = makeSvc();
-        services.push(svcF);
-        await svcF.forceRefresh({ allowInteractiveAuth: false });
-        expect(svcF.getUsageSnapshot().providerStatus?.claude?.state).toBe("ok");
-        await svcF.forceRefresh({ allowInteractiveAuth: true });
-        expect(brokenFlag).toBe(false);
-        expect(svcF.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).not.toBe("signed_out");
-        expect(svcF.getUsageSnapshot().providerStatus?.claude?.state).not.toBe("unauthed");
-
-        // G. HTTP 200 with unrecognized windows whose CLI fallback reports sign-in required
-        // MUST mark signed_out and publish unauthed (not invalid_response / ok).
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "unrecognized-200-token", refreshToken: "ref-200", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        vi.stubGlobal("fetch", vi.fn(async () => ({
-          ok: true,
-          status: 200,
-          headers: { get: () => null },
-          json: async () => ({ unexpected: true }),
-        })));
-        mockState.ptySpawn.mockReset();
-        mockState.ptySpawn.mockImplementation(() => {
-          throw new Error("Claude CLI sign-in is required.");
-        });
-        const svcG = makeSvc();
-        services.push(svcG);
-        await svcG.forceRefresh({ allowInteractiveAuth: true });
-        expect(brokenFlag).toBe(true);
-        expect(svcG.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-        expect(svcG.getUsageSnapshot().providerStatus?.claude?.state).toBe("unauthed");
-
-        // H. Background refresh after HTTP 401 whose Keychain probe is pending when a live recovery
-        // lands MUST propagate preserve_previous rather than falling through to publish the earlier 401 (`unauthed`).
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        mockState.securityExitCode = 44;
-        mockState.securitySecretExitCode = 44;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "bg-401-token", refreshToken: "ref-bg", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        let caseHFetchNum = 0;
-        vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-          if (url.endsWith("/api/oauth/usage")) {
-            caseHFetchNum += 1;
-            if (caseHFetchNum === 1) {
-              return { ok: true, status: 200, headers: { get: () => null }, json: async () => claudeUsageBody(22) };
-            }
-          }
-          return { ok: false, status: 401, headers: { get: () => null }, json: async () => ({}) };
-        }));
-        mockState.ptySpawn.mockReset();
-        mockState.ptySpawn.mockImplementation(() => {
-          throw new Error("Claude CLI sign-in is required.");
-        });
-        const svcH = makeSvc();
-        services.push(svcH);
-        // Seed initial working snapshot before the background 401 + probe race.
-        await svcH.forceRefresh({ allowInteractiveAuth: false });
-        expect(svcH.getUsageSnapshot().providerStatus?.claude?.state).toBe("ok");
-        expect(svcH.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
-        let releaseBgProbe!: () => void;
-        let markBgProbeStarted!: () => void;
-        const bgProbeStarted = new Promise<void>((resolve) => { markBgProbeStarted = resolve; });
-        mockState.onSecuritySpawn = (argv, finish) => {
-          if (!argv.includes("-w")) {
-            releaseBgProbe = finish;
-            markBgProbeStarted();
-            return;
-          }
-          queueMicrotask(finish);
-        };
-        const bgPoll = svcH.forceRefresh({ allowInteractiveAuth: false });
-        await bgProbeStarted;
-        expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
-        reportProviderAccountAuthRestored("claude", "work");
-        mockState.onSecuritySpawn = null;
-        releaseBgProbe();
-        await bgPoll;
-        expect(brokenFlag).toBe(false);
-        expect(svcH.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
-        expect(svcH.getUsageSnapshot().providerStatus?.claude?.state).toBe("ok");
-
-        // I. Ordering 1: Existing non-null failure bound to token A followed by a newer verified
-        // CLI failure on stable stored token B MUST update the bound failed token to B so the
-        // next recheck does NOT mistake B for a replacement and clear `signed_out`.
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        mockState.securityExitCode = 44;
-        mockState.securitySecretExitCode = 44;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "failed-token-A", refreshToken: "ref-A", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        vi.stubGlobal("fetch", vi.fn(async () => ({
-          ok: false,
-          status: 401,
-          headers: { get: () => null },
-          json: async () => ({}),
-        })));
-        mockState.ptySpawn.mockReset();
-        mockState.ptySpawn.mockImplementation(() => {
-          throw new Error("Claude CLI sign-in is required.");
-        });
-        const svcI = makeSvc();
-        services.push(svcI);
-        // Bind existing failure to token A first.
-        await svcI.forceRefresh({ allowInteractiveAuth: true });
-        expect(brokenFlag).toBe(true);
-        // Now token B is written to the store (and is also rejected by HTTP 401 + CLI).
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "failed-token-B", refreshToken: "ref-B", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        clearClaudeCredentialCache();
-        await svcI.forceRefresh({ allowInteractiveAuth: true });
-        // Recheck seeing still-rejected token B MUST NOT treat B as a replacement!
-        const restoredAfterB = await recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-        expect(restoredAfterB).toEqual([]);
-        expect(brokenFlag).toBe(true);
-        expect(svcI.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-
-        // J. Ordering 2: An older in-flight CLI probe for token A that settles AFTER a newer
-        // concurrent failure bound to token B MUST leave token B's binding untouched (deterministic barrier).
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "stale-probe-token-A", refreshToken: "ref-A", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        let releaseStaleProbe!: () => void;
-        let markStaleProbeStarted!: () => void;
-        const staleProbeStarted = new Promise<void>((resolve) => { markStaleProbeStarted = resolve; });
-        mockState.onSecuritySpawn = (argv, finish) => {
-          if (!argv.includes("-w")) {
-            releaseStaleProbe = finish;
-            markStaleProbeStarted();
-            return;
-          }
-          queueMicrotask(finish);
-        };
-        const svcJ = makeSvc();
-        services.push(svcJ);
-        const stalePollA = svcJ.forceRefresh({ allowInteractiveAuth: true });
-        await staleProbeStarted;
-        // While token A's CLI probe is paused, a newer login (token B) arrives, recheck observes B,
-        // and a newer real-chat failure binds token B (bumping runtimeAuthFailureGenerations).
-        mockState.onSecuritySpawn = null;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "newer-failed-token-B", refreshToken: "ref-B", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        await recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-        reportProviderAccountAuthFailure("claude", "work");
-        // Restore token A in the file just before releasing the stale probe so observedToken === tokenBeforeCli,
-        // specifically exercising the authGenBeforeAttempt guard (not credential_changed).
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "stale-probe-token-A", refreshToken: "ref-A", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        releaseStaleProbe();
-        await stalePollA;
-        // Now put newer-failed-token-B back in the store and recheck: because token B's binding was
-        // NOT overwritten by the stale probe for token A, recheck MUST NOT mistake B for a replacement!
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "newer-failed-token-B", refreshToken: "ref-B", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        const falseRestoredAfterStaleProbe = await recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-        expect(falseRestoredAfterStaleProbe).toEqual([]);
-        expect(brokenFlag).toBe(true);
-
-        // K1. Expired-login CLI attempt (both foreground and background) on broken token A racing
-        // a fresh sign-in B saved during the CLI/probe MUST preserve A's binding (never poison B)
-        // so the next recheck immediately sees B !== A and clears `loginBroken`.
-        for (const allowInteractiveAuth of [true, false]) {
-          _testing.resetAccountRateLimitsForTest();
-          clearClaudeCredentialCache();
-          brokenFlag = false;
-          mockState.securityExitCode = 44;
-          mockState.securitySecretExitCode = 44;
-          writeJson(path.join(workHome, ".credentials.json"), {
-            claudeAiOauth: { accessToken: "expired-broken-A", refreshToken: "ref-A", expiresAt: Date.now() - 60_000 },
-          });
-          mockState.ptySpawn.mockReset();
-          mockState.ptySpawn.mockImplementation(() => {
-            throw new Error("Claude CLI sign-in is required.");
-          });
-          const svcK = makeSvc();
-          services.push(svcK);
-          // First confirm A is marked signed_out (bound to expired-broken-A).
-          await svcK.forceRefresh({ allowInteractiveAuth: true });
-          expect(brokenFlag).toBe(true);
-          // Reset cooldown only for background refresh retry while preserving failed token binding.
-          if (!allowInteractiveAuth) {
-            _testing.resetAccountRateLimitsForTest();
-            clearClaudeCredentialCache();
-            brokenFlag = false;
-            await svcK.forceRefresh({ allowInteractiveAuth: true });
-            expect(brokenFlag).toBe(true);
-          }
-          // Next expired-login attempt starts on expired-broken-A; while its CLI runs, another
-          // process saves a fresh sign-in `fresh-signin-B`.
-          let swappedToB = false;
-          mockState.ptySpawn.mockReset();
-          mockState.ptySpawn.mockImplementation(() => {
-            if (!swappedToB) {
-              swappedToB = true;
-              writeJson(path.join(workHome, ".credentials.json"), {
-                claudeAiOauth: { accessToken: "fresh-signin-B", refreshToken: "ref-B", expiresAt: Date.now() + 60 * 60_000 },
-              });
-            }
-            throw new Error("Claude CLI sign-in is required.");
-          });
-          await svcK.forceRefresh({ allowInteractiveAuth });
-          expect(swappedToB).toBe(true);
-          // Recheck sees `fresh-signin-B` !== `expired-broken-A` and MUST restore `ok`!
-          const restoredFreshB = await recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-          expect(restoredFreshB).toEqual(["work"]);
-          expect(brokenFlag).toBe(false);
-        }
-
-        // K2. No-baseline (`tokenBeforeCli = undefined`) CLI auth failure racing fresh sign-in B
-        // while existing failure is bound to A MUST stay inconclusive (`credential_changed`) and
-        // preserve A's binding so the next recheck restores fresh B cleanly.
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        mockState.securityExitCode = 44;
-        mockState.securitySecretExitCode = 44;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "known-broken-A", refreshToken: "ref-A", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        await recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-        reportProviderAccountAuthFailure("claude", "work");
-        expect(brokenFlag).toBe(true);
-        // Fresh sign-in B lands in the store before the no-baseline CLI probe finishes.
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "fresh-unbaselined-B", refreshToken: "ref-B", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        const noBaselineOutcome = await _testing.noteClaudeCliAuthFailure(
-          "claude:work",
-          "work",
-          workHome,
-          false,
-          1,
-          0,
-          undefined,
-        );
-        expect(noBaselineOutcome).toBe("credential_changed");
-        // Earlier binding `known-broken-A` was preserved, so recheck restores `fresh-unbaselined-B`!
-        const restoredAfterNoBaseline = await recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
-        expect(restoredAfterNoBaseline).toEqual(["work"]);
-        expect(brokenFlag).toBe(false);
-
-        // L. Windows/Linux parity: an unreadable (`EACCES`) or malformed/partial `.credentials.json`
-        // during post-CLI verification MUST stay inconclusive (`store_unreadable` / `unavailable`),
-        // log only sanitized operation + errorCode (no paths/secrets), and never record `signed_out`.
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        logger.warn.mockClear();
-        Object.defineProperty(process, "platform", { value: "win32" });
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "win-expired-token", refreshToken: "ref-win", expiresAt: Date.now() - 60_000 },
-        });
-        const realReadFile = fs.promises.readFile.bind(fs.promises);
-        let credFileFailureMode: "none" | "eacces" | "malformed" = "none";
-        const winReadSpy = vi.spyOn(fs.promises, "readFile").mockImplementation(async (filePath, ...rest) => {
-          if (credFileFailureMode !== "none" && String(filePath).endsWith(".credentials.json")) {
-            if (credFileFailureMode === "eacces") {
-              throw Object.assign(new Error("permission denied"), { code: "EACCES" });
-            }
-            return '{"claudeAiOauth":{"accessToken":"partial-write' as never;
-          }
-          return await (realReadFile as (...a: unknown[]) => Promise<unknown>)(filePath, ...rest) as never;
-        });
-        try {
-          mockState.ptySpawn.mockReset();
-          mockState.ptySpawn.mockImplementation(() => {
-            // Credentials file becomes unreadable (e.g., locked/EACCES) before post-CLI verification.
-            credFileFailureMode = "eacces";
-            throw new Error("Claude CLI sign-in is required.");
-          });
-          const svcL = makeSvc();
-          services.push(svcL);
-          await svcL.forceRefresh({ allowInteractiveAuth: false });
-          expect(brokenFlag).toBe(false);
-          expect(svcL.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).not.toBe("signed_out");
-          expect(svcL.getUsageSnapshot().providerStatus?.claude).toMatchObject({
-            state: "error",
-            errorKind: "unavailable",
-          });
-          expect(logger.warn).toHaveBeenCalledWith("usage.poll.claude_credentials_file_unreadable", {
-            operation: "probe_claude_credentials_file",
-            errorCode: "EACCES",
-          });
-
-          // Partially written / malformed JSON during post-CLI verification also stays inconclusive.
-          _testing.resetAccountRateLimitsForTest();
-          clearClaudeCredentialCache();
-          logger.warn.mockClear();
-          credFileFailureMode = "none";
-          mockState.ptySpawn.mockReset();
-          mockState.ptySpawn.mockImplementation(() => {
-            credFileFailureMode = "malformed";
-            throw new Error("Claude CLI sign-in is required.");
-          });
-          const svcLMalformed = makeSvc();
-          services.push(svcLMalformed);
-          await svcLMalformed.forceRefresh({ allowInteractiveAuth: false });
-          expect(brokenFlag).toBe(false);
-          expect(svcLMalformed.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).not.toBe("signed_out");
-          expect(svcLMalformed.getUsageSnapshot().providerStatus?.claude).toMatchObject({
-            state: "error",
-            errorKind: "unavailable",
-          });
-          expect(logger.warn).toHaveBeenCalledWith("usage.poll.claude_credentials_file_unreadable", {
-            operation: "probe_claude_credentials_file",
-            errorCode: "INVALID_JSON",
-          });
-        } finally {
-          winReadSpy.mockRestore();
-          Object.defineProperty(process, "platform", { value: "darwin" });
-        }
-
-        // M. Confirmed background CLI sign-out on an expired token MUST publish `unauthed`
-        // alongside `signed_out` rather than leaving `providerStatus.claude` stuck at `ok` —
-        // UNLESS a live recovery landed after `noteClaudeCliAuthFailure` ran, in which case
-        // `refreshClaudeLoginInBackground` rechecks `accountRecoveryRevisions` and preserves `ok`.
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        mockState.securityExitCode = 44;
-        mockState.securitySecretExitCode = 44;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "live-before-expiry", refreshToken: "ref-live", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        vi.stubGlobal("fetch", vi.fn(async () => ({
-          ok: true,
-          status: 200,
-          headers: { get: () => null },
-          json: async () => claudeUsageBody(22),
-        })));
-        const svcM = makeSvc();
-        services.push(svcM);
-        await svcM.forceRefresh({ allowInteractiveAuth: false });
-        expect(svcM.getUsageSnapshot().providerStatus?.claude?.state).toBe("ok");
-        // Sub-case M1: Live recovery lands right as `noteClaudeCliAuthFailure` marks `signed_out`
-        // and before `refreshClaudeLoginInBackground` resumes -> must preserve `ok`, never `unauthed`.
-        clearClaudeCredentialCache();
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "expired-bg-raced-recovery", refreshToken: "ref-exp", expiresAt: Date.now() - 60_000 },
-        });
-        mockState.ptySpawn.mockReset();
-        mockState.ptySpawn.mockImplementation(() => {
-          throw new Error("Claude CLI sign-in is required.");
-        });
-        onSetWorkBroken = (broken) => {
-          if (broken) {
-            onSetWorkBroken = null;
-            reportProviderAccountAuthRestored("claude", "work");
-          }
-        };
-        try {
-          await svcM.forceRefresh({ allowInteractiveAuth: false });
-        } finally {
-          onSetWorkBroken = null;
-        }
-        expect(brokenFlag).toBe(false);
-        expect(svcM.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
-        expect(svcM.getUsageSnapshot().providerStatus?.claude?.state).toBe("ok");
-
-        // Sub-case M2: Without a concurrent recovery, confirmed background CLI sign-out publishes `unauthed`.
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "expired-bg-signed-out", refreshToken: "ref-exp", expiresAt: Date.now() - 60_000 },
-        });
-        await svcM.forceRefresh({ allowInteractiveAuth: false });
-        expect(brokenFlag).toBe(true);
-        expect(svcM.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-        expect(svcM.getUsageSnapshot().providerStatus?.claude?.state).toBe("unauthed");
-
-        // N. A runtime auth failure landing WHILE `readClaudeLogin` is pending MUST NOT be cleared
-        // by a stale HTTP 200 from those credentials (httpAuthGen reuses pre-read `readAuthGen`).
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        mockState.securityExitCode = 44;
-        mockState.securitySecretExitCode = 44;
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "stale-read-token", refreshToken: "ref-stale", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        vi.stubGlobal("fetch", vi.fn(async () => ({
-          ok: true,
-          status: 200,
-          headers: { get: () => null },
-          json: async () => claudeUsageBody(15),
-        })));
-        const svcN = makeSvc();
-        services.push(svcN);
-        let releaseReadDuringPoll!: () => void;
-        let markReadStarted!: () => void;
-        const readStarted = new Promise<void>((resolve) => { markReadStarted = resolve; });
-        mockState.onSecuritySpawn = (argv, finish) => {
-          if (argv.includes("-w")) {
-            releaseReadDuringPoll = finish;
-            markReadStarted();
-            return;
-          }
-          queueMicrotask(finish);
-        };
-        const pollDuringRead = svcN.forceRefresh({ allowInteractiveAuth: false });
-        await readStarted;
-        // Runtime auth failure arrives BEFORE `readClaudeLogin` resolves and BEFORE HTTP fetch begins.
-        mockState.onSecuritySpawn = null;
-        reportProviderAccountAuthFailure("claude", "work");
-        expect(brokenFlag).toBe(true);
-        releaseReadDuringPoll();
-        await pollDuringRead;
-        expect(brokenFlag).toBe(true);
-        expect(svcN.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-
-        // O. An unbound (`null`) auth failure must NOT be bound by a background poll merely
-        // reading a freshly signed-in token B (e.g. when the poll hits 503/429), so the
-        // `afterLogin: true` recheck still clears `signed_out` for token B.
-        _testing.resetAccountRateLimitsForTest();
-        clearClaudeCredentialCache();
-        brokenFlag = false;
-        mockState.securityExitCode = 44;
-        mockState.securitySecretExitCode = 44;
-        // Auth failure before any token baseline was ever recorded (`runtimeAuthFailedTokens` -> null).
-        reportProviderAccountAuthFailure("claude", "work");
-        expect(brokenFlag).toBe(true);
-        // User completes sign-in with token B, then a background poll reads B and gets HTTP 503.
-        writeJson(path.join(workHome, ".credentials.json"), {
-          claudeAiOauth: { accessToken: "fresh-after-null-failure", refreshToken: "ref-o", expiresAt: Date.now() + 60 * 60_000 },
-        });
-        vi.stubGlobal("fetch", vi.fn(async () => ({
-          ok: false,
-          status: 503,
-          headers: { get: () => null },
-          json: async () => ({}),
-        })));
-        const svcO = makeSvc();
-        services.push(svcO);
-        await svcO.forceRefresh({ allowInteractiveAuth: false });
-        expect(brokenFlag).toBe(true);
-        // Now the finished login's `afterLogin: true` recheck MUST still clear `signed_out`!
-        const restoredAfterBgRead = await recheckSignedOutLogins({ provider: "claude", instanceId: "work", afterLogin: true });
-        expect(restoredAfterBgRead).toEqual(["work"]);
-        expect(brokenFlag).toBe(false);
-        expect(svcO.getUsageSnapshot().accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
-      } finally {
-        listSpy.mockRestore();
-        getSpy.mockRestore();
-        setBrokenSpy.mockRestore();
-      }
+      expect((await pending).disposition).toBe("preserve_previous");
+      expect(setBroken).toHaveBeenLastCalledWith("work", true);
+      const recheck = recheckSignedOutLogins({ provider: "claude", instanceId: "work" });
+      reportProviderAccountAuthRestored("claude", "work");
+      expect(await recheck).toEqual([]);
+      expect(setBroken).toHaveBeenLastCalledWith("work", false);
+      reportProviderAccountAuthFailure("claude", "work");
+      mockState.probeClaude.mockResolvedValueOnce(reading(42));
+      expect(await recheckSignedOutLogins({ instanceId: "work", afterLogin: true })).toEqual(["work"]);
+      expect(setBroken).toHaveBeenLastCalledWith("work", false);
     } finally {
-      Object.defineProperty(process, "platform", { value: realPlatform });
-      mockState.securityExitCode = 44;
-      mockState.securitySecretExitCode = null;
-      mockState.keychainUnlockState = "unlocked";
-      mockState.onSecuritySpawn = null;
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
-      for (const s of services) s.dispose();
-      vi.unstubAllEnvs();
+      list.mockRestore();
+      setBroken.mockRestore();
     }
   });
 
-  it("does not let an in-flight Claude usage response started before reportProviderAccountAuthFailure clear signed_out", async () => {
-    vi.stubEnv("ADE_USAGE_FORCE_POLL", "1");
-    writeClaudeAccount(workHome, "work@example.com");
-    writeJson(path.join(workHome, ".credentials.json"), {
-      claudeAiOauth: { accessToken: "live-token", expiresAt: Date.now() + 60 * 60_000 },
-    });
-    let resolveFirstFetch!: () => void;
-    let usageFetchCalls = 0;
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-      if (url.endsWith("/api/oauth/usage")) {
-        usageFetchCalls += 1;
-        if (usageFetchCalls === 1) {
-          await new Promise<void>((resolve) => { resolveFirstFetch = resolve; });
-        }
-      }
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        json: async () => claudeUsageBody(25),
-      };
-    }));
-    const work: ProviderInstance = {
-      ...workInstance(),
-      provider: "claude",
-      createdAt: "2026-01-01T00:00:00.000Z",
-      signedIn: true,
-      account: { email: "work@example.com" },
-    };
+  it("keeps the spending card through a transient failure and drops it on a switch to an unmetered login", async () => {
+    const extraUsage = { provider: "claude", isEnabled: true, usedCreditsUsd: 4, monthlyLimitUsd: 10, utilization: 40, currency: "usd" };
+    mockState.probeClaude
+      .mockResolvedValueOnce({ ...reading(35), extraUsage })
+      .mockResolvedValueOnce({ windows: [], errors: ["offline"], errorKind: "unavailable" })
+      .mockResolvedValueOnce({ login: "ok", noPlan: true, windows: [], errors: [] });
     const service = createUsageTrackingService({
-      logger: logger as never,
-      dependencies: {
-        pollCodexUsage: vi.fn(async () => ({ windows: [] as never[], errors: [] as never[] })),
-        scanClaudeLogs: vi.fn(async () => [] as never[]),
-        scanCodexLogs: vi.fn(async () => [] as never[]),
-        scanCursorLogs: vi.fn(async () => [] as never[]),
-        scanCursorAgentLogs: vi.fn(async () => [] as never[]),
-        scanOpenClawLogs: vi.fn(async () => [] as never[]),
-        scanOpenCodeLogs: vi.fn(async () => [] as never[]),
-        scanDroidLogs: vi.fn(async () => [] as never[]),
-        scanCopilotLogs: vi.fn(async () => [] as never[]),
-        scanGeminiLogs: vi.fn(async () => [] as never[]),
-        listProviderInstances: (provider) => (provider === "claude" ? [work] : []),
-        providerInstanceStore: {
-          getProviderSettings: (provider: string) => ({
-            smartBalance: provider === "claude",
-            autoStartWindows: false,
-          }),
-          list: (provider?: string) => (provider === "claude" ? [work] : []),
-        },
-        pollClaudeUsage: (ctx) => _testing.pollClaudeUsage(logger as never, ctx, [work]),
-      },
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "claude" ? [defaultInstance()] : [] },
     });
     try {
-      const inFlightPoll = service.forceRefresh({ allowInteractiveAuth: false });
-      // Wait until usage fetch #1 is actually in flight.
-      await vi.waitFor(() => expect(usageFetchCalls).toBe(1));
-
-      // A chat auth failure lands while the earlier usage request is still in flight.
-      reportProviderAccountAuthFailure("claude", "work");
-      resolveFirstFetch();
-      await inFlightPoll;
-
-      // The stale response that began BEFORE the auth failure MUST NOT clear signed_out.
-      let snap = service.getUsageSnapshot();
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.login).toBe("signed_out");
-
-      // A new request started AFTER the auth failure that succeeds DOES clear signed_out.
-      await service.forceRefresh({ allowInteractiveAuth: false });
-      expect(usageFetchCalls).toBe(2);
-      snap = service.getUsageSnapshot();
-      expect(snap.accounts?.find((a) => a.id === "claude:work")?.login).toBe("ok");
+      expect((await service.poll()).extraUsage).toEqual([extraUsage]);
+      expect((await service.poll({ reason: "user" })).extraUsage).toEqual([extraUsage]);
+      expect((await service.poll()).extraUsage).toEqual([extraUsage]);
+      const switched = await service.poll({ reason: "user" });
+      expect(switched.providerStatus?.claude).toBeUndefined();
+      expect(switched.extraUsage).toEqual([]);
+      expect(switched.windows).toEqual([]);
     } finally {
-      _testing.resetAccountRateLimitsForTest();
-      clearClaudeCredentialCache();
       service.dispose();
-      vi.unstubAllEnvs();
     }
   });
 
-  it("keeps a signed-in account's last windows when a background pass cannot read its login", async () => {
-    // The work account is signed in (`.claude.json`), but on macOS its login
-    // lives only in a Keychain item a background poll must not open. Erasing
-    // the windows here is what made a second account's quota disappear every
-    // time the app restarted.
-    writeClaudeCredentials(path.join(tempHome, ".claude"), "default-token");
-    writeClaudeAccount(workHome, "work@example.com");
-    vi.stubGlobal("fetch", vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      headers: { get: () => null },
-      json: async () => claudeUsageBody(20),
-    })));
-    const previous = {
-      windows: [{
-        provider: "claude",
-        accountId: "claude:work",
-        windowType: "five_hour",
-        percentUsed: 61,
-        resetsAt: "2099-03-14T02:00:00.000Z",
-        resetsInMs: 1_000,
-      }],
-      providerStatus: {
-        claude: { state: "ok", lastSuccessAt: "2099-03-14T01:00:00.000Z", source: "oauth" },
-      },
-      extraUsage: [],
-      pacing: {} as UsageSnapshot["pacing"],
-      costs: [],
-      lastPolledAt: "2099-03-14T01:00:00.000Z",
-      errors: [],
-    } as UsageSnapshot;
+  it.each(["claude", "work"])("preserves only the cooling account %s when its sibling loses its meter", async (coolingId) => {
+    const extraUsage = { provider: "claude", isEnabled: true, usedCreditsUsd: 4, monthlyLimitUsd: 10, utilization: 40, currency: "usd" };
+    const instances = [defaultInstance(), workInstance()];
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "claude" ? instances : [] },
+    });
+    try {
+      mockState.probeClaude.mockImplementation(async (home) => home ? reading(61) : { ...reading(20), extraUsage });
+      const first = await service.poll();
+      const cooling = first.windows.filter((window) => window.accountId === `claude:${coolingId}`);
+      expect(cooling).toHaveLength(2);
+      _testing.noteAccountPollOutcome(`claude:${coolingId}`, { windows: [], errors: ["slow down"], errorKind: "rate_limited" });
+      mockState.probeClaude.mockResolvedValue({ login: "ok", noPlan: true, windows: [], errors: [] });
+      const switched = await service.poll({ reason: "user" });
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(3);
+      expect(switched.providerStatus?.claude).toBeDefined();
+      expect(switched.windows.map(({ accountId, readAt, percentUsed }) => [accountId, readAt, percentUsed]))
+        .toEqual(cooling.map(({ accountId, readAt, percentUsed }) => [accountId, readAt, percentUsed]));
+      expect(switched.extraUsage).toEqual(coolingId === "claude" ? [extraUsage] : []);
+    } finally {
+      service.dispose();
+    }
+  });
 
-    const result = await _testing.pollClaudeUsage(
-      logger as never,
-      { reason: "automatic", previousSnapshot: previous },
-      [defaultInstance(), workInstance()],
-    );
-
-    const byAccount = new Map(result.windows
-      .filter((window) => window.windowType === "five_hour")
-      .map((window) => [window.accountId, window.percentUsed]));
-    expect(byAccount.get("claude:claude")).toBe(20);
-    expect(byAccount.get("claude:work")).toBe(61);
+  it("carries failed readings and backs off one account without silencing its sibling", async () => {
+    let failing = false;
+    mockState.probeClaude.mockImplementation(async (home) => failing && home === workHome
+      ? { windows: [], errors: ["rate limited"], errorKind: "rate_limited" }
+      : reading(home ? 61 : 20));
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "claude" ? [defaultInstance(), workInstance()] : [] },
+    });
+    try {
+      const first = await service.poll();
+      const work = (snapshot: UsageSnapshot) => snapshot.windows.filter((window) => window.accountId === "claude:work");
+      failing = true;
+      const degraded = await service.poll({ reason: "user" });
+      expect(degraded.errors).toContain("rate limited");
+      const next = await service.poll({ reason: "user" });
+      expect(next.errors).toEqual([]);
+      expect(work(next).map((w) => w.readAt)).toEqual(work(first).map((w) => w.readAt));
+      expect(work(next).map((w) => w.percentUsed)).toEqual([61, 5]);
+      expect(mockState.probeClaude.mock.calls).toEqual([[undefined], [workHome], [undefined], [workHome], [undefined]]);
+      mockState.probeClaude.mockResolvedValue({ windows: [], errors: ["network"], errorKind: "network" });
+      const failed = await service.poll({ reason: "user" });
+      expect(failed.providerStatus?.claude?.state).toBe("stale");
+      expect((await service.poll()).windows).toHaveLength(4);
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(6);
+    } finally {
+      service.dispose();
+    }
   });
 
   it("leaves whole-provider carry to reconciliation when nothing could be read", () => {
@@ -4159,24 +2869,12 @@ describe("per-account quota attribution", () => {
     const result = _testing.mergeInstancePollResults("codex", [
       {
         instance: { ...defaultInstance(), id: "codex" },
-        result: { windows: [], errors: ["codex: API returned 500"], errorKind: "network" },
+        result: { windows: [], errors: ["codex: usage unavailable"], errorKind: "network" },
       },
       { instance: { ...workInstance() }, result: null },
     ], previous);
 
     expect(result.windows).toEqual([]);
-  });
-
-  it("preserves the previous reading when the only account cannot be checked", async () => {
-    const result = await _testing.pollClaudeUsage(
-      logger as never,
-      { reason: "automatic" },
-      [defaultInstance()],
-    );
-
-    expect(result.disposition).toBe("preserve_previous");
-    expect(result.windows).toEqual([]);
-    expect(result.errors).toEqual([]);
   });
 
   it("keeps previous secondary windows when a fresh account poll fails", () => {
@@ -4209,7 +2907,7 @@ describe("per-account quota attribution", () => {
         instance: { ...workInstance() },
         result: {
           windows: [],
-          errors: ["codex: API returned 503"],
+          errors: ["codex: usage unavailable"],
           errorKind: "network",
         },
       },
@@ -4219,7 +2917,7 @@ describe("per-account quota attribution", () => {
       ["codex:codex", 18],
       ["codex:work", 42],
     ]);
-    expect(result.errors).toEqual(["codex: API returned 503"]);
+    expect(result.errors).toEqual(["codex: usage unavailable"]);
   });
 
   /**
@@ -4291,441 +2989,18 @@ describe("per-account quota attribution", () => {
     });
   });
 
-  it("reads Claude banked resets from the account's own home and spends one", async () => {
-    // Claude's reset read is gated off on macOS (the token lives in the
-    // Keychain), so the non-macOS HTTP path is exercised by presenting the
-    // platform the feature is offered on.
-    const originalPlatform = process.platform;
-    setPlatform("linux");
+  it("refuses Claude reset claims even from an old snapshot without contacting the provider", async () => {
+    const { service, launches } = resetCreditService();
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
     try {
-      writeClaudeCredentials(workHome, "work-token");
-      writeJson(path.join(workHome, ".claude.json"), {
-        oauthAccount: { emailAddress: "work@example.com", organizationUuid: "org-1" },
-      });
-      const calls: Array<{ url: string; method: string; body?: { grant_id?: string; request_id?: string } }> = [];
-      const analyticsEvents: ProductAnalyticsCapture[] = [];
-      vi.stubGlobal("fetch", vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
-        calls.push({
-          url: String(url),
-          method: init?.method ?? "GET",
-          ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}),
-        });
-        if (String(url).includes("/api/oauth/usage")) {
-          return {
-            ok: true,
-            status: 200,
-            text: async () => JSON.stringify({
-              cedar_ember: {
-                eligible: true,
-                next_grant_id: "grant_full",
-                grants: [
-                  {
-                    id: "grant_full",
-                    type: "full",
-                    resets_left: 2,
-                    usable_now: true,
-                    ends_at: "2099-03-14T02:00:00Z",
-                  },
-                  {
-                    id: "grant_fable",
-                    type: "full",
-                    gives_back_weekly: true,
-                    clears: ["seven_day_overage_included"],
-                    percent_used: { seven_day_overage_included: 36 },
-                    resets_left: 3,
-                    usable_now: true,
-                    ends_at: "2099-04-01T02:00:00Z",
-                  },
-                ],
-              },
-            }),
-          };
-        }
-        return { ok: true, status: 200, text: async () => JSON.stringify({ result: "reset" }) };
-      }));
-
-      const service = createUsageTrackingService({
-        logger,
-        dependencies: {
-          captureInternalAnalytics: (input) => analyticsEvents.push(input),
-          pollClaudeUsage: vi.fn(async () => ({ windows: [], errors: [] })),
-          pollCodexUsage: vi.fn(async () => ({ windows: [], errors: [] })),
-          listProviderInstances: (provider) => provider === "claude"
-            ? [{ id: "work", label: "Work", configHome: workHome, isDefault: true }]
-            : [],
-          ...scannerStubs(),
-        },
-      });
-
-      const snapshot = await service.poll({ reason: "user" });
-      const account = (snapshot.accounts ?? []).find((entry) => entry.id === "claude:work");
-      // The claim handles stay in the main process; both usable kinds reach the
-      // client without a false weekly percentage on Fable.
-      expect(account?.resetCredits).toEqual({
-        availableCount: 5,
-        nextExpiresAt: "2099-03-14T02:00:00.000Z",
-        groups: [
-          { kind: "full", count: 2, expiresAt: "2099-03-14T02:00:00.000Z", next: true },
-          { kind: "fable", count: 3, expiresAt: "2099-04-01T02:00:00.000Z" },
-        ],
-      });
-
-      // A peer that showed another login for this id: nothing is spent.
-      await expect(service.consumeOwnResetCredit({ accountId: "claude:work", email: "someone-else@example.com" }))
-        .resolves.toMatchObject({ ok: false, status: "failure" });
-      // A kind not held on this account or unrecognized by this host: nothing is spent.
-      await expect(service.consumeOwnResetCredit({ accountId: "claude:work", kind: "session" }))
-        .resolves.toMatchObject({ ok: false, status: "failure", message: expect.stringMatching(/5-hour reset/) });
-      await expect(service.consumeOwnResetCredit({ accountId: "claude:work", kind: "future_kind" as never }))
-        .resolves.toMatchObject({ ok: false, status: "failure" });
-      expect(calls.some((call) => call.method === "POST")).toBe(false);
-
-      // Confirming Fable claims Fable's own grant id — never Full's `next_grant_id`.
-      await expect(service.consumeOwnResetCredit({ accountId: "claude:work", email: "WORK@example.com", kind: "fable" }))
-        .resolves.toEqual({ ok: true, status: "reset" });
-      const postCall = calls.find((call) => call.method === "POST");
-      expect(postCall?.url).toBe("https://api.anthropic.com/api/organizations/org-1/reset_rate_limits");
-      expect(postCall?.body?.grant_id).toBe("grant_fable");
-      // The event must name the provider whose credit was spent, not Codex.
-      const outcome = analyticsEvents
-        .filter((event) => event.properties?.action === "reset_credit_consumed")
-        .at(-1);
-      expect(outcome?.properties).toMatchObject({ outcome: "completed", provider: "claude" });
+      await expect(service.consumeResetCredit({ accountId: "claude:work" })).resolves.toMatchObject({ ok: false, status: "failure" });
+      await expect(service.consumeOwnResetCredit({ accountId: "claude:work" })).resolves.toMatchObject({ ok: false, status: "failure" });
+      expect(launches).toEqual([]);
+      expect(fetch).not.toHaveBeenCalled();
     } finally {
-      setPlatform(originalPlatform);
-      vi.unstubAllGlobals();
+      service.dispose();
     }
-  });
-
-  it("keeps a banked Claude credit when a later read fails", async () => {
-    const originalPlatform = process.platform;
-    setPlatform("linux");
-    try {
-      writeClaudeCredentials(workHome, "work-token");
-      let failing = false;
-      vi.stubGlobal("fetch", vi.fn(async () => (failing
-        ? { ok: false, status: 500, text: async () => "{}" }
-        : {
-          ok: true,
-          status: 200,
-          text: async () => JSON.stringify({
-            cedar_ember: {
-              eligible: true,
-              next_grant_id: "grant_a",
-              grants: [{ id: "grant_a", resets_left: 1, usable_now: true }],
-            },
-          }),
-        })));
-
-      await _testing.probeClaudeResetCredits({ logger: logger as never, configHome: workHome, force: true });
-      expect(_testing.readCachedClaudeResetCredits(workHome)?.availableCount).toBe(1);
-
-      // A 500 is not a confirmed zero balance: the live control must survive it.
-      failing = true;
-      await _testing.probeClaudeResetCredits({ logger: logger as never, configHome: workHome, force: true });
-      expect(_testing.readCachedClaudeResetCredits(workHome)?.availableCount).toBe(1);
-    } finally {
-      setPlatform(originalPlatform);
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("repeats an unconfirmed Claude claim for the same kind without leaking to another kind", async () => {
-    const originalPlatform = process.platform;
-    setPlatform("linux");
-    try {
-      writeClaudeCredentials(workHome, "work-token");
-      writeJson(path.join(workHome, ".claude.json"), {
-        oauthAccount: { emailAddress: "work@example.com", organizationUuid: "org-1" },
-      });
-      const bodies: Array<{ grant_id: string; request_id: string }> = [];
-      let fableGrant = "grant_fable_a";
-      let claimStatus = 500;
-      vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: { method?: string; body?: string }) => {
-        if (init?.method === "POST") {
-          bodies.push(JSON.parse(String(init.body)));
-          return {
-            ok: claimStatus === 200,
-            status: claimStatus,
-            text: async () => JSON.stringify(claimStatus === 200 ? { result: "reset" } : {}),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          text: async () => JSON.stringify({
-            cedar_ember: {
-              eligible: true,
-              next_grant_id: "grant_full",
-              grants: [
-                { id: "grant_full", type: "full", resets_left: 1, usable_now: true },
-                { id: fableGrant, type: "full", gives_back_weekly: true, resets_left: 1, usable_now: true },
-              ],
-            },
-          }),
-        };
-      }));
-
-      await _testing.probeClaudeResetCredits({ logger: logger as never, configHome: workHome, force: true });
-      await expect(_testing.spendClaudeResetCredit({ logger: logger as never, configHome: workHome, expectedKind: "fable" }))
-        .resolves.toMatchObject({ status: "failure" });
-
-      // A later probe selects a different Fable grant; spending Full must claim
-      // Full's own grant (never Fable's held claim), and retrying Fable must
-      // repeat Fable's original grant and request id.
-      fableGrant = "grant_fable_b";
-      await _testing.probeClaudeResetCredits({ logger: logger as never, configHome: workHome, force: true });
-      claimStatus = 200;
-      await expect(_testing.spendClaudeResetCredit({ logger: logger as never, configHome: workHome, expectedKind: "full" }))
-        .resolves.toEqual({ ok: true, status: "reset" });
-      await expect(_testing.spendClaudeResetCredit({ logger: logger as never, configHome: workHome, expectedKind: "fable" }))
-        .resolves.toEqual({ ok: true, status: "reset" });
-
-      expect(bodies).toHaveLength(3);
-      expect(bodies[1]?.grant_id).toBe("grant_full");
-      expect(bodies[1]?.request_id).not.toBe(bodies[0]?.request_id);
-      expect(bodies[2]).toEqual(bodies[0]);
-      expect(bodies[2]?.grant_id).toBe("grant_fable_a");
-    } finally {
-      setPlatform(originalPlatform);
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("shares an unconfirmed omitted-kind Claude claim with explicit-kind and omitted-kind retries", async () => {
-    const originalPlatform = process.platform;
-    setPlatform("linux");
-    try {
-      writeClaudeCredentials(workHome, "work-token");
-      writeJson(path.join(workHome, ".claude.json"), {
-        oauthAccount: { emailAddress: "work@example.com", organizationUuid: "org-1" },
-      });
-      const bodies: Array<{ grant_id: string; request_id: string }> = [];
-      let nextGrantId = "grant_full";
-      let claimStatus = 500;
-      vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: { method?: string; body?: string }) => {
-        if (init?.method === "POST") {
-          bodies.push(JSON.parse(String(init.body)));
-          return {
-            ok: claimStatus === 200,
-            status: claimStatus,
-            text: async () => JSON.stringify(claimStatus === 200 ? { result: "reset" } : {}),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          text: async () => JSON.stringify({
-            cedar_ember: {
-              eligible: true,
-              next_grant_id: nextGrantId,
-              grants: [
-                { id: "grant_full", type: "full", resets_left: 1, usable_now: true },
-                { id: "grant_fable", type: "full", gives_back_weekly: true, resets_left: 1, usable_now: true },
-              ],
-            },
-          }),
-        };
-      }));
-
-      await _testing.probeClaudeResetCredits({ logger: logger as never, configHome: workHome, force: true });
-      // Older client sends no kind -> selects `full` (`grant_full`) and gets 500.
-      await expect(_testing.spendClaudeResetCredit({ logger: logger as never, configHome: workHome }))
-        .resolves.toMatchObject({ status: "failure" });
-
-      // Even if a later probe changes `next_grant_id` to `grant_fable`, an
-      // omitted-kind retry still repeats the original `grant_full` claim, and
-      // a newer client retrying `full` shares that exact same request id.
-      nextGrantId = "grant_fable";
-      await _testing.probeClaudeResetCredits({ logger: logger as never, configHome: workHome, force: true });
-      await expect(_testing.spendClaudeResetCredit({ logger: logger as never, configHome: workHome }))
-        .resolves.toMatchObject({ status: "failure" });
-
-      claimStatus = 200;
-      await expect(_testing.spendClaudeResetCredit({ logger: logger as never, configHome: workHome, expectedKind: "full" }))
-        .resolves.toEqual({ ok: true, status: "reset" });
-
-      expect(bodies).toHaveLength(3);
-      expect(bodies[0]?.grant_id).toBe("grant_full");
-      expect(bodies[1]).toEqual(bodies[0]);
-      expect(bodies[2]).toEqual(bodies[0]);
-    } finally {
-      setPlatform(originalPlatform);
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("backs a rate-limited account off without silencing its sibling", async () => {
-    // Dedicated account ids: the cooldown is keyed by account id and outlives
-    // one poll, so reusing "claude"/"work" here would leak it into the tests
-    // around this one.
-    const throttledHome = path.join(tempHome, "provider-homes", "claude", "rx-a");
-    const healthyHome = path.join(tempHome, "provider-homes", "claude", "rx-b");
-    fs.mkdirSync(throttledHome, { recursive: true });
-    fs.mkdirSync(healthyHome, { recursive: true });
-    writeClaudeCredentials(throttledHome, "rx-a-token");
-    writeClaudeCredentials(healthyHome, "rx-b-token");
-    const throttled = { id: "rx-a", label: "A", configHome: throttledHome, isDefault: true };
-    const healthy = { id: "rx-b", label: "B", configHome: healthyHome, isDefault: false };
-    const seen: string[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { headers: Record<string, string> }) => {
-      const token = init.headers.Authorization.replace("Bearer ", "");
-      seen.push(token);
-      if (token === "rx-a-token") {
-        return {
-          ok: false,
-          status: 429,
-          headers: { get: (name: string) => (name.toLowerCase() === "retry-after" ? "300" : null) },
-          json: async () => ({}),
-        };
-      }
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        json: async () => claudeUsageBody(60),
-      };
-    }));
-
-    const first = await _testing.pollClaudeUsage(
-      logger as never,
-      { reason: "automatic" },
-      [throttled, healthy],
-    );
-    expect(first.errors).toContain("claude: API returned 429");
-    expect(first.windows.every((window) => window.accountId === "claude:rx-b")).toBe(true);
-    expect(first).toMatchObject({ freshWindowCount: 2 });
-
-    // The next pass asks the healthy account again and does not touch the
-    // throttled one until its own retry-after elapses.
-    const second = await _testing.pollClaudeUsage(
-      logger as never,
-      { reason: "automatic" },
-      [throttled, healthy],
-    );
-    expect(seen.filter((token) => token === "rx-a-token")).toHaveLength(1);
-    expect(seen.filter((token) => token === "rx-b-token")).toHaveLength(2);
-    expect(second.errors).toEqual([]);
-    expect(second.windows.every((window) => window.accountId === "claude:rx-b")).toBe(true);
-    expect(second).toMatchObject({ freshWindowCount: 2 });
-  });
-
-  it("keeps a skipped default account's last reading while its sibling reads fresh", async () => {
-    const defaultHome = path.join(tempHome, "provider-homes", "claude", "rx-skip-a");
-    const siblingHome = path.join(tempHome, "provider-homes", "claude", "rx-skip-b");
-    fs.mkdirSync(defaultHome, { recursive: true });
-    fs.mkdirSync(siblingHome, { recursive: true });
-    writeClaudeCredentials(defaultHome, "rx-skip-a-token");
-    writeClaudeCredentials(siblingHome, "rx-skip-b-token");
-    const accountDefault = { id: "rx-skip-a", label: "A", configHome: defaultHome, isDefault: true };
-    const sibling = { id: "rx-skip-b", label: "B", configHome: siblingHome, isDefault: false };
-    let throttled = false;
-    const seen: string[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { headers: Record<string, string> }) => {
-      const token = init.headers.Authorization.replace("Bearer ", "");
-      seen.push(token);
-      if (throttled && token === "rx-skip-a-token") {
-        return {
-          ok: false,
-          status: 429,
-          headers: { get: (name: string) => (name.toLowerCase() === "retry-after" ? "300" : null) },
-          json: async () => ({}),
-        };
-      }
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        json: async () => claudeUsageBody(30),
-      };
-    }));
-
-    const service = createUsageTrackingService({
-      logger,
-      dependencies: {
-        listProviderInstances: (provider) => (provider === "claude" ? [accountDefault, sibling] : []),
-        ...scannerStubs(),
-      },
-    });
-
-    const clean = await service.poll({ reason: "automatic" });
-    expect(clean.windows.filter((window) => window.provider === "claude")).toHaveLength(4);
-
-    // The default is throttled but keeps its carried reading.
-    throttled = true;
-    const degraded = await service.poll({ reason: "automatic" });
-    expect(degraded.windows.filter((window) => window.accountId === "claude:rx-skip-a")).toHaveLength(2);
-
-    // Next pass: the default is inside its own cooldown and its sibling reads
-    // fresh. The skipped account must carry its previous windows, not vanish —
-    // and with numbers on the row there is no throttle notice.
-    const skipped = await service.poll({ reason: "automatic" });
-    expect(skipped.windows.filter((window) => window.accountId === "claude:rx-skip-a")).toHaveLength(2);
-    expect(skipped.accounts?.find((account) => account.id === "claude:rx-skip-a")?.notice).toBeUndefined();
-    expect(seen.filter((token) => token === "rx-skip-a-token")).toHaveLength(2);
-
-    service.dispose();
-  });
-
-  it("does not let carried windows clear the provider's backoff", async () => {
-    const accountAHome = path.join(tempHome, "provider-homes", "claude", "rx-c");
-    const accountBHome = path.join(tempHome, "provider-homes", "claude", "rx-d");
-    fs.mkdirSync(accountAHome, { recursive: true });
-    fs.mkdirSync(accountBHome, { recursive: true });
-    writeClaudeCredentials(accountAHome, "rx-c-token");
-    writeClaudeCredentials(accountBHome, "rx-d-token");
-    const accountA = { id: "rx-c", label: "C", configHome: accountAHome, isDefault: true };
-    const accountB = { id: "rx-d", label: "D", configHome: accountBHome, isDefault: false };
-    let failing = false;
-    // Count only the quota reads: the reset-credit probe hits the same route
-    // with query params, and it runs on Linux (gated off on macOS), so counting
-    // every fetch made this test platform-dependent.
-    const usageCalls: string[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-      if (String(url).endsWith("/api/oauth/usage")) usageCalls.push(String(url));
-      if (!failing) {
-        return {
-          ok: true,
-          status: 200,
-          headers: { get: () => null },
-          json: async () => claudeUsageBody(30),
-        };
-      }
-      return { ok: false, status: 500, headers: { get: () => null }, json: async () => ({}) };
-    }));
-
-    const service = createUsageTrackingService({
-      logger,
-      dependencies: {
-        listProviderInstances: (provider) => (provider === "claude" ? [accountA, accountB] : []),
-        ...scannerStubs(),
-      },
-    });
-
-    const fresh = await service.poll({ reason: "automatic" });
-    expect(fresh.windows.filter((window) => window.provider === "claude")).toHaveLength(4);
-    expect(usageCalls).toHaveLength(2);
-
-    failing = true;
-    const degraded = await service.poll({ reason: "automatic" });
-    // Both accounts answered with an error, so every window on the page is a
-    // carried reading — for the default account too, not just the secondary.
-    expect(degraded.windows.filter((window) => window.provider === "claude")).toHaveLength(4);
-    expect(degraded.errors.filter((entry) => entry.includes("500"))).toHaveLength(2);
-    // Nothing was read live, so the provider must not claim "ok" over carried
-    // numbers: the row keeps them with an explicit stale state.
-    expect(degraded.providerStatus?.claude?.state).toBe("stale");
-    expect(degraded.providerStatus?.claude?.message).toContain("Couldn't refresh Claude");
-    // 500 is retried once per account, so this pass costs four requests.
-    expect(usageCalls).toHaveLength(6);
-
-    // The very next automatic pass must honour the backoff: carried windows are
-    // not evidence that the provider was reached.
-    const skipped = await service.poll({ reason: "automatic" });
-    expect(usageCalls).toHaveLength(6);
-    expect(skipped.windows.filter((window) => window.provider === "claude")).toHaveLength(4);
-
-    service.dispose();
   });
 });
 

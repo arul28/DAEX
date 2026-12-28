@@ -164,12 +164,13 @@ import { RemoteTargetList } from "../remoteTargets/RemoteTargetList";
 import {
   availableSettingsEntries,
   availableSettingsTabs,
-  clearWebMachineBindingResolver,
+  clearWebProjectResolver,
   searchSettingsEntries,
-  setWebMachineBindingResolver,
+  setWebProjectResolver,
   settingsEntryPath,
   settingsTabLabel,
 } from "../settings/settingsManifest";
+import { useWebProject } from "../settings/useWebProject";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { useUpstreamReaches } from "../../state/cloudAccountStore";
 import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
@@ -296,18 +297,11 @@ export function CommandPalette({
   repoUrl?: string;
 }) {
   // The palette lists settings, so it has to agree with the settings page about
-  // which ones exist. On web that depends on whether a project tab is bound —
-  // the manifest reads it back through this resolver even while closed.
-  const hasProjectBinding = useAppStore((s) => s.projectBinding != null);
-  const machineBoundRef = useRef(hasProjectBinding);
-  machineBoundRef.current = hasProjectBinding;
-  const resolverRef = useRef<() => boolean>();
-  if (!resolverRef.current) resolverRef.current = () => machineBoundRef.current;
-  setWebMachineBindingResolver(resolverRef.current);
-  useEffect(() => {
-    const installed = resolverRef.current!;
-    return () => clearWebMachineBindingResolver(installed);
-  }, []);
+  // which ones exist. On web that depends on the open project — the manifest
+  // reads it back through this resolver even while closed.
+  const { githubRepo, resolver } = useWebProject();
+  setWebProjectResolver(resolver);
+  useEffect(() => () => clearWebProjectResolver(resolver), [resolver]);
 
   // Keep the heavy palette body (store subscriptions, thread index, facet sorts)
   // unmounted while closed; remain mounted only while open or playing its exit
@@ -325,6 +319,7 @@ export function CommandPalette({
       onOpenChange={onOpenChange}
       intent={intent}
       repoUrl={repoUrl}
+      githubRepo={githubRepo}
       onExitComplete={handleExitComplete}
     />
   );
@@ -335,12 +330,14 @@ function CommandPaletteBody({
   onOpenChange,
   intent = "default",
   repoUrl,
+  githubRepo,
   onExitComplete,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
   repoUrl?: string;
+  githubRepo: boolean;
   onExitComplete: () => void;
 }) {
   const location = useLocation();
@@ -1033,6 +1030,19 @@ function CommandPaletteBody({
         },
       },
       {
+        id: "action-new-cli",
+        title: "New CLI session",
+        hint: selectedLane ? `Start a CLI in ${laneDisplayName(selectedLane)}` : "Open a CLI draft in Work",
+        keywords: ["terminal", "agent", "command line"],
+        group: "Actions",
+        run: () => {
+          const key = projectStateKeyForBinding(projectBinding, project?.rootPath);
+          if (!key) return;
+          openStartChatDraft(setWorkViewState, key, selectedLane?.id ?? "", null, null, "cli");
+          navigate("/work");
+        },
+      },
+      {
         id: "action-edit-new-chat-page",
         title: "Edit the new chat page",
         hint: "Widgets, layout and look for this project's new chat page",
@@ -1214,8 +1224,12 @@ function CommandPaletteBody({
     }
 
     return next;
+    // `githubRepo` is read by the settings manifest's resolver, not here: a late answer
+    // about the repository has to list its settings again while the palette stays open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     cloudEnabled,
+    githubRepo,
     open,
     activeSessionTarget,
     hasActiveProject,
@@ -3012,7 +3026,7 @@ function CommandPaletteBody({
                                       <div className="px-4 py-1.5 text-xs font-medium text-muted-fg">
                                         {trimmedQuery
                                           ? "Work results"
-                                          : "Recent threads"}
+                                          : "Recent chats"}
                                       </div>
                                       <ul>
                                         {visibleWorkResults.map((result, rowIndex) => {

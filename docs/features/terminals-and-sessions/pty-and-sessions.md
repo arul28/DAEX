@@ -95,8 +95,11 @@ the sign-in of the terminal's machine by its pin, and a row that reads
 "Sign in needed".
 
 - *Before the CLI starts*, the lane's machine reads its saved sign-in with the
-  launch's own env (`readCliLaunchSignIn`: the account's config home, the
-  Claude pass, Copilot's carried token). Files and env only, no CLI spawn.
+  launch's own env (`readCliLaunchSignIn`), including the account's config
+  home and Copilot's carried token. Claude's macOS check reads only Keychain
+  item attributes. The check never starts the provider CLI. Remote Claude
+  sign-in runs `claude auth login` in a private `authOnly` terminal on the
+  target computer, isolated from agent tools and transcript capture.
   Signed out: the CLI does not start; a clean shell opens behind the card (the
   pinned-download path), and the launch line is typed once the person signs in
   or picks **Open anyway** (a key helper, a keyring, a setup the read cannot

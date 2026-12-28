@@ -5,7 +5,7 @@ func workPlanResolvedProvider(source: String, fallbackProvider: String?) -> Stri
   workCardAskerProvider(source: source, fallbackProvider: fallbackProvider)
 }
 
-/// A shared decision control for the composer, review cards and approval sheet.
+/// A shared decision control for the composer and plan review cards.
 /// The solid action uses the deep green in light mode and dark ink on bright
 /// green in dark mode. Other choices keep their own text and a light wash.
 struct WorkDecisionButton: View {
@@ -171,6 +171,7 @@ struct WorkPlanApprovalActionRow: View {
 
 struct WorkPlanComposerStrip: View {
   let plan: WorkPendingPlanApprovalModel
+  var draft: WorkPendingDrafts.Draft? = nil
   let busy: Bool
   var fallbackProvider: String? = nil
   let onDecision: @MainActor (AgentChatApprovalDecision, String?) async -> Void
@@ -225,6 +226,13 @@ struct WorkPlanComposerStrip: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
+    .onAppear {
+      if let feedback = draft?.feedback {
+        feedbackText = feedback
+        rejectFlowVisible = true
+      }
+    }
+    .onDisappear { draft?.feedback = rejectFlowVisible ? feedbackText : nil }
     .animation(reduceMotion ? nil : .snappy, value: rejectFlowVisible)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(workCardAskerName(scout, provider: resolvedProvider)) plan ready")
@@ -293,239 +301,6 @@ struct WorkPlanComposerStrip: View {
         accessibilityLabel: "Keep planning and say what to change"
       ) {
         rejectFlowVisible = true
-      }
-    }
-    .disabled(busy)
-  }
-}
-
-/// Header line for an approval card: "Pi · Run bash?" when the host named the
-/// ask, "Pi · Approval" otherwise. Shared by the pinned strip and its detail
-/// sheet so the two cannot drift.
-func workApprovalCardHeadline(
-  _ approval: WorkPendingApprovalModel,
-  fallbackProvider: String?,
-  scout: CtoBotAvatarContext?
-) -> String {
-  let askerName = workCardAskerName(scout, provider: fallbackProvider)
-  let title = approval.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  return "\(askerName) · \(title.isEmpty ? "Approval" : title)"
-}
-
-/// Pinned tool / file-change approval badge shown directly above the composer,
-/// mirroring `WorkPlanComposerStrip`. Collapsed row = provider logo + "{Provider}
-/// · Approval" + Accept / Decline; tapping the header opens a detail sheet that
-/// adds an "Accept all for session" action and the raw request detail. Wired to
-/// the same `onApproveRequest` path the plan badge uses (accept / accept_for_session
-/// / decline).
-struct WorkApprovalComposerStrip: View {
-  let approval: WorkPendingApprovalModel
-  let busy: Bool
-  var fallbackProvider: String? = nil
-  let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
-
-  @Environment(\.ctoBotAvatar) private var scout
-  @State private var detailPresented = false
-
-  private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
-  private var headline: String { workApprovalCardHeadline(approval, fallbackProvider: fallbackProvider, scout: scout) }
-  /// The description as shown: masked like every command on screen, then
-  /// split so a character a screen would not draw is named, never drawn raw.
-  private var shownDescription: String { workRedactCommandLine(approval.description) }
-  /// The one line cannot name every character, so it carries a mark instead;
-  /// the detail sheet names them in place.
-  private var hasHiddenChars: Bool {
-    workHasHiddenApprovalChars(approval.description) || workHasHiddenApprovalChars(approval.detail)
-  }
-
-  var body: some View {
-    let shownDescription = self.shownDescription
-    let review = reviewButton(description: shownDescription)
-    ViewThatFits(in: .horizontal) {
-      HStack(spacing: 10) {
-        review
-        actions(fillWidth: false)
-      }
-      VStack(alignment: .leading, spacing: 6) {
-        review
-        actions(fillWidth: true)
-      }
-    }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 9)
-    .workTranscriptSurface(stripe: ADEColor.warningText)
-    .sheet(isPresented: $detailPresented) {
-      WorkApprovalDetailSheet(
-        approval: approval,
-        busy: busy,
-        fallbackProvider: fallbackProvider,
-        onDecision: onDecision
-      )
-      .presentationDetents([.medium, .large])
-      .presentationDragIndicator(.visible)
-    }
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel("\(headline). \(workApprovalNamedText(shownDescription))")
-  }
-
-  private func reviewButton(description shownDescription: String) -> some View {
-    Button {
-      detailPresented = true
-    } label: {
-      HStack(spacing: 7) {
-        WorkProviderBareLogo(
-          provider: fallbackProvider,
-          fallbackSymbol: providerIcon(fallbackProvider ?? ""),
-          tint: accent,
-          size: 16
-        )
-        VStack(alignment: .leading, spacing: 3) {
-          Text(headline)
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          HStack(spacing: 4) {
-            if hasHiddenChars {
-              WorkApprovalHiddenCharsMark(size: 9)
-            }
-            Text(workApprovalAttributedString(
-              workApprovalTextParts(shownDescription, limit: .inline).parts
-            ))
-              .font(.caption.monospaced())
-              .foregroundStyle(ADEColor.textSecondary)
-              .lineLimit(1)
-              .truncationMode(.tail)
-          }
-        }
-        Image(systemName: "chevron.up")
-          .font(.system(size: 9, weight: .bold))
-          .foregroundStyle(ADEColor.textSecondary)
-      }
-      .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(ADEPressableCardStyle())
-    .accessibilityLabel("Review approval details and more options.")
-    .accessibilityHint("Opens the approval detail sheet.")
-  }
-
-  private func actions(fillWidth: Bool) -> some View {
-    HStack(spacing: 8) {
-      WorkDecisionButton(
-        title: "Accept",
-        icon: "checkmark",
-        tone: .accept,
-        fillWidth: fillWidth,
-        accessibilityLabel: "Accept and allow this action"
-      ) {
-        Task { await onDecision(.accept) }
-      }
-      .disabled(busy)
-
-      WorkDecisionButton(
-        title: "Decline",
-        icon: "xmark",
-        tone: .decline,
-        fillWidth: fillWidth,
-        accessibilityLabel: "Decline this action"
-      ) {
-        Task { await onDecision(.decline) }
-      }
-      .disabled(busy)
-    }
-  }
-}
-
-/// Expanded approval sheet: full request detail plus the three decision actions,
-/// including "Allow for this chat" which doesn't fit the collapsed strip.
-struct WorkApprovalDetailSheet: View {
-  let approval: WorkPendingApprovalModel
-  let busy: Bool
-  var fallbackProvider: String? = nil
-  let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
-
-  @Environment(\.dismiss) private var dismiss
-  @Environment(\.ctoBotAvatar) private var scout
-
-  private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
-  private var headline: String { workApprovalCardHeadline(approval, fallbackProvider: fallbackProvider, scout: scout) }
-
-  var body: some View {
-    NavigationStack {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 16) {
-          HStack(spacing: 7) {
-            WorkProviderBareLogo(
-              provider: fallbackProvider,
-              fallbackSymbol: providerIcon(fallbackProvider ?? ""),
-              tint: accent,
-              size: 18
-            )
-            Text(headline)
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-            Spacer(minLength: 0)
-            Label("Pending approval", systemImage: "clock")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(ADEColor.warningText)
-          }
-
-          // Masked first, then named: a secret stays hidden, and a carriage
-          // return or a direction override in what is left is shown in place.
-          WorkApprovalTextView(
-            text: workRedactCommandLine(approval.description),
-            font: .title3.weight(.semibold)
-          )
-
-          if let detail = approval.detail, !detail.isEmpty {
-            WorkApprovalDetailBlock(text: workRedactCommandLine(detail))
-          }
-
-          VStack(spacing: 10) {
-            actionButton(title: "Accept", icon: "checkmark", tone: .accept) {
-              await onDecision(.accept)
-            }
-            actionButton(title: "Allow for this chat", icon: "checkmark.circle", tone: .accent) {
-              await onDecision(.acceptForSession)
-            }
-            actionButton(title: "Decline", icon: "xmark", tone: .decline) {
-              await onDecision(.decline)
-            }
-          }
-        }
-        .frame(maxWidth: 680, alignment: .leading)
-        .padding(20)
-        .frame(maxWidth: .infinity)
-      }
-      .scrollIndicators(.hidden)
-      .background(workChatCanvasBackground.ignoresSafeArea())
-      .navigationTitle("Approval")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .topBarLeading) {
-          Button {
-            dismiss()
-          } label: {
-            Image(systemName: "xmark")
-              .font(.system(size: 13, weight: .semibold))
-              .foregroundStyle(ADEColor.textSecondary)
-          }
-          .accessibilityLabel("Dismiss approval")
-        }
-      }
-    }
-  }
-
-  private func actionButton(
-    title: String,
-    icon: String,
-    tone: WorkDecisionButton.Tone,
-    action: @escaping @MainActor () async -> Void
-  ) -> some View {
-    WorkDecisionButton(title: title, icon: icon, tone: tone, fillWidth: true, accessibilityLabel: title) {
-      Task {
-        await action()
-        dismiss()
       }
     }
     .disabled(busy)
@@ -603,15 +378,18 @@ struct WorkPlanFullScreenView: View {
 /// the buttons name what the answer does. A tap shows at once: the tapped
 /// button spins and says "Sending…", the others disable. The desktop twin is
 /// `AgentCardComposer.tsx`.
-/// A Deny's typed reason per card, kept outside `WorkAgentCardStrip`.
-@MainActor
-enum WorkAgentCardNoteDrafts {
-  static var notes: [String: String] = [:]
-}
-
 struct WorkAgentCardStrip: View {
+  /// What a card whose agent stopped waiting still offers.
+  struct TimedOutActions {
+    let retry: @MainActor () -> Void
+    let dismiss: @MainActor () -> Void
+  }
+
   /// The card's item id: a new card starts fresh.
   let itemId: String
+  var draft: WorkPendingDrafts.Draft? = nil
+  /// The chat, for its computer's clock (`WorkHostClock`).
+  var sessionId = ""
   let card: WorkAgentCardModel
   /// The provider's own words about the ask (the request's description).
   var prose: String? = nil
@@ -623,6 +401,8 @@ struct WorkAgentCardStrip: View {
   var requestDetail: String? = nil
   let busy: Bool
   var fallbackProvider: String? = nil
+  /// Set once the agent stopped waiting: the card says so, and answers nothing any more.
+  var timedOut: TimedOutActions? = nil
   /// Sends a picked choice (`answers`) or a Deny's typed reason. Without it the
   /// strip offers only the plain decisions.
   var onAnswer: (@MainActor (AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? = nil
@@ -638,6 +418,7 @@ struct WorkAgentCardStrip: View {
   @State private var status: String? = nil
   @State private var noteOpen = false
   @State private var note = ""
+  @State private var ending = false
   @FocusState private var noteFocused: Bool
 
   /// The asking agent's own color, as on its questions; a scout keeps DAEX's.
@@ -686,10 +467,14 @@ struct WorkAgentCardStrip: View {
         .frame(maxHeight: 96)
         .fixedSize(horizontal: false, vertical: true)
       }
-      switch card.kind {
-      case .link: linkBody
-      case .approve: approveBody
-      case .answer, .plan: EmptyView()
+      if let timedOut {
+        timedOutBody(timedOut)
+      } else {
+        switch card.kind {
+        case .link: linkBody
+        case .approve: approveBody
+        case .answer, .plan: EmptyView()
+        }
       }
       if let status {
         Text(status)
@@ -699,26 +484,33 @@ struct WorkAgentCardStrip: View {
       }
     }
     .workPromptCard(padding: 12, raised: false)
+    .overlay(alignment: .top) {
+      if let limit = card.timeLimit, timedOut == nil {
+        WorkAgentCardTimeLine(limit: limit, sessionId: sessionId, ending: ending, accent: ink.fill)
+          .frame(maxHeight: .infinity, alignment: .top)
+          .clipShape(RoundedRectangle(cornerRadius: WorkPromptCard.cornerRadius, style: .continuous))
+          .allowsHitTesting(false)
+          .id(itemId)
+      }
+    }
+    .task(id: WorkCardClockKey(itemId: itemId, hostOffset: WorkHostClock.shared.offset(sessionId: sessionId))) {
+      guard let limit = card.timeLimit, timedOut == nil else { return }
+      let untilEnding = limit.remaining(sessionId: sessionId) - WorkAgentCardTimeLimit.ending
+      ending = untilEnding <= 0
+      guard !ending else { return }
+      try? await Task.sleep(for: .seconds(untilEnding))
+      if !Task.isCancelled { ending = true }
+    }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(card.headline)
-    .onChange(of: itemId) { _, newId in
+    .onChange(of: itemId, initial: true) { _, _ in
       opened = false
       tapped = nil
       status = nil
-      note = WorkAgentCardNoteDrafts.notes[newId] ?? ""
-      noteOpen = !note.isEmpty
+      note = draft?.denyNote ?? ""
+      noteOpen = draft?.denyNote != nil
     }
-    // The strip is hidden while its answer is sent and shown again if that
-    // fails: the typed reason lives outside it, so the retry keeps it.
-    .onAppear {
-      if let saved = WorkAgentCardNoteDrafts.notes[itemId], !saved.isEmpty {
-        note = saved
-        noteOpen = true
-      }
-    }
-    .onChange(of: note) { _, value in
-      WorkAgentCardNoteDrafts.notes[itemId] = value.isEmpty ? nil : value
-    }
+    .onDisappear { draft?.denyNote = noteOpen && card.denyNote ? note : nil }
   }
 
   /// The typed reason, when Deny takes one and something was typed.
@@ -751,16 +543,17 @@ struct WorkAgentCardStrip: View {
           .overlay { LinearGradient(colors: [settingsProviderHexColor(0x130E36).opacity(0.72), settingsProviderHexColor(0x130E36).opacity(0)], startPoint: .leading, endPoint: UnitPoint(x: 0.82, y: 0.5)) }
       }
       .overlay(alignment: .topTrailing) {
-        TextingCloseButton(label: WorkAgentCardLabels.notNow) { answer("decline", .decline) }.disabled(locked)
+        TextingCloseButton(label: closeLabel) { close() }.disabled(timedOut == nil && locked)
       }
       .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+      .saturation(timedOut == nil ? 1 : 0.35)
       .padding(.horizontal, -5)
       .padding(.top, -5)
     } else {
       HStack(alignment: .top, spacing: 9) {
         headerWords(onSky: false)
         Button {
-          answer("decline", .decline)
+          close()
         } label: {
           Image(systemName: "xmark")
             .font(.system(size: 11, weight: .bold))
@@ -771,35 +564,72 @@ struct WorkAgentCardStrip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(locked)
-        .accessibilityLabel(WorkAgentCardLabels.notNow)
+        .disabled(timedOut == nil && locked)
+        .accessibilityLabel(closeLabel)
       }
+    }
+  }
+
+  private var closeLabel: String { timedOut == nil ? WorkAgentCardLabels.notNow : WorkAgentCardLabels.dismiss }
+  /// "Not now" while the agent waits; after that there is only the card to close.
+  private func close() {
+    if let timedOut { timedOut.dismiss() } else { answer("decline", .decline) }
+  }
+
+  @ViewBuilder
+  private func timedOutBody(_ actions: TimedOutActions) -> some View {
+    if card.kind == .approve {
+      WorkAgentApprovalText(card: card, prose: prose)
+        .equatable()
+        .opacity(0.6)
+    }
+    if let limit = card.timeLimit {
+      Text(workStoppedWaitingText(limit: limit, subagentName: subagentName))
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    WorkPillWrapLayout(spacing: 8, lineSpacing: 6, wrapsBeforeCutting: true) {
+      quietButton(WorkAgentCardLabels.dismiss) { actions.dismiss() }
+      secondaryButton(WorkAgentCardLabels.askToRetry, id: "retry") { actions.retry() }
     }
   }
 
   private func headerWords(onSky: Bool) -> some View {
     VStack(alignment: .leading, spacing: 3) {
       HStack(spacing: 5) {
-        WorkPromptAsker(line: workCardAskerName(scout, provider: fallbackProvider), provider: fallbackProvider, onSky: onSky)
-        ForEach(viaNames, id: \.self) { name in
-          Text(name)
-            .font(.caption2.monospaced())
-            .foregroundStyle(onSky ? .white.opacity(0.86) : ADEColor.textSecondary)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(onSky ? Color.white.opacity(0.18) : ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .lineLimit(1)
+        let asker = card.kind == .approve && timedOut == nil
+          ? workCardAskerLine(scout, provider: fallbackProvider)
+          : workCardAskerName(scout, provider: fallbackProvider)
+        WorkPromptAsker(line: asker, provider: fallbackProvider, onSky: onSky)
+        // The line under a timed-out card names who asked, so the chip takes the room.
+        if timedOut != nil {
+          headerChip(WorkAgentCardLabels.timedOut, font: .caption2.weight(.medium), onSky: onSky).fixedSize()
+        } else {
+          ForEach(viaNames, id: \.self) { name in
+            headerChip(name, font: .caption2.monospaced(), onSky: onSky)
+          }
         }
       }
       Text(card.headline)
         .font(.subheadline.weight(.semibold))
-        .foregroundStyle(onSky ? .white : ADEColor.textPrimary)
+        .foregroundStyle(onSky ? .white.opacity(timedOut == nil ? 1 : 0.75) : timedOut == nil ? ADEColor.textPrimary : ADEColor.textSecondary)
         .shadow(color: .black.opacity(onSky ? 0.45 : 0), radius: 3, y: 1)
         .lineLimit(3)
         .minimumScaleFactor(0.9)
         .fixedSize(horizontal: false, vertical: true)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private func headerChip(_ text: String, font: Font, onSky: Bool) -> some View {
+    Text(text)
+      .font(font)
+      .foregroundStyle(onSky ? .white.opacity(0.86) : ADEColor.textSecondary)
+      .padding(.horizontal, 5)
+      .padding(.vertical, 1)
+      .background(onSky ? Color.white.opacity(0.18) : ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+      .lineLimit(1)
   }
 
   @ViewBuilder
@@ -908,11 +738,14 @@ struct WorkAgentCardStrip: View {
         Button {
           detailsShown = true
         } label: {
-          Text("Details")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+          HStack(spacing: 4) {
+            if workHasHiddenApprovalChars(requestDetail) { WorkApprovalHiddenCharsMark() }
+            Text("Details")
+              .font(.caption.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          .frame(minWidth: 44, minHeight: 44)
+          .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityHint("Shows the whole request: where it runs and what it asks for.")
@@ -930,8 +763,11 @@ struct WorkAgentCardStrip: View {
       if !(card.allow == false && onAnswer != nil) {
         primaryButton(WorkAgentCardLabels.allow, icon: "checkmark", id: "accept") { answer("accept", .accept) }
       }
+      if let limit = card.timeLimit {
+        WorkAgentCardTimeNote(limit: limit, ending: ending)
+      }
     }
-    if subagentName != nil, let label = card.allowForChatLabel {
+    if subagentName != nil, !card.allowSavesRule, let label = card.allowForChatLabel {
       Text("\(label) covers this whole chat: the main agent and all its subagents.")
         .font(.caption2)
         .foregroundStyle(ADEColor.textSecondary)

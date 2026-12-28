@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
 import { Terminal, type ILink, type ILinkProvider } from "@xterm/xterm";
 import { createTerminalTypeAhead, type TerminalTypeAhead } from "./terminalTypeAhead";
@@ -8,13 +8,10 @@ import "@xterm/xterm/css/xterm.css";
 import { cn } from "../ui/cn";
 import {
   DEFAULT_TERMINAL_FONT_FAMILY,
-  DEFAULT_TERMINAL_PREFERENCES,
   selectActiveProjectRoot,
   selectActiveProjectStateKey,
-  selectEffectiveThemeId,
   useAppStore,
   type TerminalPreferences,
-  type ThemeId,
 } from "../../state/appStore";
 import { useTypeAheadRoundTripMs } from "../../state/projectMachines";
 import { WORK_SURFACE_REVEALED_EVENT } from "./workSurfaceVisibility";
@@ -46,7 +43,7 @@ import {
 import { attachCursorBlinkClock } from "../../lib/xtermCursorBlink";
 import { isWebClientMode } from "../../lib/webClientMode";
 import type { TerminalToolType } from "../../../shared/types";
-import { resolveTheme, resolveThemeById } from "../../../shared/theme";
+import { useTerminalAppearance, webZoomFactor } from "./useTerminalAppearance";
 import { peekPendingSessionAnchor, subscribePendingSessionAnchor, takePendingSessionAnchor } from "./pendingSessionAnchors";
 import { registerTerminalRuntimeSnapshotReader } from "./terminalRuntimeSnapshots";
 import {
@@ -356,27 +353,6 @@ function terminalRuntimeKey(args: {
     : projectRuntimeKey;
 }
 let parkedRoot: HTMLDivElement | null = null;
-
-const terminalThemes: Record<"light" | "dark", XtermTheme> = {
-  light: {
-    background: "#F2F0ED",
-    foreground: "#1C1917",
-    cursor: "#C22323",
-    cursorAccent: "#FDFBF7",
-    selectionBackground: "rgba(194, 35, 35, 0.16)"
-  },
-  dark: {
-    background: "#0c0e16",
-    foreground: "#EDEDED",
-    cursor: "#F59E0B",
-    cursorAccent: "#0c0e16",
-    selectionBackground: "rgba(245, 158, 11, 0.26)"
-  }
-};
-
-function isDarkTheme(theme: ThemeId): boolean {
-  return theme === "dark";
-}
 
 function terminalWebglRendererEnabled(): boolean {
   let stored: string | null = null;
@@ -1915,21 +1891,6 @@ function ensureOpen(runtime: CachedRuntime): boolean {
     return false;
   }
   return true;
-}
-
-/**
- * The compounded CSS `zoom` the terminal would otherwise inherit.
- *
- * The hosted client scales its whole UI with CSS zoom on <body>
- * (webclient/adapter/misc.ts via applyHostedWebZoom), which defaults to 1.1
- * at the "100%" setting. The body's layout box is inverse-sized so the zoomed
- * used size still fills one viewport.
- */
-function webZoomFactor(): number {
-  if (typeof document === "undefined") return 1;
-  const raw = document.documentElement?.style?.getPropertyValue("--ade-web-zoom-factor");
-  const parsed = Number.parseFloat(raw ?? "");
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
 }
 
 /**
@@ -3867,10 +3828,7 @@ export function TerminalView({
   /** Drives the web keyboard-scroll hint; absent means no hint. */
   toolType?: TerminalToolType | null;
 }) {
-  const appTheme = useAppStore((s) => s.theme);
-  const themeId = useAppStore(selectEffectiveThemeId);
-  const customThemes = useAppStore((s) => s.customThemes);
-  const terminalPreferences = useAppStore((s) => s.terminalPreferences);
+  const { termTheme, resolvedPreferences } = useTerminalAppearance();
   // A terminal on screen keeps its computer's ADE Web connection slot.
   useMachineSlotHold(runtimePin, isVisible);
   // On a far link to the terminal's machine, typed characters show before the
@@ -3924,22 +3882,6 @@ export function TerminalView({
   const [exited, setExited] = useState<number | null>(null);
   const [imagePasteNotice, setImagePasteNotice] = useState<string | null>(null);
 
-  const termTheme = useMemo(() => {
-    // The two stylesheet themes keep the hand-tuned terminal colours they have
-    // always shipped. Every other theme — shipped extras, custom, imported —
-    // paints the terminal from its own resolved ANSI palette, so a theme that
-    // changes the app also changes the terminal inside it.
-    if (themeId === "dark" || themeId === "light") {
-      return terminalThemes[isDarkTheme(appTheme) ? "dark" : "light"];
-    }
-    return resolveTheme(resolveThemeById(themeId, customThemes)).terminal as XtermTheme;
-  }, [appTheme, themeId, customThemes]);
-  const resolvedPreferences = useMemo<TerminalRenderPreferences>(() => ({
-    fontFamily: terminalPreferences?.fontFamily ?? DEFAULT_TERMINAL_PREFERENCES.fontFamily,
-    fontSize: terminalPreferences?.fontSize ?? DEFAULT_TERMINAL_PREFERENCES.fontSize,
-    lineHeight: terminalPreferences?.lineHeight ?? DEFAULT_TERMINAL_PREFERENCES.lineHeight,
-    scrollback: terminalPreferences?.scrollback ?? DEFAULT_TERMINAL_PREFERENCES.scrollback,
-  }), [terminalPreferences]);
   const typeAheadRttMsRef = useRef(typeAheadRttMs);
   typeAheadRttMsRef.current = typeAheadRttMs;
   useEffect(() => {
@@ -4465,12 +4407,8 @@ export function TerminalView({
       data-ade-terminal-visible={isVisible ? "true" : "false"}
       data-ade-terminal-active={isActive ? "true" : "false"}
       data-ade-terminal-session-id={sessionId}
-      className={cn(
-        "relative h-full min-h-0 min-w-0 w-full overflow-hidden rounded-xl bg-surface-recessed",
-        exited == null && "ade-terminal-active-glow shadow-[0_0_12px_-4px_rgba(34,197,94,0.2)]",
-        exited != null && "shadow-card",
-        className
-      )}
+      style={{ backgroundColor: termTheme?.background }}
+      className={cn("relative h-full min-h-0 min-w-0 w-full overflow-hidden", className, "rounded-none")}
     >
       <div ref={containerRef} className="ade-terminal-host h-full w-full m-0 p-0 border-0 overflow-hidden" />
       {inRouter ? (
@@ -4516,4 +4454,36 @@ export function TerminalView({
       ) : null}
     </div>
   );
+}
+
+/** A sign-in has no session, transcript, link handlers, or cached renderer. */
+export function AuthTerminalView({ bind, send, resize }: {
+  bind: (terminal: Terminal | null) => void;
+  send: (data: string) => void;
+  resize: (cols: number, rows: number) => void;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!host.current) return;
+    const term = new Terminal({
+      fontFamily: DEFAULT_TERMINAL_FONT_FAMILY, fontSize: 13, scrollback: 200,
+      theme: { background: "#0B0C0E", foreground: "#F4F4F5", cursor: "#D97757" },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host.current);
+    term.onData(send);
+    term.onResize(({ cols, rows }) => resize(cols, rows));
+    const observer = new ResizeObserver(() => fit.fit());
+    observer.observe(host.current);
+    bind(term);
+    fit.fit();
+    term.focus();
+    return () => {
+      observer.disconnect();
+      bind(null);
+      term.dispose();
+    };
+  }, [bind, resize, send]);
+  return <div className="ade-sis-claude-terminal ph-no-capture" data-ph-mask="" ref={host} />;
 }

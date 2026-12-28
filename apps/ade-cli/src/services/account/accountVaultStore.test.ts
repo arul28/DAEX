@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,7 @@ import {
   createAccountVaultStore,
   type AccountVaultRelay,
 } from "./accountVaultStore";
-import { PushRelayRequestError, type AccountVaultItem } from "../push/pushRelayClient";
+import { PushRelayUnreachableError, PushRelayRequestError, type AccountVaultItem } from "../push/pushRelayClient";
 import { recordAccountChangeMarks } from "./accountChangeMarks";
 import { isAccountVaultItemUploaded } from "../../../../desktop/src/shared/types/accountVault";
 
@@ -63,6 +64,27 @@ describe("account vault store", () => {
       getDeviceId: () => "this-machine",
       ...override,
     });
+
+  it("keeps a pending vault write through malformed replies and reports only the sustained upload failure", async () => {
+    vi.useFakeTimers();
+    try {
+      await withBrainIssueRecorder(async (issues) => {
+        const store = makeStore();
+        store.set("all", "provider_key", "anthropic", "private-fixture");
+        for (let pass = 0; pass < 3; pass += 1) {
+          vi.setSystemTime(Date.now() + 180_000);
+          relay.putAccountVault.mockRejectedValueOnce(new PushRelayUnreachableError("invalid_response"));
+          expect(await store.sync()).toBe("failed");
+        }
+        expect(issues).toEqual([["brain", "vault_sync", "upload_stalled_invalid_response"]]);
+        expect(await store.sync()).toBe("ready");
+        expect(relay.putAccountVault).toHaveBeenCalledTimes(4);
+        expect(store.get("all", "provider_key", "anthropic")).toBe("private-fixture");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("answers a read from the cache without touching the network", () => {
     const store = makeStore();
@@ -318,6 +340,30 @@ describe("account vault store", () => {
     store.set("all", "provider_key", "anthropic", "sk-live-abc");
 
     expect(fs.statSync(store.cachePathForTests()).mode & 0o777).toBe(0o600);
+  });
+
+  it("discards offline and parked Claude uploads on restart but sends their deletes", async () => {
+    const key = "claude-pass/0123456789ab";
+    const kind = "provider_login";
+    const at = "2026-09-16T00:00:00.000Z";
+    const row = { value: "retired", updatedAt: at, writerDeviceId: null, refreshOwner: null };
+    fs.writeFileSync(path.join(adeDir, "account-vault.json"), JSON.stringify({
+      version: 1, seqCounter: 2, accountUserId: USER, cursor: null,
+      items: { ["all\u0000provider_login\u0000" + key]: row, "all\u0000integration\u0000cloud-claude-token": row },
+      pending: [
+        { scope: "all", kind, key, value: row.value, deleted: false, refreshOwner: null, seq: 1, parked: { reason: "refused", at } },
+        { scope: "all", kind: "integration", key: "cloud-claude-token", value: row.value, deleted: false, refreshOwner: null, seq: 2 },
+      ],
+    }));
+    const store = makeStore();
+    expect(store.get("all", kind, key)).toBe(row.value);
+    expect(store.parkedKeys("all", kind)).toEqual([]);
+    expect(store.pendingKeys("all", "integration")).toEqual([]);
+    expect(store.set("all", kind, key, "new")).toBe(false);
+    expect(store.remove("all", kind, key)).toBe(true);
+    await store.sync();
+    expect(relay.putAccountVault).not.toHaveBeenCalled();
+    expect(relay.deleteAccountVaultItem).toHaveBeenCalledTimes(1);
   });
 
   it("ignores corrupt persisted rows and pending entries with one warning", () => {

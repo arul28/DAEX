@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { cloudMachineLaneFactsOf, CLOUD_LANE_BRANCH_METADATA } from "../../../shared/cloudLaneLaunch";
 import {
   CLOUD_LANE_CHECK_TOO_OLD,
@@ -12,6 +13,7 @@ import {
   type CloudLaneWorkLane,
   type CloudLaneWorkState,
 } from "../../../shared/cloudLaneLife";
+import type { CloudLaneArchiveAnswer } from "../../../shared/cloudLaneLife";
 import type { CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { expectedErrorKind } from "../../../shared/expectedError";
@@ -23,7 +25,7 @@ import {
   pushWorkGithubMessage,
   pushWorkGithubProblem,
 } from "../../../../../account-directory/src/cloud/computerCommands";
-import type { CloudFreeRecord, CloudLaneBackup } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudDeletedLane, CloudFreeRecord, CloudLaneBackup } from "../../../../../account-directory/src/cloud/contract";
 import { CLOUD_MACHINE_KEY_METADATA, formerMachineKeysOf, type createCloudMachines } from "./cloudMachines";
 import { CloudProviderError, type CloudInstance, type CloudLogger, type CloudProvider } from "./cloudProvider";
 import { BRAND } from "../../../shared/brand";
@@ -127,6 +129,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
   const workState = async (args: { instanceId: string; instance?: CloudInstance | null; wake?: boolean }): Promise<CloudLaneWorkState> => {
     const instance = args.instance !== undefined ? args.instance : await readInstance(args.instanceId).catch((error: unknown) => {
       logger.warn?.("cloud.lane_work_instance_read_failed", { instanceId: args.instanceId, error: getErrorMessage(error) });
+      reportDesktopFailure("cloud_lane", "read_instance", error, { outcome: "unknown" });
       return null;
     });
     // Read here and not known (the read failed, or it is gone): unknown, with no machine call, which could start it.
@@ -135,6 +138,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     if (args.wake !== true) {
       const resting = await cloudRestingWorkState(instance, instance?.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null, deps.laneBackups ?? null, (error) => {
         logger.warn?.("cloud.lane_work_backups_read_failed", { instanceId: args.instanceId, error: getErrorMessage(error) });
+        reportDesktopFailure("cloud_lane", "read_backups", error, { outcome: "unknown" });
       });
       if (resting) return resting;
     }
@@ -254,6 +258,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
       return deleted;
     } catch (error) {
       logger.warn?.("cloud.lane_saved_chats_delete_failed", { deleted, error: getErrorMessage(error) });
+      reportDesktopFailure("cloud_lane", "delete_chats", error, { outcome: "chats_left" });
       return null;
     }
   };
@@ -284,6 +289,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
       // Keep chats on the server only when explicitly asked or when `onlyChats` scopes the delete (a move).
       ...(!keepLane && (args.keepChats === true || args.onlyChats != null) ? { keepChats: true } : {}),
       ...(typeof onlyIfRestedAt === "number" ? { onlyIfRestedAt } : {}),
+      ...(args.withoutCopy === true ? { withoutCopy: true } : {}),
     });
     // The chats go after the computer, so a turn that saves a last part can't bring one back.
     const chatsDeleted = result.ok && !args.keepChats && !keepLane && machineKey
@@ -301,6 +307,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
       unpushedLanes: state?.unpushedLanes ?? [],
       chatsKept: result.ok ? args.keepChats === true || keepLane || chatsDeleted == null : true,
       ...(result.retryLater ? { retryLater: true } : {}),
+      ...(result.notSaved ? { notSaved: true } : {}),
     };
   };
 
@@ -318,6 +325,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     } catch (error) {
       // The computer was read just before: a 404 here is a server with no such route.
       if (error instanceof CloudProviderError && error.status === 404) return null;
+      reportDesktopFailure("cloud_lane", "start_free", error, { outcome: "unknown" });
       return { ok: false, message: getErrorMessage(error), lane: null };
     }
     const deadline = now() + FREE_FOLLOW_MAX_MS;
@@ -426,6 +434,36 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     return { forgotten };
   };
 
+  /** Archives or unarchives a cloud lane whose computer is asleep or gone, on the server: no computer wakes for it. */
+  const archiveLane = async (args: { laneId: string; archived: boolean }): Promise<{ answer: CloudLaneArchiveAnswer }> => {
+    const answer = await (await deps.client()).archiveLane(args.laneId, args.archived);
+    if (answer === "ok") deps.changed();
+    return { answer };
+  };
+
+  /** Read when Recently deleted opens: an account with no cloud, or none signed in, has none. */
+  const deletedLanes = async (): Promise<CloudDeletedLane[] | null> => {
+    let client: CloudProvider;
+    try {
+      client = await deps.client();
+    } catch (error) {
+      if (expectedErrorKind(error) === "user") return [];
+      throw error;
+    }
+    return await client.listDeletedLanes();
+  };
+
+  const restoreDeletedLane = async (args: { laneId: string }): Promise<{ ok: true }> => {
+    await (await deps.client()).restoreDeletedLane(args.laneId);
+    deps.changed();
+    return { ok: true };
+  };
+
+  const removeDeletedLane = async (args: { laneId: string }): Promise<{ ok: true }> => {
+    await (await deps.client()).removeDeletedLane(args.laneId);
+    return { ok: true };
+  };
+
   /**
    * Deletes a lane whose computer is gone: the server's record first (it
    * refuses while a computer holds the lane again, so chats that computer
@@ -452,6 +490,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
           );
         } catch (error) {
           logger.warn?.("cloud.deleted_lane_live_check_failed", { laneId: args.laneId, error: getErrorMessage(error) });
+          reportDesktopFailure("cloud_lane", "check_live", error, { outcome: "chats_left" });
           chatsLeft = true;
         }
       }
@@ -468,6 +507,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
       }
     } catch (error) {
       logger.warn?.("cloud.deleted_lane_chats_delete_failed", { laneId: args.laneId, chatsDeleted, error: getErrorMessage(error) });
+      reportDesktopFailure("cloud_lane", "delete_ended_chats", error, { outcome: "chats_left" });
       chatsLeft = true;
     }
     deps.changed();
@@ -492,6 +532,10 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     freeLane,
     lanesWithoutComputer,
     forgetLaneWithoutComputer,
+    archiveLane,
+    deletedLanes,
+    restoreDeletedLane,
+    removeDeletedLane,
     deleteLaneOfDeletedComputer,
     keepComputer,
   };

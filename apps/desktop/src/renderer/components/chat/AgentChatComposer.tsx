@@ -18,7 +18,7 @@ import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { toneText } from "../lanes/laneDesignTokens";
-import { ArrowBendDownRight, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, UserCircle, X } from "@phosphor-icons/react";
+import { ArrowBendDownRight, ArrowClockwise, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, UserCircle, X } from "@phosphor-icons/react";
 import {
   inferAttachmentType,
   PARALLEL_CHAT_MAX_ATTACHMENTS,
@@ -142,6 +142,7 @@ import {
   applyCloudMentionSegment,
   cloudChipOptions,
   cloudChipSegments,
+  cloudChipValue,
   composerCloudInfo,
   createCloudChipNode,
   initialCloudMention,
@@ -178,7 +179,7 @@ import {
   type PermissionModePickerOption,
 } from "../shared/PermissionModePicker";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
-import type { AuthStatus } from "../shared/ModelPicker/ModelPickerRail";
+import type { AuthStatus, ModelPickerOpenTarget } from "../shared/ModelPicker/ModelPickerRail";
 import { ensureRuntimeCatalogDescriptors, resolveModelDescriptorWithRuntimeCatalog } from "../shared/ModelPicker/modelCatalog";
 import { fetchSharedRuntimeCatalog, refreshRuntimeCatalogScope } from "../shared/ModelPicker/sharedCatalogFetch";
 import { getSharedRuntimeCatalog, runtimeCatalogScopeNeedsRefresh } from "../shared/ModelPicker/runtimeCatalogCache";
@@ -308,6 +309,7 @@ import {
   projectSecretComposerNote,
 } from "../../../shared/projectSecretRequest";
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
+import { claudeCloudSignInTarget, CloudClaudeSignIn } from "./launch/CloudSignInStep";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ApplePlanComposer } from "./ApplePlanCard";
 import { PublishProjectCard } from "./PublishProjectCard";
@@ -395,18 +397,17 @@ import { PromptHistorySearch } from "./PromptHistorySearch";
 import type { ContextWindowChoice } from "./modelHint";
 import type { OutgoingMessage } from "./outgoingMessages";
 import { PENDING_STEER_DND_MIME, usePendingSteerReorder, type PendingSteerReorder } from "./usePendingSteerReorder";
+import { ActiveTurnStopButton } from "./ActiveTurnStopButton";
 import { ChatAttachmentDropOverlay } from "./ChatAttachmentDropOverlay";
 import type { AgentChatAttachmentDropTarget } from "./chatAttachmentDropTarget";
 import {
   AttachmentConversionError,
   attachmentPlanRejection,
   CONSERVATIVE_ATTACHMENT_STAGING_MODE,
-  normalizeImageAttachmentFilename,
   planAttachmentStaging,
   readAttachmentStagingMode,
-  stageAttachmentBytesFromFile,
+  stageComposerFile,
   uploadChatAttachment,
-  type StagedAttachment,
 } from "./chatAttachmentStaging";
 import {
   CLAUDE_MODE_OPTIONS,
@@ -1756,10 +1757,11 @@ function resolveCursorModeOption(snapshot: AgentChatCursorModeSnapshot | null | 
 const NO_OUTGOING_MESSAGES: readonly OutgoingMessage[] = [];
 
 /** Inline display of a single pending (queued) steer message with cancel and edit controls. */
-function PendingSteerItem({
+export function PendingSteerItem({
   steer,
   capability,
   onCancel,
+  onRetry,
   onEdit,
   onSendNow,
   onInterrupt,
@@ -1775,7 +1777,9 @@ function PendingSteerItem({
     contextAttachments: AgentChatContextAttachment[];
   };
   capability: ActiveTurnSendCapability;
-  onCancel: () => void;
+  /** A CLI send already being typed cannot be recalled. */
+  onCancel?: () => void;
+  onRetry?: () => void;
   /** Left out while the message is still on its way: there is nothing to edit yet. */
   onEdit?: () => void;
   onSendNow?: () => void;
@@ -1860,10 +1864,14 @@ function PendingSteerItem({
           </div>
         </SmartTooltip>
         {attachmentTray}
+        {onRetry ? <div role="alert" className="break-words text-xs text-amber-500">{statusHint}</div> : null}
       </div>
       <span
         data-testid="pending-steer-status"
-        className="shrink-0 rounded-full bg-fg/[0.05] px-2 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/45 [@media(hover:hover)]:group-hover:hidden [@media(hover:hover)]:group-focus-within:hidden"
+        className={cn(
+          "shrink-0 rounded-full bg-fg/[0.05] px-2 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/45",
+          onCancel && "[@media(hover:hover)]:group-hover:hidden [@media(hover:hover)]:group-focus-within:hidden",
+        )}
       >
         {statusLabel}
       </span>
@@ -1874,10 +1882,22 @@ function PendingSteerItem({
           specificity, so the reveal never depends on stylesheet order. With a
           pointer the actions sit over the status tag, which hides on hover, so
           every tag lines up at the row's right edge. */}
-      <div
+      {onCancel ? <div
         data-testid="pending-steer-actions"
         className="flex shrink-0 items-center gap-0.5 transition-opacity [@media(hover:hover)]:absolute [@media(hover:hover)]:right-2 [@media(hover:hover)]:top-1/2 [@media(hover:hover)]:-translate-y-1/2 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
       >
+          {onRetry ? (
+            <SmartTooltip forceEnabled content={{ label: "Send again", description: statusHint }}>
+              <button
+                type="button"
+                onClick={onRetry}
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/50 hover:bg-fg/[0.06] hover:text-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
+                aria-label="Send again"
+              >
+                <ArrowClockwise size={11} weight="bold" />
+              </button>
+            </SmartTooltip>
+          ) : null}
           {onSendNow ? (
             <SmartTooltip forceEnabled content={{ label: "Send during turn", description: `${capability.agentLabel} picks this up after the current tool step, before continuing.` }}>
               <button
@@ -1896,7 +1916,7 @@ function PendingSteerItem({
               content={{
                 label: interruptCopy.label,
                 description: capability.interruptContinues
-                  ? `Stop the current ${capability.agentLabel} turn and continue this thread with this message.`
+                  ? `Stop the current ${capability.agentLabel} turn and continue this chat with this message.`
                   : `Stop ${capability.agentLabel}'s current model step and redirect it to this message now.`,
               }}
             >
@@ -1932,7 +1952,7 @@ function PendingSteerItem({
               <X size={11} weight="bold" />
             </button>
           </SmartTooltip>
-      </div>
+      </div> : null}
     </div>
   );
 }
@@ -2116,7 +2136,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
 }
 
 
-function ActiveTurnSendButton({
+export function ActiveTurnSendButton({
   enabled,
   mode,
   capability,
@@ -2270,7 +2290,7 @@ function ActiveTurnSendButton({
 
 const ACTIVE_TURN_STOP_MODES = AGENT_CHAT_STOP_MODES;
 
-function ActiveTurnStopButton({
+function ActiveTurnStopControl({
   mode,
   allowQueueChoice,
   backgroundJobCount,
@@ -2294,19 +2314,7 @@ function ActiveTurnStopButton({
   const visibleModes = ACTIVE_TURN_STOP_MODES.filter((option) => childChatCount > 0 || !stopModeStopsChildren(option));
 
   if (!allowQueueChoice) {
-    return (
-      <SmartTooltip forceEnabled content={{ label: "Stop active turn", description: "Interrupt only the current model turn for this chat.", shortcut: `${modifierKeyLabel}+.` }}>
-        <button
-          type="button"
-          data-stop-shell=""
-          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-500/25 bg-red-500/[0.08] text-red-400/80 transition-all hover:border-red-500/40 hover:bg-red-500/[0.14] hover:text-red-400"
-          aria-label="Stop active turn"
-          onClick={onStop}
-        >
-          <Square size={9} weight="fill" />
-        </button>
-      </SmartTooltip>
-    );
+    return <ActiveTurnStopButton onStop={onStop} shortcut={`${modifierKeyLabel}+.`} />;
   }
 
   return (
@@ -2624,6 +2632,7 @@ function AgentChatComposerImpl({
   providerRuntimeMissing,
   allowCliOnlyModels = false,
   offersAdeFreeModels = false,
+  onSwitchToChat,
   adeFreeModelsBlockedInChat = false,
   modelsFromAccount = false,
   accountModels = null,
@@ -2673,6 +2682,10 @@ function AgentChatComposerImpl({
   allowAttachmentOnlySubmit = false,
   pinnedLinearIssue = null,
   pendingInput,
+  timedOutInput,
+  timedOutError,
+  onRetryTimedOut,
+  onDismissTimedOut,
   pendingInputQueue,
   onSelectPendingInput,
   pendingInputLoading = null,
@@ -2709,6 +2722,7 @@ function AgentChatComposerImpl({
   effortSelectionLocked,
   contextTierSelectionLocked,
   modelPickerOpenRequestKey,
+  modelPickerOpenRequestTarget,
   onModelPickerOpenRequestHandled,
   onOpenModelPickerRequest,
   permissionModeLocked = false,
@@ -2773,6 +2787,7 @@ function AgentChatComposerImpl({
   onSendSteerInterrupt,
   onOpenAiSettings,
   aboveComposerSlot,
+  cloudChatMode = false,
   sendBlockedReason = null,
   onSendBlocked,
   sendBlockExempt,
@@ -2892,6 +2907,7 @@ function AgentChatComposerImpl({
   allowCliOnlyModels?: boolean;
   /** The model picker may offer ADE Free Models (a chat a person watches; see ModelPicker). */
   offersAdeFreeModels?: boolean;
+  onSwitchToChat?: () => void;
   /** The chat reports to its parent: its picker shows ADE Free Models as unavailable (see ModelPicker). */
   adeFreeModelsBlockedInChat?: boolean;
   /** The models come from the account, and this composer asks its machine for none (see ModelPicker). */
@@ -3019,6 +3035,15 @@ function AgentChatComposerImpl({
    * its history ("partial").
    */
   pendingInputLoading?: "unread" | "partial" | null;
+  /**
+   * A card whose agent stopped waiting before anyone answered (`timedOutCard.ts`).
+   * It only says so: nothing waits on it, and the prompt box stays free. An open
+   * card is shown first.
+   */
+  timedOutInput?: PendingInputRequest | null;
+  timedOutError?: string | null;
+  onRetryTimedOut?: () => void;
+  onDismissTimedOut?: () => void;
   approvalResponding?: boolean;
   /**
    * Why the open card's last answer did not go through, when the card shows
@@ -3066,6 +3091,7 @@ function AgentChatComposerImpl({
    */
   contextTierSelectionLocked?: boolean;
   modelPickerOpenRequestKey?: number;
+  modelPickerOpenRequestTarget?: ModelPickerOpenTarget | null;
   onModelPickerOpenRequestHandled?: () => void;
   /** Open the model picker from outside the control (a quick slot). */
   onOpenModelPickerRequest?: () => void;
@@ -3220,6 +3246,7 @@ function AgentChatComposerImpl({
    * It never hides what the person typed.
    */
   aboveComposerSlot?: React.ReactNode;
+  cloudChatMode?: boolean;
   /**
    * Send is off for this reason (the target can't take the message now, e.g.
    * its provider is not signed in). The typed text stays; Enter does nothing
@@ -4019,13 +4046,9 @@ function AgentChatComposerImpl({
    * prompt box inside the same frame, and the model / permission / effort row
    * is hidden until it resolves.
    *
-   * Computed up here, ahead of `composerInputLocked`, because it is the one
-   * blocking request that does NOT lock the input. The answer field IS this
-   * composer's editor, re-homed inside the card — locking it would lock the
-   * thing the user is being asked to type into. Approvals leave the input open
-   * too, for a different reason (see `pendingRedirectActive`). For a question
-   * the send path stays closed: `submitComposerDraft` returns on
-   * `pendingInput.blocking`, and the footer that owns Send is not rendered.
+   * Keep the editor live inside the card so the person can type an answer.
+   * The usual Send footer is hidden and `submitComposerDraft` guards sends.
+   * Redirectable approvals have their own input path (see `pendingRedirectActive`).
    */
   const askQuestionActive = Boolean(
     pendingInput
@@ -5121,52 +5144,19 @@ function AgentChatComposerImpl({
           ? undefined
           : () => canRetryUpload(uploadScope, pendingImage?.id);
         try {
-          // The transports differ only in HOW the bytes reach the host.
-          // Each yields the same three facts, and everything after — the
-          // binding-changed guard, the cancelled-pending guard, the preview and
-          // size bookkeeping, the hand-off to the parent — is identical, so it
-          // is written once below. Duplicating it is how the two branches drift.
-          let staged: StagedAttachment;
-          if (plan.transport === "path") {
-            const { path: stagedPath } = await uploadChatAttachment(attachmentApiPin, (chatPin) => attachmentApi.stageFileAttachment(
-              {
-                sourcePath: plan.sourcePath,
-                filename: normalizeImageAttachmentFilename(sourceAttachmentName, file.type),
-              },
-              chatPin,
-            ), canRetry);
-            staged = { path: stagedPath, mimeType: file.type || null, previewDataUrl: null };
-            rememberDraftAttachmentSource(stagedPath, {
-              kind: "local",
-              // Staged on this computer, the copy is a snapshot: a later edit
-              // or delete of the original cannot change what moves.
-              sourcePath: attachmentOwnerBinding?.kind === "local" ? stagedPath : plan.sourcePath,
-              filename: normalizeImageAttachmentFilename(sourceAttachmentName, file.type),
-            });
-          } else if (plan.transport === "chunked") {
-            const upload = attachmentApi.stageBrowserAttachment;
-            if (!upload) throw new Error("Browser upload is unavailable.");
-            const filename = normalizeImageAttachmentFilename(sourceAttachmentName, file.type);
-            const result = await withChatPin(attachmentApiPin, (pin) => upload({
-              file, filename, canRetry: attachmentApiPin ? canRetry : undefined,
-              cancelled: () => sessionSwitched()
-                || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
-                || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
-            }, pin));
-            staged = { ...result, previewDataUrl: null };
-            rememberDraftAttachmentSource(result.path, { kind: "browser", filename, file });
-          } else {
-            staged = await stageAttachmentBytesFromFile({
-              api: attachmentApi,
-              file,
-              filename: sourceAttachmentName,
-              requiresHeicConversion: isHeicUpload,
-              pin: attachmentApiPin,
-              canRetry,
-              // The chat's computer rests: the bytes wait here for the send.
-              holdOnDevice: holdWritesOnDevice,
-            });
-          }
+          const staged = await stageComposerFile({
+            api: attachmentApi,
+            file,
+            plan,
+            pin: attachmentApiPin,
+            sourceName: sourceAttachmentName,
+            requiresHeicConversion: isHeicUpload,
+            canRetry,
+            cancelled: () => sessionSwitched()
+              || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
+              || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
+            holdOnDevice: holdWritesOnDevice,
+          });
 
           // Not attached after all: bytes held for it may go.
           const notAttached = () => {
@@ -6942,7 +6932,7 @@ function AgentChatComposerImpl({
     if (!mention) return;
     const info = cloudChipInfoRef.current;
     const options = cloudChipOptions(segment, info, mention);
-    const current = segment === "os" ? mention.os : (mention.size ?? "auto");
+    const current = cloudChipValue(mention, segment);
     const index = Math.max(0, options.findIndex((option) => option.value === current));
     cloudChipDirtyWhileOpenRef.current = false;
     renderCloudChip(chip, mention, info, segment);
@@ -6961,7 +6951,7 @@ function AgentChatComposerImpl({
     const info = cloudChipInfoRef.current;
     const option = cloudChipOptions(segment, info, mention)[index];
     if (!option || option.disabled) return;
-    const next = applyCloudMentionSegment(mention, segment, option.value);
+    const next = applyCloudMentionSegment(mention, segment, option.value, info);
     renderCloudChip(chip, next, info, active);
     syncRichDraft();
   }, [syncRichDraft]);
@@ -9500,15 +9490,13 @@ function AgentChatComposerImpl({
   }, [dictationPhaseNow, sendFromEnterLatest, sessionId]);
 
   /**
-   * The request behind `askQuestionActive`, narrowed for the card. There is
-   * deliberately no second "answer the card above" banner — that banner sat on
-   * a composer `composerInputLocked` had already hard-locked, so the composer
-   * was dead and wearing a sign saying so. Now it is not locked at all: the
-   * editor moves into the card and stays fully live.
+   * A blocking question uses the editor in the card as its answer field.
    */
   const askQuestionRequest = askQuestionActive && pendingInput ? pendingInput : null;
   // With its chat: two chats can have a card of one id (`openAnswersKey`), and one pane shows both in turn.
-  const pendingCardKey = pendingInput ? `${sessionId ?? ""}:${pendingInput.itemId ?? pendingInput.requestId}` : undefined;
+  // The open card, or the one just timed out: the same key, so it changes in place.
+  const shownCard = pendingInput ?? timedOutInput ?? null;
+  const pendingCardKey = shownCard ? `${sessionId ?? ""}:${shownCard.itemId ?? shownCard.requestId}` : undefined;
   const selectedIosContext = iosElementContextItems.find((item) => item.id === selectedIosContextId) ?? null;
   const selectedAppControlContext = appControlContextItems.find((item) => item.id === selectedAppControlContextId) ?? null;
   const selectedBuiltInBrowserContext = builtInBrowserContextItems.find((item) => item.id === selectedBuiltInBrowserContextId) ?? null;
@@ -9783,9 +9771,9 @@ function AgentChatComposerImpl({
   )?.issue ?? null;
   // The provider's ask on the agent card frame: the host's descriptor, or
   // the same one derived here for a host too old to send it.
-  const pendingAgentCard = !pendingInput || pendingInput.kind === "plan_approval"
+  const pendingAgentCard = !shownCard || shownCard.kind === "plan_approval"
     ? null
-    : agentCardForRequest(pendingInput, sessionProvider) ?? fallbackAgentCard(pendingInput);
+    : agentCardForRequest(shownCard, sessionProvider) ?? fallbackAgentCard(shownCard);
 
   // The composer renders on every keystroke (the draft is a prop). Everything
   // below reads no draft text, or only a fact about it, so each block keeps its
@@ -10099,6 +10087,7 @@ function AgentChatComposerImpl({
       {!hideModelControls && parallelChatMode && parallelConfiguringIndex != null && parallelModelSlots[parallelConfiguringIndex] ? (
         <>
           <ModelPicker
+            cloudChatMode={cloudChatMode}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
               onParallelSlotModelChange?.(parallelConfiguringIndex, next, options)}
@@ -10164,6 +10153,7 @@ function AgentChatComposerImpl({
             className="ade-chat-composer-model-slot shrink [&_button:disabled]:pointer-events-none"
           >
           <ModelPicker
+            cloudChatMode={cloudChatMode}
             // The picker's own box shrinks with the slot; without this it keeps
             // the whole name's width and spills under Copilot's mid-turn
             // context chip.
@@ -10174,6 +10164,7 @@ function AgentChatComposerImpl({
             {...(activeHarnessPreset ? { activePreset: activeHarnessPreset } : {})}
             activePresetId={activeHarnessPresetId}
             openRequestKey={modelPickerOpenRequestKey}
+            openRequestTarget={modelPickerOpenRequestTarget ?? null}
             onOpenRequestHandled={onModelPickerOpenRequestHandled}
             {...(availableModelIds ? { availableModelIds } : {})}
             constrainToAvailableModelIds={constrainModelSelection}
@@ -10186,6 +10177,7 @@ function AgentChatComposerImpl({
             catalogScopeKey={modelCatalogScopeKey}
             allowCliOnlyModels={allowCliOnlyModels}
             offersAdeFreeModels={offersAdeFreeModels}
+            {...(onSwitchToChat ? { onSwitchToChat } : {})}
             adeFreeModelsBlockedInChat={adeFreeModelsBlockedInChat}
             {...(modelsFromAccount ? { modelsFromAccount, accountModels } : {})}
             listsHarnessPresets={listsHarnessPresets}
@@ -10279,7 +10271,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -10530,7 +10522,7 @@ function AgentChatComposerImpl({
               </SmartTooltip>
             ),
           ) : null}
-          <ActiveTurnStopButton
+          <ActiveTurnStopControl
             mode={effectiveStopMode}
             allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
             backgroundJobCount={backgroundJobCount}
@@ -10634,7 +10626,7 @@ function AgentChatComposerImpl({
           ? (cloudChipInfo.macAvailable ? { subtitle: "Mac · macOS, Xcode & iOS" } : null)
           : cloudChipInfo.hostCloudOs === "mac"
             ? { subtitle: "Linux · pick size" }
-            : { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" }
+            : { subtitle: cloudChipInfo.macAvailable ? "Linux or Mac · type and size" : "Linux · type and size" }
         : null}
       anchor={commandMenuAnchor}
       onSelect={handleCommandMenuSelectLatest}
@@ -10679,7 +10671,7 @@ function AgentChatComposerImpl({
   // Every card carries Stop itself but the texting one, which has its own frame.
   const stopInFooter = nativeCard?.kind === "scout-texting";
   const cardStopButton = askQuestionRequest && turnActive ? (
-    <ActiveTurnStopButton
+    <ActiveTurnStopControl
       mode={effectiveStopMode}
       allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
       backgroundJobCount={backgroundJobCount}
@@ -10701,16 +10693,16 @@ function AgentChatComposerImpl({
           ? "border-0 bg-transparent shadow-none"
           : "mx-auto w-full max-w-[var(--chat-column,52rem)]",
       )}
-      pendingBanner={pendingInput && (!askQuestionRequest || (pendingInputQueue?.length ?? 0) > 1) ? (
+      pendingBanner={shownCard && (!askQuestionRequest || (pendingInputQueue?.length ?? 0) > 1) ? (
         <>
-        {pendingInputQueue && onSelectPendingInput ? (
+        {pendingInput && pendingInputQueue && onSelectPendingInput ? (
           <PendingInputStack
             entries={pendingInputQueue}
             activeItemId={pendingInput.itemId ?? pendingInput.requestId}
             onSelect={onSelectPendingInput}
           />
         ) : null}
-        {askQuestionRequest ? null : pendingInput.kind === "plan_approval" ? (
+        {askQuestionRequest ? null : pendingInput?.kind === "plan_approval" ? (
           <ChatProposedPlanCard
             key={pendingCardKey}
             source={pendingInput.source}
@@ -10742,14 +10734,16 @@ function AgentChatComposerImpl({
           // derived here (`agentCardForRequest`).
           <AgentCardComposer
             key={pendingCardKey}
-            request={pendingInput}
+            request={shownCard}
+            sessionId={sessionId}
+            timedOut={pendingInput ? null : { onRetry: () => onRetryTimedOut?.(), onDismiss: () => onDismissTimedOut?.() }}
             card={pendingAgentCard}
             chatProvider={sessionProvider}
             runtimePin={chatRuntimePin ?? null}
             responding={approvalResponding ?? false}
-            error={pendingInputError ?? null}
+            error={(pendingInput ? pendingInputError : timedOutError) ?? null}
             restoredNote={pendingInputRestoredDraft?.decision === "decline" ? pendingInputRestoredDraft.responseText ?? null : null}
-            onAnswer={(decision, answers, note) => onApproval(decision, note ?? null, answers, undefined, pendingInput.itemId ?? pendingInput.requestId)}
+            onAnswer={(decision, answers, note) => onApproval(decision, note ?? null, answers, undefined, shownCard.itemId ?? shownCard.requestId)}
           />
         ) : null}
         </>
@@ -11665,6 +11659,19 @@ function AgentChatComposerImpl({
         </div>
         );
 
+        const login = claudeCloudSignInTarget(askQuestionRequest);
+        if (askQuestionRequest && login) {
+          return (
+            <CloudClaudeSignIn
+              key={pendingCardKey}
+              {...login}
+              onSignedIn={() => {
+                if (!login.launchId) void onApproval("accept", null, { login: ["verified"] }, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId);
+              }}
+            />
+          );
+        }
+
         if (askQuestionRequest && nativeCard?.kind === "secret") {
           const secretRequestCard = nativeCard.card;
           // The private secret card. Its value travels only as the answer to
@@ -11736,7 +11743,7 @@ function AgentChatComposerImpl({
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
               chatProvider={sessionProvider}
-              onAdd={(answers) => { void onApproval("accept", null, answers); }}
+              onAdd={(answers) => onApproval("accept", null, answers, undefined, askQuestionRequest.itemId)}
               onDecline={() => { void onApproval("decline"); }}
             />
           );
@@ -11824,10 +11831,10 @@ function AgentChatComposerImpl({
             <ApplePlanComposer
               key={pendingCardKey}
               request={askQuestionRequest}
+              chatProvider={compactSessionProvider ?? sessionProvider ?? null}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
-              chatProvider={sessionProvider}
               onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
               onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
             />

@@ -5,7 +5,14 @@ import {
   getPendingInputQuestionCount,
   resolvePendingInputs,
 } from "./pendingInput";
+import { trimChatEventHistory } from "./chatHistoryWindow";
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
+import {
+  answersForModel,
+  loneTypedReplyAnswers,
+  normalizePendingInputAnswers,
+  QUESTION_SKIPPED_FOR_REPLY_ANSWER as skipped,
+} from "../../../shared/pendingInputAnswers";
 
 // ---------------------------------------------------------------------------
 // Helpers for building test envelopes
@@ -37,6 +44,41 @@ function visiblePendingInputs(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+describe("pending input answers sent to providers", () => {
+  const questions = ["q1", "q2", "q3"].map((id) => ({
+    id, question: id, options: [{ label: "Yes", value: "yes" }],
+  }));
+  const request = { kind: "structured_question" as const, questions };
+
+  it("keeps a lone reply and its qualifier on the answered question through model delivery", () => {
+    const answers = loneTypedReplyAnswers(questions, "q1", "explain");
+    for (const [text, reply] of [[" explain ", ["explain"]], ["more detail", ["explain", "more detail"]]] as const) {
+      const normalized = normalizePendingInputAnswers(request, answers, text);
+      expect(normalized).toEqual({ q1: reply, q2: [skipped], q3: [skipped] });
+      expect(answersForModel(request, normalized)).toEqual({
+        q1: [...reply, expect.any(String)], q2: [skipped], q3: [skipped],
+      });
+    }
+  });
+
+  it("qualifies the last real pick even when the same text appears on an earlier answer", () => {
+    const answers = { q1: "why", q2: [skipped, "yes"], q3: [skipped, skipped] };
+    const normalized = normalizePendingInputAnswers(request, answers, "why");
+    expect(answersForModel(request, normalized).q2).toEqual([skipped, "yes", "why"]);
+    expect(normalized.q3).toEqual([skipped, skipped]);
+  });
+
+  it("leaves an all-skipped form untouched and still accepts a standalone freeform reply", () => {
+    const answers = { q1: skipped, q2: [skipped], q3: skipped };
+    expect(answersForModel(request, normalizePendingInputAnswers(request, answers, "yes"))).toEqual({
+      q1: [skipped], q2: [skipped], q3: [skipped],
+    });
+    expect(normalizePendingInputAnswers(request, { q2: skipped }, "yes")).toEqual({ q2: [skipped] });
+    const freeform = { questions: [{ id: "q", question: "Why?" }] };
+    expect(normalizePendingInputAnswers(freeform, undefined, " explain ")).toEqual({ q: ["explain"] });
+  });
+});
 
 describe("derivePendingInputRequests", () => {
   // ---- Empty / trivial cases -------------------------------------------
@@ -1264,5 +1306,44 @@ describe("resolvePendingInputs", () => {
     expect(resolved([oldQuestion, turnCompleted, nextTurnStart])).toEqual([]);
     expect(resolved([oldQuestion, turnCompleted, nextTurnStart], { pendingInputItemId: "ask-old-1" }))
       .toEqual(["ask-old-1"]);
+  });
+
+  it("never opens an answered question again after the row that closed it leaves the window", () => {
+    // Long cloud chat: the window kept the question and dropped its answer, so
+    // the person was asked the same question three times.
+    const at = (event: AgentChatEventEnvelope["event"], minute: number) =>
+      envelope(event, "long-chat", `2026-12-26T18:${String(minute).padStart(2, "0")}:00.000Z`);
+    const ask = (minute: number) => at({
+      type: "approval_request",
+      itemId: "ask-machines",
+      kind: "tool_call",
+      description: "Which machines?",
+      turnId: "turn-1",
+      detail: {
+        request: {
+          requestId: "ask-machines",
+          itemId: "ask-machines",
+          source: "claude",
+          kind: "question",
+          blocking: true,
+          questions: [{ id: "q1", question: "Which machines?" }],
+          turnId: "turn-1",
+        },
+      },
+    }, minute);
+    const steps = Array.from({ length: 40 }, (_, index) =>
+      at({ type: "text", text: `step ${index}`, turnId: "turn-1" }, 11 + index));
+    const answered = at({ type: "pending_input_resolved", itemId: "ask-machines", resolution: "accepted" }, 10);
+    const open = (events: AgentChatEventEnvelope[], itemId: string | null = null) =>
+      visiblePendingInputs(events, { pendingInputItemId: itemId }).map((entry) => entry.itemId);
+
+    expect(open([ask(1)])).toEqual(["ask-machines"]);
+    expect(open([ask(1), answered, ...steps])).toEqual([]);
+    // The answer is gone from the rows, and a late summary still names the card.
+    expect(open([ask(1), ...steps])).toEqual([]);
+    expect(open([ask(1), ...steps], "ask-machines")).toEqual([]);
+    expect(trimChatEventHistory([ask(1), ...steps], 20).some((row) => row.event.type === "approval_request")).toBe(false);
+    // Asked again later: that is a new question.
+    expect(open([ask(55)])).toEqual(["ask-machines"]);
   });
 });

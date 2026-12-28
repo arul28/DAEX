@@ -32,7 +32,7 @@
 
 DAEX (formerly ADE) puts 13 coding agents — including Claude Code, Codex, Cursor, Factory Droid, OpenCode, and Antigravity — in one app. You use the plans you already pay for.
 
-You don't need a computer of your own. Every DAEX account has **DAEX Cloud**, a machine that is always there, in every "Run on" menu on the web, the iPhone and the desktop. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or on your phone, connect GitHub, pick a repo, and work. Each cloud lane gets its own computer that sleeps when idle and wakes when you send it work.
+You don't need a computer of your own. Every DAEX account has **DAEX Cloud**, a machine that is always there, in every "Run on" menu on the web, the iPhone and the desktop. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or on your phone, start a project (or connect GitHub to open a repo), and work. Each cloud lane gets its own computer that sleeps when idle and wakes when you send it work.
 
 Your own machines sit next to DAEX Cloud. Sign in on each one, and you can reach all of them from the desktop app, the terminal, the web, or your phone. Every chat and terminal session stays in sync. I start a task on my desktop at home, check on it from my phone at the gym, and finish it in a browser on a friend's laptop.
 
@@ -97,7 +97,7 @@ You can skip the account. DAEX still works on that one machine, but you can't re
 
 Go to **Settings → AI Providers**.
 
-- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it.
+- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it. Sign in to Claude Code separately on each computer. On DAEX Cloud, use a CLI session for a Claude subscription or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
 - **Or paste an API key.** Anthropic, OpenAI, Google, DeepSeek, xAI, Mistral, Groq, OpenRouter, and others. OpenCode reaches 160+ more.
 - **Click Verify, then pick a default model.** You can switch models in any chat.
 - **Mix them.** Under **Advanced**, add any OpenAI- or Anthropic-compatible provider, so you can run, say, DeepSeek inside Claude Code.

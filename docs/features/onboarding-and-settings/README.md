@@ -596,13 +596,14 @@ is lit (`*like this*`), one or two sentences, a button that runs a DAEX Tip's
 "Try it" (or rings a settings card), and either a screen recording (an `.mp4`
 with a still for reduce motion) or one picture of the app's real screens
 (1600x1120 by default) floating on a tilt. Up to three callouts (each one thing
-the feature does) land on the picture's edges, and a scout can peek over it.
+the feature does) land on the picture's edges, and a scout can peek over it, or
+a live character float at its corner (the Leads page's own avatar).
 Never draw a screen: show the real feature, and use made-up data only inside
 it. A feature that is a number, spans several computers or apps, or lives
 outside the window draws a scene instead (`pages/whatsNewScenes.tsx`: DAEX
 against other apps on a published benchmark with each app's own mark, a grid
-of small features, an app going from any computer onto an iPhone, one chat's
-run across your computers, the AI apps that sign in to DAEX MCP, the MacBook
+of small features, a text thread with a scout, an app going from any computer
+onto an iPhone, one chat's run across your computers, the AI apps that sign in to DAEX MCP, the MacBook
 notch). Numbers come from real measurements only, and logos are the makers'
 own.
 
@@ -613,22 +614,46 @@ stepped transforms only and stop while the window is behind others.
 - **Once per page per account**, keyed by `id`: a local copy and the account
   setting `announcements.seen` merge across devices
   (`shared/announcementsSeen.ts`). Use a new `id` to reshow.
-- **When**: inside a project, a few seconds after it opens, with no dialog,
-  setup or tour, after onboarding ended on an earlier launch, and only when the
-  unasked budget allows. A page older than the account or than 21 days never
-  shows by itself. After an update this computer installed, up to two unseen
-  pages then the release notes show after the splash. Only a showing with
-  pages spends the unasked budget, when it opens; the release notes alone do
-  not. While it waits for a quiet moment it holds the budget in memory
+- **When**: once per update, at most two of the pages it brought. After an
+  update the person installed here, they show after the splash, then the release
+  notes. After an automatic one, they show inside a project, a few seconds after
+  it opens, with no dialog, setup or tour, after onboarding ended on an earlier
+  launch, and only when the unasked budget allows; an automatic update without
+  new pages opens nothing. Any window that opened since a page arrived (Help and
+  the update pill too) was its one chance: a page left over stays in Help >
+  What's new. A page older than the account or than 21 days never shows by
+  itself. A page whose feature depends on the account (`available`) is unknown
+  until the account answers, which is not the same as not there: it is not
+  shown, and a window that opens meanwhile holds its chance for the next
+  version (`heldStore`), never for a second window in this one, and for 21 days
+  at most. That next window follows the same rule: a held page behind two newer
+  ones has had its turn and stays in Help. It stays held while another account
+  that lacks the feature uses this computer or phone. An answer belongs to one
+  account and goes with it. Only a showing with pages spends the unasked budget,
+  when it opens; the release notes alone do not. While it waits for a quiet moment it holds the budget in memory
   (`holdUnasked`), so no tip takes the day first and a quit spends nothing.
+- **One window at a time**: two windows ready at the same moment cannot both open
+  it by themselves (`claimShowing`, a Web Lock).
 - **Not over writing**: it waits while a focused field holds text, an IME
   composition is open, or a focused terminal was typed in within the last
   minute. A terminal an agent works in stays focused for hours, so focus alone
   does not hold it.
 - A self-opening showing waits for its first page's code to load, so the window
-  never opens empty. Help > What's new shows every page at once.
-- **iPhone**: `apps/ios/ADE/App/WhatsNew.swift` has its own few pages, for what
-  matters on a phone.
+  never opens empty. Help > What's new shows every page at once; it asks for the
+  scout texting answer each time, and again while an account answer is missing,
+  and the page joins the open list when it comes. Opened
+  while the after-update showing still waits, it takes its place: the update's notes are the last page and closing it puts the notice away.
+- **iPhone and iPad**: `apps/ios/ADE/App/WhatsNew.swift` has the same pages, ids
+  and order, with phone copy; `check-repo-invariants.mjs` fails when the two
+  lists differ, so add a page to both. `WhatsNewSheet.swift` is the full-screen
+  window: words over the picture where the screen is tall, beside it where it
+  is wide, sized from the space and never from the device. A picture is a real
+  screen of the app (1206 × 2622, from `-adePreviewScreen`), or a scene drawn in
+  `WhatsNewScenes.swift`. It opens by itself on the Hub once per app update that
+  brings pages, two at most, never on a new install (`WhatsNewSeen`); Settings >
+  General opens them all. A page the account has not answered for is held and
+  joins the open list as on desktop (`WhatsNewLiveSheet`). What a phone has shown stays on that phone. Check it
+  with `-adePreviewScreen whats-new -adePreviewPage <id>`.
 
 ### The agree line and the privacy policy notice
 
@@ -713,8 +738,11 @@ interruptions: the toast is bound by the budget, not by the count.
 Everything DAEX shows unasked (What's new opening by itself, tip cards,
 "Found" toasts, surveys, situational suggestions) shares one budget
 (`renderer/onboarding/unaskedBudget.ts`): at most one per 20 hours, nothing in
-a new account's first three days. A suggestion is not held back by it, but
-spends it; only in the account's first seven days does a suggestion also wait
+a new account's first three days. One exception: What's new after an update the
+person installed opens without checking the budget, and spends it only when it
+brings catalogue pages; the release notes alone spend nothing. What's new inside
+a project checks it before it opens, and spends it. A suggestion is not held
+back by it, but spends it; only in the account's first seven days does a suggestion also wait
 until 20 hours have passed since the last unasked showing. The sidebar nudges (invite, star) have their own schedule
 (`lib/nudgePill.ts`) and wait while the tour runs.
 
@@ -782,6 +810,11 @@ their own value on their own line. A project's value beats a computer's, and
   credentials, dictation, the CLI installer, auto-updates, storage, session
   lifecycle and lane templates are `hidden` there. `webOnly` entries (the
   **AI accounts** card, the Passwords notice) show only on the web.
+  `hidden` means the save has nowhere to go, not that no card is drawn: check
+  the web adapter before you change it. A `webNeedsGithubRepo` card is
+  offered only for an open project with a GitHub repository (`useWebProject`).
+  MCP server links open the Connect apps home, because the
+  MCP servers page is empty on the web (`openIntegrationFromUrl`).
 - **One value per computer**: theme and its schedule, background, fonts, zoom,
   terminal text, reduce motion, Focus grid size, top-bar buttons and the
   capture-gesture switch. Each is kept on the
@@ -833,8 +866,13 @@ the account holds stays, on a DAEX Cloud pin (`useAccountProjectPage`):
   ([linear-integration](../linear-integration/README.md#connect-and-disconnect));
   GitHub shows this computer's own sign-in over the machine route. With copies
   online it uses this computer's copy first, not a saved pick.
-- **Disk space** and, on DAEX Web, Lanes & pull requests show only the notice. The
-  web's Linear and Jira pages show the status and dim the changes.
+- **Disk space** on desktop offers this computer and other reachable copies.
+  A disk warning opens **Whole computer** on the computer that measured the
+  pressure. Only picking a copy changes the saved preference. Without a copy
+  here, the local page shows free space and read-only sizes of other available
+  local projects. On the web, Disk space shows the notice.
+- On DAEX Web, Lanes & pull requests shows only the notice. The web's Linear
+  and Jira pages show the status and dim the changes.
 
 ### Settings with no project
 
@@ -1067,7 +1105,8 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    one of the person's own computers (never DAEX Cloud; its page is
    `machine=ade-cloud&provider=X`, opened from its chip). For Claude and Codex
    it starts with that computer's account choice: **New chats use**, **Smart
-   balance**, **Auto-start 5-hour windows** (`ComputerAccountSettings.tsx`).
+   balance** and, for Codex only, **Auto-start 5-hour windows**
+   (`ComputerAccountSettings.tsx`).
    This computer's Details use the page's scope; another computer's run under
    that computer's scope (`ProviderOnComputer`, `MachineRouted`, its pin,
    `part="details"`), so nothing they do lands on This computer; an offline one
@@ -1159,6 +1198,11 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
 A machine can hold several Claude and several Codex logins. Each is a config
 directory selected at launch by `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Other
 providers have one identity per machine.
+
+Claude Code manages sign-in separately on each computer. For a remote computer,
+choose it in Settings and finish `claude auth login` in its private terminal.
+On DAEX Cloud a subscription requires a CLI session. **Run locally + Cloud**
+keeps the Claude chat on your computer and lets it offload work.
 
 - **Registry**: the brain owns `provider-instances.json` in the machine DAEX
   home. It is not a SQLite table, because every table with a primary key
@@ -1318,7 +1362,9 @@ to the next chat or terminal started there.
   GitHub** opens Add project even when disconnected. A public URL can work
   without a login. **Connect GitHub** opens the account server's
   [Install & Authorize flow](../../../apps/account-directory/README.md#github-app-sign-in).
-  Free access can still require [verification](../ade-cloud/README.md#free-access-without-github).
+  DAEX Cloud Free starts without GitHub while the gate is open (optional
+  verification raises limits, and the safety switch can close unverified
+  admission; see [Free access without GitHub](../ade-cloud/README.md#free-access-without-github)).
 - **The DAEX GitHub App** (`github/GitHubAppInstallPanel.tsx`,
   `app/IntegrationBanners.tsx`, `renderer/lib/githubIntegrationStatus.ts`) has
   two axes: the account token (`valid` / `blocked` / `needs_reauth` /
@@ -1416,8 +1462,9 @@ by itself. Settings -> Deleted & Archived, `daex archive` and a weekly desktop
 banner read `archive.list` / `archive.summary`.
 
 - **Delete is the person's alone**: `archive.delete` is `ADE_ACTION_USER_ONLY`,
-  `archive.restore` is `ADE_ACTION_CTO_ONLY`. Deleting a lane keeps its branch;
-  a dirty worktree needs a confirmed forced delete.
+  `archive.restore` is `ADE_ACTION_CTO_ONLY`. In Settings a lane is deleted in
+  the same window as everywhere ([lanes](../lanes/README.md)); the action
+  itself keeps the branch, and a dirty worktree needs a forced delete.
 - **The reminder asks, never acts** (`app/useArchiveReminderBanner.tsx`): at
   most once per project per `ARCHIVE_REMINDER_INTERVAL_MS` (a week), when
   something passes the machine's "Free up space after" (14 days by default).

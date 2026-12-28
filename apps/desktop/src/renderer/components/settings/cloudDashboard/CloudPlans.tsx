@@ -5,7 +5,6 @@ import { useOnScreen } from "../../chat/sponsored/sponsoredOnScreen";
 import { turnOnSponsoredCards } from "../../chat/sponsored/SponsoredReplySlot";
 import { useDocumentVisible } from "../../chat/sponsored/useSponsoredViewer";
 import {
-  CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
   CLOUD_SMALL_FAIR_USE_SENTENCE,
   CLOUD_PLAN_LABELS,
   CLOUD_PLAN_RANK,
@@ -38,7 +37,7 @@ import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { CloudPhoneProviderPick } from "./CloudPhoneProviderPick";
 import { SettingsToggle } from "../primitives/SettingsControls";
 import { CloudPlanLimitsDialog, planCleanupPickSentence } from "./CloudPlanLimitsDialog";
-import { CloudFreeGithubNotice } from "./CloudFreeGithubNotice";
+import { CloudFreeGithubNotice, useCloudFreeUnlock } from "./CloudFreeGithubNotice";
 import { useStillWhenHidden } from "./CloudSky";
 import { PlanCard, PlanCardGrid } from "../../../../shared/planCards/PlanCards";
 import { planCardModel } from "../../../../shared/planCards/planCardModel";
@@ -171,8 +170,9 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   // The plan after renewal: a waiting move, Free after a cancel, or the same plan on the new numbers.
   const afterId = billing.cancelAtPeriodEnd ? "free" : nextPlanId != null && nextPlanId !== current ? nextPlanId : current;
   const afterFacts = columns.find((column) => column.id === afterId)?.facts ?? null;
-  const githubState = account.rules === "free" ? cloudFreePlanOf(account).github?.state : undefined;
-  const githubHeld = githubState != null && githubState !== "ok";
+  const freePlan = account.plan === "free" && account.rules === "free" ? cloudFreePlanOf(account) : null;
+  const github = freePlan?.github;
+  const card = useCloudFreeUnlock({ purpose: "limit", onUnlocked: onChanged });
 
   const run = async (work: (() => Promise<unknown>) | undefined) => {
     if (!work) return;
@@ -326,10 +326,6 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   if (keepsOldTerms && afterFacts && oldTerms?.hoursMilli != null) {
     notes.push(`${CLOUD_PLAN_LABELS[current]} keeps your old ${words.num(oldTerms.hoursMilli)} ${noun} until ${until}. From then ${afterId === current ? "it has" : `you're on ${CLOUD_PLAN_LABELS[afterId]}, with`} ${words.num(afterFacts.includedMilli)} ${noun}, as on its card.`);
   }
-  // The rule, unless the GitHub notice above already says how it applies to you.
-  if (!paid && !githubHeld) {
-    notes.push(`Free needs a GitHub account. If it is under ${CLOUD_FREE_GITHUB_MIN_AGE_DAYS} days old, add a card to start now (no charge). One free plan per GitHub account and per computer.`);
-  }
 
   return (
     <section ref={sectionRef} id="cloud-plan" className="kit-card adecd-card adecd-plancard-section" aria-label="Plans">
@@ -388,7 +384,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
           })}
         </PlanCardGrid>
 
-        {/* Every rate lives in "Sizes and prices"; the plans keep what is true of every plan. */}
+        {/* Every rate lives in "Available computers"; the plans keep what is true of every plan. */}
         <div className="adecd-plans-fine" aria-label="What every plan includes">
           <p>
             <MoonStars size={12} aria-hidden />
@@ -405,6 +401,14 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
             <p><Robot size={12} aria-hidden /><span>Outside agents (through {BRAND.NAME} MCP) can start {BRAND.CLOUD_NAME} work on {outsideAgentPlans.join(", ")}.</span></p>
           ) : null}
           {notes.map((note) => <p key={note}><Info size={12} aria-hidden /><span>{note}</span></p>)}
+          {freePlan && freePlan.state !== "refused" && (!github || github.state === "ok") ? (
+            <p><Info size={12} aria-hidden /><span>
+              Free only needs a {BRAND.NAME} account.
+              {github?.canUnlockWithCard === true ? (
+                <> <button type="button" className="adecd-linkish" disabled={card.busy} onClick={() => void card.addCard()}>Add a card (no charge)</button> to raise your daily limit on Free Models.</>
+              ) : null}
+            </span></p>
+          ) : null}
           <p data-quiet=""><span>{CLOUD_SMALL_FAIR_USE_SENTENCE}</span></p>
         </div>
 
@@ -427,7 +431,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
                     ? `Off. When on, free ${SPONSORED_SETTINGS_DO}`
                     : sponsoredToggle.ads
                       ? `On.${sponsoredStartsOn || toldHere ? " They start on where you are; you can turn them off here." : ""} Free ${SPONSORED_SETTINGS_DO}`
-                      : `On, but none show for you now: sponsored cards run only in Free ${BRAND.CLOUD_NAME} chats, in the countries Gravity serves.`}
+                      : `On, but none show for you now: sponsored cards run in supported countries.`}
                 </small>
                 {!sponsoredOn && sponsoredToggle.gpcOff ? (
                   <small className="adecd-addon-state">{SPONSORED_GPC_OFF}</small>

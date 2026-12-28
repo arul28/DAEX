@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../../../../ade-cli/src/test/brainIssueRecorder";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -235,6 +236,19 @@ afterEach(() => {
 });
 
 describe("chatLaunchService", () => {
+  it("reports a detached checkout defect while leaving ordinary repository refusals alone", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      for (const failure of [new Error("branch already exists"), new TypeError("private branch")]) {
+        const h = harness();
+        await h.service.start(chatArgs());
+        await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
+        h.laneCreate.reject(failure);
+        await h.waitFor((snapshot) => snapshot.phase === "failed");
+        expect(issues).toEqual(failure instanceof TypeError ? [["brain", "chat_launch", "chat_checkout_defect"]] : []);
+      }
+    });
+  });
+
   it("returns a running snapshot at once with only the stages true for this launch", async () => {
     const h = harness();
     const snapshot = await h.service.start(chatArgs());
@@ -548,18 +562,30 @@ describe("chatLaunchService", () => {
     expect(h.calls.some((call) => call.startsWith("chat.create"))).toBe(false);
   });
 
-  it("CLI launches stop at awaiting-client and complete when the client reports its session", async () => {
+  it("starts the CLI on the brain, delivers queued input and ignores late client completion", async () => {
     const h = harness();
-    await h.service.start(chatArgs({ kind: "cli", chat: undefined }));
-    await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
+    const create = vi.fn(async () => ({ sessionId: LAUNCH_ID, ptyId: "pty-1", pid: 1 }));
+    const type = vi.fn(async () => ({ outcome: "held" }));
+    h.deps.agentChatService.typeIntoAgentCliWhenFree = type;
+    h.deps.ptyService = { create, dispose: vi.fn() };
+    const workGroup = { id: "grp_tests", name: "Tests" };
+    const parent = "remote:device-a:lead-1";
+    await h.service.start(chatArgs({
+      kind: "cli", provider: "codex", chat: undefined,
+      cli: { permissionMode: "default", orchestrationParentSessionId: parent, spawnKind: "peer", workGroup },
+    }));
+    await h.service.queueMessage({ launchId: LAUNCH_ID, text: "second input" });
     h.laneCreate.resolve(laneSummary());
-    await h.waitFor((snapshot) => snapshot.phase === "awaiting-client");
-    expect(h.latest().stages.at(-1)?.status).toBe("running");
-    expect(h.deps.agentChatService.createSession).not.toHaveBeenCalled();
-
-    await h.service.completeClient({ launchId: LAUNCH_ID, sessionId: "pty-session-1" });
     await h.waitFor((snapshot) => snapshot.phase === "completed");
-    expect(h.latest().sessionId).toBe("pty-session-1");
+    expect(h.deps.agentChatService.createSession).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: LAUNCH_ID, allowNewSessionId: true, chatSessionId: LAUNCH_ID, workGroup,
+      spawnLineage: { parentChatSessionId: parent, spawnKind: "peer" },
+      laneId: LANE_ID, runtimeCliLaunch: expect.objectContaining({ provider: "codex", initialPrompt: "fix the flaky test" }),
+    }), undefined);
+    expect(type).toHaveBeenCalledWith(expect.objectContaining({ sessionId: LAUNCH_ID, text: "second input", holdUntilFree: true }));
+    await h.service.completeClient({ launchId: LAUNCH_ID, sessionId: "late" });
+    expect(h.latest()).toMatchObject({ sessionId: LAUNCH_ID, orchestrationParentSessionId: parent, spawnKind: "peer", workGroup });
   });
 
   it("marks a launch interrupted by a restart as failed, with the lane state intact", async () => {

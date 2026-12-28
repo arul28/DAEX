@@ -7,6 +7,8 @@ import { cloudAsleepForUse, cloudRestChanged, cloudUpdateBlocker, cloudWakeForUs
 import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 import { normalizeUpdateTrack } from "../../../shared/updateTrack";
 import { failedCheckResult } from "../../../../../ade-cli/src/services/runtime/machineUpdateAndRestart";
+import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
+import { addSentryBreadcrumb } from "../../../shared/sentry/capture";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { showRememberedOpenDialog } from "../shared/rememberedOpenDialog";
 import { pathKey } from "../shared/pathCompare";
@@ -942,8 +944,15 @@ export function registerRuntimeBridge({
     const goneKey = goneTargetMachineKey(id);
     return goneKey ? targetForMachineKey(goneKey) : null;
   };
-  const requireRemoteTarget = (id: string | null | undefined) => {
+  const requireRemoteTarget = (id: string | null | undefined, options?: { chatInterrupt: boolean }) => {
     const target = savedOrGoneTarget(id);
+    if (!target && options?.chatInterrupt) {
+      // Stop never wakes a machine. Distinguish a saved chat from a removed
+      // connection without recording the target id or the machine key.
+      const targetKind = savedChatsMachineKey(id) ? "saved-chat"
+        : goneTargetMachineKey(id) ? "known-machine" : "unknown-target";
+      addSentryBreadcrumb("ipc", "chat.interrupt.target_missing", { targetKind }, "warning");
+    }
     if (!target) throw new AdeExpectedError(REMOTE_TARGET_NOT_FOUND_MESSAGE, "user");
     return target;
   };
@@ -1012,7 +1021,7 @@ export function registerRuntimeBridge({
       // The machine's own reason (off the account, out of hours, unreachable), not "not found".
       if (reached && !reached.ok) throw new AdeExpectedError(reached.message, "user");
     }
-    return requireRemoteTarget(id);
+    return requireRemoteTarget(id, { chatInterrupt: domain === "chat" && action === "interrupt" });
   };
   // The media server's `/remote/...` route reads a proof video from a paired
   // computer through this, one bounded chunk per call. The broker on that
@@ -3117,16 +3126,21 @@ export function registerRuntimeBridge({
       }
       if (!bindingKey) return { released: 0 };
       // A pump's replay flag flips from `live` to `replay` once it is caught up,
-      // so it can own both key variants. Release the whole (binding, category).
-      const prefix = runtimeEventRequestKeyPrefix(
-        bindingKey,
-        isRemoteRuntimeEventCategory(arg?.category) ? arg.category : undefined,
-      );
+      // so it can own both key variants. Match the exact bindingKey and request
+      // keys rather than a raw string prefix so one POSIX checkout path cannot
+      // collide with another whose path begins with `${bindingKey}:${cat}:`.
+      const category = isRemoteRuntimeEventCategory(arg?.category) ? arg.category : undefined;
+      const prefix = runtimeEventRequestKeyPrefix(bindingKey, category);
+      const liveRequestKey = `${prefix}live`;
+      const replayRequestKey = `${prefix}replay`;
       const released = cleanupRuntimeEventSubscriptions(
         event.sender.id,
-        (subscription) => subscription.requestKey.startsWith(prefix),
+        (subscription) =>
+          subscription.bindingKey === bindingKey &&
+          (subscription.requestKey === liveRequestKey || subscription.requestKey === replayRequestKey),
       );
-      subscribeRetry.forget(event.sender.id, prefix);
+      subscribeRetry.forgetExact(event.sender.id, liveRequestKey);
+      subscribeRetry.forgetExact(event.sender.id, replayRequestKey);
       if (released > 0) {
         getMachineMainLogger().info("runtime_events.released", {
           webContentsId: event.sender.id,

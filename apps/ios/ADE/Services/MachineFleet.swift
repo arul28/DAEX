@@ -286,6 +286,10 @@ final class MachineFleet: ObservableObject {
   /// they sleep.
   private(set) var cloudMachineKeys: Set<String> = []
 
+  /// Cloud computers whose saved copies show until their own roster arrives
+  /// (`cloudMachineProjects`).
+  private var savedUntilRosterAnswers: Set<String> = []
+
   func setCloudMachineKeys(_ keys: Set<String>) {
     guard keys != cloudMachineKeys else { return }
     cloudMachineKeys = keys
@@ -1463,6 +1467,9 @@ final class MachineFleet: ObservableObject {
   /// its saved copies. So does one the account says is asleep or stopped
   /// while its link is down: its last live roster ended as the computer went
   /// down (a turn cut by a sleep reads Done there, Stopped in its saved copy).
+  /// The saved copies stay until the woken computer answers with its own
+  /// roster: its rows must not change to the ones from before the sleep, or
+  /// leave the list, for that moment.
   private func cloudMachineProjects(
     key: String,
     connection: MachineConnection,
@@ -1474,11 +1481,31 @@ final class MachineFleet: ObservableObject {
     if connection.rosterProjects.isEmpty {
       return (syncService.cloudSavedRosterProjects(fleetKey: key), true)
     }
-    guard !isLive, syncService.cloudServerInstance(fleetKey: key)?.isResting == true else {
+    if isLive, connection.rosterAnswered {
+      savedUntilRosterAnswers.remove(key)
       return (live, false)
     }
+    let instance = syncService.cloudServerInstance(fleetKey: key)
+    let rests = !isLive && (instance?.isResting == true || instance?.isComingUp == true)
+    guard rests || savedUntilRosterAnswers.contains(key) else {
+      return (isLive ? live : withoutArchivedCloudLanes(live, sync: syncService), false)
+    }
     let saved = syncService.cloudSavedRosterProjects(fleetKey: key)
-    return saved.isEmpty ? (live, false) : (saved, true)
+    guard !saved.isEmpty else { return (withoutArchivedCloudLanes(live, sync: syncService), false) }
+    savedUntilRosterAnswers.insert(key)
+    return (cloudSavedRosterFillingGaps(saved, from: live), true)
+  }
+
+  /// A computer's last roster, without the lanes archived since on the account.
+  private func withoutArchivedCloudLanes(_ projects: [RemoteRosterProject], sync: SyncService) -> [RemoteRosterProject] {
+    let archived = sync.accountArchivedLanes
+    guard !archived.isEmpty else { return projects }
+    return projects.map { project in
+      var next = project
+      next.lanes.removeAll { archived[$0.id] != nil }
+      next.chats.removeAll { archived[$0.laneId] != nil }
+      return next
+    }
   }
 
   private func publishRestingCloudMachines(skip: Set<String>) {
@@ -1745,6 +1772,30 @@ final class HiddenMachineStore: ObservableObject {
     if let data = try? JSONEncoder().encode(next) {
       defaults.set(data, forKey: defaultsKey)
     }
+  }
+}
+
+/// Saved rows with what this computer's last live roster said of them and an
+/// older server leaves out: the start (its last activity in that place would
+/// move the row) and whether the person took a peer over (without it the peer
+/// would leave its Lead). Mirrors desktop `withListedFacts`.
+func cloudSavedRosterFillingGaps(_ saved: [RemoteRosterProject], from live: [RemoteRosterProject]) -> [RemoteRosterProject] {
+  func lacks(_ chat: RemoteRosterChat) -> Bool {
+    chat.startedAt == nil || (chat.spawnKind == .peer && chat.reportingTakenOver == nil)
+  }
+  guard saved.contains(where: { $0.chats.contains(where: lacks) }) else { return saved }
+  let known = Dictionary(live.flatMap(\.chats).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  return saved.map { project in
+    var next = project
+    for index in next.chats.indices where lacks(next.chats[index]) {
+      guard let before = known[next.chats[index].id] else { continue }
+      if next.chats[index].startedAt == nil { next.chats[index].startedAt = before.startedAt }
+      if next.chats[index].spawnKind == .peer, before.spawnKind == .peer, next.chats[index].reportingTakenOver == nil,
+         next.chats[index].orchestrationParentSessionId == before.orchestrationParentSessionId {
+        next.chats[index].reportingTakenOver = before.reportingTakenOver
+      }
+    }
+    return next
   }
 }
 

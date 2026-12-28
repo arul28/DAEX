@@ -472,6 +472,13 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
             }
             await ADEIntentCommandRegistry.dispatch(approve ? .approveCloudApproval : .declineCloudApproval, payload: payload)
         default:
+            // A recognized action reaches this fallback only if its target
+            // was missing. Regular taps and dismissals are expected here.
+            if [Self.approveActionIdentifier, Self.denyActionIdentifier,
+                Self.laneShareApproveActionIdentifier, Self.laneShareDenyActionIdentifier,
+                Self.cloudApproveActionIdentifier, Self.cloudDeclineActionIdentifier].contains(response.actionIdentifier) {
+                CrashReporting.reportSyncFailure(.intentPayload, operation: "notification_action", outcome: "navigation_fallback")
+            }
             // Default tap (and any action we don't handle) routes through the
             // existing deep-link navigation, which knows the payload keys.
             await launchShows(userInfo)

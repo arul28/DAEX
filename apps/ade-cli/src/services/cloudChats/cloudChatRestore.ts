@@ -19,13 +19,14 @@
  * (`agentChatService.restoreSavedCloudCli`), which types the message itself.
  */
 
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { gunzipSync } from "node:zlib";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import type { SessionLeadConfig } from "../../../../desktop/src/shared/lead";
 import type { SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import type { CloudCapsuleManifest, CloudChatRow } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_CAPSULE_MAX_BYTES } from "../../../../account-directory/src/cloud/contract";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
@@ -57,9 +58,13 @@ export type CloudChatRestoreDeps = {
     workGroup?: SessionWorkGroup | null;
     /** The Lead role its saved copy has; null or undefined: none that is known. */
     lead?: SessionLeadConfig | null;
+    /** When the chat first started, and its status note: it keeps its place and its line in the lists. */
+    startedAt?: string | null;
+    statusNote?: string | null;
     /** The chat it was started by, and whether it reports there. */
     parentChatId?: string | null;
     spawnKind?: string | null;
+    reportingTakenOver?: boolean;
     envelopes: AgentChatEventEnvelope[];
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     olderPartLeftOut?: boolean;
@@ -77,6 +82,10 @@ export type CloudChatRestoreDeps = {
     toolType: string;
     title: string | null;
     workGroup?: SessionWorkGroup | null;
+    startedAt?: string | null;
+    statusNote?: string | null;
+    parentChatId?: string | null;
+    spawnKind?: string | null;
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     prompt: string;
     clientMessageId: string;
@@ -213,11 +222,13 @@ async function readCapsule(
   }
   if (!manifest || manifest.sessionKind !== kind) return null;
   if (manifest.bytes <= 0 || manifest.bytes > CLOUD_CAPSULE_MAX_BYTES || manifest.parts <= 0) return null;
+  // A failed fetch can be retried. Only report damage to bytes we actually received.
+  let overLimit = false;
+  let downloaded = false;
   try {
     const partNums = Array.from({ length: manifest.parts }, (_, i) => i + 1);
     const parts = new Array<Buffer>(manifest.parts);
     let total = 0;
-    let overLimit = false;
     await runWithConcurrency(partNums, 4, async (part, index) => {
       const bytes = Buffer.from(await api.readCapsulePart(machineKey, chatId, part));
       total += bytes.byteLength;
@@ -227,6 +238,7 @@ async function readCapsule(
       }
       parts[index] = bytes;
     }, () => overLimit);
+    downloaded = true;
     if (total !== manifest.bytes) throw new Error("The capsule is shorter than its manifest says.");
     const json = gunzipSync(Buffer.concat(parts), { maxOutputLength: MAX_CAPSULE_JSON_BYTES }).toString("utf8");
     const parsed = JSON.parse(json) as { v?: unknown; capsule?: AgentChatCrossMachineHandoffCapsule; transcriptEnd?: unknown };
@@ -239,6 +251,7 @@ async function readCapsule(
       : null;
     return { capsule, transcriptEnd };
   } catch (error) {
+    if (overLimit || downloaded) reportBrainServiceProblem("cloud_restore", "capsule_corrupt");
     logger.warn("cloud.restore_capsule_unreadable", { chatId, error: errorText(error) });
     return null;
   }
@@ -285,6 +298,11 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
       title: copy?.session.title ?? capsule?.source.title ?? null,
       // A copy that is there but could not be read may say the person took it out of the group its older capsule names.
       workGroup: copyUnread ? null : copy?.session.workGroup,
+      startedAt: copy?.session.startedAt,
+      statusNote: copy?.session.statusNote,
+      ...(copy
+        ? { parentChatId: copy.session.parentChatId, spawnKind: copy.session.spawnKind }
+        : { parentChatId: capsule?.source.orchestrationParentSessionId, spawnKind: capsule?.source.spawnKind }),
       capsule,
       prompt: args.prompt,
       clientMessageId: args.clientMessageId,
@@ -298,6 +316,9 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
     let moved = false;
     if (copy && key !== machineKey) {
       moved = await api.moveSavedSession(key, args.chatId, moveRequest(deps)).then(() => true, (error: unknown) => {
+        if (!deps.instanceId && error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+          reportBrainServiceProblem("cloud_restore", "kept_chat_bad_request");
+        }
         logger.warn("cloud.restore_move_failed", { chatId: args.chatId, kind: "cli", error: errorText(error) });
         return false;
       });
@@ -398,6 +419,9 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       lastSeq = answer.chat.lastSeq;
       moved = answer.moved;
     } catch (error) {
+      if (!deps.instanceId && error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+        reportBrainServiceProblem("cloud_restore", "kept_chat_bad_request");
+      }
       logger.warn("cloud.restore_move_failed", { chatId: args.chatId, error: errorText(error) });
       throw new Error(`${BRAND.NAME} couldn't move this chat's saved copy to this computer, so it can't continue it here. Try again.`);
     }
@@ -413,8 +437,11 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       title: saved.chat.title ?? null,
       workGroup: saved.chat.workGroup,
       lead: saved.chat.lead,
+      startedAt: saved.chat.startedAt,
+      statusNote: saved.chat.statusNote,
       parentChatId: saved.chat.parentChatId,
       spawnKind: saved.chat.spawnKind,
+      reportingTakenOver: saved.chat.reportingTakenOver,
       envelopes,
       capsule,
       olderPartLeftOut: saved.olderPartLeftOut,

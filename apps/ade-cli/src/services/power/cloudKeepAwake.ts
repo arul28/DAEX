@@ -26,6 +26,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { createCloudPowerFailures, idleSleepFailure } from "./cloudPowerFailures";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { BOTS_CALL_NON_WAKING_METHODS } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { actionWakesCloudComputer } from "../../../../desktop/src/shared/adeActionAccess";
@@ -262,6 +263,8 @@ export const CLOUD_MAC_BUSY_REPORT_MS = 5 * 60_000;
 
 /** What the busy list reads, per runtime on this brain. */
 export type CloudBusyTerminal = {
+  /** Private provider sign-in PTY. Never agent work or an ad surface. */
+  authOnly?: boolean;
   /** A tracked agent CLI session, or a terminal (a shell, or a command run in one). */
   kind: "agent_cli" | "shell";
   state: "running" | "idle" | "waiting-input" | string;
@@ -411,8 +414,9 @@ function isAdeDiskGrowCommand(args: readonly string[] | null | undefined): boole
   return has("android", "start");
 }
 
-function terminalBusyReason(terminal: CloudBusyTerminal, now: number): "agent_cli" | "shell_agent_cli" | "disk_grow_command" | "terminal" | null {
+function terminalBusyReason(terminal: CloudBusyTerminal, now: number): "provider_sign_in" | "agent_cli" | "shell_agent_cli" | "disk_grow_command" | "terminal" | null {
   const untouched = now - Math.max(terminal.lastOutputAt, terminal.lastInputAt) >= CLOUD_UNTOUCHED_IDLE_MS;
+  if (terminal.authOnly) return untouched || terminal.state !== "running" ? null : "provider_sign_in";
   if (terminal.kind === "agent_cli" || (terminal.foreground != null && AGENT_CLI_PROCESS_NAMES.has(terminal.foreground))) {
     // An agent CLI's own screen moves (a spinner, a timer) while it works, and
     // stops at its prompt. `waiting-input` is it asking the person: idle.
@@ -775,6 +779,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   let idleSleepAfterMs = CLOUD_IDLE_SLEEP_AFTER_MS;
   /** A DAEX Cloud Mac: no wake URL, a busy report to the server instead. */
   const onMac = isAdeCloudMac(env);
+  const sleepFailures = createCloudPowerFailures("cloud_idle_sleep");
   let lastBusyReportAt: number | null = null;
   /** A Mac: when the current wait on the person began (null while none, or once real work ran since). */
   let waitingOnPersonSince: number | null = null;
@@ -864,6 +869,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
    * sleep gets none, or the pings would hold a paid computer awake for good.
    */
   const woke = (at: number, slept: boolean): void => {
+    if (slept) sleepFailures.reset();
     wakeSign();
     if (slept) lastWorkPingAt = at;
     noteHeldReasons([], at);
@@ -918,7 +924,15 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     if (current.relayPaused) options.relayLink?.resume(why);
     const askedMsAgo = current.askedAt == null ? null : now() - current.askedAt;
     options.logger?.info("cloud.idle_sleep_freeze_lifted", { why, askedMsAgo });
-    if (why === "did_not_sleep") options.logger?.warn("cloud.idle_sleep_did_not_happen", { askedMsAgo, askOpen: sleepAskedAt != null });
+    if (why === "came_work" || why === "woke" || current.person || leavesPersonSleep) sleepFailures.reset();
+    if (why === "did_not_sleep") {
+      const verified = Boolean(options.readSleepState);
+      const consecutiveFailures = verified && !current.person && !leavesPersonSleep ? sleepFailures.record("still_running", now()) : 0;
+      options.logger?.warn("cloud.idle_sleep_did_not_happen", {
+        askedMsAgo, askOpen: sleepAskedAt != null, phase: "verify", operation: current.person ? "person_sleep" : "idle_sleep",
+        reason: verified ? "still_running" : "unverified", outcome: "awake", consecutiveFailures,
+      });
+    }
     if (why === "came_work") return;
     if (leavesPersonSleep) wokeDuringPersonSleep(now());
     else woke(now(), why === "woke");
@@ -963,7 +977,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       },
       (error: unknown) => {
         if (freeze !== current) return;
-        options.logger?.warn("cloud.idle_sleep_state_read_failed", { why, error: error instanceof Error ? error.message : String(error) });
+        options.logger?.warn("cloud.idle_sleep_state_read_failed", { why, phase: "verify", ...idleSleepFailure(error), outcome: "retry" });
       },
     ).finally(() => {
       current.reading = false;
@@ -1316,6 +1330,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     // This ask's own freeze. The person's Sleep can come at any step and takes the door over (`watchPersonSleep`):
     // from then on nothing here ends a freeze, or the computer takes work after the backups of that Sleep.
     let mine: typeof freeze = null;
+    let phase = "update";
     try {
       // An image behind its channel's goes first: the update restarts the
       // machine, and the new brain sleeps it once it is idle again. A failed
@@ -1325,10 +1340,16 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         return false;
       });
       if (updating) {
+        sleepFailures.reset();
         options.logger?.info("cloud.idle_update_started", { idleMs: at - lastBusyAt });
         return;
       }
-      if (!waitingOnPerson && await options.growDiskIfNeeded?.(stillIdle)) return;
+      phase = "grow_disk";
+      if (!waitingOnPerson && await options.growDiskIfNeeded?.(stillIdle)) {
+        sleepFailures.reset();
+        return;
+      }
+      phase = "save";
       const backupReportId = await options.saveForRest?.(stillIdle).catch((error: unknown) => {
         options.logger?.warn("cloud.idle_rest_save_failed", { error: error instanceof Error ? error.message : String(error) });
         return null;
@@ -1336,6 +1357,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       await options.reportUse?.(lastWorkAt, stillIdle).catch((error: unknown) => {
         options.logger?.warn("cloud.idle_use_report_failed", { error: error instanceof Error ? error.message : String(error) });
       });
+      phase = "finish_save";
       await rest.end();
       // The brain is stopping: nothing to freeze, and nothing to ask. Or the person's own Sleep came during the save,
       // and may have ended again (`woke`): the computer then gets its full idle wait.
@@ -1379,6 +1401,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Disposed during the look: the brain is stopping, nothing to ask.
       if (!freeze) return;
       // Its own wake for what nobody else wakes it for, unless a timer already wakes it sooner.
+      phase = "schedule_wake";
       const wakeSent = await sendRestWake(url);
       if (freeze && freeze !== mine) return;
       if (!wakeSent) {
@@ -1398,6 +1421,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         return;
       }
       // Nothing came: devices stop reaching it directly, and send through the account.
+      phase = "pause_relay";
       options.relayLink?.pause("idle_sleep");
       freeze.relayPaused = options.relayLink != null;
       watchFreeze();
@@ -1417,6 +1441,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       });
       // The abort makes the ask reject. That rejection means "left", never a
       // failed ask, and it must not reject unhandled after the race is over.
+      phase = "request";
       const answered = options.requestIdleSleep(instanceId, { backupReportId, signal: askAbort.signal })
         .then(() => "answered" as const)
         .catch((error: unknown) => {
@@ -1436,9 +1461,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       }
       options.logger?.info("cloud.idle_sleep_requested", { idleMs: at - lastBusyAt });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const failure = idleSleepFailure(error);
       if (freeze && freeze !== mine) {
-        options.logger?.info("cloud.idle_sleep_left_to_person_sleep", { error: message });
+        sleepFailures.reset();
+        options.logger?.info("cloud.idle_sleep_left_to_person_sleep", { phase, ...failure });
         return;
       }
       // The server sleeps the machine while this ask is still open, so its
@@ -1452,7 +1478,17 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Refused (work came on the server's side) or failed: the freeze lifts at once.
       endFreeze("refused");
       // The provider's own timer still sleeps it a couple of minutes later.
-      options.logger?.warn("cloud.idle_sleep_failed", { error: message });
+      const busy = failure.reason === "computer_busy";
+      const interrupted = disposed || usedSinceTick || personSleepHolds() || failure.reason === "cancelled";
+      if (busy || interrupted) sleepFailures.reset();
+      const access = failure.reason === "signed_out" || failure.reason === "no_access" || failure.reason === "unreadable" ? failure.reason : null;
+      const kind = phase !== "request" ? "preparation" : access ?? "provider";
+      const consecutiveFailures = busy || interrupted ? 0 : sleepFailures.record(kind, now());
+      options.logger?.warn("cloud.idle_sleep_failed", {
+        operation: "idle_sleep", phase: access ? "access" : phase, ...failure, platformKind: onMac ? "mac" : "linux",
+        outcome: busy ? "refused" : interrupted ? "interrupted" : "failed", consecutiveFailures,
+        retry: disposed ? "none" : "next_idle",
+      });
     } finally {
       rest.stop();
       sleepAskedAt = null;
@@ -1589,6 +1625,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Time spent asleep doesn't count: woken, the machine gets its full three
       // minutes. A short sleep leaves no gap, so a check after an ask counts too.
       const gapWake = lastTickAt != null && at - lastTickAt > intervalMs * SLEEP_GAP_INTERVALS;
+      // A refused sleep itself starts a queue drain. Only a delivered message
+      // (noteUse), or other work, interrupts a run of failed idle requests.
+      const drainingOnly = state.reasons.length > 0 && state.reasons.every((reason) => reason === "chat_messages");
+      if (gapWake || (state.busy && !drainingOnly) || personSleepHolds()) sleepFailures.reset();
       if (gapWake) noteHeldReasons([], at);
       // While the idle sleep's freeze holds, the server said yes and the sleep
       // (on a Mac, the stop) is still coming: only a gap is a wake. It ends
@@ -1775,6 +1815,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     },
     dispose() {
       disposed = true;
+      sleepFailures.reset();
       clearBootReportRetryTimer();
       if (refreshTimer) clearTimeout(refreshTimer);
       refreshTimer = null;
@@ -1793,6 +1834,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Past the ask (or under a delete's or the person's Sleep freeze) the door refuses this
       // work: refused work is not use. No idle clock, no use report, no ping into the sleep.
       if (freeze || cloudFreezeRefusal(now())) return;
+      sleepFailures.reset();
       usedSinceTick = true;
       workedSinceTick = true;
       // Names of DAEX's own calls only: another machine sends this text.
@@ -1814,6 +1856,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       useEndsFreezeBeforeAsk();
       // Refused by the freeze: not use (see `noteUse`).
       if (freeze || cloudFreezeRefusal(at)) return false;
+      sleepFailures.reset();
       usedSinceTick = true;
       lastBusyAt = at;
       lastUseAt = at;
@@ -1827,6 +1870,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     },
     watchPersonSleep() {
       if (!enabled || disposed) return;
+      sleepFailures.reset();
       // An idle sleep still on its way gives its freeze up: its refusal must not open the door for this sleep.
       const before = freeze;
       if (before?.watch) clearInterval(before.watch);

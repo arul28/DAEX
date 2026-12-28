@@ -768,7 +768,7 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
       case "pending_input_resolved":
         let rawResolution = stringValue(eventDict["resolution"])
         let answers = eventDict["answers"] as? [String: Any]
-        let resolution = (answers?["__closed"] as? String) == "replaced" ? "replaced" : rawResolution
+        let resolution = agentChatCardResolution(rawResolution, closed: answers?["__closed"] as? String)
         event = .pendingInputResolved(
           itemId: itemId ?? workFallbackItemID(
             sessionId: sessionId,
@@ -1151,6 +1151,14 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           ),
           turnId: turnId
         )
+      case "generated_media":
+        // Use the live decoder so saved media keeps the same file and tool identity.
+        if let data = try? JSONSerialization.data(withJSONObject: eventDict),
+           let media = try? JSONDecoder().decode(AgentChatEvent.self, from: data) {
+          event = makeWorkChatEvent(from: media)
+        } else {
+          event = .unknown(type: type)
+        }
       case "codex_image_generation", "image_generation":
         event = workCodexImageGenerationEvent(
           itemId: itemId ?? workFallbackItemID(
@@ -1318,6 +1326,7 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           ? optionalString(eventDict["steerId"]) ?? optionalString(eventDict["steer_id"])
           : nil
       )
+      parsed.isGeneratedMedia = type == "generated_media"
       if type == "text" {
         parsed.assistantMessageReactionKey = workAssistantMessageReactionKey(
           messageId: eventDict["messageId"] as? String,
@@ -1339,6 +1348,7 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         )
       }
       if type == "user_message" {
+        parsed.userMessageTurnId = turnId
         parsed.userMessageReactionKey = workUserMessageReactionKey(
           steerId: eventDict["steerId"] as? String,
           messageId: eventDict["messageId"] as? String,
@@ -1350,6 +1360,9 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           guard let value = metadata[name] else { return false }
           return !(value is NSNull)
         }
+        parsed.userMessageIsAutomatic = agentChatMessageIsAutomatic(
+          boardMoveTo: (metadata["boardMove"] as? [String: Any])?["to"] as? String
+        ) { name in metadata[name].map { !($0 is NSNull) } ?? false }
         if let sideChat = metadata[agentChatSideChatMetadataKey], !(sideChat is NSNull) {
           parsed.userMessageFromSideChat = true
         }

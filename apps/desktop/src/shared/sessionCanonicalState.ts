@@ -197,6 +197,8 @@ export type CanonicalSessionInputs = {
   lastOutputPreview?: string | null;
   /** ISO timestamp of most recent output/activity (drives stale). */
   lastActivityAt?: string | null;
+  /** ISO timestamp when a chat last transitioned to idle after a turn finished. */
+  chatIdleSinceAt?: string | null;
   exitCode?: number | null;
   /**
    * Declared settle. Only two writers exist: the user (desktop row/bulk
@@ -431,7 +433,11 @@ export function canonicalSessionState(args: CanonicalSessionInputs): CanonicalSe
     // is live: a brain restart detaches every resting chat, the watch survives
     // it, and its next wake brings the chat back.
     if (chat) {
-      if (args.lastTurnFailedAt && !chatTurnLive) {
+      if (
+        args.lastTurnFailedAt
+        && !chatTurnLive
+        && isPersistedTurnFailureCurrent({ lastTurnFailedAt: args.lastTurnFailedAt, lastActivityAt: args.chatIdleSinceAt })
+      ) {
         return { phase: "failed", badge: BADGE_BY_KIND.failed, liveness: null };
       }
       if (args.status === "detached" && !args.prWatchActive) {
@@ -449,8 +455,15 @@ export function canonicalSessionState(args: CanonicalSessionInputs): CanonicalSe
   // Chat rows keep status "running" even when a turn dies — surface the
   // persisted failure marker ahead of the calm running/ready states. A live
   // turn is exempt: the marker describes the turn that ENDED, and this one has
-  // not.
-  if (chat && args.lastTurnFailedAt && !chatTurnLive) {
+  // not. Compare against `chatIdleSinceAt` (never `lastActivityAt`), so same-
+  // turn `done` commits and idle bookkeeping cannot clear a real failure, while
+  // a later completed turn supersedes any stale persisted failure marker.
+  if (
+    chat
+    && args.lastTurnFailedAt
+    && !chatTurnLive
+    && isPersistedTurnFailureCurrent({ lastTurnFailedAt: args.lastTurnFailedAt, lastActivityAt: args.chatIdleSinceAt })
+  ) {
     return { phase: "failed", badge: BADGE_BY_KIND.failed, liveness: null };
   }
   // A live agent CLI whose own turn signal said the turn ended on an error
@@ -505,6 +518,8 @@ export type CanonicalSessionSummaryInput = Omit<
 > & {
   activeBackgroundTaskCount?: number | null;
   activePrWatch?: unknown;
+  /** Set on a Lead, which never reads settled (an older computer may still say so). */
+  lead?: unknown;
 };
 
 /**
@@ -523,9 +538,10 @@ export function canonicalStateFromSummary(
     attentionSource: summary.attentionSource ?? null,
     lastOutputPreview: summary.lastOutputPreview,
     lastActivityAt: summary.lastActivityAt ?? null,
+    chatIdleSinceAt: summary.chatIdleSinceAt ?? null,
     exitCode: summary.exitCode ?? null,
-    settledAt: summary.settledAt ?? null,
-    settleOverride: summary.settleOverride ?? null,
+    settledAt: summary.lead ? null : summary.settledAt ?? null,
+    settleOverride: summary.lead ? null : summary.settleOverride ?? null,
     attentionRequestedAt: summary.attentionRequestedAt ?? null,
     lastTurnFailedAt: summary.lastTurnFailedAt ?? null,
     backgroundWork: backgroundWorkFromSummary(summary),
@@ -564,6 +580,8 @@ export type SessionSnoozeState = {
   snoozedUntil?: string | null;
   /** ISO instant the snooze was taken; the early-wake comparison baseline. */
   snoozedAt?: string | null;
+  /** Set on a Lead, which is never snoozed (an older computer may still say so). */
+  lead?: unknown;
 };
 
 export type SessionWakeSignals = {
@@ -589,6 +607,7 @@ function parseIsoMs(value: string | null | undefined): number | null {
  * why no scheduler or background watchdog exists for snooze.
  */
 export function isSessionSnoozed(session: SessionSnoozeState, nowMs: number = Date.now()): boolean {
+  if (session.lead) return false;
   const until = parseIsoMs(session.snoozedUntil);
   if (until == null) return false;
   return until > nowMs;

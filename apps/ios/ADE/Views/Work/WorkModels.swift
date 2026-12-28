@@ -95,6 +95,7 @@ enum WorkToolCardStatus: String, Equatable {
 }
 
 struct WorkToolCardModel: Identifiable, Hashable {
+  var isGeneratedMedia = false
   let id: String
   let toolName: String
   let status: WorkToolCardStatus
@@ -272,6 +273,11 @@ struct WorkLocalEchoMessage: Identifiable, Equatable {
   var attachments: [AgentChatFileRef]? = nil
 }
 
+struct WorkSingleUseApproval: Hashable {
+  let fingerprint: Data
+  let timeLimit: WorkAgentCardTimeLimit?
+}
+
 struct WorkPendingApprovalModel: Identifiable, Equatable {
   let id: String
   let description: String
@@ -282,8 +288,9 @@ struct WorkPendingApprovalModel: Identifiable, Equatable {
   var title: String? = nil
   /// The agent card descriptor (`providerMetadata.agentCard`): any provider's
   /// tool, command or file approval, or an MCP sign-in link, drawn on the
-  /// agent card frame. Nil on an older host: the strip above.
+  /// agent card frame. Older requests use a display-only fallback.
   var agentCard: WorkAgentCardModel? = nil
+  var singleUseApproval: WorkSingleUseApproval? = nil
 }
 
 /// The agent card descriptor (`providerMetadata.agentCard`, v1), the shape
@@ -303,6 +310,8 @@ struct WorkAgentCardModel: Hashable {
   /// `approve`: the exact subject (a command, a file) and the chat-wide answer, when offered.
   var subjectVerbatim: String? = nil
   var allowForChatLabel: String? = nil
+  /// That answer outlives the chat (Muse saves a project rule), so no line says it covers this chat.
+  var allowSavesRule = false
   /// `approve`: the subject's short form (the masked command, the file, the tool).
   var subjectLabel: String? = nil
   /// `approve`: the provider's other choices (ACP's reject always, Copilot's
@@ -318,6 +327,8 @@ struct WorkAgentCardModel: Hashable {
   var allow: Bool = true
   /// `approve`: what the command does, in the provider's own words.
   var summary: WorkAgentCardCommandSummary? = nil
+  /// The agent stops waiting after a while (`providerMetadata.timeLimit`).
+  var timeLimit: WorkAgentCardTimeLimit? = nil
   /// `approve`: what the ask is about, for the drawing on the card. Nil from an
   /// older host: the card shows who asks.
   var about: WorkApprovalAbout? = nil
@@ -385,6 +396,16 @@ enum WorkAgentCardLabels {
   static let receiptDeclined = "Declined"
   static let receiptCancelled = "Cancelled"
   static let receiptFailed = "Failed"
+  static func timeWaits(_ waits: TimeInterval) -> String { "Waits ~\(max(1, Int((waits / 60).rounded()))) min" }
+  static let timeEnding = "Expires in ~15 s"
+  static let timedOut = "Timed out"
+  static func stoppedWaiting(_ asker: String, _ waits: TimeInterval, _ without: String) -> String {
+    "\(asker) stopped waiting after \(Int(waits.rounded())) s and continued without \(without)."
+  }
+  static let withoutCommand = "running this command"
+  static let withoutAnswer = "this permission"
+  static let askToRetry = "Ask to retry"
+  static let dismiss = "Dismiss"
   static func answeredOn(_ device: String) -> String { "Answered on \(device)" }
   static let answeredElsewhere = "Answered elsewhere"
   static func waking(_ machine: String) -> String { "Waking \(machine)…" }
@@ -416,6 +437,16 @@ struct WorkPendingQuestion: Identifiable, Hashable {
   var placeholder: String? = nil
 
   var id: String { questionId }
+  var acceptsText: Bool { allowsFreeform || options.isEmpty }
+
+  func validSelections(_ selected: Set<String>) -> Set<String> {
+    guard !selected.isEmpty else { return [] }
+    let valid = selected.intersection(options.map(\.value)).filter {
+      !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    // A multi-select draft may reopen as single-select. Never pick a winner.
+    return multiSelect || valid.count <= 1 ? valid : []
+  }
 }
 
 /// One secondary always-allow option on a DAEX Cloud lane-start approval card.
@@ -441,9 +472,35 @@ struct WorkCloudLaneApprovalCardModel: Hashable {
   var isIphone: Bool { os == "iphone" }
 }
 
+/// What a connect card says beside its questions.
+struct WorkConnectCardModel: Hashable {
+  /// The agent's one line on why it needs the integration.
+  let reason: String?
+  /// Linear, and the host takes Linear's own sign-in.
+  let offersLinearSignIn: Bool
+  /// The connection will stay on the chat's computer (`savedNote`).
+  let staysOnComputer: Bool
+}
+
+/// Resolved by the owning session, launch or card action, never by answering a question.
+enum WorkPendingSessionCard: Equatable {
+  case openSession(String)
+  case signIn(Launch)
+  case display(WorkAdeCardModel)
+  case unavailable
+
+  struct Launch: Decodable, Equatable {
+    let launchId: String
+    let instanceId: String?
+    let machineKey: String?
+    let laneName: String?
+    let signIn: CloudLaunchSignIn
+  }
+}
+
 struct WorkPendingQuestionModel: Identifiable, Hashable {
   let id: String
-  let questions: [WorkPendingQuestion]
+  var questions: [WorkPendingQuestion]
   var title: String? = nil
   /// What the agent card says it asks (agentCard's `answer` headline), and
   /// the MCP server that asks, for the frame's header. Nil from an older host.
@@ -455,7 +512,7 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   /// render "{Provider} asks" and tint per-provider. Optional because some
   /// legacy `structured_question` envelopes don't carry it.
   var source: String? = nil
-  /// Codex `isBlocking: false` steering. Missing/true locks the composer.
+  /// A non-blocking question leaves the composer available. Older hosts default to blocking.
   var blocking: Bool = true
   /// The host marked this card throw-away-able (`providerMetadata.dismissible`).
   ///
@@ -467,10 +524,13 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var isCloudApproval: Bool = false
   /// Native DAEX Cloud approval card metadata, when present.
   var cloudLaneApproval: WorkCloudLaneApprovalCardModel? = nil
+  var claudeCloudSignIn: [String: String]? = nil
   /// The Apple plan card (`providerMetadata.applePlanChoice`), when present.
   var applePlanCard: WorkApplePlanCardModel? = nil
   /// A scout's texting setup card (`providerMetadata.scoutTextingRequest`), when present.
   var scoutTextingCard: WorkScoutTextingCardModel? = nil
+  /// An integration's connect card (`providerMetadata.integrationConnectRequest`), when present.
+  var connectCard: WorkConnectCardModel? = nil
 
   var primary: WorkPendingQuestion { questions.first ?? WorkPendingQuestion(questionId: "response", question: "", options: [], allowsFreeform: true) }
   var questionId: String { primary.questionId }
@@ -513,12 +573,12 @@ enum WorkQuestionAnswerBuilder {
     var answers: [String: AgentChatInputAnswerValue] = [:]
     var answeredIds: [String] = []
     for question in questions {
-      let selected = selections[question.questionId] ?? []
+      let selected = question.validSelections(selections[question.questionId] ?? [])
       let ordered = question.options.map(\.value).filter { selected.contains($0) }
       var values = ordered
       let note = (freeformByQuestion[question.questionId] ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      if !note.isEmpty { values.append(note) }
+      if question.acceptsText, !note.isEmpty { values.append(note) }
       guard !values.isEmpty else { continue }
       answers[question.questionId] = values.count == 1 ? .string(values[0]) : .strings(values)
       answeredIds.append(question.questionId)
@@ -526,14 +586,15 @@ enum WorkQuestionAnswerBuilder {
 
     let shared = sharedFreeform.trimmingCharacters(in: .whitespacesAndNewlines)
     if isPaged {
-      if !shared.isEmpty, let targetId = answeredIds.last ?? questions.first?.questionId {
+      if !shared.isEmpty, let targetId = answeredIds.last ?? questions.first?.questionId,
+         questions.first(where: { $0.questionId == targetId })?.acceptsText == true {
         appendSharedNote(shared, to: targetId, in: &answers)
       }
       return WorkQuestionAnswerPayload(answers: answers, sharedFreeform: nil)
     }
     return WorkQuestionAnswerPayload(
       answers: answers,
-      sharedFreeform: shared.isEmpty ? nil : shared
+      sharedFreeform: !shared.isEmpty && questions.first?.acceptsText == true ? shared : nil
     )
   }
 
@@ -606,6 +667,13 @@ func workCardAskerName(_ scout: CtoBotAvatarContext?, provider: String?) -> Stri
   return workChatSurfaceProviderName(provider)
 }
 
+/// Approval and Apple Plan cards share the same attribution in both header sizes.
+func workCardAskerLine(_ scout: CtoBotAvatarContext?, provider: String?) -> String {
+  let name = workCardAskerName(scout, provider: provider)
+  if (scout?.name ?? "").isEmpty && name == "Agent" { return "Your agent asks" }
+  return "\(name) asks"
+}
+
 func workModelHandoffNoticeMessage(fromProvider: String, toProvider: String) -> String {
   let from = workChatSurfaceProviderName(fromProvider)
   let to = workChatSurfaceProviderName(toProvider)
@@ -654,14 +722,22 @@ func workCombineSteeringInput(session: Bool?, chatSummary: Bool?) -> Bool {
 }
 
 extension WorkPendingQuestionModel {
+  /// Apple plans come from the DAEX service. The session identifies the
+  /// requesting agent when the wire source only identifies that service.
+  var askerSource: String? {
+    let source = self.source?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if applePlanCard != nil, let source, ["ade", "daex"].contains(source.lowercased()) { return nil }
+    return source
+  }
+
   /// Header verb shown beside the provider logo: "{Provider} asks".
   var providerHeaderVerb: String {
-    workChatPendingInputHeaderVerb(source: source, fallbackProvider: nil, kind: "question", blocking: blocking)
+    workChatPendingInputHeaderVerb(source: askerSource, fallbackProvider: nil, kind: "question", blocking: blocking)
   }
 
   func providerHeaderVerb(fallbackProvider: String?, scout: CtoBotAvatarContext? = nil) -> String {
     workChatPendingInputHeaderVerb(
-      source: source,
+      source: askerSource,
       fallbackProvider: fallbackProvider,
       kind: "question",
       blocking: blocking,
@@ -688,6 +764,7 @@ struct WorkPendingPermissionModel: Identifiable, Hashable {
   /// sent one: the permission draws on the agent card frame. Nil on an older
   /// host, which keeps `WorkPermissionCard`.
   var agentCard: WorkAgentCardModel? = nil
+  var singleUseApproval: WorkSingleUseApproval? = nil
 }
 
 /// Plan-approval pending input. The agent has emitted an `approval_request`
@@ -2165,8 +2242,14 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   /// from the child's own Work row, not the parent's transcript, so the row
   /// says "Needs you" even after the spawn result landed.
   var needsInput: Bool = false
+  /// What that chat asks, in its agent's words (`workChildAskWords`).
+  var childAsk: String? = nil
+  /// The ask has its card open in this chat: no other line has to say it.
+  var hasOpenCard: Bool = false
   /// The child chat's own status line, from its Work row.
   var childStatusNote: String? = nil
+  /// What the row's child chat waits for while it does not work; nil else.
+  var childWaitsLine: String? = nil
   /// The agent's first start is not in the loaded transcript: the snapshot
   /// began at a result or a resumed start whose spawn sits in an older page.
   var startNotLoaded: Bool = false
@@ -2273,22 +2356,24 @@ struct WorkSubagentSelection: Identifiable, Equatable {
 /// dedicated `chat.setSpawnKind` advertise check is the gate.
 func workCanDemoteChatToPeer(
   isChat: Bool,
+  isAgentCli: Bool = false,
   spawnKind: AgentChatSpawnKind?,
   parentSessionId: String?,
   hostSupportsSpawnKindUpdate: Bool
 ) -> Bool {
-  guard hostSupportsSpawnKindUpdate, isChat, spawnKind == .subagent else { return false }
+  guard hostSupportsSpawnKindUpdate, isChat || isAgentCli, spawnKind == .subagent else { return false }
   let parent = parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return !parent.isEmpty
 }
 
 func workCanPromoteChatToSubagent(
   isChat: Bool,
+  isAgentCli: Bool = false,
   spawnKind: AgentChatSpawnKind?,
   parentSessionId: String?,
   hostSupportsSpawnKindUpdate: Bool
 ) -> Bool {
-  guard hostSupportsSpawnKindUpdate, isChat, spawnKind == .peer else { return false }
+  guard hostSupportsSpawnKindUpdate, isChat || isAgentCli, spawnKind == .peer else { return false }
   let parent = parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return !parent.isEmpty
 }
@@ -2397,6 +2482,7 @@ struct WorkChatTimelineSnapshot: Equatable {
   /// The tool card of the call that started the chat's team, once per chat
   /// (desktop's transcript team card): it offers the team board.
   var firstTeamStartToolCardId: String? = nil
+  var leadTurns: WorkLeadTurns? = nil
 
   static let empty = WorkChatTimelineSnapshot(
     signature: 0,
@@ -2574,8 +2660,8 @@ struct WorkEventCardModel: Identifiable, Hashable {
   var offersModelSwitch = false
   /// Connecting GitHub is a way out (a free model's smaller day without it): the failure block shows its button.
   var offersGitHubConnect = false
-  /// Every DAEX Free Model stopped, not only this chat's: the card wears their gift, not the model's mark.
-  var stopsEveryFreeModel = false
+  /// Keep the refusal separate from the localized text so the card can offer the right recovery.
+  var freeModelRefusal: WorkAdeFreeHeldRefusal? = nil
   /// `kind == "error"`: how often this same failure came in a row, this one
   /// included (desktop `repeatCount`).
   var failureCount = 1
@@ -2955,6 +3041,12 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var textPhase: String? = nil
   /// True for a user message that ADE wrote for the user, not the reader.
   var userMessageWrittenByAde = false
+  /// A child result carries its own turn id. Keep the enclosing wake on the parent too.
+  var userMessageTurnId: String? = nil
+  /// The host can name the same generated result after any provider tool.
+  var isGeneratedMedia = false
+  /// True for a user message that DAEX or another agent put in the chat.
+  var userMessageIsAutomatic = false
   /// True for a user message a side chat sent to this chat (`metadata.sideChat`).
   var userMessageFromSideChat = false
   /// Why ADE wrote this user message (`metadata.hostContinuation.reason`); nil

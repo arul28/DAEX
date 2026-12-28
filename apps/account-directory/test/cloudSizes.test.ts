@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, type CloudAccountState } from "../src/cloud/contract";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
-import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, NOW, OTHER, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, landBeforeIn, NOW, OTHER, OWNER, provide, providerCalls, savedAll, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 import { memoryBucket } from "./memoryBucket";
 
@@ -232,11 +232,13 @@ describe("DAEX Cloud big disks, asleep", () => {
   });
 
   // A delete never follows a warning that didn't arrive, however long the outage.
-  it.each<[string, string, number, number, number]>([
+  it.each<[string, string, number, number, number, string?]>([
     ["Resend refuses the first warning for 30 hours", RESEND, 429, 0, 30],
     ["Clerk can't say the address for 30 hours", CLERK_USERS, 503, 0, 30],
     ["Resend refuses the last warning until past the announced time", RESEND, 500, 12, 40],
-  ])("a delete waits until its warnings went out: %s", async (_label, broken, status, fromHour, toHour) => {
+    ["the first warning is still pending", RESEND, 409, 0, 30, "concurrent_idempotent_requests"],
+    ["the follow-up conflicts after its date changes", RESEND, 409, 12, 40, "invalid_idempotent_request"],
+  ])("a delete waits until its warnings went out: %s", async (_label, broken, status, fromHour, toHour, name) => {
     seedAccount(harness, OWNER, PRO);
     seedIdle(9 * DAY, { disk_gb: 48 });
     const network = harness.net.fetchStub;
@@ -246,11 +248,14 @@ describe("DAEX Cloud big disks, asleep", () => {
       const url = String(input instanceof Request ? input.url : input);
       const refused = isDown() && url.startsWith(broken);
       if (url.startsWith(RESEND) && String(init?.body).includes("will be deleted")) warnings.push({ at: clock, key: new Headers(init?.headers).get("idempotency-key"), arrived: !refused });
-      if (refused) return new Response("{}", { status });
+      if (refused) return Response.json({ name }, { status });
       return url.startsWith(CLERK_USERS) ? address() : network(input, init);
     });
 
-    for (; deletes() === 0 && clock < NOW + 10 * DAY; clock += HOUR) await run();
+    for (; deletes() === 0 && clock < NOW + 10 * DAY; clock += HOUR) {
+      await run();
+      if (isDown()) expect([deletes(), computer(harness).idle_emailed_at]).toEqual([0, fromHour === 0 ? null : NOW]);
+    }
 
     const deletedAt = Number(computer(harness).deleted_at);
     const arrived = warnings.filter((entry) => entry.arrived);
@@ -387,13 +392,11 @@ describe("DAEX Cloud big disks, asleep", () => {
     await run();
     expect([deletes(), emails(), computer(harness).idle_held_count]).toEqual([0, 0, 2]);
 
-    // Next retry (2 days later): even if a backup lands mid-run during provider read, claimDelete refuses the unwarned delete.
+    // Next retry (2 days later): even if a backup lands mid-run, claimDelete refuses the unwarned delete.
     clock = NOW + 2 * DAY;
-    harness.net.after.push({
-      match: new RegExp(`GET .*/instances/${INSTANCE}$`),
-      run: () => {
-        harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_state = 'current' where instance_id = ?", clock, INSTANCE);
-      },
+    landBeforeIn(harness, /s\.all_saved, s\.ignored_saved/, async () => {
+      harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_id = 'saved', backup_report_state = 'current' where instance_id = ?", clock, INSTANCE);
+      savedAll(harness);
     });
     await run();
     expect([deletes(), emails()]).toEqual([0, 0]);
@@ -412,16 +415,26 @@ describe("DAEX Cloud big disks, asleep", () => {
     expect(deletes()).toBe(1);
   });
 
-  it("claimDelete refuses a delete when idle_emailed_at is cleared during the provider read", async () => {
+  it.each<[string, () => void]>([
+    ["an older DAEX saved it, which says nothing of the files git ignores", () => harness.exec("update cloud_computer_saves set ignored_saved = 0")],
+    ["a chat didn't reach the account", () => harness.exec("update cloud_computer_saves set all_saved = 0")],
+    // Another device wakes it and it rests again, after the save was read.
+    ["it was used between the check and the delete's claim", () => landBeforeIn(harness, /set idle_deleting_at = \?/, async () => harness.exec("update cloud_computers set backup_report_id = 'later'"))],
+  ])("never deletes a big disk's computer whose time is up when %s", async (_label, arrange) => {
+    seedAccount(harness, OWNER, PRO);
+    seedIdle(6 * DAY, { disk_gb: 100, idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR });
+    arrange();
+    await run();
+    expect([deletes(), computer(harness).idle_deleting_at]).toEqual([0, null]);
+  });
+
+  it("claimDelete refuses a delete when idle_emailed_at is cleared before its claim", async () => {
     seedAccount(harness, OWNER);
     for (let index = 0; index < 4; index += 1) {
       harness.net.once.push({ match: /GET https:\/\/api\.clerk\.com\/v1\/users\//, reply: address() });
     }
     seedIdle(4 * DAY, { idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR });
-    harness.net.after.push({
-      match: new RegExp(`GET .*/instances/${INSTANCE}$`),
-      run: () => { harness.exec("update cloud_computers set idle_emailed_at = null where instance_id = ?", INSTANCE); },
-    });
+    landBeforeIn(harness, /set idle_deleting_at = \?/, async () => harness.exec("update cloud_computers set idle_emailed_at = null where instance_id = ?", INSTANCE));
 
     await run();
     expect([deletes(), emails()]).toEqual([0, 0]);
