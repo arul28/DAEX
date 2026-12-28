@@ -7701,7 +7701,8 @@ export function getAdeActionDomainServices(
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
       async sendToSession(args: PtySendToSessionArgs) {
-        const text = args.expandMentions && runtime.agentChatService
+        if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");
+        const text = (args.expandMentions || args.attachments?.length) && runtime.agentChatService
           ? await runtime.agentChatService.expandCliContinuation(args)
           : args.text;
         return runtime.ptyService.sendToSession({ ...args, text });

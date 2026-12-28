@@ -3132,6 +3132,7 @@ function parseSendToSessionArgs(value: Record<string, unknown>): SyncSendToSessi
   const text = requireString(value.text, "work.sendToSession requires text.");
   return {
     sessionId: requireString(value.sessionId, "work.sendToSession requires sessionId."),
+    attachments: parseAgentChatFileRefs(value.attachments),
     text,
     cols: asOptionalNumber(value.cols),
     rows: asOptionalNumber(value.rows),
@@ -5616,8 +5617,8 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const parsed = parseSendToSessionArgs(payload);
     const result = await args.ptyService.sendToSession({
       sessionId: parsed.sessionId,
-      text: payload.expandMentions === true && args.agentChatService
-        ? await args.agentChatService.expandCliContinuation(parsed)
+      text: parsed.attachments?.length || (payload.expandMentions === true && args.agentChatService)
+        ? await requireService(args.agentChatService, "Agent chat service not available.").expandCliContinuation(parsed)
         : parsed.text,
       ...(parsed.cols != null ? { cols: parsed.cols } : {}),
       ...(parsed.rows != null ? { rows: parsed.rows } : {}),

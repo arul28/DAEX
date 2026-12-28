@@ -12603,7 +12603,8 @@ export function registerIpc({
 
   handle(IPC.ptySendToSession, async (_event, arg: PtySendToSessionArgs): Promise<PtySendToSessionResult> => {
     const ctx = getCtx();
-    const text = arg.expandMentions && ctx.agentChatService
+    if (arg.attachments?.length && !ctx.agentChatService) throw new Error("Agent chat service not available.");
+    const text = (arg.expandMentions || arg.attachments?.length) && ctx.agentChatService
       ? await ctx.agentChatService.expandCliContinuation(arg)
       : arg.text;
     const result = await requirePtyService().sendToSession({ ...arg, text });

@@ -5,9 +5,6 @@ import type { ChatThreadComment } from "../threadComments";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
 import type {
-  AgentChatCodexApprovalPolicy,
-  AgentChatCodexConfigSource,
-  AgentChatCodexSandbox,
   AgentChatDevinPermissionMode,
   AgentChatDroidPermissionMode,
   AgentChatEventEnvelope,
@@ -39,7 +36,7 @@ import type {
   ExternalSessionSummary,
 } from "./externalSessions";
 import type { ExternalSessionDetail, ExternalSessionDetailArgs } from "./externalSessionDetail";
-import type { PtySendToSessionResult, SessionActivityReport, TerminalSessionSummary } from "./sessions";
+import type { PtySendToSessionArgs, PtySendToSessionResult, SessionActivityReport, TerminalSessionSummary } from "./sessions";
 import type { PairedRuntimeSyncEnvelope } from "./pairedRuntime";
 import type { LaneLinearIssue } from "./lanes";
 import type {
@@ -3422,19 +3419,7 @@ export type SyncGetExternalSessionDetailResult = ExternalSessionDetail;
 export type SyncImportExternalSessionArgs = ExternalSessionImportArgs;
 export type SyncImportExternalSessionResult = ExternalSessionImportResult;
 
-export type SyncSendToSessionArgs = {
-  sessionId: string;
-  text: string;
-  cols?: number | null;
-  rows?: number | null;
-  model?: string | null;
-  reasoningEffort?: string | null;
-  fastMode?: boolean | null;
-  permissionMode?: AgentChatPermissionMode | null;
-  codexApprovalPolicy?: AgentChatCodexApprovalPolicy | null;
-  codexSandbox?: AgentChatCodexSandbox | null;
-  codexConfigSource?: AgentChatCodexConfigSource | null;
-};
+export type SyncSendToSessionArgs = PtySendToSessionArgs;
 
 export type SyncSendToSessionResult = PtySendToSessionResult;
 

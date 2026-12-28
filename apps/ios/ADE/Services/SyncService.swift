@@ -21733,12 +21733,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// A message for a running agent CLI. The host types it only at a free
   /// prompt: a busy CLI keeps it there until its turn ends (`held`). Offline,
   /// the command is queued here and goes out when the machine reconnects.
-  func typeIntoCli(sessionId: String, text: String, clientMessageId: String) async throws -> WorkCliTypeOutcome {
+  func typeIntoCli(sessionId: String, text: String, attachments: [AgentChatFileRef] = [], clientMessageId: String) async throws -> WorkCliTypeOutcome {
     try requireInvokableRemoteAction("chat.typeIntoCli")
     let scope = chatCommandScope(for: sessionId)
     let response = try await sendCommand(
       action: "chat.typeIntoCli",
-      args: workCliTypeArgs(sessionId: sessionId, text: text, clientMessageId: clientMessageId),
+      args: workCliTypeArgs(sessionId: sessionId, text: text, attachments: attachments, clientMessageId: clientMessageId),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )

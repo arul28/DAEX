@@ -1,3 +1,4 @@
+import { DEFAULT_ATTACHMENT_ONLY_PROMPT } from "../../../shared/types/chat";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { SponsoredTerminalViewer } from "../chat/sponsored/SponsoredTerminalViewer";
 import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject } from "react";
@@ -19,6 +20,7 @@ import type {
   LaneSummary,
   OpenProjectBinding,
   TerminalResumeProvider,
+  AgentChatLocalFileRef,
   TerminalResumeLaunchConfig,
   TerminalSessionSummary,
   TerminalSnapshotCell,
@@ -47,6 +49,7 @@ import { useCliComposerMenu } from "./useCliComposerMenu";
 import { LaneBranchComposerChip } from "../lanes/LaneBranchDrift";
 import { buildChatAppearanceRootStyle } from "../chat/chatAppearance";
 import { chatSurfaceVars, providerChatAccent } from "../chat/chatSurfaceTheme";
+import { ChatAttachmentTray } from "../chat/ChatAttachmentTray";
 import { ChatComposerShell } from "../chat/ChatComposerShell";
 import { CliLaunchChips } from "./CliLaunchChips";
 import { WorkStartSurface } from "./WorkStartSurface";
@@ -68,6 +71,8 @@ import { isTrackedAgentCliToolType } from "../../../shared/types";
 import {
   CLI_CONTINUE_DRAFT_CHANGED_EVENT,
   moveCliInputQueueToContinueDraft,
+  readCliContinueDraft,
+  writeCliContinueDraft,
   useCliInputMode,
 } from "./cliInputBoxState";
 import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls } from "../../lib/sessions";
@@ -386,29 +391,6 @@ function continuationProviderLabel(provider: TerminalResumeProvider | null): str
   return providerDisplayLabel(provider, "agent CLI");
 }
 
-// The continue box's unsent text, per session, so switching tabs or tiles does
-// not lose it. The component is keyed by session id, so one instance only ever
-// reads and writes its own session's key.
-const CLI_CONTINUE_DRAFT_KEY_PREFIX = "ade.work.cliContinueDraft.";
-
-function readCliContinueDraft(sessionId: string): string {
-  try {
-    return window.localStorage.getItem(`${CLI_CONTINUE_DRAFT_KEY_PREFIX}${sessionId}`) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-function writeCliContinueDraft(sessionId: string, text: string): void {
-  try {
-    const key = `${CLI_CONTINUE_DRAFT_KEY_PREFIX}${sessionId}`;
-    if (text.trim()) window.localStorage.setItem(key, text);
-    else window.localStorage.removeItem(key);
-  } catch {
-    // Storage full or unavailable: the draft just is not kept.
-  }
-}
-
 function useCliSurfaceStyle(provider: TerminalResumeProvider | null) {
   const chatFontSizePx = useAppStore((state) => state.chatFontSizePx);
   const transcriptDensity = useAppStore((state) => state.chatTranscriptDensity);
@@ -419,6 +401,13 @@ function useCliSurfaceStyle(provider: TerminalResumeProvider | null) {
   }), [chatFontSizePx, chromeTint, provider, transcriptDensity]);
 }
 
+type ContinueCliSession = (
+  session: TerminalSessionSummary,
+  text: string,
+  launch: TerminalResumeLaunchConfig | null,
+  attachments: AgentChatLocalFileRef[],
+) => Promise<void> | void;
+
 function WorkCliContinuationComposer({
   session,
   runtimePin,
@@ -426,11 +415,7 @@ function WorkCliContinuationComposer({
 }: {
   session: TerminalSessionSummary;
   runtimePin: OpenProjectBinding | null;
-  onContinue?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinue?: ContinueCliSession;
 }) {
   const stableBinding = useStableBinding(runtimePin);
   const provider = continuationProviderForSession(session);
@@ -460,16 +445,21 @@ function WorkCliContinuationComposer({
   const appliedRecoveryIdentityRef = useRef<string | null>(null);
   const [resolvedLaunch, setResolvedLaunch] = useState<TerminalResumeLaunchConfig | null>(storedLaunch);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [draft, setDraft] = useState(() => readCliContinueDraft(session.id));
+  const [initial] = useState(() => readCliContinueDraft(session.id));
+  const [draft, setDraft] = useState(initial.text);
+  const [files, setFiles] = useState(initial.attachments);
   useEffect(() => {
-    writeCliContinueDraft(session.id, draft);
-  }, [draft, session.id]);
+    writeCliContinueDraft(session.id, { text: draft, attachments: files });
+  }, [draft, files, session.id]);
   // Texts the running CLI's input box still had waiting when the CLI ended
   // land here, where sending continues the session.
   useEffect(() => {
     const reread = (event: Event) => {
       const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
-      if (detail?.sessionId === session.id) setDraft(readCliContinueDraft(session.id));
+      if (detail?.sessionId !== session.id) return;
+      const next = readCliContinueDraft(session.id);
+      setDraft(next.text);
+      setFiles(next.attachments);
     };
     window.addEventListener(CLI_CONTINUE_DRAFT_CHANGED_EVENT, reread);
     moveCliInputQueueToContinueDraft(session.id);
@@ -522,7 +512,7 @@ function WorkCliContinuationComposer({
   }, [importedProvider, importedTargetId, provider, recoveryIdentity, stableBinding]);
 
   const submit = useCallback(async () => {
-    const text = draft.trim();
+    const text = draft.trim() || (files.length ? DEFAULT_ATTACHMENT_ONLY_PROMPT : "");
     if (!text || sending || !onContinue) return;
     setSending(true);
     setSubmitError(null);
@@ -530,7 +520,10 @@ function WorkCliContinuationComposer({
       if (launchPromptClipboardEnabled) {
         void copyLaunchPromptToClipboard(text);
       }
-      await onContinue(session, text, resolvedLaunch);
+      await onContinue(session, text, resolvedLaunch, files);
+      // A successful resume can unmount this composer before its next effect.
+      writeCliContinueDraft(session.id, { text: "", attachments: [] });
+      setFiles([]);
       sentPromptHistory.record(text);
       setDraft("");
       closeMenu();
@@ -539,7 +532,7 @@ function WorkCliContinuationComposer({
     } finally {
       setSending(false);
     }
-  }, [closeMenu, draft, launchPromptClipboardEnabled, onContinue, resolvedLaunch, sending, sentPromptHistory, session]);
+  }, [closeMenu, draft, files, launchPromptClipboardEnabled, onContinue, resolvedLaunch, sending, sentPromptHistory, session]);
 
   // Auto-grow from a single-line height (matches the active chat composer): start
   // thin and expand with the draft, capped so the transcript above keeps the room.
@@ -555,6 +548,15 @@ function WorkCliContinuationComposer({
       <ChatComposerShell
         mode="standard"
         className="mx-auto w-full max-w-[var(--chat-column,52rem)]"
+        trays={files.length ? (
+          <ChatAttachmentTray
+            mode="standard"
+            machinePin={stableBinding}
+            attachments={files}
+            onRemove={(path) => setFiles((current) => current.filter((file) => file.path !== path))}
+            onFocusPrompt={() => textareaRef.current?.focus()}
+          />
+        ) : null}
         footer={(
           <div className="flex min-h-10 flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -563,12 +565,12 @@ function WorkCliContinuationComposer({
             </div>
             <button
               type="button"
-              disabled={sending || !draft.trim()}
+              disabled={sending || (!draft.trim() && !files.length)}
               onClick={() => void submit()}
               aria-label="Send"
               className={cn(
                 "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all",
-                sending || !draft.trim()
+                sending || (!draft.trim() && !files.length)
                   ? "bg-fg/[0.06] text-muted-fg/20"
                   : "bg-white/90 text-zinc-900 hover:bg-white",
               )}
@@ -632,11 +634,7 @@ function ClosedCliSessionSurface({
   onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
   onOpenFullView?: () => void;
   onContextMenu?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
-  onContinue?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinue?: ContinueCliSession;
   onResume?: (session: TerminalSessionSummary) => Promise<void> | void;
   onToggleToolsPane?: () => void;
   toolsPaneOpen?: boolean;
@@ -936,11 +934,7 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
   onImportedSession?: ShellAgentSessionsProps["onImported"];
   onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
-  onContinueCliSession?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinueCliSession?: ContinueCliSession;
   onResumeCliSession?: (session: TerminalSessionSummary) => Promise<void> | void;
   /** Far-right Tools-pane toggle (per-surface header now owns it). */
   onToggleToolsPane?: () => void;
@@ -1221,11 +1215,7 @@ const GridSessionTile = memoWithLatestHandlers(function GridSessionTile({
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
   onImportedSession?: ShellAgentSessionsProps["onImported"];
   onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
-  onContinueCliSession?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinueCliSession?: ContinueCliSession;
   onResumeCliSession?: (session: TerminalSessionSummary) => Promise<void> | void;
   onToggleTerminalPane?: () => void;
   onOpenTerminalPane?: () => void;
@@ -1473,11 +1463,7 @@ function WorkViewAreaUnmemoized({
   onShowDraftKind: (kind: WorkDraftKind) => void;
   closingPtyIds: Set<string>;
   onContextMenu?: (session: TerminalSessionSummary, e: React.MouseEvent) => void;
-  onContinueCliSession?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinueCliSession?: ContinueCliSession;
   onResumeCliSession?: (session: TerminalSessionSummary) => Promise<void> | void;
   onGoToLane?: (laneId: string) => void;
   workSidebarOpen?: boolean;

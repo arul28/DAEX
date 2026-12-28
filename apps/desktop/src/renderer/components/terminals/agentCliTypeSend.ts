@@ -12,8 +12,8 @@ import { BRAND } from "../../../shared/brand";
  * The caller keeps one `clientMessageId` for a text until the machine has it,
  * and sends the same id again for a retry. The machine answers a repeated id
  * with the first answer and types the text once, and the desktop sends it
- * again by itself after a dropped link (`isDedupedSend`). So no retry here,
- * with any id, can type a text twice.
+ * again by itself after a dropped link (`isDedupedSend`). Inline steers use
+ * chat.steer and require manual confirmation on an ambiguous response.
  */
 export type AgentCliTypeSendResult =
   /** Typed (or held by the machine to type at a free prompt). */
@@ -76,6 +76,7 @@ export async function sendAgentCliText(args: {
       sessionId: args.sessionId,
       text: args.text,
       clientMessageId: args.clientMessageId,
+      holdUntilFree: false,
       attachments: args.attachments,
     }, requireChatPin(args.pin));
     if (result.outcome === "delivered" || result.outcome === "held") return { kind: "typed" };
@@ -86,7 +87,7 @@ export async function sendAgentCliText(args: {
     if (isRemoteCallNotSentError(error)) return { kind: "offline" };
     if (isRemoteOutcomeUnknownError(error)) return { kind: "unconfirmed" };
     if (/Project is switching/i.test(errorText(error))) return { kind: "switching" };
-    if (isUnreachableError(error)) return { kind: "offline" };
+    if (isUnreachableError(error)) return { kind: args.steer ? "unconfirmed" : "offline" };
     return { kind: "failed", error: friendlyError(error) };
   }
 }

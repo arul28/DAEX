@@ -202,32 +202,32 @@ export function CliSessionWorkSurfaceHeader({
       <CenteredWorkSurfaceHeader
         className="h-8 space-y-0 p-0"
         title={title}
-        lifecycleSessionId={session.id}
-        laneId={session.laneId}
+        lifecycleSessionId={saved ? null : session.id}
+        laneId={saved ? null : session.laneId}
         leadingAction={tracked ? <CliReportingMenu /> : null}
         actionsToggle={tracked ? <CliActionsToggle /> : null}
         titleAccessory={session.activeGoal ? <CliGoalChip goal={session.activeGoal} compact={compact} /> : undefined}
         showCacheBadge={showCache}
         cacheIdleSinceAt={session.chatIdleSinceAt}
         promptCache={session.chatPromptCache}
-        showGitToolbar
+        showGitToolbar={!saved}
         prSessionId={session.id}
-        onTogglePrPane={session.laneId ? () => sidebar.setTool("pr") : undefined}
+        onTogglePrPane={!saved && session.laneId ? () => sidebar.setTool("pr") : undefined}
         prPaneOpen={sidebar.tool === "pr"}
         runtimePin={runtimePin}
         prBadgeOnly
         onContextMenu={
-          onContextMenu
+          !saved && onContextMenu
             ? (event) => {
                 event.preventDefault();
                 onContextMenu(session, event);
               }
             : undefined
         }
-        onToggleToolsPane={onToggleToolsPane}
+        onToggleToolsPane={saved ? undefined : onToggleToolsPane}
         onOpenFullView={onOpenFullView}
         toolsPaneOpen={toolsPaneOpen}
-        trailingActions={
+        trailingActions={saved ? null : (
           <>
             <LaneShareHeaderButton pin={runtimePin} laneId={session.laneId} laneName={lane ? laneDisplayName(lane) : sessionLaneDisplayName(session)} sessionId={session.id} />
             <SessionToolUseMarks
@@ -243,11 +243,11 @@ export function CliSessionWorkSurfaceHeader({
               </button>
             ) : null}
             {running && tracked && !promptBlocked ? <CliInputModeToggle sessionId={session.id} /> : null}
-            {!saved ? <ClaudeLoginHeaderAction session={session} runtimePin={runtimePin} /> : null}
+            <ClaudeLoginHeaderAction session={session} runtimePin={runtimePin} />
             {running ? <StopSessionButton session={session} stopping={stopping} onStopRunningSession={onStopRunningSession} /> : null}
             {!tracked && onContextMenu ? <SessionActionsButton session={session} onContextMenu={onContextMenu} /> : null}
           </>
-        }
+        )}
         testId="work-cli-session-header"
       />
     </div>

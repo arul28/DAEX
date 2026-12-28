@@ -1,4 +1,3 @@
-import { cliPromptWithFiles } from "../../../shared/cliPrompt";
 import { useSyncExternalStore } from "react";
 import type { AgentChatLocalFileRef, OpenProjectBinding } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
@@ -155,17 +154,37 @@ export function cliInputHistoryVersion(sessionId: string): number {
   return historyVersion.get(sessionId) ?? 0;
 }
 
-function appendToContinueDraft(sessionId: string, texts: readonly string[]): void {
-  if (texts.length === 0) return;
+type ContinueDraft = { text: string; attachments: AgentChatLocalFileRef[] };
+
+// Keep text and file references in a single write. The old key holds literal
+// user text, so never interpret its contents as attachment metadata.
+export function readCliContinueDraft(sessionId: string): ContinueDraft {
+  const [text, files] = readJsonArray(`${CONTINUE_DRAFT_KEY_PREFIX}v2.${sessionId}`);
+  return {
+    text: typeof text === "string" ? text : readStorage(`${CONTINUE_DRAFT_KEY_PREFIX}${sessionId}`) ?? "",
+    attachments: Array.isArray(files) ? files.filter(isCliInputFile) : [],
+  };
+}
+
+export function writeCliContinueDraft(sessionId: string, draft: ContinueDraft): boolean {
   const key = `${CONTINUE_DRAFT_KEY_PREFIX}${sessionId}`;
-  const existing = readStorage(key)?.trim() ?? "";
-  const next = [existing, ...texts.map((text) => text.trim())].filter(Boolean).join("\n\n");
-  writeStorage(key, next || null);
+  const next = draft.text.trim() || draft.attachments.length ? JSON.stringify([draft.text, draft.attachments]) : null;
+  if (!writeStorage(`${CONTINUE_DRAFT_KEY_PREFIX}v2.${sessionId}`, next)) return false;
+  if (readStorage(key) !== null) writeStorage(key, null);
+  return true;
+}
+
+function appendToContinueDraft(sessionId: string, items: CliInputQueueItem[]): boolean {
+  const existing = readCliContinueDraft(sessionId);
+  const text = [existing.text, ...items.map((item) => item.text)].map((part) => part.trim()).filter(Boolean).join("\n\n");
+  const attachments = [...existing.attachments, ...items.flatMap((item) => item.attachments ?? [])];
+  if (!writeCliContinueDraft(sessionId, { text, attachments })) return false;
   try {
     window.dispatchEvent(new CustomEvent(CLI_CONTINUE_DRAFT_CHANGED_EVENT, { detail: { sessionId } }));
   } catch {
     // No window events (tests): the continue box reads storage when it mounts.
   }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +204,7 @@ export type CliInputQueueItem = {
   id: string;
   text: string;
   attachments?: AgentChatLocalFileRef[];
+  steer?: boolean;
   createdAt: number;
   state: CliInputQueueState;
   error: string | null;
@@ -215,6 +235,7 @@ function parseQueueItem(value: unknown): CliInputQueueItem | null {
   return {
     id: record.id,
     text: record.text,
+    steer: record.steer === true,
     attachments: Array.isArray(record.attachments) ? record.attachments.filter(isCliInputFile) : undefined,
     createdAt: typeof record.createdAt === "number" ? record.createdAt : Date.now(),
     state,
@@ -315,6 +336,7 @@ export function enqueueCliInput(sessionId: string, text: string, attachments: Ag
     id: randomId(),
     text,
     ...(attachments.length ? { attachments } : {}),
+    steer,
     createdAt: Date.now(),
     state: "queued",
     error: null,
@@ -322,31 +344,16 @@ export function enqueueCliInput(sessionId: string, text: string, attachments: Ag
     claimedAt: null,
   };
   const saved = setQueue(sessionId, [...getQueue(sessionId), item]);
-  if (steer) void steerCliInput(sessionId, item.id);
-  else kickCliInputQueue(sessionId);
+  kickCliInputQueue(sessionId);
   return saved;
 }
 
-/** Claim before dispatch so the normal runner cannot type the same row at idle.
- * A steer is a one-shot action. Never retry an uncertain delivery automatically. */
-export async function steerCliInput(sessionId: string, itemId: string): Promise<void> {
+/** Persist the choice before dispatch. Inline sends share the session's one
+ * runner with prompt sends, so an idle event cannot start a second write. */
+export function steerCliInput(sessionId: string, itemId: string): void {
   const item = getQueue(sessionId).find((entry) => entry.id === itemId);
-  const route = runners.get(sessionId)?.route;
-  if (!route || !item || item.state !== "queued") return;
-  updateItem(sessionId, itemId, { state: "sending", claimedBy: WINDOW_ID, claimedAt: Date.now() });
-  const result = await sendAgentCliText({ sessionId, text: item.text, clientMessageId: itemId, pin: route.pin, attachments: item.attachments, steer: true });
-  if (result.kind === "typed") {
-    setQueue(sessionId, getQueue(sessionId).filter((entry) => entry.id !== itemId));
-    appendCliInputHistory(sessionId, item.text);
-    route.onDelivered?.(item.text);
-  } else {
-    updateItem(sessionId, itemId, {
-      state: result.kind === "unconfirmed" ? "unconfirmed" : "failed",
-      error: result.kind === "failed" ? result.error : "Couldn't confirm the steer. Check the terminal before retrying.",
-      claimedBy: null,
-      claimedAt: null,
-    });
-  }
+  if (item?.state !== "queued") return;
+  updateItem(sessionId, itemId, { steer: true });
   kickCliInputQueue(sessionId);
 }
 
@@ -374,7 +381,7 @@ export function moveCliInputQueueToContinueDraft(sessionId: string): void {
   const queue = getQueue(sessionId);
   const waiting = queue.filter((item) => item.state !== "sending");
   if (waiting.length === 0) return;
-  appendToContinueDraft(sessionId, waiting.map((item) => cliPromptWithFiles(item.text, item.attachments?.map((file) => file.path) ?? [])));
+  if (!appendToContinueDraft(sessionId, waiting)) return;
   setQueue(sessionId, queue.filter((item) => item.state === "sending"));
 }
 
@@ -388,6 +395,7 @@ export type CliInputRoute = {
   /** The CLI's machine is known to be disconnected. */
   offline: boolean;
   busy?: boolean;
+  blocked?: boolean;
   onDelivered?: (text: string) => void;
   /**
    * With no pin: the key of the project tab the CLI belongs to. An unpinned
@@ -440,10 +448,12 @@ export function setCliInputRoute(sessionId: string, route: CliInputRoute): void 
   kickCliInputQueue(sessionId);
 }
 
-export function releaseCliInputBusy(sessionId: string): void {
+// The host checks both the free prompt and native cards inside its delivery
+// lock. Detached windows must not keep a stale snapshot of either condition.
+export function detachCliInputBox(sessionId: string): void {
   const runner = runners.get(sessionId);
-  if (!runner?.route.busy) return;
-  runner.route.busy = false;
+  if (!runner || (!runner.route.busy && !runner.route.blocked)) return;
+  runner.route = { ...runner.route, busy: false, blocked: false };
   schedule(sessionId, runner, 1_500);
 }
 
@@ -469,7 +479,12 @@ export function kickCliInputQueue(sessionId: string): void {
 async function step(sessionId: string): Promise<void> {
   const runner = runners.get(sessionId);
   if (!runner || runner.inFlight) return;
-  const head = getQueue(sessionId)[0];
+  const queue = getQueue(sessionId);
+  // Respect any other window's claim. An explicit steer can pass waiting
+  // prompt sends, but cannot overtake an actual write or a blocking card.
+  const head = queue.find((item) => item.state === "sending")
+    ?? queue.find((item) => item.steer && (item.state === "queued" || item.state === "offline"))
+    ?? queue[0];
   if (!head) {
     runner.busySince = null;
     return;
@@ -479,8 +494,13 @@ async function step(sessionId: string): Promise<void> {
   if (head.state === "sending") {
     // Another window is typing it; look again once its claim would be stale.
     const claimAge = head.claimedAt != null ? Date.now() - head.claimedAt : CLAIM_STALE_MS;
-    if (head.claimedBy !== WINDOW_ID && claimAge < CLAIM_STALE_MS) {
+    if (claimAge < CLAIM_STALE_MS) {
       schedule(sessionId, runner, CLAIM_STALE_MS - claimAge + 500);
+    } else {
+      updateItem(sessionId, head.id, {
+        state: "unconfirmed", claimedAt: null, claimedBy: null,
+        error: "Check the terminal before sending this again.",
+      });
     }
     return;
   }
@@ -496,7 +516,7 @@ async function step(sessionId: string): Promise<void> {
   // Keep rows available for edit, removal and Steer during the active turn.
   // The mounted composer kicks the queue on idle. A detached queue falls back
   // to the host's own free-prompt check.
-  if (runner.route.busy) return;
+  if (runner.route.blocked || (runner.route.busy && !head.steer)) return;
   const appState = useAppStore.getState();
   if (!runner.route.pin && runner.route.projectKey
     && (appState.projectTransition != null || appState.projectBinding?.key !== runner.route.projectKey)) {
@@ -509,12 +529,12 @@ async function step(sessionId: string): Promise<void> {
   // offline: Edit and Remove are off while a send may still reach the CLI.
   updateItem(sessionId, head.id, { state: "sending", error: null, claimedBy: WINDOW_ID, claimedAt: Date.now() });
   try {
-    // The item's id makes the send idempotent on the host: another window
-    // that claimed the same item at the same moment gets this one's answer.
+    // Prompt sends use the host dedupe key. An uncertain steer requires a manual retry.
     const route = runner.route;
     const sent = await sendAgentCliText({
       sessionId,
       text: head.text,
+      steer: head.steer,
       attachments: head.attachments,
       clientMessageId: head.id,
       pin: route.pin,
@@ -560,7 +580,7 @@ async function step(sessionId: string): Promise<void> {
       schedule(sessionId, runner, OFFLINE_RETRY_MS);
       return;
     }
-    if (sent.kind === "offline" || runner.route.offline) {
+    if (sent.kind === "offline") {
       updateItem(sessionId, head.id, { state: "offline", error: null, claimedBy: null, claimedAt: null });
       runner.inFlight = false;
       // The connection snapshot may not say so yet: look again on a timer too.
@@ -575,6 +595,11 @@ async function step(sessionId: string): Promise<void> {
     });
   } finally {
     runner.inFlight = false;
+    // A failed steer behind a queued row must not strand that row if the
+    // turn ended during the write. Failed rows themselves require a retry.
+    if (!runner.timer && getQueue(sessionId).some((item) => item.state === "queued")) {
+      schedule(sessionId, runner, 1_500);
+    }
   }
 }
 

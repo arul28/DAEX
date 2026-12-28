@@ -1,3 +1,4 @@
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { randomUUID } from "node:crypto";
 import { cliPromptWithFiles } from "../../../shared/cliPrompt";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
@@ -101,6 +102,7 @@ export type AgentCliSessionActionDeps = {
       & Partial<Pick<PtyService, "hasLivePty" | "getRuntimeState" | "getCliPromptKind" | "interruptAgentCli" | "restartAgentCli" | "regenerateAgentCliTitle" | "writeBySessionId">>)
     | null;
   isTrackedAgentCliSession: (sessionId: string) => boolean;
+  hasBlockingCliCard: (sessionId: string) => boolean;
   agentCliOwnedByAnotherRuntime: (sessionId: string) => boolean;
   /** Types the text at the CLI's prompt, or answers "deferred" while it cannot take it (`agentCliWakes.ts`). */
   deliverWakeToSession: (args: AgentChatMessageSessionArgs) => Promise<"delivered" | "deferred">;
@@ -290,6 +292,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     }
     const current = sessionService.get(sessionId);
     if (current && awaitingPrompt(current)) throw pendingPromptError(sessionId);
+    if (deps.hasBlockingCliCard(sessionId)) throw new AdeExpectedError("Respond to the pending card before steering.", "user");
     const sent = await requirePty().sendToSession({ sessionId, text });
     notifyResumed(sent.sessionId, sent.resumed);
     return { steerId: randomUUID(), queued: false };

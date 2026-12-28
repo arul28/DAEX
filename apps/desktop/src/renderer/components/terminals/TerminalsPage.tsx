@@ -51,6 +51,7 @@ import type {
   AgentChatSession,
   OpenProjectBinding,
   PtyResumeSessionResult,
+  AgentChatLocalFileRef,
   TerminalResumeLaunchConfig,
   TerminalSessionSummary,
 } from "../../../shared/types";
@@ -1497,11 +1498,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   );
 
   const handleContinueCliSession = useLatestCallback(
-    async (session: TerminalSessionSummary, text: string, launch: TerminalResumeLaunchConfig | null) => {
+    async (session: TerminalSessionSummary, text: string, launch: TerminalResumeLaunchConfig | null, attachments: AgentChatLocalFileRef[]) => {
       const args = {
         sessionId: session.id,
         text,
         expandMentions: true,
+        ...(attachments.length ? { attachments } : {}),
         cols: 100,
         rows: 30,
         ...buildPtyContinuationLaunchFields(launch),

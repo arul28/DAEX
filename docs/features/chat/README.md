@@ -2208,7 +2208,14 @@ The Desktop and Web prompt box, `daex chat send --attach <path>`
 Relative paths resolve in the CLI's lane on its machine. The composer uploads
 local files and pasted images to that machine first. The host copies files
 from the project into the lane's attachment store when needed and appends
-quoted `@path` references to the prompt. A queued send keeps those references.
+quoted `@path` references to the prompt. Desktop and Web keep file references
+with each queued message, including when the message moves to the continuation
+draft after the CLI exits. The host stages them when the user resumes. On iOS
+both Queue and Steer send the uploaded file references to the same host.
+
+The prompt box offers Queue for providers with free-prompt detection. Other
+providers take the line immediately. A blocking DAEX card holds queued typing
+on the host even when the box is hidden. Non-blocking cards leave typing live.
 
 | Command | On a tracked agent CLI |
 | --- | --- |

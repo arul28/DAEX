@@ -1,3 +1,4 @@
+import { reportCliPromptFailure } from "./cliPromptFailure";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import type { AgentChatSlashCommand, OpenProjectBinding, TerminalResumeProvider } from "../../../shared/types";
 import { cliPathMention } from "../../../shared/cliPrompt";
@@ -73,8 +74,10 @@ export function useCliComposerMenu({
       .then((commands) => {
         if (!cancelled) setSlashCommands(commands.filter((command) => command.source !== "local"));
       })
-      .catch(() => {
-        if (!cancelled) setSlashCommands([]);
+      .catch((error) => {
+        if (cancelled) return;
+        reportCliPromptFailure("commands", error);
+        setSlashCommands([]);
       });
     return () => {
       cancelled = true;
@@ -104,7 +107,8 @@ export function useCliComposerMenu({
       const suggestions = result?.suggestions ?? [];
       rememberMentionSuggestionLabels(suggestions);
       return suggestions;
-    } catch {
+    } catch (error) {
+      reportCliPromptFailure("mentions", error);
       return [];
     }
   }, [sessionId]);
@@ -138,7 +142,8 @@ export function useCliComposerMenu({
         ensureRuntimeCatalogDescriptors(key, true);
         setLoadedModels({ key, options: composerModelSuggestionsFor(deriveConfiguredModelIds(status ?? null), key) });
       })
-      .catch(() => {
+      .catch((error) => {
+        if (!cancelled) reportCliPromptFailure("models", error);
         settled = true;
         if (modelsRequestedForRef.current === key) modelsRequestedForRef.current = null;
       });

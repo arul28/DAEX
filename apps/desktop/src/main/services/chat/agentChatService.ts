@@ -1383,6 +1383,7 @@ import {
   answersForModel,
   declineMessageForModel,
   formatPendingInputAnswersAsMessage,
+  isNonBlockingPendingRequest,
   isSteeringPendingRequest,
   normalizePendingInputAnswers,
   ownQuestionValue,
@@ -68458,6 +68459,9 @@ export function createAgentChatService(args: {
 
   // Wakes for tracked agent CLIs: typed at the CLI's prompt at a turn
   // boundary (`agentCliWakes.ts`). The later helpers are read at call time.
+  // The native card can outlive every renderer showing this CLI.
+  const hasBlockingCliCard = (id: string) =>
+    cliCardInputs.list(id).some((request) => !isNonBlockingPendingRequest(request));
   const {
     agentCliWakeDeferred,
     agentCliTypingDeferred,
@@ -68465,6 +68469,7 @@ export function createAgentChatService(args: {
     deliverWakeToSession,
     wakeAgentCliParent,
   } = createAgentCliWakes({
+    hasBlockingCliCard,
     logger,
     sessionService,
     ptyService: ptyService ?? null,
@@ -68510,6 +68515,7 @@ export function createAgentChatService(args: {
   };
 
   const agentCliActions = createAgentCliSessionActions({
+    hasBlockingCliCard,
     logger,
     resolveAttachment: (row, attachment) => {
       const laneWorktreePath = laneService.getLaneBaseAndBranch(row.laneId).worktreePath;
@@ -118204,7 +118210,12 @@ ${schedule.prompt}`
     },
     /** A person's text for a running agent CLI (Work input box, phone, web); see `AgentCliTypeArgs`. */
     typeIntoAgentCliWhenFree,
-    expandCliContinuation: async ({ sessionId, text }: { sessionId: string; text: string }) => {
+    expandCliContinuation: async ({ sessionId, text, attachments }: { sessionId: string; text: string; attachments?: AgentChatFileRef[] }) => {
+      if (attachments?.length) {
+        const row = agentCliActions.target(sessionId, "continue");
+        if (!row) throw new AdeExpectedError("This CLI session is unavailable.", "user");
+        return agentCliActions.promptText(row, { sessionId, text, attachments });
+      }
       if (!text?.includes("@") || !isTrackedAgentCliSession(sessionId)) return text;
       return (await chatMentionService.applyChatMentionExpansion({ sessionId, text })).text;
     },

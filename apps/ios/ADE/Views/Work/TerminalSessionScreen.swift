@@ -171,9 +171,9 @@ struct TerminalSessionScreen: View {
               resumeBar
             } else if isAgentCli && messageBarOn {
               TerminalMessageBar(
-                draft: messageDraft, target: target, runtimeLabel: runtimeLabel,
+                draft: messageDraft, target: target, runtimeLabel: session.resumeMetadata?.provider ?? runtimeLabel,
                 blocked: hidePrompt, focusRequest: messageBarFocusRequest, busy: liveTurn ?? terminalTurnRunning(session),
-                send: { text, id in await sendMessage(text, clientMessageId: id) }
+                send: { text, refs, id in await sendMessage(text, attachments: refs, clientMessageId: id) }
               )
               .equatable()
               .workComposerHidden(hidePrompt, reserveSpace: true)
@@ -510,7 +510,7 @@ struct TerminalSessionScreen: View {
   /// Sends the message to the session's own computer, which types it at the
   /// CLI's prompt only once that prompt is free. The bar keeps the text unless
   /// the computer has it.
-  private func sendMessage(_ text: String, clientMessageId: String) async -> TerminalMessageSendResult {
+  private func sendMessage(_ text: String, attachments: [AgentChatFileRef], clientMessageId: String) async -> TerminalMessageSendResult {
     do {
       let outcome: WorkCliTypeOutcome
       if remoteTerminal != nil {
@@ -518,14 +518,14 @@ struct TerminalSessionScreen: View {
         guard let connection = remoteConnection, connection.presentedLink.showsLive else {
           return .kept("That computer isn't connected. Your message stays here; send it once it reconnects.")
         }
-        outcome = try await connection.typeIntoCli(sessionId: session.id, text: text, clientMessageId: clientMessageId)
+        outcome = try await connection.typeIntoCli(sessionId: session.id, text: text, attachments: attachments, clientMessageId: clientMessageId)
       } else {
         // Connected to a different computer than this session's: a send would
         // reach the wrong one.
         if sessionMachineKey != nil, syncService.connectionState == .connected, !linkLive {
           return .kept("This session's computer isn't the one connected now. Switch back to it to send.")
         }
-        outcome = try await syncService.typeIntoCli(sessionId: session.id, text: text, clientMessageId: clientMessageId)
+        outcome = try await syncService.typeIntoCli(sessionId: session.id, text: text, attachments: attachments, clientMessageId: clientMessageId)
       }
       switch outcome {
       case .delivered:
@@ -542,6 +542,7 @@ struct TerminalSessionScreen: View {
         return .kept("This CLI has ended. Resume it to continue.")
       }
     } catch {
+      CrashReporting.capture(error, context: ["area": "cli.type"], withText: false)
       return .kept(error.localizedDescription)
     }
   }
@@ -855,7 +856,7 @@ private struct TerminalMessageBar: View, Equatable {
   let blocked: Bool
   let focusRequest: Int
   let busy: Bool
-  let send: @MainActor (String, String) async -> TerminalMessageSendResult
+  let send: @MainActor (String, [AgentChatFileRef], String) async -> TerminalMessageSendResult
   @SavedSetting("ade.work.cliMessageBar") private var messageBarOn = true
   @FocusState private var focused: Bool
   @State private var picker: WorkComposerPicker?
@@ -918,7 +919,7 @@ private struct TerminalMessageBar: View, Equatable {
           }
         },
         field: {
-          TextField("Message \(providerLabel(runtimeLabel))…", text: $draft.text, axis: .vertical)
+          TextField(readsFreePrompt ? "Message \(providerLabel(runtimeLabel))…" : "Type into CLI now…", text: $draft.text, axis: .vertical)
             .lineLimit(1...(folded ? 1 : 5))
             .font(.body)
             .foregroundStyle(ADEColor.textPrimary)
@@ -983,6 +984,11 @@ private struct TerminalMessageBar: View, Equatable {
     .accessibilityIdentifier("Work.Terminal.Attach")
   }
 
+  // Match agentCliReadsFreePrompt on the host. Other CLIs take a line immediately.
+  private var readsFreePrompt: Bool {
+    ["claude", "codex", "cursor", "droid", "opencode", "pi", "muse"].contains(providerFamilyKey(runtimeLabel))
+  }
+
   @ViewBuilder
   private var sendControls: some View {
     if busy {
@@ -993,7 +999,7 @@ private struct TerminalMessageBar: View, Equatable {
       .disabled(!target.live || draft.sending)
       .accessibilityIdentifier("Work.Terminal.Stop")
     }
-    if busy && (canSend || draft.sending) {
+    if busy && readsFreePrompt && (canSend || draft.sending) {
       ADEMenu {
         Button("Queue for next turn", systemImage: "text.badge.plus") { Task { await submit(steer: false) } }
         Button("Steer now", systemImage: "arrow.turn.up.right") { Task { await submit(steer: true) } }
@@ -1004,7 +1010,7 @@ private struct TerminalMessageBar: View, Equatable {
       .disabled(!canSend)
       .accessibilityLabel("Queue or steer")
       .accessibilityIdentifier("Work.Terminal.MessageSend")
-    } else if !busy {
+    } else if !busy || !readsFreePrompt {
       ADEComposerSendButton(enabled: canSend, sending: draft.sending, minimumTapTargetSize: 34, diameter: 34) {
         Task { await submit(steer: false) }
       }
@@ -1022,6 +1028,9 @@ private struct TerminalMessageBar: View, Equatable {
       draft.notice = nil
       draft.queueReceipt = nil
     } catch {
+      if target.live && target.ownsRoute {
+        CrashReporting.capture(error, context: ["area": "cli.interrupt"], withText: false)
+      }
       draft.notice = error.localizedDescription
     }
   }
@@ -1049,7 +1058,7 @@ private struct TerminalMessageBar: View, Equatable {
           draft.attachments[index].hostRef = ref
         }
       }
-      let message = workCliInitialInput(text: text, attachments: refs)
+      let message = text.isEmpty && !refs.isEmpty ? "Please review the attached files." : text
       guard target.ownsRoute else {
         draft.notice = "Switch back to this session’s computer to send."
         return
@@ -1057,13 +1066,13 @@ private struct TerminalMessageBar: View, Equatable {
       let result: TerminalMessageSendResult
       if steer {
         try target.requireLive()
-        switch try await target.sync.steerChatSession(sessionId: target.sessionId, text: message) {
+        switch try await target.sync.steerChatSession(sessionId: target.sessionId, text: message, attachments: refs.isEmpty ? nil : refs) {
         case .sent: result = .sent(nil)
         case .queued, .heldByServer: result = .queued("Queued for the next turn")
         case .dropped: result = .kept("The queue is full. Try again when the turn ends.")
         }
       } else {
-        result = await send(message, id)
+        result = await send(message, refs, id)
       }
       switch result {
       case .kept(let notice):
@@ -1079,6 +1088,9 @@ private struct TerminalMessageBar: View, Equatable {
       let sent = Set(attachments.map(\.cacheToken))
       draft.attachments.removeAll { sent.contains($0.cacheToken) }
     } catch {
+      if target.live && target.ownsRoute {
+        CrashReporting.capture(error, context: ["area": "cli.submit"], withText: false)
+      }
       draft.notice = error.localizedDescription
     }
   }
@@ -1155,11 +1167,25 @@ private struct TerminalCliInputs: View {
   }
 
   private func watch() async {
+    // Keep the last good snapshot across disconnects. Report a bad response
+    // only once per subscription and never include terminal or card text.
+    var reported = Set<String>()
+    @MainActor func read<T>(_ action: String, decode: (Any) throws -> T) async -> T? {
+      do {
+        let raw = try await target.read(action)
+        return try decode(raw)
+      } catch {
+        if !Task.isCancelled, target.live, target.ownsRoute, reported.insert(action).inserted {
+          CrashReporting.capture(error, context: ["area": "cli." + action], withText: false)
+        }
+        return nil
+      }
+    }
     while !Task.isCancelled {
       let revision = answerRevision
       if !answering, target.sync.canInvokeChatRemoteAction("chat.listPendingInputs", sessionId: target.sessionId),
-         let response = try? await target.read("chat.listPendingInputs") as? [String: Any],
-         let requests = response["requests"] as? [[String: Any]],
+         let response = await read("chat.listPendingInputs", decode: { $0 }),
+         let requests = (response as? [String: Any])?["requests"] as? [[String: Any]],
          !Task.isCancelled, !answering, revision == answerRevision {
         let next = cliCards(requests)
         if pending != next {
@@ -1170,8 +1196,7 @@ private struct TerminalCliInputs: View {
       // A remote roster row is a launch snapshot. A live session read is
       // also needed when a turn starts from the raw terminal or another device.
       if !Task.isCancelled, target.sync.canInvokeChatRemoteAction("work.getSession", sessionId: target.sessionId),
-         let raw = try? await target.read("work.getSession"),
-         let row = try? target.sync.decode(raw, as: TerminalSessionSummary.self),
+         let row = await read("work.getSession", decode: { try target.sync.decode($0, as: TerminalSessionSummary.self) }),
          row.id == target.sessionId, !Task.isCancelled {
         let running = terminalTurnRunning(row)
         if liveTurn != running { liveTurn = running }
@@ -1219,6 +1244,9 @@ private struct TerminalCliInputs: View {
       pending.removeAll { $0.itemId == id }
       return true
     } catch {
+      if target.live && target.ownsRoute {
+        CrashReporting.capture(error, context: ["area": "cli.answer"], withText: false)
+      }
       problem = error.localizedDescription
       return false
     }
@@ -1248,6 +1276,9 @@ private struct TerminalCliInputs: View {
       }
       return true
     } catch {
+      if target.live && target.ownsRoute {
+        CrashReporting.capture(error, context: ["area": "cli.refresh_plan"], withText: false)
+      }
       actionError = error.localizedDescription
       return false
     }

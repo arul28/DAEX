@@ -1,3 +1,4 @@
+import { reportCliPromptFailure } from "./cliPromptFailure";
 import { useSentPromptHistory } from "../chat/chatPromptHistory";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, Keyboard, Plus, SpinnerGap } from "@phosphor-icons/react";
@@ -34,7 +35,7 @@ import {
   enqueueCliInput,
   readCliInputFiles,
   writeCliInputFiles,
-  releaseCliInputBusy,
+  detachCliInputBox,
   steerCliInput,
   readCliInputDraft,
   readCliInputHistory,
@@ -139,9 +140,8 @@ const QUEUE_STATUS = {
 /**
  * The ADE input box docked below a running agent CLI's terminal. Text goes
  * through the host's CLI typing path (`chat.typeIntoCli`), on the CLI's own
- * machine, and only at a free prompt: a send while the CLI is busy, or while
- * its machine is offline, waits in a visible queue. The terminal stays
- * usable the whole time.
+ * machine. Detectable prompts can wait in a visible queue or steer the
+ * active turn. Other providers take the line as soon as they are online.
  */
 export const WorkCliInputBox = memo(function WorkCliInputBox({
   sessionId,
@@ -176,7 +176,9 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
-  const busy = runtimeState === "running";
+  const readsFreePrompt = agentCliReadsFreePrompt(provider);
+  const turnActive = runtimeState === "running";
+  const busy = turnActive && readsFreePrompt;
   const canSteer = busy && !blocked && !offline && !!pin;
   const capability = useMemo<ActiveTurnSendCapability>(() => ({
     modes: ["queue", "inline"],
@@ -211,7 +213,10 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
           requiresByteConversion: requiresHeicConversion,
         });
         const rejection = attachmentPlanRejection(plan, sourceName, file.size);
-        if (rejection) throw new Error(rejection);
+        if (rejection) {
+          showToast({ title: "Couldn't attach file", message: rejection, tone: "error" });
+          return;
+        }
         const staged = await stageComposerFile({
           api: window.ade.agentChat, file, plan, pin: target, sourceName, requiresHeicConversion,
           cancelled, canRetry: () => !cancelled(),
@@ -222,7 +227,9 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
         setFiles((current) => [...current, { path: staged.path, type }]);
       }
     } catch (error) {
-      if (!cancelled()) showToast({ title: "Couldn't attach file", message: plainErrorText(error, "Try again."), tone: "error" });
+      if (cancelled()) return;
+      reportCliPromptFailure("upload", error);
+      showToast({ title: "Couldn't attach file", message: plainErrorText(error, "Try again."), tone: "error" });
     } finally {
       setUploading((count) => count - 1);
     }
@@ -234,6 +241,7 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
     try {
       await window.ade.agentChat.interrupt({ sessionId, mode: "stop_only" }, requireChatPin(pin));
     } catch (error) {
+      reportCliPromptFailure("interrupt", error);
       showToast({ title: "Couldn't interrupt the turn", message: plainErrorText(error, "Try again."), tone: "error" });
     } finally {
       setInterrupting(false);
@@ -253,10 +261,10 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
   useEffect(() => {
     // The box shows only while this CLI's project is the active tab, so this
     // is its project; queued sends keep it after the box unmounts.
-    setCliInputRoute(sessionId, { pin: pinRef.current, offline, busy: busy || blocked, onDelivered: sentPromptHistory.record, ...(pinRef.current ? {} : { projectKey }) });
+    setCliInputRoute(sessionId, { pin: pinRef.current, offline, busy, blocked, onDelivered: sentPromptHistory.record, ...(pinRef.current ? {} : { projectKey }) });
   }, [blocked, busy, offline, pinKey, projectKey, sentPromptHistory, sessionId]);
 
-  useEffect(() => () => releaseCliInputBusy(sessionId), [sessionId]);
+  useEffect(() => () => detachCliInputBox(sessionId), [sessionId]);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -364,7 +372,6 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
     placeCaret(removed.text.length);
   }, [draft, placeCaret, sessionId]);
 
-  const readsFreePrompt = agentCliReadsFreePrompt(provider);
   const willQueue = offline || queue.length > 0;
   let placeholder = `Message ${providerLabel}…`;
   if (offline) placeholder = `${machineName ?? "This computer"} is offline. What you send goes out when it reconnects.`;
@@ -416,7 +423,7 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
                     onCancel={item.state === "sending" ? undefined : () => removeCliInput(sessionId, item.id)}
                     onEdit={item.state === "sending" ? undefined : () => editQueued(item)}
                     onRetry={item.state === "failed" || item.state === "unconfirmed" ? () => retryCliInput(sessionId, item.id) : undefined}
-                    onSendNow={canSteer && item.state === "queued" ? () => void steerCliInput(sessionId, item.id) : undefined}
+                    onSendNow={canSteer && item.state === "queued" ? () => steerCliInput(sessionId, item.id) : undefined}
                     attachmentTray={item.attachments?.length ? (
                       <ChatAttachmentTray
                         mode="standard"
@@ -465,19 +472,16 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
             <LaneBranchComposerChip laneId={laneId} />
             <div className="ml-auto flex shrink-0 items-center gap-2">
               {busy ? (
-                <>
-                  <ActiveTurnSendButton
-                    key={blocked ? "hidden" : "visible"}
-                    enabled={canSend}
-                    mode={effectiveMode}
-                    capability={capability}
-                    allowInline={canSteer}
-                    allowInterrupt={false}
-                    onModeChange={setSendMode}
-                    onSend={send}
-                  />
-                  <ActiveTurnStopButton onStop={() => void interrupt()} disabled={interrupting || offline} />
-                </>
+                <ActiveTurnSendButton
+                  key={blocked ? "hidden" : "visible"}
+                  enabled={canSend}
+                  mode={effectiveMode}
+                  capability={capability}
+                  allowInline={canSteer}
+                  allowInterrupt={false}
+                  onModeChange={setSendMode}
+                  onSend={send}
+                />
               ) : (
                 <button
                   type="button"
@@ -495,6 +499,7 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
                   <ArrowUp size={14} weight="bold" />
                 </button>
               )}
+              {turnActive ? <ActiveTurnStopButton onStop={() => void interrupt()} disabled={interrupting || offline} /> : null}
             </div>
           </div>
         )}

@@ -1,3 +1,4 @@
+import { reportCliPromptFailure } from "./cliPromptFailure";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { TreeStructure } from "@phosphor-icons/react";
 import type {
@@ -288,6 +289,7 @@ function CliActionsStateProvider({
       try {
         await window.ade.agentChat.updateSession({ sessionId, spawnKind: active ? "peer" : "subagent" }, requireChatPin(pinRef.current));
       } catch (error) {
+        reportCliPromptFailure("reporting", error);
         setProblem({ key: "action", title: "Couldn't change reporting.", message: plainErrorText(error, "Try again.") });
       } finally {
         reportingPending.current = false;
