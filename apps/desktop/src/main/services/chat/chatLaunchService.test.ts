@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../../../../ade-cli/src/test/brainIssueRecorder";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -235,6 +236,19 @@ afterEach(() => {
 });
 
 describe("chatLaunchService", () => {
+  it("reports a detached checkout defect while leaving ordinary repository refusals alone", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      for (const failure of [new Error("branch already exists"), new TypeError("private branch")]) {
+        const h = harness();
+        await h.service.start(chatArgs());
+        await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
+        h.laneCreate.reject(failure);
+        await h.waitFor((snapshot) => snapshot.phase === "failed");
+        expect(issues).toEqual(failure instanceof TypeError ? [["brain", "chat_launch", "chat_checkout_defect"]] : []);
+      }
+    });
+  });
+
   it("returns a running snapshot at once with only the stages true for this launch", async () => {
     const h = harness();
     const snapshot = await h.service.start(chatArgs());

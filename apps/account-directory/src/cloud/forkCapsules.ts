@@ -1,3 +1,4 @@
+import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import {
   CLOUD_CAPSULE_MAX_ACCOUNT_BYTES,
   CLOUD_CAPSULE_MAX_BYTES,
@@ -198,7 +199,10 @@ async function handlePutPart(request: Request, env: CloudEnv, bucket: R2Bucket, 
     logCloud("cloud.capsule_account_full", { userId, limitBytes: CLOUD_CAPSULE_MAX_ACCOUNT_BYTES });
     return accountFull();
   }
-  if (!keys) return unavailable();
+  if (!keys) {
+    storageAccessFailed("capsule", "unavailable");
+    return unavailable();
+  }
   const key = partKey(upload.prefix, part);
   await bucket.put(key, await sealBytes(keys.aes, partAad(userId, machineKey, chatId, part), plain));
   // Only this upload's count. It is not pending any more: a newer part 1 replaced it (this part belongs
@@ -313,11 +317,19 @@ async function handleReadPart(env: CloudEnv, bucket: R2Bucket, userId: string, m
     userKeys(env, userId, now),
   ]);
   if (!row || row.committed_at == null || part > row.parts) return notFound();
-  if (!keys) return unavailable();
+  if (!keys) {
+    storageAccessFailed("capsule", "unavailable");
+    return unavailable();
+  }
   const object = await bucket.get(partKey(row.r2_key, part));
   const opened = object ? await openBytes(keys.aes, partAad(userId, machineKey, chatId, part), new Uint8Array(await object.arrayBuffer())) : null;
   if (!opened) {
     logCloud("cloud.capsule_part_unreadable", { userId, machineKey, part });
+    if (object) storageAccessFailed("capsule", "unreadable");
+    else await checkMissingObject("capsule", async () => {
+      const live = await readRow(env, userId, machineKey, chatId);
+      return live?.committed_at != null && live.r2_key === row.r2_key && part <= live.parts;
+    });
     return fail("capsule_unreadable", "This saved session copy can't be read right now.", 503);
   }
   return new Response(opened as Uint8Array<ArrayBuffer>, { status: 200, headers: { "content-type": "application/octet-stream", "cache-control": "no-store" } });
@@ -390,6 +402,7 @@ export async function routeForkCapsules(request: Request, path: string, env: Clo
   const bucket = env.CLOUD_CHATS;
   if (!bucket) {
     logCloud("cloud.capsule_bucket_missing", { userId });
+    storageAccessFailed("capsule", "unavailable");
     return unavailable();
   }
   const segments = segmentsAfter(path, CLOUD_PATHS.capsules);

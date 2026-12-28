@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import { describe, expect, it, vi } from "vitest";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import fs from "node:fs";
@@ -236,6 +237,21 @@ describe("kept lane restore", () => {
     const record = await finished((await store.start(project, { laneId: LANE })).restoreId);
     expect([record.state, record.localLaneId, keptOnServer()]).toEqual(["failed", LANE, true]);
     expect(record.error).toMatch(/^One file that Git ignores didn't come back\. The lane stays on /);
+  });
+
+  it("reports a detached restore defect once and keeps the source, ignoring release refusals", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const refusal = setup({ asleep: { saved: true, refuse: "computer_awake" } });
+      const start = await refusal.store.start(refusal.project, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } });
+      expect((await refusal.finished(start.restoreId)).wakeInstead).toBe(true);
+      expect(issues).toHaveLength(0);
+      const { store, project, finished, keptOnServer } = setup();
+      project.restore = async () => { throw new TypeError("private chat title"); };
+      const result = await finished((await store.start(project, { laneId: LANE })).restoreId);
+      expect(result.state).toBe("failed");
+      expect(keptOnServer()).toBe(true);
+      expect(issues).toEqual([["brain", "cloud_restore", "kept_chat_defect"]]);
+    });
   });
 
   it("restores no chat and forgets nothing when the lane can't come in", async () => {

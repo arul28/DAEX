@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import * as sentry from "../../../shared/sentry/capture";
+import { CloudProviderError } from "./cloudProvider";
 import { createCloudLaneAccount } from "./cloudLaneAccount";
 import { CLOUD_MACHINE_KEY_METADATA } from "./cloudMachines";
 import type { CloudInstance, CloudProvider } from "./cloudProvider";
@@ -16,6 +18,35 @@ function makeInstance(overrides: Partial<CloudInstance> = {}): CloudInstance {
     ...overrides,
   } as CloudInstance;
 }
+
+it("reports a failed work check once while preserving missing and transient answers", async () => {
+  const active = vi.spyOn(sentry, "isSentryActive").mockReturnValue(true);
+  const capture = vi.spyOn(sentry, "captureProblem").mockImplementation(() => {});
+  const getInstance = vi.fn().mockRejectedValue(new CloudProviderError("private-message", "private-code", 500));
+  const account = createCloudLaneAccount({
+    machines: { run: vi.fn(), runPushWork: vi.fn() } as never,
+    client: async () => ({ getInstance } as unknown as CloudProvider),
+    forgetMachineConnections: vi.fn(), changed: vi.fn(), logger: {},
+  });
+  const check = () => account.workState({ instanceId: "private-instance" });
+  try {
+    for (const status of [0, 401, 404, 429, 503]) {
+      getInstance.mockRejectedValueOnce(new CloudProviderError("private-message", "private-code", status));
+      expect((await check()).unpushed).toBeNull();
+    }
+    expect(capture).not.toHaveBeenCalled();
+    expect((await check()).unpushed).toBeNull();
+    await check();
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture.mock.calls[0]?.[1]?.tags).toMatchObject({
+      stage: "cloud_lane", failure_kind: "read_instance", reason: "http_500", outcome: "unknown",
+    });
+    expect(JSON.stringify(capture.mock.calls)).not.toContain("private-");
+  } finally {
+    active.mockRestore();
+    capture.mockRestore();
+  }
+});
 
 describe("createCloudLaneAccount.agentWork", () => {
   it("prefers live paired readLiveAgentWork over provider exec and caches machineKey across polls", async () => {

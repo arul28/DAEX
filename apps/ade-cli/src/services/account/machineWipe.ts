@@ -1,3 +1,4 @@
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -670,6 +671,7 @@ export async function runMachineWipe(
   try {
     signature = deps.signReceipt(machineWipeReceiptMessage(wipe.machineKey, wipe.nonce));
   } catch (error) {
+    reportBrainServiceProblem("machine_wipe", "receipt_unsigned");
     deps.logger.warn("account.machine_wipe_receipt_unsigned", { error: error instanceof Error ? error.message : String(error) });
   }
   // What the wipe needs that lives in the home it deletes.
@@ -707,6 +709,7 @@ export async function runMachineWipe(
     desktopRequired: fs.existsSync(path.join(deps.adeHome, "runtime", DESKTOP_APP_RECORD_FILE)),
   };
   if (!writeMarker(deps.adeHome, marker, deps.logger)) {
+    reportBrainServiceProblem("machine_wipe", "marker_unwritable");
     deps.logger.warn("account.machine_wipe_aborted", { reason: "marker_unwritable" });
     return null;
   }
@@ -714,6 +717,7 @@ export async function runMachineWipe(
   try {
     deps.signOut();
   } catch (error) {
+    reportBrainServiceProblem("machine_wipe", "sign_out");
     deps.logger.warn("account.machine_wipe_sign_out_failed", { error: error instanceof Error ? error.message : String(error) });
   }
   // This pass's gaps are not kept: the next start's sweep finds again what is left.

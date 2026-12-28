@@ -264,7 +264,8 @@ import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../deskt
 import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../../desktop/src/main/services/adeCloud/cloudAccessMemory";
 import { chatStartedMarkerFile, onChatStarted, startChatStartedMarker } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
-import { captureError, captureProblem, flushSentry } from "../../desktop/src/shared/sentry/capture";
+import { reportBrainFailure, startBrainFailureReporting } from "./sentry/brainFailures";
+import { captureError, captureProblem, flushSentry, isSentryActive } from "../../desktop/src/shared/sentry/capture";
 import { canonicalGitOriginUrl } from "../../desktop/src/main/services/github/githubSshAlias";
 import { isMachineScopedAdeAction } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { parseGithubRemoteUrl } from "../../desktop/src/shared/githubRemote";
@@ -449,8 +450,9 @@ import { runCliTurnHook } from "./cliTurnHook";
 import { CLI_TURN_HOOK_COMMAND } from "../../desktop/src/main/services/pty/cliTurnSignals";
 import {
   describePendingInputForAgent,
+  effectivePendingInputDecision,
+  pendingInputItemId,
   resolvePendingInputResponse,
-  type PendingInputResponse,
 } from "../../desktop/src/shared/pendingInputCommand";
 import { adeActionAccess, isBackgroundAdeWrite } from "../../desktop/src/shared/adeActionAccess";
 import {
@@ -649,7 +651,7 @@ import { createGithubRepoLookup, type GithubApiRequest } from "./services/projec
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
 import { folderIsNotAnswering, readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
-import type { SyncProjectCatalogProvider } from "./services/sync/syncHostService";
+import type { SyncProjectCatalogListOptions, SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
 import {
   describeBrainRoleCeiling,
@@ -15265,7 +15267,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
   }
   // Pure: params and shapeResult both derive from the listed inputs, so the
   // printed result never depends on which of them ran first.
-  const resolve = (values: JsonObject): PendingInputResponse => {
+  const resolve = (values: JsonObject) => {
     const pendingValue = values.pending;
     const listed = !(isRecord(pendingValue) && pendingValue.ok === false);
     const requests = firstArray(unwrapActionEnvelope(pendingValue), ["requests"]) as unknown as PendingInputRequest[];
@@ -15276,7 +15278,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
       }
     }
     try {
-      return resolvePendingInputResponse(requests, listed, {
+      const response = resolvePendingInputResponse(requests, listed, {
         sessionId,
         itemId: requestedItemId,
         options: optionArgs,
@@ -15285,6 +15287,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
         text,
         decision: explicitDecision,
       });
+      return { response, requests };
     } catch (error) {
       throw new CliUsageError(error instanceof Error ? error.message : String(error));
     }
@@ -15293,7 +15296,10 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
     kind: "execute",
     label: "chat respond",
     shapeResult: (values) => {
-      const { itemId, decision, kind, title } = resolve(values);
+      const { response, requests } = resolve(values);
+      const { itemId, kind, title } = response;
+      const request = requests.find((entry) => pendingInputItemId(entry) === itemId);
+      const decision = effectivePendingInputDecision(request, response);
       // The step's value is the action envelope (`{ domain, action, result }`);
       // the handoff's id lives one level in, beside `ok`.
       const actionResult = unwrapActionEnvelope(values.result);
@@ -15311,7 +15317,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
         unwrapToolResult: true,
         calls: { name: "run_ade_action", domain: "chat", action: "respondToInput" },
         params: (values) => {
-          const { itemId, decision, answers, responseText } = resolve(values);
+          const { itemId, decision, answers, responseText } = resolve(values).response;
           return {
             name: "run_ade_action",
             arguments: {
@@ -36247,9 +36253,12 @@ function removeDeadDevAccountStores(root: string): void {
   }
 }
 
+type ServeStartupReport = { mode: "off" | "capture" | "flush"; recoveryCode?: AdeRecoveryErrorCode };
+
 async function runServe(
   rest: string[],
   options: GlobalOptions,
+  startupReport: ServeStartupReport,
 ): Promise<unknown | null> {
   const args = [...rest];
   if (readFlag(args, ["--install-service"])) {
@@ -36325,6 +36334,10 @@ async function runServe(
   // it the explicit profile from this runtime invocation so its default
   // account uses the same isolated home as the embedded chat service.
   process.env.ADE_RUNTIME_PROFILE = runtimeProfile ?? "full";
+  if (!embedded && isSentryActive()) {
+    startBrainFailureReporting();
+    startupReport.mode = "capture";
+  }
   // One decision, two surfaces: the sentence below and the `brain.jsonl`
   // warning after the socket is up. `describeBrainRoleCeiling` returns null
   // exactly when the ceiling is not worth naming, so the warning reads that
@@ -36957,11 +36970,13 @@ async function runServe(
     // The wipe swept but could not record it: DAEX must not run over a home
     // the next start would sweep again. A home it cannot write is unusable anyway.
     if (wipeResume === "unsaved") {
+      if (startupReport.mode === "capture") startupReport.mode = "flush";
       headlessProjectLogger.error("account.machine_wipe_resume_unsaved", {});
       throw new Error(`${BRAND.NAME} could not record that this computer's wipe finished, so it did not start. Check that ${layout.adeDir} can be written, then start ${BRAND.NAME} again.`);
     }
     // A full sweep is still owed: anything DAEX wrote now would be removed by it.
     if (wipeResume === "blocked") {
+      if (startupReport.mode === "capture") startupReport.mode = "flush";
       headlessProjectLogger.error("account.machine_wipe_resume_blocked", {});
       throw new Error(`${BRAND.NAME} is still wiping this computer and could not read part of ${layout.adeDir} (the folder itself, projects.json or provider-logins). Make it readable, or remove the file it cannot read, then start ${BRAND.NAME} again.`);
     }
@@ -37174,11 +37189,12 @@ async function runServe(
   const toMobileProjectSummary = (
     record: ProjectRecord,
     overrides: Partial<SyncMobileProjectSummary> = {},
+    options?: SyncProjectCatalogListOptions,
   ): SyncMobileProjectSummary => {
     const sharedName = projectRecords.name(record);
     return headlessMobileProjectSummary(
       sharedName ? { ...record, displayName: sharedName } : record,
-      mobileProjectIconDataUrl(record),
+      options?.includeIcons === false ? null : mobileProjectIconDataUrl(record),
       // The phone joins the card to its account project by this id first.
       {
         ...publicAccountProjectFields(record, brainAccountUserId),
@@ -37362,11 +37378,11 @@ async function runServe(
   const cloudMemoryGuardModule = isAdeCloudComputer() ? await import("./services/power/cloudMemoryGuard") : null;
   const cloudMemoryGuard = cloudMemoryGuardModule?.startCloudMemoryGuard({
     logger: headlessProjectLogger,
-    onKill: (kill) => {
+    onKill: (kill, confirmOwner) => {
       void (async () => {
-        cloudMemoryGuardModule.tellChatsOfCloudMemoryKill(await bootedRuntimes(), kill, headlessProjectLogger);
-      })().catch((error: unknown) => {
-        headlessProjectLogger.warn("cloud.memory_guard_tell_failed", { error: error instanceof Error ? error.message : String(error) });
+        cloudMemoryGuardModule.tellChatsOfCloudMemoryKill(await bootedRuntimes(), kill, headlessProjectLogger, confirmOwner);
+      })().catch(() => {
+        headlessProjectLogger.warn("cloud.memory_guard_tell_failed", { phase: "notify_runtimes", outcome: "failed" });
       });
     },
   }) ?? null;
@@ -37999,9 +38015,10 @@ async function runServe(
         adeHome: layout.adeDir,
         readBusy: readCloudBusy,
         requestIdleSleep: async (instanceId, extras) => {
-          const client = await (await getCloudBrainAccess()).client();
-          if (!client) throw new Error(`no ${BRAND.CLOUD_NAME} access`);
-          await client.requestIdleSleep(instanceId, { backupReportId: extras?.backupReportId ?? null, signal: extras?.signal });
+          // Same single access check as client(), retaining its bounded reason.
+          const access = await (await getCloudBrainAccess()).readAccess();
+          if (access.state !== "ready") throw Object.assign(new Error(`no ${BRAND.CLOUD_NAME} access`), { code: access.state });
+          await access.provider.requestIdleSleep(instanceId, { backupReportId: extras?.backupReportId ?? null, signal: extras?.signal });
         },
         // Past the freeze's limit after the server's yes: the sleep failed only when the
         // server reads this computer running again. A Mac reads "stopped" from the 200 on,
@@ -38428,7 +38445,7 @@ async function runServe(
   };
   const machineProjectCatalogProvider: SyncProjectCatalogProvider & { copyCommand: typeof copies.command } = {
     copyCommand: copies.command,
-    listProjects: async () => {
+    listProjects: async (options) => {
       const catalogHostProjectId = scopeRegistry.getActiveSyncHostProjectId() ?? preferredSyncProjectId;
       // Asks each folder whether it is there before it reads one.
       const listed = await projectRegistry.listForRpc();
@@ -38465,7 +38482,7 @@ async function runServe(
           ...(state === "present"
             ? { laneCount: await headlessProjectLaneCount(record.rootPath) }
             : {}),
-        }));
+        }, options));
       };
       for (const [index, record] of records.entries()) {
         await appendProject(record, states[index]);
@@ -42011,7 +42028,7 @@ async function runServe(
           await startSyncHost(true);
         },
         prove: async () => {
-          await machineProjectCatalogProvider.listProjects();
+          await machineProjectCatalogProvider.listProjects({ includeIcons: false });
           return true;
         },
       });
@@ -42153,6 +42170,7 @@ async function runServe(
         process.stderr.write(`${BRAND.NAME} brain sync host startup loop failed: ${message}\n`);
         // The Error itself keeps its stack in the log file; `errorText` keeps the
         // sentence for the stderr mirror, which writes an Error as `{}`.
+        if (!embedded && isSentryActive()) startupReport.mode = "flush";
         headlessProjectLogger.error("sync.host_startup_loop_failed", {
           error: error instanceof Error ? error : new Error(message),
           errorText: message,
@@ -42882,6 +42900,7 @@ async function runServe(
     // Diagnostics must never stop a brain from serving.
   }
   serveStarted = true;
+  startupReport.mode = "off";
   // The RPC socket is up: any recorded startup failure that was NOT about the
   // sync host is over. Sync-host failures stay recorded until the sync host
   // actually comes up (below), so a brain that binds and then dies on a
@@ -43390,6 +43409,8 @@ async function runServe(
         socketPath: serveSocketPath,
         component: /sync host|mobile sync/i.test(details) ? "sync_host" : "brain_startup",
       });
+      startupReport.recoveryCode = code;
+      if (code === "socket_owned_by_other" && startupReport.mode === "capture") startupReport.mode = "off";
     }
     throw error;
   } finally {
@@ -53855,8 +53876,9 @@ async function runParsedCli(
         }
       }
       let result: Awaited<ReturnType<typeof runServe>>;
+      const startupReport: ServeStartupReport = { mode: "off" };
       try {
-        result = await runServe(plan.rest, parsed.options);
+        result = await runServe(plan.rest, parsed.options, startupReport);
       } catch (error) {
         const errorCode = (error as { code?: unknown } | null)?.code;
         const isExpectedRefusal =
@@ -53870,6 +53892,12 @@ async function runParsedCli(
           } catch {
             // Preserve original serve startup error.
           }
+        }
+        // The wipe and sync-loop error logs already create issues. Other
+        // startup failures reach main as handled errors before forced exit.
+        if (startupReport.mode === "flush" || (startupReport.mode === "capture" && !isExpectedRefusal && !(error instanceof CliToolError))) {
+          if (startupReport.mode === "capture") reportBrainFailure("serve", error, startupReport.recoveryCode);
+          await withTimeout(flushSentry(2_000), 2_000, "Brain startup report timed out").catch(() => {});
         }
         throw error;
       }

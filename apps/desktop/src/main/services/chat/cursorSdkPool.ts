@@ -1,4 +1,4 @@
-import { captureWorkerFailure } from "../../sentry/workerFailures";
+import { trackWorkerExits } from "../../sentry/workerFailures";
 import { adeEnvNameFor } from "../../../shared/envAliases";
 import type { ChildProcess } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
@@ -717,6 +717,8 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
     }),
   });
   const pending = new Map<string, PendingRpc>();
+  const exits = trackWorkerExits("cursor");
+  let disposing = false;
   /** MCP link requests the worker asked about and has not seen answered or abandoned. */
   const openMcpElicitations = new Set<string>();
   /** As `openMcpElicitations`, for Cursor's own tool approvals. */
@@ -849,6 +851,7 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
       cloudRunId ? { text, cloudRunId } : { text },
     ),
     dispose: () => {
+      disposing = true;
       for (const [, waiter] of pending) waiter.reject(new Error("Cursor SDK worker disposed."));
       pending.clear();
       // Windows has no graceful SIGTERM: `child.kill()` is TerminateProcess, so
@@ -1081,7 +1084,7 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
         message: message.message,
         detail: message.detail,
       });
-      captureWorkerFailure("cursor", message);
+      exits.log(message);
     }
   });
 
@@ -1103,6 +1106,7 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
   });
 
   child.on("exit", (code, signal) => {
+    if (!disposing && !child.killed) exits.exit(code, signal, pending.size);
     // Never let an escalation fire after the worker is gone: on Windows that
     // would run `taskkill /T /F` against a recycled pid.
     if (disposeTimer) clearTimeout(disposeTimer);
@@ -1166,6 +1170,7 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
     throw error;
   }
   pooled.agentId = result.agentId;
+  exits.ready = true;
   const generation = ++cursorSdkGenCounter;
   pools.set(args.poolKey, {
     ref: 1,

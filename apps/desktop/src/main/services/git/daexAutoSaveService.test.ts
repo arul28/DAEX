@@ -3,7 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createDaexAutoSaveService } from "./daexAutoSaveService";
+import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
+import { connectSentry, type SentryApi } from "../../../shared/sentry/capture";
+import { createSentryEventHooks } from "../../../shared/sentry/eventFilter";
+import { createDaexAutoSaveService, reportTerminalAutoSave } from "./daexAutoSaveService";
 import * as transport from "./gitTransportAuth";
 import { runGit } from "./git";
 
@@ -33,6 +36,57 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+it("isolates terminal private save failures after retries and distinguishes an intact local copy", async () => {
+  const envelopes: string[] = [];
+  const client = new BrowserClient({
+    dsn: "https://public@example.invalid/1", integrations: [], stackParser: defaultStackParser,
+    beforeSend: createSentryEventHooks().beforeSend,
+    transport: () => ({
+      send: async (envelope) => { envelopes.push(JSON.stringify(envelope)); return { statusCode: 200 }; },
+      flush: async () => true,
+    }),
+  });
+  let scope = new Scope();
+  connectSentry({
+    withScope: (fn) => {
+      scope = new Scope();
+      scope.setClient(client);
+      scope.addBreadcrumb({ message: "private-crumb" });
+      scope.addAttachment({ filename: "private.txt", data: "private-content" });
+      fn(scope);
+    },
+    captureException: (error, hint) => scope.captureException(error, hint),
+    addBreadcrumb: () => {}, logger: { warn: () => {}, error: () => {} },
+  });
+  try {
+    git("remote", "add", "origin", hosted);
+    const remote = vi.spyOn(transport, "runGitWithGithubAuthFallback").mockResolvedValue(offline);
+    const service = createDaexAutoSaveService();
+    const save = () => service.saveLaneSnapshot(saveArgs());
+    reportTerminalAutoSave("turn_end", await save());
+    remote.mockResolvedValue({ exitCode: 0, stdout: "private-malformed-ref", stderr: "" });
+    const local = await save();
+    expect(local).toMatchObject({ status: "saved_local", reason: "sync_failed" });
+    reportTerminalAutoSave("periodic_10m", local);
+    reportTerminalAutoSave("periodic_10m", local);
+    git("update-ref", "-d", "refs/daex/local-save/lane");
+    git("update-ref", "refs/daex/local-save", "HEAD");
+    const failed = await save();
+    expect(failed.status).toBe("failed");
+    reportTerminalAutoSave("turn_error_after_wait", failed);
+    await client.flush();
+    expect(envelopes).toHaveLength(2);
+    expect(envelopes.join("")).not.toMatch(/private-|attachment|breadcrumbs|stacktrace|git\.ade-app|computer|host-safety-/);
+    expect(envelopes.map((raw) => JSON.parse(raw)[1][0][1].tags)).toEqual([
+      expect.objectContaining({ stage: "auto_save_sync", failure_kind: "invalid_ref", outcome: "saved_local", trigger: "periodic_10m" }),
+      expect.objectContaining({ stage: "auto_save", failure_kind: "local_ref", outcome: "failed", trigger: "turn_error", retry: "after_wait" }),
+    ]);
+  } finally {
+    connectSentry(null as unknown as SentryApi);
+    await client.close();
+  }
 });
 
 it("keeps both refs off the remote when only an unsent ancestor contains a secret", async () => {

@@ -1426,7 +1426,9 @@ struct WorkChatSessionView: View, Equatable {
   let artifactRefreshError: String?
   @Binding var sending: Bool
   @Binding var errorMessage: String?
-  @State var actionInFlight = false
+  @State var sessionActionCount = 0
+  @State var bulkAccept = WorkBulkAccept()
+  var actionInFlight: Bool { sessionActionCount > 0 || bulkAccept.running }
   @State var isNearBottom = true
   @State var unreadBelowCount = 0
   @State var lastTimelineTailId: String?
@@ -1437,6 +1439,10 @@ struct WorkChatSessionView: View, Equatable {
   /// The digest line's height, grown with Dynamic Type like its caption.
   @ScaledMetric(relativeTo: .caption) var ctoDigestHeight: CGFloat = ctoDigestLineHeight
   @State var scrollViewportHeight: CGFloat = ChatThreadModel.lastViewportHeight
+  @State private var chatContainerHeight: CGFloat = 0
+  @State private var composerBaseHeight: CGFloat = 48
+  @State private var blockedNoticeHeight: CGFloat = 0
+  @State private var badgeRowHasContent = false
   /// The transcript's frame in the chat column's space. It extends under the
   /// header and the composer; the insets are derived from how far.
   @State var transcriptFrameInColumn: CGRect = .zero
@@ -1768,14 +1774,8 @@ struct WorkChatSessionView: View, Equatable {
   /// Light haptic when a Claude session-quota card first appears.
   @State var quotaCardHapticToken = 0
   @State var lastLiveQuotaCardId: String?
-  /// Id of the pending input the user minimized, if any.
-  ///
-  /// Derived, not synchronized: a minimize applies to the gate the user chose to
-  /// defer, so it has to expire on its own the moment a different gate becomes
-  /// primary. Storing the id and computing the Bool from it makes that
-  /// impossible to get wrong; a Bool reset from an observer would be one more
-  /// thing that can fall out of step and leave a fresh question hidden.
-  @State var collapsedPendingInputId: String?
+  @State var pendingStrip = WorkPendingStripState()
+  @State var pendingDrafts = WorkPendingDrafts()
   /// The sync facts the prompt box draws.
   var composerSync = WorkComposerSyncInputs()
   /// Non-observed fallback pill store used only when a caller doesn't pass one
@@ -2527,24 +2527,20 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   /// Canonical open pending inputs minus the ones the user just answered
-  /// (`ChatThreadOverlays.optimisticallyAnsweredInputIds`), so the strip
+  /// (`ChatThreadOverlays.answeredOccurrenceByItemId`), so the strip
   /// advances to the next request without waiting for the host round-trip.
   var pendingInputs: [WorkPendingInputItem] {
     frame?.pendingInputs ?? []
   }
 
-  /// Number of still-open requests in the consolidated strip; drives the
-  /// "Request 1 of N" header and whether "Accept all" is offered.
-  var pendingInputCount: Int {
-    pendingInputs.count
+  /// A receipt or sweep and a new request with the same ID can arrive in one frame.
+  var canonicalPendingInputSignature: [String] {
+    canonicalPendingInputs.compactMap { timelineSnapshot.pendingInputQueue.occurrenceByItemId[$0.itemId] }
   }
 
-  /// Order-sensitive fingerprint of the CANONICAL (host-derived) pending queue,
-  /// ignoring optimistic hides. Changes only when the host adds/removes/reorders
-  /// a request, which is exactly when `reconcileOptimisticallyAnsweredInputs`
-  /// should prune resolved optimistic entries.
-  var canonicalPendingInputSignature: String {
-    canonicalPendingInputs.map(\.itemId).joined(separator: "\u{1F}")
+  func pendingInputIdentity(_ item: WorkPendingInputItem) -> String {
+    let occurrence = timelineSnapshot.pendingInputQueue.occurrenceByItemId[item.itemId] ?? item.itemId
+    return "\(item.id)#\(occurrence)"
   }
 
   var pendingSteers: [WorkPendingSteerModel] {
@@ -2568,67 +2564,61 @@ struct WorkChatSessionView: View, Equatable {
     )
   }
 
-  var primaryPendingInput: WorkPendingInputItem? {
-    pendingInputs.first
+  var pendingSections: WorkPendingSections {
+    WorkPendingSections(pendingInputs, identity: pendingInputIdentity)
   }
 
-  /// The strip is minimized only while the deferred gate is still the primary
-  /// one. Blocking gates keep the composer locked either way; Codex steering
-  /// does not. Only the card is swapped for a one-line pill.
-  var pendingInputCollapsed: Bool {
-    get {
-      guard let collapsedPendingInputId, let primaryPendingInput else { return false }
-      return collapsedPendingInputId == primaryPendingInput.id
-    }
-    nonmutating set {
-      collapsedPendingInputId = newValue ? primaryPendingInput?.id : nil
-    }
-  }
-
-  /// Total height available to the chat surface, keyboard already subtracted.
-  ///
-  /// The transcript and the composer inset split the surface between them, so
-  /// their measured heights always sum back to it — and unlike either half on
-  /// its own, the sum does NOT move when the pending-input card grows. That
-  /// matters: sizing the card off `scrollViewportHeight` alone (what this used
-  /// to do) was self-referential, because a taller card shrank the transcript,
-  /// which shrank the budget, which... The floor is the 240 the transcript
-  /// reports before its first real measurement.
   var chatSurfaceHeight: CGFloat {
-    max(240, scrollViewportHeight - transcriptTopInset)
+    workChatUsableHeight(
+      containerHeight: chatContainerHeight, viewportHeight: scrollViewportHeight,
+      topInset: transcriptTopInset, safeInsets: transcriptSafeInsets
+    )
   }
 
-  var pendingInputMaxHeight: CGFloat {
-    workPendingInputMaxHeight(chatSurfaceHeight: chatSurfaceHeight)
-  }
-
-  var applePlanMaxHeight: CGFloat {
-    workApplePlanMaxHeight(chatSurfaceHeight: chatSurfaceHeight)
-  }
-
-  /// Open approval / permission gates that "Accept all" can sweep. Question,
-  /// plan-approval, and model-selection kinds are never auto-answered.
-  var acceptAllSweepableInputs: [WorkPendingInputItem] {
-    pendingInputs.filter { item in
-      switch item {
-      case .approval, .permission: return true
-      case .question, .planApproval, .modelSelection: return false
-      }
+  private var pendingCardBudget: WorkPendingCardBudget {
+    let sections = pendingSections
+    let state = pendingStrip.resolved(for: sections)
+    let selected = state.expanded.flatMap { state.selected[$0] }
+    let secondary: CGFloat = sections.bothCoexist ? 44 : 0
+    let height = chatSurfaceHeight
+    let preferred: CGFloat
+    if let selected,
+       case .question(let model)? = pendingInputs.first(where: { pendingInputIdentity($0) == selected }),
+       model.applePlanCard != nil {
+      preferred = workApplePlanMaxHeight(chatSurfaceHeight: height, secondaryHeaderReserve: secondary)
+    } else {
+      preferred = workPendingInputMaxHeight(chatSurfaceHeight: height, secondaryHeaderReserve: secondary)
     }
+
+    guard selected != nil else { return WorkPendingCardBudget(cardMaxHeight: preferred) }
+    let blocked = composerBlockedNotice != nil
+    let empty = blocked && !isChatReconnectingOrOffline && !jumpToLatestVisible
+      && !showsComposerBadgeChips && !badgeRowHasContent
+    return workPendingCardBudget(
+      usableHeight: height, preferred: preferred, composerHeight: composerBaseHeight,
+      bottomGap: compactRailAligned ? DuoEdgeBar.bottomInset : workChatComposerBottomGap,
+      secondaryHeaderReserve: secondary, noticeHeight: blocked ? blockedNoticeHeight : nil,
+      emptyPillRow: empty
+    )
   }
 
-  /// "Accept all" is only offered when more than one request is queued and the
-  /// current (primary) request is itself an approval/permission gate — matching
-  /// desktop, where accepting-all flips session auto-approve for the current
-  /// item then accepts the remaining approval/permission requests.
-  var canAcceptAllPendingInputs: Bool {
-    guard pendingInputCount > 1, let primary = primaryPendingInput else { return false }
-    switch primary {
-    case .approval, .permission:
-      return acceptAllSweepableInputs.count > 1
-    case .question, .planApproval, .modelSelection:
-      return false
-    }
+  // The notice and the expanded card must use the same preferred size,
+  // including when an Apple plan takes the place of a standard question.
+  var pendingInputMaxHeight: CGFloat { pendingCardBudget.cardMaxHeight }
+  var applePlanMaxHeight: CGFloat { pendingCardBudget.cardMaxHeight }
+
+  var bulkAcceptScope: WorkBulkAccept.Scope? {
+    guard pendingInputAnswerable, thread.key.sessionId == session.id else { return nil }
+    return .init(sessionId: session.id, thread: ObjectIdentifier(thread))
+  }
+
+  var bulkAcceptPlan: WorkBulkAcceptPlan? {
+    guard let frame = thread.frame, !frame.sessionDeleted else { return nil }
+    return WorkBulkAcceptPlan(
+      sessionId: thread.key.sessionId, canonicalHead: frame.canonicalPendingInputs.first,
+      visible: frame.pendingInputs, occurrences: frame.snapshot.pendingInputQueue.occurrenceByItemId,
+      answered: thread.overlays.answeredOccurrenceByItemId
+    )
   }
 
   var hasPendingInputGate: Bool {
@@ -2657,7 +2647,7 @@ struct WorkChatSessionView: View, Equatable {
   /// question/plan gate can't be silently missed. A lost link does not clear it:
   /// the same question after a reconnect is not a new one.
   var blockingPendingInputId: String? {
-    pendingInputs.first(where: { $0.blocksComposer })?.id
+    pendingInputs.first(where: { $0.blocksComposer }).map(pendingInputIdentity)
   }
 
   var liveClaudeQuotaCardId: String? {
@@ -2947,8 +2937,7 @@ struct WorkChatSessionView: View, Equatable {
     showsComposerThreadCommentsChip && !workSendableThreadComments(threadComments, states: threadCommentSaveStates).isEmpty
   }
 
-  /// Whether the pill row holds a pill. The row itself is always there, at the
-  /// same height (`composerPillRow`).
+  /// The regular badges. Now Live can also appear independently in the row.
   var showsComposerBadgeChips: Bool {
     showsComposerChatInfoBadge || showsComposerPrBadge || showsComposerLaneToolChips
       || showsComposerThreadCommentsChip || showsComposerCompactFirstPill || showsComposerSideChatChip
@@ -3039,6 +3028,11 @@ struct WorkChatSessionView: View, Equatable {
             onDismiss: dismissModelUpgradeOffer
           )
         }
+      }
+      // Now Live observes its own store. Read only whether the mounted chips
+      // occupy space, so a new stream can restore even a collapsed empty row.
+      .onGeometryChange(for: Bool.self) { $0.size.width > 0 } action: { occupied in
+        badgeRowHasContent = occupied
       }
       // The common case fits, and a plain HStack leaves the rest of the
       // row non-interactive — important now that the row floats over the
@@ -4164,11 +4158,10 @@ struct WorkChatSessionView: View, Equatable {
     actions.sendGate = crossMachineSendGate
   }
 
-  /// Single desktop-shaped composer card: text field on top, chip strip and
-  /// send button on the bottom, everything wrapped in one rounded container
-  /// with clear contrast against the chat background.
-  var composerInset: some View {
+  /// Notices, pending input, and the composer share the same bottom stack.
+  private var composerStack: some View {
     let queueRecovery = workAvailableQueueRecovery(from: transcript)
+    let budget = pendingCardBudget
     refreshComposerActions()
     return VStack(spacing: 10) {
       // The redundant ENDED/RUNNING status pill row has been retired. Chat
@@ -4236,7 +4229,7 @@ struct WorkChatSessionView: View, Equatable {
       }
 
       if let composerBlockedNotice {
-        composerFeedbackNotice(composerBlockedNotice)
+        blockedNotice(composerBlockedNotice, maxHeight: budget.noticeMaxHeight)
       }
 
       consolidatedPendingStripSection
@@ -4339,7 +4332,14 @@ struct WorkChatSessionView: View, Equatable {
 
       leadWorkingFooter
 
+      composerControls(collapseEmptyRow: budget.collapseEmptyRow)
+    }
+  }
+
+  private func composerControls(collapseEmptyRow: Bool) -> some View {
+    VStack(spacing: collapseEmptyRow ? 0 : 10) {
       composerPillRow
+        .frame(height: collapseEmptyRow ? 0 : workChatComposerChipRowHeight)
 
       if let signIn = shownProviderSignIn, usesAdeCloudPassCard {
         // Claude on an ADE Cloud computer: what fixes it is the account's
@@ -4458,8 +4458,16 @@ struct WorkChatSessionView: View, Equatable {
           )
           .equatable()
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+          guard height > 0, abs(composerBaseHeight - height) > 0.5 else { return }
+          adeWithoutAnimation { composerBaseHeight = height }
+        }
       }
     }
+  }
+
+  var composerInset: some View {
+    composerStack
     .padding(.horizontal, compactComposer ? 12 : 16)
     // CTO thread only (no-op elsewhere): keeps "Waiting on you" fresh.
     .ctoNeedsFeed(
@@ -4508,6 +4516,9 @@ struct WorkChatSessionView: View, Equatable {
     // A prompt left open when the chat goes away would strand its send
     // forever; answer it for the person.
     .onDisappear { handoffSendGate.answer(.cancel) }
+    .onChange(of: composerBlockedNotice) { _, notice in
+      if notice == nil { blockedNoticeHeight = 0 }
+    }
     .onChange(of: session.id) { _, _ in handleSessionIdChange() }
     .workHandoffSendAlert(handoffSendGate)
   }
@@ -4702,7 +4713,14 @@ struct WorkChatSessionView: View, Equatable {
   /// the first and last messages can still scroll fully clear.
   @ViewBuilder
   fileprivate var chatColumn: some View {
-    ZStack(alignment: .bottom) {
+    // Only the safe-area-respecting base sets the column size. Neither a tall
+    // prompt nor the edge-to-edge transcript can enlarge its own budget.
+    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+      guard abs(chatContainerHeight - height) > 0.5 else { return }
+      adeWithoutAnimation { chatContainerHeight = height }
+    }
+    .overlay {
       transcriptView
         // Keyboard included: the transcript always spans the screen, and the
         // keyboard (like the composer) is just more bottom inset. A keyboard
@@ -4732,7 +4750,8 @@ struct WorkChatSessionView: View, Equatable {
             transcriptSafeInsets = insets
           }
         }
-
+    }
+    .overlay(alignment: .bottom) {
       bottomChrome
         .frame(maxWidth: chatColumnMaxWidth)
         .onGeometryChange(for: CGFloat.self) { proxy in
@@ -4743,7 +4762,6 @@ struct WorkChatSessionView: View, Equatable {
           }
         }
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
     .overlay(alignment: .top) {
       if let ctoLive {
         // The CTO thread's digest ("1 needs you · 2 working"), right under the
@@ -4841,9 +4859,7 @@ struct WorkChatSessionView: View, Equatable {
     .transition(reduceMotion ? .identity : .scale(scale: 0.6).combined(with: .opacity))
   }
 
-  /// The row directly above the prompt box: a short notice, the pills, then the
-  /// jump-to-latest button. It keeps its full height with nothing in it, so a
-  /// pill that loads late, a notice or the button never moves the thread.
+  /// Keep the pill row mounted even when a tight blocked chat reclaims the gap.
   var composerPillRow: some View {
     HStack(alignment: .center, spacing: 8) {
       if let composerFeedback {
@@ -4856,7 +4872,6 @@ struct WorkChatSessionView: View, Equatable {
         jumpToLatestButton
       }
     }
-    .frame(height: workChatComposerChipRowHeight)
     // Only what comes and goes inside the row is animated, never the chrome.
     .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: composerPillRowKey)
   }
@@ -4873,6 +4888,23 @@ struct WorkChatSessionView: View, Equatable {
       shownModelUpgradeOffer != nil,
       jumpToLatestVisible,
     ]
+  }
+
+  @ViewBuilder
+  private func blockedNotice(_ text: String, maxHeight: CGFloat?) -> some View {
+    let notice = composerFeedbackNotice(text)
+      .fixedSize(horizontal: false, vertical: true)
+      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+        guard abs(blockedNoticeHeight - height) > 0.5 else { return }
+        adeWithoutAnimation { blockedNoticeHeight = height }
+      }
+    if let maxHeight {
+      ScrollView { notice }
+        .frame(height: maxHeight)
+        .scrollBounceBehavior(.basedOnSize)
+    } else {
+      notice
+    }
   }
 
   /// Send notices (asleep computer, awaiting-input gate, etc.): a small glass
@@ -5105,12 +5137,18 @@ struct WorkChatSessionView: View, Equatable {
   fileprivate var workChatLifecycleHandlers: some View {
     WorkChatSessionScrollHandlersPart(view: { self })
         .onAppear {
+          bulkAccept.bind(bulkAcceptScope)
           prepareScrollStateForCurrentSessionIfNeeded(reason: "appear")
           // Seed the blocking-input tracker so an already-open gate on first
           // render doesn't re-fire the haptic, but a gate that arrives later does.
           lastBlockingPendingInputId = blockingPendingInputId
         }
+        .onChange(of: bulkAcceptScope) { _, scope in bulkAccept.bind(scope) }
         .onDisappear {
+          bulkAccept.bind(nil)
+          pendingDrafts.retain([])
+          pendingDrafts = WorkPendingDrafts()
+          pendingStrip = WorkPendingStripState()
           olderHistoryLoadTask?.cancel()
           olderHistoryLoadTask = nil
           olderHistoryLoadInFlight = false
@@ -5136,11 +5174,22 @@ struct WorkChatSessionView: View, Equatable {
           blockingPendingHapticToken = 0
           lastLiveQuotaCardId = nil
           quotaCardHapticToken = 0
-          collapsedPendingInputId = nil
+          pendingStrip = WorkPendingStripState()
+          pendingDrafts.retain([])
+          pendingDrafts = WorkPendingDrafts()
           composerSettingMutationInFlight = false
           composerSettingMutationGeneration &+= 1
           resetScrollStateForCurrentSession(reason: "session-change")
           toolActivitySheet = nil
+        }
+        // Keep observing when the final card leaves the strip, including
+        // during an optimistic hide while its canonical record is still live.
+        .onChange(of: pendingSections, initial: true) { _, queue in
+          pendingStrip = pendingStrip.resolved(for: queue)
+        }
+        .onChange(of: canonicalPendingInputSignature) { _, canonical in
+          pendingDrafts.retain(canonical)
+          reconcileOptimisticallyAnsweredInputs()
         }
         .onChange(of: CardArrival(id: blockingPendingInputId, answerable: isLive)) { _, card in
           handleBlockingPendingInputChange(card)
@@ -5652,37 +5701,59 @@ func workLaneListRenderSignature(_ lanes: [LaneSummary]) -> Int {
   return hasher.finalize()
 }
 
-/// Hard ceiling for a pending-input card, given the height available to the
-/// whole chat surface. Always leaves room for the composer plus a slice of
-/// transcript — a gate that covers the entire screen reads as a modal takeover
-/// and hides the Send button. Long content scrolls inside the card instead of
-/// growing it.
-///
-/// If a card's irreducible chrome still exceeds this on a small phone with the
-/// keyboard up, the overflow is absorbed by the transcript, not the composer:
-/// the composer inset is `fixedSize(vertical:)` and the transcript scroll view
-/// is the flexible sibling, so Send/Decline stay on screen either way. That
-/// ordering is the actual guarantee — this number just keeps the common case
-/// from getting there.
-///
-/// A free function rather than a view property so previews exercise the same
-/// arithmetic the app uses; the numbers had drifted into three hand-copied
-/// literals otherwise.
-func workPendingInputMaxHeight(chatSurfaceHeight: CGFloat) -> CGFloat {
-  // Roughly the composer card's own height in its resting single-line state.
-  // Measuring it for real is not an option: the measured composer band includes the
-  // strip we are sizing, so reading it here would be circular.
-  let composerReserve: CGFloat = 110
-  let available = max(0, chatSurfaceHeight - composerReserve)
-  return max(160, min(available * 0.82, chatSurfaceHeight * 0.62))
+/// The container already ends above the keyboard and starts below the safe
+/// top. Only the edge-to-edge transcript fallback needs both insets removed.
+func workChatUsableHeight(
+  containerHeight: CGFloat, viewportHeight: CGFloat, topInset: CGFloat, safeInsets: EdgeInsets
+) -> CGFloat {
+  guard containerHeight > 0 else { return max(240, viewportHeight - topInset - safeInsets.bottom) }
+  return max(0, containerHeight - max(0, topInset - safeInsets.top))
 }
 
-/// Budget for the Apple plan card in the strip: about three quarters of the
-/// screen, so a ship card's first build choice shows without scrolling. The
-/// composer keeps its reserve below it.
-func workApplePlanMaxHeight(chatSurfaceHeight: CGFloat) -> CGFloat {
-  let available = max(0, chatSurfaceHeight - 110)
-  return max(160, min(available - 8, chatSurfaceHeight * 0.85))
+struct WorkPendingCardBudget {
+  let cardMaxHeight: CGFloat
+  var noticeMaxHeight: CGFloat?
+  var collapseEmptyRow = false
+}
+
+/// Start with the pill row present on every pass. Neither the visible height
+/// of the capped notice nor the resulting card height feeds back into layout.
+func workPendingCardBudget(
+  usableHeight: CGFloat, preferred: CGFloat, composerHeight: CGFloat,
+  bottomGap: CGFloat, secondaryHeaderReserve: CGFloat, noticeHeight: CGFloat?, emptyPillRow: Bool
+) -> WorkPendingCardBudget {
+  let gap: CGFloat = 10
+  let header: CGFloat = 36 + 4
+  let pill = workChatComposerChipRowHeight + gap
+  let fixed = header + secondaryHeaderReserve + composerHeight + bottomGap + gap
+  let room = usableHeight - fixed - pill
+  guard let noticeHeight else { return WorkPendingCardBudget(cardMaxHeight: min(preferred, max(1, room))) }
+  let collapse = emptyPillRow && noticeHeight + gap + preferred > room
+  let available = room + (collapse ? pill : 0) - gap
+  // Aim for two 48 pt rows, then scroll the notice. If visible pills leave
+  // less than 80 pt, keep a header-sized scroll target for the question.
+  let targetCardHeight: CGFloat = 2 * 48 + gap
+  let cap = min(max(44, available - targetCardHeight), max(1, available - 36))
+  let notice = min(noticeHeight, cap)
+  return WorkPendingCardBudget(
+    cardMaxHeight: min(preferred, max(1, available - notice)),
+    noticeMaxHeight: noticeHeight > cap ? cap : nil,
+    collapseEmptyRow: collapse
+  )
+}
+
+/// Preferred sizes for the strip and previews. The actual controls above
+/// and below the strip set a separate hard limit.
+func workPendingInputMaxHeight(chatSurfaceHeight: CGFloat, secondaryHeaderReserve: CGFloat = 0) -> CGFloat {
+  let available = max(0, chatSurfaceHeight - 110 - secondaryHeaderReserve)
+  let floor: CGFloat = secondaryHeaderReserve > 0 ? 140 : 160
+  return max(floor, min(available * 0.82, chatSurfaceHeight * 0.62 - secondaryHeaderReserve))
+}
+
+func workApplePlanMaxHeight(chatSurfaceHeight: CGFloat, secondaryHeaderReserve: CGFloat = 0) -> CGFloat {
+  let available = max(0, chatSurfaceHeight - 110 - secondaryHeaderReserve)
+  let floor: CGFloat = secondaryHeaderReserve > 0 ? 140 : 160
+  return max(floor, min(available - 8, chatSurfaceHeight * 0.85 - secondaryHeaderReserve))
 }
 
 /// Budget for the inline-in-transcript question card, which is bounded by the

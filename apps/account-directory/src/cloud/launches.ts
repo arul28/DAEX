@@ -1,5 +1,6 @@
 import { GIT_ORIGIN } from "../artifacts/contract";
 import { mintDeviceApprovalLink } from "../deviceAppApproval";
+import { reportOperationalFailure } from "../operationalFailures";
 import { expectCloudComputerSignIn } from "../newDeviceEmail";
 import { unsettledPhoneMilli } from "./credits";
 import { cachedHmacSha256Key } from "./seal";
@@ -3552,6 +3553,8 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
     logCloud("cloud.launch_join_mint_failed", { launchId, error: link.error, rejoin });
     await env.DB.prepare(`update ${table} set join_used_at = ?, join_user_code = ?, join_rejoins = join_rejoins - ? where ${idColumn} = ? and join_used_at = ?`)
       .bind(row.join_used_at, row.join_user_code, rejoinCount, launchId, now).run();
+    // The app has a browser fallback without ticket configuration. A join needs it.
+    if (link.status === 503) reportOperationalFailure("cloud.launch_ticket_unconfigured");
     return fail(link.error, MINT_FAILED[link.error] ?? MINT_UNAVAILABLE, link.status);
   }
   // The computer signs in to Clerk next, from this address: Clerk's "new device" email for that sign-in isn't sent

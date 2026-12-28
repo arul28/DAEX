@@ -26,6 +26,7 @@ import {
 } from "../../../shared/adeCloud";
 import { CLOUD_MACHINE_KEY_METADATA, cloudMachineOfInstance as toCloudMachine } from "../../../shared/cloudMachineOfInstance";
 import { getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer } from "../../../shared/cloudPhone";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CLOUD_ACCESS_REFUSED, CloudProviderError, type CloudProvider, type CloudInstance } from "./cloudProvider";
@@ -562,6 +563,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
               await deps.removeAccountMachine(machineKey);
             } catch (error) {
               logger.warn?.("cloud.deleted_box_account_row_left", { instanceId, error: getErrorMessage(error) });
+              reportDesktopFailure("cloud_machine", "remove_account_row", error, { outcome: "account_row_left" });
               return {
                 ok: true,
                 blocker: null,
@@ -581,6 +583,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
         return { ok: false, blocker: null, message: error.message };
       }
       logger.warn?.("cloud.machine_action_failed", { instanceId, action, error: getErrorMessage(error) });
+      reportDesktopFailure("cloud_machine", action, error);
       return cloudMachineRefusal(action, {
         message: getErrorMessage(error),
         code: error instanceof CloudProviderError ? error.code : null,
@@ -634,9 +637,13 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
         logger.info?.("cloud.push_work_ran", { instanceId, check: options.check, exitCode: ran.exitCode, pushed: tally?.pushed, failed: tally?.failed });
         if (tally) return { tally, error: null };
         if (options.check && ran.exitCode !== 0 && WORK_CHECK_UNKNOWN.test(`${ran.stderr}\n${ran.stdout}`)) return { tally: null, error: WORK_CHECK_TOO_OLD };
+        reportDesktopFailure("cloud_work", options.check ? "check" : "push", undefined, {
+          reason: ran.exitCode === 0 ? "invalid_tally" : "exit", outcome: "unknown",
+        });
         return { tally: null, error: `${BRAND.NAME} couldn't read this computer's work.` };
       } catch (error) {
         logger.warn?.("cloud.push_work_failed", { instanceId, check: options.check, error: getErrorMessage(error) });
+        reportDesktopFailure("cloud_work", options.check ? "check" : "push", error, { outcome: "unknown" });
         return { tally: null, error: getErrorMessage(error) };
       }
     },
@@ -649,9 +656,15 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
         const ran = await client.exec(instanceId, PUSH_ALL_WORK_COMMAND, { timeoutMs: PUSH_ALL_WORK_TIMEOUT_MS });
         const tally = readPushAllTally(ran.stdout);
         logger.info?.("cloud.push_all_work", { instanceId, exitCode: ran.exitCode, ...(tally ?? {}) });
+        if (ran.exitCode !== 0 || !tally) {
+          reportDesktopFailure("cloud_work", "push_all", undefined, {
+            reason: ran.exitCode === 0 ? "invalid_tally" : "exit", outcome: "unknown",
+          });
+        }
         return pushAllWorkResult(ran.exitCode, tally);
       } catch (error) {
         logger.warn?.("cloud.push_all_work_failed", { instanceId, error: getErrorMessage(error) });
+        reportDesktopFailure("cloud_work", "push_all", error, { outcome: "unknown" });
         return { ok: false, blocker: null, message: getErrorMessage(error) };
       }
     },

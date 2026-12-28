@@ -1,6 +1,7 @@
 // Linear agent (actor=app) building blocks: row types, limits, token storage
 // and encryption, Linear GraphQL calls, and caller authentication.
 
+import { deliveryFailed } from "./deliveryIssues";
 import { decodeJwt } from "jose";
 import {
   base64Encode,
@@ -193,9 +194,13 @@ export async function importLinearAgentTokenKey(env: RelayEnv): Promise<CryptoKe
   try {
     bytes = toArrayBuffer(base64ToBytes(raw.replace(/-/g, "+").replace(/_/g, "/")));
   } catch {
+    deliveryFailed("linear_agent", "configure", "invalid_config", "none");
     return null;
   }
-  if (bytes.byteLength !== 32) return null;
+  if (bytes.byteLength !== 32) {
+    deliveryFailed("linear_agent", "configure", "invalid_config", "none");
+    return null;
+  }
   return await crypto.subtle.importKey("raw", bytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
@@ -405,7 +410,10 @@ async function refreshLinearAgentTokenOnce(
   refreshToken: string,
 ): Promise<LinearAgentResult<{ accessToken: string }>> {
   const clientId = env.LINEAR_APP_CLIENT_ID?.trim();
-  if (!clientId) return { ok: false, status: 503, error: "agent_not_configured" };
+  if (!clientId) {
+    deliveryFailed("linear_agent", "configure", "unconfigured", "none");
+    return { ok: false, status: 503, error: "agent_not_configured" };
+  }
   const updatedAt = Date.parse(install.updated_at);
   if (Number.isFinite(updatedAt) && Date.now() - updatedAt < LINEAR_AGENT_REFRESH_LEASE_MS) {
     return { ok: false, status: 502, error: "Linear token refresh is already in progress" };
@@ -531,11 +539,20 @@ async function linearAgentAccessToken(
   forceRefresh: boolean,
 ): Promise<LinearAgentResult<LinearAgentToken>> {
   const key = await importLinearAgentTokenKey(env);
-  if (!key) return { ok: false, status: 503, error: "agent_not_configured" };
+  if (!key) {
+    // Optional for a relay without the agent. This path is an actual access attempt.
+    if (!env.LINEAR_AGENT_TOKEN_KEY?.trim() && (await readLinearAgentInstall(env, organizationId).catch(() => null))?.access_token_enc) {
+      deliveryFailed("linear_agent", "configure", "unconfigured", "none");
+    }
+    return { ok: false, status: 503, error: "agent_not_configured" };
+  }
   const install = await readLinearAgentInstall(env, organizationId);
   if (!install?.access_token_enc) return { ok: false, status: 409, error: "agent_not_installed" };
   const accessToken = await decryptLinearAgentToken(key, organizationId, install.access_token_enc);
-  if (!accessToken) return { ok: false, status: 500, error: "Linear agent token could not be read" };
+  if (!accessToken) {
+    deliveryFailed("linear_agent", "open_token", "unreadable", "none");
+    return { ok: false, status: 500, error: "Linear agent token could not be read" };
+  }
 
   const expiresAt = install.expires_at ? Date.parse(install.expires_at) : Number.NaN;
   const nearExpiry = Number.isFinite(expiresAt) && expiresAt - Date.now() < LINEAR_AGENT_REFRESH_WINDOW_MS;
@@ -615,6 +632,8 @@ export async function postLinearAgentAcknowledgement(
     signalMetadata: null,
   });
   if (!result.ok) {
+    // The install may be absent (409). Token/config failures are covered at their source.
+    if (result.status === 502) deliveryFailed("linear_agent", "acknowledge", "rejected", "none", true);
     console.warn(JSON.stringify({ kind: "linear_agent_ack_failed", status: result.status, error: result.error }));
   }
 }

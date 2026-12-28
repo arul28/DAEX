@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { cloudMachineLaneFactsOf, CLOUD_LANE_BRANCH_METADATA } from "../../../shared/cloudLaneLaunch";
 import {
   CLOUD_LANE_CHECK_TOO_OLD,
@@ -128,6 +129,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
   const workState = async (args: { instanceId: string; instance?: CloudInstance | null; wake?: boolean }): Promise<CloudLaneWorkState> => {
     const instance = args.instance !== undefined ? args.instance : await readInstance(args.instanceId).catch((error: unknown) => {
       logger.warn?.("cloud.lane_work_instance_read_failed", { instanceId: args.instanceId, error: getErrorMessage(error) });
+      reportDesktopFailure("cloud_lane", "read_instance", error, { outcome: "unknown" });
       return null;
     });
     // Read here and not known (the read failed, or it is gone): unknown, with no machine call, which could start it.
@@ -136,6 +138,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     if (args.wake !== true) {
       const resting = await cloudRestingWorkState(instance, instance?.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null, deps.laneBackups ?? null, (error) => {
         logger.warn?.("cloud.lane_work_backups_read_failed", { instanceId: args.instanceId, error: getErrorMessage(error) });
+        reportDesktopFailure("cloud_lane", "read_backups", error, { outcome: "unknown" });
       });
       if (resting) return resting;
     }
@@ -255,6 +258,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
       return deleted;
     } catch (error) {
       logger.warn?.("cloud.lane_saved_chats_delete_failed", { deleted, error: getErrorMessage(error) });
+      reportDesktopFailure("cloud_lane", "delete_chats", error, { outcome: "chats_left" });
       return null;
     }
   };
@@ -321,6 +325,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     } catch (error) {
       // The computer was read just before: a 404 here is a server with no such route.
       if (error instanceof CloudProviderError && error.status === 404) return null;
+      reportDesktopFailure("cloud_lane", "start_free", error, { outcome: "unknown" });
       return { ok: false, message: getErrorMessage(error), lane: null };
     }
     const deadline = now() + FREE_FOLLOW_MAX_MS;
@@ -485,6 +490,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
           );
         } catch (error) {
           logger.warn?.("cloud.deleted_lane_live_check_failed", { laneId: args.laneId, error: getErrorMessage(error) });
+          reportDesktopFailure("cloud_lane", "check_live", error, { outcome: "chats_left" });
           chatsLeft = true;
         }
       }
@@ -501,6 +507,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
       }
     } catch (error) {
       logger.warn?.("cloud.deleted_lane_chats_delete_failed", { laneId: args.laneId, chatsDeleted, error: getErrorMessage(error) });
+      reportDesktopFailure("cloud_lane", "delete_ended_chats", error, { outcome: "chats_left" });
       chatsLeft = true;
     }
     deps.changed();

@@ -7,6 +7,12 @@ import {
 } from "./pendingInput";
 import { trimChatEventHistory } from "./chatHistoryWindow";
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
+import {
+  answersForModel,
+  loneTypedReplyAnswers,
+  normalizePendingInputAnswers,
+  QUESTION_SKIPPED_FOR_REPLY_ANSWER as skipped,
+} from "../../../shared/pendingInputAnswers";
 
 // ---------------------------------------------------------------------------
 // Helpers for building test envelopes
@@ -38,6 +44,41 @@ function visiblePendingInputs(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+describe("pending input answers sent to providers", () => {
+  const questions = ["q1", "q2", "q3"].map((id) => ({
+    id, question: id, options: [{ label: "Yes", value: "yes" }],
+  }));
+  const request = { kind: "structured_question" as const, questions };
+
+  it("keeps a lone reply and its qualifier on the answered question through model delivery", () => {
+    const answers = loneTypedReplyAnswers(questions, "q1", "explain");
+    for (const [text, reply] of [[" explain ", ["explain"]], ["more detail", ["explain", "more detail"]]] as const) {
+      const normalized = normalizePendingInputAnswers(request, answers, text);
+      expect(normalized).toEqual({ q1: reply, q2: [skipped], q3: [skipped] });
+      expect(answersForModel(request, normalized)).toEqual({
+        q1: [...reply, expect.any(String)], q2: [skipped], q3: [skipped],
+      });
+    }
+  });
+
+  it("qualifies the last real pick even when the same text appears on an earlier answer", () => {
+    const answers = { q1: "why", q2: [skipped, "yes"], q3: [skipped, skipped] };
+    const normalized = normalizePendingInputAnswers(request, answers, "why");
+    expect(answersForModel(request, normalized).q2).toEqual([skipped, "yes", "why"]);
+    expect(normalized.q3).toEqual([skipped, skipped]);
+  });
+
+  it("leaves an all-skipped form untouched and still accepts a standalone freeform reply", () => {
+    const answers = { q1: skipped, q2: [skipped], q3: skipped };
+    expect(answersForModel(request, normalizePendingInputAnswers(request, answers, "yes"))).toEqual({
+      q1: [skipped], q2: [skipped], q3: [skipped],
+    });
+    expect(normalizePendingInputAnswers(request, { q2: skipped }, "yes")).toEqual({ q2: [skipped] });
+    const freeform = { questions: [{ id: "q", question: "Why?" }] };
+    expect(normalizePendingInputAnswers(freeform, undefined, " explain ")).toEqual({ q: ["explain"] });
+  });
+});
 
 describe("derivePendingInputRequests", () => {
   // ---- Empty / trivial cases -------------------------------------------

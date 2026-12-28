@@ -53,6 +53,7 @@ on:
       - "apps/password-key-service/**"
       # Code the Workers share.
       - "apps/worker-common/**"
+      - "scripts/ci/worker-upload.mjs"
       # The Workers' one workspace lockfile (root package.json "workspaces").
       - "package-lock.json"
       - ".github/workflows/deploy-web.yml"
@@ -187,6 +188,7 @@ jobs:
             account-directory:
               - "apps/account-directory/**"
               - "apps/worker-common/**"
+              - "scripts/ci/worker-upload.mjs"
               - "apps/desktop/src/shared/**"
               - "apps/desktop/src/main/services/analytics/surveyAnalyticsPolicy.ts"
               - "apps/desktop/src/main/services/cto/linearAppClient.ts"
@@ -197,6 +199,7 @@ jobs:
             webhook-relay:
               - "apps/webhook-relay/**"
               - "apps/worker-common/**"
+              - "scripts/ci/worker-upload.mjs"
               - "apps/desktop/src/shared/automationWebhooks.ts"
               - "apps/desktop/src/shared/brand.ts"
               - "apps/desktop/src/shared/chatEventWait.ts"
@@ -208,10 +211,12 @@ jobs:
             tunnel-relay:
               - "apps/tunnel-relay/**"
               - "apps/worker-common/**"
+              - "scripts/ci/worker-upload.mjs"
               - "package-lock.json"
             push-relay:
               - "apps/push-relay/**"
               - "apps/worker-common/**"
+              - "scripts/ci/worker-upload.mjs"
               - "apps/account-directory/src/whereScope.ts"
               - "package-lock.json"
             password-key-service:

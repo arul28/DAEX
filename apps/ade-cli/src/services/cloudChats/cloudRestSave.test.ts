@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -5,7 +6,7 @@ import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { CLOUD_CAPSULE_MAX_BYTES, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_PR_WAKE_MAX_PER_COMPUTER } from "../../../../account-directory/src/cloud/contract";
-import { createCloudApiClient, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, createCloudApiClient, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { createComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import { openFreshKvDb } from "../../../../desktop/src/test/freshKvDb";
 import type { AdeRuntime } from "../../bootstrap";
@@ -109,6 +110,7 @@ describe("createCloudRestSave capsules", () => {
     });
     const idleSave = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => idle });
     return {
+      api,
       adeHome,
       chat,
       hangPrepare: (next: boolean) => {
@@ -129,6 +131,20 @@ describe("createCloudRestSave capsules", () => {
       },
     };
   };
+
+  it("retries a refused pre-rest capsule and reports only a malformed request", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const rest = setup();
+      vi.mocked(rest.api.commitCapsule)
+        .mockRejectedValueOnce(new CloudApiError("busy", "unavailable", 503))
+        .mockRejectedValueOnce(new CloudApiError("private-fixture", "bad_request", 400));
+      expect((await rest.idleSave()).capsules).toBe(0);
+      expect(issues).toEqual([]);
+      expect((await rest.idleSave()).capsules).toBe(0);
+      expect(issues).toEqual([["brain", "cloud_save", "capsule_bad_request"]]);
+      expect((await rest.idleSave()).capsules).toBe(1);
+    });
+  });
 
   // A delete and an archive take the computer on that word: a save that couldn't read an archived lane's sessions never says it.
   it.each([["saves everything", true, 0], ["can read the lanes", false, 0], ["saves a shell behind 500 newer chats", true, 500]])("says that all is saved only when it %s", async (_label, readable, chats) => {

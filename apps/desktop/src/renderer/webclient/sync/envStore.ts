@@ -27,6 +27,23 @@ export type WebClientStorageTransaction = {
   list<T>(area: WebClientStorageArea): Promise<T[]>;
 };
 
+/** The only pairing fields carried by rejection and invalidation notifications. */
+export type WebClientPairing = Pick<WebClientEnvironmentRecord, "hostDeviceId" | "pairedDeviceId" | "accountOwnerUserId">;
+
+export function environmentPairing(record: WebClientEnvironmentRecord): WebClientPairing {
+  return {
+    hostDeviceId: record.hostDeviceId,
+    pairedDeviceId: record.pairedDeviceId,
+    accountOwnerUserId: record.accountOwnerUserId ?? null,
+  };
+}
+
+export function sameEnvironmentPairing(current: WebClientPairing | undefined, expected: WebClientPairing): boolean {
+  return current != null && current.hostDeviceId === expected.hostDeviceId
+    && current.pairedDeviceId === expected.pairedDeviceId
+    && (current.accountOwnerUserId ?? null) === (expected.accountOwnerUserId ?? null);
+}
+
 export type WebClientEnvironmentRecord = {
   envId: string;
   machineName: string;
@@ -442,6 +459,23 @@ export class WebClientEnvStore {
   async saveEnvironment(environment: WebClientEnvironmentRecord): Promise<void> {
     await this.ensureTrustReset();
     await this.storage.put("environments", environment.envId, environment);
+  }
+
+  /** A second rejection can arrive after the first already removed this pairing.
+   * A different pairing, even under the same ID in another tab, must survive. */
+  async removeEnvironmentIfMatching(envId: string, expected: WebClientPairing) {
+    await this.ensureTrustReset();
+    type Result = "removed" | "absent" | "changed";
+    return await this.storage.transaction<Result>(["environments", "meta"], "readwrite", async (transaction) => {
+      const current = await transaction.get<WebClientEnvironmentRecord>("environments", envId);
+      if (!current) return "absent";
+      if (!sameEnvironmentPairing(current, expected)) return "changed";
+      transaction.delete("environments", envId);
+      if (await transaction.get<string>("meta", SELECTED_ENV_ID_KEY) === envId) {
+        transaction.delete("meta", SELECTED_ENV_ID_KEY);
+      }
+      return "removed";
+    });
   }
 
   async removeEnvironment(envId: string): Promise<void> {

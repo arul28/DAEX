@@ -821,6 +821,9 @@ final class MachineConnection {
     generation loopGeneration: UInt64
   ) {
     guard socket === task, generation == loopGeneration else { return }
+    if let reason = syncFrameDecodeFailure(error) {
+      CrashReporting.reportSyncFailure(.fleetFrame, reason: reason, outcome: "receive_stopped")
+    }
     machineConnectionLog.error(
       "fleet frame failed machine=\(self.machineKey, privacy: .public) error=\(String(describing: error), privacy: .public)"
     )

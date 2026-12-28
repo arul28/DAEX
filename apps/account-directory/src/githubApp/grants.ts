@@ -1,6 +1,7 @@
 import type { CallerTokenEnv } from "../callerToken";
 import type { ClerkAccountEnv } from "../laneShares/clerkAccount";
 import { logGithubApp } from "../logging";
+import { reportOperationalFailure } from "../operationalFailures";
 import {
   GITHUB_APP_CLIENT_SAFETY_SEC,
   GITHUB_APP_PATHS,
@@ -340,6 +341,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
   } catch {
     // The key changed or the row was copied: the chain cannot be used.
     await markNeedsReauth(rt, row, "bad_refresh_token", now, leaseId);
+    reportOperationalFailure("github_app.refresh_unreadable");
     return { kind: "needs_reauth", reason: "bad_refresh_token" };
   }
   // A device-flow token refreshes with no client secret (GitHub docs); that
@@ -382,10 +384,13 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
     if (!owner || owner.access_token_sha256 !== row.access_token_sha256) {
       await deleteToken(rt.config, result.tokens.accessToken);
       logSignInApp(rt, { event: "github_app.refresh_unpersisted_dropped", userId: row.user_id, generation: row.generation + 1, ownerKnown: owner !== undefined });
+      // A confirmed disconnect or replacement is expected. An unreadable owner after all retries isn't.
+      if (owner === undefined) reportOperationalFailure("github_app.refresh_unpersisted");
       if (owner === null) return { kind: "not_connected" };
       return { kind: "unavailable", retryAfterSec: Math.ceil(BACKOFF_MIN_MS / 1000) };
     }
     logSignInApp(rt, { event: "github_app.refresh_unpersisted", userId: row.user_id, generation: row.generation + 1 });
+    reportOperationalFailure("github_app.refresh_unpersisted");
     return {
       kind: "token",
       reason: "unpersisted",
@@ -427,6 +432,10 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
     oauthError: result.kind === "refused" || result.kind === "client_credentials" ? result.oauthError : undefined,
     backoffSec: Math.round(backoff / 1000),
   });
+  if (result.kind === "client_credentials") reportOperationalFailure("github_app.refresh_client_failed");
+  if (result.kind === "transient" && failures >= 3 && (result.status === 0 || result.status === 429 || result.status >= 500)) {
+    reportOperationalFailure("github_app.refresh_service_unavailable");
+  }
   if (options.force) return { kind: "unavailable", retryAfterSec: Math.ceil(backoff / 1000) };
   return degraded(rt, { ...row, refresh_not_before: notBefore, refresh_failures: failures }, after);
 }

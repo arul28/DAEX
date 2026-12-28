@@ -8,7 +8,9 @@ import { codedError, isCodedError, isErrnoLikeCode } from "../../../shared/coded
 import { carryExpected, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { StorageNotAnsweringError } from "./unansweringRoots";
 import type { Logger } from "../logging/logger";
-import { captureError, captureProblem } from "../../../shared/sentry/capture";
+import { captureError, captureProblem, isPackagedSentryHost, wasReportedToSentry } from "../../../shared/sentry/capture";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { isSqliteBusyOrLockedError, isSqliteIoError, isSqliteDamagedDataError, sqliteErrorClass, sqliteIoErrorNotFromDrive } from "./sqliteErrors";
 import { safeJsonParse } from "../shared/utils";
 import { isNoSpaceError, readVolumeSpace } from "../storage/volume";
@@ -1760,12 +1762,61 @@ function hasCrsqlMetadata(db: DatabaseSyncType): boolean {
   );
 }
 
+// Only the native targets shipped by package-native-deps.mjs. The embedded
+// SDK distribution deliberately omits CR-SQLite even on those targets.
+const CRSQLITE_TARGETS = new Set(["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"]);
+type CrrOpenDiagnostics = {
+  unavailable: "extension_missing" | "load_failed" | "probe_failed" | null;
+  tables: Set<"conversion_failed" | "trigger_repair_failed" | "integrity_failed" | "integrity_incomplete">;
+  triggers: Map<string, "trigger_drop_failed" | "trigger_disable_failed">;
+};
+// Keyed by the opening connection so overlapping opens never share evidence.
+// Trigger names are only for local verification, never part of a capture.
+const crrOpening = new WeakMap<DatabaseSyncType, CrrOpenDiagnostics>();
+
+function reportableCrrFailure(error: unknown): boolean {
+  try {
+    return !isTransientSqliteError(error) && !isSqliteIoError(error) && !isNoSpaceError(error)
+      && !["sqlite_readonly", "sqlite_full", "eio", "erofs"].includes(sqliteErrorClass(error))
+      && !(error instanceof StorageNotAnsweringError) && !classifyStorageFault(error)
+      && !isExpectedOutcome(error) && !wasReportedToSentry(error);
+  } catch {
+    return false;
+  }
+}
+
+function reportCrrOpen(db: DatabaseSyncType, loaded: boolean): void {
+  const evidence = crrOpening.get(db);
+  if (!evidence) return;
+  crrOpening.delete(db);
+  if (!loaded && evidence.unavailable) {
+    reportDesktopFailure("crsqlite", evidence.unavailable, undefined, { outcome: "sync_disabled" });
+  }
+  if (loaded) {
+    for (const kind of evidence.tables) reportDesktopFailure("crr", kind, undefined, { outcome: "table_degraded" });
+  }
+  // A later migration may have removed the trigger or its table. Read only
+  // after a failed drop and never turn an inconclusive check into a failure.
+  for (const [name, kind] of evidence.triggers) {
+    if (loaded && kind === "trigger_disable_failed") continue;
+    try {
+      if (getRow(db, "select 1 from sqlite_master where type = 'trigger' and name = ? limit 1", [name])) {
+        reportDesktopFailure("crr", kind, undefined, { outcome: "trigger_left" });
+      }
+    } catch {
+      // Diagnostics cannot change the outcome of a successful open.
+    }
+  }
+}
+
 function isCrsqliteRuntimeUsable(db: DatabaseSyncType): boolean {
   try {
     getRow(db, "select crsql_db_version() as db_version");
     getRow(db, "select crsql_internal_sync_bit() as sync_bit");
     return true;
-  } catch {
+  } catch (error) {
+    const evidence = crrOpening.get(db);
+    if (evidence && reportableCrrFailure(error)) evidence.unavailable = "probe_failed";
     return false;
   }
 }
@@ -1841,6 +1892,8 @@ function dropCrrTriggers(db: DatabaseSyncType, tableName: string, logger?: Logge
     try {
       runStatement(db, `drop trigger if exists ${quoteIdentifier(triggerName)}`);
     } catch (error) {
+      const evidence = crrOpening.get(db);
+      if (evidence && evidence.triggers.size < 16 && reportableCrrFailure(error)) evidence.triggers.set(triggerName, "trigger_drop_failed");
       logger?.warn("db.crr_trigger_drop_failed", {
         tableName,
         triggerName,
@@ -2537,6 +2590,8 @@ function disableCrrTriggersForUnavailableRuntime(db: DatabaseSyncType, logger?: 
     try {
       runStatement(db, `drop trigger if exists ${quoteIdentifier(trigger.name)}`);
     } catch (error) {
+      const evidence = crrOpening.get(db);
+      if (evidence && evidence.triggers.size < 16 && reportableCrrFailure(error)) evidence.triggers.set(trigger.name, "trigger_disable_failed");
       logger?.warn("db.crsqlite_trigger_disable_failed", {
         tableName: trigger.tbl_name,
         triggerName: trigger.name,
@@ -2641,6 +2696,7 @@ function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): vo
       rebuildCrrTableWithBackfill(db, tableName);
       const remainingMismatch = tableNeedsCrrRepair(db, tableName);
       if (remainingMismatch) {
+        crrOpening.get(db)?.tables.add("integrity_incomplete");
         logger?.warn("db.crr_integrity_repair_incomplete", {
           tableName,
           ...remainingMismatch,
@@ -2650,6 +2706,8 @@ function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): vo
       }
     } catch (error) {
       if (isSqliteBusyOrLockedError(error)) throw error;
+      const evidence = crrOpening.get(db);
+      if (evidence && reportableCrrFailure(error)) evidence.tables.add("integrity_failed");
       logger?.warn("db.crr_integrity_repair_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
@@ -2659,6 +2717,10 @@ function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): vo
 }
 
 function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
+  // A busy peer can force this entire pass to run again. Only its final
+  // result establishes whether a conversion or integrity repair stayed broken.
+  const evidence = crrOpening.get(db);
+  evidence?.tables.clear();
   removeOrphanedCrrMetadata(db, logger);
   removeExcludedCrrMetadata(db, logger);
 
@@ -2675,7 +2737,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
    * phone-critical table still throws, because a phone whose core tables
    * silently stop replicating is worse than an open that fails loudly.
    */
-  const convertToCrr = (tableName: string): void => {
+  const convertToCrr = (tableName: string, repairingTriggers = false): void => {
     try {
       getRow(db, "select crsql_as_crr(?) as ok", [tableName]);
     } catch (error) {
@@ -2687,6 +2749,9 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
       // replicating.
       if (!hasCrrRefusedSchema(db, tableName)) throw error;
       allClean = false;
+      if (evidence && reportableCrrFailure(error)) {
+        evidence.tables.add(repairingTriggers ? "trigger_repair_failed" : "conversion_failed");
+      }
       logger?.warn("db.crr_conversion_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
@@ -2703,7 +2768,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
     const state = crrTableState(crrSchema, tableName);
     if (state.hasClock) {
       if (state.triggerCount < 3) {
-        convertToCrr(tableName);
+        convertToCrr(tableName, true);
       }
       if (!repairTargets.has(tableName)) {
         continue;
@@ -2730,6 +2795,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
       const remainingMismatch = tableNeedsCrrRepair(db, tableName);
       if (remainingMismatch) {
         allClean = false;
+        evidence?.tables.add("integrity_incomplete");
         logger?.warn("db.crr_integrity_repair_incomplete", {
           tableName,
           ...remainingMismatch,
@@ -2742,6 +2808,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
       // runs the whole pass again.
       if (isSqliteBusyOrLockedError(error)) throw error;
       allClean = false;
+      if (evidence && reportableCrrFailure(error)) evidence.tables.add("integrity_failed");
       logger?.warn("db.crr_integrity_repair_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
@@ -3395,15 +3462,25 @@ function safeAddColumn(db: CachedMigrationDb, sql: string): boolean {
   }
 }
 
-function makeCrrAwareDb({
+export function makeCrrAwareDb({
+  dbPath,
   getDb,
   isCrsqliteLoaded,
+  readFreeBytes = () => !dbPath || dbPath === ":memory:"
+    ? null
+    : readVolumeSpace(path.dirname(dbPath))?.freeBytes ?? null,
   logger,
 }: {
+  dbPath: string;
   getDb: () => DatabaseSyncType;
   isCrsqliteLoaded: () => boolean;
+  readFreeBytes?: () => number | null;
   logger?: Logger;
 }): MigrationDb {
+  const isStorageFailure = (error: unknown): boolean =>
+    isSqliteIoError(error) || error instanceof StorageNotAnsweringError
+    || sqliteErrorClass(error) === "sqlite_full" || isNoSpaceError(error);
+
   // A table whose sync metadata is broken loses it, takes the ALTER as a plain
   // table, and becomes a CRR again at once. Without this a project whose one
   // table is broken never opens: cr-sqlite's `crsql_commit_alter` fails
@@ -3431,9 +3508,11 @@ function makeCrrAwareDb({
       getRow(db, "select crsql_as_crr(?) as ok", [tableName]);
     } catch (error) {
       if (isSqliteBusyOrLockedError(error)) throw error;
-      // `ensureCrrTables` converts it on the next open, or reports why it can't.
+      // Keep the reconversion diagnostic. Only non-storage failures can
+      // safely wait for ensureCrrTables to retry the conversion.
       logger?.warn("db.crr_alter_reconvert_failed", { tableName, error: error instanceof Error ? error.message : String(error) });
       captureError(error, { level: "warning", fingerprint: ["db", "crr_alter_reconvert_failed"], tags: { table: tableName } });
+      if (isStorageFailure(error)) throw error;
     }
   };
   return {
@@ -3457,7 +3536,13 @@ function makeCrrAwareDb({
           } catch (error) {
             // Commit the alter even on failure so the CRR state stays consistent,
             // then re-throw so callers can handle duplicate-column upgrades.
-            getRow(db, "select crsql_commit_alter(?) as ok", [alterTable]);
+            try {
+              getRow(db, "select crsql_commit_alter(?) as ok", [alterTable]);
+            } catch {
+              // Cleanup can fail after SQLite has already rolled back a full
+              // database. Preserve the ALTER error and any caller transaction.
+              if (!inCallerTransaction) safeRollbackTransaction(db);
+            }
             throw error;
           }
           try {
@@ -3466,12 +3551,21 @@ function makeCrrAwareDb({
             // A lock is the sibling process: the open waits and runs again. A
             // failing disk or a full one is not broken metadata, and stripping
             // would throw away clocks and tombstones that are still good.
-            if (
-              isSqliteBusyOrLockedError(error)
-              || isSqliteIoError(error)
-              || sqliteErrorClass(error) === "sqlite_full"
-              || inCallerTransaction
-            ) throw error;
+            if (inCallerTransaction || isSqliteBusyOrLockedError(error) || isStorageFailure(error)) throw error;
+            // cr-sqlite 0.16.3 can hide SQLITE_FULL behind a generic compaction
+            // error. Only veto a destructive reset at known emergency headroom.
+            // The original failure still belongs to the open's error handler.
+            if (error instanceof Error && /failed compacting tables post alteration/i.test(error.message)) {
+              const freeBytes = readFreeBytes();
+              if (freeBytes != null && freeBytes >= 0 && freeBytes < 16 * 1024 * 1024) {
+                try {
+                  logger?.warn("db.crr_alter_reset_skipped_low_disk", { freeSpace: "under_16_mib" });
+                } catch {
+                  // A log failure on the same volume must not mask the cause.
+                }
+                throw error;
+              }
+            }
             alterAsPlainTable(db, alterTable, sql, params, error instanceof Error ? error.message : String(error));
           }
           return;
@@ -6019,8 +6113,15 @@ async function openKvDbOnce(
   const existedBeforeOpen = fs.existsSync(dbPath);
   let db = openRawDatabase(dbPath);
   let crsqliteLoaded = false;
+  const evidence: CrrOpenDiagnostics | null = !options.isWarmup && isPackagedSentryHost() && process.env.ADE_RUNTIME_PROFILE !== "embedded"
+    && CRSQLITE_TARGETS.has(`${process.platform}-${process.arch}`)
+    ? { unavailable: null, tables: new Set(), triggers: new Map() } : null;
   const loadCrsqliteIfAvailable = (): boolean => {
     if (crsqliteLoaded) return true;
+    if (evidence) {
+      crrOpening.set(db, evidence);
+      evidence.unavailable = extensionPath ? null : "extension_missing";
+    }
     if (!extensionPath) return false;
     try {
       loadCrsqlite(db, extensionPath);
@@ -6030,6 +6131,7 @@ async function openKvDbOnce(
       }
     } catch (error) {
       crsqliteLoaded = false;
+      if (evidence && reportableCrrFailure(error)) evidence.unavailable = "load_failed";
       logger.warn("db.crsqlite_unavailable", {
         dbPath,
         reason: "extension failed to load",
@@ -6039,6 +6141,7 @@ async function openKvDbOnce(
     return crsqliteLoaded;
   };
   const crrAwareDb = makeCrrAwareDb({
+    dbPath,
     getDb: () => db,
     isCrsqliteLoaded: () => crsqliteLoaded,
     logger,
@@ -6847,6 +6950,7 @@ async function openKvDbOnce(
 
   // Open databases, for the brain's write-ahead-log sampling (`dbActivity.ts`).
   noteDbOpened(dbPath);
+  reportCrrOpen(db, crsqliteLoaded);
   let closed = false;
   return {
     getJson: <T,>(key: string): T | null => {

@@ -19,6 +19,7 @@
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 
 import { IPC } from "../../../shared/ipc";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { markExpected } from "../../../shared/expectedError";
 import { CloudApiError, createCloudApiClient, type CloudApiClient } from "../../../shared/cloudApiClient";
 import { adeCloudBinding, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
@@ -173,6 +174,7 @@ export function registerAdeCloudReadIpc(args: {
     try {
       return { ok: true, result: await run(api) };
     } catch (error) {
+      reportDesktopFailure("cloud_account", "chat_cancel", error, { outcome: "unknown" });
       if (error instanceof CloudApiError) {
         logger.warn("ade_cloud.account_write_refused", { channel, code: error.code, status: error.status });
         return { ok: false, code: error.code, status: error.status, message: error.message };
@@ -191,6 +193,9 @@ export function registerAdeCloudReadIpc(args: {
     // Signed out is a state, not a refusal: a surface that syncs on open keeps its local copy.
     if (!answer.ok && answer.status !== 404 && answer.code !== "signed_out") {
       const name = (call as { call?: unknown } | null)?.call;
+      if (answer.status >= 500) {
+        reportDesktopFailure("cloud_account", "call", { status: answer.status }, { operation: name, outcome: "unavailable" });
+      }
       logger.warn("ade_cloud.account_call_refused", {
         call: typeof name === "string" ? name.slice(0, 40) : "unknown",
         code: answer.code,

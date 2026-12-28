@@ -74,6 +74,13 @@ const ACCOUNT_PUBLISH_IPC_TIMEOUT_MS = 2 * ACCOUNT_PUBLISH_REQUEST_TIMEOUT_MS + 
 const CLOUD_MACHINE_ACTION_IPC_TIMEOUT_MS = 16 * 60_000;
 /** The machine list: the access check, then the machines and the usage together. Two request budgets. */
 const CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS = 50_000;
+// A cold lane request checks access first. Each provider call waits up to
+// 10 s for the token and 20 s for HTTP. Leave room for the computer ID probe.
+const LANE_PROVIDER_CALL_MS = 10_000 + 20_000;
+const LANE_ACCOUNT_IPC_TIMEOUT_MS = 2 * LANE_PROVIDER_CALL_MS + 5_000;
+// A launch status or cancellation request can retry once on a stale token.
+// Get and Retry also call the remote brain (up to 25 s for a normal call).
+const LANE_LAUNCH_IPC_TIMEOUT_MS = 2 * 30_000 + 25_000 + 5_000;
 /**
  * Saved-chat account reads/writes: token wait (10 s) + request timeout (20 s)
  * + computer-id probe and retry margin, so the inner request's own timeout or
@@ -377,10 +384,42 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // (a sleeping one takes a minute or two, a Mac's start minutes), then the check.
     case IPC.cloudLaneLifeCall:
       if (!isRecord(args[0])) return 30_000;
-      if (args[0].method === "freeLane") return CLOUD_LANE_FREE_IPC_TIMEOUT_MS;
-      if (args[0].method === "deleteLane") return CLOUD_LANE_SAVE_FIRST_IPC_TIMEOUT_MS;
-      if (args[0].method === "archiveLane") return 60_000;
-      return args[0].method === "workState" ? CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS : 30_000;
+      switch (args[0].method) {
+        case "freeLane": return CLOUD_LANE_FREE_IPC_TIMEOUT_MS;
+        case "deleteLane": return CLOUD_LANE_SAVE_FIRST_IPC_TIMEOUT_MS;
+        case "archiveLane": return 60_000;
+        case "workState": return CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS;
+        case "cancelJob":
+          // The move's own 30 s wait returns a snapshot even without an answer.
+          return 35_000;
+        case "changeTier":
+          // Read the instance, then the account's size catalog.
+          return LANE_ACCOUNT_IPC_TIMEOUT_MS + LANE_PROVIDER_CALL_MS;
+        case "lanesWithoutComputer":
+        case "forgetLaneWithoutComputer":
+        case "deletedLanes":
+        case "restoreDeletedLane":
+        case "removeDeletedLane":
+          return LANE_ACCOUNT_IPC_TIMEOUT_MS;
+        default:
+          return 30_000;
+      }
+    case IPC.cloudLaneLaunchCall:
+      if (!isRecord(args[0])) return 30_000;
+      switch (args[0].method) {
+        case "start":
+          // Git preflight can check GitHub App status (45 s, one retry)
+          // before the 8 s visibility check.
+          return 120_000;
+        case "get":
+        case "retry":
+          return LANE_LAUNCH_IPC_TIMEOUT_MS;
+        case "cancel":
+          // A server cancel can also wait 15 s for the launch pipeline.
+          return LANE_LAUNCH_IPC_TIMEOUT_MS + 15_000;
+        default:
+          return 30_000;
+      }
     // Pairs through the account (25 s) when needed, then connects, which can wake a cloud computer.
     case IPC.machinesConnect:
     case IPC.cloudFollowLane:
@@ -438,6 +477,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return 90_000;
     case IPC.cloudListMachines:
       return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
+    // A cold status read checks account access before requesting the computer's status.
+    case IPC.cloudComputerStatus:
+      return LANE_ACCOUNT_IPC_TIMEOUT_MS;
     case IPC.cloudSavedChatsList:
     case IPC.cloudSavedChatsRead:
     case IPC.cloudSavedChatsReadProof:

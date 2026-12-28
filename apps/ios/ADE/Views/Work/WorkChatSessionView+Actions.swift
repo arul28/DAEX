@@ -267,8 +267,8 @@ extension WorkChatSessionView {
   @MainActor
   @discardableResult
   func runSessionAction<T>(_ action: @escaping @MainActor () async -> T) async -> T {
-    actionInFlight = true
-    defer { actionInFlight = false }
+    sessionActionCount += 1
+    defer { sessionActionCount -= 1 }
     return await action()
   }
 
@@ -277,8 +277,8 @@ extension WorkChatSessionView {
   /// Optimistically hide a pending input the moment its decision is dispatched
   /// (so the consolidated strip advances to the next request without waiting for
   /// the host), run the action, then reconcile: if the command errored, roll the
-  /// hide back so the card re-shows. Successful resolutions are cleared later by
-  /// `reconcileOptimisticallyAnsweredInputs` once the item leaves the derived
+  /// hide back so the card re-shows. Successful hides are cleared later by
+  /// `reconcileOptimisticallyAnsweredInputs` once the occurrence leaves the derived
   /// queue.
   ///
   /// Returns whether THIS answer succeeded so callers (the accept-all sweep) can
@@ -288,9 +288,15 @@ extension WorkChatSessionView {
   @discardableResult
   func dispatchPendingInputAnswer(
     itemId: String,
+    expectedOccurrence: String? = nil,
     _ op: @escaping @MainActor () async -> Void
   ) async -> Bool {
-    thread.updateOverlays { _ = $0.optimisticallyAnsweredInputIds.insert(itemId) }
+    let drafts = pendingDrafts
+    let occurrence = timelineSnapshot.pendingInputQueue.occurrenceByItemId[itemId]
+    if let expectedOccurrence, occurrence != expectedOccurrence { return false }
+    if let occurrence {
+      thread.updateOverlays { $0.answeredOccurrenceByItemId[itemId] = occurrence }
+    }
     // Capture this action's outcome the instant its handler returns. Every
     // answer handler (`approveRequest`, `respondToPermission`,
     // `submitQuestionAnswers`, `respondToQuestion`, `declineQuestion`) writes
@@ -303,68 +309,50 @@ extension WorkChatSessionView {
       await op()
       return errorMessage == nil
     }
-    if !succeeded {
-      thread.updateOverlays { _ = $0.optimisticallyAnsweredInputIds.remove(itemId) }
+    if succeeded, let occurrence { drafts.remove(occurrence) }
+    if !succeeded, let occurrence {
+      thread.updateOverlays {
+        if $0.answeredOccurrenceByItemId[itemId] == occurrence {
+          $0.answeredOccurrenceByItemId[itemId] = nil
+        }
+      }
     }
     return succeeded
   }
 
-  /// Drop optimistically-answered ids that are no longer in the canonical queue
-  /// (confirmed resolved by the host). Keeps the set from masking a future
-  /// request that reuses an id and bounds its growth. Invoked whenever the
-  /// canonical pending queue changes.
+  /// Prune the old occurrence even if its successor already occupies the same slot.
   @MainActor
   func reconcileOptimisticallyAnsweredInputs() {
-    guard !thread.overlays.optimisticallyAnsweredInputIds.isEmpty else { return }
-    let canonical = Set(canonicalPendingInputs.map(\.itemId))
-    thread.updateOverlays { $0.optimisticallyAnsweredInputIds.formIntersection(canonical) }
-  }
-
-  /// "Accept all": flip session auto-approve for the current approval/permission
-  /// gate (`acceptForSession`), then accept every remaining approval/permission
-  /// request SEQUENTIALLY (never parallel). Question / plan-approval /
-  /// model-selection kinds are never swept. Stale itemIds no-op on the host, so
-  /// re-sends after `acceptForSession` auto-resolves the rest are safe.
-  @MainActor
-  func acceptAllPendingInputs() async {
-    guard let primary = primaryPendingInput else { return }
-    // Snapshot the sweep set before mutating optimistic-hide state.
-    let sweepable = acceptAllSweepableInputs
-    guard sweepable.contains(where: { $0.itemId == primary.itemId }) else { return }
-
-    // 1. Current item first with acceptForSession. If the session-scoped grant
-    //    fails, stop: do NOT fire `.accept` for the rest. The remaining items
-    //    stay pending and the primary's optimistic mark was already rolled back
-    //    by `dispatchPendingInputAnswer`.
-    guard await sendPendingInputDecision(primary, decision: .acceptForSession) else { return }
-
-    // 2. Remaining approval/permission items, one await at a time.
-    for item in sweepable where item.itemId != primary.itemId {
-      guard !thread.overlays.optimisticallyAnsweredInputIds.contains(item.itemId) else { continue }
-      await sendPendingInputDecision(item, decision: .accept)
+    guard !thread.overlays.answeredOccurrenceByItemId.isEmpty else { return }
+    let canonical = Set(canonicalPendingInputSignature)
+    thread.updateOverlays {
+      $0.answeredOccurrenceByItemId = $0.answeredOccurrenceByItemId.filter { canonical.contains($0.value) }
     }
   }
 
-  /// Route a single approval/permission decision through the optimistic path,
-  /// returning whether the decision was dispatched successfully. No-ops (and
-  /// reports failure) for kinds that must not be auto-answered.
+  /// Freeze the offered requests on tap, before scheduling the first answer.
   @MainActor
-  @discardableResult
-  private func sendPendingInputDecision(
-    _ item: WorkPendingInputItem,
-    decision: AgentChatApprovalDecision
-  ) async -> Bool {
-    switch item {
-    case .approval(let model):
-      return await dispatchPendingInputAnswer(itemId: model.id) {
-        await onApproveRequest(model.id, decision, nil)
+  func startAcceptAllPendingInputs(_ displayed: [WorkBulkAcceptTarget]) {
+    let sections = pendingSections
+    guard !actionInFlight, let owner = bulkAcceptScope,
+          pendingStrip.resolved(for: sections).showsAcceptAll(head: sections.head, eligible: displayed.count >= 2)
+    else { return }
+    // The shared action container is rewired by the parent on render.
+    // Bind the two handlers to this session for the lifetime of the batch.
+    let approve = onApproveRequest
+    let permit = onRespondToPermission
+    bulkAccept.start(displayed, in: owner, current: { bulkAcceptPlan }) { target, decision in
+      let id = target.itemId
+      switch target.kind {
+      case .approval:
+        return await dispatchPendingInputAnswer(itemId: id, expectedOccurrence: target.occurrence) {
+          await approve(id, decision, nil)
+        }
+      case .permission:
+        return await dispatchPendingInputAnswer(itemId: id, expectedOccurrence: target.occurrence) {
+          await permit(id, decision)
+        }
       }
-    case .permission(let model):
-      return await dispatchPendingInputAnswer(itemId: model.id) {
-        await onRespondToPermission(model.id, decision)
-      }
-    case .question, .planApproval, .modelSelection:
-      return false
     }
   }
 }

@@ -31,7 +31,7 @@ import {
   browserDialCandidateRouteKind,
   type BrowserDialCandidate,
 } from "./endpoints";
-import type { WebClientEnvironmentRecord } from "./envStore";
+import { environmentPairing, type WebClientEnvironmentRecord, type WebClientPairing } from "./envStore";
 import { signDpopProof, signRelayReauthorizationProof } from "./dpop";
 import { randomHex } from "./ids";
 import {
@@ -184,7 +184,7 @@ export type SyncConnectionEvents = {
   envelope: SyncEnvelope;
   helloOk: SyncHelloOkPayload;
   authFailed: { payload: SyncHelloErrorPayload; attributedToPairing: boolean };
-  pairingRejected: { envId: string; hostDeviceId: string };
+  pairingRejected: { envId: string } & WebClientPairing;
   tablesChanged: Set<string>;
   projectCatalog: SyncProjectCatalogPayload;
   brainStatus: SyncBrainStatusPayload;
@@ -1188,10 +1188,7 @@ export class SyncConnection {
           });
           failAttempt(error, "Authentication rejected");
           if (error.code === "attributed_auth_failed") {
-            this.emit("pairingRejected", {
-              envId: environment.envId,
-              hostDeviceId: environment.hostDeviceId,
-            });
+            this.emit("pairingRejected", { envId: environment.envId, ...environmentPairing(environment) });
           }
         }
       };

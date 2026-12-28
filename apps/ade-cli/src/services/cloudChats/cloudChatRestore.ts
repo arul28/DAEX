@@ -19,13 +19,14 @@
  * (`agentChatService.restoreSavedCloudCli`), which types the message itself.
  */
 
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { gunzipSync } from "node:zlib";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import type { SessionLeadConfig } from "../../../../desktop/src/shared/lead";
 import type { SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import type { CloudCapsuleManifest, CloudChatRow } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_CAPSULE_MAX_BYTES } from "../../../../account-directory/src/cloud/contract";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
@@ -221,11 +222,13 @@ async function readCapsule(
   }
   if (!manifest || manifest.sessionKind !== kind) return null;
   if (manifest.bytes <= 0 || manifest.bytes > CLOUD_CAPSULE_MAX_BYTES || manifest.parts <= 0) return null;
+  // A failed fetch can be retried. Only report damage to bytes we actually received.
+  let overLimit = false;
+  let downloaded = false;
   try {
     const partNums = Array.from({ length: manifest.parts }, (_, i) => i + 1);
     const parts = new Array<Buffer>(manifest.parts);
     let total = 0;
-    let overLimit = false;
     await runWithConcurrency(partNums, 4, async (part, index) => {
       const bytes = Buffer.from(await api.readCapsulePart(machineKey, chatId, part));
       total += bytes.byteLength;
@@ -235,6 +238,7 @@ async function readCapsule(
       }
       parts[index] = bytes;
     }, () => overLimit);
+    downloaded = true;
     if (total !== manifest.bytes) throw new Error("The capsule is shorter than its manifest says.");
     const json = gunzipSync(Buffer.concat(parts), { maxOutputLength: MAX_CAPSULE_JSON_BYTES }).toString("utf8");
     const parsed = JSON.parse(json) as { v?: unknown; capsule?: AgentChatCrossMachineHandoffCapsule; transcriptEnd?: unknown };
@@ -247,6 +251,7 @@ async function readCapsule(
       : null;
     return { capsule, transcriptEnd };
   } catch (error) {
+    if (overLimit || downloaded) reportBrainServiceProblem("cloud_restore", "capsule_corrupt");
     logger.warn("cloud.restore_capsule_unreadable", { chatId, error: errorText(error) });
     return null;
   }
@@ -311,6 +316,9 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
     let moved = false;
     if (copy && key !== machineKey) {
       moved = await api.moveSavedSession(key, args.chatId, moveRequest(deps)).then(() => true, (error: unknown) => {
+        if (!deps.instanceId && error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+          reportBrainServiceProblem("cloud_restore", "kept_chat_bad_request");
+        }
         logger.warn("cloud.restore_move_failed", { chatId: args.chatId, kind: "cli", error: errorText(error) });
         return false;
       });
@@ -411,6 +419,9 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       lastSeq = answer.chat.lastSeq;
       moved = answer.moved;
     } catch (error) {
+      if (!deps.instanceId && error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+        reportBrainServiceProblem("cloud_restore", "kept_chat_bad_request");
+      }
       logger.warn("cloud.restore_move_failed", { chatId: args.chatId, error: errorText(error) });
       throw new Error(`${BRAND.NAME} couldn't move this chat's saved copy to this computer, so it can't continue it here. Try again.`);
     }

@@ -9,6 +9,8 @@ import {
   residentChatEventBytes,
 } from "../components/chat/chatHistoryWindow";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { reportPersistenceFailure } from "../lib/reportPersistenceFailure";
+import { storageErrorCategory } from "../lib/storageErrorCategory";
 import { accountScope, onAccountScope, type AccountScope } from "./accountScopedStorage";
 
 /**
@@ -706,11 +708,15 @@ export async function flushCloudTranscriptDiskWrites(): Promise<void> {
           } else {
             // Even a single entry couldn't fit in storage quota: degrade cleanly to hot mirror only.
             diskDisabled = true;
+            if (generation === cacheGeneration) reportPersistenceFailure("transcript_cache", "quota_exhausted");
             warnDiskCacheIssue("quota_exceeded_disk_disabled", error);
           }
         } catch (retryError) {
           // Still over quota: fall back gracefully to in-memory hot mirror only.
           diskDisabled = true;
+          if (generation === cacheGeneration && storageErrorCategory(retryError) !== "blocked") {
+            reportPersistenceFailure("transcript_cache", isQuotaExceededError(retryError) ? "quota_exhausted" : "write_exhausted");
+          }
           warnDiskCacheIssue("quota_retry_failed_disk_disabled", retryError);
         }
       } else {
@@ -721,6 +727,8 @@ export async function flushCloudTranscriptDiskWrites(): Promise<void> {
           if (requeueFailedBatch(writes, deletes)) {
             scheduleFlush(limits.writeCoalesceMs * (consecutiveFlushFailures + 1));
           }
+        } else if (storageErrorCategory(error) !== "blocked") {
+          reportPersistenceFailure("transcript_cache", "write_exhausted");
         }
       }
     }
@@ -1023,6 +1031,9 @@ async function clearIndexedDbStore(generation: number): Promise<void> {
     await transactionDone(tx);
   } catch (error) {
     // Best effort: account-switch clear never throws.
+    if (generation === cacheGeneration && storageErrorCategory(error) !== "blocked") {
+      reportPersistenceFailure("transcript_cache", "clear_failed");
+    }
     warnDiskCacheIssue("indexeddb_clear_failed", error);
   }
   if (generation === cacheGeneration) hydratedGeneration = generation;

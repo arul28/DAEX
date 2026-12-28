@@ -14,6 +14,7 @@ import type { AdapterInfra } from "./types";
 import type { AccountSettingRow } from "../../../shared/types/accountSettings";
 import { relayBaseUrl } from "./attention";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import { BRAND } from "../../../shared/brand";
 import { BOTS_LIMIT_CODE, BOTS_LIMIT_SENTENCE } from "../../../main/services/bots/botRegistryWrites";
 
@@ -385,6 +386,12 @@ export function createAccountSettingsNamespace(
         const item = chunk[index]!;
         const itemResult = results?.[index];
         if (itemResult?.status === "rejected") {
+          // A malformed client write cannot converge by retrying it. Scope
+          // this to known contract errors, excluding size and plan limits.
+          if (accountClient.isSessionLeaseCurrent(lease) && (
+            itemResult.reason === "invalid setting" || itemResult.reason === "invalid scope"
+            || itemResult.reason === "invalid key" || itemResult.reason === "no value" || itemResult.reason === "invalid value"
+          )) reportPersistenceFailure("web_settings_write", "invalid_batch_item");
           const outcome: WriteOutcome = itemResult.reason === BOTS_LIMIT_CODE
             ? { ok: false as const, rejected: true as const, message: BOTS_LIMIT_SENTENCE }
             : unavailable;

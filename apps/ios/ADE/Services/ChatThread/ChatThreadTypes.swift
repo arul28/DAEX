@@ -229,7 +229,9 @@ struct ChatThreadSummaryContext: Equatable, @unchecked Sendable {
 struct ChatThreadOverlays: Equatable, @unchecked Sendable {
   var localEchoMessages: [WorkLocalEchoMessage] = []
   var optimisticPendingSteers: [WorkPendingSteerModel] = []
-  var optimisticallyAnsweredInputIds: Set<String> = []
+  /// The wire ID alone can name a new request before the old reply completes.
+  var answeredOccurrenceByItemId: [String: String] = [:]
+  var optimisticallyAnsweredInputIds: Dictionary<String, String>.Keys { answeredOccurrenceByItemId.keys }
   var artifacts: [ComputerUseArtifactSummary] = []
   var cardExpansionSignature: Int = 0
   /// Finished turns the reader unfolded (`turn-fold:<turnId>` expansions).

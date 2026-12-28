@@ -48,7 +48,7 @@ export const mainFolderIgnoredCopyId = (projectKey: string | null, rootPath: str
 
 /** Files that can't be in the saved copy: the computer is kept. */
 export class IgnoredFilesDontFit extends Error {
-  constructor() {
+  constructor(readonly reason: "ignored_entries" | "ignored_name" | "ignored_file" | "ignored_total" | "ignored_combined") {
     super(CLOUD_BACKUP_IGNORED_FILES_SENTENCE);
     this.name = "IgnoredFilesDontFit";
   }
@@ -66,7 +66,8 @@ async function listTheirs(cwd: string): Promise<string[]> {
   for (let entry = next.pop(); entry !== undefined; entry = next.pop()) {
     if (ignoredEntryKind(entry) !== "theirs") continue;
     // A name that isn't UTF-8 can't be asked for by name.
-    if ((looked += 1) > MAX_ENTRIES || entry.includes("\uFFFD")) throw new IgnoredFilesDontFit();
+    if ((looked += 1) > MAX_ENTRIES) throw new IgnoredFilesDontFit("ignored_entries");
+    if (entry.includes("\uFFFD")) throw new IgnoredFilesDontFit("ignored_name");
     if (!entry.endsWith("/")) {
       files.push(entry);
       continue;
@@ -92,7 +93,8 @@ export async function packIgnoredFiles(cwd: string, of: unknown): Promise<{ fing
       // A socket or a pipe holds nothing to save.
       if (!stat?.isFile()) continue;
       total += stat.size;
-      if (stat.size > CLOUD_IGNORED_FILE_MAX_BYTES || total > CLOUD_IGNORED_FILES_MAX_BYTES) throw new IgnoredFilesDontFit();
+      if (stat.size > CLOUD_IGNORED_FILE_MAX_BYTES) throw new IgnoredFilesDontFit("ignored_file");
+      if (total > CLOUD_IGNORED_FILES_MAX_BYTES) throw new IgnoredFilesDontFit("ignored_total");
       files.push({ path: file, mode: stat.mode & 0o777, data: (await fs.promises.readFile(at)).toString("base64") });
     }
     if (files.length === 0) return null;

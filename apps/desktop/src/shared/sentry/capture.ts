@@ -78,11 +78,18 @@ export const SENTRY_FEEDBACK_MAX_CHARS = 2_000;
 const DELIVERY_TIMEOUT_MS = 10_000;
 
 let sentry: SentryApi | null = null;
+let packagedHost = false;
 let resolveUserId: (() => string | null | undefined) | null = null;
 
 /** Called once by the module that ran `Sentry.init` in this process. */
-export function connectSentry(api: SentryApi): void {
+export function connectSentry(api: SentryApi, options?: { packaged: boolean }): void {
   sentry = api;
+  packagedHost = options?.packaged === true;
+}
+
+/** An opted-in development client does not promise a packaged native runtime. */
+export function isPackagedSentryHost(): boolean {
+  return sentry !== null && packagedHost;
 }
 
 export function isSentryActive(): boolean {

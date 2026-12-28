@@ -54,6 +54,7 @@ import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/service
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import { captureError } from "../../../shared/sentry/capture";
+import { failureReason } from "../../sentry/desktopFailure";
 import {
   cloudAccessDepsFor,
   cloudAccessEnabled,
@@ -1025,7 +1026,7 @@ export function registerCloudIpc(args: {
       statusReadFailures += 1;
       if (statusReadFailures === 10 ** Math.round(Math.log10(statusReadFailures))) {
         captureError(error, {
-          tags: { area: "ade-cloud", step: "computer_status" },
+          tags: { area: "ade-cloud", step: "computer_status", outcome: "returned_null", reason: failureReason(error) },
           extra: { failuresThisRun: statusReadFailures },
           fingerprint: ["ade-cloud", "computer-status-read"],
           level: "warning",

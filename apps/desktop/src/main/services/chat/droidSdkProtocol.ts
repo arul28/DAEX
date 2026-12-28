@@ -385,7 +385,7 @@ export type DroidSdkPermissionDecision = {
 // Mirrors the Droid SDK `AskUserQuestion` shape (@factory/droid-sdk 0.11
 // `AskUserRequestParamsSchema`). Each question has `topic`, `question`,
 // `options: string[]` and, since 0.11, optional `optionDescriptions: string[]`
-// index-aligned with `options`. There is no multiSelect/allowMultiple flag and
+// index-aligned with `options`. There is an optional multiSelect flag and
 // no default-value field. The topic becomes the question header. Display labels
 // may be trimmed, but values preserve Droid's original option strings.
 export type DroidSdkAskUserRequest = {
@@ -394,6 +394,9 @@ export type DroidSdkAskUserRequest = {
   title: string;
   questions: Array<{
     id: string;
+    /** Droid correlates replies by this one-based index, which can have gaps. */
+    index?: number;
+    multiSelect?: boolean;
     /** Droid's per-question `topic` (short label), surfaced as the card header. */
     header?: string;
     question: string;

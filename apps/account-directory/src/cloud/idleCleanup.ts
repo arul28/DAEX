@@ -1,5 +1,5 @@
 import { BRAND } from "../../../desktop/src/shared/brand";
-import { captureCloudWork, workRefusal, captureCloudAction, captureCloudIdleCleanup, cloudDiskBucket, type CloudIdleCleanupEvent, type CloudWaitUntil } from "./analytics";
+import { captureCloudWork, workPlatform, workRefusal, captureCloudAction, captureCloudIdleCleanup, cloudDiskBucket, type CloudIdleCleanupEvent, type CloudWaitUntil } from "./analytics";
 import {
   CLOUD_IDLE_BIG_DISK_OVER_GB,
   CLOUD_IDLE_CLEANUP_DAYS,
@@ -26,7 +26,7 @@ import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { borrowerPhrase, borrowingChatTitle } from "./runnerComputers";
 import { cloudSizeFor, isRestingStatus, tierOf } from "./plans";
 import { deleteThroughGate } from "./deleteGate";
-import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, lastSave } from "./deleteSave";
+import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, lastSave, type SaveRefusal } from "./deleteSave";
 import { IGNORED_FILES_COPIED_SQL } from "./laneBackups";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
@@ -597,9 +597,10 @@ async function sendStepEmail(
   email: { subject: string; text: string },
   now: number,
   idempotencyKey?: string,
+  idleRetry = false,
 ): Promise<"sent" | "skipped" | "failed"> {
   const failure = { event: "cloud.idle_cleanup_email_failed", meta: { instanceId: computer.instance_id, emailKind: kind } };
-  const result = await sendCloudEmail(env, { userId: computer.user_id, ...email, kind: `idle_${kind}`, failure, ...(idempotencyKey ? { idempotencyKey } : {}) }).catch((error: unknown) => {
+  const result = await sendCloudEmail(env, { userId: computer.user_id, ...email, kind: `idle_${kind}`, failure, ...(idempotencyKey ? { idempotencyKey, idleRetry } : {}) }).catch((error: unknown) => {
     logCloud("cloud.idle_cleanup_email_threw", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
     return "failed" as const;
   });
@@ -707,7 +708,9 @@ async function sendWarning(env: CloudEnv, waitUntil: CloudWaitUntil, account: Ac
   const first = computer.idle_emailed_at == null;
   await withBorrowerTitle(env, computer);
   const key = `idle-${computer.instance_id}-${computer.idle_warned_at}-${computer.idle_emailed_at ?? 0}`;
-  const result = await sendStepEmail(env, waitUntil, account, computer, first ? "warning" : "follow_up", idleWarningEmail(computer, state, now), now, key);
+  // A new warning replaces any attempt from a previous idle period.
+  const retry = !state.needsWarning && computer.idle_email_try != null;
+  const result = await sendStepEmail(env, waitUntil, account, computer, first ? "warning" : "follow_up", idleWarningEmail(computer, state, now), now, key, retry);
   if (result === "failed") return false;
   await env.DB.batch([
     env.DB.prepare(`update cloud_computers set idle_emailed_at = ? where instance_id = ? and idle_warned_at is ? and ${EMAIL_CLAIMED_SQL}`)
@@ -1029,10 +1032,10 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     const comp = isCompAccount(account);
     const plan = planIdOf(account);
     // Only for the words to the person, and the gate reads it again: it rests (`stateOf`), and never wakes for a save.
-    const work = await lastSave(env, computer.instance_id, { chats: true, restingOnly: true });
+    const work = await lastSave(env, computer.instance_id, { chats: true, restingOnly: true, idleCheckAt: now });
     if (!work.ok) {
       captureCloudWork(env, computer, "free", "held", workRefusal(work.code), now);
-      await hold(env, waitUntil, fresh, work.reason, work.code, now);
+      await hold(env, waitUntil, fresh, work, now);
       return;
     }
     await logStep(env, computer, "saved", null, now);
@@ -1093,7 +1096,7 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
  * saved doubles the wait before the next (1, 2, 4 ... days, at most 14). The email goes on the first failure
  * only; a retry that fails again just updates the reason and the next try.
  */
-async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, reason: string, code: string, now: number): Promise<void> {
+async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, { reason, code, diagnostic }: SaveRefusal, now: number): Promise<void> {
   const { computer, account, state } = fresh;
   const first = state.held == null;
   const count = (state.held?.count ?? 0) + 1;
@@ -1112,7 +1115,9 @@ async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, reas
   if (BACKUP_STATE_CODES.has(code)) {
     // Expected backup-state hold (`backup_not_current` / `backup_never_saved`): the guard
     // held deletion safely; keep the structured log and drop the noisy Sentry alert.
-    logCloud("cloud.idle_cleanup_held", { instanceId: computer.instance_id, code, first, count });
+    logCloud("cloud.idle_cleanup_held", {
+      instanceId: computer.instance_id, code, first, count, platform: workPlatform(computer), phase: first ? "initial" : "retry", ...diagnostic,
+    });
   } else {
     // Operational failure before delete: worth a Sentry alert.
     reportCloudFailure("cloud.idle_cleanup_save_failed", { instanceId: computer.instance_id, code, first, count });

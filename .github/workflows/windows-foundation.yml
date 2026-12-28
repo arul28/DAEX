@@ -180,6 +180,7 @@ jobs:
           cd apps/desktop && npx vitest run
           src/main/packagedRuntimeSmoke.test.ts
           src/main/services/localRuntime/localRuntimeConnectionPool.test.ts
+          src/main/services/localRuntime/localRuntimeRepair.test.ts
           src/main/services/chat/cursorSdkPool.test.ts
           src/main/services/chat/piSdkPool.test.ts
           src/main/services/adeCloud/cloudPhonePack.test.ts

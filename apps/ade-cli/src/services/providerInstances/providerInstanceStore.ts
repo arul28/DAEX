@@ -1,3 +1,4 @@
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { isClaudePromptCacheTtl, type ClaudePromptCacheTtl } from "../../../../desktop/src/shared/claudePromptCache";
 import { normalizeCompactionSettings, type ProviderCompactionSettings } from "../../../../desktop/src/shared/compactionSettings";
 import fs from "node:fs";
@@ -474,7 +475,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * (`writeFileAtomic`), which changes its inode and mtime. The text is parsed
    * again on each call, so each caller still gets its own copy to change.
    */
-  let cachedText: { ino: number; mtimeMs: number; size: number; raw: string } | null = null;
+  let cachedText: { ino: number; mtimeMs: number; size: number; raw: string; malformed?: boolean } | null = null;
 
   function readRegistryText(): string | null {
     let stat: fs.Stats;
@@ -521,9 +522,15 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       // A torn or hand-edited file must not wedge every provider launch. The
       // machine still has its base identity, so an unreadable registry degrades
       // to "one default account per provider" rather than to an error.
+      parsed = null;
+    }
+    if (!isRecord(parsed)) {
+      if (cachedText && !cachedText.malformed) {
+        cachedText.malformed = true;
+        reportBrainServiceProblem("provider_registry", "malformed");
+      }
       return emptyFile();
     }
-    if (!isRecord(parsed)) return emptyFile();
     const instances: StoredInstance[] = [];
     const seen = new Set<string>();
     for (const entry of Array.isArray(parsed.instances) ? parsed.instances : []) {

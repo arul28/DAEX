@@ -3,6 +3,7 @@ import { refuseSignedOutMachine } from "../machineGrants";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { readClerkUser, type ClerkUserFacts } from "../cloud/email";
 import { logGithubApp } from "../logging";
+import { reportOperationalFailure } from "../operationalFailures";
 import { readBoundedFormData } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, trustedWebClientOrigins } from "../trustedOrigin";
 import {
@@ -785,6 +786,7 @@ async function saveSignIn(
   const { saved, previous } = await saveGrant(rt, row.user_id, user, tokens, "web_flow", Date.now());
   if (!saved) {
     await finishSignIn(rt, row, "failed", "error");
+    reportOperationalFailure("github_app.grant_save_failed");
     return failureResponse(row, "error", how.redirectStatus);
   }
   // C13: one live chain per account. Delete the previous token at GitHub
