@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { cloudCatalogOf } from "../../../shared/adeCloud";
+import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import { cloudAllSizes, cloudTierOfMachine, type CloudSizeId } from "../../../shared/cloudTiers";
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { Dialog } from "../ui/dialog";
@@ -48,7 +49,11 @@ export function CloudTierChangeDialog({
     () => (machine ? cloudTierOfMachine(machine, cloudAllSizes(cloudCatalogOf(account)))?.id ?? null : null),
     [account, machine],
   );
-  const computer = useMemo(() => (machine ? tierChangeComputerOf(machine) : null), [machine]);
+  const laneOnCloud = Boolean(
+    machine?.runnerLaneId
+    && result?.machines.some((entry) => (entry as CloudLaneMachine).lane?.laneId === machine.runnerLaneId),
+  );
+  const computer = useMemo(() => (machine ? tierChangeComputerOf(machine, Date.now(), { laneOnCloud }) : null), [laneOnCloud, machine]);
   // The list answered without this computer: DAEX Cloud out of reach, or the computer gone. A list that
   // couldn't read the computers (`computersUnread`, the web) is out of reach for Grow disk, which needs its
   // disk; a size change still opens (it reads the computer itself, as before).

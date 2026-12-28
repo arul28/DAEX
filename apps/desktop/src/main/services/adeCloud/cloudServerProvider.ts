@@ -57,6 +57,7 @@ import type { CloudSignInAsk } from "../../../shared/cloudMachineActions";
 import {
   CLOUD_ACCESS_REFUSED,
   CloudProviderError,
+  type CloudRunnerLaneState,
   type CloudCreateInstanceInput,
   type CloudExecResult,
   type CloudInstance,
@@ -493,6 +494,11 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         if (error instanceof CloudProviderError && error.status === 404) return;
         throw error;
       }
+    },
+
+    async runnerLane(laneId: string, state: CloudRunnerLaneState): Promise<void> {
+      // A temporary server rollback must not acknowledge a pending deletion.
+      await request("POST", CLOUD_PATHS.runnerLane, { body: { laneId, state } });
     },
 
     async listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]> {

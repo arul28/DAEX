@@ -236,7 +236,9 @@ extension WorkNewChatScreen {
         try await calls.saveFiles(files, target: target)
       }
       ADEHaptics.success()
-      if sessionMode == .chat { noteOpeningMessageSent(chatId: snapshot.launchId, machineKey: target.machineKey) }
+      if sessionMode == .chat {
+        noteOpeningMessageSent(chatId: snapshot.launchId, machineKey: target.machineKey, laneId: existingLane?.id)
+      }
       await onLaunchStarted(snapshot)
       return true
     }

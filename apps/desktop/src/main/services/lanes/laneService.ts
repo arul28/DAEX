@@ -1733,6 +1733,8 @@ export type LaneDeleteTeardownDeps = {
     prepareCloudRunnerRelease?: (laneId: string, ended: "archived" | "deleted") => () => void;
     /** Cancels pending borrowed-computer deletes when a lane's chats are unarchived. */
     cancelCloudRunnerReleaseForSessions?: (sessionIds: readonly string[]) => void;
+    /** A lane was restored or unarchived: cancels its borrowed shared runners' pending cleanup, even with no chats. */
+    restoreCloudRunnerLane?: (laneId: string) => void;
   };
   ptyService?: {
     countActiveForLane: (laneId: string) => number;
@@ -5592,14 +5594,24 @@ export function createLaneService({
 
   /** Bring back the sessions `archiveLaneCore` archived with the lane. Best-effort. */
   const restoreLaneSessions = (laneId: string, laneArchivedAt: string | null): void => {
-    if (!laneArchivedAt) return;
-    try {
-      const restored = teardownDeps?.sessionService?.unarchiveSessionsForLane(laneId, laneArchivedAt) ?? [];
-      if (restored.length > 0) {
-        teardownDeps?.agentChatService?.cancelCloudRunnerReleaseForSessions?.(restored);
+    if (laneArchivedAt) {
+      try {
+        const restored = teardownDeps?.sessionService?.unarchiveSessionsForLane(laneId, laneArchivedAt) ?? [];
+        if (restored.length > 0) {
+          teardownDeps?.agentChatService?.cancelCloudRunnerReleaseForSessions?.(restored);
+        }
+      } catch (error) {
+        logger.warn("lane.unarchive.sessions_restore_failed", {
+          laneId,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
+    }
+    // The lane itself is back: cancel any waiting borrowed-runner cleanup, even when the lane has no chats.
+    try {
+      teardownDeps?.agentChatService?.restoreCloudRunnerLane?.(laneId);
     } catch (error) {
-      logger.warn("lane.unarchive.sessions_restore_failed", {
+      logger.warn("lane.unarchive.cloud_runner_restore_failed", {
         laneId,
         error: error instanceof Error ? error.message : String(error),
       });

@@ -329,7 +329,8 @@ struct WorkChatStartCalls {
     text: String,
     refs: [AgentChatFileRef],
     clientSendId: String,
-    target: WorkChatStartTarget
+    target: WorkChatStartTarget,
+    laneId: String? = nil
   ) async throws -> String? {
     let scope = target.commandScope
     let delivery = try await sync.sendChatMessage(
@@ -340,16 +341,16 @@ struct WorkChatStartCalls {
       targetProjectRootPath: scope.projectRootPath,
       clientSendId: clientSendId
     )
-    noteOpenerSent(sessionId: sessionId, target: target)
+    noteOpenerSent(sessionId: sessionId, target: target, laneId: laneId)
     if case .queued = delivery { return "queued" }
     return nil
   }
 
-  /// Pricing v3: the opener is that chat's proof on a DAEX Cloud computer.
-  /// An account call (no pin), under the chat's fixed `<chat>:opening`
-  /// message id, which the server counts once.
-  func noteOpenerSent(sessionId: String, target: WorkChatStartTarget) {
-    cloudNoteOpeningMessageSent(machineKey: target.machineKey, chatId: sessionId, sync: sync)
+  /// Pricing v3: the opener is that chat's proof on a DAEX Cloud computer or a
+  /// shared runner of its lane. An account call (no pin), under the chat's fixed
+  /// `<chat>:opening` message id, which the server counts once.
+  func noteOpenerSent(sessionId: String, target: WorkChatStartTarget, laneId: String? = nil) {
+    cloudNoteOpeningMessageSent(machineKey: target.machineKey, chatId: sessionId, laneId: laneId, sync: sync)
   }
 
   /// Whether the chat holds the first message sent under `clientSendId`. A
@@ -520,7 +521,8 @@ extension WorkChatStartCalls {
         text: sentText,
         refs: refs,
         clientSendId: UUID().uuidString.lowercased(),
-        target: target
+        target: target,
+        laneId: lane.id
       )
       nameCreatedLane()
       return .chat(chat, lane: lane, sentText: sentText, deliveryState: state, refs: refs)

@@ -535,4 +535,55 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertNil(entry.startError)
     XCTAssertFalse(entry.expired || entry.record?.computerGone == true)
   }
+
+  /// Contract: lane-owned runners carry runnerLaneId/runnerGeneration and never
+  /// a chat owner; they isolate from personal chats sharing the hidden primary
+  /// lane, keep one active generation per owner and OS, and Pricing v3 picks
+  /// one active runner preferring the session's most recent use.
+  func testLaneRunnerDecodingOwnershipGenerationAndAdSelection() throws {
+    func instance(_ json: String) throws -> CloudServerInstance {
+      try JSONDecoder().decode(CloudServerInstance.self, from: Data(json.utf8))
+    }
+    let laneBorrowed = try instance(#"{"id":"inst-lane-runner","name":"DAEX Cloud","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-lane"},"type":"vm","resources":{"cpu":4,"memory":8,"disk":20},"runnerLaneId":"lane-1","runnerChatId":"stale-chat","runnerGeneration":2,"runnerProjectOrigin":"github.com/Acme/App"}"#)
+    XCTAssertEqual(laneBorrowed.runnerLaneId, "lane-1")
+    XCTAssertNil(laneBorrowed.runnerChatId, "a lane-owned runner is never exposed as a chat's property")
+    XCTAssertEqual(laneBorrowed.runnerGeneration, 2)
+    XCTAssertTrue(laneBorrowed.isBorrowed && laneBorrowed.isLaneBorrowed)
+    let laneMachine = try XCTUnwrap(cloudPhoneMachine(from: laneBorrowed))
+    XCTAssertNil(laneMachine.runnerChatId)
+    XCTAssertEqual(laneMachine.runnerLaneId, "lane-1")
+    XCTAssertEqual(laneMachine.runnerGeneration, 2)
+    XCTAssertFalse(laneMachine.noLane, "a lane-owned borrowed computer is not a legacy no-lane computer")
+    let decodedMachine = try JSONDecoder().decode(CloudPhoneMachine.self, from: Data(#"{"instanceId":"inst-direct","state":"running","runnerLaneId":"lane-direct","runnerGeneration":3}"#.utf8))
+    XCTAssertEqual(decodedMachine.runnerLaneId, "lane-direct")
+    XCTAssertNil(decodedMachine.runnerChatId)
+    XCTAssertEqual(decodedMachine.runnerGeneration, 3)
+
+    let laneOld = try instance(#"{"id":"lane-old","name":"DAEX Cloud","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-lane-old"},"runnerLaneId":"lane-1","runnerGeneration":1}"#)
+    let laneNew = try instance(#"{"id":"lane-new","name":"DAEX Cloud","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-lane-new"},"runnerLaneId":"lane-1","runnerGeneration":2}"#)
+    let laneMac = try instance(#"{"id":"lane-mac","name":"DAEX Cloud Mac","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-lane-mac"},"os":"mac","runnerLaneId":"lane-1","runnerGeneration":2}"#)
+    let legacyChat = try instance(#"{"id":"legacy","name":"DAEX Cloud","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-legacy"},"runnerChatId":"chat-personal"}"#)
+    let sleeping = try instance(#"{"id":"sleeping","name":"DAEX Cloud","status":"sleeping","pastDue":false,"metadata":{},"runnerLaneId":"lane-1","runnerGeneration":2}"#)
+
+    XCTAssertEqual(Set(cloudCurrentRunnerInstances([laneOld, laneNew, laneMac, legacyChat]).map(\.id)), ["lane-new", "lane-mac", "legacy"])
+    XCTAssertFalse(cloudRunnerIsOwned(by: laneNew, chatId: "chat-personal", laneId: "lane-1", personalChat: true))
+    XCTAssertTrue(cloudRunnerIsOwned(by: laneNew, chatId: "chat-other", laneId: "lane-1", personalChat: false))
+    XCTAssertFalse(cloudRunnerIsOwned(by: laneNew, chatId: "lane-1", laneId: nil, personalChat: false), "lane rows are never inferred from a chat id")
+    XCTAssertTrue(cloudRunnerIsOwned(by: legacyChat, chatId: "chat-personal", laneId: nil, personalChat: true))
+
+    func active(_ instances: [CloudServerInstance], chat: String, lane: String?, personal: Bool = false, uses: [AgentChatRemoteWorkUse] = [], own: String? = nil) -> String? {
+      cloudActiveRunnerForSession(
+        instances: instances, chatId: chat, laneId: lane, personalChat: personal,
+        recentWork: uses, ownCloudInstanceId: own
+      )?.id
+    }
+    XCTAssertEqual(active([laneOld, laneNew, laneMac, legacyChat], chat: "chat-a", lane: "lane-1"), "lane-new")
+    let usedMac = AgentChatRemoteWorkUse(machineKey: "MK-LANE-MAC", machineName: "Mac", lastStartedAt: "2026-12-28T10:00:00Z")
+    XCTAssertEqual(active([laneNew, laneMac, legacyChat], chat: "chat-a", lane: "lane-1", uses: [usedMac]), "lane-mac")
+    XCTAssertEqual(active([laneNew, legacyChat], chat: "chat-personal", lane: "lane-1", personal: true), "legacy")
+    XCTAssertNil(active([laneNew], chat: "chat-personal", lane: "lane-1", personal: true))
+    XCTAssertNil(active([laneOld, sleeping], chat: "chat-a", lane: "lane-1"))
+    XCTAssertNil(active([laneNew], chat: "chat-a", lane: "lane-1", own: "inst-own"))
+    XCTAssertNil(active([laneNew], chat: "chat-b", lane: "lane-2"))
+  }
 }

@@ -441,7 +441,7 @@ function SessionContextMenuPanel({
     y,
   } = menu;
   const notificationMute = useSessionNotificationMute(session.id);
-  const cloud = useCloudLaneMenu({ laneId: session.laneId, laneName: session.laneName, pin: binding, onClose });
+  const cloud = useCloudLaneMenu({ laneId: session.laneId, laneName: session.laneName, pin: binding, chatId: session.id, onClose });
   // Header and grid rows can outlive their union slice. Check the session's
   // own connection even then. Resting Cloud actions run on the account.
   const remote = binding?.kind === "remote" && !isAdeCloudBinding(binding) ? binding : null;

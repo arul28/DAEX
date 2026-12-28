@@ -112,10 +112,21 @@ struct TerminalSessionScreen: View {
       .onReceive(pasteboardPublisher) { _ in refreshPasteboardState() }
   }
 
-  /// The ADE Cloud lane computer of an agent CLI on screen; nil on the person's own machines.
+  /// The ADE Cloud computer or active borrowed runner of a tracked agent CLI on
+  /// screen. A CLI on a cloud computer covers its own machine; a lane's CLI
+  /// shares one active runner with its lane, chosen stably (most recently used
+  /// here when the summary records it).
   private var sponsoredViewerInstanceId: String? {
-    guard isWatchedAgentCli, syncService.isCloudFleetKey(sessionMachineKey) else { return nil }
-    return syncService.cloudServerInstance(fleetKey: sessionMachineKey)?.id
+    guard isWatchedAgentCli else { return nil }
+    if syncService.isCloudFleetKey(sessionMachineKey) {
+      return syncService.cloudServerInstance(fleetKey: sessionMachineKey)?.id
+    }
+    return syncService.cloudActiveRunner(
+      forChatId: session.id,
+      laneId: session.laneId,
+      personalChat: false,
+      recentWork: syncService.chatSummaryCache[session.id]?.remoteWork ?? []
+    )?.id
   }
 
   private var lifecycleDecorated: some View {

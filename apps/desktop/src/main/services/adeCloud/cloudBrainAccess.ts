@@ -12,6 +12,7 @@ import type { CloudProvider } from "./cloudProvider";
 import { cloudServerFor, getCloudProvider, readCloudAccess, watchCloudAccessForSkills, type CloudAccessDeps } from "./cloudAccess";
 import { cloudInstanceForMachine, wakeCloudMachineForUse } from "./cloudSleep";
 import { withPendingWake } from "./cloudPendingWakes";
+import { resolveCloudRunnerOwner, runnerOwnedBy, type CloudRunnerLaneResolver } from "./cloudRunnerOwner";
 
 /** How long a call waits on the account's computers to tell "asleep" from "offline". */
 const ASLEEP_READ_TIMEOUT_MS = 5_000;
@@ -86,7 +87,17 @@ async function readWithBoundedRetry<T>(
   return null;
 }
 
-export function createCloudBrainAccess(credentials: CloudAccessDeps) {
+export type CloudBrainAccessDeps = CloudAccessDeps & {
+  /** Trusted host resolver from a chat to its lane; null for a confirmed personal chat, throws when unknown. */
+  resolveRunnerLaneId?: CloudRunnerLaneResolver | null;
+};
+
+export type CloudBrainAccessOptions = {
+  resolveRunnerLaneId?: CloudRunnerLaneResolver | null;
+};
+
+export function createCloudBrainAccess(credentials: CloudBrainAccessDeps, options: CloudBrainAccessOptions = {}) {
+  const resolveRunnerLaneId = options.resolveRunnerLaneId ?? credentials.resolveRunnerLaneId ?? null;
   // The brain owns this account here, so its chats' skill listings follow it.
   watchCloudAccessForSkills(credentials);
   const client = (): Promise<CloudProvider | null> => getCloudProvider(credentials);
@@ -223,12 +234,23 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
       }
       if (!instance) return { allowAutoClone: false, verifiedOwn: machine.cloud == null };
       // Require the authoritative server-side runner link (`cloud_chat_runners`),
-      // never untrusted provider metadata.
-      const runnerChat = instance.runnerChatId?.trim() || null;
-      if (runnerChat && callerChatSessionId && runnerChat === callerChatSessionId) {
-        // Borrowed runner wakes must go through approval-gated `cloud.runner_ensure`,
-        // never silently via the generic `machines.call` wake fallback.
-        return { allowAutoClone: true, forbidWake: true, verifiedOwn: false };
+      // never untrusted provider metadata. Lane-owned runners belong to the
+      // resolved lane; legacy rows stay per chat.
+      const runnerLinked = Boolean(instance.runnerLaneId?.trim() || instance.runnerChatId?.trim());
+      if (runnerLinked) {
+        const owner = callerChatSessionId
+          ? await resolveCloudRunnerOwner(callerChatSessionId, resolveRunnerLaneId, (error) => {
+              credentials.logger?.warn("cloud.remote_work_runner_lane_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            })
+          : null;
+        if (owner && runnerOwnedBy(owner, instance)) {
+          if (instance.runnerBusy) throw new Error("This runner is changing size. Try again when it finishes.");
+          // Borrowed runner wakes must go through approval-gated `cloud.runner_ensure`,
+          // never silently via the generic `machines.call` wake fallback.
+          return { allowAutoClone: true, forbidWake: true, verifiedOwn: false };
+        }
       }
       throw privateLaneError(instance.name);
     },

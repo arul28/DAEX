@@ -115,16 +115,72 @@ it. Through DAEX MCP the server does the lookup itself
 ## Running a command in a work copy there
 
 `daex shell start --machine <name> [--wait] -- <command>` runs one command on
-another machine for this chat, with no lane or chat there. That machine keeps a
-**work copy** per chat (`remoteWorkCopyService.ts`): a git worktree under
-`<project>/.ade/remote-work/`, detached at the chat's commit, with the chat's
-uncommitted changes applied as one binary patch; ignored files (deps, builds)
-survive between runs. A new copy waits up to 20 s, else answers
-`work_copy_preparing`.
+another machine. With workspace sync v1, the source brain resolves the actual
+lane from the calling chat or tracked CLI. Its worktree and the target machine
+identify the workspace. A Lead, subagents and other sessions in that lane share
+the same files, while shell ownership stays with the requesting session.
+
+The source uses authenticated machine calls for both directions. The target
+can start from a Git checkout or an empty managed folder. A file inventory
+then accounts for unpushed and dirty content, including binaries larger than
+the legacy patch limit. Git history, remote branches and the source index
+are outside file sync. An empty folder has no Git history. Only Git-backed
+borrowed workspaces use the target project's setup. Pure screen and device
+operations skip code setup.
+
+The first inventory is paged. Later syncs ask for changes since the last
+cursor. A watcher on the source schedules updates and the source checks the
+target for generated files while the session is live. Background reads cannot
+wake the target. A new copy gets a new identity, so even a lost first reply
+cannot turn an empty replacement into a request to delete local files. A
+Cloud move that preserves the copy also preserves this identity.
+
+### Private files and artifacts
+
+Sync skips dependency and build trees, Git and DAEX metadata, ignored files
+and recognized private files such as `.env`. These rules apply to file
+transfer. A hosted Git clone can already include committed files and history.
+Keep secrets out of the repository.
+
+To opt in on the source machine, put a JSON array in
+`<ADE_HOME>/remote-work/grants.json`. Use the lane ID and the exact target
+machine key. Keep the file outside the checkout. For example, the following
+entry shares one local configuration file and includes generated test reports.
+
+```json
+[
+  {
+    "laneId": "your-lane-id",
+    "machineKey": "your-target-machine-key",
+    "privateFiles": [".env.local"],
+    "artifacts": ["test-results"]
+  }
+]
+```
+
+Paths are relative to the lane root. A directory includes its descendants.
+Private grants go from the source to the runner only. Artifact paths sync both
+ways. Every process sharing that workspace can read transferred files. Removing
+a grant stops future transfers. It cannot recall copies already made. Remove
+the remote file and rotate any exposed credential if needed. A new machine
+key requires a new grant. Named external app folders exclude private files.
+
+### Conflicts and recovery
+
+If both versions change, DAEX leaves the checkout and runner files in place
+and records the conflict outside the checkout. Other paths can keep syncing.
+The error gives the location. Review the matching JSON record and the
+`.local.bin` and `.bin` files for local and runner bytes respectively.
+Deletions are null and links are recorded as data. Set the record's
+`resolve` value to `"local"` or `"runner"` and run the command again. A change
+to either version invalidates the choice. Both archived versions stay on disk.
+Sync pauses during Git index changes, merges and rebases.
+
+### Compatibility and command behavior
 
 - **Background.** The shell is archived as soon as it starts, so no list there
   shows it; its owner chat still reads and stops it. Put all steps in one call.
-- **Git moves code (including unpushed commits).** When `HEAD` is already on
+- **Older source brains use the one-way Git path.** When `HEAD` is already on
   `origin/*`, the CLI takes a zero-overhead fast path (commit + remote branch +
   patch). When `HEAD` is not on `origin/*` yet (on your own local computers;
   omitted for `--no-code`, `--code as-is`, and `--machine cloud`), the CLI packs
@@ -154,22 +210,12 @@ survive between runs. A new copy waits up to 20 s, else answers
   (account scope `all`, default ON, person-only in Settings › Your computers)
   is not turned off; busy computers, opted-out computers, `mac_desktop` /
   `app_control`, and DAEX Cloud always ask.
-- **Never lose work there.** Unpushed commits or uncommitted edits made in the
-  copy refuse a sync and name the files. `--code as-is` runs in the copy as it
-  is; `--code fresh` resets anyway (old names `--no-sync`, `--discard`).
-- **As-is says what it ran on.** `--code as-is` sends `remoteWork.reportHead`;
-  the copy's prepare answers `workCopy.copyHead` (`{ head, subject,
-  uncommitted }`, null when git could not read it). The CLI adds
-  `workCopy.asIs` (both commits, `sameCommit`, `warning`) and warns on stderr
-  when the copy is not at the local HEAD, either side has uncommitted changes
-  (untracked, non-ignored files count), or an older machine sent no
-  `copyHead`. A failed as-is call names no commit, so it warns that the
-  failure may come from code that isn't the local HEAD.
-- **Files made there stay**: untracked, non-ignored files the last sync did not
-  write are kept (`filesMadeHere`, listed as `workCopy.keptFiles`) unless the
-  sync would overwrite one.
-- **One synced command at a time** per copy; `--code as-is` runs beside it.
-  Other chats on that machine cannot touch the shell.
+- **Concurrent commands.** A dev server can run while another session
+  prepares a test. The source joins concurrent sync requests for the same
+  workspace. Use `--code as-is` to skip preparation on an existing copy.
+  A live watcher may still change those files. Shared workspaces refuse
+  destructive `--code fresh` resets. Older chat-owned Git copies retain their
+  original reset and single-command rules.
 - **Files.** `daex files push|pull --machine <name> <a> <b>` moves one file to or
   from the copy (4 MiB chunks, 256 MiB, sha256-checked, atomic rename). Remote
   paths are copy-relative; escapes, `.git`, device names and outward links are

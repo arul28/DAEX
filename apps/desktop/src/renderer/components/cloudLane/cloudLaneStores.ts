@@ -172,9 +172,11 @@ export function cloudLaneJobFor(
 ): CloudLaneJobSnapshot | null {
   let best: CloudLaneJobSnapshot | null = null;
   for (const job of all.values()) {
-    const hit = (match.instanceId && (job.instanceId === match.instanceId || job.fromInstanceId === match.instanceId))
-      || (match.laneId && job.laneId === match.laneId);
-    if (!hit) continue;
+    const hitInstance = Boolean(match.instanceId && (job.instanceId === match.instanceId || job.fromInstanceId === match.instanceId));
+    // A known computer is matched by its own instance id first: a lane-owned runner's job
+    // shares the borrowing lane id and must never appear on that lane's own computer.
+    const hitLane = !match.instanceId && Boolean(match.laneId && job.laneId === match.laneId);
+    if (!hitInstance && !hitLane) continue;
     if (!cloudLaneJobVisible(job, now)) continue;
     if (!best || job.updatedAt > best.updatedAt) best = job;
   }

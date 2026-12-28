@@ -7,6 +7,7 @@ import { confirmDialog } from "../ui/dialog";
 import { personErrorText } from "../../lib/format";
 import { isWindowsAbsolutePath } from "../../lib/pathUtils";
 import { useChatRuntimeScope, type ChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatPaneScope } from "./agentChatApi";
 import { planShellBlockRun, shellRunResultMessage, shellRunTerminalTitle } from "./shellCodeBlockRun";
 import { requestChatTerminalFocus } from "./chatTerminalFocus";
 import { CODE_BLOCK_ACTION_BUTTON_CLASS, CODE_BLOCK_ACTION_BUTTON_STYLE } from "./codeBlockActionButton";
@@ -16,7 +17,7 @@ import { wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 import { newClientSendId } from "../../../shared/adeCloud/chatQueue";
-import { noteCloudAdsSentInChat } from "../../state/cloudAdsSent";
+import { noteCloudAdsSentInChat, type CloudAdsProofSessionContext } from "../../state/cloudAdsSent";
 import { chatSendReach } from "../../state/cloudSavedChats";
 import { savedChatAwareAgentChatApi, sendWithCloudWakeMark } from "../../state/cloudSavedChatsSync";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
@@ -56,6 +57,8 @@ type ShellRun = {
   id: number;
   /** The chat it ran for, and the machine everything about it is addressed to. */
   sessionId: string;
+  /** Proof context of the sending chat: its real lane (null for personal), never its internal workspace lane. */
+  proofContext: CloudAdsProofSessionContext;
   pin: OpenProjectBinding | null;
   script: string;
   language: string;
@@ -162,6 +165,7 @@ async function startRun(args: {
   key: string;
   blockId: string;
   scope: ChatRuntimeScope & { sessionId: string; laneId: string };
+  proofContext: CloudAdsProofSessionContext;
   folder: string;
   plan: { script: string; command: string; args: string[] };
   language: string;
@@ -175,6 +179,7 @@ async function startRun(args: {
   setRun(key, {
     id,
     sessionId: scope.sessionId,
+    proofContext: args.proofContext,
     pin,
     script: plan.script,
     language: args.language,
@@ -379,7 +384,7 @@ async function sendRunOutput(key: string): Promise<void> {
       });
       const clientSendId = newClientSendId();
       await withChatPin(run.pin, (chatPin) => chatApi.send({ sessionId: run.sessionId, text, clientSendId, sentByUser: true }, chatPin));
-      noteCloudAdsSentInChat(run.pin, run.sessionId, clientSendId);
+      noteCloudAdsSentInChat(run.pin, run.sessionId, clientSendId, run.proofContext);
       return resolvedOutput;
     });
     updateRun(key, run.id, { capturedOutput: output, send: { kind: "sent" } });
@@ -415,6 +420,7 @@ function blockedReason(scope: ChatRuntimeScope): string | null {
 /** The Run control beside Copy. Rendered only once the block is armed. */
 export function ShellCodeBlockRunButton({ code, language }: { code: string; language: string }) {
   const scope = useChatRuntimeScope();
+  const paneScope = useChatPaneScope();
   const reveal = useContext(ChatTerminalRevealContext);
   // The chat's machine as the chat found it: a sleeping cloud computer wakes
   // on the person's click, an unreachable machine stays "offline".
@@ -501,6 +507,10 @@ export function ShellCodeBlockRunButton({ code, language }: { code: string; lang
       key: runKey(sessionId, language, code),
       blockId: blockIdentity(language, code),
       scope: { ...scope, sessionId, laneId },
+      proofContext: {
+        laneId: paneScope?.kind === "personal" ? null : laneId,
+        ...(paneScope?.kind === "personal" ? { surface: "personal" as const } : {}),
+      },
       folder,
       plan,
       language,

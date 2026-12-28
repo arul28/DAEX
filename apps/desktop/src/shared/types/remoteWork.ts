@@ -52,6 +52,7 @@ export const REMOTE_WORK_FILE_CHUNK_BYTES = 4 * 1024 * 1024;
  * `folder_apply`; `folder_installed` records the package lists an install there used.
  */
 export const REMOTE_WORK_FILE_OPS = [
+  "workspace", "folder_workspace",
   "push_begin", "push_chunk", "push_commit", "push_abort", "pull_stat", "pull_chunk", "folder_state", "folder_apply", "folder_installed",
 ] as const;
 export type RemoteWorkFileOp = (typeof REMOTE_WORK_FILE_OPS)[number];

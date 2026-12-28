@@ -496,7 +496,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // Moving a kept ADE Cloud lane to this machine brings its branch and every chat here and
   // then forgets the lane on ADE Cloud: the person's call, as a batch move of chats is.
   // Answering an agent's size request or out-of-chat approval card is the person's: an agent never answers its own card.
-  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer", "pending_approvals", "respond_approval"],
+  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer", "pending_approvals", "respond_approval", "runner_membership_register"],
   // An agent asking to move a chat or batch must not approve its own request.
   // Only a person's client hosts an MCP App, so only it may pass an app's call on.
   chat: [
@@ -627,7 +627,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
     "access", "status", "list", "hours", "limits", "sleep", "wake", "computer_sign_in", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
     "pending_approvals", "respond_approval",
-    "runner_status", "runner_ensure", "runner_stop",
+    "runner_status", "runner_ensure", "runner_stop", "runner_membership_register",
   ],
   account_vault: ["get", "set", "remove", "list", "sync", "setWhere"],
   // The account's settings (the MCP servers, presets, notifications), from a
@@ -1663,7 +1663,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // The person's client answers it on the chat's machine (user-only, above), and the agent is told.
     "tier_request", "tier_request_answer", "pending_approvals", "respond_approval",
     // Borrowed DAEX Cloud runners for offloading heavy tools from a local chat.
-    "runner_status", "runner_ensure", "runner_stop",
+    "runner_status", "runner_ensure", "runner_stop", "runner_membership_register",
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat; it installs nothing.
     "recommend",
     // Clear a cloud computer's caches: the person from the dashboard; an agent asks the person with a card.

@@ -1,10 +1,10 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
 import { CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
-import { runDeleteAsks } from "../src/cloud/deleteAsks";
+import { releaseLaneRunnerComputers, runDeleteAsks } from "../src/cloud/deleteAsks";
 import { deleteThroughGate } from "../src/cloud/deleteGate";
 import { failUnjoinedLaunches } from "../src/cloud/launches";
-import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived, runLaneArchives } from "../src/cloud/laneArchive";
+import { archiveLaneRunners, cancelLaneRunnerCleanup, routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived, runLaneArchives } from "../src/cloud/laneArchive";
 import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackups";
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
 import { CloudProviderError, type CloudEvent, type CloudProvider } from "../src/cloud/provider";
@@ -471,4 +471,141 @@ it("frees what an archived chat borrowed only when nothing on it is saved work, 
   await tell(true);
   expect(deleted).toEqual(["abcde12345"]);
   expect(await kept()).toEqual([]);
+});
+
+const laneRunner = (instanceId: string, chatId: string, laneId: string, userId = "user-1") =>
+  exec("insert into cloud_chat_runners (instance_id, user_id, chat_id, lane_id, created_at) values (?, ?, ?, ?, 1)", instanceId, userId, chatId, laneId);
+const archivedRunnerCount = async () => (await env.DB.prepare("select count(*) as n from cloud_lane_archives where lane_id = '' and runner_lane_id is not null").first<{ n: number }>())!.n;
+
+it("old chat archive cleanup never archives or frees a shared lane runner", async () => {
+  exec("update cloud_computers set lane_id = null, status = 'sleeping'");
+  providerStatus = "sleeping";
+  laneRunner("abcde12345", "chat-1", "lane-1");
+  await report(REPORT, null, { lanes: [{ laneId: "main", state: "clean" }] });
+  await rest(REPORT);
+  await routeRunnerChatsArchived(new Request("https://directory.test/", { method: "POST", body: JSON.stringify({ chatIds: ["chat-1"], archived: true }) }), env, "user-1", NOW);
+  expect(await archivedRunnerCount()).toBe(0);
+  await tick(NOW + 60 * 60_000);
+  expect(deleted).toEqual([]);
+  expect(await env.DB.prepare("select lane_id from cloud_computers where instance_id = 'abcde12345'").first()).toEqual({ lane_id: null });
+});
+
+it("archives a lane's shared runners by owner and lane, frees only after a complete resting save with no saved work, and unarchive cancels it", async () => {
+  exec("update cloud_computers set lane_id = null");
+  laneRunner("abcde12345", "chat-1", "lane-1");
+  await report(REPORT, null, { lanes: [{ laneId: "main", state: "clean" }], ignoredSaved: false });
+  await rest(REPORT);
+  expect(await archiveLaneRunners(env, "user-2", "lane-1", true, NOW)).toBe(0);
+  expect(await archiveLaneRunners(env, "user-1", "lane-2", true, NOW)).toBe(0);
+  expect(await archiveLaneRunners(env, "user-1", "lane-1", true, NOW)).toBe(1);
+  expect(await archivedRunnerCount()).toBe(1);
+  await tick(NOW + 60_000);
+  expect(deleted, "a save that left out ignored files").toEqual([]);
+
+  await report(REPORT, null, { lanes: [{ laneId: "main", state: "clean" }] });
+  await rest(REPORT);
+  exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, updated_at) values ('user-1', 'key-a', 'main', 'upload', 1)");
+  await tick(NOW + 120_000);
+  expect(deleted, "work that no lane could get back").toEqual([]);
+  exec("delete from cloud_lane_backups");
+  exec("insert into cloud_chat_messages (user_id, machine_key, chat_id, message_id, instance_id, state, seq, body_sealed, created_at, updated_at) values ('user-1', 'key-a', 'chat-1', 'm1', 'abcde12345', 'queued', 1, '', 1, 1)");
+  await tick(NOW + 180_000);
+  expect(deleted, "a pending message").toEqual([]);
+  exec("delete from cloud_chat_messages");
+
+  // Unarchive cancels pending cleanup; re-archive gets it back, and restore's cancel removes it too.
+  expect(await archiveLaneRunners(env, "user-1", "lane-1", false, NOW + 240_000)).toBe(1);
+  expect(await archivedRunnerCount()).toBe(0);
+  await tick(NOW + 300_000);
+  expect(deleted).toEqual([]);
+  expect(await archiveLaneRunners(env, "user-1", "lane-1", true, NOW + 360_000)).toBe(1);
+  expect(await cancelLaneRunnerCleanup(env, "user-1", "lane-1")).toEqual({ archives: 1, asks: 0 });
+  await tick(NOW + 400_000);
+  expect(deleted).toEqual([]);
+  expect(await archiveLaneRunners(env, "user-1", "lane-1", true, NOW + 420_000)).toBe(1);
+  await tick(NOW + 480_000);
+  expect(deleted).toEqual(["abcde12345"]);
+  expect(await archivedRunnerCount(), "the close takes the archive row").toBe(0);
+});
+
+it("a deleted lane queues scoped deletes for shared runners through the save gate, and restore cancels pending cleanup", async () => {
+  exec("update cloud_computers set lane_id = null, status = 'sleeping'");
+  providerStatus = "sleeping";
+  laneRunner("abcde12345", "chat-1", "lane-1");
+  exec(`insert into cloud_launches (launch_id, user_id, kind, state, runner_chat_id, runner_lane_id, created_at, updated_at, expires_at)
+    values ('lane-launch', 'user-1', 'runner', 'joining', 'chat-1', 'lane-1', 1, 1, ?)`, NOW * 2);
+  exec(`insert into cloud_launches (launch_id, user_id, kind, state, runner_chat_id, created_at, updated_at, expires_at)
+    values ('chat-launch', 'user-1', 'runner', 'joining', 'chat-1', 1, 1, ?)`, NOW * 2);
+  expect(await releaseLaneRunnerComputers(env, "user-2", "lane-1", NOW)).toEqual({ cancelledLaunches: 0, asked: 0 });
+  expect(await releaseLaneRunnerComputers(env, "user-1", "lane-1", NOW)).toEqual({ cancelledLaunches: 1, asked: 1 });
+  expect((await env.DB.prepare("select launch_id, state from cloud_launches order by launch_id").all<{ launch_id: string; state: string }>()).results)
+    .toEqual([{ launch_id: "chat-launch", state: "joining" }, { launch_id: "lane-launch", state: "cancelled" }]);
+  expect(await env.DB.prepare("select lane_id, chat_id, asked_at, next_at from cloud_delete_asks where instance_id = 'abcde12345'").first())
+    .toEqual({ lane_id: "lane-1", chat_id: null, asked_at: null, next_at: NOW });
+
+  await report(REPORT, null, { lanes: [{ laneId: "main", state: "clean" }], ignoredSaved: false });
+  await rest(REPORT);
+  expect(await runDeleteAsks(env, provider, NOW + 60_000), "its work can't be saved").toBe(0);
+  expect(deleted).toEqual([]);
+  expect(await env.DB.prepare("select 1 from cloud_delete_asks where instance_id = 'abcde12345'").first()).not.toBeNull();
+
+  // Restoring the lane cancels a pending ask before the next tick can delete it.
+  expect(await cancelLaneRunnerCleanup(env, "user-1", "lane-1")).toEqual({ archives: 0, asks: 1 });
+  expect(await runDeleteAsks(env, provider, NOW + 20 * 60_000)).toBe(0);
+  expect(deleted).toEqual([]);
+  expect(await env.DB.prepare("select 1 from cloud_delete_asks").first()).toBeNull();
+
+  // Deleting it again saves first, then the gate deletes it.
+  expect(await releaseLaneRunnerComputers(env, "user-1", "lane-1", NOW + 30 * 60_000)).toEqual({ cancelledLaunches: 0, asked: 1 });
+  await report(REPORT, null, { lanes: [{ laneId: "main", state: "clean" }] });
+  await rest(REPORT);
+  expect(await runDeleteAsks(env, provider, NOW + 32 * 60_000)).toBe(1);
+  expect(deleted).toEqual(["abcde12345"]);
+  expect(await env.DB.prepare("select 1 from cloud_delete_asks").first()).toBeNull();
+});
+
+it("a stale chat delete ask never deletes a shared lane runner", async () => {
+  exec("update cloud_computers set lane_id = null, status = 'sleeping'");
+  providerStatus = "sleeping";
+  laneRunner("abcde12345", "chat-1", "lane-1");
+  await report(REPORT, null, { lanes: [{ laneId: "main", state: "clean" }] });
+  await rest(REPORT);
+  exec("insert into cloud_delete_asks (instance_id, user_id, chat_id, next_at) values ('abcde12345', 'user-1', 'chat-1', 0)");
+  expect(await runDeleteAsks(env, provider, NOW + 60_000)).toBe(0);
+  expect(deleted).toEqual([]);
+  expect(await env.DB.prepare("select chat_id, lane_id, asked_at from cloud_delete_asks where instance_id = 'abcde12345'").first())
+    .toEqual({ chat_id: "chat-1", lane_id: null, asked_at: null });
+});
+
+it("applies the parent brain's archive and reopen reports to its shared runner", async () => {
+  exec(`insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+    values ('rjklm12345', 'user-1', 'key-b', 'Runner', 'default', 2, 4, 20, 1000, 'sleeping', ?, ?)`, NOW, NOW);
+  laneRunner("rjklm12345", "chat-1", "lane-1");
+  await report(REPORT, NOW);
+  expect(await archivedRunnerCount()).toBe(1);
+  await report(REPORT, null);
+  expect(await archivedRunnerCount()).toBe(0);
+  expect(deleted).toEqual([]);
+});
+
+it("keeps an existing server-owned lane's own computer archive working and archives its shared runners with it", async () => {
+  await report(REPORT, null, { lanes: [{ laneId: "lane-1", state: "clean" }], lanesInUse: ["lane-1"] });
+  await rest(REPORT);
+  exec(
+    `insert into cloud_computers (instance_id, user_id, machine_key, lane_id, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at, backup_report_id, backup_report_state, backup_rest_at)
+     values ('rjklm12345', 'user-1', 'key-b', null, 'Runner box', 'default', 2, 4, 20, 1000, 'sleeping', ?, ?, ?, 'current', ?)`,
+    NOW, NOW, REPORT, NOW,
+  );
+  exec("insert into cloud_computer_saves (instance_id, user_id, report_id, all_saved, ignored_saved, lanes_in_use) values ('rjklm12345', 'user-1', ?, 1, 1, '[]')", REPORT);
+  laneRunner("rjklm12345", "chat-1", "lane-1");
+  providerStatus = "sleeping";
+
+  expect(await archive("lane-1", true)).toBe(200);
+  expect(deleted, "the lane's own resting computer goes at once").toEqual(["abcde12345"]);
+  expect(await kept()).toEqual([["lane-1", NOW]]);
+  expect((await env.DB.prepare("select lane_id, runner_lane_id from cloud_lane_archives where instance_id = 'rjklm12345'").first()))
+    .toEqual({ lane_id: "", runner_lane_id: "lane-1" });
+  expect((await env.DB.prepare("select lane_id from cloud_computers where instance_id = 'rjklm12345'").first())).toEqual({ lane_id: null });
+  await tick(NOW + 60_000);
+  expect(deleted).toEqual(["abcde12345", "rjklm12345"]);
 });

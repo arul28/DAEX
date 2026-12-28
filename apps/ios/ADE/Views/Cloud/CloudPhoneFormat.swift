@@ -788,15 +788,24 @@ func cloudBorrowedDeleteSentence(
   subject: CloudBorrowedDeleteSubject
 ) -> String? {
   guard !borrowed.isEmpty else { return nil }
+  let laneOwned = borrowed.contains { $0.isLaneBorrowed }
+  let onlyLaneOwned = borrowed.allSatisfy(\.isLaneBorrowed)
   let owner: String
   switch subject {
   case .chat: owner = "this chat borrowed"
   case .sideChat: owner = "the side chat borrowed"
   case .chats: owner = "these chats borrowed"
   case .session: owner = "this session borrowed"
-  case .lane: owner = "this lane's chats borrowed"
-  case .lanes: owner = "these lanes' chats borrowed"
-  case .computer: owner = "this computer's chats borrowed"
+  case .lane:
+    owner = laneOwned
+      ? (onlyLaneOwned ? "this lane borrowed" : "this lane or its chats borrowed")
+      : "this lane's chats borrowed"
+  case .lanes:
+    owner = laneOwned
+      ? (onlyLaneOwned ? "these lanes borrowed" : "these lanes or their chats borrowed")
+      : "these lanes' chats borrowed"
+  case .computer:
+    owner = laneOwned ? "this computer's lane or chats borrowed" : "this computer's chats borrowed"
   case .scout: owner = "this scout borrowed"
   }
   return "This also deletes \(cloudBorrowedPhrase(borrowed)) \(owner). \(cloudBorrowedFilesGo(borrowed.count))"
@@ -818,8 +827,14 @@ enum CloudBorrowedDeleteWords {
     ownComputer.map { "This chat and its \($0) stay." } ?? "This chat and the code on its machine stay."
   }
 
+  /// What stays when a lane owns the borrowed runner: the lane and every chat in it.
+  static func laneStays(ownComputer: String?) -> String {
+    ownComputer.map { "This lane, its chats and its \($0) stay." } ?? "This lane and its chats stay."
+  }
+
   /// In a list of computers.
   static let borrowerStays = "The chat that borrowed it stays."
+  static let laneBorrowerStays = "The lane that borrowed it stays."
 
   static func message(stays: String) -> String {
     "\(cloudBorrowedFilesGo(1)) It stops and uses no more credits. \(stays)"
@@ -827,6 +842,7 @@ enum CloudBorrowedDeleteWords {
 
   /// Where only the computer goes and no price shows (the computer limit).
   static let goes = "\(cloudBorrowedFilesGo(1)) \(borrowerStays)"
+  static let laneGoes = "\(cloudBorrowedFilesGo(1)) \(laneBorrowerStays)"
 }
 
 /// "the DAEX Cloud Mac", "the DAEX Cloud computer and DAEX Cloud Mac".

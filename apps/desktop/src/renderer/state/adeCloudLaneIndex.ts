@@ -1,8 +1,9 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useRef, useSyncExternalStore } from "react";
 import type { CloudMachine } from "../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../shared/cloudLaneLaunch";
 import { cloudComputerRestartOf, type CloudComputerRestart } from "../../shared/cloudComputerChange";
 import { laneComputersOf, parseSavedLaneComputers, savedLaneComputers, type LaneComputer } from "../../shared/laneComputer";
+import { sameMachineKey } from "../../shared/machineAddress";
 import { accountScopedCopy } from "./accountScopedStorage";
 import { CLOUD_MAC_NAME, cloudMacPhaseOf, type CloudMacPhase } from "../../shared/cloudMac";
 import type { CloudComputerAction } from "../../../../account-directory/src/cloud/contract";
@@ -62,14 +63,48 @@ export type AdeCloudComputerFacts = {
  */
 export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true; signedOut?: true; facts?: AdeCloudComputerFacts };
 
-/** A borrowed DAEX Cloud runner computer owned by a chat (`runnerChatId`). */
+/** Who owns a borrowed DAEX Cloud runner computer: one legacy chat, or one lane. */
+export type CloudRunnerOwner =
+  | { kind: "chat"; chatId: string }
+  | { kind: "lane"; laneId: string };
+
+/** The owner a cloud machine's runner fields name, or null for every other computer. A lane owner is never exposed as a chat owner. */
+export function cloudRunnerOwnerOf(machine: {
+  runnerChatId?: string | null;
+  runnerLaneId?: string | null;
+}): CloudRunnerOwner | null {
+  const laneId = machine.runnerLaneId?.trim();
+  if (laneId) return { kind: "lane", laneId };
+  const chatId = machine.runnerChatId?.trim();
+  if (chatId) return { kind: "chat", chatId };
+  return null;
+}
+
+/** Whether a cloud machine is a borrowed runner (owned by a chat or by a lane). */
+export function isCloudRunnerMachine(machine: {
+  runnerChatId?: string | null;
+  runnerLaneId?: string | null;
+}): boolean {
+  return cloudRunnerOwnerOf(machine) != null;
+}
+
+/**
+ * A borrowed DAEX Cloud runner computer. A legacy per-chat runner is owned by
+ * `chatId` (`laneId` is null); a lane-owned runner is owned by `laneId`
+ * (`chatId` is null, never faked). `runnerGeneration` changes on replacement.
+ */
 export type AdeCloudRunnerComputer = AdeCloudComputerFacts & {
   instanceId: string;
-  chatId: string;
+  /** The legacy per-chat owner; null when a lane owns this runner. */
+  chatId: string | null;
+  /** The lane owner; null for a legacy chat-owned runner. */
+  laneId: string | null;
   name: string;
   projectOrigin: string | null;
   machineKey: string | null;
-  /** The cloud computers its chat lives on, as the server said. */
+  /** The active instance generation for this owner and OS; null when the server didn't say. */
+  runnerGeneration: number | null;
+  /** The cloud computers the owning chat lives on, as the server said. */
   chatInstanceIds?: readonly string[];
 };
 
@@ -120,12 +155,21 @@ const VALID_CLOUD_MACHINE_STATES: ReadonlySet<string> = new Set([
   "running", "starting", "stopped", "error", "deleting",
 ]);
 
+function runnerGenerationOf(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 function parseSavedCloudRunners(raw: unknown): AdeCloudRunnerComputer[] {
   if (!Array.isArray(raw)) return [];
-  return raw.flatMap((entry: unknown) => {
+  const parsed = raw.flatMap((entry: unknown) => {
     if (!entry || typeof entry !== "object") return [];
     const row = entry as Record<string, unknown>;
-    if (typeof row.instanceId !== "string" || !row.instanceId || typeof row.chatId !== "string" || !row.chatId) return [];
+    if (typeof row.instanceId !== "string" || !row.instanceId) return [];
+    const rawLane = typeof row.laneId === "string" ? row.laneId : row.runnerLaneId;
+    const laneId = typeof rawLane === "string" && rawLane.trim() ? rawLane.trim() : null;
+    const rawChat = typeof row.chatId === "string" ? row.chatId : row.runnerChatId;
+    const chatId = laneId ? null : typeof rawChat === "string" && rawChat.trim() ? rawChat.trim() : null;
+    if (!laneId && !chatId) return [];
     // Never restore an awake state (`running`/`starting`) from localStorage before a
     // live read confirms the runner is still awake; otherwise a local chat could send
     // text to sponsored-card selection for a runner that already slept or was deleted.
@@ -135,15 +179,18 @@ function parseSavedCloudRunners(raw: unknown): AdeCloudRunnerComputer[] {
     const state: CloudMachine["state"] = savedState === "running" || savedState === "starting" ? "stopped" : savedState;
     return [{
       instanceId: row.instanceId,
-      chatId: row.chatId,
+      chatId,
+      laneId,
       name: typeof row.name === "string" && row.name.trim() ? row.name.trim() : ADE_CLOUD_NAME,
       projectOrigin: typeof row.projectOrigin === "string" ? row.projectOrigin : null,
       machineKey: typeof row.machineKey === "string" && row.machineKey ? row.machineKey : null,
+      runnerGeneration: runnerGenerationOf(row.runnerGeneration),
       state,
       ...(row.os === "mac" ? { os: "mac" as const } : {}),
       ...(Array.isArray(row.chatInstanceIds) ? { chatInstanceIds: row.chatInstanceIds.filter((id): id is string => typeof id === "string") } : {}),
     }];
   });
+  return activeRunnerGeneration(parsed);
 }
 
 // This computer's copy, for the account signed in here only (`accountScopedStorage.ts`):
@@ -194,7 +241,7 @@ function signature(
   return [
     ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.signedOut ? 1 : 0, computer.restart ?? "", computer.updateFailed ?? "", computer.formerMachineKeys?.join(",") ?? ""].join("\u0001")),
     ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}\u0001${computer.signedOut ? 1 : 0}\u0001${computer.facts ? factsSignature(computer.facts) : ""}`),
-    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.chatInstanceIds?.join(",") ?? "?"}\u0001${factsSignature(runner)}`),
+    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId ?? ""}\u0001${runner.laneId ?? ""}\u0001${runner.runnerGeneration ?? ""}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.chatInstanceIds?.join(",") ?? "?"}\u0001${factsSignature(runner)}`),
   ].join("\u0002");
 }
 
@@ -240,20 +287,24 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
       machineKey: machine.machineKey?.trim() || null,
       ...((machine as CloudLaneMachine).lane ? { hasLane: true as const } : {}),
       ...(machine.signedOut ? { signedOut: true as const } : {}),
-      ...(!(machine as CloudLaneMachine).lane && !machine.runnerChatId ? { facts: factsOf(machine) } : {}),
+      ...(!(machine as CloudLaneMachine).lane && !cloudRunnerOwnerOf(machine) ? { facts: factsOf(machine) } : {}),
     }))
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
-  const runners: AdeCloudRunnerComputer[] = machines
-    .filter((machine) => Boolean(machine.runnerChatId))
-    .map((machine): AdeCloudRunnerComputer => ({
+  const runners: AdeCloudRunnerComputer[] = activeRunnerGeneration(machines.flatMap((machine): AdeCloudRunnerComputer[] => {
+    const owner = cloudRunnerOwnerOf(machine);
+    if (!owner) return [];
+    return [{
       ...factsOf(machine),
       instanceId: machine.instanceId,
-      chatId: machine.runnerChatId!,
+      chatId: owner.kind === "chat" ? owner.chatId : null,
+      laneId: owner.kind === "lane" ? owner.laneId : null,
       name: machine.name?.trim() || (machine.os === "mac" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME),
       projectOrigin: machine.runnerProjectOrigin ?? null,
       machineKey: machine.machineKey?.trim() || null,
+      runnerGeneration: runnerGenerationOf(machine.runnerGeneration),
       ...(machine.runnerChatInstanceIds ? { chatInstanceIds: machine.runnerChatInstanceIds } : {}),
-    }))
+    }];
+  }))
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
   noteCloudLaneComputers(computers, cloudComputers, runners);
 }
@@ -277,6 +328,8 @@ function noteCloudLaneComputers(
     runners: runners.map((r) => ({
       instanceId: r.instanceId,
       chatId: r.chatId,
+      laneId: r.laneId,
+      runnerGeneration: r.runnerGeneration,
       name: r.name,
       projectOrigin: r.projectOrigin,
       machineKey: r.machineKey,
@@ -535,7 +588,50 @@ function runnerPriority(runner: AdeCloudRunnerComputer): number {
   return 2;
 }
 
-/** All live (non-deleting) borrowed DAEX Cloud runners owned by any chat in `chatIds`, running first. */
+function runnerOsOf(runner: Pick<AdeCloudRunnerComputer, "os">): "linux" | "mac" {
+  return runner.os === "mac" ? "mac" : "linux";
+}
+
+function runnerOwnerKeyOf(runner: AdeCloudRunnerComputer): string {
+  if (runner.laneId) return `lane:${runner.laneId}`;
+  if (runner.chatId) return `chat:${runner.chatId}`;
+  return "";
+}
+
+/** One active generation per owner and OS: an older generation never stands beside the replacement. */
+function activeRunnerGeneration(runners: readonly AdeCloudRunnerComputer[]): AdeCloudRunnerComputer[] {
+  const groups = new Map<string, AdeCloudRunnerComputer[]>();
+  for (const runner of runners) {
+    const key = `${runnerOwnerKeyOf(runner)}\u0000${runnerOsOf(runner)}`;
+    const group = groups.get(key);
+    if (group) group.push(runner);
+    else groups.set(key, [runner]);
+  }
+  const out: AdeCloudRunnerComputer[] = [];
+  for (const group of groups.values()) {
+    const generations = group.map((runner) => runner.runnerGeneration).filter((value): value is number => value != null);
+    if (!generations.length) {
+      out.push(...group);
+      continue;
+    }
+    const newest = Math.max(...generations);
+    out.push(...group.filter((runner) => runner.runnerGeneration === newest));
+  }
+  return out;
+}
+
+function sortCloudRunners(runners: readonly AdeCloudRunnerComputer[], preferLane = false): AdeCloudRunnerComputer[] {
+  const ownerRank = (runner: AdeCloudRunnerComputer) => (runner.laneId != null ? 0 : 1);
+  return runners.slice().sort(
+    (a, b) => runnerPriority(a) - runnerPriority(b)
+      || (preferLane ? ownerRank(a) - ownerRank(b) : 0)
+      || ((a.os === "mac" ? 1 : 0) - (b.os === "mac" ? 1 : 0))
+      || (b.runnerGeneration ?? -1) - (a.runnerGeneration ?? -1)
+      || a.instanceId.localeCompare(b.instanceId),
+  );
+}
+
+/** All live (non-deleting) legacy chat-owned DAEX Cloud runners owned by any chat in `chatIds`, running first. */
 export function cloudRunnersForChats(
   chatIds: Iterable<string | null | undefined>,
   runners: readonly AdeCloudRunnerComputer[] = state.runners,
@@ -547,16 +643,12 @@ export function cloudRunnersForChats(
     if (id) ids.add(id);
   }
   if (ids.size === 0) return EMPTY_RUNNERS;
-  const matching = runners.filter((runner) => ids.has(runner.chatId) && runner.state !== "deleting");
+  const matching = runners.filter((runner) => runner.chatId != null && runner.laneId == null && ids.has(runner.chatId) && runner.state !== "deleting");
   if (!matching.length) return EMPTY_RUNNERS;
-  return matching.sort(
-    (a, b) => runnerPriority(a) - runnerPriority(b)
-      || ((a.os === "mac" ? 1 : 0) - (b.os === "mac" ? 1 : 0))
-      || a.instanceId.localeCompare(b.instanceId),
-  );
+  return sortCloudRunners(activeRunnerGeneration(matching));
 }
 
-/** All live (non-deleting) borrowed DAEX Cloud runners owned by `chatId`, running first. */
+/** All live (non-deleting) legacy chat-owned DAEX Cloud runners owned by `chatId`, running first. */
 export function cloudRunnersForChat(
   chatId: string | null | undefined,
   runners: readonly AdeCloudRunnerComputer[] = state.runners,
@@ -566,24 +658,137 @@ export function cloudRunnersForChat(
   return cloudRunnersForChats([id], runners);
 }
 
+/** All live (non-deleting) lane-owned DAEX Cloud runners owned by any lane in `laneIds`, running first. */
+export function cloudRunnersForLanes(
+  laneIds: Iterable<string | null | undefined>,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+): readonly AdeCloudRunnerComputer[] {
+  if (!runners.length) return EMPTY_RUNNERS;
+  const ids = new Set<string>();
+  for (const raw of laneIds) {
+    const id = raw?.trim();
+    if (id) ids.add(id);
+  }
+  if (ids.size === 0) return EMPTY_RUNNERS;
+  const matching = runners.filter((runner) => runner.laneId != null && runner.chatId == null && ids.has(runner.laneId) && runner.state !== "deleting");
+  if (!matching.length) return EMPTY_RUNNERS;
+  return sortCloudRunners(activeRunnerGeneration(matching));
+}
+
+/** All live (non-deleting) lane-owned DAEX Cloud runners owned by `laneId`, running first. */
+export function cloudRunnersForLane(
+  laneId: string | null | undefined,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+): readonly AdeCloudRunnerComputer[] {
+  const id = laneId?.trim();
+  if (!id) return EMPTY_RUNNERS;
+  return cloudRunnersForLanes([id], runners);
+}
+
 /**
- * The currently active (`running` or `starting`) borrowed DAEX Cloud runner
- * owned by `chatId`, or null when all runners are asleep/stopped/errored.
- * Used for Pricing v3 ads & disclosure so a local chat NEVER discloses text
- * or sends ad proofs after its runner has gone to sleep.
+ * All live (non-deleting) borrowed runners a session can see: its legacy
+ * chat-owned runners and, only for a real lane id, its lane's shared runners.
+ * Personal chats pass no lane: their internal workspace lane is never a lane
+ * owner. One active generation per owner and OS is kept; the result is
+ * deduplicated by instance id.
  */
-export function activeCloudRunnerForChat(
+export function cloudRunnersForSession(
   chatId: string | null | undefined,
+  laneId: string | null | undefined,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+): readonly AdeCloudRunnerComputer[] {
+  if (!runners.length) return EMPTY_RUNNERS;
+  const chat = chatId?.trim() ?? "";
+  const lane = laneId?.trim() ?? "";
+  if (!chat && !lane) return EMPTY_RUNNERS;
+  const byInstance = new Map<string, AdeCloudRunnerComputer>();
+  for (const runner of runners) {
+    if (runner.state === "deleting") continue;
+    const ownedByChat = Boolean(chat && runner.chatId === chat && runner.laneId == null);
+    const ownedByLane = Boolean(lane && runner.laneId === lane && runner.chatId == null);
+    if (!ownedByChat && !ownedByLane) continue;
+    byInstance.set(runner.instanceId, runner);
+  }
+  if (byInstance.size === 0) return EMPTY_RUNNERS;
+  return sortCloudRunners(activeRunnerGeneration([...byInstance.values()]), true);
+}
+
+/** Inputs for choosing one borrowed runner for a sending session. */
+export type ActiveCloudRunnerInput = {
+  chatId?: string | null;
+  /** The session's real lane id; null for a personal chat or a chat with no lane. */
+  laneId?: string | null;
+  /** The chat's or lane's own DAEX Cloud computer: a Cloud chat covers its own computer, never a runner. */
+  ownCloudInstanceId?: string | null;
+  /** Machine keys, most recently used first, so the runner this session used last wins. */
+  recentMachineKeys?: readonly string[] | null;
+};
+
+/** Most recently used machine keys first, one per key (for `ActiveCloudRunnerInput.recentMachineKeys`). */
+export function recentRunnerMachineKeys(
+  remoteWork: readonly { machineKey?: string | null; lastStartedAt?: string | null }[] | null | undefined,
+): string[] {
+  if (!remoteWork?.length) return [];
+  const ordered = remoteWork
+    .map((use, index) => {
+      const parsed = Date.parse(use.lastStartedAt ?? "");
+      return { key: use.machineKey?.trim() ?? "", at: Number.isFinite(parsed) ? parsed : 0, index };
+    })
+    .filter((entry) => entry.key !== "")
+    .sort((a, b) => b.at - a.at || a.index - b.index);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const { key } of ordered) {
+    const normalized = key.toLowerCase();
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(key);
+  }
+  return out;
+}
+
+/**
+ * The one currently active (`running` or `starting`) borrowed runner a session
+ * may use for Pricing v3: a legacy chat-owned runner or the real lane's runner.
+ * Null when the session's own DAEX Cloud computer covers it, or when every
+ * runner it can see is resting/stopped/errored. `recentMachineKeys` prefers the
+ * runner most recently used by the session; the rest breaks ties stably.
+ */
+export function activeCloudRunnerForSession(
+  input: ActiveCloudRunnerInput,
   runners?: readonly AdeCloudRunnerComputer[],
 ): AdeCloudRunnerComputer | null {
   // Require a live read in this window before treating the module's runner list
   // as active so stale localStorage copies can never trigger ads or send text.
   if (runners === undefined && state.readAtMs === null) return null;
+  const ownCloudId = input.ownCloudInstanceId?.trim() ?? "";
+  if (ownCloudId) return null;
+  const live = cloudRunnersForSession(input.chatId, input.laneId, runners ?? state.runners)
+    .filter((runner) => (runner.state === "running" || runner.state === "starting") && runner.instanceId !== ownCloudId);
+  if (!live.length) return null;
+  for (const key of input.recentMachineKeys ?? []) {
+    const wanted = key?.trim();
+    if (!wanted) continue;
+    const used = live.find((runner) => runner.machineKey != null && sameMachineKey(runner.machineKey, wanted));
+    if (used) return used;
+  }
+  return live[0] ?? null;
+}
+
+/**
+ * The currently active (`running` or `starting`) legacy chat-owned DAEX Cloud
+ * runner owned by `chatId`, or null when all runners are asleep/stopped/errored.
+ */
+export function activeCloudRunnerForChat(
+  chatId: string | null | undefined,
+  runners?: readonly AdeCloudRunnerComputer[],
+): AdeCloudRunnerComputer | null {
+  if (runners === undefined && state.readAtMs === null) return null;
   const live = cloudRunnersForChat(chatId, runners ?? state.runners);
   return live.find((runner) => runner.state === "running" || runner.state === "starting") ?? null;
 }
 
-/** The active (or sleeping) borrowed DAEX Cloud runner owned by `chatId`, preferring running over stopped. */
+/** The active (or sleeping) legacy chat-owned borrowed runner owned by `chatId`, preferring running over stopped. */
 export function cloudRunnerForChat(
   chatId: string | null | undefined,
   runners: readonly AdeCloudRunnerComputer[] = state.runners,
@@ -591,36 +796,76 @@ export function cloudRunnerForChat(
   return cloudRunnersForChat(chatId, runners)[0] ?? null;
 }
 
-// Per-chat referentially stable cache keyed on `state.runners` so `useSyncExternalStore`
-// returns the exact same array reference when `state.runners` hasn't changed.
-let runnersByChatCacheSource: readonly AdeCloudRunnerComputer[] | null = null;
-const runnersByChatCache = new Map<string, readonly AdeCloudRunnerComputer[]>();
+/** The active (or sleeping) runner visible to a session (legacy chat or real lane), preferring running over stopped. */
+export function cloudRunnerForSession(
+  chatId: string | null | undefined,
+  laneId: string | null | undefined,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+): AdeCloudRunnerComputer | null {
+  return cloudRunnersForSession(chatId, laneId, runners)[0] ?? null;
+}
 
-function cachedCloudRunnersForChat(chatId: string | null | undefined): readonly AdeCloudRunnerComputer[] {
-  const id = chatId?.trim();
-  if (!id) return EMPTY_RUNNERS;
-  if (runnersByChatCacheSource !== state.runners) {
-    runnersByChatCacheSource = state.runners;
-    runnersByChatCache.clear();
+// Per-session referentially stable cache keyed on `state.runners` so `useSyncExternalStore`
+// returns the exact same array reference when `state.runners` hasn't changed.
+let runnersBySessionCacheSource: readonly AdeCloudRunnerComputer[] | null = null;
+const runnersBySessionCache = new Map<string, readonly AdeCloudRunnerComputer[]>();
+
+function cachedCloudRunnersForSession(chatId: string | null | undefined, laneId: string | null | undefined): readonly AdeCloudRunnerComputer[] {
+  const chat = chatId?.trim() ?? "";
+  const lane = laneId?.trim() ?? "";
+  if (!chat && !lane) return EMPTY_RUNNERS;
+  if (runnersBySessionCacheSource !== state.runners) {
+    runnersBySessionCacheSource = state.runners;
+    runnersBySessionCache.clear();
   }
-  const hit = runnersByChatCache.get(id);
+  const key = `${chat}\u0000${lane}`;
+  const hit = runnersBySessionCache.get(key);
   if (hit) return hit;
-  const computed = cloudRunnersForChat(id, state.runners);
-  runnersByChatCache.set(id, computed);
+  const computed = cloudRunnersForSession(chat, lane, state.runners);
+  runnersBySessionCache.set(key, computed);
   return computed;
 }
 
-/** Follows all live (non-deleting) borrowed DAEX Cloud runners owned by `chatId`. */
-export function useCloudRunnersForChat(chatId: string | null | undefined): readonly AdeCloudRunnerComputer[] {
-  const get = useCallback(() => cachedCloudRunnersForChat(chatId), [chatId]);
+/** Follows all live runners a session can borrow: its legacy chat runners and its real lane's runners. */
+export function useCloudRunnersForSession(
+  chatId: string | null | undefined,
+  laneId: string | null | undefined,
+): readonly AdeCloudRunnerComputer[] {
+  const get = useCallback(() => cachedCloudRunnersForSession(chatId, laneId), [chatId, laneId]);
+  const active = Boolean(chatId?.trim() || laneId?.trim());
   return useSyncExternalStore(
-    chatId ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
+    active ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
     get,
     () => EMPTY_RUNNERS,
   );
 }
 
-/** Follows the currently active (`running`/`starting`) borrowed DAEX Cloud runner owned by `chatId`. */
+/** Follows all live (non-deleting) legacy chat-owned borrowed DAEX Cloud runners owned by `chatId`. */
+export function useCloudRunnersForChat(chatId: string | null | undefined): readonly AdeCloudRunnerComputer[] {
+  return useCloudRunnersForSession(chatId, null);
+}
+
+/** Follows the currently active (`running`/`starting`) borrowed runner for a session (one target, own Cloud computer excluded). */
+export function useActiveCloudRunnerForSession(input: ActiveCloudRunnerInput): AdeCloudRunnerComputer | null {
+  const chatId = input.chatId ?? null;
+  const laneId = input.laneId ?? null;
+  const ownCloudInstanceId = input.ownCloudInstanceId ?? null;
+  const recentKey = (input.recentMachineKeys ?? []).join("\u0001");
+  const recentRef = useRef<readonly string[]>(input.recentMachineKeys ?? []);
+  recentRef.current = input.recentMachineKeys ?? [];
+  const get = useCallback(
+    () => activeCloudRunnerForSession({ chatId, laneId, ownCloudInstanceId, recentMachineKeys: recentRef.current }),
+    [chatId, laneId, ownCloudInstanceId, recentKey],
+  );
+  const active = Boolean(chatId?.trim() || laneId?.trim()) && !ownCloudInstanceId?.trim();
+  return useSyncExternalStore(
+    active ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
+    get,
+    () => null,
+  );
+}
+
+/** Follows the currently active (`running`/`starting`) legacy chat-owned borrowed DAEX Cloud runner owned by `chatId`. */
 export function useActiveCloudRunnerForChat(chatId: string | null | undefined): AdeCloudRunnerComputer | null {
   const get = useCallback(() => activeCloudRunnerForChat(chatId), [chatId]);
   return useSyncExternalStore(
@@ -630,11 +875,25 @@ export function useActiveCloudRunnerForChat(chatId: string | null | undefined): 
   );
 }
 
-/** Follows the borrowed DAEX Cloud runner owned by `chatId`, redrawing only when that chat's runner changes. */
+/** Follows the legacy chat-owned borrowed DAEX Cloud runner owned by `chatId`, redrawing only when that chat's runner changes. */
 export function useCloudRunnerForChat(chatId: string | null | undefined): AdeCloudRunnerComputer | null {
   const get = useCallback(() => cloudRunnerForChat(chatId), [chatId]);
   return useSyncExternalStore(
     chatId ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
+    get,
+    () => null,
+  );
+}
+
+/** Follows the borrowed runner visible to a session (legacy chat or real lane), redrawing when its runner changes. */
+export function useCloudRunnerForSession(
+  chatId: string | null | undefined,
+  laneId: string | null | undefined,
+): AdeCloudRunnerComputer | null {
+  const get = useCallback(() => cloudRunnerForSession(chatId, laneId), [chatId, laneId]);
+  const active = Boolean(chatId?.trim() || laneId?.trim());
+  return useSyncExternalStore(
+    active ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
     get,
     () => null,
   );

@@ -33,6 +33,7 @@ async function openWindow() {
   await settle();
   return {
     laneNames: () => index.adeCloudLaneComputersNow().map((computer) => computer.laneName),
+    runners: () => index.adeCloudRunnersNow(),
     note: index.noteCloudLaneMachines,
     readAccountMachines: machines.refreshCloudMachines,
     isCloudComputer: (instanceId: string) => index.isAdeCloudComputer({ hostname: instanceId }),
@@ -373,4 +374,57 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
     expect(cloudRunnerSpecFor("ios", "mac", null)).toEqual({ ok: true, kind: "runner", os: "mac", size: null });
     expect(cloudRunnerSpecFor("android", null, null)).toEqual({ ok: true, kind: "runner", os: "linux", size: "large" });
   });
+
+  it("keeps lane-owned runners separate from legacy chats, uses the newest generation, and picks one active runner without its own Cloud computer", async () => {
+    let page = await openWindow();
+    const index = await import("./adeCloudLaneIndex");
+    const base = {
+      type: "box" as const,
+      cpu: 4,
+      memoryGb: 8,
+      diskGb: 8,
+      shapeId: "4x8" as const,
+      hoursRate: 1,
+      status: "running",
+      runnerProjectOrigin: "github.com/acme/app",
+    };
+    page.note([
+      { ...base, instanceId: "lane-old", machineKey: "mk-lane-old", name: "DAEX Cloud", state: "running", runnerLaneId: "lane-a", runnerGeneration: 1 },
+      { ...base, instanceId: "lane-linux", machineKey: "mk-lane-linux", name: "DAEX Cloud", state: "running", runnerLaneId: "lane-a", runnerGeneration: 2 },
+      { ...base, instanceId: "lane-mac", machineKey: "mk-lane-mac", name: "DAEX Cloud Mac", os: "mac", state: "stopped", runnerLaneId: "lane-a", runnerGeneration: 2 },
+      { ...base, instanceId: "chat-legacy", machineKey: "mk-legacy", name: "DAEX Cloud", state: "running", runnerChatId: "chat-a", runnerGeneration: 2 },
+      { ...base, instanceId: "lane-other", machineKey: "mk-other", name: "DAEX Cloud", state: "running", runnerLaneId: "lane-b", runnerGeneration: 2 },
+    ] as never);
+
+    // One owner, never both fields; the old generation is not exposed beside the replacement.
+    expect(page.runners().map((runner) => [runner.instanceId, runner.chatId, runner.laneId, runner.runnerGeneration])).toEqual([
+      ["chat-legacy", "chat-a", null, 2],
+      ["lane-linux", null, "lane-a", 2],
+      ["lane-mac", null, "lane-a", 2],
+      ["lane-other", null, "lane-b", 2],
+    ]);
+    // A lane runner is never a legacy chat's property.
+    expect(index.cloudRunnersForChat("chat-a").map((runner) => runner.instanceId)).toEqual(["chat-legacy"]);
+    expect(index.cloudRunnersForChat("lane-a")).toEqual([]);
+    expect(index.cloudRunnersForLanes(["lane-a"]).map((runner) => runner.instanceId)).toEqual(["lane-linux", "lane-mac"]);
+
+    // A candidate for this session combines its legacy chat runner with its real lane's runner.
+    expect(index.cloudRunnersForSession("chat-a", "lane-a").map((runner) => runner.instanceId)).toEqual(["lane-linux", "chat-legacy", "lane-mac"]);
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-a", laneId: "lane-a" })?.instanceId).toBe("lane-linux");
+    // Prefer the runner this session used most recently; own Cloud computer excludes runners entirely.
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-a", laneId: "lane-a", recentMachineKeys: ["mk-legacy"] })?.instanceId).toBe("chat-legacy");
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-a", laneId: "lane-a", ownCloudInstanceId: "inst-own-cloud" })).toBeNull();
+    // Legacy chat fallback without a lane; personal chats pass no lane and see only their own chat runner.
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-a", laneId: null })?.instanceId).toBe("chat-legacy");
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-personal", laneId: null })).toBeNull();
+
+    // The saved copy keeps owner and generation, never restores awake state, and stays isolated per account.
+    page = await openWindow();
+    expect(page.runners().map((runner) => [runner.instanceId, runner.chatId, runner.laneId, runner.runnerGeneration, runner.state])).toEqual([
+      ["chat-legacy", "chat-a", null, 2, "stopped"],
+      ["lane-linux", null, "lane-a", 2, "stopped"],
+      ["lane-mac", null, "lane-a", 2, "stopped"],
+      ["lane-other", null, "lane-b", 2, "stopped"],
+    ]);
+  }, 60_000);
 });

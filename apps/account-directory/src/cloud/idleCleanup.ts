@@ -455,17 +455,19 @@ const botNameOf = (computer: Pick<ComputerRow, "name">): string | null => {
 };
 
 /** "DAEX Cloud Mac used by "Fix the login"": a borrowed computer, by the chat that borrowed it. */
-const borrowedLabel = (computer: Partial<Pick<ComputerRow, "runner_chat_title" | "runner_project_origin" | "type">>): string =>
-  `${BRAND.CLOUD_NAME} ${computer.type === "mac" ? "Mac" : "computer"} used by ${borrowerPhrase(computer.runner_chat_title, computer.runner_project_origin)}`;
+const borrowedLabel = (computer: Partial<Pick<ComputerRow, "runner_chat_title" | "runner_lane_id" | "runner_project_origin" | "type">>): string =>
+  computer.runner_lane_id
+    ? `${BRAND.CLOUD_NAME} ${computer.type === "mac" ? "Mac" : "computer"} shared by a lane`
+    : `${BRAND.CLOUD_NAME} ${computer.type === "mac" ? "Mac" : "computer"} used by ${borrowerPhrase(computer.runner_chat_title, computer.runner_project_origin)}`;
 
 /** Before an email names a borrowed computer: the title of its chat, on the row. */
 async function withBorrowerTitle(env: CloudEnv, computer: ComputerRow): Promise<void> {
-  if (computer.runner_chat_id && computer.runner_chat_title === undefined) {
+  if (!computer.runner_lane_id && computer.runner_chat_id && computer.runner_chat_title === undefined) {
     computer.runner_chat_title = await borrowingChatTitle(env, computer.user_id, computer.runner_chat_id);
   }
 }
 
-const labelOf = (computer: Pick<ComputerRow, "lane_name" | "name"> & Partial<Pick<ComputerRow, "bot_id" | "runner_chat_id" | "runner_chat_title" | "runner_project_origin" | "type">>): string => {
+const labelOf = (computer: Pick<ComputerRow, "lane_name" | "name"> & Partial<Pick<ComputerRow, "bot_id" | "runner_chat_id" | "runner_chat_title" | "runner_lane_id" | "runner_project_origin" | "type">>): string => {
   if (computer.bot_id) {
     const botName = botNameOf(computer);
     return `The ${BRAND.CLOUD_NAME} computer for your ${BRAND.BOT_NOUN}${botName ? ` ${botName}` : ""}`;
@@ -505,7 +507,7 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
       text: [
         `${label} hasn't been used for ${daysText(now - state.since)}, so ${BRAND.CLOUD_NAME} will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
         ...(sooner ? [sooner] : []),
-        `Your chat and its code stay untouched.`,
+        computer.runner_lane_id ? "Files that have not synced back to the lane will be lost. Check the shared workspace before deletion." : "Your chat and its code stay untouched.",
         `To keep it, open ${BRAND.NAME} and choose Keep it in the chat header or Settings › ${BRAND.CLOUD_NAME}.`,
       ].join("\n"),
     };
@@ -571,7 +573,9 @@ function idleDeletedEmail(computer: ComputerRow, branch: string | null, laneKept
       subject: `${label} was deleted after ${daysText(idleMs)} unused`,
       text: [
         `${BRAND.CLOUD_NAME} deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use.`,
-        `Your chat and its code stay untouched. Run a tool with --machine cloud again whenever you need a fresh runner.`,
+        computer.runner_lane_id
+          ? "Your lane keeps the files it received. Run a tool with --machine cloud to start a new shared runner."
+          : "Your chat and its code stay untouched. Run a tool with --machine cloud again whenever you need a fresh runner.",
       ].join("\n"),
     };
   }

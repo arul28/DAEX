@@ -29,7 +29,7 @@ import { getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer } from "../../../shared/cloudPhone";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
-import { CLOUD_ACCESS_REFUSED, CloudProviderError, type CloudProvider, type CloudInstance } from "./cloudProvider";
+import { CLOUD_ACCESS_REFUSED, CloudProviderError, type CloudProvider, type CloudInstance, type CloudRunnerLaneState } from "./cloudProvider";
 import { deleteCloudInstanceConfirmed, lookUpCloudInstance } from "./cloudPendingCreates";
 import { cancelPendingWakes, orderWakeTransition, sendWake, withPendingWake } from "./cloudPendingWakes";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -608,6 +608,12 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     /** What these archived chats borrowed may go once it rests with nothing to lose; `archived` false: they came back. */
     runnerChatsArchived: async (chatIds: readonly string[], archived: boolean): Promise<void> => {
       await (await deps.client())?.runnerChatsArchived(chatIds, archived);
+    },
+    /** A local lane's lifecycle for its shared borrowed runners. Throws with no access so a durable queue retries. */
+    runnerLane: async (laneId: string, state: CloudRunnerLaneState): Promise<void> => {
+      const client = await deps.client();
+      if (!client) throw new Error((await deps.whyNoClient?.()) ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.`);
+      await client.runnerLane(laneId, state);
     },
     /**
      * One computer's live status (`GET .../status`): never a wake. Null when

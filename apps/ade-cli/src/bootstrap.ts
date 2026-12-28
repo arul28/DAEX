@@ -2,6 +2,7 @@
 // (shared/envAliases.ts). A no-op when cli.ts already did it.
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import "../../desktop/src/shared/envAliasesInit";
+import { disposeWorkspaceTarget } from "./services/account/workspaceLifetime";
 import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../../desktop/src/shared/envAliases";
 import "./lib/packagedRuntimeFlag";
@@ -24,6 +25,7 @@ import {
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
 import type { RemoteWorkChatEnded, RemoteWorkTurnRelease } from "../../desktop/src/shared/chatRemoteWork";
 import { cloudRunnerReleaser } from "../../desktop/src/main/services/adeCloud/cloudRunnerRelease";
+import { createCloudRunnerLaneResolver } from "../../desktop/src/main/services/adeCloud/cloudRunnerLaneResolver";
 import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
@@ -2730,7 +2732,9 @@ export async function createAdeRuntime(args: {
         directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
         runningVersion: () => ctoAppVersion,
         logger,
-      })));
+      }), {
+        resolveRunnerLaneId: createCloudRunnerLaneResolver({ runtime: () => runtimeForCtoActions }),
+      }));
       return ctoCloudBrainAccess;
     };
     let ctoCrossMachine: ReturnType<typeof createCtoCrossMachineBridge> | null = null;
@@ -4651,6 +4655,8 @@ export async function createAdeRuntime(args: {
         // The brain registers one releaser (`brainCloudRunnerRelease.ts`), so project, personal and scout chats all reach it.
         cloudRunnerChats: {
           ended: (event) => cloudRunnerReleaser()?.chatsEnded(event),
+          laneEnded: (event) => cloudRunnerReleaser()?.laneEnded(event),
+          laneRestored: (laneId) => cloudRunnerReleaser()?.laneRestored(laneId),
           reopened: (sessionId) => cloudRunnerReleaser()?.chatReopened(sessionId),
           moved: (fromSessionId, toSessionId) => cloudRunnerReleaser()?.chatMoved(fromSessionId, toSessionId),
         },
@@ -5269,6 +5275,7 @@ export async function createAdeRuntime(args: {
         releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
         releaseRemoteWorkForLane: (laneId, ended) => agentChatService.releaseRemoteWorkForLane(laneId, ended),
         prepareCloudRunnerRelease: (laneId, ended) => agentChatService.prepareCloudRunnerRelease(laneId, ended),
+        restoreCloudRunnerLane: (laneId) => agentChatService.restoreCloudRunnerLane(laneId),
         cancelCloudRunnerReleaseForSessions: (sessionIds) => agentChatService.cancelCloudRunnerReleaseForSessions(sessionIds),
       };
       lateSettle.bind(createSettleWiring({
@@ -6753,6 +6760,7 @@ export async function createAdeRuntime(args: {
     automationService?.bindAdeActionRegistry(
       createAutomationAdeActionLookup(() => getAdeActionDomainServices(runtime)),
     );
+    teardown.push(() => disposeWorkspaceTarget(runtime));
     runtimeForCtoActions = runtime;
     // Now, not at the first device command: a card a restart left open must take its answer.
     deviceWorkFor(runtime);

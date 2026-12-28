@@ -425,7 +425,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "sleep", "wake", "computer_sign_in", "resize", "delete", "invite_redeem", "phone_provider",
       "kept_lane_move",
       "update", "set_limits", "lane_launch", "lane_launch_cancel", "tier_request", "tier_request_answer", "respond_approval", "recommend",
-      "runner_ensure", "runner_stop",
+      "runner_ensure", "runner_stop", "runner_membership_register",
       "clear_caches", "grow_disk",
       "lane_delete", "lane_free", "lane_start", "lane_keep", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",
       "cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_save_key", "cloud_sign_in_remove",

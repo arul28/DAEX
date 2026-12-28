@@ -322,7 +322,9 @@ final class CloudPaneStore: ObservableObject {
     // The last known state at once (the app's own account read and computer
     // list, both from the account server); `load` reads the page again.
     account = AccountCloudStore.shared.account
-    let known = syncService.cloudServerInstances.filter { !$0.isGone }.compactMap(cloudPhoneMachine(from:))
+    let known = syncService.cloudServerInstances
+      .filter { !$0.isGone }
+      .compactMap(cloudPhoneMachine(from:))
     if !known.isEmpty {
       machines = Self.ordered(known, now: now)
       selectedId = machines.first?.instanceId
@@ -357,10 +359,15 @@ final class CloudPaneStore: ObservableObject {
   func machine(_ id: String) -> CloudPhoneMachine? { machines.first { $0.instanceId == id } }
 
   /// Display name for a computer on the Cloud page: for a borrowed computer,
-  /// uses its borrowing chat's title when this phone knows it.
+  /// uses its borrowing chat's or lane's title when this phone knows it.
   func displayName(for machine: CloudPhoneMachine) -> String {
-    let chatTitle = machine.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
-    return machine.displayName(chatTitle: chatTitle)
+    let ownerTitle: String?
+    if machine.runnerLaneId != nil {
+      ownerTitle = "Borrowed by \(syncService.cloudLaneName(laneId: machine.runnerLaneId) ?? "a lane")"
+    } else {
+      ownerTitle = machine.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
+    }
+    return machine.displayName(chatTitle: ownerTitle)
   }
 
   /// The sizes the account is offered.
@@ -423,7 +430,8 @@ final class CloudPaneStore: ObservableObject {
       // summary, which the page shows with fewer facts.
       let list = try await syncService.cloudRead("list", args: ["detail": "full"], as: CloudPhoneList.self)
       now = Date()
-      machines = Self.ordered(list.machines, now: now)
+      let current = list.machines
+      machines = Self.ordered(current, now: now)
       CloudLaneComputerLabels.note(list.machines)
       account = list.account
       if selectedId == nil || machine(selectedId!) == nil { selectedId = machines.first?.instanceId }
@@ -644,8 +652,11 @@ final class CloudPaneStore: ObservableObject {
 
   func wake(_ machine: CloudPhoneMachine) async {
     stoppedByYou.remove(machine.instanceId)
-    // The person's own Wake or Start (the computer's screen): Pricing v3 counts it as use.
-    await cloudNotePersonStart(instanceId: machine.instanceId)
+    // The person's own Wake or Start (the computer's screen): Pricing v3 counts it as use,
+    // unless a chat on a cloud computer itself borrowed this one (no ad pays for it).
+    if !machine.borrowedByCloudChat {
+      await cloudNotePersonStart(instanceId: machine.instanceId)
+    }
     if writesThroughComputer { return await run("wake", on: machine) }
     await act(on: machine) { client in
       try await client.start(instanceId: machine.instanceId)
@@ -678,7 +689,13 @@ final class CloudPaneStore: ObservableObject {
       return
     }
     await act(on: machine, title: "Deleted \(displayName(for: machine))", gone: true) { client in
-      await cloudDeleteComputer(instanceId: machine.instanceId, machineKey: machine.machineKey, isBorrowed: machine.isBorrowed, client: client)
+      await cloudDeleteComputer(
+        instanceId: machine.instanceId,
+        machineKey: machine.machineKey,
+        isBorrowed: machine.isBorrowed,
+        laneOwned: machine.runnerLaneId != nil,
+        client: client
+      )
     }
   }
 
@@ -1088,6 +1105,8 @@ func cloudPhoneMachine(from instance: CloudServerInstance) -> CloudPhoneMachine?
   if let usedMilli = instance.usedMilli { object["usedMilli"] = usedMilli }
   if instance.isUpdating { object["updating"] = true }
   if let runnerChatId = instance.runnerChatId { object["runnerChatId"] = runnerChatId }
+  if let runnerLaneId = instance.runnerLaneId { object["runnerLaneId"] = runnerLaneId }
+  if let runnerGeneration = instance.runnerGeneration { object["runnerGeneration"] = runnerGeneration }
   if let runnerProjectOrigin = instance.runnerProjectOrigin { object["runnerProjectOrigin"] = runnerProjectOrigin }
   if let runnerChatInstanceIds = instance.runnerChatInstanceIds { object["runnerChatInstanceIds"] = runnerChatInstanceIds }
   if let botId = instance.botId { object["botId"] = botId }

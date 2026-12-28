@@ -1,3 +1,4 @@
+import { runnerNotFencedSql } from "./runnerMoveFence";
 import * as Sentry from "@sentry/cloudflare";
 import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
@@ -272,10 +273,16 @@ export type ComputerRow = {
   /** That bot's project note when the computer was made (a `github-repo` event topic may name only it). */
   bot_project_origin?: string | null;
   /**
-   * The local chat this computer is a borrowed DAEX Cloud runner for (migration 0135, `runnerComputers.ts`).
-   * Kept in `cloud_chat_runners`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.
+   * The local chat actor this computer is a borrowed DAEX Cloud runner for (migration 0135, `runnerComputers.ts`).
+   * Kept in `cloud_chat_runners`, not on the row: hydrated alongside `bot_id` by `withBotLinks`. For a lane-owned
+   * runner this stays the original actor internally; public projections omit `runnerChatId` and send `runnerLaneId`.
    */
   runner_chat_id?: string | null;
+  /** The lane that owns this borrowed runner (migration 0167); null for a chat-owned runner. Hydrated by `withBotLinks`. */
+  runner_lane_id?: string | null;
+  /** Workspace generation of the runner link, bumped by a move/replacement. Hydrated by `withBotLinks`. */
+  runner_generation?: number | null;
+  runner_busy?: boolean;
   runner_project_origin?: string | null;
   /** The title of that chat, read just before an email names it (`idleCleanup.ts`); never a column. */
   runner_chat_title?: string | null;
@@ -945,7 +952,7 @@ export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boo
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
 export async function withBotLinks<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream">>,
 >(
   env: CloudDb,
   rows: T[],
@@ -962,12 +969,17 @@ export async function withBotLinks<
   const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
     env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null }>(),
-    env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
-      .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
+    env.DB.prepare(`
+      select r.instance_id, r.chat_id, r.lane_id, r.generation, r.project_origin,
+        not ${runnerNotFencedSql("c")} as busy
+      from cloud_chat_runners r join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
+      where r.instance_id in (select value from json_each(?))
+    `)
+      .bind(idsJson).all<{ instance_id: string; chat_id: string; lane_id: string | null; generation: number | null; busy: number; project_origin: string | null }>()
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         if (/no such table:\s*cloud_chat_runners/i.test(message)) {
-          return { results: [] as Array<{ instance_id: string; chat_id: string; project_origin: string | null }> };
+          return { results: [] as Array<{ instance_id: string; chat_id: string; lane_id: string | null; generation: number | null; busy: number; project_origin: string | null }> };
         }
         reportCloudFailure("cloud.runner_links_read_failed", { message });
         throw error;
@@ -996,6 +1008,9 @@ export async function withBotLinks<
     row.bot_project_origin = link?.bot_project_origin ?? null;
     const runner = runnerById.get(row.instance_id);
     row.runner_chat_id = runner?.chat_id ?? null;
+    row.runner_lane_id = runner?.lane_id ?? null;
+    row.runner_busy = runner?.busy === 1;
+    row.runner_generation = runner ? (typeof runner.generation === "number" ? runner.generation : 1) : null;
     row.runner_project_origin = runner?.project_origin ?? null;
     row.signed_out_at = signedOutById.get(row.instance_id) ?? null;
     if (row.upstream === undefined && row.user_id) {
@@ -1010,7 +1025,7 @@ export async function withBotLinks<
 
 /** `withBotLinks` for one row, or none. */
 export async function withBotLink<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream">>,
 >(
   env: CloudDb,
   row: T | null,
@@ -1814,6 +1829,8 @@ function forgetMachineStatements(env: CloudDb, computer: ComputerRow, now: numbe
     env.DB.prepare(`delete from account_lane_index where user_id = ? and lower(machine_key) = lower(?) and ${unshared.sql}`)
       .bind(computer.user_id, key, ...unshared.binds),
     env.DB.prepare(`delete from account_lane_index_state where user_id = ? and lower(machine_key) = lower(?) and ${unshared.sql}`)
+      .bind(computer.user_id, key, ...unshared.binds),
+    env.DB.prepare(`delete from cloud_runner_memberships where user_id = ? and lower(machine_key) = lower(?) and ${unshared.sql}`)
       .bind(computer.user_id, key, ...unshared.binds),
   ];
 }

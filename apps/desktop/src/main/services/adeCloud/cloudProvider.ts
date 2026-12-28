@@ -86,6 +86,9 @@ export type CloudCreateInstanceInput = {
 /** `code` on a `CloudProviderError` when the provider refused this computer's access. */
 export const CLOUD_ACCESS_REFUSED = "access_refused";
 
+/** A local lane's lifecycle as its borrowed shared runner sees it (`POST /cloud/runner-lane`). */
+export type CloudRunnerLaneState = "archived" | "deleted" | "restored";
+
 export class CloudProviderError extends Error {
   constructor(
     message: string,
@@ -137,6 +140,8 @@ export type CloudProvider = {
   moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse>;
   /** These chats were archived (or came back): what they borrowed goes once it rests with nothing to lose. An older server keeps it asleep. */
   runnerChatsArchived(chatIds: readonly string[], archived: boolean): Promise<void>;
+  /** A local lane was archived, deleted or restored: its shared runners follow that lifecycle (`laneArchive.ts`). An older server answers 404. */
+  runnerLane(laneId: string, state: CloudRunnerLaneState): Promise<void>;
   /** The account's lanes whose computer is gone while the lane stays. Needs no wake. */
   listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]>;
   /** Ends a lane without a computer (the person deleted the lane). True when there was one. */

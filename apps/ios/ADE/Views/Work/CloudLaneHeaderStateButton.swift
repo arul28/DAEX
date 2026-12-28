@@ -26,6 +26,10 @@ struct CloudLaneHeaderStateButton: View {
   /// Optional chat session id: when set, any live borrowed DAEX Cloud computers
   /// owned by this chat appear beside the lane's computer (or alone on a local chat).
   var chatId: String? = nil
+  /// The chat's lane for lane-owned shared runners; nil for personal chats and lane-less chats.
+  var chatLaneId: String? = nil
+  /// True for personal chats: they never see a lane-owned runner, only their own legacy chat runner.
+  var personalChat = false
   /// Only what the chat borrowed: another header shows its own computer already (a side chat's main chat).
   var borrowedOnly = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -139,7 +143,7 @@ struct CloudLaneHeaderStateButton: View {
   }
 
   var body: some View {
-    let live = syncService.cloudBorrowedInstances(forChatId: chatId)
+    let live = syncService.cloudBorrowedInstances(forChatId: chatId, laneId: personalChat ? nil : chatLaneId, personalChat: personalChat)
     let borrowed = live + [openBorrowed].compactMap { $0 }.filter { open in !live.contains { $0.id == open.id } }
     // The button holds its sheet, so it stays while the sheet is open, whatever the computer does meanwhile.
     let shown = self.shown ?? (open ? Shown(word: "Needs a look", symbol: "exclamationmark.icloud", dim: false, mac: false, trouble: true) : nil)
@@ -263,6 +267,7 @@ struct CloudLaneHeaderStateButton: View {
     .sheet(isPresented: Binding(get: { openBorrowed?.id == runner.id }, set: { if !$0, openBorrowed?.id == runner.id { openBorrowed = nil } })) {
       CloudLaneStatusSheet(
         subject: .borrowed(instanceId: runner.id, chatComputer: chatComputer),
+        requestingChatId: chatId,
         inTerminal: inTerminal,
         trackedCli: trackedCli,
         turnRunning: turnRunning

@@ -138,7 +138,9 @@ import { carryLaunchMessagesToChat } from "./chatMessages";
 import { computersSigningIn, finishComputerSignIn, readComputerSignIn } from "./computerSignIn";
 import { liveBotComputer } from "./botComputers";
 import { notInMoveSql } from "./jobs";
-import { chatHasOwnCloudComputer, isBorrowedBy, liveRunnerComputerForChat, runnerSizeName } from "./runnerComputers";
+import { chatHasOwnCloudComputer, isBorrowedBy, liveRunnerComputerForOwner, runnerSizeName, type CloudRunnerFacts } from "./runnerComputers";
+import { runnerMembershipMatchesLane } from "./runnerMembership";
+import { RUNNER_MOVE_BUSY_MESSAGE, runnerNotFencedSql, runnerOwnerFenced } from "./runnerMoveFence";
 import { refuseUpstreamRetry } from "./upstream";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { accountRepoScopeKey } from "../../../desktop/src/shared/accountSettingsScope";
@@ -227,8 +229,10 @@ export type LaunchRow = {
   computer_used_at?: number | null;
   /** Migration 0096: the bot a `bot` launch is for (one live launch per bot). */
   bot_id?: string | null;
-  /** Migration 0135: the local chat a `runner` launch is for. */
+  /** Migration 0135: the local chat actor a `runner` launch is for. */
   runner_chat_id?: string | null;
+  /** Migration 0167: the lane owning a `runner` launch; null for a legacy chat-owned runner. */
+  runner_lane_id?: string | null;
   /** Migration 0106: `CloudLaunchSnapshotInfo` as JSON (used/eligible/buildQueued). */
   snapshot_info_json?: string | null;
   created_at: number;
@@ -2231,7 +2235,17 @@ function runnerLaunchFactsOf(row: LaunchRow): CloudRunnerLaunchFacts | null {
   const size = os === "mac" ? null : sizeOfKey(row.size_id) ?? sizeOfKey(raw?.shapeId ?? raw?.sizeId);
   const projectOrigin = typeof raw?.projectOrigin === "string" ? raw.projectOrigin : row.project_origin ?? null;
   const name = typeof raw?.name === "string" && raw.name.trim() ? raw.name.trim() : BRAND.CLOUD_NAME;
-  return { chatSessionId, os, ...sizeFactsOf(size), projectOrigin, name };
+  const runnerLaneId = row.runner_lane_id ?? (typeof raw?.runnerLaneId === "string" && raw.runnerLaneId.trim() ? raw.runnerLaneId.trim() : null);
+  const setupKey = typeof raw?.setupKey === "string" ? raw.setupKey.trim().slice(0, 120) : undefined;
+  return {
+    chatSessionId,
+    ...(runnerLaneId ? { runnerLaneId } : {}),
+    ...(setupKey !== undefined ? { setupKey } : {}),
+    os,
+    ...sizeFactsOf(size),
+    projectOrigin,
+    name,
+  };
 }
 
 const RUNNER_COMPUTER_BUSY_MESSAGE = `This chat's ${BRAND.CLOUD_NAME} runner is already being started. Try again in a moment.`;
@@ -2251,18 +2265,24 @@ function runnerTooSmall(has: CloudSize, wanted: CloudSize, { starting = false }:
 
 /**
  * Reuses a live borrowed runner (or an in-flight runner launch) for the same
- * chat + OS so repeated or concurrent tool calls share one runner per OS.
- * When `explicitSize` is set on Linux and the existing runner is smaller than
- * requested, refuses with a clear error instead of silently creating a second VM.
+ * owner (lane, or legacy chat) + OS so repeated or concurrent tool calls share
+ * one runner per OS. When `explicitSize` is set on Linux and the existing
+ * runner is smaller than requested, refuses with a clear error instead of
+ * silently creating a second VM.
  */
 async function liveRunnerLaunchAnswer(
   env: CloudEnv,
   userId: string,
-  chatSessionId: string,
+  owner: { chatId: string; laneId?: string | null },
   match: { os: CloudComputerOs; size: CloudSize; explicitSize?: boolean },
   now: number,
 ): Promise<Response | null> {
-  const computer = await liveRunnerComputerForChat(env, userId, chatSessionId, { os: match.os });
+  const chatSessionId = owner.chatId;
+  const runnerLaneId = owner.laneId ?? null;
+  // The response names the requesting chat even when a lane owns the runner; the DB link keeps its original actor.
+  const forRequester = (row: LaunchRow): LaunchRow =>
+    runnerLaneId ? { ...row, runner_lane_id: runnerLaneId, runner_chat_id: chatSessionId } : row;
+  const computer = await liveRunnerComputerForOwner(env, userId, { chatId: chatSessionId, laneId: runnerLaneId }, { os: match.os });
   if (computer) {
     const existingSize = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
     if (match.os === "linux" && match.explicitSize && existingSize && !cloudShapeHolds(existingSize, match.size)) {
@@ -2270,10 +2290,13 @@ async function liveRunnerLaunchAnswer(
     }
     const made = await env.DB.prepare("select * from cloud_launches where user_id = ? and instance_id = ? and kind = 'runner' order by created_at desc limit 1")
       .bind(userId, computer.instance_id).first<LaunchRow>();
-    if (made && made.expires_at > now && made.state !== "failed" && made.state !== "cancelled") return json(recordOf(made, now), 200);
+    if (made && made.expires_at > now && made.state !== "failed" && made.state !== "cancelled") return json(recordOf(forRequester(made), now), 200);
     const os: CloudComputerOs = isMacRow(computer) ? "mac" : "linux";
+    const setupKey = (made ? runnerLaunchFactsOf(made)?.setupKey : undefined) ?? "";
     const facts: CloudRunnerLaunchFacts = {
       chatSessionId,
+      ...(runnerLaneId ? { runnerLaneId } : {}),
+      setupKey,
       os,
       ...sizeFactsOf(existingSize),
       projectOrigin: computer.runner_project_origin ?? null,
@@ -2284,20 +2307,26 @@ async function liveRunnerLaunchAnswer(
       size_id: os === "mac" || !existingSize ? null : sizeKeyOf(existingSize), auto_size: null, project_origin: facts.projectOrigin, lane_id: null, lane_name: null,
       request_json: JSON.stringify({ kind: "runner", ...facts }), instance_id: computer.instance_id,
       join_salt: null, join_hash: null, join_expires_at: null, join_used_at: null, join_rejoins: 0, join_user_code: null,
-      approval_url: null, stages_json: null, error: null, session_id: null, sign_in_json: null, runner_chat_id: chatSessionId,
+      approval_url: null, stages_json: null, error: null, session_id: null, sign_in_json: null,
+      runner_chat_id: chatSessionId, runner_lane_id: runnerLaneId,
       created_at: computer.created_at, updated_at: now, expires_at: now + CLOUD_LAUNCH_RECORD_TTL_MS,
     }, now), 200);
   }
+  // Neither end of a pending move, a restarting runner nor a failed move's undo may stand in for a live runner. Refuse
+  // before claiming a launch: the existing move/runner guards also stop duplicates, and no new computer is bought.
+  if (await runnerOwnerFenced(env, userId, owner, match.os)) return fail("computer_busy", RUNNER_MOVE_BUSY_MESSAGE, 409);
+  const ownerWhere = runnerLaneId ? "l.runner_lane_id = ?" : "l.runner_lane_id is null and l.runner_chat_id = ?";
   const liveRows = (await env.DB.prepare(`
     select l.* from cloud_launches l
     left join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
-    where l.user_id = ? and l.runner_chat_id = ? and l.kind = 'runner' and ${LIVE_BOT_LAUNCH_SQL.replace(/\b(state|expires_at)\b/g, "l.$1")}
+    where l.user_id = ? and ${ownerWhere} and l.kind = 'runner' and ${LIVE_BOT_LAUNCH_SQL.replace(/\b(state|expires_at)\b/g, "l.$1")}
       and (
         l.instance_id is null
-        or (c.instance_id is not null and c.deleted_at is null and c.mac_delete_after_save_at is null and coalesce(c.status, '') not in ('failed', 'error', 'deleting', 'deleted'))
+        or (c.instance_id is not null and c.deleted_at is null and c.mac_delete_after_save_at is null and coalesce(c.status, '') not in ('failed', 'error', 'deleting', 'deleted')
+          and ${runnerNotFencedSql("c")})
       )
     order by l.created_at desc limit 5
-  `).bind(userId, chatSessionId, now).all<LaunchRow>()).results ?? [];
+  `).bind(userId, runnerLaneId ?? chatSessionId, now).all<LaunchRow>()).results ?? [];
   for (const row of liveRows) {
     const facts = runnerLaunchFactsOf(row);
     if (!facts || facts.os !== match.os) continue;
@@ -2307,7 +2336,7 @@ async function liveRunnerLaunchAnswer(
         return runnerTooSmall(liveSize, match.size, { starting: true });
       }
     }
-    return json(recordOf(row, now), 200);
+    return json(recordOf(forRequester(row), now), 200);
   }
   return null;
 }
@@ -2331,6 +2360,11 @@ async function handleRunnerStart(
   if (!UUID.test(launchId)) return badRequest("A launch needs a launch id (a UUID).");
   const chatSessionId = typeof body.chatSessionId === "string" ? body.chatSessionId.trim() : "";
   if (!chatSessionId || !ROW_ID.test(chatSessionId)) return badRequest("A runner launch needs a valid chatSessionId.");
+  const runnerLaneId = body.runnerLaneId == null ? null
+    : typeof body.runnerLaneId === "string" && ROW_ID.test(body.runnerLaneId.trim()) ? body.runnerLaneId.trim() : undefined;
+  if (runnerLaneId === undefined) return badRequest("A runner launch's runnerLaneId can't be used.");
+  if (body.setupKey != null && (typeof body.setupKey !== "string" || body.setupKey.trim().length > 120)) return badRequest("A runner launch's setupKey can't be used.");
+  const setupKey = typeof body.setupKey === "string" ? body.setupKey.trim() : "";
   const os: CloudComputerOs = body.os === "mac" ? "mac" : body.os == null || body.os === "linux" ? "linux" : ("" as CloudComputerOs);
   if (!os) return badRequest("Pick linux or mac for a runner.");
   const isMac = os === "mac";
@@ -2358,12 +2392,30 @@ async function handleRunnerStart(
     : null;
 
   const existing = await readLaunch(env, launchId);
-  if (existing && (existing.user_id !== userId || existing.kind !== "runner" || runnerLaunchFactsOf(existing)?.chatSessionId !== chatSessionId)) {
+  const existingFacts = existing ? runnerLaunchFactsOf(existing) : null;
+  const existingLane = existing?.runner_lane_id ?? existingFacts?.runnerLaneId ?? null;
+  const sameRunnerOwner = existing
+    ? (runnerLaneId ? existingLane === runnerLaneId : existingLane == null && existingFacts?.chatSessionId === chatSessionId)
+    : false;
+  if (existing && (existing.user_id !== userId || existing.kind !== "runner" || !sameRunnerOwner)) {
     return badRequest("That launch id can't be used.");
   }
-  if (existing && !(existing.state === "making" && !existing.instance_id)) return json(recordOf(existing, now), 200);
+  const owner = { chatId: chatSessionId, laneId: runnerLaneId };
+  if (existing && existingFacts?.os && existingFacts.os !== os) return badRequest("That launch id is for a different OS.");
+  if (existing && !(existing.state === "making" && !existing.instance_id)) {
+    // A lost acknowledgement may be retried after a move started or even
+    // completed. Never hand an old machine key back as the active workspace.
+    if (existing.instance_id && existing.state !== "failed" && existing.state !== "cancelled") {
+      if (await runnerOwnerFenced(env, userId, owner, os)) return fail("computer_busy", RUNNER_MOVE_BUSY_MESSAGE, 409);
+      const current = await liveRunnerComputerForOwner(env, userId, owner, { os });
+      if (current?.instance_id !== existing.instance_id) {
+        return fail("runner_replaced", "This runner changed. Request the current computer for this workspace.", 409);
+      }
+    }
+    return json(recordOf(existing, now), 200);
+  }
   if (!existing) {
-    const reused = await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, size, explicitSize }, now);
+    const reused = await liveRunnerLaunchAnswer(env, userId, owner, { os, size, explicitSize }, now);
     if (reused) return reused;
     const refusal = await deps.refuseNewLaunch?.();
     if (refusal) return refusal;
@@ -2378,20 +2430,23 @@ async function handleRunnerStart(
     const facts: CloudRunnerLaunchFacts & { kind: "runner" } = {
       kind: "runner",
       chatSessionId,
+      ...(runnerLaneId ? { runnerLaneId } : {}),
+      setupKey,
       os,
       ...sizeFactsOf(size),
       projectOrigin,
       name,
     };
     const firstHash = await sha256Hex((await joinCodeOf(env, launchId, salt))!);
-    // One write: claimed only while no other live runner launch for this chat and OS is in flight.
+    // One write: claimed only while no other live runner launch for this owner (lane, or legacy chat) and OS is in flight.
+    const ownerClaim = runnerLaneId ? "l.runner_lane_id = ?" : "l.runner_lane_id is null and l.runner_chat_id = ?";
     const claimed = await env.DB.prepare(`
-      insert into cloud_launches (launch_id, user_id, state, kind, size_id, project_origin, request_json, join_salt, join_hash, runner_chat_id, created_at, updated_at, expires_at)
-      select ?, ?, 'making', 'runner', ?, ?, ?, ?, ?, ?, ?, ?, ?
+      insert into cloud_launches (launch_id, user_id, state, kind, size_id, project_origin, request_json, join_salt, join_hash, runner_chat_id, runner_lane_id, created_at, updated_at, expires_at)
+      select ?, ?, 'making', 'runner', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       where not exists (
         select 1 from cloud_launches l
         left join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
-        where l.user_id = ? and l.runner_chat_id = ? and l.kind = 'runner'
+        where l.user_id = ? and ${ownerClaim} and l.kind = 'runner'
           and ((? = 'mac' and l.size_id is null) or (? = 'linux' and l.size_id is not null))
           and ${LIVE_BOT_LAUNCH_SQL.replace(/\b(state|expires_at)\b/g, "l.$1")}
           and (
@@ -2401,16 +2456,19 @@ async function handleRunnerStart(
       )
       on conflict (launch_id) do nothing
     `).bind(
-      launchId, userId, sizeKey, projectOrigin, JSON.stringify(facts), salt, firstHash, chatSessionId, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
-      userId, chatSessionId, os, os, now,
+      launchId, userId, sizeKey, projectOrigin, JSON.stringify(facts), salt, firstHash, chatSessionId, runnerLaneId, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
+      userId, runnerLaneId ?? chatSessionId, os, os, now,
     ).run();
     if ((claimed.meta?.changes ?? 0) !== 1) {
       const row = await readLaunch(env, launchId);
       if (!row) {
-        return await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, size, explicitSize }, now)
+        return await liveRunnerLaunchAnswer(env, userId, owner, { os, size, explicitSize }, now)
           ?? fail("computer_busy", RUNNER_COMPUTER_BUSY_MESSAGE, 409);
       }
-      if (row.user_id !== userId || row.kind !== "runner" || runnerLaunchFactsOf(row)?.chatSessionId !== chatSessionId) {
+      const rowFacts = runnerLaunchFactsOf(row);
+      const rowLane = row.runner_lane_id ?? rowFacts?.runnerLaneId ?? null;
+      const sameRowOwner = runnerLaneId ? rowLane === runnerLaneId : rowLane == null && rowFacts?.chatSessionId === chatSessionId;
+      if (row.user_id !== userId || row.kind !== "runner" || !sameRowOwner) {
         return badRequest("That launch id can't be used.");
       }
       if (!(row.state === "making" && !row.instance_id)) return json(recordOf(row, now), 200);
@@ -2443,7 +2501,7 @@ async function handleRunnerStart(
     ? await resolveLaunchSnapshot(env, {
       userId,
       repoOrigin: projectOrigin,
-      setupKey: "default",
+      setupKey,
       instanceType: snapshotInstanceType,
       channel: effectiveChannel,
       activeTemplateVersion,
@@ -2455,10 +2513,19 @@ async function handleRunnerStart(
   const rawAdProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
   const proofChatId = typeof rawAdProof?.chatId === "string" && ROW_ID.test(rawAdProof.chatId.trim()) ? rawAdProof.chatId.trim() : null;
   const proofMessageId = typeof rawAdProof?.messageId === "string" && ROW_ID.test(rawAdProof.messageId.trim()) ? rawAdProof.messageId.trim() : null;
-  // One message lowers one computer's price: a chat on a cloud computer borrows at full price.
-  const adProof = proofChatId && proofMessageId && !(await chatHasOwnCloudComputer(env, userId, chatSessionId))
-    ? { request, chatId: proofChatId, messageId: proofMessageId }
-    : undefined;
+  // One message lowers one computer's price: a chat on a cloud computer borrows at full price. A shared lane runner
+  // takes a proof only from the actual requesting session (`proofChatId === chatSessionId`) with verified membership
+  // to that lane; no membership or a Cloud parent fails closed. Legacy chat runners keep their per-chat check.
+  let adProof: FirstMessageProof | undefined;
+  if (proofChatId && proofMessageId) {
+    if (runnerLaneId == null) {
+      if (!(await chatHasOwnCloudComputer(env, userId, chatSessionId))) {
+        adProof = { request, chatId: proofChatId, messageId: proofMessageId };
+      }
+    } else if (proofChatId === chatSessionId && await runnerMembershipMatchesLane(env, userId, proofChatId, runnerLaneId, now)) {
+      adProof = { request, chatId: proofChatId, messageId: proofMessageId };
+    }
+  }
 
   const serverEnv: Record<string, string> = {
     [CLOUD_LAUNCH_ENV.launchId]: launchId,
@@ -2473,11 +2540,17 @@ async function handleRunnerStart(
       : {}),
   };
 
+  const runnerFacts: CloudRunnerFacts = {
+    chatId: chatSessionId,
+    projectOrigin,
+    ...(runnerLaneId ? { laneId: runnerLaneId } : {}),
+    generation: 1,
+  };
   const outcome = await deps.createComputer(userId, deps.provider, {
     ...(adProof ? { adProof } : {}),
     ...(isMac ? { mac: true } : {}),
-    runner: { chatId: chatSessionId, projectOrigin },
-    // As for a lane: the disk this repository needed before, so its files and packages fit from the start.
+    runner: runnerFacts,
+    // As for a lane: the disk this repository's setup needed before, so its files and packages fit from the start.
     setupDiskGb: projectOrigin ? await rememberedSetupDiskGb(env, userId, projectOrigin, null, now) : null,
     ...(resolvedSnapshot
       ? {
@@ -2491,7 +2564,8 @@ async function handleRunnerStart(
         },
       }
       : {}),
-    snapshotEligible: snapshotsEligible,
+    // A borrowed runner can receive private files or dirty edits: it may use a warm snapshot but never becomes one.
+    snapshotEligible: false,
     body: {
       name: computerNameOf(name),
       type: size.type,
@@ -2551,7 +2625,7 @@ async function handleRunnerStart(
       await env.DB.prepare("delete from cloud_launches where launch_id = ? and state = 'making' and instance_id is null").bind(launchId).run();
       const code = await outcome.response.clone().json().then((answer) => (answer as { error?: { code?: unknown } }).error?.code).catch(() => null);
       if (code === CLOUD_RUNNER_HAS_COMPUTER_CODE) {
-        return await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, size, explicitSize }, now)
+        return await liveRunnerLaunchAnswer(env, userId, owner, { os, size, explicitSize }, now)
           ?? fail("computer_busy", RUNNER_COMPUTER_BUSY_MESSAGE, 409);
       }
     }

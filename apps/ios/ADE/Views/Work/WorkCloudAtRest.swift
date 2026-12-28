@@ -77,7 +77,7 @@ struct CloudSessionCopyScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .topBarTrailing) {
-            CloudLaneHeaderStateButton(fleetKey: fleetKey, inToolbar: true, inTerminal: true, chatId: row.sessionId)
+            CloudLaneHeaderStateButton(fleetKey: fleetKey, inToolbar: true, inTerminal: true, chatId: row.sessionId, chatLaneId: row.laneId)
           }
           ToolbarItem(placement: .cancellationAction) {
             Button("Done") { closed = true; dismiss() }

@@ -6,6 +6,7 @@ import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_COMPUTER_SIGNED_OUT_LABEL, CLOUD_CO
 import { cloudSizeShortLabel } from "../../../../shared/cloudTiers";
 import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { cloudLanePendingPower } from "../../cloudLane/cloudLanePendingPower";
+import { cloudRunnerOwnerOf } from "../../../state/adeCloudLaneIndex";
 import { LeadAvatar } from "../../leads/LeadAvatar";
 import { CloudArt } from "../art/CloudArt";
 import { CloudMark } from "../../remoteTargets/cloudBrand";
@@ -327,12 +328,13 @@ function menuFacts(lane: DashLane): ReactNode {
   const size = sizeText(lane);
   const price = lane.price?.text ?? lane.rateLabel;
   if (!lane.instanceId || (!size && !price)) return null;
+  const runnerOwner = lane.machine ? cloudRunnerOwnerOf(lane.machine) : null;
   return (
     <>
       {size ? <b>{size}</b> : null}
       {price ? <span>{price}</span> : null}
       {lane.price?.reason ? <span>{lane.price.reason}</span> : null}
-      {lane.machine?.runnerChatId ? <span>Deleting its chat deletes it too.</span> : null}
+      {runnerOwner ? <span>Deleting its {runnerOwner.kind === "lane" ? "lane" : "chat"} deletes it too.</span> : null}
     </>
   );
 }

@@ -5,6 +5,7 @@ import { blockedReason, freeModelAdGate, honorGpc, ownCloudComputer, ownLivePhon
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { isMeteredStatus, isRestingStatus, type CloudSize, type V3Rate } from "./plans";
 import { borrowedComputerAdPlace, chatHasOwnCloudComputer } from "./runnerComputers";
+import { resolveVerifiedRunnerTarget } from "./runnerMembership";
 import { readCloudSettings } from "./settings";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { adTerms, pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
@@ -69,18 +70,39 @@ async function proveSent(
   const refused = (reason: CloudAdProofAnswer["reason"]): ProofAnswer => ({ counted: false, reason });
   const userId = account.user_id;
   const who = sponsoredRequester(request);
-  const copy = await adCopyPlace(env, userId, input.chatId, shortString(input.instanceId, 64));
-  const free = copy.cli ? null : await freeModelAdGate(env, userId, input.chatId, who, now);
+  const requestedInstanceId = shortString(input.instanceId, 64);
+  const copy = await adCopyPlace(env, userId, input.chatId, requestedInstanceId);
+  // A shared lane runner is resolved from the verified requester membership (never a UI lane id), preferring the
+  // session's last-used eligible current-generation runner, and only when the session has no Cloud parent.
+  const laneTarget = await resolveVerifiedRunnerTarget(env, userId, input.chatId, now, {
+    requestedInstanceId,
+    purpose: input.wake ? "start" : "message",
+    ...(input.wake ? { requireRequested: true } : {}),
+  });
+  const laneCli = laneTarget?.kind === "cli";
+  const free = copy.cli || laneCli ? null : await freeModelAdGate(env, userId, input.chatId, who, now);
   const freeModel = free != null && !("reason" in free) && free.verifiedChat;
   if (!freeModel) {
     const off = await adsOffHere(env, request, account, now);
     if (off) return refused(off);
   }
   const computer = await ownCloudComputer(env, userId, input.instanceId);
-  const place = !computer ? null
-    : (computer.runner_chat_id ? await borrowedComputerAdPlace(env, userId, computer.instance_id, input.chatId) : null)
-      ?? copy.place;
-  const instanceId = computer && (place === "here" || (place === "unsaved" && !freeModel)) ? computer.instance_id : null;
+  let place: "here" | "elsewhere" | "unsaved" = copy.place;
+  let proofInstanceId: string | null = null;
+  if (laneTarget) {
+    place = "here";
+    proofInstanceId = laneTarget.instanceId;
+  } else if (computer) {
+    if (computer.runner_lane_id) {
+      // An unverified/stale/shared runner target fails closed instead of falling back to an unsaved proof.
+      place = "elsewhere";
+    } else {
+      const borrowed = computer.runner_chat_id ? await borrowedComputerAdPlace(env, userId, computer.instance_id, input.chatId) : null;
+      place = borrowed ?? copy.place;
+      proofInstanceId = computer.instance_id;
+    }
+  }
+  const instanceId = proofInstanceId && (place === "here" || (place === "unsaved" && !freeModel)) ? proofInstanceId : null;
   const phoneId = await ownLivePhone(env, userId, input.phoneId);
   if (!instanceId && !phoneId) return refused("not_cloud");
   const targets = { instanceId, phoneId };
@@ -98,11 +120,13 @@ async function proveSent(
   // A repeat (a second device, or a retry of a request cut short): its window set back if the cut lost it.
   if (await repeatOfCountedMessage(env, account, input.messageId, now)) return refused("repeat");
   // Wake messages are themselves the existing Start proof. A live CLI
-  // renewal must match a recent, independently reported PTY submit.
-  if (!input.wake && (copy.cli || input.cli)) {
-    if (!instanceId || !copy.cli || !await env.DB.prepare(
+  // renewal must match a recent, independently reported PTY submit; a tracked
+  // CLI on a local lane uses the authenticated brain's verified membership.
+  if (!input.wake && (copy.cli || laneCli || input.cli)) {
+    const verifiedLocalCli = laneTarget?.kind === "cli" && input.cli === true;
+    if (!instanceId || (!verifiedLocalCli && (!copy.cli || !await env.DB.prepare(
       "select 1 from cloud_cli_activity where user_id = ? and instance_id = ? and session_id = ? and submit_id = ? and submitted_at >= ?"
-    ).bind(userId, instanceId, input.chatId, input.messageId, now - 60_000).first()) return refused("not_cloud");
+    ).bind(userId, instanceId, input.chatId, input.messageId, now - 60_000).first()))) return refused("not_cloud");
   }
   if (saved) return countAdProof(env, account, { chatId: input.chatId, turnId: `msg:${input.messageId}`, kind: "sent", freeModel, messageId: input.messageId, message: { unsaved: false }, ...targets }, now);
   // A chat no computer saved yet: a proof whose window ends in a few minutes (never past the whole window's),
@@ -157,14 +181,28 @@ export async function handleStarted(request: Request, env: GravityEnv, userId: s
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const startId = shortString(body.startId, 120);
   if (!startId || !ROW_ID.test(startId) || typeof body.instanceId !== "string" || !body.instanceId) return badRequest("Name the computer and the start.");
+  const startChatId = shortString(body.chatId, 160);
   const account = await loadAccount(env, userId, now);
   const answer = (value: CloudAdProofAnswer) => json(value satisfies CloudAdProofAnswer);
   const off = await adsOffHere(env, request, account, now);
   if (off) return answer({ counted: false, reason: off });
   const computer = await ownCloudComputer(env, userId, body.instanceId);
   if (!computer) return answer({ counted: false, reason: "not_cloud" });
-  // Borrowed by a chat on a cloud computer: always at full price, a press of Start too.
-  if (computer.runner_chat_id && await chatHasOwnCloudComputer(env, userId, computer.runner_chat_id)) return answer({ counted: false, reason: "not_cloud" });
+  if (computer.runner_lane_id) {
+    // Shared runner: only the person's press from a verified member session of that lane, at the current
+    // generation and with no Cloud parent, counts. The client sends the actual sending session as `chatId`.
+    const target = startChatId && ROW_ID.test(startChatId)
+      ? await resolveVerifiedRunnerTarget(env, userId, startChatId, now, {
+        requestedInstanceId: computer.instance_id,
+        purpose: "start",
+        requireRequested: true,
+      })
+      : null;
+    if (!target || target.instanceId !== computer.instance_id) return answer({ counted: false, reason: "not_cloud" });
+  } else if (computer.runner_chat_id && await chatHasOwnCloudComputer(env, userId, computer.runner_chat_id)) {
+    // Borrowed by a chat on a cloud computer: always at full price, a press of Start too.
+    return answer({ counted: false, reason: "not_cloud" });
+  }
   // Awake a while already: no start of the person's (an agent's or an automation's wake, another device's earlier).
   if (computer.awake_since != null && isMeteredStatus(computer.status) && now - computer.status_changed_at > PERSON_START_GRACE_MS) {
     return answer({ counted: false, reason: "awake" });

@@ -123,8 +123,12 @@ struct CloudServerInstance: Decodable, Equatable {
   let signedOut: Bool
   /// The scout this computer was made for (`botId`); nil for any other.
   let botId: String?
-  /// The chat borrowing this computer as a runner (`runnerChatId`); nil for any other.
+  /// The chat borrowing this computer as a runner (`runnerChatId`); nil for any other, and always nil for a lane-owned runner.
   let runnerChatId: String?
+  /// The lane that borrowed this computer as a shared runner (`runnerLaneId`); nil for chat-scoped or other computers.
+  let runnerLaneId: String?
+  /// Changes when a replacement takes over a borrowed runner's workspace (`runnerGeneration`); nil from older servers.
+  let runnerGeneration: Int?
   /// The project origin the runner was started for (`runnerProjectOrigin`); nil otherwise.
   let runnerProjectOrigin: String?
   /// The cloud computers the borrowing chat itself lives on (`runnerChatInstanceIds`): empty on a person's own machine, nil when the server didn't say.
@@ -166,7 +170,7 @@ struct CloudServerInstance: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case id, name, status, pastDue, idleSaving, metadata, laneWork, type, resources, lastActiveAt, created, diskUsage
     case templateVersion, targetTemplate, updateState, ignoredFiles
-    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId, runnerChatId, runnerProjectOrigin, runnerChatInstanceIds
+    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId, runnerChatId, runnerLaneId, runnerGeneration, runnerProjectOrigin, runnerChatInstanceIds
   }
 
   init(
@@ -179,6 +183,8 @@ struct CloudServerInstance: Decodable, Equatable {
     laneWork: CloudPhoneMachine.LaneWork? = nil,
     os: String? = nil,
     runnerChatId: String? = nil,
+    runnerLaneId: String? = nil,
+    runnerGeneration: Int? = nil,
     runnerProjectOrigin: String? = nil
   ) {
     self.id = id
@@ -205,7 +211,10 @@ struct CloudServerInstance: Decodable, Equatable {
     usedMilli = nil
     signedOut = false
     botId = nil
-    self.runnerChatId = runnerChatId
+    let laneOwner = runnerLaneId.flatMap { nonEmptyTrimmed($0) }
+    self.runnerLaneId = laneOwner
+    self.runnerChatId = laneOwner == nil ? runnerChatId.flatMap { nonEmptyTrimmed($0) } : nil
+    self.runnerGeneration = runnerGeneration
     self.runnerProjectOrigin = runnerProjectOrigin
     runnerChatInstanceIds = nil
   }
@@ -236,14 +245,22 @@ struct CloudServerInstance: Decodable, Equatable {
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
     signedOut = c.lenient(Bool.self, forKey: .signedOut) ?? false
     botId = c.lenient(String.self, forKey: .botId)
-    runnerChatId = c.lenient(String.self, forKey: .runnerChatId).flatMap { nonEmptyTrimmed($0) }
+    let laneOwner = c.lenient(String.self, forKey: .runnerLaneId).flatMap { nonEmptyTrimmed($0) }
+    runnerLaneId = laneOwner
+    // A lane-owned runner is never a chat's property. New servers omit `runnerChatId`; drop it if a mixed
+    // build sends both so nothing infers lane ownership from a chat.
+    runnerChatId = laneOwner == nil ? c.lenient(String.self, forKey: .runnerChatId).flatMap { nonEmptyTrimmed($0) } : nil
+    runnerGeneration = c.lenient(Int.self, forKey: .runnerGeneration)
+      ?? c.lenient(Double.self, forKey: .runnerGeneration).flatMap { $0.isFinite ? Int($0) : nil }
     runnerProjectOrigin = c.lenient(String.self, forKey: .runnerProjectOrigin).flatMap { nonEmptyTrimmed($0)?.lowercased() }
     runnerChatInstanceIds = c.lenient([String].self, forKey: .runnerChatInstanceIds)
   }
 
   var isMac: Bool { os == "mac" }
-  /// True when a chat borrowed this computer as a runner (`runnerChatId`).
-  var isBorrowed: Bool { runnerChatId != nil }
+  /// True when a chat or lane borrowed this computer as a runner (`runnerChatId` or `runnerLaneId`).
+  var isBorrowed: Bool { runnerChatId != nil || runnerLaneId != nil }
+  /// True when a lane borrowed this computer rather than one legacy chat.
+  var isLaneBorrowed: Bool { runnerLaneId != nil }
   /// A Mac saving its drive: the server reads it stopped, but it can't start until that ends.
   var macStopping: Bool { isMac && mac?.state == CloudMacPhase.stopping.rawValue }
   /// A Mac whose drive is gone: it can never start again (its saved work is in Lanes without a computer).
@@ -307,6 +324,142 @@ struct CloudServerInstance: Decodable, Equatable {
     next.saidItRests = false
     return next
   }
+}
+
+// MARK: - Borrowed runner ownership and generations
+
+/// Who owns a borrowed DAEX Cloud runner: one legacy chat, or a shared lane.
+enum CloudRunnerOwnerKey: Hashable {
+  case chat(String)
+  case lane(String)
+}
+
+/// One owner and OS can have one active runner generation; an old one is replaced, never joined.
+struct CloudRunnerSlotKey: Hashable {
+  let owner: CloudRunnerOwnerKey
+  let isMac: Bool
+}
+
+/// A lane id without another machine's `workRemoteLaneId` namespace.
+func cloudPlainLaneId(_ raw: String?) -> String? {
+  guard let trimmed = nonEmptyTrimmed(raw) else { return nil }
+  return workParseRemoteLaneId(trimmed)?.laneId ?? trimmed
+}
+
+extension CloudServerInstance {
+  /// The current owner of a borrowed runner, or nil when this computer was not borrowed.
+  var runnerOwnerKey: CloudRunnerOwnerKey? {
+    if let lane = cloudPlainLaneId(runnerLaneId) { return .lane(lane) }
+    if let chat = nonEmptyTrimmed(runnerChatId) { return .chat(chat) }
+    return nil
+  }
+
+  /// The owner-and-OS slot whose generation this runner belongs to.
+  var runnerSlotKey: CloudRunnerSlotKey? {
+    runnerOwnerKey.map { CloudRunnerSlotKey(owner: $0, isMac: isMac) }
+  }
+}
+
+/// Keeps the newest live generation for each borrowed owner and OS. Deleted,
+/// deleting, and failed rows never hide a live runner at a lower generation.
+func cloudCurrentRunnerInstances(_ instances: [CloudServerInstance]) -> [CloudServerInstance] {
+  var latest: [CloudRunnerSlotKey: Int] = [:]
+  for instance in instances {
+    guard let slot = instance.runnerSlotKey,
+          !instance.isGone,
+          instance.status != "deleting",
+          instance.status != "failed",
+          instance.status != "error" else { continue }
+    let generation = instance.runnerGeneration ?? 0
+    latest[slot] = max(latest[slot] ?? generation, generation)
+  }
+  return instances.filter { instance in
+    guard let slot = instance.runnerSlotKey, let newest = latest[slot] else { return true }
+    if instance.isGone || instance.status == "deleting" || instance.status == "failed" || instance.status == "error" {
+      return false
+    }
+    return (instance.runnerGeneration ?? 0) == newest
+  }
+}
+
+/// Whether this runner is owned by the given chat or lane.
+/// Legacy rows match their borrowing chat (`runnerChatId`). Lane-owned rows
+/// (`runnerLaneId`) match only a real lane, never a personal chat whose hidden
+/// internal workspace shares the primary lane id, and never by a chat id.
+func cloudRunnerIsOwned(
+  by instance: CloudServerInstance,
+  chatId: String?,
+  laneId: String?,
+  personalChat: Bool
+) -> Bool {
+  if instance.runnerLaneId != nil {
+    guard !personalChat,
+          let ownerLane = cloudPlainLaneId(instance.runnerLaneId),
+          let lane = cloudPlainLaneId(laneId) else { return false }
+    return ownerLane == lane
+  }
+  guard let ownerChat = nonEmptyTrimmed(instance.runnerChatId),
+        let chat = nonEmptyTrimmed(chatId) else { return false }
+  return ownerChat == chat
+}
+
+/// An eligible active runner for Pricing v3: awake, starting or restarting, never one that left.
+func cloudRunnerIsActiveForAds(_ instance: CloudServerInstance) -> Bool {
+  guard instance.isBorrowed, !instance.isGone, instance.status != "deleting",
+        instance.status != "failed", instance.status != "error" else { return false }
+  let active = instance.isAwake || instance.isComingUp || instance.status == "restarting"
+  return active && !instance.idleSaving && !instance.isStopping
+}
+
+/// One active runner that can carry this session's message, start or card proof.
+/// Prefers the runner most recently used by this session (`remoteWork`), then a
+/// stable running/OS/id order. Personal chats only see their legacy chat runner.
+func cloudActiveRunnerForSession(
+  instances: [CloudServerInstance],
+  chatId: String?,
+  laneId: String?,
+  personalChat: Bool,
+  recentWork: [AgentChatRemoteWorkUse] = [],
+  ownCloudInstanceId: String? = nil
+) -> CloudServerInstance? {
+  // A chat's own cloud computer covers itself; never also claim a borrowed runner for the same send.
+  if nonEmptyTrimmed(ownCloudInstanceId) != nil { return nil }
+  let unique = Dictionary(instances.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }).values
+  let owned = cloudCurrentRunnerInstances(Array(unique)).filter {
+    cloudRunnerIsActiveForAds($0)
+      && cloudRunnerIsOwned(by: $0, chatId: chatId, laneId: laneId, personalChat: personalChat)
+  }
+  guard !owned.isEmpty else { return nil }
+  let ordered = owned.sorted { lhs, rhs in
+    let lp = lhs.isAwake ? 0 : 1
+    let rp = rhs.isAwake ? 0 : 1
+    if lp != rp { return lp < rp }
+    // A lane's shared runner wins over a legacy chat runner; then stable OS/generation/id order.
+    let lLane = lhs.runnerLaneId != nil ? 0 : 1
+    let rLane = rhs.runnerLaneId != nil ? 0 : 1
+    if lLane != rLane { return lLane < rLane }
+    if lhs.isMac != rhs.isMac { return !lhs.isMac }
+    let lg = lhs.runnerGeneration ?? -1
+    let rg = rhs.runnerGeneration ?? -1
+    if lg != rg { return lg > rg }
+    return lhs.id < rhs.id
+  }
+  // Most recently used by this session first; ties keep the stable order above.
+  let recent = recentWork.enumerated().compactMap { index, use -> (key: String, at: Date, index: Int)? in
+    guard let key = nonEmptyTrimmed(use.machineKey)?.lowercased(),
+          let at = workParsedDate(use.lastStartedAt) else { return nil }
+    return (key, at, index)
+  }.sorted { $0.at != $1.at ? $0.at > $1.at : $0.index < $1.index }
+  var seen = Set<String>()
+  for entry in recent where seen.insert(entry.key).inserted {
+    if let found = ordered.first(where: { runner in
+      let keys = [runner.machineKey, runner.id].compactMap { nonEmptyTrimmed($0)?.lowercased() }
+      return keys.contains(entry.key)
+    }) {
+      return found
+    }
+  }
+  return ordered.first
 }
 
 /// Whether the computer that saved a chat still exists (`CloudChatComputer`).
