@@ -576,7 +576,7 @@ struct ChatThreadTimelineFold {
       sourceList: sourceList,
       taskList: taskList,
       timeline: timeline,
-      leadTurns: isLead ? WorkLeadTurns(transcript) : nil
+      leadTurns: isLead ? WorkLeadTurns(transcript, hasOlderHistory: hasOlderHistory) : nil
     )
   }
 

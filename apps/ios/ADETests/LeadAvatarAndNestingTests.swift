@@ -334,6 +334,19 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertFalse(index.nestedChildIds.contains("peer-1"))
     XCTAssertEqual(index.nestedChildToRootParentId["peer-2"], "lead-1")
     XCTAssertFalse(index.nestedChildIds.contains("peer-3"))
+
+    let parentage = WorkSessionParents(sessions: all, chatSummaries: [:], workspaceMachineKey: nil)
+    let info = workChatChildRoster(
+      parentId: child.id, sessions: all, chatSummaries: [:], workspaceMachineKey: nil, now: now
+    )
+    XCTAssertEqual(info.filed.map(\.id), [grandchild.id])
+    for parent in [child, lead] {
+      let filtered = workIndexNestedSubagents(
+        sessions: [parent, grandchild], chatSummaries: [:], parentage: parentage,
+        now: now, visibleParentIds: [parent.id, grandchild.id]
+      )
+      XCTAssertEqual(filtered.nestedChildToRootParentId, [grandchild.id: parent.id])
+    }
   }
 
   func testRosterLineageSurvivesHydrationAndSwitchingToASavedCLI() throws {

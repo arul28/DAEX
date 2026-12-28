@@ -7155,9 +7155,14 @@ private func workLeadPreview(_ leadId: String, status: String) -> some View {
   // Run the same raw wake, diagnostics and reply through the Lead thread as
   // a synced chat. The active preview ends mid-check, the resting one quietly.
   var events = [
-    #"{"type":"user_message","text":"Keep an eye on the release. Let me know when it ships.","turnId":"a"}"#,
-    #"{"type":"text","text":"I’ll watch the build and check for new issues after publication.","turnId":"a"}"#,
-    #"{"type":"done","status":"completed","turnId":"a"}"#,
+    // A saved exchange without turn IDs, followed by live, tagged wakes.
+    #"{"type":"user_message","text":"Keep an eye on the release. Let me know when it ships."}"#,
+    #"{"type":"text","text":"I’ll watch the build and check for new issues after publication.","itemId":"ack"}"#,
+    #"{"type":"text","text":"Checking the build log.","itemId":"log"}"#,
+    #"{"type":"text","text":"Looking up the release notes.","itemId":"notes"}"#,
+    #"{"type":"text","text":"Waiting for the last CI check.","itemId":"ci"}"#,
+    #"{"type":"text","text":"The beta passed. The release notes are ready to merge.","itemId":"ready"}"#,
+    #"{"type":"done","status":"completed","turnId":""}"#,
     #"{"type":"user_message","text":"PR merged","metadata":{"prWatchWake":{"card":{"variant":"pr_watch_wake","cardId":"watch"}}},"turnId":"b"}"#,
     #"{"type":"text","text":"The release notes merged after CI passed. I started the stable release at 6:58 p.m., 27 minutes early.","turnId":"b","metadata":{"leadUserUpdate":true}}"#,
     #"{"type":"turn_diagnostics","moderationChecks":1,"turnId":"b"}"#,

@@ -52,7 +52,8 @@ import {
   devicePickPriceWords,
   isDevicePickScope,
   isTypedNo,
-  requestsDevicePickRetry,
+  devicePickRetry,
+  mayNameNewDevice,
   machinePlace,
   normalizeDevicePlace,
   placeMachineKey,
@@ -220,8 +221,11 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     // A chat can resume on a different host. Keep the actual machine key
     // instead of allowing "here" to point to a different computer there.
     const self = store.selfKey();
+    // Closing a requested retry is still no new answer. Never shorten the
+    // earlier refusal to the temporary hold of an unanswered first card.
+    if (state === "closed" && heldAnswer(root, kind)?.state === "no") state = "no";
     const choices = state === "no" ? places.flatMap(({ place, option, priceKey }) => {
-      if (option.unavailable || option.id === "check-again") return [];
+      if (option.id === "check-again" || (option.unavailable && place === DEVICE_PLACE_EXPO_GO)) return [];
       const id = place === DEVICE_PLACE_HERE ? (self ? machinePlace(self) : null) : place;
       return id ? [{ place: id, label: option.label, paid: option.requiresSpendConsent || priceKey !== null }] : [];
     }) : undefined;
@@ -254,6 +258,12 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     }
     return known;
   };
+  const awaitHold = async (root: string, kind: DevicePickKind) => {
+    const pending = holds.get(keyOf(root, kind))?.pendingChoice;
+    if (pending) await pending;
+    return heldAnswer(root, kind);
+  };
+
   const heldOutcome = (kind: DevicePickKind, state: Hold["state"]): { state: Hold["state"]; message: string } =>
     ({ state, message: state === "no" ? devicePickNoMessage(kind) : devicePickClosedMessage(kind) });
 
@@ -536,7 +546,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     if (!check || !machineKey || !chats.canTell(chatSessionId)) return devicePickCoolingMessage(kind, pick.label, notice, false);
     const samePick = (current: ResolvedDevicePick | null) =>
       current && sameDevicePlace(current.place, pick.place) && current.at === pick.at && !current.price;
-    if (!samePick(store.resolve({ chatSessionId, kind, laneId })) || heldAnswer(root, kind)) {
+    if (!samePick(store.resolve({ chatSessionId, kind, laneId })) || heldAnswer(root, kind)?.state === "no") {
       return "The saved choice changed while checking this computer. Nothing ran. Do not retry the old choice.";
     }
     const pending = cooling.get(key);
@@ -553,7 +563,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
         for (const [id, asker] of wait.askers) {
           if (!chats.canTell(id) || !samePick(store.resolve({ kind, chatSessionId: id, laneId: asker.laneId }))) wait.askers.delete(id);
         }
-        if (wait.askers.size && !heldAnswer(root, kind) && (open.has(key) || !openCard(root, kind))) return true;
+        if (wait.askers.size && heldAnswer(root, kind)?.state !== "no" && (open.has(key) || !openCard(root, kind))) return true;
         stopWait(key);
         return false;
       };
@@ -610,8 +620,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
   const ask = async (input: DevicePickAsk): Promise<AskOutcome> => {
     const root = store.rootOf(input.chatSessionId);
     const key = keyOf(root, input.kind);
-    const held = heldAnswer(root, input.kind);
-    if (held) return heldOutcome(input.kind, held.state);
+    const held = await awaitHold(root, input.kind);
+    if (held && !held.reopen) return heldOutcome(input.kind, held.state);
     const requestChatInput = chats.requestChatInput;
     if (!requestChatInput) return { state: "closed", message: devicePickClosedMessage(input.kind) };
     let entry = open.get(key);
@@ -697,18 +707,18 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const root = store.rootOf(chatSessionId);
     const key = keyOf(root, kind);
     // A helper can start in the same turn as the person's new choice.
-    const pending = holds.get(key)?.pendingChoice;
-    if (pending) await pending;
-    const held = heldAnswer(root, kind);
+    const held = await awaitHold(root, kind);
     const activeAsk = open.get(key) ?? null;
     const restoredCard = activeAsk ? null : openCard(root, kind);
     const pick = store.resolve(input);
     // Expo Go on the person's phone is a preview; the work behind it stays where it is.
-    const binding = pick && pick.place !== DEVICE_PLACE_EXPO_GO ? pick : null;
+    // Closing a change card leaves the existing choice intact. Only that
+    // same place can be reused without a new charge while the card is closed.
+    const binding = held?.state !== "no" && pick && pick.place !== DEVICE_PLACE_EXPO_GO ? pick : null;
     let cachedAlwaysAllowed: Awaited<ReturnType<NonNullable<typeof input.alwaysAllowed>>> | undefined;
     let savedSuperseded = false;
     let notice: string | null = null;
-    if (!held && !activeAsk && !restoredCard) {
+    if (!activeAsk && !restoredCard) {
       if (binding && sameDevicePlace(binding.place, target) && !input.paid) {
         if (input.alwaysAllowed && !input.approved) {
           const decision = await input.alwaysAllowed();
@@ -724,7 +734,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
             const current = store.resolve(input);
             if (disposed || (cancelledAt.get(chatSessionId) ?? 0) > started || (cancelledAt.get(root) ?? 0) > started
               || !current || current.at !== binding.at || current.price || !sameDevicePlace(current.place, target)
-              || heldAnswer(root, kind) || open.has(key) || openCard(root, kind)) {
+              || heldAnswer(root, kind)?.state === "no" || open.has(key) || openCard(root, kind)) {
               throw new DevicePickRefusal("Device input stopped because the request or saved choice changed.", "device_pick_elsewhere");
             }
             if (!cooling.has(key)) noteUse(input, current);
@@ -753,16 +763,16 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
           return { picked: true };
         }
       }
-      if (!binding && (input.approved || sameDevicePlace(target, DEVICE_PLACE_HERE))) return { picked: false };
+      if (!held && !binding && (input.approved || sameDevicePlace(target, DEVICE_PLACE_HERE))) return { picked: false };
     }
     if (await chats.isAutomationRun(chatSessionId).catch(() => false)) return { picked: false };
-    if (held) throw refusal(heldOutcome(kind, held.state));
+    if (held && !held.reopen) throw refusal(heldOutcome(kind, held.state));
     if (restoredCard) throw refusal({ state: "waiting", message: devicePickWaitingMessage(kind, chats.canTell(chatSessionId)) });
     if (!activeAsk && binding && !sameDevicePlace(binding.place, target)) {
       deps.track?.("blocked", kind);
       throw new DevicePickRefusal(devicePickConflictMessage(binding, kind, chats.canTell(chatSessionId)), "device_pick_elsewhere");
     }
-    if (!activeAsk && input.alwaysAllowed) {
+    if (!held && !activeAsk && input.alwaysAllowed) {
       const decision = cachedAlwaysAllowed !== undefined ? cachedAlwaysAllowed : await input.alwaysAllowed();
       const allowed = typeof decision === "boolean" ? decision : decision.allow === true;
       if (allowed) {
@@ -993,7 +1003,11 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       if (before) {
         store.save(target, { place: before.place, label: before.label, price: savedBefore?.price ?? null }, "chat", "device-picker", { preservePickAt: savedBefore?.at });
       }
-      clearHold(root, args.kind);
+      // Keep this chat's No. An older lookup must not overwrite the new
+      // default or the pick we just pinned to this chat.
+      const held = heldAnswer(root, args.kind);
+      if (held?.state === "no") delete held.pendingChoice;
+      else clearHold(root, args.kind);
       const stays = store.resolve(target);
       if (stays) noteUse(target, stays, { inPlace: true, ...(before ? { next: { label: pick.label, scope: args.scope } } : {}) });
       deps.track?.("changed", args.kind);
@@ -1032,14 +1046,12 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const target = targetOf(sessionId, kind);
     const root = store.rootOf(sessionId);
     const key = keyOf(root, kind);
-    const pending = holds.get(key)?.pendingChoice;
-    if (pending) await pending;
-    const held = heldAnswer(root, kind);
-    if (held) return heldOutcome(kind, held.state);
-    const before = store.resolve(target);
+    const held = await awaitHold(root, kind);
+    const before = held?.state === "no" ? null : store.resolve(target);
     const answer = (pick: ResolvedDevicePick, message: string): DevicePickAskResult =>
       ({ state: "picked", message, pick: { place: pick.place, label: pick.label, scope: pick.scope } });
     if (before && !change) return answer(before, devicePickSavedMessage(before, kind, chats.canTell(sessionId)));
+    if (held && !held.reopen) return heldOutcome(kind, held.state);
     if (before && !why?.trim()) throw new AdeExpectedError(`Say why ${before.label} can't do it: --why "<reason>".`, "user");
     if (before && settled.has(key)) return answer(before, devicePickSettledMessage(before, kind));
     const places = await deps.places(target, { fresh: true });
@@ -1074,9 +1086,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const place = placeOfSource(kind, source);
     if (!place) return;
     const automation = await chats.isAutomationRun(sessionId).catch(() => false);
-    const pending = !automation && holds.get(keyOf(store.rootOf(sessionId), kind))?.pendingChoice;
-    if (pending) await pending;
-    const held = automation ? null : heldAnswer(store.rootOf(sessionId), kind);
+    const held = automation ? null : await awaitHold(store.rootOf(sessionId), kind);
     if (held) throw refusal(heldOutcome(kind, held.state));
     const pick = store.resolve(targetOf(sessionId, kind));
     // Expo Go on the person's phone is a preview; the work behind it stays where it is.
@@ -1093,7 +1103,10 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const root = store.rootOf(sessionId);
     const card = openCard(root, kind);
     const before = store.resolve(target) ?? lastUsed(sessionId, kind);
-    if (before && sameDevicePlace(before.place, place) && !card) {
+    // Re-selecting a suspended paid place in Tools names the computer
+    // but does not confirm its price. Save a price-less chat choice below.
+    if (before && sameDevicePlace(before.place, place) && !card
+      && !(heldAnswer(root, kind)?.state === "no" && "price" in before && before.price)) {
       clearHold(root, kind);
       return;
     }
@@ -1150,6 +1163,84 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     Boolean(agentSaid?.includes("?"))
     && !/\b(?:where\b.{0,40}\b(?:run|build|test|open|preview|launch|should)|which\b.{0,30}\b(?:mac|computer|machine|device|simulator|emulator|place)|pick(?:ed)?\b.{0,20}\b(?:card|place|option)|on the card|spend credits|credits?\/(?:min|hour))\b/i.test(agentSaid!);
 
+  // Reopening a picker must not restore consent from an older, wider pick.
+  // Keep the hold across restarts until a new answer actually replaces it.
+  const setReopen = (root: string, kind: DevicePickKind, held: Hold, reopen: boolean) => {
+    if (reopen) held.reopen = true;
+    else delete held.reopen;
+    settled.delete(keyOf(root, kind));
+    persistHold(root, kind, { state: "no", until: null, choices: held.choices, reopen: held.reopen });
+  };
+
+  const getHoldState = async (sessionId: string, kind: DevicePickKind) =>
+    (await awaitHold(store.rootOf(sessionId), kind))?.state ?? null;
+
+  /** Match first, act only when the message answers one question. */
+  const afterRefusal = (
+    target: ReturnType<typeof targetOf>, root: string, held: Hold, text: string, elsewhere: boolean, speculative: Array<() => void>,
+  ): (() => void) | null => {
+    const { kind, chatSessionId } = target;
+    const key = keyOf(root, kind);
+    const release = () => {
+      clearHold(root, kind);
+      settled.delete(key);
+      lastAsked.delete(key);
+    };
+    const retry = devicePickRetry(text, kind, elsewhere);
+    if (retry) return () => {
+      const saved = store.resolve(target);
+      if (retry === "resume" && saved && !saved.price && (placeMachineKey(saved.place) || saved.place === DEVICE_PLACE_HERE)) release();
+      else setReopen(root, kind, held, true);
+    };
+
+    // A name on the declined card must still identify the same computer.
+    // Include offline machines so a different one cannot inherit the name.
+    const prior = (held.choices ?? []).map(({ place, label, paid }) => ({
+      id: normalizeDevicePlace(place, store.selfKey()) ?? place, label, paid, machineKey: placeMachineKey(place) ?? undefined,
+    }));
+    const original = readTypedDevicePick(text, prior, { requireName: true });
+    const known = prior.find((option) => option.id === original?.optionId);
+    if (!known && !mayNameNewDevice(text)) return null;
+    const save = (place: DevicePlaceId, label: string, scope: DevicePickScope | null) => {
+      const saved = savePick(target, { place, option: { label }, priceKey: null }, scope ?? defaultDevicePickScope(kind, Boolean(target.laneId)));
+      release();
+      noteUse(target, saved, { fresh: true });
+      tellAskers(held, saved, kind);
+    };
+    const reconcile = () => {
+      const check: Promise<void> = deps.places(target, { fresh: true }).then((places) => {
+        if (held.pendingChoice !== check || holds.get(key) !== held || openCard(root, kind)
+          || store.rootOf(chatSessionId) !== root || chats.laneOf(chatSessionId) !== target.laneId) return;
+        // An old option can conflict with a newly connected computer. Keep
+        // missing and offline destinations in contention even for a paid
+        // retry or an app-specific preview absent from the generic inventory.
+        const options = places.map(({ place, option, priceKey }) => ({
+          id: place, label: option.label, machineKey: option.machineKey, paid: option.requiresSpendConsent || priceKey !== null,
+        }));
+        const missing = prior.filter((old) => !options.some((option) => sameDevicePlace(option.id, old.id)));
+        const fresh = readTypedDevicePick(text, [...options, ...missing], { requireName: true });
+        if (!fresh || (known && !sameDevicePlace(fresh.optionId, known.id))) return;
+        if (!known && prior.some((option) => readTypedDevicePick(text, [option], { requireName: true }))) return;
+        if (known?.paid) return setReopen(root, kind, held, true);
+        const current = places.find((entry) => sameDevicePlace(entry.place, fresh.optionId));
+        // An offered Expo Go preference only selects the preview. The app's
+        // plan checks eligibility and it never authorizes a computer.
+        if (fresh.optionId === DEVICE_PLACE_EXPO_GO && !known) return;
+        if (!current && known?.id === DEVICE_PLACE_EXPO_GO) return save(known.id, known.label, fresh.scope);
+        if (!current || current.option.unavailable) return;
+        if (current.option.requiresSpendConsent || current.priceKey !== null) return setReopen(root, kind, held, true);
+        save(current.place, current.option.label, fresh.scope);
+      }).catch((error: unknown) => deps.warn("device_pick.typed_order_failed", { error: error instanceof Error ? error.message : String(error) }))
+        .finally(() => { if (held.pendingChoice === check) delete held.pendingChoice; });
+      held.pendingChoice = check;
+    };
+    if (known) return reconcile;
+    // An inventory lookup for a possible new computer must not veto a
+    // concrete answer to a different device question in the same chat.
+    speculative.push(reconcile);
+    return null;
+  };
+
   /** Reads the person's message as the open card's answer, or as a pick they named in words. */
   const onPersonMessage = (sessionId: string, text: string, agentSaid?: string | null): void => {
     const root = store.rootOf(sessionId);
@@ -1158,61 +1249,19 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const answered: Array<() => void> = [];
     /** Picks named with no card open: they count only when no open card takes the message. */
     const named: Array<() => void> = [];
+    const speculative: Array<() => void> = [];
     for (const kind of DEVICE_PICK_KINDS) {
       const key = keyOf(root, kind);
       const held = heldAnswer(root, kind);
       // A newer message supersedes any name lookup still in flight.
       if (held) delete held.pendingChoice;
-      const target: DevicePickTarget = { kind, chatSessionId: sessionId, laneId: chats.laneOf(sessionId) };
+      const target = targetOf(sessionId, kind);
       const last = lastAsked.get(key);
       const recent = last && now() - last.at < TYPED_AFTER_CLOSE_MS ? last : null;
-      // A No outlives the ordinary answer window. Retain the names for
-      // a new explicit choice, never a recommendation or a declined price.
-      const choices = (held?.state === "no" ? last : recent)?.places ?? held?.choices?.map(({ place, label, paid }) => ({
-        place: normalizeDevicePlace(place, store.selfKey()) ?? place,
-        priceKey: null,
-        option: { id: place, label, machineKey: placeMachineKey(place) ?? undefined, requiresSpendConsent: paid, recommended: false },
-      }));
-      const typed = choices && (held?.state === "no" || !store.resolve(target))
-        ? readTypedDevicePick(text, typedOptions(choices.map((entry) => entry.option), false), { requireName: !recent })
-        : null;
-      const said = choices && typed ? choices.find((entry) => entry.option.id === typed.optionId) : null;
-      // A refusal is shared with helpers. Discussing it or quoting an old
-      // order must not reopen the picker or restore a wider paid choice.
-      const release = () => {
+      if (held?.state !== "no") {
         clearHold(root, kind);
         settled.delete(key);
-        if (held?.state === "no") lastAsked.delete(key);
-      };
-      if (held?.state === "no" && said && typed) {
-        // A declined price never authorizes a later purchase. The next
-        // use must ask again at the current price.
-        if (said.option.requiresSpendConsent || said.priceKey !== null) {
-          named.push(release);
-          continue;
-        }
-        // A saved label can outlive the computer's name. Only lift the
-        // refusal if the same words still uniquely select the same place.
-        named.push(() => {
-          const check: Promise<void> = deps.places(target, { fresh: true }).then((places) => {
-            if (held.pendingChoice !== check || holds.get(key) !== held
-              || store.rootOf(sessionId) !== root || chats.laneOf(sessionId) !== target.laneId) return;
-            const fresh = readTypedDevicePick(text, typedOptions(places.map((entry) => entry.option), false), { requireName: !recent });
-            const current = fresh && places.find((entry) => entry.option.id === fresh.optionId);
-            if (!current || current.option.unavailable || current.option.requiresSpendConsent || current.priceKey !== null
-              || !sameDevicePlace(current.place, said.place)) return;
-            const saved = savePick(target, current, typed.scope ?? defaultDevicePickScope(kind, Boolean(target.laneId)));
-            release();
-            noteUse(target, saved, { fresh: true });
-            tellAskers(held, saved, kind);
-          }).catch((error: unknown) => deps.warn("device_pick.typed_order_failed", { error: error instanceof Error ? error.message : String(error) }))
-            .finally(() => { if (held.pendingChoice === check) delete held.pendingChoice; });
-          held.pendingChoice = check;
-        });
-        continue;
       }
-      if (held?.state === "no" && !orderedKey && !requestsDevicePickRetry(text)) continue;
-      release();
       const card = openCard(root, kind);
       if (card) {
         const typed = readTypedDevicePick(text, typedOptions(card.card.options, !elsewhere));
@@ -1223,7 +1272,21 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
         }
         continue;
       }
+      if (held?.state === "no") {
+        if (held.reopen && !elsewhere && (isTypedNo(text) || /^(?:stop|cancel|never ?mind)[.! ]*$/i.test(text.trim()))) {
+          setReopen(root, kind, held, false);
+          continue;
+        }
+        const action = afterRefusal(target, root, held, text, elsewhere, speculative);
+        if (action) named.push(action);
+        continue;
+      }
+      const typed = recent && !store.resolve(target)
+        ? readTypedDevicePick(text, typedOptions(recent.places.map((entry) => entry.option), false))
+        : null;
+      const said = typed && recent?.places.find((entry) => entry.option.id === typed.optionId);
       if (said && typed) {
+        if (said.option.requiresSpendConsent || said.priceKey !== null) continue;
         named.push(() => {
           const saved = savePick(target, said, typed.scope ?? defaultDevicePickScope(kind, Boolean(target.laneId)));
           noteUse(target, saved, { fresh: true });
@@ -1235,12 +1298,15 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       if (place) {
         named.push(() => void deps.places(target, { fresh: false }).then((places) => {
           const known = places.find((entry) => sameDevicePlace(entry.place, place) && !entry.option.unavailable);
-          if (known) noteUse(target, savePick(target, known, "chat"), { fresh: true });
+          const order = readTypedDevicePick(text, typedOptions(places.map((entry) => entry.option), false));
+          if (known && !known.option.requiresSpendConsent && known.priceKey === null && order?.optionId === known.option.id) {
+            noteUse(target, savePick(target, known, "chat"), { fresh: true });
+          }
         }).catch((error: unknown) => deps.warn("device_pick.typed_order_failed", { error: error instanceof Error ? error.message : String(error) })));
       }
     }
     // Words that fit two open questions answer neither.
-    const fits = answered.length ? answered : named;
+    const fits = answered.length ? answered : named.length ? named : speculative;
     if (fits.length === 1) fits[0]!();
   };
 
@@ -1303,7 +1369,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     refuseAgainstPick,
   };
 
-  return { ask, authorize, askInstead, waitForRoom, peerWaitGeneration, noteUse, host, priceHolds, resolve: store.resolve, isAutomationRun: chats.isAutomationRun };
+  return { ask, authorize, askInstead, waitForRoom, peerWaitGeneration, getHoldState, noteUse, host, priceHolds, resolve: store.resolve, isAutomationRun: chats.isAutomationRun };
 }
 
 export type DevicePickService = ReturnType<typeof createDevicePickService>;

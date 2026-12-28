@@ -23,6 +23,61 @@ func workChatPrefetchSessionIds(
   return ids
 }
 
+/// Each owner answers for one project on one connection. An identical
+/// revision on a replacement connection is a new opportunity to read.
+private struct WorkParentRead: Equatable {
+  struct Source: Equatable {
+    let machine: String
+    let project: String
+    let scope: MissingParentReadScope
+    let incarnation: UInt64?
+    let revision: UInt64
+  }
+
+  let source: Source
+  let ids: Set<String>
+
+  /// Another owner's response may restart the list task. Keep the retry
+  /// budget of each remaining ID until its own connection changes.
+  @MainActor
+  final class Progress {
+    let source: Source
+    var attempts: [String: Int] = [:]
+
+    init(source: Source) { self.source = source }
+  }
+
+  @MainActor
+  func load(from sync: SyncService, progress: Progress) async {
+    let delays: [Duration] = [.zero, .milliseconds(500), .seconds(2)]
+    let sorted = ids.sorted()
+    for (attempt, delay) in delays.enumerated() {
+      let pending = sorted.filter { progress.attempts[$0, default: 0] == attempt }
+      guard !pending.isEmpty else { continue }
+      if delay > .zero {
+        do { try await Task.sleep(for: delay) } catch { return }
+      }
+      for start in stride(from: 0, to: pending.count, by: 100) {
+        guard !Task.isCancelled, source.scope.isCurrent(in: sync) else { return }
+        let batch = Array(pending.dropFirst(start).prefix(100))
+        let outcome: RosterChatsLoadOutcome
+        if let incarnation = source.incarnation {
+          guard let link = sync.machineFleet?.connection(for: source.machine),
+                link.incarnation == incarnation, link.linkRevision == source.revision else { return }
+          outcome = await link.loadRosterChats(projectId: source.project, ids: batch, scope: source.scope)
+        } else {
+          guard sync.connectionGeneration == source.revision else { return }
+          outcome = await sync.loadRosterChats(projectId: source.project, ids: batch, scope: source.scope)
+        }
+        guard !Task.isCancelled else { return }
+        for id in batch {
+          progress.attempts[id] = outcome == .retryable ? attempt + 1 : delays.count
+        }
+      }
+    }
+  }
+}
+
 /// Keeps the Work view state attached to the active project+host scope and
 /// writes it back as it changes.
 ///
@@ -34,6 +89,10 @@ func workChatPrefetchSessionIds(
 /// (a reference, so writes are not state changes).
 @MainActor
 final class WorkRootBookkeeping {
+  /// IDs answered (including deleted parents) or exhausted on this connection.
+  /// Keep only IDs still missing so a change on another machine cannot replay them.
+  fileprivate var parentReadProgress: [String: WorkParentRead.Progress] = [:]
+
   /// Last set handed to `warmChatThreads`, so the prefetch fires only when the
   /// set of chats worth warming changes.
   var lastPrefetchSessionIds: [String] = []
@@ -879,53 +938,55 @@ struct WorkRootListScreen: View, Equatable {
     "\(inputs.activeProjectId ?? ""):\(inputs.activeProjectHostIdentity ?? ""):\(inputs.isAttached)"
   }
 
-  private struct ParentRead: Equatable {
-    let machine: String
-    let project: String
-    let ids: [String]
-  }
-
   /// Ask only a connected owner with one known copy of this project. A
   /// missing link must never wake a computer or start an all-history read.
-  private var parentReads: [ParentRead] {
+  private var parentReads: [WorkParentRead] {
     let missing = sessionPresentation.missingForeignParents
-    guard !missing.isEmpty, inputs.remoteMachineReposProjectId == syncService.activeProjectId else { return [] }
-    let workspaceKey = syncService.workspaceMachineKey
-    return missing.keys.sorted().flatMap { machine -> [ParentRead] in
+    guard !missing.isEmpty, inputs.openScope == syncService.openProjectScope,
+          inputs.accountScopeProjectId == syncService.activeAccountProjectId,
+          presented.scope == syncService.screenScope,
+          inputs.remoteMachineReposProjectId == syncService.activeProjectId else { return [] }
+    let scope = MissingParentReadScope(syncService)
+    let workspaceKey = scope.workspaceMachineKey
+    return missing.keys.sorted().compactMap { machine in
       var projects = inputs.remoteMachineRepos.filter { $0.machineKey == machine }.map(\.projectId)
       if machine == workspaceKey, inputs.workspaceListsWork, let active = syncService.activeProject,
          let project = syncService.rosterProject(for: active) {
         projects.append(project.projectId)
       }
-      guard projects.count == 1, let project = projects.first, let ids = missing[machine] else { return [] }
+      guard projects.count == 1, let project = projects.first, let ids = missing[machine] else { return nil }
+      let source: WorkParentRead.Source
       if machine == workspaceKey {
-        guard syncService.hasMoreOlderRosterChats(projectId: project) else { return [] }
+        guard syncService.canSendLiveRequests(), syncService.hasMoreOlderRosterChats(projectId: project) else { return nil }
+        source = .init(machine: machine, project: project, scope: scope,
+                       incarnation: nil, revision: syncService.connectionGeneration)
       } else {
-        guard let link = syncService.machineFleet?.connection(for: machine),
-              link.hasMoreOlderRosterChats(projectId: project) else { return [] }
+        guard let link = syncService.machineFleet?.connection(for: machine), link.isLive,
+              link.hasMoreOlderRosterChats(projectId: project) else { return nil }
+        source = .init(machine: machine, project: project, scope: scope,
+                       incarnation: link.incarnation, revision: link.linkRevision)
       }
-      // An empty response for deleted parents leaves the task key unchanged.
-      // Schedule every batch now so those IDs cannot hide a later match.
-      let sorted = ids.sorted()
-      let batchSize = 100
-      return stride(from: 0, to: sorted.count, by: batchSize).map { start in
-        ParentRead(machine: machine, project: project, ids: Array(sorted.dropFirst(start).prefix(batchSize)))
-      }
+      return WorkParentRead(source: source, ids: ids)
     }
   }
 
-  private func loadMissingParents() async {
-    let generation = syncService.accountDataGeneration
-    let project = syncService.activeProjectId
-    let scope = syncService.activeAccountProjectId
-    for read in parentReads {
-      guard !Task.isCancelled, generation == syncService.accountDataGeneration,
-            project == syncService.activeProjectId, scope == syncService.activeAccountProjectId else { return }
-      if read.machine == syncService.workspaceMachineKey {
-        guard syncService.canSendLiveRequests() else { continue }
-        await syncService.loadRosterChats(projectId: read.project, ids: read.ids)
-      } else if let link = syncService.machineFleet?.connection(for: read.machine) {
-        await link.loadRosterChats(projectId: read.project, ids: read.ids)
+  private func loadMissingParents(_ reads: [WorkParentRead]) async {
+    guard !Task.isCancelled else { return }
+    let sync = syncService
+    let machines = Set(reads.map { $0.source.machine })
+    bookkeeping.parentReadProgress = bookkeeping.parentReadProgress.filter { machines.contains($0.key) }
+    await withTaskGroup(of: Void.self) { group in
+      for read in reads {
+        let source = read.source
+        let progress: WorkParentRead.Progress
+        if let prior = bookkeeping.parentReadProgress[source.machine], prior.source == source {
+          progress = prior
+          progress.attempts = progress.attempts.filter { read.ids.contains($0.key) }
+        } else {
+          progress = .init(source: source)
+          bookkeeping.parentReadProgress[source.machine] = progress
+        }
+        group.addTask { await read.load(from: sync, progress: progress) }
       }
     }
   }
@@ -3684,7 +3745,12 @@ struct WorkRootListScreen: View, Equatable {
         guard key != nil else { return }
         await refreshWorkIntegrations()
       }
-      .task(id: parentReads) { await loadMissingParents() }
+      // A resuming machine can look live in the list. Observe the actual
+      // connection here so the read starts when the socket is ready.
+      .workTabTask(synced: { parentReads }, cover: cover) { reads in
+        guard let reads else { return }
+        await loadMissingParents(reads)
+      }
       // Page in older remote-machine roster chats only on demand when the user
       // actually searches (bounded to one page per machine instead of `all: true`).
       .task(id: workRemoteSearchPageTaskKey) {

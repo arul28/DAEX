@@ -1209,28 +1209,18 @@ describe("ADE Cloud agent actions: approvals", () => {
     });
 
     it("blocks runner_ensure and runner_stop in plan mode, and gates permanent runner delete on approval", async () => {
-      const planEnv = setupRunner({
-        level: "plan",
-        runners: [{ instanceId: "r_1", machineKey: "mk_r1", state: "running", runnerChatId: "chat_1" }],
-      });
+      const runners = [{ instanceId: "r_1", machineKey: "mk_r1", state: "running" as const, runnerChatId: "chat_1" }];
+      const planEnv = setupRunner({ level: "plan", runners });
       await expect(planEnv.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toMatchObject({ code: "cloud_declined" });
       await expect(planEnv.actions.runner_stop({ delete: false, approval: agent })).rejects.toMatchObject({ code: "cloud_declined" });
       expect(planEnv.ran).toEqual([]);
 
-      const delDeclined = setupRunner({
-        level: "ask",
-        answer: "no",
-        runners: [{ instanceId: "r_1", machineKey: "mk_r1", state: "running", runnerChatId: "chat_1" }],
-      });
+      const delDeclined = setupRunner({ level: "ask", answer: "no", runners });
       await expect(delDeclined.actions.runner_stop({ delete: true, approval: agent })).rejects.toMatchObject({ code: "cloud_declined" });
       expect(delDeclined.cards).toHaveLength(1);
       expect(delDeclined.ran).toEqual([]);
 
-      const delApproved = setupRunner({
-        level: "ask",
-        answer: "yes",
-        runners: [{ instanceId: "r_1", machineKey: "mk_r1", state: "running", runnerChatId: "chat_1" }],
-      });
+      const delApproved = setupRunner({ level: "ask", answer: "yes", runners });
       const deleted = await delApproved.actions.runner_stop({ delete: true, approval: agent }) as { deleted: boolean; stopped: string[] };
       expect(deleted.deleted).toBe(true);
       expect(deleted.stopped).toEqual(["r_1"]);
@@ -1278,6 +1268,18 @@ describe("ADE Cloud agent actions: approvals", () => {
         });
         await expect(picked.actions.runner_ensure({ os: "mac", deviceKind: "ios", approval: agent })).resolves.toMatchObject({ created: true });
         expect(picked.cards).toEqual([]);
+
+        // Running for another purpose does not lift the chat's refusal
+        // of device work, even with a matching saved lane pick.
+        const suspended = setupWithAds({
+          runners: [{ instanceId: "mac_up", machineKey: "mk_mac_1", os: "mac", state: "running", runnerChatId: "chat_1" }],
+          devicePicks: async () => ({
+            resolve: () => ({ place: "cloud-mac", scope: "lane", price: null, label: "Mac", at: "2026-12-01T10:00:00Z" }),
+            authorize: async () => { throw Object.assign(new Error("Declined"), { code: "device_pick_no" }); },
+          }),
+        });
+        await expect(suspended.actions.runner_ensure({ os: "mac", deviceKind: "ios", approval: agent }))
+          .rejects.toMatchObject({ code: "device_pick_no" });
 
         // On a cloud Mac: Linux only.
         process.env.ADE_CLOUD_INSTANCE_ID = `mac${"0123456789abcdef".repeat(2)}`;

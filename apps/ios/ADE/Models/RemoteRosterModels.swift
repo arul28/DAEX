@@ -1311,25 +1311,16 @@ extension RemoteRosterChat {
   }
 }
 
-extension RemoteRosterProject {
-  /// Remove identity rows from any roster boundary and repair the derived
-  /// counts that older hosts may have computed before filtering them.
-  func excludingIdentityChats() -> RemoteRosterProject {
-    // Every roster delta runs this over every project; almost none holds an
-    // identity chat, and without one there are no descendants to drop either.
-    var hasIdentity = false
-    for index in chats.indices {
-      if chats[index].isIdentityChat {
-        hasIdentity = true
-        break
-      }
-    }
-    guard hasIdentity else { return self }
-    var identitySessionIds = Set(chats.filter(\.isIdentityChat).map(\.id))
+private extension Array where Element == RemoteRosterChat {
+  /// A page and a snapshot must apply the same rule before recording any live metadata.
+  func excludingIdentityChats(known: Set<String> = []) -> [RemoteRosterChat] {
+    guard !known.isEmpty || contains(where: \.isIdentityChat) else { return self }
+    var identitySessionIds = known
+    for chat in self where chat.isIdentityChat { identitySessionIds.insert(chat.id) }
     var identityDescendantAdded = true
     while identityDescendantAdded {
       identityDescendantAdded = false
-      for chat in chats {
+      for chat in self {
         guard let parentId = chat.chatSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
               !parentId.isEmpty,
               identitySessionIds.contains(parentId) else { continue }
@@ -1338,9 +1329,23 @@ extension RemoteRosterProject {
         }
       }
     }
-    let filteredChats = chats.filter { chat in
-      !identitySessionIds.contains(chat.id)
-    }
+    return filter { !identitySessionIds.contains($0.id) }
+  }
+}
+
+extension RemoteRosterChatsPayload {
+  func excludingIdentityChats(known: Set<String> = []) -> Self {
+    var page = self
+    page.chats = chats.excludingIdentityChats(known: known)
+    return page
+  }
+}
+
+extension RemoteRosterProject {
+  /// Remove identity rows from any roster boundary and repair the derived
+  /// counts that older hosts may have computed before filtering them.
+  func excludingIdentityChats() -> RemoteRosterProject {
+    let filteredChats = chats.excludingIdentityChats()
     guard filteredChats.count != chats.count else { return self }
 
     var sanitized = self

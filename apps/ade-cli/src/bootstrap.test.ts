@@ -77,6 +77,16 @@ describe("createAdeRuntime dispose", () => {
       .map(([kind, count]) => `${kind} x${count - (baseline.get(kind) ?? 0)}`);
   }
 
+  function checkResources<T>(check: () => T): Promise<T> {
+    return vi.waitFor(async () => {
+      // Vitest installs its deadline and interval after calling the first
+      // callback. Sample after that microtask boundary on every attempt so
+      // a retry sees the same test timers as the baseline.
+      await Promise.resolve();
+      return check();
+    }, { timeout: 15_000 });
+  }
+
   /**
    * Stops what a runtime started for its machine (`ADE_HOME`) and keeps past `dispose()`, as the brain does when
    * it exits: the shared push publisher, whose warm-up relay answer would otherwise write the machine's push
@@ -111,18 +121,18 @@ describe("createAdeRuntime dispose", () => {
       // second, once the first one's processes, pipes and sockets are gone.
       const beforeWarmUp = liveResources();
       await (await buildRuntime(runtimeProfile)).dispose();
-      // Sampled inside vi.waitFor, like the final check, so both see its own timers.
-      const before = await vi.waitFor(() => {
+      const before = await checkResources(() => {
         expect(leakedSince(beforeWarmUp).filter((kind) => !kind.startsWith("Timeout"))).toEqual([]);
         return liveResources();
-      }, { timeout: 15_000 });
+      });
 
       const runtime = await buildRuntime(runtimeProfile);
-      expect(leakedSince(before)).not.toEqual([]);
+      const active = await checkResources(() => leakedSince(before));
       await runtime.dispose();
 
+      expect(active).not.toEqual([]);
       expect(() => runtime.db.getJson("probe")).toThrow(/not open/);
-      await vi.waitFor(() => expect(leakedSince(before)).toEqual([]), { timeout: 15_000 });
+      await checkResources(() => expect(leakedSince(before)).toEqual([]));
     },
     60_000,
   );
