@@ -194,6 +194,8 @@ export type LaneWorkRead = {
 type BackupRefusalReason = IgnoredFilesDontFit["reason"]
   | "untracked_precheck" | "packed_payload" | "staged_limit" | "staged_blocked"
   | "two_branches" | "branch_unchecked" | "ancestor_mismatch" | "ignored_branch" | "checkout_changed"
+  | "branch_base_unverified" | "branch_dirty" | "branch_staged" | "branch_set_aside"
+  | "branch_identity" | "branch_project_identity" | "branch_ancestry_unknown"
   | "work_unread" | "ownership_unverified"
   | "unportable_change" | "submodule" | "not_worktree" | "no_commit" | "set_aside" | "folder_gone_snapshot"
   | "github_unreachable" | "interrupted";
@@ -483,16 +485,24 @@ async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: Lan
       // its history carries the checkout and there is no separate file state.
       // The ignored-files pass below must also agree before cleanup is safe.
       const project = accountRepoScopeKey(lane.projectKey);
+      // Record only the first failed check. The server still gets the same refusal.
+      let reason: BackupRefusalReason;
+      if (left.unchecked) reason = "branch_unchecked";
+      else if (!base.verified) reason = "branch_base_unverified";
+      else if (!folder || folder.workingTree !== folder.tipTree) reason = "branch_dirty";
+      else if (staged) reason = "branch_staged";
+      else if (setAside.length) reason = "branch_set_aside";
       // The server clips both restore keys at 300 characters.
-      if (!left.unchecked && base.verified && folder && folder.workingTree === folder.tipTree
-        && !staged && !setAside.length && branch.branch && branch.branch.length <= 300 && !isUnreadableName(branch.branch)
-        && branch.branch === branchNameFromLaneRef(lane.branch)
-        && project && lane.projectKey && lane.projectKey.length <= 300 && project === accountRepoScopeKey(readGitOriginUrl(cwd))
-        && await isAncestor(cwd, folder.tip, branch.tip) === true) {
-        return { read: branch, folder, staged, leftOut: null, ancestorCheckout: true };
+      else if (!branch.branch || branch.branch.length > 300 || isUnreadableName(branch.branch)
+        || branch.branch !== branchNameFromLaneRef(lane.branch)) reason = "branch_identity";
+      else if (!project || !lane.projectKey || lane.projectKey.length > 300
+        || project !== accountRepoScopeKey(readGitOriginUrl(cwd))) reason = "branch_project_identity";
+      else {
+        const ancestor = await isAncestor(cwd, folder.tip, branch.tip);
+        if (ancestor === true) return { read: branch, folder, staged, leftOut: null, ancestorCheckout: true };
+        reason = ancestor === null ? "branch_ancestry_unknown" : "two_branches";
       }
-      return { read, folder, staged, leftOut: new LaneBackupRefused(WORK_ON_TWO_BRANCHES_SENTENCE, "failed", "branch_diverged",
-        left.unchecked ? "branch_unchecked" : "two_branches", base.remoteHeads) };
+      return { read, folder, staged, leftOut: new LaneBackupRefused(WORK_ON_TWO_BRANCHES_SENTENCE, "failed", "branch_diverged", reason, base.remoteHeads) };
     }
   }
   for (const save of setAside) {
