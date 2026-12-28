@@ -7,6 +7,7 @@ import { isWebClientMode } from "../../../../lib/webClientMode";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../../../../state/accountScopedStorage";
 import { refreshCloudModelCatalog } from "../../../../state/cloudModelCatalog";
 import { refreshRuntimeCatalogsForMachine } from "../../../shared/ModelPicker/sharedCatalogFetch";
+import { ModelRowLogo } from "../../../shared/ProviderLogos";
 import { registerAccountOwnedCache } from "../../../../state/accountOwnedCaches";
 import { useAppStore } from "../../../../state/appStore";
 import { useHomeComposerDraftStore } from "../../../home/homeLayout";
@@ -154,7 +155,8 @@ function ConnectionPanel() {
           {launchChoices.length === 0 && <small>No matching models.</small>}
           {launchChoices.length > 100 && <small>Showing up to 100 matches. Search for a specific model.</small>}
           <div className="apc-launch-options">{launchChoices.slice(0, 100).map(id => <button key={id} type="button" className="kit-btn" disabled={!target} onClick={() => open(launch, id)}>
-            {id}<ArrowUpRight />
+            <ModelRowLogo modelFamily="opencode" openCodeProviderId={"daex-" + launch.id} providerModelId={id} size={16} />
+            <span className="min-w-0 flex-1 text-left">{id}</span><ArrowUpRight />
           </button>)}</div>
         </div>
       </Dialog>}

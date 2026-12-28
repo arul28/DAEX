@@ -183,7 +183,19 @@ struct SettingsApiConnectionsCard: View {
 // MARK: - API connection rows
 private struct SettingsApiFormatBadge: View {
   let formatId: String
+  var baseUrl: String = ""
   var size: CGFloat = 36
+
+  private var mark: String? {
+    switch URL(string: baseUrl)?.host?.lowercased() {
+    case "generativelanguage.googleapis.com": return "ProviderGemini"
+    case "api.anthropic.com": return "ProviderAnthropic"
+    case "api.openai.com": return "ProviderOpenAI"
+    case "api.deepseek.com": return "ProviderDeepSeek"
+    case "api.x.ai": return "ProviderXAI"
+    default: return nil
+    }
+  }
 
   private var format: ApiConnectionFormat? {
     ApiConnectionFormat(rawValue: formatId)
@@ -198,9 +210,17 @@ private struct SettingsApiFormatBadge: View {
         .fill(color.opacity(0.13))
       shape
         .strokeBorder(color.opacity(0.26), lineWidth: 0.75)
-      Image(systemName: symbol)
-        .font(.system(size: size * 0.44, weight: .semibold))
-        .foregroundStyle(color)
+      if let mark {
+        Image(mark)
+          .renderingMode(mark == "ProviderGemini" || mark == "ProviderDeepSeek" ? .original : .template)
+          .resizable().scaledToFit()
+          .frame(width: size * 0.64, height: size * 0.64)
+          .foregroundStyle(ADEColor.textPrimary)
+      } else {
+        Image(systemName: symbol)
+          .font(.system(size: size * 0.44, weight: .semibold))
+          .foregroundStyle(color)
+      }
     }
     .frame(width: size, height: size)
     .accessibilityHidden(true)
@@ -228,7 +248,7 @@ private struct SettingsApiConnectionRow: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      SettingsApiFormatBadge(formatId: connection.format, size: 32)
+      SettingsApiFormatBadge(formatId: connection.format, baseUrl: connection.baseUrl, size: 32)
       VStack(alignment: .leading, spacing: 3) {
         HStack(spacing: 6) {
           Text(connection.name)
@@ -787,7 +807,7 @@ struct SettingsApiConnectionEditorSheet: View {
 
     // Connection summary strip
     HStack(spacing: 12) {
-      SettingsApiFormatBadge(formatId: formatId, size: 36)
+      SettingsApiFormatBadge(formatId: formatId, baseUrl: baseUrl, size: 36)
       VStack(alignment: .leading, spacing: 3) {
         Text(name.trimmingCharacters(in: .whitespacesAndNewlines))
           .font(.system(size: 15, weight: .semibold))

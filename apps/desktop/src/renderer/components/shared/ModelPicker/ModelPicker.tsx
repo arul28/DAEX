@@ -11,6 +11,7 @@ import {
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
 import { ModelRowLogo } from "../ProviderLogos";
+import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import { HarnessLogo } from "../HarnessLogo";
 import type { HarnessPresetLogo } from "../../../../shared/harnessPresets";
 import { cn } from "../../ui/cn";
@@ -1108,8 +1109,8 @@ const ModelPickerTrigger = memo(
               cliCommand={model.cliCommand}
               modelId={model.id}
               providerModelId={model.providerModelId}
-              // A DAEX Free Model wears its maker's mark; other OpenCode routes keep OpenCode's.
-              {...(model.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID ? { openCodeProviderId: model.openCodeProviderId } : {})}
+              {...(model.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID || isOpenCodeApiConnectionProviderId(model.openCodeProviderId)
+                ? { openCodeProviderId: model.openCodeProviderId } : {})}
               size={compact ? 11 : 13}
               className="shrink-0"
             />
