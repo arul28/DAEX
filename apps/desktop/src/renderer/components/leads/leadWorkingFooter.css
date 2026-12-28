@@ -1,156 +1,47 @@
-/* ── Lead thread status avatar morph & dots ───────────────────────────────────
- * Bare filled-shape ↔ bare activity-icon morph.
- * Zero container box, zero outline tracing, zero sweeping highlight, zero rAF.
+/* ── Lead thread status tint & helper dots ───────────────────────────────────
+ * Lead own-turn activity uses DAEX's shared ThinkingIndicator glyph tinted in
+ * the Lead's contrast-safe color. Zero custom icon morph, zero outline tracing,
+ * zero sweeping highlight, zero rAF.
  */
 
-.ade-lead-morph-slot {
+.ade-lead-activity-tint {
   --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 92%, white);
   contain: layout style;
 }
 
-.ade-lead-morph-slot[data-lead-contrast="dark"] {
-  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 70%, white);
+.ade-lead-activity-tint[data-lead-contrast="dark"] {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 52%, white);
 }
 
-/* Light theme contrast preservation for every palette color, including Snow and Yellow. */
-[data-theme="light"] .ade-lead-morph-slot {
-  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 82%, var(--color-fg));
+/* Light theme contrast preservation for every palette color, including Mint, Sky, Amber, Yellow, and Snow. */
+[data-theme="light"] .ade-lead-activity-tint {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 72%, var(--color-fg));
 }
 
-[data-theme="light"] .ade-lead-morph-slot[data-lead-contrast="bright"] {
-  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 54%, var(--color-fg));
+[data-theme="light"] .ade-lead-activity-tint[data-lead-contrast="bright"] {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 52%, var(--color-fg));
 }
 
-[data-theme="light"] .ade-lead-morph-slot[data-lead-contrast="pale"] {
+[data-theme="light"] .ade-lead-activity-tint[data-lead-contrast="pale"] {
   --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 20%, var(--color-fg));
 }
 
-.ade-lead-morph-face,
-.ade-lead-morph-emblem {
-  position: absolute;
-  inset: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition:
-    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    filter 220ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.ade-lead-morph-face {
-  opacity: 1;
-  transform: scale(1);
-  filter: blur(0px);
-}
-
-/* Bare icon layer: no box, no backing card, no outline. */
-.ade-lead-morph-emblem {
+/* Tint only the shared DAEX æ glyph in the Lead's color — matching normal threads,
+   where the glyph carries the accent and the label/sheen stay crisp neutral fg. */
+.ade-lead-activity-tint .ade-activity-glyph {
   color: var(--ade-lead-emblem-fg);
-  opacity: 0;
-  transform: scale(0.56);
-  filter: blur(2px);
-  pointer-events: none;
 }
 
-.ade-lead-morph-slot--activity .ade-lead-morph-face {
-  opacity: 0;
-  transform: scale(0.54);
-  filter: blur(2px);
-}
-
-.ade-lead-morph-slot--activity .ade-lead-morph-emblem {
-  opacity: 1;
-  transform: scale(1);
-  filter: blur(0px);
-}
-
-/* Restrained stepped breath while active: compositor-only opacity, matching
-   ade-perf-work's step-end rule so 240 Hz displays never pay per-frame paints. */
-.ade-lead-morph-emblem--alive {
-  animation: ade-lead-emblem-breathe 2.4s step-end infinite;
-}
-
-@keyframes ade-lead-emblem-breathe {
-  0%, 100% { opacity: 1; }
-  12% { opacity: 0.95; }
-  25% { opacity: 0.88; }
-  37% { opacity: 0.82; }
-  50% { opacity: 0.76; }
-  62% { opacity: 0.82; }
-  75% { opacity: 0.88; }
-  87% { opacity: 0.95; }
-}
-
-.ade-lead-morph-icon {
-  position: absolute;
-  inset: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.ade-lead-morph-icon--in {
-  animation: ade-lead-icon-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.ade-lead-morph-icon--out {
-  animation: ade-lead-icon-out 160ms cubic-bezier(0.4, 0, 1, 1) both;
-}
-
-@keyframes ade-lead-icon-in {
-  from {
-    opacity: 0;
-    transform: scale(0.62);
-    filter: blur(1.5px);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-    filter: blur(0px);
-  }
-}
-
-@keyframes ade-lead-icon-out {
-  from {
-    opacity: 1;
-    transform: scale(1);
-    filter: blur(0px);
-  }
-  to {
-    opacity: 0;
-    transform: scale(0.62);
-    filter: blur(1.5px);
-  }
-}
-
-/* Reduced motion: clean opacity-only swaps, zero scale/blur/pulse loops. */
-.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-face,
-.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-emblem {
-  transition: opacity 100ms ease;
-  transform: none;
-  filter: none;
-}
-
-.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-emblem--alive,
-.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-icon--in,
-.ade-lead-morph-slot[data-reduced-motion="true"] .ade-lead-morph-icon--out {
+/* Reduced motion: keep the resting frame, stop the loop and label glide. */
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-glyph-strip,
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-label,
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-sheen-window,
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-sheen-window::before {
   animation: none;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .ade-lead-morph-face,
-  .ade-lead-morph-emblem {
-    transition: opacity 100ms ease;
-    transform: none;
-    filter: none;
-  }
-
-  .ade-lead-morph-emblem--alive,
-  .ade-lead-morph-icon--in,
-  .ade-lead-morph-icon--out {
-    animation: none;
-  }
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-label-box {
+  transition: none;
 }
 
 /* The dots after a Lead's helpers-working line. Only `opacity` moves, stepped

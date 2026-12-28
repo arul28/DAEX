@@ -145,6 +145,7 @@ import * as claudeAgentSdk from "@anthropic-ai/claude-agent-sdk";
 import * as sentry from "../../../shared/sentry/capture";
 import { getProviderRuntimeHealth, resetProviderRuntimeHealth } from "../ai/providerRuntimeHealth";
 import { registerComposioAppsWarm } from "../composio/composioAppsCache";
+import { mcpOAuthVaultKey, type McpRegistryServer } from "../../../shared/mcpRegistry";
 import { createAgentChatService } from "./agentChatService";
 import type { ClaudeSubprocessReaper } from "./claudeSubprocessReaper";
 import type { AgentChatStopMode } from "../../../shared/chatStopModes";
@@ -169,7 +170,11 @@ function createReaperSpy(): ClaudeSubprocessReaper {
   };
 }
 
-function createHarness(messages: Array<Record<string, unknown>>, machineAdeHome?: string) {
+function createHarness(
+  messages: Array<Record<string, unknown>>,
+  machineAdeHome?: string,
+  readAccountSecret?: (vaultKey: string) => string | null,
+) {
   claudeSdk.messages = [
     { type: "system", subtype: "init", session_id: "sdk-query-lifecycle", slash_commands: [] },
     ...messages,
@@ -243,6 +248,7 @@ function createHarness(messages: Array<Record<string, unknown>>, machineAdeHome?
     getAccountUsage: () => null,
     projectRoot: tempRoot,
     machineAdeHome,
+    readAccountSecret: readAccountSecret ?? null,
     transcriptsDir,
     laneService: laneService as any,
     sessionService: sessionService as any,
@@ -687,6 +693,79 @@ describe("Claude query lifecycle", () => {
 
     const off = [{ serverName: "scoped" }];
     expect(denied).toEqual([off, "same process", "none", off]);
+  });
+
+  it("keeps a chat's MCP status quiet across OAuth token renewal and expiry, and reports a new sign-in", async () => {
+    const machineAdeHome = path.join(tempRoot, "machine");
+    const url = "https://docs.example/mcp";
+    const docs: McpRegistryServer = {
+      name: "docs", connectionId: "conn_docs", transport: "http", url, envNames: [], headerNames: [], enabled: true,
+    };
+    const blockedNative: McpRegistryServer = {
+      name: "scoped", transport: "http", url: "https://scoped.example/mcp", envNames: [], headerNames: [], enabled: true,
+      projects: { mode: "only", projects: ["repo:github.com/acme/other"], personalChats: false },
+    };
+    fs.mkdirSync(machineAdeHome, { recursive: true });
+    vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(tempRoot, "login-oauth"));
+    fs.mkdirSync(path.join(tempRoot, "login-oauth"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tempRoot, "login-oauth", ".claude.json"),
+      JSON.stringify({ mcpServers: { scoped: { type: "http", url: "https://scoped.example/mcp" } } }),
+    );
+    fs.writeFileSync(path.join(machineAdeHome, "account-settings.json"), JSON.stringify({
+      accountUserId: "user_a",
+      settings: { "all\u0000mcp.servers": { value: [docs, blockedNative] } },
+    }));
+    const vault = new Map<string, string>();
+    const token = (accessToken: string, signedInAt: string, expiresAt = "2099-01-01T00:00:00.000Z") => JSON.stringify({
+      v: 1, connectionId: "conn_docs", url, accessToken, refreshToken: "r1", expiresAt,
+      scope: null, clientId: "cid", clientSecret: null, tokenEndpoint: "https://auth.example/token",
+      resource: url, signedInAt,
+    });
+    const tokenKey = mcpOAuthVaultKey(docs);
+    vault.set(tokenKey, token("access-1", "2026-12-01T00:00:00.000Z"));
+    const startCount = () => vi.mocked(claudeAgentSdk.query).mock.calls.length + vi.mocked(claudeAgentSdk.startup).mock.calls.length;
+    // The process stays open between turns, as a live one does.
+    claudeSdk.holdOpen = true;
+    claudeSdk.received = [];
+    const { service } = createHarness([], machineAdeHome, (key) => vault.get(key) ?? null);
+    const { id } = await service.createSession({
+      laneId: "lane-1",
+      provider: "claude",
+      model: "claude-sonnet-5",
+      modelId: "anthropic/claude-sonnet-5",
+    });
+    await service.runSessionTurn({ sessionId: id, text: "Check the integrations." });
+    const startsAfterFirstTurn = startCount();
+    const quiet = { missing: [], changed: [], removed: [], needsSignIn: [] };
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject(quiet);
+
+    // A background token renewal keeps the same sign-in identity: no chip,
+    // while the next idle turn silently refreshes the process with the new token.
+    vault.set(tokenKey, token("access-2", "2026-12-01T00:00:00.000Z"));
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject(quiet);
+    await service.runSessionTurn({ sessionId: id, text: "Use the renewed token." });
+    expect(startCount()).toBeGreaterThan(startsAfterFirstTurn);
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject(quiet);
+
+    // A transient unreadable settings cache reports neither removals nor
+    // false "new integration" additions for previously-blocked native servers.
+    const settingsFile = path.join(machineAdeHome, "account-settings.json");
+    const savedSettings = fs.readFileSync(settingsFile, "utf8");
+    fs.writeFileSync(settingsFile, "{ not json");
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject(quiet);
+    fs.writeFileSync(settingsFile, savedSettings);
+
+    // An expired sign-in withholds the server and surfaces it for sign-in,
+    // but is never mistaken for a removed integration.
+    vault.set(tokenKey, token("access-2", "2026-12-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z"));
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject({ ...quiet, needsSignIn: ["docs"] });
+
+    // A fresh sign-in changes the sign-in identity, so the running agent needs a refresh.
+    vault.set(tokenKey, token("access-3", "2026-12-02T00:00:00.000Z"));
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject({
+      missing: ["docs"], changed: ["docs"], removed: [], needsSignIn: [],
+    });
   });
 
   it("does not emit an orphan notice when reset has no open background task", async () => {

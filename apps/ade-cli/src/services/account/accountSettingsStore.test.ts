@@ -746,6 +746,43 @@ describe("account settings store", () => {
       stop();
     });
 
+    it("does not emit a remote-rows change on a no-op sync tick, only when remote rows actually apply", async () => {
+      const store = makeStore();
+      const onRemoteRowsApplied = vi.fn();
+      const stop = store.startPeriodicSync(TICK, onRemoteRowsApplied);
+      const mark = { settings: "2026-10-07T12:00:00.000Z", vault: null };
+      relay.getAccountSettings.mockResolvedValueOnce({ settings: [], cursor: mark.settings, truncated: false });
+      recordAccountChangeMarks(user, mark);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(relay.getAccountSettings).toHaveBeenCalledTimes(1);
+      expect(onRemoteRowsApplied).not.toHaveBeenCalled();
+
+      // Same mark while it is fresh: no pull, and no account_settings_changed event.
+      for (let beat = 0; beat < 3; beat += 1) {
+        recordAccountChangeMarks(user, mark);
+        await vi.advanceTimersByTimeAsync(TICK);
+      }
+      expect(relay.getAccountSettings).toHaveBeenCalledTimes(1);
+      expect(onRemoteRowsApplied).not.toHaveBeenCalled();
+
+      // Stale marks poll again: an empty pull still changes no remote rows.
+      await vi.advanceTimersByTimeAsync(4 * TICK);
+      expect(relay.getAccountSettings.mock.calls.length).toBeGreaterThan(1);
+      expect(onRemoteRowsApplied).not.toHaveBeenCalled();
+
+      // Only applying a pulled row reaches the listener that pushes account_settings_changed.
+      relay.getAccountSettings.mockResolvedValueOnce({
+        settings: [record("all", "mcp.servers", ["docs"], "2026-10-07T12:05:00.000Z")],
+        cursor: "2026-10-07T12:05:00.000Z",
+        truncated: false,
+      });
+      recordAccountChangeMarks(user, { settings: "2026-10-07T12:05:00.000Z", vault: null });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.get("all", "mcp.servers")).toEqual(["docs"]);
+      expect(onRemoteRowsApplied).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
     it("pulls when the mark moves, skips the network while it holds, and polls again once marks go stale", async () => {
       const store = makeStore();
       const stop = store.startPeriodicSync(TICK);

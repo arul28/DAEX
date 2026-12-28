@@ -862,7 +862,7 @@ import {
   type McpRegistryState,
 } from "../../../shared/mcpRegistry";
 import { noteMcpTurnedAway } from "../mcp/mcpTurnedAway";
-import { mcpLaunchRecord, mcpLaunchTarget, registryServerOfTool, withStandIns, type McpLaunchRecord } from "../mcp/mcpLaunchRecord";
+import { mcpLaunchCredentialKey, mcpLaunchRecord, mcpLaunchTarget, registryServerOfTool, withStandIns, type McpLaunchRecord } from "../mcp/mcpLaunchRecord";
 import { isMcpSignInFailure } from "../mcp/mcpSignInFailure";
 import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
 import type { McpRegistryAuthLookup, McpRegistryAuthLookupContext } from "../mcp/mcpRegistryService";
@@ -16069,8 +16069,9 @@ export function createAgentChatService(args: {
     const target = server ? launched.targets.get(server) : undefined;
     if (!server || !target || !isMcpSignInFailure(event)) return;
     const hits = mcpSignInHitsBySession.get(managed.session.id) ?? new Map<string, string>();
-    if (hits.get(server) === target.key) return;
-    hits.set(server, target.key);
+    const refusalKey = mcpLaunchCredentialKey(target);
+    if (hits.get(server) === refusalKey) return;
+    hits.set(server, refusalKey);
     mcpSignInHitsBySession.set(managed.session.id, hits);
     logger.info("agent_chat.mcp_sign_in_needed", { sessionId: managed.session.id, provider: managed.session.provider, server });
     // Passed with no credential and turned away: Settings shows "Needs
@@ -16117,6 +16118,8 @@ export function createAgentChatService(args: {
   const registryMcpServersForChat = (managed: ManagedChatSession): {
     servers: CallerMcpServers; gaps: string[]; withheld: string[]; ownKeyed: string[];
     bindings?: McpRegistryLaunch["bindings"];
+    /** Null when the registry cache could not be read; never report removals then. */
+    enabled: string[] | null;
   } | null => {
     const adeHome = args.machineAdeHome?.trim();
     if (!adeHome) return null;
@@ -16135,6 +16138,7 @@ export function createAgentChatService(args: {
         gaps: [],
         withheld: [],
         ownKeyed: [],
+        enabled: [],
       };
     }
     // The real vault reader: a server held back for a missing sign-in must
@@ -16153,6 +16157,7 @@ export function createAgentChatService(args: {
       gaps: mcpRegistryLaunchNotices(registry),
       withheld: registry.withheld.map((entry) => entry.server),
       ownKeyed: registry.ownKeyed,
+      enabled: registry.enabled,
     };
   };
 
@@ -16257,18 +16262,31 @@ export function createAgentChatService(args: {
       ...(registry?.withheld ?? []),
       ...[...(hits ?? [])].filter(([name, refusedUnder]) => {
         const server = current[name];
-        return server && server.type !== "stdio" && !ownKeyed.has(name) && mcpLaunchTarget(server, registry?.bindings?.get(name)).key === refusedUnder;
+        return server && server.type !== "stdio" && !ownKeyed.has(name)
+          && mcpLaunchCredentialKey(mcpLaunchTarget(server, registry?.bindings?.get(name))) === refusedUnder;
       }).map(([name]) => name),
     ])].filter((name) => !callerOwns(name)).sort();
     const target = chatMcpTarget(managed);
-    // Nothing off now or at launch: no config file to read.
-    const native = target.blocked || launched.blocked.size ? chatUserMcp.nativeServers(target) : [];
+    // A server still switched on for this chat that is absent from `current`
+    // was withheld (its sign-in ran out, or the vault couldn't answer for a
+    // moment), not removed. An unreadable registry cache says nothing either,
+    // including for previously-blocked provider-native servers.
+    const enabledServers = registry?.enabled ? new Set(registry.enabled) : null;
+    // Nothing off now or at launch — or unreadable registry cache: no config file to diff.
+    const native = enabledServers !== null && (target.blocked || launched.blocked.size)
+      ? chatUserMcp.nativeServers(target)
+      : [];
     // A server the person turned off in the provider's own config runs in
     // neither case, so the registry's switch changes nothing for this agent.
     const switchedOff = native.filter((server) => server.blocked && !launched.blocked.has(server.name) && !launched.disabled.has(server.name)).map((server) => server.name);
     const switchedOn = native.filter((server) => !server.blocked && !server.disabled && launched.blocked.has(server.name)).map((server) => server.name);
-    const removed = [...new Set([...[...launched.passed].filter((name) => !Object.hasOwn(current, name)), ...switchedOff])]
-      .filter((name) => !callerOwns(name)).sort();
+    const removed = [...new Set([
+      ...[...launched.passed].filter((name) => {
+        if (Object.hasOwn(current, name)) return false;
+        return enabledServers !== null && !enabledServers.has(name);
+      }),
+      ...switchedOff,
+    ])].filter((name) => !callerOwns(name)).sort();
     const added: CallerMcpServers = {};
     for (const [name, server] of Object.entries(current)) {
       if (launched.targets.get(name)?.key !== mcpLaunchTarget(server, registry?.bindings?.get(name)).key && !callerOwns(name)) added[name] = server;
@@ -16280,25 +16298,52 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * True when an OAuth access token for a server this runtime already carries
+   * was silently rotated in the background. `mcpRegistryChatStatus` stays quiet
+   * (no "Integration changed" chip), while `refreshIntegrationsBeforeTurn` can
+   * silently restart an idle static-header runtime so the next turn gets the
+   * fresh Bearer token.
+   */
+  const hasRotatedMcpCredentials = (managed: ManagedChatSession): boolean => {
+    const launched = mcpRegistryLaunchedBySession.get(managed);
+    if (!launched || launched.epoch !== runtimeTeardownEpoch(managed)) return false;
+    const registry = registryMcpServersForChat(managed);
+    if (!registry) return false;
+    const callerOwns = (name: string) => Object.hasOwn(managed.session.mcpServers ?? {}, name);
+    for (const [name, server] of Object.entries(registry.servers)) {
+      if (callerOwns(name) || !launched.passed.has(name)) continue;
+      const launchedTarget = launched.targets.get(name);
+      if (!launchedTarget) continue;
+      const currentTarget = mcpLaunchTarget(server, registry.bindings?.get(name));
+      if (launchedTarget.key === currentTarget.key && launchedTarget.credential !== currentTarget.credential) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /**
    * A message is about to start a turn in an idle chat whose agent runs an
-   * older list of integrations: its process ends here, so this turn starts one
-   * with the current list and resumes the conversation. Checked only when a
-   * turn starts, so a new integration wakes no idle chat. A chat with a turn,
-   * background jobs or an open question keeps its process; the composer's
-   * "Refresh chat" stays the manual way.
+   * older list of integrations (or a silently-rotated OAuth token): its process
+   * ends here, so this turn starts one with the current list and resumes the
+   * conversation. Checked only when a turn starts, so a new integration wakes
+   * no idle chat. A chat with a turn, background jobs or an open question keeps
+   * its process; the composer's "Refresh chat" stays the manual way.
    */
   const refreshIntegrationsBeforeTurn = (managed: ManagedChatSession): void => {
     if (!managed.runtime || cursorSessionRunsInCloud(managed.session)) return;
     if (loginRestartBusy(managed) || totalBackgroundWork(runtimeBackgroundWork(managed.runtime)) > 0) return;
     try {
       const { missing, removed } = mcpRegistryChatStatus(managed.session.id);
-      if (!missing.length && !removed.length) return;
+      const credentialsRotated = !missing.length && !removed.length && hasRotatedMcpCredentials(managed);
+      if (!missing.length && !removed.length && !credentialsRotated) return;
       teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
       logger.info("agent_chat.integrations_refreshed", {
         sessionId: managed.session.id,
         provider: managed.session.provider,
         added: missing.length,
         removed: removed.length,
+        ...(credentialsRotated ? { credentialsRotated: true } : {}),
       });
     } catch (error) {
       // The turn runs on the list it has.
