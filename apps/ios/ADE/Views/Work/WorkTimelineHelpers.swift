@@ -6271,7 +6271,7 @@ func eventCard(
       var card = WorkEventCardModel(
         id: envelope.id,
         kind: "error",
-        // The card below fixes it: a sign-in on the computer, or on ADE Cloud the account's Claude pass.
+        // The card opens the provider's sign-in on the computer running the session.
         title: "\(name) isn't signed in",
         icon: "person.crop.circle.badge.exclamationmark",
         tint: .warning,

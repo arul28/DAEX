@@ -241,7 +241,6 @@
     "src/main/services/chat/warmIdleCompactionScheduler.test.ts": 14,
     "src/main/services/chat/workOrganizationJev.test.ts": 7,
     "src/main/services/chat/workerAttachmentImages.test.ts": 8,
-    "src/main/services/claudePass/claudePassSync.test.ts": 13,
     "src/main/services/cli/adeCliAutoInstall.test.ts": 20,
     "src/main/services/cli/adeCliService.test.ts": 531,
     "src/main/services/composio/composioMcpCompact.test.ts": 8,

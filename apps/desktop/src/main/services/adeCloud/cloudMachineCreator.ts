@@ -340,9 +340,7 @@ export async function createCloudMachine(
 
   // No sign-in value goes in the new machine's env: the Worker and the host
   // would see it in plain text. The machine's brain signs in to the account
-  // and takes every sign-in (saved keys, Claude passes, carried logins) from
-  // the account vault (providerLogins/providerLoginApplyPass.ts,
-  // claudePass/claudePassSync.ts).
+  // and reads saved keys and carried logins there. Claude signs in on the machine.
   const minAdeVersion = cloudMinAdeVersion(deps.minAdeVersion?.() ?? null);
   const machineEnv: Record<string, string> = minAdeVersion ? { ADE_MIN_VERSION: minAdeVersion } : {};
   checkCancelled();

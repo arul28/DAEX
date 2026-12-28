@@ -5,7 +5,7 @@
  * The sources, and nothing else:
  *  - a computer's own `provider_logins.status` (its local state, through its
  *    pin), and for Claude and Codex its accounts (`provider_instances.list`);
- *  - the account's sign-ins and DAEX Cloud's picks and passes, from the
+ *  - the account's sign-ins and DAEX Cloud's picks, from the
  *    account read this computer makes. DAEX Cloud is never asked: a read must
  *    not wake a cloud computer.
  * A computer that can't be asked (offline, unreachable, no answer) shows only
@@ -61,7 +61,7 @@ export type ComputerRead =
   | { state: "unreachable" };
 
 /** `login`: a Claude or Codex login with no email (an API key), an account of its own. */
-type AccountKind = "account" | "login" | "github" | "key" | "pass";
+type AccountKind = "account" | "login" | "github" | "key";
 
 /** One account as one computer has it. */
 export type HeldAccount = {
@@ -114,13 +114,9 @@ export type ProviderAccount = {
   places: AccountPlace[];
 };
 
-export type ClaudePassLine = { key: string; title: string; detail: string | null };
 
 export type ProviderAccounts = {
   accounts: ProviderAccount[];
-  passes: ClaudePassLine[];
-  /** Where the Claude passes are in use (DAEX Cloud, or nowhere). */
-  passPlaces: AccountPlace[];
   /** One per label, with each computer's own detail. */
   gaps: Array<Omit<ComputerGap, "detail"> & { computers: Array<{ computer: SignInComputer; detail: string | null }> }>;
 };
@@ -625,8 +621,6 @@ export function providerAccounts({
 
   return {
     accounts: [...accounts.values()],
-    passes: [],
-    passPlaces: [],
     gaps: [...gaps.values()],
   };
 }
@@ -653,9 +647,9 @@ export function countedAccounts(accounts: readonly ProviderAccount[]): ProviderA
   return held.filter((account) => account.named || !held.some((other) => other.named && other.group === account.group));
 }
 
-export function providerWhere({ accounts, passPlaces, gaps }: ProviderAccounts, listed: readonly SignInComputer[]): ProviderWhere {
+export function providerWhere({ accounts, gaps }: ProviderAccounts, listed: readonly SignInComputer[]): ProviderWhere {
   const found = new Map<string, SignInComputer>();
-  for (const { computer } of [...accounts.flatMap((account) => account.places), ...passPlaces]) found.set(computer.id, computer);
+  for (const { computer } of accounts.flatMap((account) => account.places)) found.set(computer.id, computer);
   const hasWorkingOn = new Set(found.keys());
   return {
     accounts: countedAccounts(accounts).length,

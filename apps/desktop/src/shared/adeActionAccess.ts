@@ -862,7 +862,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   provider_logins: {
     read: ["status"],
-    write: ["captureNow", "allowKeychain", "use", "setCloud", "setCloudAll", "setCloudBalance", "remove", "setOnComputer", "chooseComputers", "signOutEverywhere"],
+    write: ["captureNow", "allowKeychain", "use", "setCloud", "setCloudAll", "remove", "setOnComputer", "chooseComputers", "signOutEverywhere"],
   },
 };
 

@@ -261,10 +261,6 @@ import {
   writeClaudeOutputStyleSelection,
 } from "./claudeOutputStyles";
 import { createClaudeSubprocessReaper, type ClaudeSubprocessReaper } from "./claudeSubprocessReaper";
-import { claudePassForAccountless, claudePassSignedInHere, withClaudePassEnv } from "../claudePass/claudePassLaunch";
-import { noteClaudePassRateLimit } from "../claudePass/claudePassUse";
-import { claudePassKeyOfAccountId } from "../../../shared/types/providerLogins";
-import { noteClaudePassAuthFailure } from "../claudePass/claudePassEnd";
 import {
   ChatRuntimeBusyElsewhereError,
   ChatRuntimeOwnedElsewhereError,
@@ -17443,7 +17439,7 @@ export function createAgentChatService(args: {
    * that fails after its start-up (up to a minute on Windows). Nothing slow
    * runs here: the health is in memory and the saved sign-in is a file read.
    * Only the default Claude home: a chat on another account, a custom
-   * provider, a saved key or a DAEX Claude pass has its own sign-in. Each
+   * provider, or a saved key has its own sign-in. Each
    * proof refuses once, so a sign-in DAEX cannot see (an `apiKeyHelper` fixed
    * since) costs at most one refused send before the next one really runs.
    */
@@ -17456,7 +17452,7 @@ export function createAgentChatService(args: {
     const health = getProviderRuntimeHealth("claude");
     if (health?.state !== "auth-failed" || claudeSignInRefusalProof === health.checkedAt) return null;
     if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) return null;
-    if (sessionConfigHome(managed) || claudePassAccountOf(managed, "use")) return null;
+    if (sessionConfigHome(managed)) return null;
     if (await savedSignInPresent("claude")) return null;
     // Read again after the await: a sign-in may have landed meanwhile.
     const current = getProviderRuntimeHealth("claude");
@@ -45279,14 +45275,12 @@ export function createAgentChatService(args: {
     return record.parent_tool_use_id ? "own" : "unknown";
   };
 
-  const noteClaudeRateLimit = (managed: ManagedChatSession, runtime: ClaudeRuntime, payload: unknown) => {
+  const noteClaudeRateLimit = (runtime: ClaudeRuntime, payload: unknown) => {
     const info = asRecord(payload);
     // The quota classifier treats an unknown status as a rejection.
     if (!info || (info.status !== "allowed" && info.status !== "allowed_warning" && info.status !== "rejected")) return null;
     try {
-      const pass = claudePassAccountOf(managed, "use");
-      if (pass) noteClaudePassRateLimit(pass, info);
-      else if (runtime.quotaInstanceId) noteLiveClaudeRateLimit(runtime.quotaInstanceId, info);
+      if (runtime.quotaInstanceId) noteLiveClaudeRateLimit(runtime.quotaInstanceId, info);
     } catch {
       // Usage tracking must never interrupt the turn or mask a real rejection.
     }
@@ -45466,7 +45460,7 @@ export function createAgentChatService(args: {
     }
 
     if (msg.type === "rate_limit_event") {
-      const info = noteClaudeRateLimit(managed, runtime, msg.rate_limit_info);
+      const info = noteClaudeRateLimit(runtime, msg.rate_limit_info);
       if (!info) return;
       const classified = classifyClaudeRateLimitInfo(info);
       if (classified.kind === "rejected") {
@@ -46402,8 +46396,6 @@ export function createAgentChatService(args: {
     let assistantText = "";
     /** The turn stopped Claude's own sign-in retries; see failClaudeTurnUnauthenticated. */
     let claudeAuthStopRequested = false;
-    /** What Claude said when it refused the sign-in, for the end of a Claude pass (claudePassEnd.ts). */
-    let claudeAuthEndSignal: string | null = null;
     /** Sign-in retries Claude announced this turn; the first is its own token refresh. */
     let claudeAuthRetries = 0;
     let usage: { inputTokens?: number | null; outputTokens?: number | null; cacheReadTokens?: number | null; cacheCreationTokens?: number | null; thinkingTokens?: number | null; cacheWrite1hTokens?: number | null } | undefined;
@@ -46884,9 +46876,8 @@ export function createAgentChatService(args: {
       // error event that renders the inline re-login card on every chat surface.
       // The "stopped retrying" notice waits for the failure path, which first
       // checks whether the keychain just did not answer (then it is not a sign-out).
-      const failClaudeTurnUnauthenticated = (signal: string | null = null): never => {
+      const failClaudeTurnUnauthenticated = (): never => {
         claudeAuthStopRequested = true;
-        claudeAuthEndSignal ??= signal;
         // A signed-out Claude Code is the user's to fix (the re-login card), not a fault.
         throw markExpected(new Error(CLAUDE_RUNTIME_AUTH_ERROR), "user");
       };
@@ -47214,7 +47205,7 @@ export function createAgentChatService(args: {
 
         // rate_limit_event — Claude plan usage/rate-limit status
         if (msg.type === "rate_limit_event") {
-          const info = noteClaudeRateLimit(managed, runtime, msg.rate_limit_info);
+          const info = noteClaudeRateLimit(runtime, msg.rate_limit_info);
           if (!info) continue;
           const classified = classifyClaudeRateLimitInfo(info);
           if (classified.kind === "rejected") {
@@ -47321,9 +47312,7 @@ export function createAgentChatService(args: {
               });
               continue;
             }
-            failClaudeTurnUnauthenticated(
-              retryMsg.error_status === 401 ? "status_401" : error === "authentication_failed" ? "authentication_failed" : String(error ?? ""),
-            );
+            failClaudeTurnUnauthenticated();
           }
           emitClaudeApiRetry(managed, retryMsg, turnId);
           continue;
@@ -48093,7 +48082,7 @@ export function createAgentChatService(args: {
           // error="authentication_failed" (its text otherwise renders as a plain
           // bubble with no recovery affordance). Fast-fail into the re-login card.
           if (assistantMsg.error === "authentication_failed") {
-            failClaudeTurnUnauthenticated("authentication_failed");
+            failClaudeTurnUnauthenticated();
           }
           if (isClaudeSyntheticImageErrorMessage(assistantMsg)) continue;
           // A limit is the provider's notice, not a reply: it pauses the chat
@@ -48637,7 +48626,7 @@ export function createAgentChatService(args: {
               // dumping raw API error text.
               const joinedErrors = resultErrors.userFacing.join(" ");
               if (isClaudeRuntimeAuthError(joinedErrors)) {
-                failClaudeTurnUnauthenticated(joinedErrors);
+                failClaudeTurnUnauthenticated();
               }
             }
             for (const err of resultErrors.userFacing) {
@@ -49106,12 +49095,6 @@ export function createAgentChatService(args: {
             ? CLAUDE_RUNTIME_AUTH_ERROR
             : (effectiveError instanceof Error ? effectiveError.message : String(effectiveError));
         if (isAuthFailure) {
-          // A Claude pass that Claude refused as no longer valid ends once, on
-          // every computer of the account (claudePassEnd.ts lists the signals).
-          noteClaudePassAuthFailure(
-            claudePassAccountOf(managed, "end"),
-            claudeAuthEndSignal ?? (claudeAuthStopRequested ? null : getErrorMessage(effectiveError)),
-          );
           if (claudeAuthStopRequested) {
             turnsBlockedOnSignIn.add(managed.session.id);
             emitChatEvent(managed, {
@@ -49282,8 +49265,7 @@ export function createAgentChatService(args: {
     cliArgs: string[],
     timeoutMs = 45_000,
   ): Promise<ClaudeBackgroundCliResult> => {
-    // A Claude pass account gets its token here, at the spawn (claudePassLaunch.ts).
-    const env = withClaudePassEnv(buildAgentRuntimeEnv(managed));
+    const env = buildAgentRuntimeEnv(managed);
     const claudeDownload = chatPinnedToolDownload(null, "claude-code", "Claude Code");
     if (claudeDownload) await claudeDownload;
     const resolved = resolveClaudeCodeExecutable({ env });
@@ -96079,21 +96061,6 @@ export function createAgentChatService(args: {
    * `instanceId`, or the account the store falls back to. Null for a provider
    * without accounts.
    */
-  /**
-   * The Claude pass account a chat's turn runs on (P6), or null. A chat on a
-   * pass account; for `use` also a base-account chat, which runs on the
-   * "New chats" pass (claudePassLaunch.ts). An auth failure of a base-account
-   * chat never ends a pass: its env may have carried another credential.
-   * Free off a cloud computer (no pass is signed in there).
-   */
-  const claudePassAccountOf = (managed: ManagedChatSession, purpose: "use" | "end"): string | null => {
-    if (!claudePassSignedInHere()) return null;
-    const pinned = managed.session.instanceId?.trim() || null;
-    const id = pinned && claudePassKeyOfAccountId(pinned) ? pinned : resolvedInstanceIdOf(managed);
-    if (claudePassKeyOfAccountId(id)) return id;
-    return purpose === "use" && id === "claude" ? claudePassForAccountless() : null;
-  };
-
   const resolvedInstanceIdOf = (managed: ManagedChatSession): string | null => {
     const provider = managed.session.provider;
     if (!isProviderInstanceProvider(provider)) return null;
@@ -96107,7 +96074,7 @@ export function createAgentChatService(args: {
 
   /**
    * A login of `provider` changed: end its idle processes now and the busy
-   * ones after their turn. With `instanceIds` (P6: one Claude pass), only the
+   * ones after their turn. With `instanceIds`, only the
    * chats whose resolved account id is in the list, and the pooled processes,
    * which belong to no account, stay.
    */

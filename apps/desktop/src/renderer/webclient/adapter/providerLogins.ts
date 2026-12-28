@@ -70,7 +70,6 @@ export function createWebProviderLoginsNamespace(infra: Pick<AdapterInfra, "clie
     use: (args, pin) => write("use", args, pin),
     setCloud: (args, pin) => write("setCloud", args, pin),
     setCloudAll: (args, pin) => write("setCloudAll", args, pin),
-    setCloudBalance: (args, pin) => write("setCloudBalance", args, pin),
     remove: (args, pin) => write("remove", args, pin),
     setOnComputer: (args, pin) => write("setOnComputer", args, pin),
     chooseComputers: (args, pin) => write("chooseComputers", args, pin),

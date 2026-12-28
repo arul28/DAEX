@@ -12,14 +12,14 @@
  * From then on the vault decides: apply puts a saved key back while ADE Cloud
  * uses it, so a key never outranks a carried sign-in.
  *
- * Claude's token (`CLAUDE_CODE_OAUTH_TOKEN`) is P6's and always stays.
+ * Claude Code manages its own sign-in outside this list.
  * Nothing here logs a value.
  */
 
 import { CLOUD_SIGN_INS } from "../../../shared/cloudSignIns";
 
 /**
- * Take the sign-in variables (all but Claude's) out of `env`. Returns what it
+ * Take the saved key variables out of `env`. Returns what it
  * took, name to value, for apply's one adoption of the old Codex key file.
  * Log only the names.
  */

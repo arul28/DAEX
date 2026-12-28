@@ -140,7 +140,6 @@ function resolveChatAccountNote(input: ChatAccountNoteInput): ChatAccountNoteMod
     : null;
   const email = clean(turn?.email) ?? clean(instance?.account?.email);
   const plan = clean(turn?.plan) ?? clean(instance?.account?.plan);
-  // An account is its email; a working pass without one is named by its title.
   const primary = email ?? (instance ? accountName(instance) : null);
   if (!primary) return null;
   return {
@@ -159,11 +158,7 @@ function resolveChatAccountNote(input: ChatAccountNoteInput): ChatAccountNoteMod
   };
 }
 
-/**
- * The note names the login that paid: its email when it has one, otherwise the
- * pass title. A working Claude pass can have no account record at all; calling
- * that "Not signed in" hides a selectable account.
- */
+/** Prefer the email reported by the provider, then the account label. */
 function accountName(instance: ProviderInstance): string {
   return instance.account?.email?.trim() || instance.label?.trim() || providerAccountName(instance);
 }

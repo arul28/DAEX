@@ -57,6 +57,11 @@ One setting has one home. Another page may link to it with
 | `android` | Android emulators | The Android SDK and emulators on one computer. | `machine` |
 | `advanced` | Repair & reset | The background service, the command line, reports, database copies and reset. | `machine` |
 
+**Claude Code** (`agents.provider.claude`) shows sign-in per computer. Desktop,
+web and iOS let the person choose the target computer. A remote sign-in opens a
+private terminal there. Older links to the DAEX Cloud Claude page redirect to
+Claude Code settings. The login stays on the computer where it was created.
+
 ## Shape of a page
 
 `settings/primitives/SettingsLead.tsx` has the parts.

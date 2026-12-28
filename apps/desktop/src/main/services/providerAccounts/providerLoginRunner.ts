@@ -211,7 +211,7 @@ export function createProviderLoginRunner(deps: ProviderLoginRunnerDeps) {
     });
   }
 
-  /** `timeoutMs`: a cloud start's wait asks for one sign-in that lasts it (at most 30 minutes; 10 when left out). */
+  /** The caller can extend the default 10-minute login timer to cover a launch's sign-in wait. */
   function start(id: string, options: { deviceAuth?: boolean; timeoutMs?: number } = {}): ProviderLoginStatus {
     const instance = deps.getInstance(id);
     if (!instance) throw new Error(`No provider account ${JSON.stringify(id)}.`);

@@ -578,7 +578,7 @@ const CLOUD_TURN_SIGN_IN_WAIT_MS = 30_000;
 /**
  * `AgentChatServiceArgs.ensureTurnSignIn` on an ADE Cloud computer: when the
  * provider reads as signed out here, pull the account's vault and run one
- * sign-in pass (the Claude pass reconcile hears the pass), at most
+ * sign-in pass, at most
  * `CLOUD_TURN_SIGN_IN_WAIT_MS`. Signed in, or a provider ADE can't tell,
  * costs one local check.
  */
@@ -4325,8 +4325,7 @@ export async function createAdeRuntime(args: {
         ...(isAdeCloudComputer() ? { turnStartRefusal: () => cloudDeleteFreezeRefusal(), timedWorkHold: (sessionId) => cloudChatUploader?.savedChangesHold(sessionId) ?? null } : {}),
         // A scheduled wake on an ADE Cloud computer that just started: when the chat's provider isn't
         // signed in here yet, pull the account's sign-ins and run one sign-in pass first, as a queued
-        // message does (`cloudChatMessageQueue.ts`). A wake fired seconds after a start used to fail
-        // with "couldn't sign in" while the Claude pass was still on its way.
+        // message does (`cloudChatMessageQueue.ts`).
         ...(isAdeCloudComputer() ? { ensureTurnSignIn: ensureCloudTurnSignIn(effectiveVaultStore ?? null) } : {}),
         // ADE Free Models: one relay for every project scope of this brain. On
         // an ADE Cloud computer the account is `ADE_ACCOUNT_TOKEN`, refreshed as

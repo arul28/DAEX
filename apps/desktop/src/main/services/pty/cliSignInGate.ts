@@ -4,7 +4,7 @@
  *
  * 1. Before the CLI starts, `readCliLaunchSignIn` reads the saved sign-in on
  *    the lane's machine with the launch's own environment (its account's
- *    config home, the Claude pass and Copilot token the spawn adds). Disk and
+ *    config home, the Copilot token the spawn adds). Disk and
  *    environment only: no CLI starts, it takes milliseconds. "signed-out"
  *    holds the launch behind the sign-in card; "unknown" never does (a key
  *    helper, a keyring, a provider whose login the disk cannot show).
@@ -71,7 +71,7 @@ export async function readCliLaunchSignIn(
         if (await status.claudeApiKeyHelperConfigured(env, options.projectRoot ?? null)) return "unknown";
         const sources = await import("../ai/providerCredentialSources");
         const configHome = env.CLAUDE_CONFIG_DIR?.trim() || undefined;
-        const creds = await sources.readClaudeCredentials({ allowKeychain: false, skipMissCache: true, ...(configHome ? { configHome } : {}) });
+        const creds = await sources.readClaudeFileLogin(configHome);
         if (creds) return "signed-in";
         if (process.platform === "darwin") {
           // The item's attributes only: no Keychain prompt.

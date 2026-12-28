@@ -181,14 +181,12 @@ Smart balance (Claude and Codex, per provider, `accountBalance.ts`):
   there, once. If the thread cannot move, a new chat on the other account takes
   the task. With balance off, the limit pill offers the move.
 
-Auto-start windows (off by default, `windowAutoStart.ts`): five seconds after a
-Claude or Codex five-hour reset, one small request through the account's own
-home (Haiku 5.5 / GPT-6 Luna, low effort), recording no response text. Early
+Only Codex supports Auto-start windows (`AUTOSTART_WINDOW_TYPE` in
+`shared/types/providerInstances.ts`). It is off by default. Five seconds after
+a five-hour reset, `windowAutoStart.ts` sends one small request through the
+account's own home (GPT-6 Luna, low effort) and records no response text. Early
 window ends (a random Codex reset, a spent credit) start the next window, at
 most once per account per 15 minutes. No timer state is persisted.
-`AUTOSTART_WINDOW_TYPE` (`shared/types/providerInstances.ts`) gates providers;
-other providers' windows are rolling or calendar periods with no first-request
-start.
 
 ## History scans
 
@@ -385,9 +383,10 @@ rate limits. A failed account backs off independently of healthy siblings.
 Peers exchange dated windows through
 the existing live quota read, which does not start sleeping computers.
 
-- Call `noteLiveClaudeRateLimit(instanceId, info)` with the native session's
-  resolved provider instance and its SDK `rate_limit_info`. The SDK event
-  uses a fraction. `get_usage` reports percentages.
+- Live Claude chats forward the SDK's `rate_limit_event` to
+  `noteLiveClaudeRateLimit(instanceId, info)` with the session's resolved
+  account and `rate_limit_info`. The event uses a fraction. `get_usage`
+  reports percentages.
 - A CLI integration can call `ingestClaudeStatusLineUsage(instanceId, json)`
   with [Claude Code status line data](https://code.claude.com/docs/en/statusline).
   It reads the five-hour and seven-day percentages and Unix reset times only.

@@ -104,7 +104,7 @@ export async function launchAgentChatCli(
   }
   // On a cloud computer, the account's sign-in for this provider is written
   // before the CLI starts (P5 §4.4). On a person's own computer this checks the
-  // base login; non-base accounts (including opted-in Claude passes) run below.
+  // base login; non-base accounts run below.
   await awaitCliProviderLogin(providerKey, { event: "agentChat.launchCli.provider_login", logger: deps.logger });
   const kickoffPrompt =
     typeof arg?.kickoffPrompt === "string" ? arg.kickoffPrompt : "";
@@ -168,9 +168,7 @@ export async function launchAgentChatCli(
       logger: deps.logger,
       instanceId: instance.id,
     });
-    // The gate can remove a local pass once a working native login for the
-    // same email is seen; re-resolve the same id without re-picking so smart
-    // balance never double-counts this launch.
+    // Re-resolve after renewal without counting a second smart balance assignment.
     instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
   }
   const presetTarget = arg.presetId
