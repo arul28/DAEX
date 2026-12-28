@@ -1208,7 +1208,8 @@ struct WorkAssistantMonospacedRow: View, Equatable {
 private struct WorkPendingSectionHeader: View {
   struct Choice: Identifiable {
     let id: String
-    let asker: String
+    let subagentName: String?
+    var asker: String { subagentName ?? "Main agent" }
     let provider: String
     let summary: String
   }
@@ -1229,7 +1230,19 @@ private struct WorkPendingSectionHeader: View {
 
   var body: some View {
     Group {
-      if expanded {
+      if !expanded {
+        collapsed
+      } else if choices.count == 1 && current.subagentName == nil && approvalCount == 0 {
+        Button(action: minimize) {
+          Image(systemName: "chevron.compact.down")
+            .font(.body.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .frame(width: 50, height: 20)
+            .workChatGlass(in: Capsule())
+            .contentShape(Rectangle().inset(by: -8))
+        }
+        .accessibilityLabel("Minimize \(section.title)")
+      } else {
         HStack(spacing: 0) {
           Text(section.title)
             .foregroundStyle(tint)
@@ -1263,9 +1276,8 @@ private struct WorkPendingSectionHeader: View {
           }
           .accessibilityLabel("Minimize \(section.title)")
         }
-        .padding(.leading, 6)
-      } else {
-        collapsed
+        .padding(.leading, 12)
+        .workChatGlass(in: Capsule())
       }
     }
     .buttonStyle(.plain)
@@ -1281,14 +1293,18 @@ private struct WorkPendingSectionHeader: View {
           provider: current.provider, fallbackSymbol: providerIcon(current.provider),
           tint: ADEColor.providerChatAccent(for: current.provider), size: 15
         )
-        Text(section.title).foregroundStyle(tint).layoutPriority(1)
-        Text("\(choices.count)")
-          .monospacedDigit()
-          .foregroundStyle(tint)
-          .padding(.horizontal, 6)
-          .padding(.vertical, 2)
-          .background(tint.opacity(0.14), in: Capsule())
-          .layoutPriority(1)
+        if section == .blocking {
+          Text(section.title).foregroundStyle(tint).layoutPriority(1)
+        }
+        if section == .blocking || choices.count > 1 {
+          Text("\(choices.count)")
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
+            .layoutPriority(1)
+        }
         Text(current.summary)
           .foregroundStyle(ADEColor.textSecondary)
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -1352,63 +1368,42 @@ private struct WorkPendingSectionHeader: View {
 }
 
 extension WorkChatSessionView {
-  /// Keep the optional card at a stable position when a blocker arrives
-  /// while the user is typing. Only the card body changes identity on switch.
+  @ViewBuilder
   var consolidatedPendingStripSection: some View {
-    let queue = pendingSections
-    let state = pendingStrip.resolved(for: queue)
-    return Group {
-      if !pendingInputs.isEmpty {
-        VStack(spacing: 8) {
-          pendingSection(.optional, queue: queue, state: state)
-          pendingSection(.blocking, queue: queue, state: state)
-        }
-        .id(ObjectIdentifier(pendingDrafts))
-      } else if let timedOutPendingInput {
-        timedOutPendingInputStrip(timedOutPendingInput)
-          .id("timed-out-strip-\(timedOutPendingInput.occurrence)")
-      }
+    if !pendingInputs.isEmpty {
+      WorkPendingInputStrip(
+        pendingInputs: pendingInputs, pendingStrip: $pendingStrip, pendingDrafts: pendingDrafts,
+        identity: pendingInputIdentity, occurrence: { timelineSnapshot.pendingInputQueue.occurrenceByItemId[$0] },
+        sessionId: session.id, provider: chatSummaryContext.provider,
+        busy: actionInFlight || !pendingInputAnswerable, maxHeight: pendingInputMaxHeight,
+        machineName: SyncService.shared?.chatMachineName(sessionId: session.id), errorMessage: errorMessage,
+        respond: respondToStrip, agentCardAnswerHandler: agentCardAnswerHandler,
+        applePlanRefreshHandler: applePlanRefreshHandler, cardCloseHandler: cardCloseHandler,
+        subagentName: { timelineSnapshot.pendingInputQueue.subagentByItemId[$0]?.name },
+        acceptTargets: bulkAcceptPlan?.displayed ?? [], acceptAll: startAcceptAllPendingInputs,
+        dismissQuestion: pendingQuestionDismissHandler,
+        implementPlan: onImplementPlanInNewChat == nil ? nil : startPlanHandoffFromCard,
+        fastModeAllowed: chatSummaryContext.fastModeAllowed,
+        commandScope: (isPersonalChat || modelPickerUsesPersonalScope) ? .personal : .project,
+        personalMachineKey: personalMachineKey, catalogMachine: modelPickerMachine,
+        catalogProject: (isPersonalChat || modelPickerUsesPersonalScope) ? nil : modelPickerCatalogProject,
+        cloudCatalog: modelPickerCloudCatalog
+      )
+    } else if let timedOutPendingInput {
+      timedOutPendingInputStrip(timedOutPendingInput)
+        .id("timed-out-strip-\(timedOutPendingInput.occurrence)")
     }
   }
 
-  @ViewBuilder
-  private func pendingSection(
-    _ section: WorkPendingSection, queue: WorkPendingSections, state: WorkPendingStripState
-  ) -> some View {
-    if let id = state.selected[section], let index = queue[section].firstIndex(of: id) {
-      let items = pendingInputs.filter { $0.blocksComposer == (section == .blocking) }
-      let expanded = state.expanded == section
-      // Capture what this button actually offered. A later arrival must
-      // never join the batch between rendering, tapping and dispatch.
-      let targets = expanded && state.showsAcceptAll(head: queue.head, eligible: true)
-        ? bulkAcceptPlan?.displayed ?? [] : []
-      let choices = items.map { item in
-        WorkPendingSectionHeader.Choice(
-          id: pendingInputIdentity(item),
-          asker: timelineSnapshot.pendingInputQueue.subagentByItemId[item.itemId]?.name ?? "Main agent",
-          provider: workPendingInputProvider(item) ?? chatSummaryContext.provider,
-          summary: workPendingInputCollapsedSummary(item)
-        )
-      }
-      VStack(spacing: 4) {
-        WorkPendingSectionHeader(
-          section: section, choices: choices, index: index, expanded: expanded,
-          select: { requested in
-            let current = pendingSections
-            guard current[section].contains(requested) else { return }
-            var next = pendingStrip.resolved(for: current)
-            next.show(section, id: requested)
-            pendingStrip = next
-          },
-          minimize: { pendingStrip.minimize() },
-          approvalCount: targets.count,
-          disabled: actionInFlight || !pendingInputAnswerable,
-          acceptAll: { startAcceptAllPendingInputs(targets) }
-        )
-        if expanded {
-          consolidatedPendingInputBody(items[index])
-            .id("pending-strip-\(id)")
-        }
+  private func respondToStrip(_ id: String, _ response: WorkPendingInputStrip.Response) async -> Bool {
+    await dispatchPendingInputAnswer(itemId: id) {
+      switch response {
+      case .approval(let decision, let feedback): await onApproveRequest(id, decision, feedback)
+      case .permission(let decision): await onRespondToPermission(id, decision)
+      case .option(let questionId, let value, let text):
+        await onRespondToQuestion(id, questionId, .string(value), text)
+      case .answers(let answers, let text): await onSubmitQuestionAnswers(id, answers, text)
+      case .decline: await onDeclineQuestion(id)
       }
     }
   }
@@ -1549,165 +1544,6 @@ extension WorkChatSessionView {
     }
   }
 
-  @ViewBuilder
-  private func consolidatedPendingInputBody(_ item: WorkPendingInputItem) -> some View {
-    // The question card budgets itself (its footer has to stay pinned outside
-    // the scroll region); every other kind is capped by the shared wrapper.
-    if case .question = item {
-      pendingInputCard(item)
-    } else {
-      WorkPendingInputHeightBoundedCard(maxHeight: pendingInputMaxHeight) {
-        pendingInputCard(item)
-      }
-    }
-  }
-
-  @ViewBuilder
-  private func pendingInputCard(_ item: WorkPendingInputItem) -> some View {
-    let identity = pendingInputIdentity(item)
-    let occurrence = timelineSnapshot.pendingInputQueue.occurrenceByItemId[item.itemId]
-    let draft = occurrence.map { pendingDrafts.entry(for: $0) }
-    switch item {
-    case .planApproval(let model):
-      WorkPlanComposerStrip(
-        plan: model, draft: draft,
-        busy: actionInFlight || !pendingInputAnswerable,
-        fallbackProvider: chatSummaryContext.provider,
-        onDecision: { decision, feedback in
-          await dispatchPendingInputAnswer(itemId: model.id) {
-            await onApproveRequest(model.id, decision, feedback)
-          }
-        },
-        onImplementInNewChat: model.canImplementInNewChat && onImplementPlanInNewChat != nil
-          ? { startPlanHandoffFromCard(itemId: model.id) }
-          : nil
-      )
-    case .approval(let model):
-      if let card = model.agentCard {
-        WorkAgentCardStrip(
-          itemId: model.id, draft: draft,
-          sessionId: session.id,
-          card: card,
-          prose: model.description,
-          subagentName: timelineSnapshot.pendingInputQueue.subagentByItemId[model.id]?.name,
-          requestDetail: model.detail,
-          busy: actionInFlight || !pendingInputAnswerable,
-          fallbackProvider: chatSummaryContext.provider,
-          onAnswer: agentCardAnswerHandler(model.id),
-          onDecision: { decision in
-            await dispatchPendingInputAnswer(itemId: model.id) {
-              await onApproveRequest(model.id, decision, nil)
-            }
-          }
-        )
-      } else {
-        WorkApprovalComposerStrip(
-          approval: model,
-          busy: actionInFlight || !pendingInputAnswerable,
-          fallbackProvider: chatSummaryContext.provider,
-          onDecision: { decision in
-            await dispatchPendingInputAnswer(itemId: model.id) {
-              await onApproveRequest(model.id, decision, nil)
-            }
-          }
-        )
-      }
-    case .permission(let model):
-      if let card = model.agentCard {
-        // A provider permission on the agent card frame; an older host keeps
-        // the permission card below.
-        WorkAgentCardStrip(
-          itemId: model.id, draft: draft,
-          sessionId: session.id,
-          card: card,
-          prose: model.detail ?? model.description,
-          subagentName: timelineSnapshot.pendingInputQueue.subagentByItemId[model.id]?.name,
-          busy: actionInFlight || !pendingInputAnswerable,
-          fallbackProvider: chatSummaryContext.provider,
-          onAnswer: agentCardAnswerHandler(model.id),
-          onDecision: { decision in
-            await dispatchPendingInputAnswer(itemId: model.id) {
-              await onRespondToPermission(model.id, decision)
-            }
-          }
-        )
-      } else {
-        WorkPermissionCard(
-          permission: model,
-          busy: actionInFlight || !pendingInputAnswerable,
-          onDecision: { decision in
-            await dispatchPendingInputAnswer(itemId: model.id) {
-              await onRespondToPermission(model.id, decision)
-            }
-          }
-        )
-      }
-    case .question(let model):
-      WorkStructuredQuestionCard(
-        question: model,
-        occurrenceKey: occurrence, draft: draft,
-        busy: actionInFlight || !pendingInputAnswerable,
-        onSelectOption: { option, freeform in
-          await dispatchPendingInputAnswer(itemId: model.id) {
-            await onRespondToQuestion(
-              model.id,
-              model.questionId,
-              .string(option.value),
-              freeform
-            )
-          }
-        },
-        onSubmitAll: { answers, freeform in
-          await dispatchPendingInputAnswer(itemId: model.id) {
-            await onSubmitQuestionAnswers(model.id, answers, freeform)
-          }
-        },
-        onDecline: {
-          await dispatchPendingInputAnswer(itemId: model.id) {
-            await onDeclineQuestion(model.id)
-          }
-        },
-        onDismiss: pendingQuestionDismissHandler(model.id, dismissible: model.dismissible),
-        onFreeformFocusChange: { focused in
-          pendingStrip.focusChanged(focused, id: identity)
-        },
-        fallbackProvider: chatSummaryContext.provider,
-        applePlanMacName: SyncService.shared?.chatMachineName(sessionId: session.id),
-        maxCardHeight: model.applePlanCard == nil ? pendingInputMaxHeight : applePlanMaxHeight,
-        answerError: errorMessage,
-        onRefreshApplePlan: applePlanRefreshHandler(model.id),
-        onCloseApplePlan: cardCloseHandler(model.id),
-        linearSignInChatId: session.id
-      )
-    case .modelSelection(let model):
-      WorkModelSelectionPendingCard(
-        request: model, draft: draft,
-        busy: actionInFlight || !pendingInputAnswerable,
-        fastModeAllowed: chatSummaryContext.fastModeAllowed,
-        commandScope: (isPersonalChat || modelPickerUsesPersonalScope) ? .personal : .project,
-        personalMachineKey: personalMachineKey,
-        catalogMachine: modelPickerMachine,
-        catalogProject: (isPersonalChat || modelPickerUsesPersonalScope) ? nil : modelPickerCatalogProject,
-        cloudCatalog: modelPickerCloudCatalog,
-        restingCloudChatId: modelPickerCloudCatalog == nil ? nil : session.id,
-        onConfirm: { selectionJSON in
-          await dispatchPendingInputAnswer(itemId: model.id) {
-            await onSubmitQuestionAnswers(
-              model.id,
-              ["selection": .string(selectionJSON)],
-              nil
-            )
-          }
-        },
-        onCancel: {
-          await dispatchPendingInputAnswer(itemId: model.id) {
-            await onDeclineQuestion(model.id)
-          }
-        }
-      )
-    }
-  }
-
   /// The plan card's "Implement in a new chat": one handoff, run as this card's
   /// own action so the optimistic answer, the error line and the action-in-flight
   /// lock behave exactly as they do for Approve.
@@ -1717,6 +1553,176 @@ extension WorkChatSessionView {
       _ = await dispatchPendingInputAnswer(itemId: itemId) {
         await handler(itemId)
       }
+    }
+  }
+}
+
+/// Chats and terminals share the entire inline strip. The owner supplies
+/// occurrence identity, transport and any host-specific actions.
+struct WorkPendingInputStrip: View {
+  enum Response {
+    case approval(AgentChatApprovalDecision, String?)
+    case permission(AgentChatApprovalDecision)
+    case option(String, String, String?)
+    case answers([String: AgentChatInputAnswerValue], String?)
+    case decline
+  }
+
+  typealias AgentAnswer = @MainActor (AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void
+  typealias RefreshPlan = @MainActor (WorkApplePlanCardModel) async -> Bool
+  typealias Close = @MainActor () async -> Bool
+
+  let pendingInputs: [WorkPendingInputItem]
+  @Binding var pendingStrip: WorkPendingStripState
+  let pendingDrafts: WorkPendingDrafts
+  let identity: (WorkPendingInputItem) -> String
+  let occurrence: (String) -> String?
+  let sessionId: String
+  let provider: String
+  let busy: Bool
+  let maxHeight: CGFloat
+  let machineName: String?
+  let errorMessage: String?
+  let respond: @MainActor (String, Response) async -> Bool
+  let agentCardAnswerHandler: (String) -> AgentAnswer?
+  let applePlanRefreshHandler: (String) -> RefreshPlan?
+  let cardCloseHandler: (String) -> Close?
+  var subagentName: (String) -> String? = { _ in nil }
+  var acceptTargets: [WorkBulkAcceptTarget] = []
+  var acceptAll: ([WorkBulkAcceptTarget]) -> Void = { _ in }
+  var dismissQuestion: (String, Bool) -> Close? = { _, _ in nil }
+  var implementPlan: ((String) -> Void)?
+  var fastModeAllowed = true
+  var commandScope: WorkModelPickerScope = .project
+  var personalMachineKey: String?
+  var catalogMachine: WorkFreeModelsMachine = .automatic
+  var catalogProject: SyncCatalogProject?
+  var cloudCatalog: CloudModelCatalog?
+
+  private var pendingSections: WorkPendingSections {
+    WorkPendingSections(pendingInputs, identity: identity)
+  }
+
+  /// Keep the optional card mounted when a blocker arrives while typing.
+  var body: some View {
+    let queue = pendingSections
+    let state = pendingStrip.resolved(for: queue)
+    VStack(spacing: 8) {
+      pendingSection(.optional, queue: queue, state: state)
+      pendingSection(.blocking, queue: queue, state: state)
+    }
+    .id(ObjectIdentifier(pendingDrafts))
+  }
+
+  @ViewBuilder
+  private func pendingSection(
+    _ section: WorkPendingSection, queue: WorkPendingSections, state: WorkPendingStripState
+  ) -> some View {
+    if let id = state.selected[section], let index = queue[section].firstIndex(of: id) {
+      let items = pendingInputs.filter { $0.blocksComposer == (section == .blocking) }
+      let expanded = state.expanded == section
+      // Capture what this button actually offered. A later arrival must
+      // never join the batch between rendering, tapping and dispatch.
+      let targets = expanded && state.showsAcceptAll(head: queue.head, eligible: true)
+        ? acceptTargets : []
+      let choices = items.map { item in
+        WorkPendingSectionHeader.Choice(
+          id: identity(item),
+          subagentName: subagentName(item.itemId),
+          provider: workPendingInputProvider(item) ?? provider,
+          summary: workPendingInputCollapsedSummary(item)
+        )
+      }
+      VStack(spacing: 4) {
+        WorkPendingSectionHeader(
+          section: section, choices: choices, index: index, expanded: expanded,
+          select: { requested in
+            let current = pendingSections
+            guard current[section].contains(requested) else { return }
+            var next = pendingStrip.resolved(for: current)
+            next.show(section, id: requested)
+            pendingStrip = next
+          },
+          minimize: { pendingStrip.minimize() },
+          approvalCount: targets.count,
+          disabled: busy,
+          acceptAll: { acceptAll(targets) }
+        )
+        if expanded {
+          consolidatedPendingInputBody(items[index])
+            .id("pending-strip-\(id)")
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func consolidatedPendingInputBody(_ item: WorkPendingInputItem) -> some View {
+    // The question card budgets itself (its footer has to stay pinned outside
+    // the scroll region); every other kind is capped by the shared wrapper.
+    if case .question = item {
+      pendingInputCard(item)
+    } else {
+      WorkPendingInputHeightBoundedCard(maxHeight: maxHeight) {
+        pendingInputCard(item)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func pendingInputCard(_ item: WorkPendingInputItem) -> some View {
+    let id = item.itemId
+    let key = identity(item)
+    let occurrenceKey = occurrence(id)
+    let draft = occurrenceKey.map { pendingDrafts.entry(for: $0) }
+    switch item {
+    case .planApproval(let model):
+      WorkPlanComposerStrip(
+        plan: model, draft: draft, busy: busy, fallbackProvider: provider,
+        onDecision: { decision, feedback in _ = await respond(id, .approval(decision, feedback)) },
+        onImplementInNewChat: model.canImplementInNewChat ? implementPlan.map { start in { start(id) } } : nil
+      )
+    case .approval(let model):
+      WorkAgentCardStrip(
+        itemId: id, draft: draft, sessionId: sessionId, card: model.displayCard(fallbackProvider: provider),
+        prose: model.description, subagentName: subagentName(id), requestDetail: model.detail,
+        busy: busy, fallbackProvider: provider, onAnswer: agentCardAnswerHandler(id),
+        onDecision: { decision in _ = await respond(id, .approval(decision, nil)) }
+      )
+    case .permission(let model):
+      if let card = model.agentCard {
+        WorkAgentCardStrip(
+          itemId: id, draft: draft, sessionId: sessionId, card: card,
+          prose: model.detail ?? model.description, subagentName: subagentName(id),
+          busy: busy, fallbackProvider: provider, onAnswer: agentCardAnswerHandler(id),
+          onDecision: { decision in _ = await respond(id, .permission(decision)) }
+        )
+      } else {
+        WorkPermissionCard(permission: model, busy: busy) { decision in
+          _ = await respond(id, .permission(decision))
+        }
+      }
+    case .question(let model):
+      WorkStructuredQuestionCard(
+        question: model, occurrenceKey: occurrenceKey, draft: draft, busy: busy,
+        onSelectOption: { option, text in await respond(id, .option(model.questionId, option.value, text)) },
+        onSubmitAll: { answers, text in await respond(id, .answers(answers, text)) },
+        onDecline: { await respond(id, .decline) },
+        onDismiss: dismissQuestion(id, model.dismissible),
+        onFreeformFocusChange: { focused in pendingStrip.focusChanged(focused, id: key) },
+        fallbackProvider: provider, applePlanMacName: machineName, maxCardHeight: maxHeight,
+        answerError: errorMessage, onRefreshApplePlan: applePlanRefreshHandler(id),
+        onCloseApplePlan: cardCloseHandler(id), linearSignInChatId: sessionId
+      )
+    case .modelSelection(let model):
+      WorkModelSelectionPendingCard(
+        request: model, draft: draft, busy: busy, fastModeAllowed: fastModeAllowed,
+        commandScope: commandScope, personalMachineKey: personalMachineKey,
+        catalogMachine: catalogMachine, catalogProject: catalogProject,
+        cloudCatalog: cloudCatalog, restingCloudChatId: cloudCatalog == nil ? nil : sessionId,
+        onConfirm: { selection in _ = await respond(id, .answers(["selection": .string(selection)], nil)) },
+        onCancel: { _ = await respond(id, .decline) }
+      )
     }
   }
 }

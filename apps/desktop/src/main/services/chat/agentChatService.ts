@@ -1386,6 +1386,7 @@ import {
   answersForModel,
   declineMessageForModel,
   formatPendingInputAnswersAsMessage,
+  isNonBlockingPendingRequest,
   isSteeringPendingRequest,
   normalizePendingInputAnswers,
   ownQuestionValue,
@@ -1987,7 +1988,7 @@ import type { ChatEventWait, EventWaitApi } from "../../../shared/chatEventWait"
 import type { AutomationIngressStatus } from "../../../shared/types/automations";
 import type { ChatEventWaitRegistry } from "./chatEventWaitRegistry";
 import { createAgentCliWakes } from "./agentCliWakes";
-import { createAgentCliSessionActions } from "./agentCliSessionActions";
+import { cliAttachmentPath, createAgentCliSessionActions } from "./agentCliSessionActions";
 import {
   GOAL_BLOCKED_NOTICE_STATUS,
   GOAL_REACHED_NOTICE_STATUS,
@@ -6285,11 +6286,8 @@ const PENDING_INPUT_NOT_DISMISSIBLE_MESSAGE =
 /**
  * Is this transcript `approval_request` a non-blocking card?
  *
- * The transcript fallback that names a session's pending item must ignore
- * these. A Codex steering prompt or an async question leaves the composer live
- * by design, and naming one as `pendingInputItemId` makes the row read "Needs
- * you" and the send path refuse — for a question the user was invited to
- * ignore.
+ * The transcript fallback must skip every request that leaves sends open.
+ * Naming one as `pendingInputItemId` would show "Needs you" and refuse sends.
  */
 function isNonBlockingApprovalRequestEvent(
   event: Extract<AgentChatEvent, { type: "approval_request" }>,
@@ -6391,9 +6389,8 @@ function hasLiveSteeringInput(managed: ManagedChatSession | null | undefined): b
 
 /**
  * Whether the transcript may hold a card that is still open, so a read must
- * look for it. Wider than {@link hasOpenQuestion}: a Codex steering or async
- * question blocks nothing and never says "Needs you", but it is on screen and
- * can be answered.
+ * look for it. Device picks, steering and async questions can still accept
+ * answers even when {@link hasOpenQuestion} is false.
  */
 function mayHaveOpenCard(
   row: { pendingInputItemId?: string | null; attentionSource?: string | null },
@@ -23132,9 +23129,7 @@ export function createAgentChatService(args: {
   ): Array<{ itemId: string; outlivesTurnStart: boolean; request: PendingInputRequest | null }> => {
     const pending = new Map<string, AgentChatEventEnvelope>();
     for (const envelope of events) {
-      // A non-blocking card (Codex steering, Codex async question) is never
-      // the session's addressable pending input — see
-      // `isNonBlockingApprovalRequestEvent`.
+      // Only blocking requests can become the session's pending input.
       if (envelope.event.type === "approval_request" && isNonBlockingApprovalRequestEvent(envelope.event)) continue;
       applyPendingInputEvent(pending, envelope);
     }
@@ -66963,7 +66958,7 @@ export function createAgentChatService(args: {
    * is skipped. A missing tail is allowed here and checked when read.
    */
   const resolveLocalAttachmentPath = (
-    managed: ManagedChatSession,
+    managed: { laneWorktreePath: string; session: Pick<AgentChatSession, "attachmentRoots"> },
     rawPath: string,
   ): { resolvedPath: string; rootPath: string } | null => {
     const roots = path.isAbsolute(rawPath)
@@ -66986,7 +66981,7 @@ export function createAgentChatService(args: {
    * refusal a send reports.
    */
   const resolveSendAttachment = (
-    managed: ManagedChatSession,
+    managed: { laneWorktreePath: string; session: Pick<AgentChatSession, "attachmentRoots"> },
     attachment: AgentChatFileRef,
   ): ResolvedAgentChatFileRef => {
     const rawPath = attachment.path;
@@ -68640,6 +68635,11 @@ export function createAgentChatService(args: {
 
   // Wakes for tracked agent CLIs: typed at the CLI's prompt at a turn
   // boundary (`agentCliWakes.ts`). The later helpers are read at call time.
+  // The native card can outlive every renderer showing this CLI.
+  const hasBlockingCliCard = (id: string) =>
+    cliCardInputs.list(id).some((request) => !isNonBlockingPendingRequest(request))
+    || collectMirroredChildPendingInputsForParentId(id, { cacheExternal: false, remember: false })
+      .some((request) => !isNonBlockingPendingRequest(request));
   const {
     agentCliWakeDeferred,
     agentCliTypingDeferred,
@@ -68647,6 +68647,7 @@ export function createAgentChatService(args: {
     deliverWakeToSession,
     wakeAgentCliParent,
   } = createAgentCliWakes({
+    hasBlockingCliCard,
     logger,
     sessionService,
     ptyService: ptyService ?? null,
@@ -68673,7 +68674,7 @@ export function createAgentChatService(args: {
     ptyService: ptyService ?? null,
     getChatWaits: () => chatWaits,
     isTrackedAgentCliSession,
-    expandMentions: (mentionArgs) => chatMentionService.applyChatMentionExpansion(mentionArgs),
+    preparePrompt: (row, args) => agentCliActions.promptText(row, args),
     deliverWakeToSession: (wakeArgs) => deliverWakeToSession(wakeArgs),
     agentCliTypingDeferred,
     isDisposed: () => serviceDisposed,
@@ -68692,7 +68693,14 @@ export function createAgentChatService(args: {
   };
 
   const agentCliActions = createAgentCliSessionActions({
+    hasBlockingCliCard,
     logger,
+    resolveAttachment: (row, attachment) => {
+      const laneWorktreePath = laneService.getLaneBaseAndBranch(row.laneId).worktreePath;
+      if (!laneWorktreePath) throw new Error("This CLI's lane is unavailable.");
+      return cliAttachmentPath(laneWorktreePath, resolveSendAttachment({ laneWorktreePath, session: {} }, attachment));
+    },
+    expandMentions: (args) => applyChatMentionExpansion(args),
     sessionService,
     ptyService: ptyService ?? null,
     isTrackedAgentCliSession,
@@ -118707,6 +118715,15 @@ ${schedule.prompt}`
       }
       return result;
     },
+    expandCliContinuation: async ({ sessionId, text, attachments }: { sessionId: string; text: string; attachments?: AgentChatFileRef[] }) => {
+      if (attachments?.length) {
+        const row = agentCliActions.target(sessionId, "continue");
+        if (!row) throw new AdeExpectedError("This CLI session is unavailable.", "user");
+        return agentCliActions.promptText(row, { sessionId, text, attachments });
+      }
+      if (!text?.includes("@") || !isTrackedAgentCliSession(sessionId)) return text;
+      return (await chatMentionService.applyChatMentionExpansion({ sessionId, text })).text;
+    },
     // Args only: a check never comes from outside this service.
     createScheduledWork: (args: AgentChatCreateScheduledWorkArgs) => createScheduledWork(args),
     listInterruptedChats,
@@ -118841,8 +118858,10 @@ ${schedule.prompt}`
       return cli ? agentCliActions.steer(cli, args) : withLaneShareMoveFirstSend(args, steer);
     }),
     steerUserMessage: (steerArgs: AgentChatSteerArgs, options?: { author?: AdeMessageAuthor | null }) =>
-      steerWhenDriveAnswers(withHostMessageAuthor(steerArgs, options?.author), async (args) =>
-        withLaneShareMoveFirstSend(args, steerUserMessage)),
+      steerWhenDriveAnswers(withHostMessageAuthor(steerArgs, options?.author), async (args) => {
+        const cli = agentCliActions.target(args.sessionId, "steer");
+        return cli ? agentCliActions.steer(cli, args) : withLaneShareMoveFirstSend(args, steerUserMessage);
+      }),
     cancelSteer,
     editSteer,
     moveSteer,

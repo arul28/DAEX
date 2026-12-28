@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 import type {
+  AgentChatFileRef,
   AgentChatPermissionMode,
   AgentChatClaudePermissionMode,
   AgentChatCodexApprovalPolicy,
@@ -1007,11 +1008,12 @@ export type PtyDisposeResult = {
  */
 export type AgentCliTypeArgs = {
   sessionId: string;
+  attachments?: AgentChatFileRef[];
   text: string;
   /**
    * When the CLI is mid-turn, the host keeps the text in its saved send queue
    * and types it once the prompt is free, instead of answering `deferred`.
-   * For callers that keep no queue of their own (the phone, the web).
+   * For callers that keep no queue of their own, such as the phone.
    */
   holdUntilFree?: boolean;
   /**
@@ -1050,6 +1052,9 @@ export type AgentCliTypeResult = {
 };
 
 export type PtySendToSessionArgs = {
+  /** The Work continuation composer inserts chat mention tokens. Raw PTY sends stay literal. */
+  expandMentions?: boolean;
+  attachments?: AgentChatFileRef[];
   sessionId: string;
   text: string;
   cols?: number | null;
@@ -1063,7 +1068,7 @@ export type PtySendToSessionArgs = {
   codexConfigSource?: AgentChatCodexConfigSource | null;
 };
 
-export type PtyResumeSessionArgs = Omit<PtySendToSessionArgs, "text">;
+export type PtyResumeSessionArgs = Omit<PtySendToSessionArgs, "text" | "expandMentions" | "attachments">;
 
 export type PtySendToSessionResult = PtyCreateResult & {
   session: TerminalSessionSummary | null;

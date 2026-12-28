@@ -95,14 +95,8 @@ struct WorkComposerOverflowButton: View {
   @Binding var draft: String
   @Binding var attachments: [WorkChatInputAttachment]
   let canCompose: Bool
-  /// Whether files may be staged. Nil means "same as `canCompose`", which is
-  /// what every composer without a pending-input gate wants. The chat composer
-  /// passes it explicitly: a blocking question locks TEXT, not FILES.
+  /// Staging can pause independently while the saved attachment tray restores.
   var canAttach: Bool? = nil
-  /// Plain-language note shown over the attach rows. The chat composer sets it
-  /// while a question is open, because "the paperclip still works" is only half
-  /// the answer — the user also needs to know where the file ends up.
-  var attachHint: String? = nil
   let attachmentsAvailable: Bool
   let onDictate: () -> Void
   /// Hosts an older brain omits `chat.listDrafts`: the drafts surface hides
@@ -144,7 +138,6 @@ struct WorkComposerOverflowButton: View {
       presentedPicker: $presentedPicker,
       canCompose: canCompose,
       canAttach: canAttach ?? canCompose,
-      attachHint: attachHint,
       attachmentsAvailable: attachmentsAvailable,
       fileAttachmentAvailability: fileAttachmentAvailability,
       attachmentCount: attachments.count,
@@ -216,12 +209,8 @@ private struct DraftsRead: Equatable {
 struct WorkChatComposerOverflowMenu: View {
   @Binding var presentedPicker: WorkComposerPicker?
   let canCompose: Bool
-  /// Gates the three attach rows on their own. Defaults to `canCompose`; the
-  /// chat composer separates them so a pending question cannot take the
-  /// paperclip away. See `WorkComposerInputGate`.
+  /// Staging can pause independently while the saved attachment tray restores.
   var canAttach: Bool? = nil
-  /// See `WorkComposerOverflowButton.attachHint`.
-  var attachHint: String? = nil
   let attachmentsAvailable: Bool
   var fileAttachmentAvailability: WorkChatFileAttachmentAvailability = .available
   let attachmentCount: Int
@@ -235,11 +224,6 @@ struct WorkChatComposerOverflowMenu: View {
   var extraMenuContent: AnyView? = nil
   let onDraftOrView: () -> Void
   let onScheduleSend: () -> Void
-
-  private var attachSectionHint: String? {
-    let hints = [attachHint, fileAttachmentAvailability.menuHint].compactMap { $0 }
-    return hints.isEmpty ? nil : hints.joined(separator: " ")
-  }
 
   private func attachPhotoButton(title: String) -> some View {
     Button {
@@ -300,7 +284,7 @@ struct WorkChatComposerOverflowMenu: View {
           .accessibilityLabel("Take photo")
         }
       } header: {
-        if let attachSectionHint {
+        if let attachSectionHint = fileAttachmentAvailability.menuHint {
           Text(attachSectionHint)
         }
       }

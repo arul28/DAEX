@@ -2311,7 +2311,8 @@ enum WorkPendingInputItem: Identifiable, Equatable {
     }
   }
 
-  /// Codex steering (`blocking: false`) keeps the composer open. Everything else gates it.
+  /// Non-blocking requests (Apple plans, mirrored helper or subagent cards,
+  /// and Codex steering) keep the composer live. Only blocking requests hide it.
   var blocksComposer: Bool {
     switch self {
     case .question(let model):
@@ -2493,8 +2494,7 @@ final class WorkBulkAccept {
 
 /// Title stated by the host for a plain approval gate, if any. Read from the
 /// approval detail's `request.title`, which is where every provider that names
-/// its ask puts it. Returns nil (not an empty string) when absent, so the card
-/// falls back to its generic "Approval" header.
+/// its ask puts it. Absent titles leave the card to describe the action.
 func workPendingApprovalTitle(detail: String?) -> String? {
   guard let detailObject = workJSONObject(from: detail) else { return nil }
   let request = detailObject["request"] as? [String: Any] ?? [:]
@@ -2520,7 +2520,7 @@ func workPendingQuestionWrapsAskUserTool(detail: String?) -> Bool {
 func workPendingInputProvider(_ item: WorkPendingInputItem) -> String? {
   switch item {
   case .question(let model):
-    let source = model.source?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let source = model.askerSource
     return source?.isEmpty == false ? source : nil
   case .planApproval(let model):
     let source = model.source.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2619,9 +2619,7 @@ func workBoolValue(_ value: Any?) -> Bool? {
 /// The agent card descriptor on a provider-raised card
 /// (`providerMetadata.agentCard`, v1): an approval from any provider, an MCP
 /// sign-in link, a question, a plan. Nil for a missing or malformed
-/// descriptor, or a newer version: the caller keeps the card it drew before
-/// (an older host). Like the desktop reader, a link is openable only when it
-/// is http or https, whatever the host says.
+/// descriptor, or a newer version. Only HTTP and HTTPS links are openable.
 func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
   guard let detailObject = workJSONObject(from: detail),
         let request = detailObject["request"] as? [String: Any],
@@ -2683,14 +2681,9 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
        let text = optionalString(summary["text"]) {
       model.summary = WorkAgentCardCommandSummary(label: label, text: text, note: optionalString(summary["note"]))
       // The descriptor's copy of a very long command is cut; the request's is whole.
-      let input = metadata["input"] as? [String: Any]
-      var commands: [String] = []
-      for key in ["command", "cmd", "CommandLine"] {
-        guard let command = input?[key] as? String, command.contains(where: { !$0.isWhitespace }),
-              !commands.contains(command) else { continue }
-        commands.append(command)
+      if let command = workApprovalInputCommand(metadata["input"] as? [String: Any]) {
+        model.subjectVerbatim = command
       }
-      if !commands.isEmpty { model.subjectVerbatim = commands.joined(separator: "\n") }
     }
     if workBoolValue(body["allow"]) == false {
       model.allow = false
@@ -2700,6 +2693,65 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     break
   }
   return model
+}
+
+/// Some tools supply multiple command fields. Show every distinct command
+/// verbatim, with the same masking and hidden-character checks in the strip.
+private func workApprovalInputCommand(_ input: [String: Any]?) -> String? {
+  var commands: [String] = []
+  for key in ["command", "cmd", "CommandLine"] {
+    guard let command = input?[key] as? String, command.contains(where: { !$0.isWhitespace }),
+          !commands.contains(command) else { continue }
+    commands.append(command)
+  }
+  return commands.isEmpty ? nil : commands.joined(separator: "\n")
+}
+
+extension WorkPendingApprovalModel {
+  /// Like desktop's agentCardForRequest, keep older hosts on the agent card.
+  /// Derive only presentation here. The original request remains authoritative
+  /// for routing, explicit choices, and eligibility for bulk approval.
+  func displayCard(fallbackProvider: String) -> WorkAgentCardModel {
+    if let agentCard { return agentCard }
+    let object = workJSONObject(from: detail) ?? [:]
+    let request = object["request"] as? [String: Any] ?? object
+    let metadata = request["providerMetadata"] as? [String: Any] ?? [:]
+    let input = metadata["input"] as? [String: Any]
+    let tool = optionalString(metadata["tool"]) ?? optionalString(metadata["toolName"])
+      ?? optionalString(request["tool"]) ?? optionalString(request["toolName"])
+    let command: String?
+    if let text = metadata["command"] as? String, !text.isEmpty {
+      command = text
+    } else if let parts = metadata["command"] as? [String], !parts.isEmpty {
+      command = parts.joined(separator: " ")
+    } else {
+      command = workApprovalInputCommand(input)
+    }
+    let paths = metadata["paths"] as? [String] ?? []
+    let path = paths.isEmpty
+      ? optionalString(input?["file_path"]) ?? optionalString(input?["path"]) ?? optionalString(metadata["blockedPath"])
+      : paths.joined(separator: "\n")
+    let subject = command ?? optionalString(metadata["subjectText"]) ?? path
+    // A free-form title can quote a command. Keep hidden characters in the
+    // scanned text below the header, never in an unmarked headline.
+    let safeTitle = workHasHiddenApprovalChars(title) ? nil : title.map(workRedactCommandLine)
+    let headline = safeTitle ?? (command == nil ? "Allow this action?" : "Run this command?")
+    // A plain Codex approval supports a session grant. Don't infer one for
+    // an MCP server or another provider from the presence of an Allow button.
+    let source = optionalString(request["source"]) ?? fallbackProvider
+    let codex = providerFamilyKey(source) == "codex" && workBoolValue(metadata["mcpElicitation"]) != true
+    let canRemember = workBoolValue(metadata["persistenceSupported"]) ?? codex
+    let rememberLabel = command == nil ? WorkAgentCardLabels.allowServerForChat : WorkAgentCardLabels.allowCommandForChat
+    return WorkAgentCardModel(
+      kind: .approve, headline: headline, detail: safeTitle == nil ? title : nil,
+      serverName: optionalString(metadata["serverName"]),
+      subjectVerbatim: subject,
+      allowForChatLabel: canRemember ? rememberLabel : nil,
+      subjectLabel: tool,
+      timeLimit: workReadAgentCardTimeLimit(metadata),
+      about: WorkApprovalAbout(kind: command == nil ? .agent : .command)
+    )
+  }
 }
 
 /// An option that switches the agent's mode instead of answering this call
@@ -2730,7 +2782,7 @@ func workReadMcpAgentCard(detail: String?) -> WorkAgentCardModel? {
 }
 
 /// An approval or permission the agent card frame draws (its descriptor's
-/// `approve` or `link` body). Nil on an older host, which keeps its old card.
+/// `approve` or `link` body). Older approvals derive a display card separately.
 func workReadApproveAgentCard(detail: String?) -> WorkAgentCardModel? {
   workReadAgentCard(detail: detail).flatMap { $0.kind == .link || $0.kind == .approve ? $0 : nil }
 }

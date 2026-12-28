@@ -18,7 +18,7 @@ import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { toneText } from "../lanes/laneDesignTokens";
-import { ArrowBendDownRight, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, UserCircle, X } from "@phosphor-icons/react";
+import { ArrowBendDownRight, ArrowClockwise, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, UserCircle, X } from "@phosphor-icons/react";
 import {
   inferAttachmentType,
   PARALLEL_CHAT_MAX_ATTACHMENTS,
@@ -395,18 +395,17 @@ import { PromptHistorySearch } from "./PromptHistorySearch";
 import type { ContextWindowChoice } from "./modelHint";
 import type { OutgoingMessage } from "./outgoingMessages";
 import { PENDING_STEER_DND_MIME, usePendingSteerReorder, type PendingSteerReorder } from "./usePendingSteerReorder";
+import { ActiveTurnStopButton } from "./ActiveTurnStopButton";
 import { ChatAttachmentDropOverlay } from "./ChatAttachmentDropOverlay";
 import type { AgentChatAttachmentDropTarget } from "./chatAttachmentDropTarget";
 import {
   AttachmentConversionError,
   attachmentPlanRejection,
   CONSERVATIVE_ATTACHMENT_STAGING_MODE,
-  normalizeImageAttachmentFilename,
   planAttachmentStaging,
   readAttachmentStagingMode,
-  stageAttachmentBytesFromFile,
+  stageComposerFile,
   uploadChatAttachment,
-  type StagedAttachment,
 } from "./chatAttachmentStaging";
 import {
   CLAUDE_MODE_OPTIONS,
@@ -1760,6 +1759,7 @@ export function PendingSteerItem({
   steer,
   capability,
   onCancel,
+  onRetry,
   onEdit,
   onSendNow,
   onInterrupt,
@@ -1775,7 +1775,9 @@ export function PendingSteerItem({
     contextAttachments: AgentChatContextAttachment[];
   };
   capability: ActiveTurnSendCapability;
+  /** A CLI send already being typed cannot be recalled. */
   onCancel?: () => void;
+  onRetry?: () => void;
   /** Left out while the message is still on its way: there is nothing to edit yet. */
   onEdit?: () => void;
   onSendNow?: () => void;
@@ -1860,6 +1862,7 @@ export function PendingSteerItem({
           </div>
         </SmartTooltip>
         {attachmentTray}
+        {onRetry ? <div role="alert" className="break-words text-xs text-amber-500">{statusHint}</div> : null}
       </div>
       <span
         data-testid="pending-steer-status"
@@ -1881,6 +1884,18 @@ export function PendingSteerItem({
         data-testid="pending-steer-actions"
         className="flex shrink-0 items-center gap-0.5 transition-opacity [@media(hover:hover)]:absolute [@media(hover:hover)]:right-2 [@media(hover:hover)]:top-1/2 [@media(hover:hover)]:-translate-y-1/2 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
       >
+          {onRetry ? (
+            <SmartTooltip forceEnabled content={{ label: "Send again", description: statusHint }}>
+              <button
+                type="button"
+                onClick={onRetry}
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/50 hover:bg-fg/[0.06] hover:text-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
+                aria-label="Send again"
+              >
+                <ArrowClockwise size={11} weight="bold" />
+              </button>
+            </SmartTooltip>
+          ) : null}
           {onSendNow ? (
             <SmartTooltip forceEnabled content={{ label: "Send during turn", description: `${capability.agentLabel} picks this up after the current tool step, before continuing.` }}>
               <button
@@ -2119,7 +2134,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
 }
 
 
-function ActiveTurnSendButton({
+export function ActiveTurnSendButton({
   enabled,
   mode,
   capability,
@@ -2273,7 +2288,7 @@ function ActiveTurnSendButton({
 
 const ACTIVE_TURN_STOP_MODES = AGENT_CHAT_STOP_MODES;
 
-function ActiveTurnStopButton({
+function ActiveTurnStopControl({
   mode,
   allowQueueChoice,
   backgroundJobCount,
@@ -2297,19 +2312,7 @@ function ActiveTurnStopButton({
   const visibleModes = ACTIVE_TURN_STOP_MODES.filter((option) => childChatCount > 0 || !stopModeStopsChildren(option));
 
   if (!allowQueueChoice) {
-    return (
-      <SmartTooltip forceEnabled content={{ label: "Stop active turn", description: "Interrupt only the current model turn for this chat.", shortcut: `${modifierKeyLabel}+.` }}>
-        <button
-          type="button"
-          data-stop-shell=""
-          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-500/25 bg-red-500/[0.08] text-red-400/80 transition-all hover:border-red-500/40 hover:bg-red-500/[0.14] hover:text-red-400"
-          aria-label="Stop active turn"
-          onClick={onStop}
-        >
-          <Square size={9} weight="fill" />
-        </button>
-      </SmartTooltip>
-    );
+    return <ActiveTurnStopButton onStop={onStop} shortcut={`${modifierKeyLabel}+.`} />;
   }
 
   return (
@@ -4039,13 +4042,9 @@ function AgentChatComposerImpl({
    * prompt box inside the same frame, and the model / permission / effort row
    * is hidden until it resolves.
    *
-   * Computed up here, ahead of `composerInputLocked`, because it is the one
-   * blocking request that does NOT lock the input. The answer field IS this
-   * composer's editor, re-homed inside the card — locking it would lock the
-   * thing the user is being asked to type into. Approvals leave the input open
-   * too, for a different reason (see `pendingRedirectActive`). For a question
-   * the send path stays closed: `submitComposerDraft` returns on
-   * `pendingInput.blocking`, and the footer that owns Send is not rendered.
+   * Keep the editor live inside the card so the person can type an answer.
+   * The usual Send footer is hidden and `submitComposerDraft` guards sends.
+   * Redirectable approvals have their own input path (see `pendingRedirectActive`).
    */
   const askQuestionActive = Boolean(
     pendingInput
@@ -5141,52 +5140,19 @@ function AgentChatComposerImpl({
           ? undefined
           : () => canRetryUpload(uploadScope, pendingImage?.id);
         try {
-          // The transports differ only in HOW the bytes reach the host.
-          // Each yields the same three facts, and everything after — the
-          // binding-changed guard, the cancelled-pending guard, the preview and
-          // size bookkeeping, the hand-off to the parent — is identical, so it
-          // is written once below. Duplicating it is how the two branches drift.
-          let staged: StagedAttachment;
-          if (plan.transport === "path") {
-            const { path: stagedPath } = await uploadChatAttachment(attachmentApiPin, (chatPin) => attachmentApi.stageFileAttachment(
-              {
-                sourcePath: plan.sourcePath,
-                filename: normalizeImageAttachmentFilename(sourceAttachmentName, file.type),
-              },
-              chatPin,
-            ), canRetry);
-            staged = { path: stagedPath, mimeType: file.type || null, previewDataUrl: null };
-            rememberDraftAttachmentSource(stagedPath, {
-              kind: "local",
-              // Staged on this computer, the copy is a snapshot: a later edit
-              // or delete of the original cannot change what moves.
-              sourcePath: attachmentOwnerBinding?.kind === "local" ? stagedPath : plan.sourcePath,
-              filename: normalizeImageAttachmentFilename(sourceAttachmentName, file.type),
-            });
-          } else if (plan.transport === "chunked") {
-            const upload = attachmentApi.stageBrowserAttachment;
-            if (!upload) throw new Error("Browser upload is unavailable.");
-            const filename = normalizeImageAttachmentFilename(sourceAttachmentName, file.type);
-            const result = await withChatPin(attachmentApiPin, (pin) => upload({
-              file, filename, canRetry: attachmentApiPin ? canRetry : undefined,
-              cancelled: () => sessionSwitched()
-                || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
-                || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
-            }, pin));
-            staged = { ...result, previewDataUrl: null };
-            rememberDraftAttachmentSource(result.path, { kind: "browser", filename, file });
-          } else {
-            staged = await stageAttachmentBytesFromFile({
-              api: attachmentApi,
-              file,
-              filename: sourceAttachmentName,
-              requiresHeicConversion: isHeicUpload,
-              pin: attachmentApiPin,
-              canRetry,
-              // The chat's computer rests: the bytes wait here for the send.
-              holdOnDevice: holdWritesOnDevice,
-            });
-          }
+          const staged = await stageComposerFile({
+            api: attachmentApi,
+            file,
+            plan,
+            pin: attachmentApiPin,
+            sourceName: sourceAttachmentName,
+            requiresHeicConversion: isHeicUpload,
+            canRetry,
+            cancelled: () => sessionSwitched()
+              || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
+              || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
+            holdOnDevice: holdWritesOnDevice,
+          });
 
           // Not attached after all: bytes held for it may go.
           const notAttached = () => {
@@ -9520,11 +9486,7 @@ function AgentChatComposerImpl({
   }, [dictationPhaseNow, sendFromEnterLatest, sessionId]);
 
   /**
-   * The request behind `askQuestionActive`, narrowed for the card. There is
-   * deliberately no second "answer the card above" banner — that banner sat on
-   * a composer `composerInputLocked` had already hard-locked, so the composer
-   * was dead and wearing a sign saying so. Now it is not locked at all: the
-   * editor moves into the card and stays fully live.
+   * A blocking question uses the editor in the card as its answer field.
    */
   const askQuestionRequest = askQuestionActive && pendingInput ? pendingInput : null;
   // With its chat: two chats can have a card of one id (`openAnswersKey`), and one pane shows both in turn.
@@ -10554,7 +10516,7 @@ function AgentChatComposerImpl({
               </SmartTooltip>
             ),
           ) : null}
-          <ActiveTurnStopButton
+          <ActiveTurnStopControl
             mode={effectiveStopMode}
             allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
             backgroundJobCount={backgroundJobCount}
@@ -10703,7 +10665,7 @@ function AgentChatComposerImpl({
   // Every card carries Stop itself but the texting one, which has its own frame.
   const stopInFooter = nativeCard?.kind === "scout-texting";
   const cardStopButton = askQuestionRequest && turnActive ? (
-    <ActiveTurnStopButton
+    <ActiveTurnStopControl
       mode={effectiveStopMode}
       allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
       backgroundJobCount={backgroundJobCount}
@@ -11850,10 +11812,10 @@ function AgentChatComposerImpl({
             <ApplePlanComposer
               key={pendingCardKey}
               request={askQuestionRequest}
+              chatProvider={compactSessionProvider ?? sessionProvider ?? null}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
-              chatProvider={sessionProvider}
               onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
               onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
             />

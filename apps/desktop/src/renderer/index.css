@@ -76,7 +76,10 @@ html[data-window-blurred] .ade-rests-when-idle {
   height: 100%;
 }
 
-.ade-terminal-host .xterm-viewport {
+/* xterm's viewport fills the fractional row left below the snapped screen.
+   Let the themed TerminalView wrapper show through its default black fill. */
+.ade-terminal-host .xterm .xterm-viewport {
+  background-color: transparent;
   overscroll-behavior: contain;
 }
 
@@ -4335,11 +4338,6 @@ button, [role="button"] {
 /* Pulsing animation for running operation nodes */
 .ade-timeline-node-pulse circle:last-child {
   animation: ade-duty-pulse 2s infinite;
-}
-
-/* Active terminal green glow border */
-.ade-terminal-active-glow {
-  animation: none;
 }
 
 /* Spring-based status dot (replaces linear CSS pulse) */

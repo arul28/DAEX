@@ -143,7 +143,7 @@ export function useToolHandoff(args: {
       if (!chatPin) return false;
       // Same serialized, prompt-aware delivery as the CLI input box.
       setCliInputRoute(sessionId, { pin: chatPin, offline: false });
-      const saved = enqueueCliInput(sessionId, text);
+      const saved = enqueueCliInput(sessionId, text, []);
       if (!saved) showToast({ tone: "warning", title: "Queued in this window only", message: "Storage is full. Keep this window open until the CLI receives your request." });
       return true;
     }
