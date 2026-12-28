@@ -1119,6 +1119,7 @@ describe("createCloudRestSave PR wakes", () => {
 
       const uploads: Array<{ sessionId: string; row: Record<string, unknown>; text: string; format: string }> = [];
       const api = {
+        reportCliActivity: vi.fn(async () => ({ ok: true })),
         putSessionCopy: vi.fn(async (_machine: string, sessionId: string, payload: Omit<typeof uploads[number], "sessionId">) => {
           uploads.push({ sessionId, ...payload });
           return { ok: true };
@@ -1145,14 +1146,15 @@ describe("createCloudRestSave PR wakes", () => {
       await saveLive("shell-1", "end");
       expect(uploads).toHaveLength(0);
       sessions[0]!.tracked = true;
-      // No screen at turn start yet. Turn end must retry even if the disk
-      // write offset has not advanced. Simultaneous notifications coalesce.
-      await saveLive("cli-sub-1", "start");
-      expect(uploads).toHaveLength(0);
+      await saveLive("private-login", "start");
+      expect(api.reportCliActivity).not.toHaveBeenCalled();
+      await saver.saveCli(runtime, "registry-id", "cli-sub-1", "start", "human-turn");
       ready = true;
       await Promise.all([saveLive("cli-sub-1", "end"), saveLive("cli-sub-1", "end")]);
-      expect(uploads).toMatchObject([{ sessionId: "cli-sub-1", row: { kind: "cli", projectId: "registry-id" } }]);
-      // Rest reuses the live mark and adds only the shell.
+      expect(api.reportCliActivity).toHaveBeenCalledTimes(2);
+      expect(api.reportCliActivity).toHaveBeenCalledWith("mk-1", "cli-sub-1", "inst-1", "human-turn");
+      expect(uploads).toHaveLength(0);
+      // Only the ordinary rest pass can upload a screen.
       await run();
       expect(uploads).toHaveLength(2);
       const cold = uploads.find((u) => u.sessionId === "cli-sub-1")!;

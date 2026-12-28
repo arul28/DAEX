@@ -130,11 +130,9 @@ export function pendingInputRedirectPlaceholder(kind: string | null | undefined)
 /**
  * Any card that leaves the composer usable.
  *
- * Codex steering was the first, and the Codex async question is the second, so
- * the partition is stated as what it actually is — `blocking === false` — rather
- * than as the name of the first case. Missing `blocking` still means blocking,
- * matching Codex `unwrap_or(true)`: a card whose shape ADE cannot read must not
- * silently stop gating sends.
+ * Device picks, mirrored questions and provider prompts can all leave the
+ * composer live. Only an explicit false allows sends. A missing flag keeps
+ * the request blocking, matching Codex `unwrap_or(true)`.
  */
 export function isNonBlockingPendingRequest(
   request: { blocking?: boolean } | null | undefined,

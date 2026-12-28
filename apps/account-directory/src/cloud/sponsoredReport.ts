@@ -44,6 +44,7 @@ export async function pruneSponsored(env: GravityEnv, scheduledTime: number): Pr
     // Pricing v3 (`adPrice.ts`): a proof after two days (past any window; only its dedupe used it), and a
     // computer's or phone's row two days after its last change, unless it holds the work of a computer awake now.
     env.DB.prepare("delete from cloud_ad_proofs where at < ?").bind(now - AD_PROOF_KEEP_MS),
+    env.DB.prepare("delete from cloud_cli_activity where updated_at < ?").bind(now - AD_PROOF_KEEP_MS),
     env.DB.prepare(`
       delete from cloud_ad_targets where updated_at < ? and (coalesce(full_work, '[]') = '[]'
         or not exists (select 1 from cloud_computers c where c.instance_id = cloud_ad_targets.target and c.deleted_at is null and c.awake_since is not null))
@@ -102,7 +103,7 @@ export async function sponsoredAbReport(env: GravityEnv, now: number, days: numb
   }
   const weights = settings.gravity_format_split.split("-").map(Number);
   const ratio = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 1000 : null);
-  const economics = (format: keyof typeof PLACEMENTS) => {
+  const economics = (format: keyof typeof PLACEMENTS | null) => {
     const placements = gravity?.filter((entry) => formatOfPlacement(entry) === format) ?? null;
     const sum = (field: string) => (placements ?? []).reduce((acc, entry) => acc + (typeof entry[field] === "number" ? entry[field] as number : 0), 0);
     const impressions = sum("impressions");
@@ -115,6 +116,7 @@ export async function sponsoredAbReport(env: GravityEnv, now: number, days: numb
     days,
     since,
     gravityReadable: gravity != null,
+    unallocatedGravity: economics(null),
     // CLI is a placement, never an experiment arm. Include timed and routed requests and retries.
     cliTop: {
       requests: total.get("ad_request:cli_top") ?? 0,

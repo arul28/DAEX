@@ -164,6 +164,16 @@ struct WorkSponsoredDockSlot: View {
     return routed.parentChats.contains(sessionId)
   }
 
+  // A local routed parent has no own reply slot. The account answer runs
+  // through the normal consent card, without an own-computer ad request.
+  private var routedNotice: Bool? {
+    guard cli, !hasPrimaryTarget, isRoutedParent, !waitingOnPerson,
+          store.appActive, slot.chatVisible, !store.adsNoticeAnswered,
+          let ads = accountStore.account?.pricing?.ads, ads.available, !ads.noticeSeen,
+          !ads.serverDeliversNotice || ads.noticeDue == true else { return nil }
+    return ads.startsOn
+  }
+
   private var shownRouted: (key: String, ad: CloudSponsoredAd, routed: CloudSponsoredRouted, proved: Bool)? {
     guard !waitingOnPerson, isRoutedParent, shownTimed == nil, shownReply == nil,
           store.appActive, slot.chatVisible, cloudChatAdsOn(),
@@ -190,7 +200,12 @@ struct WorkSponsoredDockSlot: View {
     let testFlag = workSponsoredTest(freeModels: freeModels, account: accountStore)
     let _ = syncLiveContext(hasPrimaryCard: timed != nil || reply != nil, primaryReplyPending: primaryAskInFlight)
     VStack(spacing: 0) {
-      if let timed, store.placeFree(forChat: sessionId) {
+      if let notice = routedNotice, store.holder == routedPlaceId {
+        WorkSponsoredConsentCard(
+          confirmYes: accountStore.account?.sponsored?.confirmYes == true, format: .abovePrompt,
+          words: CloudBalanceWords(accountStore.account), notice: notice, adWords: CloudAdPriceWords(accountStore.account)
+        )
+      } else if let timed, store.placeFree(forChat: sessionId) {
         dockCardView(
           ad: timed.ad,
           test: testFlag,
@@ -238,11 +253,11 @@ struct WorkSponsoredDockSlot: View {
       }
     }
     #endif
-    .task(id: "\(activeCardId ?? "")|\(store.holder ?? "")") {
+    .task(id: "\(activeCardId ?? "")|\(routedNotice != nil)|\(store.holder ?? "")") {
       if timed != nil || reply != nil {
         store.release(routedPlaceId)
         store.hold(placeId, yields: false)
-      } else if routed != nil {
+      } else if routed != nil || routedNotice != nil {
         store.release(placeId)
         store.hold(routedPlaceId, yields: true)
       } else {
@@ -275,8 +290,8 @@ struct WorkSponsoredDockSlot: View {
       if let timedPoll, let sentTurn { await pollTimedCards(timedPoll, turn: sentTurn) }
     }
     // Routed card polling for a parent chat (local or cloud) whose agent started a DAEX Cloud lane.
-    .task(id: "\(sessionId)|\(instanceId ?? "")|\(isRoutedParent)|\(cardRules?.routed?.gapMinutes ?? 0)|\(waitingOnPerson)|\(slot.chatVisible)|\(store.appActive)") {
-      await pollRoutedCards()
+    .task(id: "\(sessionId)|\(instanceId ?? "")|\(isRoutedParent)|\(routedNotice != nil)|\(cloudChatAdsOn())|\(cardRules?.routed?.gapMinutes ?? 0)|\(waitingOnPerson)|\(slot.chatVisible)|\(store.appActive)") {
+      if routedNotice == nil { await pollRoutedCards() }
     }
     .onDisappear {
       store.release(placeId)

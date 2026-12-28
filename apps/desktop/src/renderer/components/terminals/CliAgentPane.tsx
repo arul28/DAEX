@@ -1,3 +1,4 @@
+import { reportCliPromptFailure } from "./cliPromptFailure";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import { CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
@@ -9,17 +10,26 @@ import { ToolHandoffCard } from "../chat/ToolHandoffCard";
 import { McpRefreshChip } from "../chat/McpRefreshChip";
 import { TreeStructure } from "@phosphor-icons/react";
 import type {
+  AgentChatApprovalDecision,
   ComputerUseOwnerSnapshot,
   OpenProjectBinding,
   PendingInputRequest,
   TerminalSessionSummary,
 } from "../../../shared/types";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
+import { launchProfileForTerminalSession } from "../../../shared/cliLaunch";
 import { PROJECT_SECRET_DELIVERY_QUESTION_ID } from "../../../shared/projectSecretRequest";
+import { isNonBlockingPendingRequest } from "../../../shared/pendingInputAnswers";
+import { PendingInputStack } from "../chat/PendingInputStack";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestComposer, passwordLoginSelfAnswers } from "../chat/PasswordLoginCard";
+import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
 import { useAppStore } from "../../state/appStore";
 import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
+import { ChatReportingMenu } from "../chat/ChatReportingMenu";
+import { navigateToSpawnedChat } from "../chat/spawnNavigation";
+import { PublishProjectCard } from "../chat/PublishProjectCard";
+import { ScoutTextingComposer } from "../chat/ScoutTextingCard";
 import { ChatSubagentsPanel } from "../chat/ChatSubagentsPanel";
 import { ChatComputerUsePanel } from "../chat/ChatComputerUsePanel";
 import { ChatActionsDrawerPanel } from "../chat/ChatActionsDrawerPanel";
@@ -40,6 +50,7 @@ import { useChatMachineSessions, useCliParentChildRows } from "../chat/chatSubag
 import type { ChatSubagentSnapshot } from "../chat/chatExecutionSummary";
 import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
 import { cn } from "../ui/cn";
+import { INERT_ATTR } from "../shared/inertAttr";
 import { noChatMachineError, requireChatPin } from "../chat/chatMachinePin";
 import { Banner } from "../ui/notice/Banner";
 import { ChatAccountNote } from "../chat/ChatAccountNote";
@@ -49,8 +60,7 @@ import { BRAND } from "../../../shared/brand";
 /**
  * A tracked agent CLI gets a chat's actions pane: the same header button, the
  * same pane floated over the terminal (its agents and its proof), and ADE's
- * cards (`ade secrets request`, `ade mcp servers add`, an ask) in the prompt
- * box's place, as a chat's card replaces its composer.
+ * cards floating over the terminal without resizing it.
  *
  * Every read and answer goes to the CLI's own machine (`runtimePin`; null is
  * the tab's machine). Cards are re-read when the session row changes (a card
@@ -88,12 +98,16 @@ type CliActionsState = {
   proofCount: number;
   readProof: () => void;
   cards: PendingInputRequest[];
+  promptBlocked: boolean;
   respondingIds: ReadonlySet<string>;
+  answerErrors: ReadonlyMap<string, string>;
+  reporting: JSX.Element | null;
   /** Answers whether it reached the CLI. */
   answer: (
     request: PendingInputRequest,
-    decision: "accept" | "decline" | "cancel",
+    decision: AgentChatApprovalDecision,
     answers?: Record<string, string | string[]>,
+    responseText?: string | null,
   ) => Promise<boolean>;
   /** A read or an action that failed, with a retry for a read. */
   problem: CliActionsProblem | null;
@@ -126,7 +140,7 @@ function writeFlag(key: string, value: boolean): void {
 
 /**
  * Wraps a CLI surface. For a tracked agent CLI it provides the actions state
- * to the header button, the side pane and the card dock; for anything else it
+ * to the header button, the side pane and the card overlay; for anything else it
  * renders its children as they are.
  */
 export function CliActionsScope({
@@ -163,7 +177,7 @@ function cardId(request: PendingInputRequest): string {
 
 /** ADE's own cards only: the CLI's permission prompt is answered in its terminal. */
 function isAdeCard(request: PendingInputRequest): boolean {
-  return request.questions.length > 0 || Boolean(request.subagent || request.providerMetadata?.cliCard);
+  return readNativeInputCard(request) !== null || request.questions.length > 0 || Boolean(request.subagent || request.providerMetadata?.cliCard);
 }
 
 function CliActionsStateProvider({
@@ -196,6 +210,7 @@ function CliActionsStateProvider({
   // ── Cards ─────────────────────────────────────────────────────────────
   const [cards, setCards] = useState<PendingInputRequest[]>([]);
   const [respondingIds, setRespondingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [answerErrors, setAnswerErrors] = useState<ReadonlyMap<string, string>>(() => new Map());
   const cardReadSeq = useRef(0);
   const readCards = useCallback(() => {
     const seq = ++cardReadSeq.current;
@@ -238,27 +253,30 @@ function CliActionsStateProvider({
 
   const answer = useCallback(async (
     request: PendingInputRequest,
-    decision: "accept" | "decline" | "cancel",
+    decision: AgentChatApprovalDecision,
     answers?: Record<string, string | string[]>,
+    responseText?: string | null,
   ): Promise<boolean> => {
     const itemId = cardId(request);
     setRespondingIds((current) => new Set(current).add(itemId));
-    setProblem((current) => (current?.key === "action" ? null : current));
+    setAnswerErrors((current) => {
+      const next = new Map(current);
+      next.delete(itemId);
+      return next;
+    });
     try {
       await window.ade.agentChat.respondToInput({
         sessionId,
         itemId,
         decision,
         ...(answers ? { answers } : {}),
+        ...(responseText ? { responseText } : {}),
       }, requireChatPin(pinRef.current));
       setCards((current) => current.filter((card) => cardId(card) !== itemId));
       return true;
     } catch (answerError) {
-      setProblem({
-        key: "action",
-        title: "That answer didn't reach the CLI.",
-        message: plainErrorText(answerError, `${BRAND.NAME} couldn't reach the CLI.`),
-      });
+      const message = plainErrorText(answerError, "That answer didn't reach the CLI.");
+      setAnswerErrors((current) => new Map(current).set(itemId, message));
       return false;
     } finally {
       setRespondingIds((current) => {
@@ -273,6 +291,38 @@ function CliActionsStateProvider({
   // ── Children ──────────────────────────────────────────────────────────
   const childRows = useCliParentChildRows(sessionId);
   const machineSessions = useChatMachineSessions();
+  const parentId = session.orchestrationParentSessionId ?? session.resumeMetadata?.orchestrationParentSessionId;
+  const spawnKind = session.spawnKind ?? session.resumeMetadata?.spawnKind;
+  const parent = parentId ? machineSessions?.find((entry) => entry.id === parentId) : null;
+  const parentName = parent?.title?.trim() || "parent chat";
+  const reportingPending = useRef(false);
+  const reporting = useMemo(() => {
+    if (!parentId || parentId === sessionId || !spawnKind) return null;
+    const active = spawnKind === "subagent";
+    const changeReporting = async () => {
+      if (reportingPending.current) return;
+      reportingPending.current = true;
+      try {
+        await window.ade.agentChat.updateSession({ sessionId, spawnKind: active ? "peer" : "subagent" }, requireChatPin(pinRef.current));
+      } catch (error) {
+        reportCliPromptFailure("reporting", error);
+        setProblem({ key: "action", title: "Couldn't change reporting.", message: plainErrorText(error, "Try again.") });
+      } finally {
+        reportingPending.current = false;
+      }
+    };
+    return (
+      <ChatReportingMenu
+        parentName={parentName}
+        chatName={session.title}
+        reporting={active}
+        label={`${active ? "Reporting to" : "Started by"} ${parentName}`}
+        title={`Open ${parentName}`}
+        onOpen={() => navigateToSpawnedChat(parentId, parent?.laneId ?? null, pinRef.current)}
+        onChange={() => void changeReporting()}
+      />
+    );
+  }, [parent?.laneId, parentId, parentName, session.title, sessionId, spawnKind]);
   const stopChild = useCallback((childSessionId: string) => {
     const child = machineSessions?.find((entry) => entry.id === childSessionId);
     const pin = pinRef.current;
@@ -346,6 +396,8 @@ function CliActionsStateProvider({
     setOpen(true);
   }, [hasContent, sessionId, setOpen]);
 
+  // Cards can arrive before the CLI has supplied resume metadata.
+  const profile = launchProfileForTerminalSession(session);
   const resume = session.resumeMetadata ?? null;
   const accountProvider = resume?.provider ?? null;
   const accountInstanceId = resume?.launch?.instanceId?.trim() || resume?.instanceId?.trim() || null;
@@ -365,7 +417,7 @@ function CliActionsStateProvider({
 
   const value = useMemo<CliActionsState>(() => ({
     sessionId,
-    provider: session.resumeMetadata?.provider ?? null,
+    provider: profile === "shell" ? null : profile,
     account,
     runtimePin: pinRef.current,
     open,
@@ -377,13 +429,16 @@ function CliActionsStateProvider({
     proofCount,
     readProof,
     cards,
+    promptBlocked: cards.some((request) => !isNonBlockingPendingRequest(request)),
     respondingIds,
+    answerErrors,
+    reporting,
     answer,
     problem,
     clearProblem,
   }), [
-    account, answer, cards, childRows, clearProblem, problem, open, pinKey, proof, proofCount, readProof, respondingIds, runningChildren,
-    session.resumeMetadata?.provider, sessionId, setOpen, stopChild,
+    account, answer, answerErrors, reporting, cards, childRows, clearProblem, problem, open, pinKey, proof, proofCount, readProof, respondingIds, runningChildren,
+    profile, sessionId, setOpen, stopChild,
   ]);
   return <CliActionsContext.Provider value={value}>{children}</CliActionsContext.Provider>;
 }
@@ -415,6 +470,10 @@ export function CliActionsToggle() {
       ) : null}
     </button>
   );
+}
+
+export function CliReportingMenu() {
+  return useContext(CliActionsContext)?.reporting ?? null;
 }
 
 const EMPTY_EVENTS: never[] = [];
@@ -449,6 +508,10 @@ export function CliActionsSidePane() {
             />
           ) : null}
           sections={[
+            state.reporting && {
+              key: "reporting",
+              content: <div className="flex min-w-0 px-2 pb-1 pt-2">{state.reporting}</div>,
+            },
             childRows.length > 0 && {
               key: "agents",
               content: (
@@ -479,57 +542,101 @@ export function CliActionsSidePane() {
   );
 }
 
+export function useCliPromptBlocked() {
+  return useContext(CliActionsContext)?.promptBlocked ?? false;
+}
+
 /**
- * The prompt box's place: a card this CLI raised takes it, the way a chat's
- * card replaces its composer, and the box (`children`) comes back when the
- * last card is answered. With no box shown (typing in the terminal), the card
- * sits in the same place under the terminal.
+ * The terminal and its tools always have the same positioned host. For a
+ * blocking card, let the overlay anchor to the whole column below the header
+ * so it covers the reserved composer space as well.
  */
-export function CliPromptSlot({ children }: { children?: ReactNode }) {
-  const state = useContext(CliActionsContext);
-  const problem = state?.problem ?? null;
-  const banner = problem ? (
-    <div className="shrink-0 px-3 pt-2">
-      <div className="mx-auto w-full max-w-[var(--chat-column,46rem)]">
-        <Banner
-          layout="inline"
-          model={{
-            id: `cli-actions-${problem.key}`,
-            tone: "error",
-            title: problem.title,
-            error: problem.message,
-            ...(problem.retry ? { actions: [{ label: "Try again", onClick: problem.retry }] } : {}),
-            dismiss: { onDismiss: state!.clearProblem },
-          }}
-        />
-      </div>
-    </div>
-  ) : null;
-  const mcp = state ? <McpRefreshChip cli sessionId={state.sessionId} runtimePin={state.runtimePin}
-    turnActive={state.account?.busy ?? false} pendingInputItemId={state.cards[0]?.itemId ?? null} /> : null;
-  const input = state && children ? <div className="contents" data-cli-draft-session={state.sessionId}>{children}</div> : children;
-  if (!state || state.cards.length === 0) return <>{banner}{mcp}{input}</>;
-  const { cards, provider, respondingIds, answer, sessionId } = state;
+export function CliTerminalRegion({ children }: { children: ReactNode }) {
+  const blocked = useCliPromptBlocked();
   return (
-    <>
-    {banner}
-    {mcp}
-    <div className="max-h-[45%] overflow-y-auto shrink-0 bg-[color:var(--chat-canvas-bg)] px-3 pb-3 pt-2" data-testid="cli-cards-dock">
-      <div className="mx-auto w-full max-w-[var(--chat-column,46rem)] space-y-2">
-        {cards.map((request) => (
-          <CliCard
-            key={`${sessionId}:${cardId(request)}`}
-            sessionId={sessionId}
-            request={request}
-            provider={provider}
-            responding={respondingIds.has(cardId(request))}
-            onAnswer={answer}
+    <div className={cn("min-h-0 flex-1", !blocked && "relative")}>
+      <div className="relative h-full w-full overflow-hidden">{children}</div>
+      <CliCardsOverlay />
+    </div>
+  );
+}
+
+function CliCardsOverlay() {
+  const state = useContext(CliActionsContext);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  if (!state) return null;
+
+  const { cards, problem } = state;
+  const entries = cards.map((request) => ({ itemId: cardId(request), request }));
+  const active = entries.find((entry) => entry.itemId === selectedId)
+    ?? entries.find((entry) => !isNonBlockingPendingRequest(entry.request))
+    ?? entries[0];
+
+  return (
+    <div className="pointer-events-none absolute inset-0 z-10 flex items-end px-3">
+      <div
+        className="pointer-events-auto mx-auto mb-3 empty:hidden max-h-[calc(100%-24px)] w-full max-w-[var(--chat-column,52rem)] overflow-y-auto overscroll-contain rounded-[var(--chat-radius-shell,18px)] bg-card shadow-2xl"
+        data-testid="cli-cards-overlay"
+      >
+        <McpRefreshChip
+          cli
+          sessionId={state.sessionId}
+          runtimePin={state.runtimePin}
+          turnActive={state.account?.busy ?? false}
+          pendingInputItemId={active?.itemId ?? null}
+        />
+        {problem ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: `cli-actions-${problem.key}`,
+              tone: "error",
+              title: problem.title,
+              error: problem.message,
+              ...(problem.retry ? { actions: [{ label: "Try again", onClick: problem.retry }] } : {}),
+              dismiss: { onDismiss: state.clearProblem },
+            }}
           />
-        ))}
+        ) : null}
+        {active ? (
+          <>
+            <PendingInputStack entries={entries} activeItemId={active.itemId} onSelect={setSelectedId} />
+            <CliCard
+              key={`${state.sessionId}:${active.itemId}`}
+              sessionId={state.sessionId}
+              request={active.request}
+              provider={state.provider}
+              responding={state.respondingIds.has(active.itemId)}
+              error={state.answerErrors.get(active.itemId) ?? null}
+              onAnswer={state.answer}
+            />
+          </>
+        ) : null}
       </div>
     </div>
-    {cards.every((request) => request.blocking === false) ? input : null}
-    </>
+  );
+}
+
+export function CliPromptDock({ children }: { children: (blocked: boolean) => ReactNode }) {
+  const state = useContext(CliActionsContext);
+  const blocked = state?.promptBlocked ?? false;
+  const theme = useAppStore((s) => s.theme);
+  return (
+    <div className="relative isolate flex max-h-[80%] min-h-0 shrink-0 flex-col border-t border-fg/[0.08]">
+      {/* The window field uses the same SceneImageLayer as ChatSceneBackdrop.
+          A gradient draws one frame, with no animation loop per CLI tile. */}
+      <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden" aria-hidden>
+        <WorkToolPickerBackdrop theme={theme} field="window" playing={false} />
+      </div>
+      {/* Preserve the draft and its exact measured height while the card takes its place. */}
+      <div
+        className={cn("min-h-0 overflow-y-auto overscroll-contain", blocked && "invisible pointer-events-none")}
+        data-cli-draft-session={state?.sessionId}
+        {...(blocked ? INERT_ATTR : null)}
+      >
+        {children(blocked)}
+      </div>
+    </div>
   );
 }
 
@@ -538,16 +645,19 @@ function CliCard({
   request,
   provider,
   responding,
+  error,
   onAnswer,
 }: {
   sessionId: string;
   request: PendingInputRequest;
   provider: string | null;
   responding: boolean;
+  error: string | null;
   onAnswer: (
     request: PendingInputRequest,
-    decision: "accept" | "decline" | "cancel",
+    decision: AgentChatApprovalDecision,
     answers?: Record<string, string | string[]>,
+    responseText?: string | null,
   ) => Promise<boolean>;
 }) {
   const nativeCard = readNativeInputCard(request);
@@ -565,6 +675,7 @@ function CliCard({
         request={request}
         card={card}
         responding={responding}
+        error={error}
         fileDeliveryAvailable={request.questions.some((question) => question.id === PROJECT_SECRET_DELIVERY_QUESTION_ID)}
         onSave={(value, delivery) => { void onAnswer(request, "accept", projectSecretSaveAnswers(card, value, delivery)); }}
         onKeepExisting={() => { void onAnswer(request, "accept", projectSecretKeepAnswers()); }}
@@ -577,7 +688,7 @@ function CliCard({
       <IntegrationConnectComposer
         card={nativeCard.card}
         responding={responding}
-        error={null}
+        error={error}
         onConnect={(answers) => { void onAnswer(request, "accept", answers); }}
         onDecline={decline}
       />
@@ -589,7 +700,7 @@ function CliCard({
         request={request}
         card={nativeCard.card}
         responding={responding}
-        error={null}
+        error={error}
         chatProvider={provider}
         onSave={(answers) => { void onAnswer(request, "accept", answers); }}
         onSelf={() => { void onAnswer(request, "accept", passwordLoginSelfAnswers()); }}
@@ -603,7 +714,7 @@ function CliCard({
         request={request}
         card={nativeCard.card}
         responding={responding}
-        error={null}
+        error={error}
         chatProvider={provider}
         onAdd={(answers) => onAnswer(request, "accept", answers)}
         onDecline={decline}
@@ -616,7 +727,7 @@ function CliCard({
         request={request}
         card={nativeCard.card}
         responding={responding}
-        error={null}
+        error={error}
         chatProvider={provider}
         onAnswer={(answers) => { void onAnswer(request, "accept", answers); }}
       />
@@ -628,7 +739,7 @@ function CliCard({
         request={request}
         card={nativeCard.card}
         responding={responding}
-        error={null}
+        error={error}
         chatProvider={provider}
         onAnswer={(answers) => { void onAnswer(request, "accept", answers); }}
         onDecline={decline}
@@ -641,7 +752,7 @@ function CliCard({
         request={request}
         card={nativeCard.card}
         responding={responding}
-        error={null}
+        error={error}
         chatProvider={provider}
         onConnect={(answers) => { void onAnswer(request, "accept", answers); }}
         onDecline={decline}
@@ -654,7 +765,7 @@ function CliCard({
         request={request}
         card={nativeCard.card}
         responding={responding}
-        error={null}
+        error={error}
         chatProvider={provider}
         onAnswer={(answers) => { void onAnswer(request, "accept", answers); }}
         onDecline={decline}
@@ -667,11 +778,34 @@ function CliCard({
         request={request}
         card={nativeCard.card}
         responding={responding}
-        error={null}
+        error={error}
         chatProvider={provider}
         onAnswer={(answers) => { void onAnswer(request, "accept", answers); }}
         onDecline={decline}
         {...(nativeCard.card.where ? { onClose: () => { void onAnswer(request, "cancel"); } } : {})}
+      />
+    );
+  }
+  if (nativeCard?.kind === "project-publish") {
+    return (
+      <PublishProjectCard
+        request={request}
+        card={nativeCard.card}
+        chatProvider={provider}
+        responding={responding}
+        error={error}
+        onAnswer={(decision, answers, note) => onAnswer(request, decision, answers, note)}
+      />
+    );
+  }
+  if (nativeCard?.kind === "scout-texting") {
+    return (
+      <ScoutTextingComposer
+        request={request}
+        card={nativeCard.card}
+        responding={responding}
+        error={error}
+        onDecline={decline}
       />
     );
   }
@@ -690,6 +824,8 @@ function CliCard({
       chatId={sessionId}
       request={request}
       responding={responding}
+      error={error}
+      chatProvider={provider}
       answerFailed={answerFailed}
       onSubmit={(answers, picked) => { sendAnswer("accept", answers, picked); }}
       onDecline={() => { sendAnswer("decline"); }}

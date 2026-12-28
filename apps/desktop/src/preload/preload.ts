@@ -10519,6 +10519,7 @@ const adeBridge = {
       pin?: OpenProjectBinding | null,
     ): Promise<AgentChatLaunchCliResult> => {
       agentChatSummaryCache.clear();
+      args = Object.assign({}, args, { inputOrigin: await sessionInputOriginFor(pin) });
       if (pin) {
         const pinned = await callPinnedRuntimeAction<AgentChatLaunchCliResult>(pin, "chat", "launchCli", { args });
         agentChatSummaryCache.clear();
@@ -14130,6 +14131,7 @@ const adeBridge = {
       args: PtySendToSessionArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<PtySendToSessionResult> => {
+      args = Object.assign({}, args, { inputOrigin: await sessionInputOriginFor(pin) });
       if (pin) {
         return callPinnedRuntimeAction<PtySendToSessionResult>(pin, "pty", "sendToSession", { args });
       }

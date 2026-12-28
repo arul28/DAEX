@@ -9331,10 +9331,8 @@ function AgentChatPaneContent({
   const selectedPendingInputs = composerSessionId
     ? (resolvedPendingInputsBySession[composerSessionId] ?? NO_PENDING_INPUTS)
     : NO_PENDING_INPUTS;
-  // Non-blocking cards — Codex steering and Codex async questions — share the
-  // above-composer slot and leave the composer live. The partition is
-  // `blocking === false` rather than "is it steering", because the placement
-  // follows from the card not gating sends, not from which provider raised it.
+  // Device picks, helper questions and provider prompts that allow sends
+  // share the stack above the live composer. Blocking cards take its place.
   const nonBlockingPendingInputs = useMemo(
     () => selectedPendingInputs.filter((entry) => isNonBlockingPendingRequest(entry.request)),
     [selectedPendingInputs],
@@ -19108,9 +19106,6 @@ function AgentChatPaneContent({
       });
       throw abortError;
     }
-    // A foreground PTY may confirm before the pane mounts. The same id
-    // makes its live submit and this composer receipt one proof.
-    if (!isProviderSlashCommandInput(prepared.text)) noteCloudAdsSentInChat(pin, result.sessionId, result.sessionId);
     sentPromptHistory.record(prepared.text);
     return {
       sessionId: result.sessionId,
@@ -30290,6 +30285,7 @@ function AgentChatPaneContent({
             <ApplePlanComposer
               key={`${composerSessionId}:${steeringPendingInput.itemId}`}
               request={steeringPendingInput.request}
+              chatProvider={effectiveSelectedSession?.provider ?? sessionProvider}
               card={steeringNativeCard.card}
               responding={respondingApprovalIds.has(steeringPendingInput.itemId)}
               error={pendingInputInlineErrorFor(steeringPendingInput.itemId)}

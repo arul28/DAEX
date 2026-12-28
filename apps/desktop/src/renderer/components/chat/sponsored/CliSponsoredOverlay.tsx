@@ -24,12 +24,12 @@ export function CliSponsoredOverlay({ session, pin, visible }: {
     return () => clearActiveSponsoredChatContext(session.id);
   }, [instanceId, session.id, visible]);
   // Opening a pane on a running turn, or resuming after approval, is not a new send.
-  const lastId = useRef(turn?.turnId);
+  const lastId = useRef(turn?.turnId === session.id ? undefined : turn?.turnId);
   useEffect(() => {
     if (!turn || turn.turnId === lastId.current) return;
     lastId.current = turn.turnId;
     if (visible && !document.hidden && Date.now() - turn.submittedAt < 30_000) {
-      noteCloudAdsSent({ sessionId: session.id, instanceId, phoneId: null }, session.id, turn.turnId);
+      noteCloudAdsSent({ sessionId: session.id, instanceId, phoneId: null, cli: true }, session.id, turn.turnId);
     }
   }, [turn, visible, instanceId, session.id]);
 

@@ -148,7 +148,11 @@ export function noteCliActivityInput(
 }
 
 /** A redraw or spinner alone cannot confirm a prompt for a CLI without hooks. */
-export function cliWorkIndicator(output: string): boolean {
+export function cliWorkIndicator(output: string, pending?: CliTurnState["pendingSubmit"]): boolean {
+  if (pending) {
+    output = (pending.indicatorTail ?? "") + output;
+    pending.indicatorTail = output.slice(-256);
+  }
   return /\b(?:esc(?:ape)?|ctrl\s*\+\s*c)\s+(?:to\s+)?(?:interrupt|stop|cancel)\b/i.test(output)
     && !cliScreenShowsSelectionMenu(output);
 }

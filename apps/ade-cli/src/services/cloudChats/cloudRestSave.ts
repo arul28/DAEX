@@ -193,8 +193,8 @@ export type CloudRestSaveDeps = {
 };
 
 export type CloudRestSave = {
-  /** Just this tracked CLI, serialized with rest saves. No Git, capsules or other sessions. */
-  saveCli: (runtime: AdeRuntime, projectId: string, sessionId: string, edge: "start" | "end") => Promise<void>;
+  /** Live location and provider-confirmed submit IDs only. No terminal content. */
+  saveCli: (runtime: AdeRuntime, projectId: string, sessionId: string, edge: "start" | "end", submitId?: string) => Promise<void>;
   /** One save. Saves run one after another, never two at once. */
   save: (options: CloudRestSaveOptions) => Promise<CloudSaveForRestReport>;
   /**
@@ -1345,36 +1345,30 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     return { saveSession, result, runtimeLanes, projectKey };
   };
 
-  // Coalesce queued edges per CLI. An end arriving during the upload gets
-  // one more pass so a late first screen is never lost.
-  const pendingClis = new Map<string, { end: boolean; done: Promise<void> }>();
-  const saveCli: CloudRestSave["saveCli"] = (runtime, projectId, sessionId, edge) => {
+  // Keep live work out of the (potentially slow) rest-save queue. Coalesce
+  // synchronous edges, including the provider and human events for one start.
+  const pendingClis = new Map<string, { submitId?: string; done: Promise<void> }>();
+  const saveCli: CloudRestSave["saveCli"] = (runtime, projectId, sessionId, _edge, submitId) => {
     const key = JSON.stringify([projectId, sessionId]);
     const pending = pendingClis.get(key);
     if (pending) {
-      if (edge === "end") pending.end = true;
+      if (submitId) pending.submitId = submitId;
       return pending.done;
     }
-    const next = queue.catch(() => undefined).then(async () => {
-      const end = pendingClis.get(key)?.end;
+    const next = Promise.resolve().then(async () => {
+      const confirmed = pendingClis.get(key)?.submitId;
       pendingClis.delete(key);
-      const row = runtime.sessionService.get(sessionId);
-      // Private authentication terminals are always untracked with no transcript.
-      if (!row?.tracked || row.authOnly || runtime.ptyService?.isAuthOnlyTerminal?.(row.id) || row.archivedAt || !row.transcriptPath || !isTrackedAgentCliToolType(row.toolType)) return;
       const machineKey = deps.machineKey();
       if (!machineKey || !instanceId) return;
-      const state = readState(machineKey);
-      if (!end && state.sessions[sessionId]) return;
       const api = await deps.api();
-      if (!api) return;
-      const writer = sessionWriter(api, machineKey, state);
-      await writer.saveSession(runtime, projectId, row, Date.now() + 5_000);
-      if (writer.result.uploads) writeState(state);
+      const row = runtime.sessionService.get(sessionId);
+      if (!api || !row?.tracked || row.authOnly || runtime.ptyService?.isAuthOnlyTerminal?.(row.id)
+        || row.archivedAt || !isTrackedAgentCliToolType(row.toolType)) return;
+      await api.reportCliActivity(machineKey, sessionId, instanceId, confirmed);
     }).catch((error: unknown) => {
-      logger.warn("cloud.cli_copy_failed", { sessionId, error: errorText(error) });
+      logger.warn("cloud.cli_activity_failed", { sessionId, error: errorText(error) });
     });
-    queue = next;
-    pendingClis.set(key, { end: edge === "end", done: next });
+    pendingClis.set(key, { submitId, done: next });
     return next;
   };
 

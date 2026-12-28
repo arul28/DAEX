@@ -7097,6 +7097,7 @@ export type CloudPricingState = {
  * counts once on any number of devices.
  */
 export type CloudAdSentRequest = {
+  cli?: boolean;
   instanceId: string | null;
   phoneId?: string | null;
   chatId: string;

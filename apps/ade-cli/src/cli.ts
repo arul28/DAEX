@@ -39509,8 +39509,8 @@ async function runServe(
     // indicator confirms the prompt. There may be no new Work row transition.
     if (projectId && typeof runtime.ptyService?.onCliTurnActivity === "function") {
       unsubs.push(runtime.ptyService.onCliTurnActivity((event) => {
-        if (event.confidence !== "heuristic" || event.kind === "cliTurnActive") return;
-        void saveCloudCli?.(runtime, projectId, event.sessionId, event.kind === "cliTurnSubmit" ? "start" : "end");
+        if (event.kind === "cliTurnSubmit") void saveCloudCli?.(runtime, projectId, event.sessionId, "start", event.turnId);
+        else if (event.confidence === "heuristic" && event.kind === "cliTurnEnded") void saveCloudCli?.(runtime, projectId, event.sessionId, "end");
       }));
     }
     if (typeof runtime.eventBuffer?.subscribe === "function") {

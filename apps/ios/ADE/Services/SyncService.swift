@@ -21783,12 +21783,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// A message for a running agent CLI. The host types it only at a free
   /// prompt: a busy CLI keeps it there until its turn ends (`held`). Offline,
   /// the command is queued here and goes out when the machine reconnects.
-  func typeIntoCli(sessionId: String, text: String, clientMessageId: String) async throws -> WorkCliTypeOutcome {
+  func typeIntoCli(sessionId: String, text: String, attachments: [AgentChatFileRef] = [], clientMessageId: String) async throws -> WorkCliTypeOutcome {
     try requireInvokableRemoteAction("chat.typeIntoCli")
     let scope = chatCommandScope(for: sessionId)
     let response = try await sendCommand(
       action: "chat.typeIntoCli",
-      args: workCliTypeArgs(sessionId: sessionId, text: text, clientMessageId: clientMessageId),
+      args: workCliTypeArgs(sessionId: sessionId, text: text, attachments: attachments, clientMessageId: clientMessageId),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
@@ -25062,6 +25062,20 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
+  }
+
+  /// CLI cards live only in the host process. Never persist a response
+  /// (possibly a secret) for replay against a later process.
+  func respondToCliInput(_ request: AgentChatRespondToInputRequest) async throws {
+    let scope = chatCommandScope(for: request.sessionId)
+    let result = try await sendCommand(
+      action: "chat.respondToInput",
+      args: try encodedCommandArgs(from: request),
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath,
+      queueWhenOffline: false
+    )
+    try throwIfCommandRefused(result, fallback: "Couldn’t submit the answer.")
   }
 
   func respondToChatInput(

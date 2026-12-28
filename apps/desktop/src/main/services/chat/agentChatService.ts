@@ -1386,6 +1386,7 @@ import {
   answersForModel,
   declineMessageForModel,
   formatPendingInputAnswersAsMessage,
+  isNonBlockingPendingRequest,
   isSteeringPendingRequest,
   normalizePendingInputAnswers,
   ownQuestionValue,
@@ -1987,7 +1988,7 @@ import type { ChatEventWait, EventWaitApi } from "../../../shared/chatEventWait"
 import type { AutomationIngressStatus } from "../../../shared/types/automations";
 import type { ChatEventWaitRegistry } from "./chatEventWaitRegistry";
 import { createAgentCliWakes } from "./agentCliWakes";
-import { createAgentCliSessionActions } from "./agentCliSessionActions";
+import { cliAttachmentPath, createAgentCliSessionActions } from "./agentCliSessionActions";
 import {
   GOAL_BLOCKED_NOTICE_STATUS,
   GOAL_REACHED_NOTICE_STATUS,
@@ -6285,11 +6286,8 @@ const PENDING_INPUT_NOT_DISMISSIBLE_MESSAGE =
 /**
  * Is this transcript `approval_request` a non-blocking card?
  *
- * The transcript fallback that names a session's pending item must ignore
- * these. A Codex steering prompt or an async question leaves the composer live
- * by design, and naming one as `pendingInputItemId` makes the row read "Needs
- * you" and the send path refuse — for a question the user was invited to
- * ignore.
+ * The transcript fallback must skip every request that leaves sends open.
+ * Naming one as `pendingInputItemId` would show "Needs you" and refuse sends.
  */
 function isNonBlockingApprovalRequestEvent(
   event: Extract<AgentChatEvent, { type: "approval_request" }>,
@@ -6391,9 +6389,8 @@ function hasLiveSteeringInput(managed: ManagedChatSession | null | undefined): b
 
 /**
  * Whether the transcript may hold a card that is still open, so a read must
- * look for it. Wider than {@link hasOpenQuestion}: a Codex steering or async
- * question blocks nothing and never says "Needs you", but it is on screen and
- * can be answered.
+ * look for it. Device picks, steering and async questions can still accept
+ * answers even when {@link hasOpenQuestion} is false.
  */
 function mayHaveOpenCard(
   row: { pendingInputItemId?: string | null; attentionSource?: string | null },
@@ -21323,7 +21320,7 @@ export function createAgentChatService(args: {
    * this with the persisted counter via `resolveRehydratedEventSequence`. */
   const readTranscriptHydrationState = (
     managed: ManagedChatSession,
-    startup?: StartupTranscript,
+    preloaded?: HydrationTranscript,
   ): {
     todoItems: Extract<AgentChatEvent, { type: "todo_update" }>["items"];
     maxEventSequence: number;
@@ -21332,7 +21329,7 @@ export function createAgentChatService(args: {
   } => {
     let todoItems: Extract<AgentChatEvent, { type: "todo_update" }>["items"] = [];
     const transcriptEvents: AgentChatEventEnvelope[] = [];
-    const read = readRawTranscriptEnvelopesChecked(managed, startup);
+    const read = readRawTranscriptEnvelopesChecked(managed, preloaded);
     // Progress that only went out live used numbers the file does not show.
     const maxEventSequence = (read.file?.maxSequence ?? 0)
       + (read.file?.endsInProgress ? RESTART_SEQUENCE_GAP : 0);
@@ -21433,11 +21430,11 @@ export function createAgentChatService(args: {
         };
       }
     }
-    if (sessionService.get(sessionId)?.toolType === "t3-chat") {
+    const managed = managedSessions.get(sessionId) ?? await hydrateForHistory(sessionId, signal, "transcript");
+    if (!managed) {
       const envelopes = await readRecentTranscriptEnvelopesForSessionIdAsync(sessionId, signal);
       return boundedTranscriptFromEnvelopes(sessionId, envelopes, normalizedLimit, normalizedMaxChars);
     }
-    const managed = ensureManagedSession(sessionId);
     // Flush any pending buffered text and command output so the transcript
     // includes all content.
     flushBufferedText(managed);
@@ -21594,9 +21591,8 @@ export function createAgentChatService(args: {
           + `Read it with \`daex chat read ${sessionId.trim()}\` (latest report) or \`daex terminal read ${sessionId.trim()}\` (full output).`,
       );
     }
-    // A T3 Code copy has no runtime, so nothing of it is still buffered.
-    if (sessionService.get(sessionId)?.toolType !== "t3-chat") {
-      const managed = ensureManagedSession(sessionId);
+    const managed = managedSessions.get(sessionId) ?? await hydrateForHistory(sessionId, signal, "transcript");
+    if (managed) {
       flushBufferedText(managed);
       flushBufferedCommandOutput(managed);
     }
@@ -21753,8 +21749,8 @@ export function createAgentChatService(args: {
     }
   };
 
-  // A failed startup read is an answer too: never repeat it synchronously.
-  type StartupTranscript = { file: TranscriptFileRead | null } | { error: unknown };
+  // A failed asynchronous read is an answer too: never repeat it synchronously.
+  type HydrationTranscript = { file: TranscriptFileRead | null } | { error: unknown };
 
   const readTranscriptForLoad = (managed: ManagedChatSession): TranscriptFileRead | null => {
     const transcriptPath = resolveBestTranscriptPathForSessionId(managed.session.id, managed, {
@@ -21765,7 +21761,7 @@ export function createAgentChatService(args: {
 
   const readRawTranscriptEnvelopesChecked = (
     managed: ManagedChatSession,
-    startup?: StartupTranscript,
+    preloaded?: HydrationTranscript,
   ): {
     ok: boolean;
     envelopes: AgentChatEventEnvelope[];
@@ -21773,8 +21769,8 @@ export function createAgentChatService(args: {
     file?: Pick<TranscriptFileRead, "maxSequence" | "endsInProgress">;
   } => {
     try {
-      if (startup && "error" in startup) throw startup.error;
-      const file = startup ? startup.file : readTranscriptForLoad(managed);
+      if (preloaded && "error" in preloaded) throw preloaded.error;
+      const file = preloaded ? preloaded.file : readTranscriptForLoad(managed);
       if (!file) {
         // Distinguish a genuinely absent transcript from an existing file whose
         // stat/metadata/realpath read failed (e.g. a Windows file lock or an
@@ -22316,15 +22312,17 @@ export function createAgentChatService(args: {
     }
   };
 
-  type StartupCandidate = { path: string; resolved: string | null; stat: fs.Stats | null };
+  type HydrationCandidate = { path: string; resolved: string | null; stat: fs.Stats | null };
 
   const resolveBestTranscriptPathForSessionIdAsync = async (
     sessionId: string,
     managed?: Pick<ManagedChatSession, "transcriptPath"> | null,
     signal?: AbortSignal,
-    observed?: StartupCandidate[],
+    observed?: HydrationCandidate[],
   ): Promise<string | null> => {
-    const existing = signal ? null : transcriptPathResolutionInFlight.get(sessionId);
+    // A shared path alone cannot validate which files this load observed.
+    const share = !signal && !observed;
+    const existing = share ? transcriptPathResolutionInFlight.get(sessionId) : null;
     if (existing) return await existing;
     const resolution = (async () => {
       let best: TranscriptPathCandidate | null = null;
@@ -22373,6 +22371,7 @@ export function createAgentChatService(args: {
             break;
           }
         } catch (error) {
+          signal?.throwIfAborted();
           firstReadError ??= { error, candidateIndex };
         }
       }
@@ -22390,11 +22389,11 @@ export function createAgentChatService(args: {
       if (best && !observed) rememberResolvedTranscriptPath(sessionId, best.path);
       return best?.path ?? null;
     })();
-    if (!signal) transcriptPathResolutionInFlight.set(sessionId, resolution);
+    if (share) transcriptPathResolutionInFlight.set(sessionId, resolution);
     try {
       return await resolution;
     } finally {
-      if (!signal && transcriptPathResolutionInFlight.get(sessionId) === resolution) {
+      if (share && transcriptPathResolutionInFlight.get(sessionId) === resolution) {
         transcriptPathResolutionInFlight.delete(sessionId);
       }
     }
@@ -23130,9 +23129,7 @@ export function createAgentChatService(args: {
   ): Array<{ itemId: string; outlivesTurnStart: boolean; request: PendingInputRequest | null }> => {
     const pending = new Map<string, AgentChatEventEnvelope>();
     for (const envelope of events) {
-      // A non-blocking card (Codex steering, Codex async question) is never
-      // the session's addressable pending input — see
-      // `isNonBlockingApprovalRequestEvent`.
+      // Only blocking requests can become the session's pending input.
       if (envelope.event.type === "approval_request" && isNonBlockingApprovalRequestEvent(envelope.event)) continue;
       applyPendingInputEvent(pending, envelope);
     }
@@ -23439,13 +23436,38 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatEventHistorySnapshot> => {
     const trimmedId = sessionId.trim();
     if (!trimmedId.length) return missingChatEventHistorySnapshot(trimmedId);
-    const row = sessionService.get(trimmedId);
+    let row = sessionService.get(trimmedId);
     if (!row || !isChatRowToolType(row.toolType)) return missingChatEventHistorySnapshot(trimmedId);
     // A brain restart detaches the durable session row but cannot emit the
     // terminal events for a turn that was in flight when the process died.
     // Hydrate that selected chat once so the transcript is repaired before it
     // is returned to the renderer; unopened detached chats stay cold.
-    if (row.status === "detached") ensureManagedSession(trimmedId);
+    if (row.status === "detached" && isChatToolType(row.toolType) && !managedSessions.has(trimmedId)) {
+      await hydrateForHistory(trimmedId, options?.signal, "detached");
+      if (serviceDisposed) return missingChatEventHistorySnapshot(trimmedId);
+      row = sessionService.get(trimmedId);
+      if (!row || !isChatRowToolType(row.toolType)) return missingChatEventHistorySnapshot(trimmedId);
+    }
+    // A rewrite invalidates every offset, including the boundary of the
+    // approval scan. Retry the whole window once, then let the caller retry.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      options?.signal?.throwIfAborted();
+      const snapshot = await readChatEventHistoryWindow(trimmedId, row, options);
+      if (snapshot) return snapshot;
+      if (serviceDisposed) return missingChatEventHistorySnapshot(trimmedId);
+      row = sessionService.get(trimmedId);
+      if (!row || !isChatRowToolType(row.toolType)) return missingChatEventHistorySnapshot(trimmedId);
+    }
+    return { ...missingChatEventHistorySnapshot(trimmedId), sessionFound: true, unavailable: true };
+  };
+
+  const readChatEventHistoryWindow = async (
+    trimmedId: string,
+    row: TerminalSessionSummary,
+    options: Parameters<typeof getChatEventHistory>[1],
+  ): Promise<AgentChatEventHistorySnapshot | null> => {
+    const historyGeneration = getChatLogState(trimmedId)?.historyGeneration;
+    const generationChanged = () => getChatLogState(trimmedId)?.historyGeneration !== historyGeneration;
     const { maxEvents, requestedMaxBytes, responseMaxChars } = chatEventHistoryLimits(options);
     const tailBytes = requestedMaxBytes == null ? CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES : responseMaxChars;
     const alignLeadingMessage = options?.includeLeadingMessage === true;
@@ -23462,17 +23484,22 @@ export function createAgentChatService(args: {
       options?.signal,
       options?.supersessionScope,
     );
+    if (generationChanged()) return null;
     // A rested orchestration parent may never have been detached itself.
-    if (!managedSessions.has(trimmedId)
-      && quietTurnHandler.unresolvedCards(trimmedId, transcriptHistory.envelopes).size
-      && !chatMoveLock(trimmedId)
-      && chatAutoAdoptable(trimmedId, readPersistedStateReadOnly(trimmedId), { quiet: true })) {
-      ensureManagedSession(trimmedId);
+    if (row.status !== "detached" && !managedSessions.has(trimmedId) && isChatToolType(row.toolType)
+      && quietTurnHandler.unresolvedCards(trimmedId, transcriptHistory.envelopes).size) {
+      await hydrateForHistory(trimmedId, options?.signal, "quiet");
+      if (serviceDisposed) return missingChatEventHistorySnapshot(trimmedId);
+      const current = sessionService.get(trimmedId);
+      if (!current || !isChatRowToolType(current.toolType)) return missingChatEventHistorySnapshot(trimmedId);
+      if (generationChanged()) return null;
+      row = current;
     }
+    const snapshotRow = row;
     const mightHavePendingInput = (): boolean => {
       const managed = managedSessions.get(trimmedId);
       return options?.includeOlderPendingInputs === true
-        || mayHaveOpenCard(row, managed, managed ? null : readPersistedStateReadOnly(trimmedId));
+        || mayHaveOpenCard(snapshotRow, managed, managed ? null : readPersistedStateReadOnly(trimmedId));
     };
     const readPreTailUnresolvedApprovals = async (
       historySlice: typeof transcriptHistory,
@@ -23481,7 +23508,7 @@ export function createAgentChatService(args: {
       if (!historySlice.truncated || historySlice.startOffset <= 0) return [];
       if (!mightHavePendingInput()) return [];
       const transcriptPath = await resolveTranscriptPathForSessionId(trimmedId, options?.signal);
-      if (!transcriptPath) return [];
+      if (!transcriptPath || generationChanged()) return [];
       try {
         const slice = await scanPreTailPendingInputsCached(
           trimmedId,
@@ -23499,6 +23526,7 @@ export function createAgentChatService(args: {
     };
     const window: { events: readonly AgentChatEventEnvelope[] } = { events: [] };
     let extraUnresolvedBeforeWindow = await readPreTailUnresolvedApprovals(transcriptHistory);
+    if (generationChanged()) return null;
     let snapshot = buildChatEventHistorySnapshot({
       sessionId: trimmedId,
       maxEvents,
@@ -23538,9 +23566,12 @@ export function createAgentChatService(args: {
         trimmedId,
         maxLeadingMessageLookbehindBytes,
         options?.signal,
+        options?.supersessionScope,
       );
+      if (generationChanged()) return null;
       window.events = [];
       extraUnresolvedBeforeWindow = await readPreTailUnresolvedApprovals(transcriptHistory);
+      if (generationChanged()) return null;
       snapshot = buildChatEventHistorySnapshot({
         sessionId: trimmedId,
         maxEvents,
@@ -23555,7 +23586,6 @@ export function createAgentChatService(args: {
         transcriptHistory,
       });
     }
-    const historyGeneration = getChatLogState(trimmedId)?.historyGeneration;
     const withCursor: AgentChatEventHistorySnapshot = {
       ...snapshot,
       tailEndOffset: transcriptHistory.endOffset,
@@ -23567,7 +23597,7 @@ export function createAgentChatService(args: {
       const managed = managedSessions.get(trimmedId);
       const mirrored = managed
         ? collectMirroredChildPendingInputsForScout(managed)
-        : (isColdCoordinatorMirrorParent(trimmedId, row)
+        : (isColdCoordinatorMirrorParent(trimmedId, snapshotRow)
           ? collectMirroredChildPendingInputsForParentId(trimmedId, { cacheExternal: false })
           : []);
       if (!mirrored.length) return snap;
@@ -42226,7 +42256,7 @@ export function createAgentChatService(args: {
 
   const ensureManagedSession = (
     sessionId: string,
-    options?: { handoffSnapshot?: true; startup?: StartupTranscript },
+    options?: { handoffSnapshot?: true; preloaded?: HydrationTranscript },
   ): ManagedChatSession => {
     // Only an action caller (an agent's tool call, a script) can leave the id
     // out: the answer is to its call, not a defect here.
@@ -42510,7 +42540,7 @@ export function createAgentChatService(args: {
       managed.awaitingInputAtLoad = persisted?.awaitingInput === true;
       return managed;
     }
-    const transcriptHydration = readTranscriptHydrationState(managed, options?.startup);
+    const transcriptHydration = readTranscriptHydrationState(managed, options?.preloaded);
     if (persisted?.mcpGapsTold) managed.mcpGapsTold = persisted.mcpGapsTold;
     if (persisted?.deferredChildNotes?.length) {
       // A restart between the transcript append and the queue save must
@@ -42669,7 +42699,7 @@ export function createAgentChatService(args: {
       runRestartRecoveryIfPending(managed, {
         reason: "load",
         events: transcriptHydration.transcriptEvents,
-        reuseForChildReport: !!options?.startup && (transcriptHydration.transcriptReadOk || transcriptHydration.transcriptEvents.length > 0),
+        reuseForChildReport: !!options?.preloaded && (transcriptHydration.transcriptReadOk || transcriptHydration.transcriptEvents.length > 0),
         persisted,
       });
     }
@@ -66928,7 +66958,7 @@ export function createAgentChatService(args: {
    * is skipped. A missing tail is allowed here and checked when read.
    */
   const resolveLocalAttachmentPath = (
-    managed: ManagedChatSession,
+    managed: { laneWorktreePath: string; session: Pick<AgentChatSession, "attachmentRoots"> },
     rawPath: string,
   ): { resolvedPath: string; rootPath: string } | null => {
     const roots = path.isAbsolute(rawPath)
@@ -66951,7 +66981,7 @@ export function createAgentChatService(args: {
    * refusal a send reports.
    */
   const resolveSendAttachment = (
-    managed: ManagedChatSession,
+    managed: { laneWorktreePath: string; session: Pick<AgentChatSession, "attachmentRoots"> },
     attachment: AgentChatFileRef,
   ): ResolvedAgentChatFileRef => {
     const rawPath = attachment.path;
@@ -68605,6 +68635,11 @@ export function createAgentChatService(args: {
 
   // Wakes for tracked agent CLIs: typed at the CLI's prompt at a turn
   // boundary (`agentCliWakes.ts`). The later helpers are read at call time.
+  // The native card can outlive every renderer showing this CLI.
+  const hasBlockingCliCard = (id: string) =>
+    cliCardInputs.list(id).some((request) => !isNonBlockingPendingRequest(request))
+    || collectMirroredChildPendingInputsForParentId(id, { cacheExternal: false, remember: false })
+      .some((request) => !isNonBlockingPendingRequest(request));
   const {
     agentCliWakeDeferred,
     agentCliTypingDeferred,
@@ -68612,6 +68647,7 @@ export function createAgentChatService(args: {
     deliverWakeToSession,
     wakeAgentCliParent,
   } = createAgentCliWakes({
+    hasBlockingCliCard,
     logger,
     sessionService,
     ptyService: ptyService ?? null,
@@ -68638,7 +68674,7 @@ export function createAgentChatService(args: {
     ptyService: ptyService ?? null,
     getChatWaits: () => chatWaits,
     isTrackedAgentCliSession,
-    expandMentions: (mentionArgs) => chatMentionService.applyChatMentionExpansion(mentionArgs),
+    preparePrompt: (row, args) => agentCliActions.promptText(row, args),
     deliverWakeToSession,
     agentCliTypingDeferred,
     isDisposed: () => serviceDisposed,
@@ -68657,7 +68693,14 @@ export function createAgentChatService(args: {
   };
 
   const agentCliActions = createAgentCliSessionActions({
+    hasBlockingCliCard,
     logger,
+    resolveAttachment: (row, attachment) => {
+      const laneWorktreePath = laneService.getLaneBaseAndBranch(row.laneId).worktreePath;
+      if (!laneWorktreePath) throw new Error("This CLI's lane is unavailable.");
+      return cliAttachmentPath(laneWorktreePath, resolveSendAttachment({ laneWorktreePath, session: {} }, attachment));
+    },
+    expandMentions: (args) => applyChatMentionExpansion(args),
     sessionService,
     ptyService: ptyService ?? null,
     isTrackedAgentCliSession,
@@ -109326,11 +109369,17 @@ export function createAgentChatService(args: {
 
   // Recheck the paths used to rank the file, including absent alternatives. Only
   // metadata here: a second synchronous tail scan would defeat the async read.
-  const startupCandidateUnchanged = ({ path: candidate, resolved, stat }: StartupCandidate): boolean => {
+  const hydrationCandidateUnchanged = ({ path: candidate, resolved, stat }: HydrationCandidate): boolean => {
     if (!transcriptWritesSettled(candidate)) return false;
     const current = resolveContainedChatPath(candidate, "agent_chat.transcript_read_skipped_path_outside_ade", true);
     if (!current) return !stat;
-    const now = fs.statSync(current, { throwIfNoEntry: false });
+    let now: fs.Stats | undefined;
+    try {
+      now = fs.statSync(current, { throwIfNoEntry: false });
+    } catch {
+      // A locked file cannot establish that this snapshot is still current.
+      return false;
+    }
     if (!stat) return !now?.isFile();
     return current === resolved && now != null && now.dev === stat.dev && now.ino === stat.ino
       && now.size === stat.size && now.mtimeMs === stat.mtimeMs && now.ctimeMs === stat.ctimeMs;
@@ -109339,6 +109388,112 @@ export function createAgentChatService(args: {
   const isTransientTranscriptChangeError = (error: unknown): boolean =>
     error instanceof Error
     && (error.message === "chat_history_changed_during_read" || error.message === "compressed_history_changed");
+
+  type HydrationRead = {
+    observed: HydrationCandidate[];
+    selected: string | null;
+    preloaded: HydrationTranscript;
+  };
+
+  const readForHydration = async (
+    sessionId: string,
+    transcriptPath: string,
+    signal: AbortSignal | undefined,
+    eligible: () => boolean,
+  ): Promise<HydrationRead | null> => {
+    const observed: HydrationCandidate[] = [];
+    let selected: string | null = null;
+    let preloaded: HydrationTranscript;
+    try {
+      selected = await resolveBestTranscriptPathForSessionIdAsync(sessionId, { transcriptPath }, signal, observed);
+      if (!eligible() || signal?.aborted) return null;
+      preloaded = { file: selected ? await readTranscriptFile(selected, sessionId, { signal, snapshot: true }) : null };
+    } catch (error) {
+      preloaded = { error };
+    }
+    return { observed, selected, preloaded };
+  };
+
+  // Validate and commit in the same turn. Never repair a detached chat from
+  // an empty history when the file actually moved during the read.
+  const acceptHydrationRead = (
+    sessionId: string,
+    { observed, selected, preloaded }: HydrationRead,
+  ): boolean => {
+    if ("error" in preloaded) {
+      return !isEnoentError(preloaded.error) && !isTransientTranscriptChangeError(preloaded.error);
+    }
+    if (!observed.length || !observed.every(hydrationCandidateUnchanged)) return false;
+    if (selected) rememberResolvedTranscriptPath(sessionId, selected);
+    return true;
+  };
+
+  // Share only the I/O of uncancellable foreground opens. Each caller still
+  // checks its own recovery policy, and never waits on a startup sweep.
+  const foregroundReads = new Map<string, { path: string; read: ReturnType<typeof readForHydration> }>();
+  const hydrateForHistory = async (
+    sessionId: string,
+    signal: AbortSignal | undefined,
+    reason: "transcript" | "detached" | "quiet",
+  ): Promise<ManagedChatSession | null> => {
+    if (!sessionId.trim()) throw new AdeExpectedError("sessionId is required.", "user");
+    const eligible = (row: TerminalSessionSummary) => {
+      if (reason === "detached") return row.status === "detached";
+      if (reason === "quiet") return !chatMoveLock(sessionId)
+        && chatAutoAdoptable(sessionId, readPersistedStateReadOnly(sessionId), { quiet: true });
+      return true;
+    };
+    const cold = () => !serviceDisposed && !managedSessions.has(sessionId);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      signal?.throwIfAborted();
+      if (serviceDisposed) break;
+      const row = sessionService.get(sessionId);
+      if (!row || !isChatToolType(row.toolType)) {
+        if (reason !== "transcript" || row?.toolType === "t3-chat") return null;
+        if (!row) throw new Error(`Chat session '${sessionId}' was not found.`);
+        throw new Error(`Session '${sessionId}' is not an agent chat session.`);
+      }
+      if (!eligible(row)) return null;
+      const { toolType, startedAt, endedAt, ownerPid, ownerProcessStartedAt, status, archivedAt, transcriptPath } = row;
+      const hint = transcriptPath || path.join(transcriptsDir, `${sessionId}.chat.jsonl`);
+      const existing = !signal && foregroundReads.get(sessionId);
+      const pending = existing && existing.path === hint
+        ? existing.read : readForHydration(sessionId, hint, signal, cold);
+      if (!signal) foregroundReads.set(sessionId, { path: hint, read: pending });
+      let result: HydrationRead | null;
+      try {
+        result = await pending;
+      } finally {
+        if (foregroundReads.get(sessionId)?.read === pending) foregroundReads.delete(sessionId);
+      }
+      signal?.throwIfAborted();
+      if (serviceDisposed) break;
+      const loaded = managedSessions.get(sessionId);
+      if (loaded) return loaded;
+      const current = sessionService.get(sessionId);
+      if (!current || current.toolType !== toolType || current.startedAt !== startedAt || current.endedAt !== endedAt
+        || current.status !== status || current.archivedAt !== archivedAt || current.transcriptPath !== transcriptPath
+        || current.ownerPid !== ownerPid || current.ownerProcessStartedAt !== ownerProcessStartedAt) continue;
+      if (!eligible(current)) return null;
+      if (!result || !acceptHydrationRead(sessionId, result)) {
+        if (attempt === 1 && reason === "transcript" && result && "error" in result.preloaded) {
+          throw result.preloaded.error;
+        }
+        continue;
+      }
+      return ensureManagedSession(sessionId, { preloaded: result.preloaded });
+    }
+    if (reason !== "transcript") return null;
+    if (serviceDisposed) throw new Error(`Chat session '${sessionId}' was closed during shutdown.`);
+    // A sibling may still be appending. Re-select the bounded reader's path
+    // without committing stale recovery state or scanning synchronously.
+    const current = sessionService.get(sessionId);
+    if (!current) throw new Error(`Chat session '${sessionId}' was not found.`);
+    if (!isChatRowToolType(current.toolType)) throw new Error(`Session '${sessionId}' is not an agent chat session.`);
+    resolvedTranscriptPathBySession.delete(sessionId);
+    await resolveBestTranscriptPathForSessionIdAsync(sessionId, current, signal);
+    return managedSessions.get(sessionId) ?? null;
+  };
 
   const recoverStartupChat = async (sessionId: string): Promise<void> => {
     const { signal } = restartRecoveryAbort;
@@ -109358,17 +109513,7 @@ export function createAgentChatService(args: {
     // Retry one rotation, replacement or append. Leave a moving target to the
     // next pass or a foreground load rather than adopting a stale transcript.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const observed: StartupCandidate[] = [];
-      let selected: string | null = null;
-      let startup: StartupTranscript;
-      try {
-        selected = await resolveBestTranscriptPathForSessionIdAsync(sessionId, { transcriptPath }, signal, observed);
-        if (!eligible()) return;
-        startup = { file: selected ? await readTranscriptFile(selected, sessionId, { signal }) : null };
-      } catch (error) {
-        if (!eligible()) return;
-        startup = { error };
-      }
+      const read = await readForHydration(sessionId, transcriptPath, signal, eligible);
       if (!eligible() || !continueAfterThisRestart()) return;
       const current = sessionService.get(sessionId);
       if (!current || current.archivedAt || current.status !== "detached" || current.toolType !== toolType
@@ -109380,25 +109525,20 @@ export function createAgentChatService(args: {
         transcriptPath = hint || loadedPath || defaultPath;
         continue;
       }
-      if ("file" in startup) {
-        if (!observed.every(startupCandidateUnchanged)) continue;
-        if (selected) rememberResolvedTranscriptPath(sessionId, selected);
-      } else if (isEnoentError(startup.error) || isTransientTranscriptChangeError(startup.error)) {
-        // A second change defers recovery. Never finalize a moving file as empty.
-        continue;
-      }
+      if (!read || !acceptHydrationRead(sessionId, read)) continue;
+      const { preloaded } = read;
 
       // Never classify a foreground load as startup while the read yields.
       restartStartupIds.add(sessionId);
       try {
         if (!loaded) {
-          ensureManagedSession(sessionId, { startup });
+          ensureManagedSession(sessionId, { preloaded });
         } else {
           // Loaded before the dead owner was detected. The usual recovery
           // guard still checks ownership against the latest persisted state.
-          const read = readRawTranscriptEnvelopesChecked(loaded, startup);
+          const read = readRawTranscriptEnvelopesChecked(loaded, preloaded);
           const events = read.envelopes.filter(isParentVisibleTranscriptEnvelope);
-          const missingFile = "file" in startup && startup.file === null;
+          const missingFile = "file" in preloaded && preloaded.file === null;
           if (read.ok || events.length > 0 || missingFile) {
             runRestartRecoveryIfPending(loaded, { reason: "startup_sweep", events, reuseForChildReport: true });
           }
@@ -118575,6 +118715,15 @@ ${schedule.prompt}`
       }
       return result;
     },
+    expandCliContinuation: async ({ sessionId, text, attachments }: { sessionId: string; text: string; attachments?: AgentChatFileRef[] }) => {
+      if (attachments?.length) {
+        const row = agentCliActions.target(sessionId, "continue");
+        if (!row) throw new AdeExpectedError("This CLI session is unavailable.", "user");
+        return agentCliActions.promptText(row, { sessionId, text, attachments });
+      }
+      if (!text?.includes("@") || !isTrackedAgentCliSession(sessionId)) return text;
+      return (await chatMentionService.applyChatMentionExpansion({ sessionId, text })).text;
+    },
     // Args only: a check never comes from outside this service.
     createScheduledWork: (args: AgentChatCreateScheduledWorkArgs) => createScheduledWork(args),
     listInterruptedChats,
@@ -118709,8 +118858,10 @@ ${schedule.prompt}`
       return cli ? agentCliActions.steer(cli, args) : withLaneShareMoveFirstSend(args, steer);
     }),
     steerUserMessage: (steerArgs: AgentChatSteerArgs, options?: { author?: AdeMessageAuthor | null }) =>
-      steerWhenDriveAnswers(withHostMessageAuthor(steerArgs, options?.author), async (args) =>
-        withLaneShareMoveFirstSend(args, steerUserMessage)),
+      steerWhenDriveAnswers(withHostMessageAuthor(steerArgs, options?.author), async (args) => {
+        const cli = agentCliActions.target(args.sessionId, "steer");
+        return cli ? agentCliActions.steer(cli, args) : withLaneShareMoveFirstSend(args, steerUserMessage);
+      }),
     cancelSteer,
     editSteer,
     moveSteer,

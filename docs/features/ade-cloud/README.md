@@ -1446,6 +1446,9 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
   Gravity gets generic workspace context only, with no prompt or terminal text.
   The server counts a person's opening message once under its launch message ID.
   Later turns need a live human submit confirmed by the provider or work indicator.
+  While awake the brain reports only IDs on CLI turn edges. The server matches
+  a CLI send to the same computer, session and recent confirmed turn in
+  `cloud_cli_activity` (migration 0165). Screens still wait for the usual rest save.
   Reconnecting restores the latest state without a new submit. A child lane can
   route a card to its parent CLI or chat, or the sidebar. The ? button explains
   which lane the card supports. A private sign-in terminal never participates.

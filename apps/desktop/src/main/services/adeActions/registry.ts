@@ -223,6 +223,7 @@ import type {
   ListSessionsArgs,
   PtyCreateArgs,
   PtyDisposeArgs,
+  PtySendToSessionArgs,
   ListLanesArgs,
   UpdateSessionMetaArgs,
   ReadTranscriptTailArgs,
@@ -274,6 +275,7 @@ import {
   type LaneDependencyStatusDeps,
 } from "../lanes/laneDependencyStatus";
 import {
+  parseAgentChatFileRefs,
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
   parseChatLaunchIdArgs,
@@ -1455,7 +1457,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       );
     },
     launchCli: async (
-      args: AgentChatLaunchCliArgs,
+      args: AgentChatLaunchCliArgs & { inputOrigin?: unknown },
     ): Promise<AgentChatLaunchCliResult> => {
       const spawnCallerId = args?.runtimeActor?.kind === "agent"
         ? args.runtimeActor.chatSessionId?.trim() || null
@@ -1465,6 +1467,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         : null;
       try {
         const result = await launchAgentChatCli(args, {
+          openingSubmit: parseSessionInputOrigin(args.inputOrigin) ? { origin: "desktop" } : undefined,
           laneService: requireService(
             runtime.laneService,
             "Lane service not available.",
@@ -1716,7 +1719,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     messageSession: async (args?: unknown) => {
       const record = readObjectActionArg(args, "chat.messageSession");
       const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
-      const text = requireNonEmptyString(record.text, "text");
+      const text = readSendText(record);
       if (typeof agentChatService.messageSession !== "function") {
         throw new Error("Chat messageSession is not available in this runtime.");
       }
@@ -1744,6 +1747,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       return agentChatService.typeIntoAgentCliWhenFree({
         sessionId,
         text,
+        attachments: parseAgentChatFileRefs(record.attachments),
         holdUntilFree: record.holdUntilFree === true,
         // Both the Work box and older direct lines carry the preload stamp.
         inputOrigin,
@@ -7714,6 +7718,13 @@ export function getAdeActionDomainServices(
       ...runtime.ptyService,
       create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
         return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
+      },
+      async sendToSession({ inputOrigin, ...args }: PtySendToSessionArgs & { inputOrigin?: unknown }) {
+        if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");
+        const text = (args.expandMentions || args.attachments?.length) && runtime.agentChatService
+          ? await runtime.agentChatService.expandCliContinuation(args)
+          : args.text;
+        return runtime.ptyService.sendToSession({ ...args, text }, undefined, parseSessionInputOrigin(inputOrigin) ? "desktop" : undefined);
       },
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true

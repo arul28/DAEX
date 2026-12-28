@@ -307,15 +307,24 @@ export function createSyncTerminalStreams<P extends SyncTerminalStreamPeer>(ctx:
   // The phone may be attached through a light link with no live session list.
   // Publish only to that session's subscribers. An attach can restore an active
   // turn, but only a new submit can write /sent. Old peers ignore empty chunks.
+  // Metadata has no byte offsets. Keep it outside transcript recapture,
+  // whose byte deduplication must never swallow a live submit.
+  const pendingTurns = new WeakMap<PendingTerminalSnapshotBarrier, SyncTerminalDataPayload[]>();
   function deliverTurn(peer: P, backend: SyncTerminalBackend, event: TrackedCliTurnActivity): void {
     const { sessionId } = event;
     if (!ctx.isPeerReceiving(peer) || !peer.subscribedSessionIds.has(sessionId) || !ctx.inputOrigin(peer)) return;
     const ptyId = backend.sessionService.get(sessionId)?.ptyId;
     if (!ptyId) return;
-    ctx.send(peer, "terminal_data", {
+    const payload = {
       sessionId, ptyId, data: "", at: nowIso(),
       cliAdTurn: { ...cliAdTurnOf(event), submit: event.kind === "cliTurnSubmit" },
-    } satisfies SyncTerminalDataPayload);
+    } satisfies SyncTerminalDataPayload;
+    const barrier = peer.pendingTerminalSnapshots.get(sessionId);
+    if (!barrier) return void ctx.send(peer, "terminal_data", payload);
+    const turns = pendingTurns.get(barrier) ?? [];
+    if (turns.length >= MAX_PENDING_TERMINAL_SNAPSHOT_EVENTS) turns.shift();
+    turns.push(payload);
+    pendingTurns.set(barrier, turns);
   }
 
   const hosted = ctx.hostedBackend;
@@ -506,15 +515,25 @@ export function createSyncTerminalStreams<P extends SyncTerminalStreamPeer>(ctx:
     let forceReplacement = false;
     let barrierCompleted = false;
     let lastCapturedTranscript: TerminalTranscriptSnapshot | null = null;
+    const sendSnapshot = (snapshot: SyncTerminalSnapshotPayload): boolean => {
+      const controller = ctx.inputOrigin(peer);
+      if (controller && backend.ptyService.getCliAdTurnSnapshot) {
+        const turn = backend.ptyService.getCliAdTurnSnapshot(sessionId);
+        snapshot.cliAdTurn = turn ? { ...turn, submit: false } : null;
+      }
+      if (!ctx.sendRequired(peer, "terminal_snapshot", snapshot, envelope.requestId)) return false;
+      if (controller) {
+        for (const turn of pendingTurns.get(barrier) ?? []) {
+          if (!ctx.sendRequired(peer, "terminal_data", turn)) return false;
+        }
+      }
+      pendingTurns.delete(barrier);
+      return true;
+    };
     const sendReplacingSnapshot = (
       session: TerminalSessionRow,
       transcriptSnapshot: TerminalTranscriptSnapshot | null,
-    ): boolean => ctx.sendRequired(
-      peer,
-      "terminal_snapshot",
-      replacingSnapshotPayload(backend, sessionId, session, transcriptSnapshot),
-      envelope.requestId,
-    );
+    ): boolean => sendSnapshot(replacingSnapshotPayload(backend, sessionId, session, transcriptSnapshot));
     try {
       while (barrier.captureAttempt < MAX_TERMINAL_SNAPSHOT_CAPTURE_ATTEMPTS) {
         if (!isActiveTerminalSnapshotBarrier(peer, sessionId, barrier, lifecycleGeneration)) break;
@@ -594,11 +613,7 @@ export function createSyncTerminalStreams<P extends SyncTerminalStreamPeer>(ctx:
           }
         }
         snapshot ??= replacingSnapshotPayload(backend, sessionId, session, transcriptSnapshot);
-        if (ctx.inputOrigin(peer) && backend.ptyService.getCliAdTurnSnapshot) {
-          const turn = backend.ptyService.getCliAdTurnSnapshot(sessionId);
-          snapshot.cliAdTurn = turn ? { ...turn, submit: false } : null;
-        }
-        if (!ctx.sendRequired(peer, "terminal_snapshot", snapshot, envelope.requestId)) break;
+        if (!sendSnapshot(snapshot)) break;
         barrierCompleted = true;
         for (const event of flush.events) {
           const sent = event.kind === "data"

@@ -24,7 +24,7 @@ function replay(source: typeof providers[number]) {
   const apply = (signal: CliTurnSignal | null, via: CliTurnSource, output = "") => {
     if (!signal) return;
     const transition = reduceCliTurn(turn, signal, via, ++now);
-    events.push(...cliTurnActivity(turn, transition, now, newId, cliWorkIndicator(output)));
+    events.push(...cliTurnActivity(turn, transition, now, newId, cliWorkIndicator(output, turn.pendingSubmit)));
   };
   const provider = (step: "start" | "approval" | "resume" | "end") => {
     switch (source) {
@@ -90,6 +90,15 @@ describe.each(providers)("CLI proof replay with %s", (source) => {
       write("\r");
     }
     expect(events).toEqual([]);
+    if (scenario === "cursor edit" && source.endsWith("-osc")) {
+      apply({ kind: "working" }, "heuristic");
+      apply({ kind: "ended", reason: "stop" }, source);
+    }
+    if (scenario === "cursor edit" && source === "heuristic") {
+      apply({ kind: "working" }, source, "Generating... ctrl+c to st");
+      apply({ kind: "working" }, source, "op");
+      expect(events[0]?.kind).toBe("cliTurnSubmit");
+    }
     provider("start");
     provider("start");
     if (scenario === "approval pause") {

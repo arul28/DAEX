@@ -2,14 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactM
 import { ChatGitToolbar } from "../chat/ChatGitToolbar";
 import { WorkHeaderOpenFullViewButton, WorkHeaderToolsToggle } from "./WorkHeaderPaneToggles";
 import { WorkHeaderDevServerButton } from "./WorkHeaderDevServerButton";
-import { LaneBranchDriftChip } from "../lanes/LaneBranchDrift";
-import { LaneChip } from "../terminals/LaneChip";
 import type { ClaudePromptCache } from "../../../shared/claudePromptCache";
 import { ClaudeCacheTtlBadge } from "../shared/ClaudeCacheTtlBadge";
 import { useFloatingPaneEmbeddedChrome } from "../ui/FloatingPane";
 import { cn } from "../ui/cn";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { useLaneNamePending, useSessionFieldGenerating } from "../../state/sessionMetadataGeneratingStore";
+import { useSessionFieldGenerating } from "../../state/sessionMetadataGeneratingStore";
 import { NamingPendingLabel } from "../terminals/LaneNamingLabel";
 import { toLayoutPx } from "../../lib/webZoom";
 import { memoWithLatestHandlers } from "../../lib/stableIdentity";
@@ -93,15 +91,6 @@ function WorkSurfaceTitle({ title, generating = false }: { title: string; genera
 
 export { WorkHeaderToolsToggle } from "./WorkHeaderPaneToggles";
 
-/**
- * Shared visual + behaviour primitives for any "work surface" header — the
- * top bar that sits above either an ADE chat or a CLI session terminal. Both
- * surfaces share the same outer chrome (title + lane chip + cache badge +
- * git toolbar) and only diverge in what trailing actions they expose. Chat
- * surfaces pack the big tool-toggle row + Chat actions + delete/clear; CLI
- * surfaces show Run + Terminal + Info + kebab.
- */
-
 /** Shared button shape for trailing-action buttons in any surface header. */
 export const WORK_SURFACE_HEADER_ACTION_BASE =
   "relative inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 font-sans text-[10px] font-medium transition-colors";
@@ -112,20 +101,13 @@ export const WORK_SURFACE_HEADER_ACTION_IDLE =
 /** Canonical 32px title rail shared by chat and CLI work surfaces. */
 export const WORK_SURFACE_HEADER_CLASS = "ade-work-surface-header flex h-8 items-center px-2";
 
-export type WorkSurfaceHeaderProps = {
+export type CenteredWorkSurfaceHeaderProps = {
+  leadingAction?: ReactNode;
   /** Primary surface title (chat name, CLI session label, etc.). */
   title: string;
-  /** Lane id for lane chip + git toolbar lookups. */
   laneId?: string | null;
-  /** Lane chip text — usually lane.name. */
-  laneChipName?: string;
-  laneChipColor?: string;
-  /** When true, the lane chip is rendered (requires laneId + laneChipName). */
-  showLaneChip?: boolean;
   /** Optional control rendered immediately after the title (e.g. Cursor Cloud link). */
   titleAccessory?: ReactNode;
-  /** Optional click handler for the lane chip (e.g. navigate to Lanes tab). */
-  onLaneChipClick?: () => void;
   /**
    * When true, renders the Claude cache TTL badge. Caller decides whether
    * the gate applies (e.g. via `shouldShowClaudeCacheTtl`). The badge is
@@ -141,11 +123,6 @@ export type WorkSurfaceHeaderProps = {
   showGitToolbar?: boolean;
   /** Chat session owning the header; lets PR badges stay chat-specific. */
   prSessionId?: string | null;
-  /**
-   * When set (ADE chat surfaces only), the PR pill toggles this callback
-   * instead of opening its inline slide-out / navigating to the PRs tab. CLI
-   * surfaces omit it and keep the original behaviour.
-   */
   onTogglePrPane?: () => void;
   prPaneOpen?: boolean;
   /** See `ChatGitToolbar.runtimePin`: the machine this lane's PR is read from. */
@@ -175,19 +152,6 @@ export type WorkSurfaceHeaderProps = {
   testId?: string;
 };
 
-/** Props of the centered chat header. It has no lane chip. */
-export type CenteredWorkSurfaceHeaderProps = Omit<
-  WorkSurfaceHeaderProps,
-  "laneChipName" | "laneChipColor" | "showLaneChip" | "onLaneChipClick"
-> & {
-  /** Pinned to the left edge, opposite the action cluster (a subagent's way back). */
-  leadingAction?: ReactNode;
-};
-
-/**
- * The parts both header layouts share: the title drag props of a grid tile,
- * the title shimmer state, the git toolbar, and the tools toggle.
- */
 function useWorkSurfaceHeaderParts({
   laneId,
   lifecycleSessionId = null,
@@ -238,70 +202,6 @@ function useWorkSurfaceHeaderParts({
 }
 
 /**
- * Renders the canonical single-row work surface header: title and lane chips
- * on the left, actions on the right. The CLI session surfaces in WorkViewArea
- * use it and pass a light action set (Run / Terminal / Info / kebab).
- */
-export function WorkSurfaceHeader(props: WorkSurfaceHeaderProps) {
-  const {
-    title,
-    laneId,
-    laneChipName,
-    laneChipColor,
-    showLaneChip = false,
-    titleAccessory,
-    onLaneChipClick,
-    showCacheBadge = false,
-    cacheIdleSinceAt,
-    promptCache,
-    runtimePin = null,
-    trailingActions,
-    actionsToggle,
-    className,
-    onContextMenu,
-    testId,
-  } = props;
-  const { tileDragging, titleDragProps, generatingTitle, gitToolbar, toolButtons } = useWorkSurfaceHeaderParts(props);
-  const namingLane = useLaneNamePending(laneId);
-  return (
-    <div className={cn(WORK_SURFACE_HEADER_CLASS, className)} data-pill-pane data-testid={testId} onContextMenu={onContextMenu}>
-      <div className="flex w-full items-center gap-2">
-        <div
-          className={cn("flex min-w-0 shrink items-center gap-2", tileDragging && "cursor-grab active:cursor-grabbing")}
-          {...titleDragProps}
-        >
-          <WorkSurfaceTitle title={title} generating={generatingTitle} />
-          {titleAccessory}
-          {showLaneChip && laneId && laneChipName ? (
-            <LaneChip
-              laneName={laneChipName}
-              laneColor={laneChipColor}
-              naming={namingLane}
-              onClick={onLaneChipClick}
-              aria-label={onLaneChipClick ? `Open ${laneChipName} in Lanes tab` : undefined}
-            />
-          ) : null}
-          {laneId ? <LaneBranchDriftChip laneId={laneId} /> : null}
-          {showCacheBadge ? (
-            <ClaudeCacheTtlBadge idleSinceAt={cacheIdleSinceAt ?? null} cache={promptCache} />
-          ) : null}
-        </div>
-        <div className="relative z-10 ml-auto flex shrink-0 items-center gap-2">
-          {gitToolbar}
-          {trailingActions}
-          {actionsToggle || toolButtons ? (
-            <div className="flex items-center gap-3">
-              {actionsToggle}
-              {toolButtons}
-            </div>
-          ) : null}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/**
  * The ADE chat header: the thread title sits centered over the header
  * backdrop, and the git toolbar, snooze and cache chips move to the right
  * cluster. It has no lane chip.
@@ -314,7 +214,6 @@ function CenteredWorkSurfaceHeaderView(props: CenteredWorkSurfaceHeaderProps) {
     showCacheBadge = false,
     cacheIdleSinceAt,
     promptCache,
-    runtimePin = null,
     trailingActions,
     actionsToggle,
     className,
@@ -358,7 +257,11 @@ function CenteredWorkSurfaceHeaderView(props: CenteredWorkSurfaceHeaderProps) {
   // Too narrow to centre with the clusters' width reserved on both sides: the
   // title moves to the left edge (after any leading action) and truncates,
   // instead of vanishing.
-  const leftAligned = widths.row > 0 && widths.row - centredInset * 2 < 140;
+  const titleReserve = 140;
+  const leftAligned = widths.row > 0 && widths.row - centredInset * 2 < titleReserve;
+  // The title is absolutely positioned. Let a long reporting label truncate
+  // before it consumes the title and its two 12px gutters.
+  const leadingMaxWidth = leftAligned ? Math.max(56, widths.row - widths.cluster - titleReserve - 24) : undefined;
   const titleBoxStyle = leftAligned
     ? { paddingLeft: widths.leading + 12, paddingRight: widths.cluster + 12, justifyContent: "flex-start" as const }
     : { paddingInline: centredInset };
@@ -381,7 +284,7 @@ function CenteredWorkSurfaceHeaderView(props: CenteredWorkSurfaceHeaderProps) {
           </div>
         </div>
         {hasLeading ? (
-          <div ref={leadingRef} className="relative z-10 flex min-w-0 shrink items-center">
+          <div ref={leadingRef} style={{ maxWidth: leadingMaxWidth }} className="relative z-10 flex min-w-0 shrink items-center">
             {leadingAction}
           </div>
         ) : null}

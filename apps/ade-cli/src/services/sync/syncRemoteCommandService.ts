@@ -615,7 +615,7 @@ function stableJsonValue(value: unknown): unknown {
 export function controllerCommandContext(peer: { pairingRecord: SyncPairingRecord | null }, action: string):
   Pick<SyncRemoteCommandExecutionContext, "controller" | "cliOrigin"> {
   if (!isInteractiveControllerPeer(peer)) return {};
-  if (action !== "chat.typeIntoCli" && action !== "terminal_input" && action !== "work.startCliSession" && action !== "chat.startLaunch") return { controller: true };
+  if (action !== "chat.typeIntoCli" && action !== "terminal_input" && action !== "work.startCliSession" && action !== "chat.startLaunch" && action !== "chat.launchCli" && action !== "work.sendToSession") return { controller: true };
   return { controller: true, cliOrigin: peer.pairingRecord?.peerDeviceType === "browser" ? "desktop" : "mobile" };
 }
 
@@ -3153,6 +3153,7 @@ function parseSendToSessionArgs(value: Record<string, unknown>): SyncSendToSessi
   const text = requireString(value.text, "work.sendToSession requires text.");
   return {
     sessionId: requireString(value.sessionId, "work.sendToSession requires sessionId."),
+    attachments: parseAgentChatFileRefs(value.attachments),
     text,
     cols: asOptionalNumber(value.cols),
     rows: asOptionalNumber(value.rows),
@@ -5643,11 +5644,13 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const result = await resolveExternalSessionsService(args).importExternalSession(parsed);
     return result satisfies SyncImportExternalSessionResult;
   });
-  register("work.sendToSession", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("work.sendToSession", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const parsed = parseSendToSessionArgs(payload);
     const result = await args.ptyService.sendToSession({
       sessionId: parsed.sessionId,
-      text: parsed.text,
+      text: parsed.attachments?.length || (payload.expandMentions === true && args.agentChatService)
+        ? await requireService(args.agentChatService, "Agent chat service not available.").expandCliContinuation(parsed)
+        : parsed.text,
       ...(parsed.cols != null ? { cols: parsed.cols } : {}),
       ...(parsed.rows != null ? { rows: parsed.rows } : {}),
       ...(parsed.model != null ? { model: parsed.model } : {}),
@@ -5657,7 +5660,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(parsed.codexApprovalPolicy != null ? { codexApprovalPolicy: parsed.codexApprovalPolicy } : {}),
       ...(parsed.codexSandbox != null ? { codexSandbox: parsed.codexSandbox } : {}),
       ...(parsed.codexConfigSource != null ? { codexConfigSource: parsed.codexConfigSource } : {}),
-    });
+    }, undefined, trustedCliOpening(context)?.openingSubmit.origin);
     if (result.resumed) {
       try {
         args.agentChatService?.notifyParentOfCliChildSpawn?.(result.sessionId, { resumed: true });
@@ -6127,9 +6130,10 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // Tracked CLI launch (the Linear batch-launch path). Without it the web
   // client's launch resolved to `null` and reported a launch that never
   // spawned a pty.
-  register("chat.launchCli", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("chat.launchCli", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const agentChatService = args.agentChatService;
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
+      ...trustedCliOpening(context),
       laneService: args.laneService,
       ptyService: args.ptyService,
       projectRoot: args.projectRoot ?? null,
@@ -6650,6 +6654,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const result = await agentChatService.typeIntoAgentCliWhenFree({
       sessionId,
       text,
+      attachments: parseAgentChatFileRefs(payload.attachments),
       holdUntilFree: payload.holdUntilFree !== false,
       ...(typeof payload.clientMessageId === "string" && payload.clientMessageId.trim()
         ? { clientMessageId: payload.clientMessageId.trim().slice(0, 128) }
@@ -6707,8 +6712,15 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").resumeSession({
       sessionId: requireString(payload.sessionId, "chat.restart requires sessionId."),
     }));
-  register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload) =>
-    requireService(args.agentChatService, "Agent chat service not available.").updateSession(parseAgentChatUpdateSessionArgs(payload)));
+  register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const service = requireService(args.agentChatService, "Agent chat service not available.");
+    const update = parseAgentChatUpdateSessionArgs(payload);
+    if (update.spawnKind) {
+      const cli = await service.updateAgentCliSession(update);
+      if (cli) return cli;
+    }
+    return service.updateSession(update);
+  });
   register("chat.regenerateSessionMetadata", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").regenerateSessionMetadata(
       parseAgentChatRegenerateSessionMetadataArgs(payload),

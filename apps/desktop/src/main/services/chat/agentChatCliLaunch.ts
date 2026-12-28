@@ -37,6 +37,7 @@ type LoggerForCliLaunch = {
 export type AgentChatCliLaunchDeps = {
   laneService: LaneServiceForCliLaunch;
   ptyService: PtyServiceForCliLaunch;
+  openingSubmit?: import("../../../shared/sessionInputOrigin").CliOpeningSubmit;
   /** Canonical project root for MCP scoping (falls back to the primary lane's worktree). */
   projectRoot?: string | null;
   /** False when this runtime has no RPC endpoint that accepts activity reports. */
@@ -261,6 +262,7 @@ export async function launchAgentChatCli(
     tracked: true,
     toolType: LAUNCH_PROFILE_TOOL_TYPE[provider],
     startupCommand: launch.startupCommand,
+    firstPrompt: kickoffPrompt,
     ...(issues.length ? { linearIssues: issues } : {}),
     ...(launch.command !== undefined ? { command: launch.command } : {}),
     ...(launch.args !== undefined ? { args: launch.args } : {}),
@@ -274,7 +276,7 @@ export async function launchAgentChatCli(
     ...(launch.customInstructions ? { customInstructions: launch.customInstructions } : {}),
     ...(launch.droidSettings ? { droidSettings: launch.droidSettings } : {}),
     ...(resumeMetadata ? { resumeMetadata } : {}),
-  });
+  }, deps.openingSubmit && !launchedBySessionId ? { openingSubmit: deps.openingSubmit } : undefined);
   accountCommitted = true;
 
   deps.logger?.info("agentChat.launchCli.created", {

@@ -40,6 +40,9 @@ export const AD_COPIES_SQL = `(
   union all
   select user_id, session_id, instance_id, updated_at, last_activity_at, kind, 0
   from cloud_session_copies where kind = 'cli'
+  union all
+  select user_id, session_id, instance_id, updated_at, updated_at, 'cli', 0
+  from cloud_cli_activity
 )`;
 
 /** A known shell must not qualify for even the unsaved-first-message exception. */
@@ -50,7 +53,7 @@ export async function adCopyPlace(env: GravityEnv, userId: string, chatId: strin
       exists(select 1 from cloud_session_copies where user_id = ?1 and session_id = ?2 and kind = 'shell') as shell
     from ${AD_COPIES_SQL} where user_id = ?1 and chat_id = ?2
   `).bind(userId, chatId, instanceId).first<{ total: number; child: number; here: number; cli: number; shell: number }>();
-  const place = !row || (!row.total && !row.shell) ? "unsaved" : row.here && !row.child ? "here" : "elsewhere";
+  const place = !row || (!row.total && !row.shell) ? "unsaved" : row.here && !row.child && !row.shell ? "here" : "elsewhere";
   return { place, cli: Boolean(row?.cli) } as const;
 }
 

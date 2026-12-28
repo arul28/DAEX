@@ -5,7 +5,7 @@ import { LINKS } from "../../lib/links";
 import { ANALYTICS_FEATURE_ATTRIBUTE, MARKETING_FEATURES } from "../../lib/marketingAnalytics";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 
-const UPDATED_DATE = "December 25, 2026";
+const UPDATED_DATE = "December 28, 2026";
 
 /** The plain sections of the page, in order. The ads and project-docs cards follow them. */
 const sections: Array<{ title: string; body: string[] }> = [

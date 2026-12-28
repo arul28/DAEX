@@ -1,3 +1,4 @@
+import { DEFAULT_ATTACHMENT_ONLY_PROMPT } from "../../../shared/types/chat";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { CliSponsoredOverlay } from "../chat/sponsored/CliSponsoredOverlay";
 import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject } from "react";
@@ -14,12 +15,12 @@ import {
 } from "@phosphor-icons/react";
 import type {
   AgentChatSession,
-  AgentChatSlashCommand,
   ChatTerminalPreviewResult,
   LaneLinearIssue,
   LaneSummary,
   OpenProjectBinding,
   TerminalResumeProvider,
+  AgentChatLocalFileRef,
   TerminalResumeLaunchConfig,
   TerminalSessionSummary,
   TerminalSnapshotCell,
@@ -44,13 +45,11 @@ const SavedTerminalCopyView = lazy(() =>
   import("./SavedTerminalCopy").then((m) => ({ default: m.SavedTerminalCopyView })),
 );
 import { isSavedTerminalSession } from "../../state/cloudSavedTerminals";
-import { ChatCommandMenu, handleCommandMenuKeyDown, type ChatCommandMenuHandle, type ChatCommandMenuItem } from "../chat/ChatCommandMenu";
-import {
-  composerTriggerSpansWholeDraft,
-  detectComposerTrigger,
-  replaceComposerTriggerSpan,
-  type ComposerTrigger,
-} from "../../../shared/composerTriggers";
+import { useCliComposerMenu } from "./useCliComposerMenu";
+import { LaneBranchComposerChip } from "../lanes/LaneBranchDrift";
+import { buildChatAppearanceRootStyle } from "../chat/chatAppearance";
+import { chatSurfaceVars, providerChatAccent } from "../chat/chatSurfaceTheme";
+import { ChatAttachmentTray } from "../chat/ChatAttachmentTray";
 import { ChatComposerShell } from "../chat/ChatComposerShell";
 import { CliLaunchChips } from "./CliLaunchChips";
 import { WorkStartSurface } from "./WorkStartSurface";
@@ -65,16 +64,17 @@ import { onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chat
 import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
-import { CliActionsScope, CliActionsSidePane, CliActionsToggle, CliPromptSlot } from "./CliAgentPane";
+import { CliActionsScope, CliActionsSidePane, CliPromptDock, CliTerminalRegion } from "./CliAgentPane";
 import { CliSignInSlot } from "./CliSignInSlot";
-import { CliInputModeToggle, WorkCliInputBox } from "./WorkCliInputBox";
+import { WorkCliInputBox } from "./WorkCliInputBox";
 import { isTrackedAgentCliToolType } from "../../../shared/types";
 import {
   CLI_CONTINUE_DRAFT_CHANGED_EVENT,
   moveCliInputQueueToContinueDraft,
+  readCliContinueDraft,
+  writeCliContinueDraft,
   useCliInputMode,
 } from "./cliInputBoxState";
-import { useWorkSidebarTool } from "./useWorkSidebarTool";
 import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls } from "../../lib/sessions";
 import { memoWithLatestHandlers, sameMapContents, useLatestCallback, useStableIdentity } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
@@ -96,7 +96,7 @@ import { useWorkLaneContextMenu } from "./useWorkLaneContextMenu";
 import { copyLaunchPromptToClipboard } from "../../lib/launchPromptClipboard";
 import { useSentPromptHistory } from "../chat/chatPromptHistory";
 import { isImeComposing } from "../../lib/imeComposition";
-import { noChatMachineError, withChatPin } from "../chat/chatMachinePin";
+import { noChatMachineError } from "../chat/chatMachinePin";
 import { useWorkInputFocusOnChatSwitch } from "../work/workShortcuts";
 import { parkedSurfaceProps, useParkedSurfaceFocus } from "../../lib/parkedSurface";
 import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
@@ -371,14 +371,6 @@ function TerminalSnapshotTranscript({ rows }: { rows: TerminalSnapshotRow[] }) {
   );
 }
 
-type CommandMenuAnchor = { top: number; left: number; bottom: number };
-
-function getCommandMenuAnchor(element: HTMLElement | null): CommandMenuAnchor | null {
-  if (!element) return null;
-  const rect = element.getBoundingClientRect();
-  return { top: rect.top, bottom: rect.bottom, left: rect.left + 16 };
-}
-
 function continuationProviderForSession(session: TerminalSessionSummary): TerminalResumeProvider | null {
   const profile = launchProfileForTerminalSession(session);
   return profile && profile !== "shell" ? profile : null;
@@ -399,28 +391,22 @@ function continuationProviderLabel(provider: TerminalResumeProvider | null): str
   return providerDisplayLabel(provider, "agent CLI");
 }
 
-// The continue box's unsent text, per session, so switching tabs or tiles does
-// not lose it. The component is keyed by session id, so one instance only ever
-// reads and writes its own session's key.
-const CLI_CONTINUE_DRAFT_KEY_PREFIX = "ade.work.cliContinueDraft.";
-
-function readCliContinueDraft(sessionId: string): string {
-  try {
-    return window.localStorage.getItem(`${CLI_CONTINUE_DRAFT_KEY_PREFIX}${sessionId}`) ?? "";
-  } catch {
-    return "";
-  }
+function useCliSurfaceStyle(provider: TerminalResumeProvider | null) {
+  const chatFontSizePx = useAppStore((state) => state.chatFontSizePx);
+  const transcriptDensity = useAppStore((state) => state.chatTranscriptDensity);
+  const chromeTint = useAppStore((state) => state.chatChromeTint);
+  return useMemo(() => ({
+    ...buildChatAppearanceRootStyle({ chatFontSizePx, transcriptDensity }),
+    ...chatSurfaceVars("standard", providerChatAccent(provider), { chromeTint }),
+  }), [chatFontSizePx, chromeTint, provider, transcriptDensity]);
 }
 
-function writeCliContinueDraft(sessionId: string, text: string): void {
-  try {
-    const key = `${CLI_CONTINUE_DRAFT_KEY_PREFIX}${sessionId}`;
-    if (text.trim()) window.localStorage.setItem(key, text);
-    else window.localStorage.removeItem(key);
-  } catch {
-    // Storage full or unavailable: the draft just is not kept.
-  }
-}
+type ContinueCliSession = (
+  session: TerminalSessionSummary,
+  text: string,
+  launch: TerminalResumeLaunchConfig | null,
+  attachments: AgentChatLocalFileRef[],
+) => Promise<void> | void;
 
 function WorkCliContinuationComposer({
   session,
@@ -429,11 +415,7 @@ function WorkCliContinuationComposer({
 }: {
   session: TerminalSessionSummary;
   runtimePin: OpenProjectBinding | null;
-  onContinue?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinue?: ContinueCliSession;
 }) {
   const stableBinding = useStableBinding(runtimePin);
   const provider = continuationProviderForSession(session);
@@ -463,25 +445,29 @@ function WorkCliContinuationComposer({
   const appliedRecoveryIdentityRef = useRef<string | null>(null);
   const [resolvedLaunch, setResolvedLaunch] = useState<TerminalResumeLaunchConfig | null>(storedLaunch);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const commandMenuRef = useRef<ChatCommandMenuHandle | null>(null);
-  const [draft, setDraft] = useState(() => readCliContinueDraft(session.id));
+  const [initial] = useState(() => readCliContinueDraft(session.id));
+  const [draft, setDraft] = useState(initial.text);
+  const [files, setFiles] = useState(initial.attachments);
   useEffect(() => {
-    writeCliContinueDraft(session.id, draft);
-  }, [draft, session.id]);
+    writeCliContinueDraft(session.id, { text: draft, attachments: files });
+  }, [draft, files, session.id]);
   // Texts the running CLI's input box still had waiting when the CLI ended
   // land here, where sending continues the session.
   useEffect(() => {
     const reread = (event: Event) => {
       const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
-      if (detail?.sessionId === session.id) setDraft(readCliContinueDraft(session.id));
+      if (detail?.sessionId !== session.id) return;
+      const next = readCliContinueDraft(session.id);
+      setDraft(next.text);
+      setFiles(next.attachments);
     };
     window.addEventListener(CLI_CONTINUE_DRAFT_CHANGED_EVENT, reread);
     moveCliInputQueueToContinueDraft(session.id);
     return () => window.removeEventListener(CLI_CONTINUE_DRAFT_CHANGED_EVENT, reread);
   }, [session.id]);
-  const [slashCommands, setSlashCommands] = useState<AgentChatSlashCommand[]>([]);
-  const [commandMenuTrigger, setCommandMenuTrigger] = useState<ComposerTrigger | null>(null);
-  const [commandMenuAnchor, setCommandMenuAnchor] = useState<CommandMenuAnchor | null>(null);
+  const { menu, updateDraft, handleMenuKey, closeMenu } = useCliComposerMenu({
+    sessionId: session.id, laneId: session.laneId, provider, pin: stableBinding, draft, setDraft, textareaRef,
+  });
   const [sending, setSending] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const sentPromptHistory = useSentPromptHistory();
@@ -525,65 +511,8 @@ function WorkCliContinuationComposer({
     };
   }, [importedProvider, importedTargetId, provider, recoveryIdentity, stableBinding]);
 
-  useEffect(() => {
-    let cancelled = false;
-    setSlashCommands([]);
-    if (!provider) return () => {
-      cancelled = true;
-    };
-    const args = { laneId: session.laneId, provider };
-    void (withChatPin(stableBinding, (chatPin) => window.ade.agentChat.slashCommands(args, chatPin)))
-      .then((commands) => {
-        if (!cancelled) {
-          setSlashCommands(commands.filter((command) => command.source !== "local"));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setSlashCommands([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [provider, stableBinding, session.laneId]);
-
-  const updateDraft = useCallback((next: string, element: HTMLTextAreaElement | null) => {
-    setDraft(next);
-    setSubmitError(null);
-    // This composer has no file search (sessionId is null), so only slash
-    // triggers open the menu — but they open anywhere in the draft.
-    const trigger = detectComposerTrigger(next, element?.selectionStart ?? next.length);
-    if (trigger?.type === "slash") {
-      setCommandMenuTrigger(trigger);
-      const anchor = getCommandMenuAnchor(element);
-      if (anchor) setCommandMenuAnchor(anchor);
-      return;
-    }
-    setCommandMenuTrigger(null);
-  }, []);
-
-  const handleCommandSelect = useCallback((item: ChatCommandMenuItem) => {
-    if (item.type !== "command" || !commandMenuTrigger) return;
-    const command = slashCommands.find((candidate) => candidate.name.replace(/^\//, "") === item.name);
-    const argumentHint = command?.argumentHint && composerTriggerSpansWholeDraft(draft, commandMenuTrigger)
-      ? ` ${command.argumentHint}`
-      : "";
-    const next = replaceComposerTriggerSpan(draft, commandMenuTrigger, `/${item.name}${argumentHint} `);
-    setDraft(next.text);
-    setCommandMenuTrigger(null);
-    requestAnimationFrame(() => {
-      const node = textareaRef.current;
-      if (!node) return;
-      node.focus({ preventScroll: true });
-      try {
-        node.setSelectionRange(next.caret, next.caret);
-      } catch {
-        // selection may not apply if the node is detached; ignore
-      }
-    });
-  }, [commandMenuTrigger, draft, slashCommands]);
-
   const submit = useCallback(async () => {
-    const text = draft.trim();
+    const text = draft.trim() || (files.length ? DEFAULT_ATTACHMENT_ONLY_PROMPT : "");
     if (!text || sending || !onContinue) return;
     setSending(true);
     setSubmitError(null);
@@ -591,16 +520,19 @@ function WorkCliContinuationComposer({
       if (launchPromptClipboardEnabled) {
         void copyLaunchPromptToClipboard(text);
       }
-      await onContinue(session, text, resolvedLaunch);
+      await onContinue(session, text, resolvedLaunch, files);
+      // A successful resume can unmount this composer before its next effect.
+      writeCliContinueDraft(session.id, { text: "", attachments: [] });
+      setFiles([]);
       sentPromptHistory.record(text);
       setDraft("");
-      setCommandMenuTrigger(null);
+      closeMenu();
     } catch (err) {
       setSubmitError(plainErrorText(err, `${BRAND.NAME} couldn't send that.`));
     } finally {
       setSending(false);
     }
-  }, [draft, launchPromptClipboardEnabled, onContinue, resolvedLaunch, sending, sentPromptHistory, session]);
+  }, [closeMenu, draft, files, launchPromptClipboardEnabled, onContinue, resolvedLaunch, sending, sentPromptHistory, session]);
 
   // Auto-grow from a single-line height (matches the active chat composer): start
   // thin and expand with the draft, capped so the transcript above keeps the room.
@@ -615,18 +547,30 @@ function WorkCliContinuationComposer({
     <div className="shrink-0">
       <ChatComposerShell
         mode="standard"
-        className="mx-auto w-full max-w-[var(--chat-column,46rem)]"
+        className="mx-auto w-full max-w-[var(--chat-column,52rem)]"
+        trays={files.length ? (
+          <ChatAttachmentTray
+            mode="standard"
+            machinePin={stableBinding}
+            attachments={files}
+            onRemove={(path) => setFiles((current) => current.filter((file) => file.path !== path))}
+            onFocusPrompt={() => textareaRef.current?.focus()}
+          />
+        ) : null}
         footer={(
           <div className="flex min-h-10 flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
-            <CliLaunchChips launch={resolvedLaunch} providerLabel={providerLabel} />
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <CliLaunchChips launch={resolvedLaunch} providerLabel={providerLabel} />
+              <LaneBranchComposerChip laneId={session.laneId} />
+            </div>
             <button
               type="button"
-              disabled={sending || !draft.trim()}
+              disabled={sending || (!draft.trim() && !files.length)}
               onClick={() => void submit()}
               aria-label="Send"
               className={cn(
                 "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all",
-                sending || !draft.trim()
+                sending || (!draft.trim() && !files.length)
                   ? "bg-fg/[0.06] text-muted-fg/20"
                   : "bg-white/90 text-zinc-900 hover:bg-white",
               )}
@@ -636,37 +580,19 @@ function WorkCliContinuationComposer({
           </div>
         )}
       >
-        <ChatCommandMenu
-          ref={commandMenuRef}
-          trigger={commandMenuTrigger}
-          slashCommands={slashCommands.map((command) => ({
-            name: command.name.replace(/^\//, ""),
-            description: command.description,
-            argumentHint: command.argumentHint,
-            source: command.source,
-          }))}
-          anchor={commandMenuAnchor}
-          onSelect={handleCommandSelect}
-          onClose={() => setCommandMenuTrigger(null)}
-        />
+        {menu}
         <textarea
+          data-chat-composer-text=""
           ref={textareaRef}
           value={draft}
           rows={1}
           disabled={sending}
-          onChange={(event) => updateDraft(event.currentTarget.value, event.currentTarget)}
+          onChange={(event) => {
+            setSubmitError(null);
+            updateDraft(event.currentTarget.value, event.currentTarget);
+          }}
           onKeyDown={(event) => {
-            if (commandMenuTrigger && handleCommandMenuKeyDown(event, commandMenuRef, () => setCommandMenuTrigger(null))) {
-              return;
-            }
-            // Enter with the menu open but nothing matching closes the menu
-            // instead of sending a half-typed `/comp` to the CLI; a second
-            // Enter sends the text as typed.
-            if (commandMenuTrigger && event.key === "Enter" && !event.shiftKey && !isImeComposing(event)) {
-              event.preventDefault();
-              setCommandMenuTrigger(null);
-              return;
-            }
+            if (handleMenuKey(event)) return;
             if (event.key === "Enter" && !event.shiftKey && !isImeComposing(event)) {
               event.preventDefault();
               void submit();
@@ -691,7 +617,6 @@ function ClosedCliSessionSurface({
   lanes,
   runtimePin = null,
   layoutVariant,
-  onInfoClick,
   onContextMenu,
   onContinue,
   onResume,
@@ -708,13 +633,8 @@ function ClosedCliSessionSurface({
   onImportedSession?: ShellAgentSessionsProps["onImported"];
   onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
   onOpenFullView?: () => void;
-  onInfoClick?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onContextMenu?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
-  onContinue?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinue?: ContinueCliSession;
   onResume?: (session: TerminalSessionSummary) => Promise<void> | void;
   onToggleToolsPane?: () => void;
   toolsPaneOpen?: boolean;
@@ -782,23 +702,21 @@ function ClosedCliSessionSurface({
     || session.summary
     || "No transcript was captured for this session.";
 
+  const surfaceStyle = useCliSurfaceStyle(continuationProviderForSession(session));
   const agentCli = Boolean(session.tracked && isTrackedAgentCliToolType(session.toolType));
   return (
     <CliActionsScope session={session} runtimePin={runtimePin} enabled={agentCli}>
-    <div className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[color:var(--chat-canvas-bg)]">
-      {layoutVariant !== "grid-tile" ? (
-        <CliSessionWorkSurfaceHeader
-          session={session}
-          lanes={lanes}
-          onInfoClick={onInfoClick}
-          onContextMenu={onContextMenu}
-          onToggleToolsPane={onToggleToolsPane}
-          toolsPaneOpen={toolsPaneOpen}
-          onOpenFullView={onOpenFullView}
-          runtimePin={runtimePin}
-          leadingTrailingAction={agentCli ? <CliActionsToggle /> : undefined}
-        />
-      ) : null}
+    <div data-chat-appearance-root style={surfaceStyle} className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[color:var(--chat-canvas-bg)]">
+      <CliSessionWorkSurfaceHeader
+        compact={layoutVariant === "grid-tile"}
+        session={session}
+        lanes={lanes}
+        onContextMenu={onContextMenu}
+        onToggleToolsPane={onToggleToolsPane}
+        toolsPaneOpen={toolsPaneOpen}
+        onOpenFullView={onOpenFullView}
+        runtimePin={runtimePin}
+      />
       <div className="relative flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-4 py-3">
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-fg/[0.06] pb-2">
           <div className="min-w-0 truncate text-[11px] text-muted-fg/60">
@@ -849,7 +767,7 @@ function ClosedCliSessionSurface({
             onOpenExisting={onOpenExistingImportedSession}
           />
         ) : null}
-        {agentCli && layoutVariant !== "grid-tile" ? <CliActionsSidePane /> : null}
+        {agentCli ? <CliActionsSidePane /> : null}
       </div>
     </div>
     </CliActionsScope>
@@ -869,7 +787,6 @@ function CliSessionSurface({
   surfaceActive,
   pageActive,
   terminalVisible,
-  onInfoClick,
   onContextMenu,
   onStopRunningSession,
   onToggleToolsPane,
@@ -886,7 +803,6 @@ function CliSessionSurface({
   surfaceActive: boolean;
   pageActive: boolean;
   terminalVisible: boolean;
-  onInfoClick?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onContextMenu?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onStopRunningSession?: (session: TerminalSessionSummary) => void;
   onToggleToolsPane?: () => void;
@@ -894,73 +810,63 @@ function CliSessionSurface({
 }) {
   // A session with no pin runs on the tab's machine, which may be an ADE Cloud computer.
   const boundBinding = useAppStore((state) => state.projectBinding);
-  const workSidebar = useWorkSidebarTool(session.laneId, runtimePin);
   // The ADE input box is for a tracked agent CLI only; a raw CLI ADE does not
   // track has no prompt ADE can tell is free.
   const inputBoxAvailable = session.tracked && isTrackedAgentCliToolType(session.toolType);
   const inputMode = useCliInputMode();
   const showInputBox = inputBoxAvailable && inputMode === "box";
   const inputProvider = continuationProviderForSession(session);
-  const showSidePane = inputBoxAvailable && layoutVariant !== "grid-tile";
+  const surfaceStyle = useCliSurfaceStyle(inputProvider);
   return (
     <CliActionsScope session={session} runtimePin={runtimePin} enabled={inputBoxAvailable}>
-    <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
-      {layoutVariant !== "grid-tile" ? (
-        <CliSessionWorkSurfaceHeader
-          session={session}
-          lanes={lanes}
-          stopping={stopping}
-          onInfoClick={onInfoClick}
-          onContextMenu={onContextMenu}
-          onStopRunningSession={onStopRunningSession}
-          onToggleToolsPane={onToggleToolsPane}
-          toolsPaneOpen={toolsPaneOpen}
-          onOpenFullView={onOpenFullView}
-          onTogglePrPane={session.laneId ? () => workSidebar.setTool("pr") : undefined}
-          prPaneOpen={workSidebar.tool === "pr"}
-          runtimePin={runtimePin}
-          prBadgeOnly
-          onOpenTool={(tab) => workSidebar.setTool(tab)}
-          leadingTrailingAction={inputBoxAvailable ? (
-            <>
-              <CliActionsToggle />
-              <CliInputModeToggle sessionId={session.id} />
-            </>
-          ) : undefined}
-        />
-      ) : null}
-      <div className="relative min-h-0 w-full flex-1 overflow-hidden">
-        <TerminalView
-          key={session.id}
-          ptyId={session.ptyId}
-          sessionId={session.id}
-          isActive={surfaceActive}
-          isVisible={pageActive && terminalVisible}
-          runtimePin={runtimePin}
-          toolType={session.toolType}
-          imagePasteMode="agent-cli"
-          className="h-full w-full"
-        />
-        {showSidePane ? <CliActionsSidePane /> : null}
-        {inputBoxAvailable ? <CliSponsoredOverlay key={`sponsored:${session.id}`} session={session} pin={runtimePin ?? boundBinding} visible={surfaceActive && terminalVisible && !session.signInNeeded} /> : null}
+    <div data-chat-appearance-root style={surfaceStyle} className="flex h-full min-h-0 w-full flex-col overflow-hidden">
+      <CliSessionWorkSurfaceHeader
+        compact={layoutVariant === "grid-tile"}
+        session={session}
+        lanes={lanes}
+        stopping={stopping}
+        onContextMenu={onContextMenu}
+        onStopRunningSession={onStopRunningSession}
+        onToggleToolsPane={onToggleToolsPane}
+        toolsPaneOpen={toolsPaneOpen}
+        onOpenFullView={onOpenFullView}
+        runtimePin={runtimePin}
+      />
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <CliTerminalRegion key={session.id}>
+          <TerminalView
+            ptyId={session.ptyId}
+            sessionId={session.id}
+            isActive={surfaceActive}
+            isVisible={pageActive && terminalVisible}
+            runtimePin={runtimePin}
+            toolType={session.toolType}
+            imagePasteMode="agent-cli"
+            className="isolate h-full w-full"
+          />
+          {inputBoxAvailable ? <CliActionsSidePane /> : null}
+          {inputBoxAvailable ? <CliSponsoredOverlay key={`sponsored:${session.id}`} session={session} pin={runtimePin ?? boundBinding} visible={surfaceActive && terminalVisible && !session.signInNeeded} /> : null}
+        </CliTerminalRegion>
+        {/* Signed out on the CLI's machine: the chat's sign-in strip and card. */}
+        {inputBoxAvailable && session.signInNeeded ? <CliSignInSlot session={session} runtimePin={runtimePin} /> : null}
+        {showInputBox ? (
+          <CliPromptDock>
+            {(blocked) => (
+              <WorkCliInputBox
+                key={`${session.id}:${runtimePin?.key ?? ""}`}
+                sessionId={session.id}
+                laneId={session.laneId || null}
+                provider={inputProvider}
+                providerLabel={continuationProviderLabel(inputProvider)}
+                runtimeState={session.runtimeState}
+                pin={runtimePin}
+                blocked={blocked}
+                autoFocus={surfaceActive && !blocked}
+              />
+            )}
+          </CliPromptDock>
+        ) : null}
       </div>
-      {/* Signed out on the CLI's machine: the chat's sign-in strip and card. */}
-      {inputBoxAvailable && session.signInNeeded ? <CliSignInSlot session={session} runtimePin={runtimePin} /> : null}
-      <CliPromptSlot>
-      {showInputBox ? (
-        <WorkCliInputBox
-          key={session.id}
-          sessionId={session.id}
-          laneId={session.laneId || null}
-          provider={inputProvider}
-          providerLabel={continuationProviderLabel(inputProvider)}
-          runtimeState={session.runtimeState}
-          pin={runtimePin}
-          autoFocus={surfaceActive}
-          launch={session.resumeMetadata?.launch ?? null}
-        />
-      ) : null}
-      </CliPromptSlot>
     </div>
     </CliActionsScope>
   );
@@ -992,7 +898,6 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
   shouldAutofocus = false,
   layoutVariant = "standard",
   terminalVisible = isActive,
-  onInfoClick,
   onContextMenu,
   onStopRunningSession,
   stopping = false,
@@ -1023,18 +928,13 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
   shouldAutofocus?: boolean;
   layoutVariant?: "standard" | "grid-tile";
   terminalVisible?: boolean;
-  onInfoClick?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onContextMenu?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onStopRunningSession?: (session: TerminalSessionSummary) => void;
   stopping?: boolean;
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
   onImportedSession?: ShellAgentSessionsProps["onImported"];
   onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
-  onContinueCliSession?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinueCliSession?: ContinueCliSession;
   onResumeCliSession?: (session: TerminalSessionSummary) => Promise<void> | void;
   /** Far-right Tools-pane toggle (per-surface header now owns it). */
   onToggleToolsPane?: () => void;
@@ -1084,7 +984,16 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
   if (isSavedTerminalSession(session)) {
     return (
       <Suspense fallback={null}>
-        <SavedTerminalCopyView session={session} runtimePin={runtimePin ?? null} />
+        <SavedTerminalCopyView
+          session={session}
+          runtimePin={runtimePin ?? null}
+          lanes={lanes}
+          compact={layoutVariant === "grid-tile"}
+          onContextMenu={onContextMenu}
+          onToggleToolsPane={onToggleToolsPane}
+          toolsPaneOpen={toolsPaneOpen}
+          onOpenFullView={onOpenFullView}
+        />
       </Suspense>
     );
   }
@@ -1100,7 +1009,6 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
           surfaceActive={surfaceActive}
           pageActive={pageActive}
           terminalVisible={terminalVisible}
-          onInfoClick={onInfoClick}
           onContextMenu={onContextMenu}
           onStopRunningSession={onStopRunningSession}
           onToggleToolsPane={onToggleToolsPane}
@@ -1116,20 +1024,18 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
     // terminal's own paste behaviour stays shell-specific.
     return (
       <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
-        {layoutVariant !== "grid-tile" ? (
-          <CliSessionWorkSurfaceHeader
-            session={session}
-            lanes={lanes}
-            stopping={stopping}
-            onInfoClick={onInfoClick}
-            onContextMenu={onContextMenu}
-            onStopRunningSession={onStopRunningSession}
-            onToggleToolsPane={onToggleToolsPane}
-            toolsPaneOpen={toolsPaneOpen}
-            onOpenFullView={onOpenFullView}
-            runtimePin={runtimePin}
-          />
-        ) : null}
+        <CliSessionWorkSurfaceHeader
+          compact={layoutVariant === "grid-tile"}
+          session={session}
+          lanes={lanes}
+          stopping={stopping}
+          onContextMenu={onContextMenu}
+          onStopRunningSession={onStopRunningSession}
+          onToggleToolsPane={onToggleToolsPane}
+          toolsPaneOpen={toolsPaneOpen}
+          onOpenFullView={onOpenFullView}
+          runtimePin={runtimePin}
+        />
         <div className="min-h-0 w-full flex-1 overflow-hidden">
           <TerminalView
             key={session.id}
@@ -1153,7 +1059,6 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
       lanes={lanes}
       runtimePin={runtimePin}
       layoutVariant={layoutVariant}
-      onInfoClick={onInfoClick}
       onContextMenu={onContextMenu}
       onContinue={onContinueCliSession}
       onResume={onResumeCliSession}
@@ -1284,7 +1189,6 @@ const GridSessionTile = memoWithLatestHandlers(function GridSessionTile({
   workSidebarOpen,
   hasWorkSidebarToggle,
   onToggleToolsForSession,
-  onInfoClick,
   onContextMenu,
   onStopRunningSession,
   onOpenChatSession,
@@ -1306,17 +1210,12 @@ const GridSessionTile = memoWithLatestHandlers(function GridSessionTile({
   workSidebarOpen: boolean;
   hasWorkSidebarToggle: boolean;
   onToggleToolsForSession: (sessionId: string) => void;
-  onInfoClick?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onContextMenu?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onStopRunningSession?: (session: TerminalSessionSummary) => void;
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
   onImportedSession?: ShellAgentSessionsProps["onImported"];
   onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
-  onContinueCliSession?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinueCliSession?: ContinueCliSession;
   onResumeCliSession?: (session: TerminalSessionSummary) => Promise<void> | void;
   onToggleTerminalPane?: () => void;
   onOpenTerminalPane?: () => void;
@@ -1336,7 +1235,6 @@ const GridSessionTile = memoWithLatestHandlers(function GridSessionTile({
       runtimePin={runtimePin}
       shouldAutofocus={isActive}
       terminalVisible
-      onInfoClick={onInfoClick}
       onContextMenu={onContextMenu}
       onStopRunningSession={onStopRunningSession}
       stopping={stopping}
@@ -1527,7 +1425,6 @@ function WorkViewAreaUnmemoized({
   onInitialLinearIssueContextConsumed,
   suppressDraftLaunchNavigation = false,
   onGoToLane,
-  onInfoClick,
   onStopRunningSession,
   gridSets = EMPTY_GRID_SETS,
   onAddSessionToGrid,
@@ -1566,11 +1463,7 @@ function WorkViewAreaUnmemoized({
   onShowDraftKind: (kind: WorkDraftKind) => void;
   closingPtyIds: Set<string>;
   onContextMenu?: (session: TerminalSessionSummary, e: React.MouseEvent) => void;
-  onContinueCliSession?: (
-    session: TerminalSessionSummary,
-    text: string,
-    launch: TerminalResumeLaunchConfig | null,
-  ) => Promise<void> | void;
+  onContinueCliSession?: ContinueCliSession;
   onResumeCliSession?: (session: TerminalSessionSummary) => Promise<void> | void;
   onGoToLane?: (laneId: string) => void;
   workSidebarOpen?: boolean;
@@ -1583,7 +1476,6 @@ function WorkViewAreaUnmemoized({
   initialModelId?: string | null;
   onInitialLinearIssueContextConsumed?: () => void;
   suppressDraftLaunchNavigation?: boolean;
-  onInfoClick?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onStopRunningSession?: (session: TerminalSessionSummary) => void;
   /** Cursor-style grid sets for this project. */
   gridSets?: WorkGridSet[];
@@ -1702,7 +1594,6 @@ function WorkViewAreaUnmemoized({
       workSidebarOpen={workSidebarOpen}
       hasWorkSidebarToggle={Boolean(onToggleWorkSidebar)}
       onToggleToolsForSession={handleToggleGridToolsForSession}
-      onInfoClick={onInfoClick}
       onContextMenu={onContextMenu}
       onStopRunningSession={onStopRunningSession}
       onOpenChatSession={onOpenChatSession}
@@ -1798,7 +1689,6 @@ function WorkViewAreaUnmemoized({
         pageActive={singleLayerActive}
         runtimePin={resolveSessionRuntimePin?.(singleLayerSession)}
         terminalVisible={!singleLayerParked}
-        onInfoClick={onInfoClick}
         onContextMenu={onContextMenu}
         onStopRunningSession={onStopRunningSession}
         stopping={Boolean(singleLayerSession.ptyId && closingPtyIds.has(singleLayerSession.ptyId))}

@@ -29,6 +29,7 @@ export type AgentCliWakeDeps = {
     | null;
   /** A tracked agent CLI terminal (Claude Code, Codex, ...): it can take wakes typed at its prompt. */
   isTrackedAgentCliSession: (sessionId: string) => boolean;
+  hasBlockingCliCard: (sessionId: string) => boolean;
   /** Deliver a wake to an agent chat, as a message. */
   messageSession: (args: AgentChatMessageSessionArgs, options?: { trustedSpawnCompletion?: boolean }) => Promise<unknown>;
   /** Reopen a resumed CLI child's card on its parent. */
@@ -61,8 +62,11 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
    * `agentCliWakeDeferred`, except that a main turn reported over counts as
    * free while only background agents run (`canTakeTypedMessage`).
    */
+  const typingBlocked = (sessionId: string): boolean =>
+    submitting.has(sessionId) || deps.ptyService?.canTakeTypedMessage(sessionId) !== true || deps.hasBlockingCliCard(sessionId);
+
   const agentCliTypingDeferred = (sessionId: string): boolean =>
-    deps.isTrackedAgentCliSession(sessionId) && (submitting.has(sessionId.trim()) || deps.ptyService?.canTakeTypedMessage(sessionId.trim()) !== true);
+    deps.isTrackedAgentCliSession(sessionId) && typingBlocked(sessionId.trim());
 
   /** Whether another live ADE runtime runs this tracked agent CLI's terminal. */
   const agentCliOwnedByAnotherRuntime = (sessionId: string): boolean => {
@@ -88,7 +92,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     const { ptyService } = deps;
     // Checked again here, inside the per-CLI queue: an earlier wake may have
     // just started a turn.
-    if (!ptyService || submitting.has(sessionId) || ptyService.canTakeTypedMessage(sessionId) !== true) return "deferred";
+    if (!ptyService || typingBlocked(sessionId)) return "deferred";
     beforeTyping?.();
     try {
       const sent = metadata?.prWatchWake || metadata?.scheduledWake || metadata?.hostContinuation

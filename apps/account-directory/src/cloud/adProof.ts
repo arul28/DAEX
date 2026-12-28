@@ -62,7 +62,7 @@ async function proveSent(
   env: GravityEnv,
   request: Request,
   account: AccountRow,
-  input: { instanceId: unknown; phoneId: unknown; chatId: string; messageId: string },
+  input: { instanceId: unknown; phoneId: unknown; chatId: string; messageId: string; cli?: boolean; wake?: boolean },
   now: number,
   waitUntil?: CloudWaitUntil,
 ): Promise<ProofAnswer> {
@@ -97,6 +97,13 @@ async function proveSent(
   if (computer && readFirstProof(computer.ad_first_proof)?.messageId === input.messageId) await countStoredFirstProof(env, account, computer, now);
   // A repeat (a second device, or a retry of a request cut short): its window set back if the cut lost it.
   if (await repeatOfCountedMessage(env, account, input.messageId, now)) return refused("repeat");
+  // Wake messages are themselves the existing Start proof. A live CLI
+  // renewal must match a recent, independently reported PTY submit.
+  if (!input.wake && (copy.cli || input.cli)) {
+    if (!instanceId || !copy.cli || !await env.DB.prepare(
+      "select 1 from cloud_cli_activity where user_id = ? and instance_id = ? and session_id = ? and submit_id = ? and submitted_at >= ?"
+    ).bind(userId, instanceId, input.chatId, input.messageId, now - 60_000).first()) return refused("not_cloud");
+  }
   if (saved) return countAdProof(env, account, { chatId: input.chatId, turnId: `msg:${input.messageId}`, kind: "sent", freeModel, messageId: input.messageId, message: { unsaved: false }, ...targets }, now);
   // A chat no computer saved yet: a proof whose window ends in a few minutes (never past the whole window's),
   // a few a day on each target (`UNSAVED_CHAT_PROOFS_A_DAY`), a chat on a computer that holds the phone
@@ -120,7 +127,7 @@ export async function handleSent(request: Request, env: GravityEnv, userId: stri
   const ids = proofIds(body.chatId, body.messageId);
   if (!ids) return badRequest("Name the chat and the message.");
   const account = await loadAccount(env, userId, now);
-  const { noRoom: _noRoom, ...answer } = await proveSent(env, request, account, { instanceId: body.instanceId, phoneId: body.phoneId, ...ids }, now, waitUntil);
+  const { noRoom: _noRoom, ...answer } = await proveSent(env, request, account, { instanceId: body.instanceId, phoneId: body.phoneId, cli: body.cli === true, ...ids }, now, waitUntil);
   return json(answer satisfies CloudAdProofAnswer);
 }
 
@@ -254,7 +261,7 @@ export async function proveWakeMessage(env: GravityEnv, request: Request, accoun
   if (!ids) return null;
   try {
     if (!(await pricingV3Reaches(env, account.user_id, await pricingV3Mode(env)))) return null;
-    return await proveSent(env, request, account, { instanceId: computer.instance_id, phoneId: null, ...ids }, now, waitUntil);
+    return await proveSent(env, request, account, { instanceId: computer.instance_id, phoneId: null, wake: true, ...ids }, now, waitUntil);
   } catch (error) {
     reportCloudFailure("cloud.ad_price.wake_proof_failed", { message: error instanceof Error ? error.message : "unknown" });
     return null;

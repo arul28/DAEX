@@ -1168,6 +1168,7 @@ type PtyEntry = CliPromptDraft & {
   cliLaunchPending?: boolean;
   /** The caller's create args, to start the CLI again after a sign-in. Tracked agent CLIs only. */
   signInRelaunchArgs?: PtyCreateArgs | null;
+  unconfirmedOpening?: CliOpeningSubmit;
   /** `fresh` for a new launch (its relaunch keeps nothing of this run), `resume` for a resume. */
   signInRelaunchMode?: "fresh" | "resume";
   /** Stops the signed-out screen watch: the first message went in. */
@@ -7654,6 +7655,7 @@ export function createPtyService({
   const activityListeners = new Set<(event: TrackedCliTurnActivity) => void>();
   const publishCliActivity = (entry: PtyEntry, events: CliTurnActivity[]): void => {
     if (!entry.tracked || entry.authOnly || !events.length) return;
+    entry.unconfirmedOpening = undefined;
     entry.cliAdTurn = cliAdTurnOf(events[events.length - 1]!);
     try { sessionService.notifyChanged(entry.sessionId); } catch (error) {
       logger.warn("pty.cli_turn_notify_failed", { sessionId: entry.sessionId, error: String(error) });
@@ -8990,7 +8992,7 @@ export function createPtyService({
     if (pid != null) await waitForProcessExit(pid, AGENT_CLI_RESTART_EXIT_WAIT_MS);
     await service.create(
       { ...original, sessionId: entry.sessionId, allowNewSessionId: true, freshRun: true },
-      { signInRelaunch: entry.signInRelaunchMode ?? "resume" },
+      { signInRelaunch: entry.signInRelaunchMode ?? "resume", openingSubmit: entry.unconfirmedOpening },
     );
   };
 
@@ -9927,6 +9929,7 @@ export function createPtyService({
     promptAtLaunch = false,
     neverPrompted = false,
     wake?: AgentChatEventMetadata,
+    humanPrompt?: { origin: CliHumanOrigin; text: string },
   ): { flight: Promise<PtyCreateResult>; created: boolean } => {
     let flight = resumeRuntimeFlights.get(session.id);
     if (flight) return { flight, created: false };
@@ -9948,7 +9951,7 @@ export function createPtyService({
       args: resumeLaunch.args,
       ...(resumeLaunch.env ? { env: resumeLaunch.env } : {}),
       ...(resumeLaunch.droidSettings ? { droidSettings: resumeLaunch.droidSettings } : {}),
-      ...(promptAtLaunch ? { promptSubmittedAtLaunch: true } : {}),
+      ...(promptAtLaunch ? { promptSubmittedAtLaunch: true, firstPrompt: humanPrompt?.text } : {}),
       ...(neverPrompted ? { reopenNeverPrompted: true } : {}),
       // `resumeLaunch.initialInput` is deliberately NOT forwarded. On a fresh
       // launch it means "deliver this after the TUI starts", and `create()`
@@ -9957,7 +9960,10 @@ export function createPtyService({
       // same text through `writeSubmittedText`, which reports delivery failure
       // to the user instead of logging and moving on. Forwarding it here would
       // write the prompt twice.
-    }, { wake: promptAtLaunch ? wake : undefined });
+    }, {
+      wake: promptAtLaunch ? wake : undefined,
+      continuedSubmit: promptAtLaunch && humanPrompt ? { origin: humanPrompt.origin, messageId: randomUUID() } : undefined,
+    });
     resumeRuntimeFlights.set(session.id, flight);
     void flight
       .finally(() => {
@@ -10248,6 +10254,7 @@ export function createPtyService({
         signInRelaunch?: "fresh" | "resume";
         /** Only a verified Work composer or person-started Cloud boot supplies this. */
         openingSubmit?: CliOpeningSubmit;
+        continuedSubmit?: CliOpeningSubmit;
         /** Host-only origin for a wake embedded in the resume command. */
         wake?: AgentChatEventMetadata;
         /** Private sign-in PTY. Only an internal caller can set this. */
@@ -11970,10 +11977,11 @@ export function createPtyService({
       // Claude off Windows) is typed by no one, so it names the session here;
       // otherwise the person's second prompt would.
       const launchFirstPrompt = (runtimeCliLaunch?.initialPrompt ?? effectiveArgs.firstPrompt)?.trim() ?? "";
+      entry.unconfirmedOpening = internal.continuedSubmit ?? (!existingSession || freshSignInRelaunch ? internal.openingSubmit : undefined);
       const noteOpeningSubmit = () => {
-        const opening = internal.openingSubmit;
+        const opening = entry.unconfirmedOpening;
         const turn = entry.cliTurn;
-        if (!opening || !turn || existingSession || entry.cliReportOrigin || turn.activeSubmit
+        if (!opening || !turn || entry.authOnly || entry.cliReportOrigin || turn.activeSubmit
           || !launchFirstPrompt || isProviderSlashCommandInput(launchFirstPrompt)) return;
         turn.pendingSubmit = { origin: opening.origin, submittedAt: Date.now(), turnId: opening.messageId ?? sessionId };
       };
@@ -11987,7 +11995,7 @@ export function createPtyService({
       }
       // The launch's first prompt is the person's, sent by no keystroke here.
       if (argvFirstPrompt && entry.cliTurn) {
-        noteOpeningSubmit();
+        if (launchedDirectCommand) noteOpeningSubmit();
         entry.cliLastSentPrompt = sanitizeTrackedCliPromptSeed(argvFirstPrompt) || null;
         showSentPromptAsPreview(entry, argvFirstPrompt);
       }
@@ -12288,7 +12296,7 @@ export function createPtyService({
           if (entry.cliTurn?.pendingSubmit && Date.now() - entry.cliTurn.pendingSubmit.submittedAt > CLI_TURN_HOOK_OVERDUE_MS) {
             entry.cliTurn.pendingSubmit = null;
           }
-          const work = runtimeState === "running" && entry.cliTurn?.pendingSubmit && cliWorkIndicator(stripAnsi(data));
+          const work = runtimeState === "running" && entry.cliTurn?.pendingSubmit && cliWorkIndicator(stripAnsi(data), entry.cliTurn.pendingSubmit);
           if (entry.cliTurn && (runtimeState !== prevState || work)) noteHeuristicCliRuntimeState(entry, runtimeState);
           if (work && entry.cliTurn) publishCliActivity(entry, cliTurnActivity(entry.cliTurn, null, Date.now(), randomUUID, true));
         }
@@ -12386,6 +12394,7 @@ export function createPtyService({
           // runs a script's lines out of order. A carriage return is Enter.
           const typed = selectedWindowsShellKind && toolTypeHint === "shell" ? line.replace(/\r?\n/g, "\r") : line;
           pty.write(`${typed}\r`);
+          if (argvFirstPrompt) noteOpeningSubmit();
           setRuntimeState(sessionId, "running");
           scheduleIdleTransition(sessionId);
         } catch (err) {
@@ -13232,6 +13241,7 @@ export function createPtyService({
         promptAtLaunch,
         builtResume.neverPrompted,
         wake,
+        cliOrigin ? { origin: cliOrigin, text } : undefined,
       );
       const created = await flight;
       // Held from launch: an exit removes the entry from the map, and the

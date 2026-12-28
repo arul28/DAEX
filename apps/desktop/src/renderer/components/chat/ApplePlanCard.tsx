@@ -58,7 +58,7 @@ import { showToast } from "../app/toast/toastStore";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { moveMenuFocus } from "../ui/ContextMenu";
 import { Z_LAYERS } from "../ui/zLayers";
-import { CardError, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { CardError, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
 import { MachineAvatar, machineFormFactor, machinePlatform } from "../remoteTargets/MachineIdentity";
 import { CloudLogo } from "../remoteTargets/cloudBrand";
 import { BrandMark } from "../terminals/workToolBrandMarks";
@@ -530,6 +530,8 @@ function WhereArt({ kind }: { kind: DevicePickKind }) {
 }
 
 export function ApplePlanComposer({
+  request,
+  chatProvider,
   card,
   responding,
   error,
@@ -538,6 +540,7 @@ export function ApplePlanComposer({
   onClose,
 }: {
   request: PendingInputRequest;
+  chatProvider: string | null;
   card: ApplePlanCardMetadata;
   responding: boolean;
   error: string | null;
@@ -545,11 +548,12 @@ export function ApplePlanComposer({
   onDecline: () => void | Promise<boolean>;
   /** Closes it with no answer, which is not a No. Absent: non-`where` cards fall back to "Not now", while `where` cards hide the X button rather than declining. */
   onClose?: () => void | Promise<boolean>;
-  chatProvider?: string | null;
 }) {
   // "Where should iPhone work run?": one card for building, running and testing.
   const where = card.where ?? null;
-  const chatAsker = usePromptCardAsker(null);
+  const { family } = useCardAsker(request.source, chatProvider);
+  // Without a session provider, "ade" and "acp" identify only the transport.
+  const chatAsker = usePromptCardAsker(family === "ade" || family === "acp" ? null : family);
   const asker = where?.helper ? { name: where.askerName ?? "A helper", face: <Robot size={15} weight="duotone" aria-hidden /> } : chatAsker;
   const [scope, setScope] = useState<DevicePickScope>(where?.defaultScope ?? "chat");
   const checkAgain = card.options.find((opt) => opt.id === "check-again") ?? null;

@@ -632,14 +632,14 @@ func cloudHeldPhoneId(sessionId: String, named: String?, phoneOn: Bool, status: 
 /// one that holds the cloud iPhone. Sent only while the account state has
 /// `pricing` (read again on every account read; a 404 is never remembered).
 /// Only for human chat sends and confirmed interactive CLI prompts. An account call, no pin. Fire and forget.
-@MainActor func cloudNoteMessageSent(instanceId: String?, sessionId: String, messageId: String) {
+@MainActor func cloudNoteMessageSent(instanceId: String?, sessionId: String, messageId: String, cli: Bool = false) {
   guard let pricing = cloudPricing(), pricing.ads.available else { return }
   Task { @MainActor in
     let phoneId = await cloudHeldPhoneId(sessionId: sessionId)
     guard instanceId != nil || phoneId != nil,
           let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { return }
     do {
-      try await client.sponsoredSent(instanceId: instanceId, phoneId: phoneId, chatId: sessionId, messageId: messageId)
+      try await client.sponsoredSent(instanceId: instanceId, phoneId: phoneId, chatId: sessionId, messageId: messageId, cli: cli)
     } catch {
       cloudSponsoredLog.notice("ad proof (sent) failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
     }

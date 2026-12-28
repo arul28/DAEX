@@ -302,7 +302,6 @@ type EnvironmentOutcome = "ok" | "failed" | "empty";
 type SetupShort = { short: "disk" | "memory"; steps: LaneEnvInitProgress["steps"]; error: string };
 
 type LaunchRuntime = LaneSetupCardState & QueuedDeliveryState & {
-  openingSubmit?: CliOpeningSubmit;
   abort: AbortController;
   /** Cloud checks sign-in during checkout. Only agent creation waits for it. */
   beforeAgent?: (signal: AbortSignal) => Promise<ChatLaunchArgs>;
@@ -1540,7 +1539,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       ...(stageOf(record, "environment")?.status === "running" ? { env: { DAEX_LANE_SETUP: "running" } } : {}),
       ...(record.laneConfig?.linearIssue ? { linearIssues: [record.laneConfig.linearIssue] } : {}),
       runtimeCliLaunch: { permissionMode: "default", ...controls, provider, model: cli?.model ?? snapshot.modelId, initialPrompt },
-    }, runtime.openingSubmit ? { openingSubmit: runtime.openingSubmit } : undefined);
+    }, record.openingSubmit ? { openingSubmit: record.openingSubmit } : undefined);
     if (runtime.abort.signal.aborted) {
       await pty.dispose({ sessionId: result.sessionId, ptyId: result.ptyId });
       throw new LaunchCancelledError();
@@ -1786,6 +1785,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       snapshot,
       chat,
       cli: args.cli,
+      ...(kind === "cli" && openingSubmit ? { openingSubmit } : {}),
       start,
       laneConfig,
       provider: args.provider ?? chat?.create.provider ?? null,
@@ -1798,7 +1798,6 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       roomMark: null,
     };
     records.set(launchId, record);
-    if (kind === "cli" && openingSubmit) runtimeFor(launchId).openingSubmit = openingSubmit;
     if (typeof beforeAgent === "function") runtimeFor(launchId).beforeAgent = beforeAgent;
     publish(record);
     logger.info("chat_launch.started", {

@@ -1172,9 +1172,8 @@ describe("ptyService", () => {
       }, actor === "person" ? { openingSubmit: { origin: "cloud", messageId: "opening" } } : undefined);
       expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
       mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07");
-      const turn = service.getCliAdTurnSnapshot(sessionId);
-      if (actor === "person") expect(turn).toMatchObject({ turnId: "opening", active: true });
-      else expect(turn).toBeNull();
+      expect(service.getCliAdTurnSnapshot(sessionId)).toEqual(
+        actor === "person" ? expect.objectContaining({ turnId: "opening", active: true }) : null);
     });
 
     it("correlates stamped Codex Enter with OSC, excluding automatic writes, startup replay and the late Stop hook", async () => {
@@ -1206,10 +1205,10 @@ describe("ptyService", () => {
       const { service, sessionService, logger, mockPty, token, created: { sessionId } } = await hookedCli("typed");
       const shared = { sessionService, ptyService: service, isTrackedAgentCliSession: () => true, isDisposed: () => false };
       const wakes = createAgentCliWakes({
-        ...shared, logger: logger as never, messageSession: async () => {}, notifyParentOfCliChildSpawn: () => {},
+        ...shared, hasBlockingCliCard: () => false, logger: logger as never, messageSession: async () => {}, notifyParentOfCliChildSpawn: () => {},
       });
       const typing = createAgentCliTyping({
-        ...shared, getChatWaits: () => null, expandMentions: async ({ text }) => ({ text }), ...wakes,
+        ...shared, getChatWaits: () => null, preparePrompt: async (_row, { text }) => text, ...wakes,
       });
       const submits: string[] = [];
       service.onCliTurnActivity((event) => { if (event.kind === "cliTurnSubmit") submits.push(event.origin); });
@@ -5760,13 +5759,14 @@ describe("ptyService", () => {
       const notifyParentOfCliChildSpawn = vi.fn();
       const wakes = createAgentCliWakes({
         ...common, logger, notifyParentOfCliChildSpawn,
+        hasBlockingCliCard: () => false,
         messageSession: async () => { throw new Error("Unexpected chat send"); },
       });
       const arm = vi.fn();
       const { typeIntoAgentCliWhenFree } = createAgentCliTyping({
         ...common,
         getChatWaits: () => ({ arm, list: async () => [], hasCliTextsInFlight: () => false }) as never,
-        expandMentions: async ({ text }) => ({ text }),
+        preparePrompt: async (_row, { text }) => text,
         deliverWakeToSession: wakes.deliverWakeToSession,
         agentCliTypingDeferred: wakes.agentCliTypingDeferred,
       });

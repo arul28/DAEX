@@ -264,12 +264,6 @@ struct WorkChatStartCalls {
       targetProjectRootPath: scope.projectRootPath,
       commandId: commandId
     )
-    // The opening turn can precede the subscription. Share the host's
-    // opening id so a live submit and this receipt cannot count twice.
-    if !request.rawText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"),
-       let instanceId = sync.cloudServerInstance(fleetKey: target.machineKey)?.id {
-      cloudNoteMessageSent(instanceId: instanceId, sessionId: result.sessionId, messageId: result.sessionId)
-    }
     return result.session ?? TerminalSessionSummary(
       id: result.sessionId,
       laneId: laneId,

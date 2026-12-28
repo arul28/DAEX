@@ -61,7 +61,7 @@ export type CliTurnActivity = ConfirmedSubmit & (
 export type TrackedCliTurnActivity = CliTurnActivity & { sessionId: string; laneId: string; provider: string | null };
 
 export type CliTurnState = {
-  pendingSubmit: HumanSubmit | null;
+  pendingSubmit: (HumanSubmit & { indicatorTail?: string }) | null;
   activeSubmit: ConfirmedSubmit | null;
   /** The best source this session has reported through; exact sources stick. */
   source: CliTurnSource;
@@ -317,7 +317,10 @@ export function reduceCliTurn(
       // makes it one now; otherwise a short turn ended unannounced and the
       // row never left Ready.
       const startsTurns = isHookCliTurnSource(state.source) || state.source === "opencode-events" || oscPromptedWork;
-      if (!startsTurns || state.turnAnnounced || !isExactCliTurnSource(origin)) return null;
+      if (!startsTurns || !isExactCliTurnSource(origin)) return null;
+      // Startup output may have announced the phase already. Corroborate
+      // a still-pending human submit without announcing a second turn.
+      if (state.turnAnnounced) return state.pendingSubmit ? transition("working", false) : null;
       state.turnAnnounced = true;
       return { from: "idle", to: "working", source: state.source, turnStartedAt: state.turnStartedAt, announce: true };
     }
@@ -375,6 +378,8 @@ export function cliTurnActivity(
   heuristicWork = false,
 ): CliTurnActivity[] {
   const active = turn.activeSubmit;
+  if (transition?.to === "idle" && !active && turn.submittedSinceEnd && !turn.oscWorkingSeen
+    && isOscCliTurnSource(transition.source)) return [];
   if (transition?.to === "idle") return finishCliActivity(turn, transition.endReason ?? "quiet", now);
   if (transition?.to === "needs-input" || transition?.from === "needs-input") {
     turn.pendingSubmit = null;
@@ -383,11 +388,11 @@ export function cliTurnActivity(
   const pending = turn.pendingSubmit;
   if (!pending || active || turn.phase !== "working") return [];
   const exact = isExactCliTurnSource(turn.source);
-  if (exact ? !transition?.announce : !heuristicWork) return [];
+  if (exact ? transition?.to !== "working" : !heuristicWork) return [];
   turn.pendingSubmit = null;
   if (now < pending.submittedAt || now - pending.submittedAt > CLI_TURN_HOOK_OVERDUE_MS) return [];
   const confirmed: ConfirmedSubmit = {
-    ...pending, turnId: pending.turnId ?? newId(), source: turn.source, confidence: exact ? "exact" : "heuristic",
+    origin: pending.origin, submittedAt: pending.submittedAt, turnId: pending.turnId ?? newId(), source: turn.source, confidence: exact ? "exact" : "heuristic",
   };
   turn.activeSubmit = confirmed;
   return [{ ...confirmed, kind: "cliTurnSubmit" }, { ...confirmed, kind: "cliTurnActive", active: true }];

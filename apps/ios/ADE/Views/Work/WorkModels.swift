@@ -287,7 +287,7 @@ struct WorkPendingApprovalModel: Identifiable, Equatable {
   var title: String? = nil
   /// The agent card descriptor (`providerMetadata.agentCard`): any provider's
   /// tool, command or file approval, or an MCP sign-in link, drawn on the
-  /// agent card frame. Nil on an older host: the strip above.
+  /// agent card frame. Older requests use a display-only fallback.
   var agentCard: WorkAgentCardModel? = nil
   var singleUseApproval: WorkSingleUseApproval? = nil
 }
@@ -495,7 +495,7 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   /// render "{Provider} asks" and tint per-provider. Optional because some
   /// legacy `structured_question` envelopes don't carry it.
   var source: String? = nil
-  /// Codex `isBlocking: false` steering. Missing/true locks the composer.
+  /// A non-blocking question leaves the composer available. Older hosts default to blocking.
   var blocking: Bool = true
   /// The host marked this card throw-away-able (`providerMetadata.dismissible`).
   ///
@@ -649,6 +649,13 @@ func workCardAskerName(_ scout: CtoBotAvatarContext?, provider: String?) -> Stri
   return workChatSurfaceProviderName(provider)
 }
 
+/// Approval and Apple Plan cards share the same attribution in both header sizes.
+func workCardAskerLine(_ scout: CtoBotAvatarContext?, provider: String?) -> String {
+  let name = workCardAskerName(scout, provider: provider)
+  if (scout?.name ?? "").isEmpty && name == "Agent" { return "Your agent asks" }
+  return "\(name) asks"
+}
+
 func workModelHandoffNoticeMessage(fromProvider: String, toProvider: String) -> String {
   let from = workChatSurfaceProviderName(fromProvider)
   let to = workChatSurfaceProviderName(toProvider)
@@ -697,14 +704,22 @@ func workCombineSteeringInput(session: Bool?, chatSummary: Bool?) -> Bool {
 }
 
 extension WorkPendingQuestionModel {
+  /// Apple plans come from the DAEX service. The session identifies the
+  /// requesting agent when the wire source only identifies that service.
+  var askerSource: String? {
+    let source = self.source?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if applePlanCard != nil, let source, ["ade", "daex"].contains(source.lowercased()) { return nil }
+    return source
+  }
+
   /// Header verb shown beside the provider logo: "{Provider} asks".
   var providerHeaderVerb: String {
-    workChatPendingInputHeaderVerb(source: source, fallbackProvider: nil, kind: "question", blocking: blocking)
+    workChatPendingInputHeaderVerb(source: askerSource, fallbackProvider: nil, kind: "question", blocking: blocking)
   }
 
   func providerHeaderVerb(fallbackProvider: String?, scout: CtoBotAvatarContext? = nil) -> String {
     workChatPendingInputHeaderVerb(
-      source: source,
+      source: askerSource,
       fallbackProvider: fallbackProvider,
       kind: "question",
       blocking: blocking,

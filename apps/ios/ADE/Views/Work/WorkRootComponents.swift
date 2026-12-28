@@ -1503,7 +1503,7 @@ struct WorkSessionListRow: View {
           Label("Workstream group", systemImage: "square.stack.3d.up")
         }
       }
-      if isChat {
+      if isChat || !includesSelect {
         ADEMenu {
           Button {
             PushNotificationService.shared.setMuted(!isMuted, sessionId: session.id)
@@ -1832,6 +1832,7 @@ struct WorkSessionActionsMenuContent: View {
   /// or the open chat), so this menu observes nothing itself.
   let row: WorkSessionListRow
   var includesSelect: Bool
+  var onRestartCli: (() -> Void)? = nil
 
   var body: some View {
     if workIsPendingChatCreationSession(row.session) {
@@ -1882,6 +1883,9 @@ struct WorkSessionActionsMenuContent: View {
       row.lifecycleMenuSection(status: status)
       row.handoffMenuSection
       row.agentMenuSection
+      if let onRestartCli {
+        Button("Restart agent session", systemImage: "arrow.clockwise", action: onRestartCli)
+      }
       row.laneMenuSection
       row.copyMenuSection
       row.destructiveMenuSection(status: status)

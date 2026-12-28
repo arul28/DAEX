@@ -16,6 +16,7 @@ import { BRAND } from "../../../shared/brand";
  */
 
 export type ChatLaunchRecord = {
+  openingSubmit?: import("../../../shared/sessionInputOrigin").CliOpeningSubmit;
   snapshot: ChatLaunchSnapshot;
   chat: ChatLaunchChatArgs | null;
   cli?: ChatLaunchArgs["cli"];

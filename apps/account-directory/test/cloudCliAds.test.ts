@@ -18,13 +18,13 @@ describe("Pricing v3 for tracked CLI copies", () => {
   let token: string;
   let gravity: string[];
   const setting = (key: string, value: string) => harness.insert("cloud_settings", { key, value, updated_at: NOW - DAY });
-  const request = (method: string, path: string, body?: Row) => {
+  const request = (method: string, path: string, body?: Row, host?: string) => {
     const req = new Request(`https://directory.test${path}`, {
       method,
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "cf-connecting-ip": "203.0.113.7", [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION },
+      headers: { ...(host ? { "x-ade-machine-key": host, "x-ade-instance": String(body?.instanceId) } : {}), authorization: `Bearer ${token}`, "content-type": "application/json", "cf-connecting-ip": "203.0.113.7", [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION },
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
-    Object.defineProperty(req, "cf", { value: { country: "US", regionCode: "TX", asn: 7922 } });
+    Object.defineProperty(req, "cf", { value: { country: "US", regionCode: "TX", asn: host ? 12345 : 7922 } });
     return handleCloudRequest(req, harness.env);
   };
   const ask = async (body: Row) => (await request("POST", "/cloud/sponsored/ad", {
@@ -34,6 +34,8 @@ describe("Pricing v3 for tracked CLI copies", () => {
   const timed = (body: Row) => ask({ phase: "timed", ...body });
   const routed = (body: Row = {}) => ask({ phase: "routed", instanceId: null, chatId: "chat-p", ...body });
   const sent = async (body: Row) => (await request("POST", "/cloud/sponsored/sent", { instanceId: INSTANCE, ...body })).json();
+  const reportCli = (id: string, submitId?: string) => request("PUT", "/cloud/sessions/key-cli/" + id,
+    { instanceId: INSTANCE, kind: "cli_activity", submitId }, "key-cli");
   const saveChat = (chatId: string) =>
     harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk", chat_id: chatId, instance_id: INSTANCE, r2_key: `chats/${chatId}`, updated_at: NOW });
   const saveTerminal = (sessionId: string, instanceId = INSTANCE, kind = "cli", parent: string | null = null) =>
@@ -111,19 +113,23 @@ describe("Pricing v3 for tracked CLI copies", () => {
 
   it("an existing lane backs a new CLI send and timed card before upload, then the reply and later saved proofs", async () => {
     setting("gravity_timed_cards", "all");
-    seedComputer(harness, { machine_key: "key-cli", multiplier_milli: 500 });
+    seedComputer(harness, { machine_key: "key-cli", multiplier_milli: 500, join_asn: 12345 });
     const cli = { chatId: "new-cli", messages: [], format: "cli_top" };
     expect((await sendAsk({ ...cli, instanceId: null })).reason).toBe("not_cloud");
-    expect(await sent({ chatId: cli.chatId, messageId: "first" })).toEqual({ counted: true });
+    expect(await sent({ chatId: cli.chatId, messageId: "first", cli: true })).toMatchObject({ reason: "not_cloud" });
     expect((await sendAsk({ ...cli, displayNow: true, messages })).ad).toMatchObject({ brand: "Neon" });
     clock += 15 * 60_000;
     expect((await timed(cli)).key).toBe(`timed:${clock}`);
     expect((await ask({ ...cli, phase: "reply" })).reason).toBe("not_cloud");
-    expect((await request("PUT", "/cloud/sessions/key-cli/new-cli", {
-      instanceId: INSTANCE, format: "text", text: "private terminal output", row: { kind: "cli", toolType: "codex" },
-    })).status).toBe(200);
+    expect((await reportCli("new-cli")).status).toBe(200);
     expect((await ask({ ...cli, phase: "reply" })).ad).toMatchObject({ brand: "Neon" });
     clock += HOUR;
+    expect(await sent({ chatId: cli.chatId, messageId: "second" })).toMatchObject({ reason: "not_cloud" });
+    expect((await request("PUT", "/cloud/sessions/key-cli/new-cli", {
+      kind: "cli_activity", instanceId: INSTANCE, submitId: "second",
+    })).status).toBe(404);
+    expect((await reportCli("new-cli", "second")).status).toBe(200);
+    expect((await reportCli("new-cli")).status).toBe(200);
     expect(await sent({ chatId: cli.chatId, messageId: "second" })).toEqual({ counted: true });
     expect(harness.rows("select turn_id from cloud_ad_proofs where chat_id = ? and turn_id = 'msg:second'", cli.chatId)).toHaveLength(1);
     for (const body of gravity) {
@@ -195,7 +201,7 @@ describe("Pricing v3 for tracked CLI copies", () => {
 
   it("CLI sends, timed cards and replies share proofs and slots without sharing terminal text or chat format counts", async () => {
     setting("gravity_timed_cards", "all");
-    seedComputer(harness, { multiplier_milli: 500 });
+    seedComputer(harness, { multiplier_milli: 500, machine_key: "key-cli" });
     seedComputer(harness, { instance_id: SECOND, multiplier_milli: 500 });
     saveChat("chat-1");
     saveTerminal("cli");
@@ -205,6 +211,8 @@ describe("Pricing v3 for tracked CLI copies", () => {
     for (const chatId of ["chat-1", "shell"]) expect((await sendAsk({ ...cli, chatId })).ad).toBeNull();
     expect((await sendAsk({ ...cli, instanceId: SECOND })).reason).toBe("not_cloud");
     expect(gravity).toHaveLength(0);
+    expect(await sent({ chatId: "cli", messageId: "cli-1" })).toMatchObject({ reason: "not_cloud" });
+    expect((await reportCli("cli", "cli-1")).status).toBe(200);
     expect(await sent({ chatId: "cli", messageId: "cli-1" })).toEqual({ counted: true });
     expect((await sendAsk({ ...cli, displayNow: true })).ad).toMatchObject({ brand: "Neon" });
     clock += 15 * 60_000;
@@ -220,6 +228,7 @@ describe("Pricing v3 for tracked CLI copies", () => {
     }
     for (const turnId of ["turn-1", card.key, card.key]) await request("POST", "/cloud/sponsored/hide", { chatId: "cli", turnId });
     const report = await sponsoredAbReport(harness.env, clock, 1);
+    expect(report.unallocatedGravity?.impressions).toBe(50);
     expect(report.cliTop).toMatchObject({ requests: 2, fills: 2, hides: 2, gravity: { impressions: 2 } });
     expect(report.arms.find((arm) => arm.format === "above_prompt")?.gravity?.impressions).toBe(0);
     expect(report.arms.map(({ requests }) => requests)).toEqual([0, 0, 0]);
@@ -244,10 +253,13 @@ describe("Pricing v3 for tracked CLI copies", () => {
     expect(account.sponsoredCards?.routed?.parentChats).toContain("chat-p");
     expect((await routed()).reason).toBe("not_cloud");
     const parent = { instanceId: INSTANCE, ...(agent === "cli" ? { format: "cli_top", messages: [] } : {}) };
-    // The child cannot be covered before the brain uploads the first CLI copy.
+    // Either the live brain report or a rest copy establishes the child location.
     await routed(parent);
     expect(gravity).toHaveLength(0);
-    expect((await request("PUT", `/cloud/sessions/key-${CHILD}/lane-cli`, {
+    if (agent === "cli") {
+      const key = "key-" + CHILD;
+      expect((await request("PUT", "/cloud/sessions/" + key + "/lane-cli", { kind: "cli_activity", instanceId: CHILD }, key)).status).toBe(200);
+    } else expect((await request("PUT", "/cloud/sessions/key-" + CHILD + "/lane-cli", {
       instanceId: CHILD, format: "text", text: "private terminal output",
       row: { kind: "cli", toolType: "codex", parentChatId: "chat-p", spawnKind: "subagent" },
     })).status).toBe(200);

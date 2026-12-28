@@ -642,8 +642,9 @@ extension CloudServerClient {
     let phoneId: String?
     let chatId: String
     let messageId: String
+    let cli: Bool
 
-    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, messageId }
+    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, messageId, cli }
 
     func encode(to encoder: Encoder) throws {
       var c = encoder.container(keyedBy: CodingKeys.self)
@@ -651,6 +652,7 @@ extension CloudServerClient {
       try c.encodeIfPresent(phoneId, forKey: .phoneId)
       try c.encode(chatId, forKey: .chatId)
       try c.encode(messageId, forKey: .messageId)
+      if cli { try c.encode(true, forKey: .cli) }
     }
   }
   private struct CloudSponsoredAdRequest: Encodable {
@@ -779,9 +781,14 @@ extension CloudServerClient {
 
   /// `POST /cloud/sponsored/sent`: a person sent a message in a chat that uses
   /// DAEX Cloud (Pricing v3's proof). 404 while Pricing v3 doesn't reach the account.
-  func sponsoredSent(instanceId: String?, phoneId: String?, chatId: String, messageId: String) async throws {
-    let body = try JSONEncoder().encode(SentBody(instanceId: instanceId, phoneId: phoneId, chatId: chatId, messageId: messageId))
-    _ = try await send("POST", "cloud/sponsored/sent", body: body)
+  func sponsoredSent(instanceId: String?, phoneId: String?, chatId: String, messageId: String, cli: Bool) async throws {
+    struct Receipt: Decodable { let reason: String? }
+    let body = try JSONEncoder().encode(SentBody(instanceId: instanceId, phoneId: phoneId, chatId: chatId, messageId: messageId, cli: cli))
+    for delay in [0, 500, 2_000] {
+      if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+      let data = try await send("POST", "cloud/sponsored/sent", body: body)
+      guard cli, try JSONDecoder().decode(Receipt.self, from: data).reason == "not_cloud" else { break }
+    }
   }
 
   /// `POST /cloud/sponsored/started`: a person pressed Start, Wake or Try
