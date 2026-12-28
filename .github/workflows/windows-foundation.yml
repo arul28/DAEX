@@ -211,6 +211,7 @@ jobs:
           src/main/services/lanes/deletedLaneSnapshots.test.ts
           src/main/services/chat/piSession.test.ts
           src/main/services/computerUse/artifactMediaServer.test.ts
+          src/main/services/cua/copilot/copilotNative.test.ts
           src/shared/pathCase.test.ts
           src/shared/pathContainment.test.ts
           src/shared/artifactStreamUrl.test.ts
