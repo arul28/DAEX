@@ -36,7 +36,7 @@ import { computersJoiningLaunches } from "./launches";
 import { computersInJobs, liveJobSql } from "./jobs";
 import { KEEP_AWAKE_STATE_COMMAND, onlyTimerKeepsAwake } from "./computerCommands";
 import { ASK_SIGN_IN_AFTER_MS, computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
-import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
+import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, resolveCloudAccountTracks, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
 import {
   withBotLinks,
   PENDING_TIMEOUT_MS,
@@ -721,10 +721,13 @@ async function updateKeptAwakeByTimer(env: CloudEnv, provider: CloudProvider, co
     where instance_id in (select value from json_each(?)) and busy = 1 and running_agents = 0 and coalesce(agents_quiet_since, reported_at) <= ?
   `).bind(JSON.stringify(awake.map((computer) => computer.instance_id)), now - NO_AGENT_WORK_MS).all<{ instance_id: string }>()).results ?? [];
   const quiet = new Set(rows.map((row) => row.instance_id));
+  const eligible = await withoutJoiningOrInJob(env, awake.filter((entry) => quiet.has(entry.instance_id)), now, "none");
+  if (!eligible.length) return;
   const targets = await readUpdateTargets(env);
+  const tracks = await resolveCloudAccountTracks(env, eligible.map((computer) => computer.user_id), now);
   const behind: Array<{ computer: TickComputer; target: string }> = [];
-  for (const computer of await withoutJoiningOrInJob(env, awake.filter((entry) => quiet.has(entry.instance_id)), now, "none")) {
-    await followAccountTrack(env, computer, now, { targets });
+  for (const computer of eligible) {
+    await followAccountTrack(env, computer, now, { targets, tracks });
     const target = automaticUpdateTarget(computer, targets, now);
     if (target) behind.push({ computer, target });
   }
