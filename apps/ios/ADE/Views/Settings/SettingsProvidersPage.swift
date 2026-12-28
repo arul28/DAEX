@@ -507,10 +507,10 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   /// The one live computer that wants a sign-in, the workspace owner first: that
   /// is the computer this phone can sign in on.
   var liveProblem: Place? {
-    guard ProviderAccountProvider(rawValue: id) == nil else { return nil }
+    let perComputer = ProviderAccountProvider(rawValue: id) != nil
     let problems = places.filter {
       $0.computer.isLive && !$0.lastKnown
-        && ($0.state == .signIn || $0.state == .attention || $0.state == .unknown)
+        && ($0.state == .attention || (!perComputer && $0.state == .signIn))
     }
     return problems.first { $0.computer.kind == .projectLink } ?? problems.first
   }
@@ -524,10 +524,9 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   }
 
   /// Nothing is signed in anywhere and no computer that answered has the tool.
-  /// Folded away under "Not set up".
   var isUnset: Bool {
     guard catalog == nil, signedInPlaces.isEmpty, liveProblem == nil else { return false }
-    if answeredLive == 0 { return checking.isEmpty && unchecked.isEmpty }
+    if answeredLive == 0 { return false }
     let answered = places.filter { $0.computer.isLive && !$0.lastKnown }
     return !answered.isEmpty && answered.allSatisfy { $0.state.isUnset }
   }
@@ -551,7 +550,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
   /// The amber line under the name: what the person has to do, and where.
   var problemLine: (text: String, tone: ADEKitTone)? {
-    if ProviderAccountProvider(rawValue: id) != nil || (cloudDetail != nil && liveProblem == nil) { return nil }
+    if liveProblem == nil && (ProviderAccountProvider(rawValue: id) != nil || cloudDetail != nil) { return nil }
     if let problem = liveProblem {
       let word = signsInAgain ? "Sign in again on" : "Sign in on"
       return ("\(word) \(problem.computer.name)", problem.state == .attention ? .crit : .warn)
@@ -559,15 +558,6 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
     // Only a computer that answered may say there is no sign-in.
     if answeredLive > 0, signedInPlaces.isEmpty, !isUnset { return ("No sign-in found", .warn) }
     return nil
-  }
-
-  /// What works first, then what asks for something, then what is not set up.
-  var rank: Int {
-    if isUnset { return 5 }
-    if liveProblem?.state == .attention { return 1 }
-    if liveProblem != nil { return 2 }
-    if signedInPlaces.isEmpty { return answeredLive > 0 ? 3 : 4 }
-    return 0
   }
 
   /// The providers the desktop tags as a preview tier.
@@ -588,7 +578,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
     for item in catalog where !entries.contains(where: { $0.id == item.provider }) {
       entries.append((id: item.provider, label: item.label))
     }
-    let built = entries.enumerated().map { offset, entry in
+    return entries.map { entry in
       var provider = one(id: entry.id, label: entry.label, computers: computers, model: model, cloudStatus: cloudStatus)
       if let item = catalog.first(where: { $0.provider == entry.id }) {
         provider.catalog = item
@@ -605,13 +595,8 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
         else { fact = nil }
         provider.cloudDetail = [models, fact].compactMap { $0 }.joined(separator: " · ")
       }
-      return (order: offset, provider: provider)
+      return provider
     }
-    return built
-      .sorted { lhs, rhs in
-        lhs.provider.rank == rhs.provider.rank ? lhs.order < rhs.order : lhs.provider.rank < rhs.provider.rank
-      }
-      .map(\.provider)
   }
 
   @MainActor
@@ -751,7 +736,7 @@ struct SettingsEverywhereProvidersList: View {
   var onToast: ((ADEToastMessage) -> Void)? = nil
   @EnvironmentObject private var fleet: MachineFleet
   @Environment(\.duoLayout) private var duo
-  @State private var unsetShown = false
+  @State private var destinationId: String?
   @State private var signingIn: SettingsEverywhereProvider?
   /// The width the list has, measured, so the grid shows only where two
   /// cards fit side by side.
@@ -781,61 +766,31 @@ struct SettingsEverywhereProvidersList: View {
       hasConnection: connections.hasLoaded && connections.loadError == nil
         ? connections.connections.contains { $0.whereScope.allowsCloud } : nil
     )
-    // With no computer inventory, keep the account catalog in the same list.
-    // Other providers may still be configured on computers that are offline.
-    let foldOthers = providers.contains { $0.catalog != nil || $0.answeredLive > 0 || !$0.places.isEmpty }
-    let set = providers.filter { !foldOthers || !$0.isUnset }
-    let unset = foldOthers ? providers.filter(\.isUnset) : []
+    // Keep the same rows in catalogue order while computers and the account
+    // answer. A provider can always be opened, including before first use.
     let unchecked = settingsProviderUncheckedNames(providers)
 
-    // The catalogue exists before any computer answers. Keep last-known
-    // sign-ins visible, but avoid a spinner for every unanswered provider.
-    let hasResults = providers.contains { $0.answeredLive > 0 || !$0.places.isEmpty }
     if let computer = projectLink, let error = model.read(for: computer.id)?.error {
       SettingsReadErrorCard(title: "Couldn't read the providers on \(computer.name).", message: error, retry: reload)
     }
-    if !set.isEmpty {
-      ADESettingsSection {
-        if showsGrid {
-          grid(set)
-        } else {
-          VStack(spacing: 9) {
-            ForEach(set) { provider in
-              row(provider).adeKitCard(padding: nil, radius: 16)
-            }
+    ADESettingsSection {
+      if showsGrid {
+        grid(providers)
+      } else {
+        VStack(spacing: 9) {
+          ForEach(providers) { provider in
+            row(provider).adeKitCard(padding: nil, radius: 16)
           }
         }
       }
-      .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { listWidth = $0 }
     }
-
-    if !unset.isEmpty {
-      ADESettingsSection(
-        "Not set up · \(unset.count)",
-        symbol: "circle.dashed",
-        tint: .slate,
-        trailing: {
-          Button(unsetShown ? "Hide" : "Show") { unsetShown.toggle() }
-            .buttonStyle(ADEKitButtonStyle())
-            .accessibilityLabel(unsetShown
-              ? "Hide the providers that are not set up"
-              : "Show the providers that are not set up")
-        }
-      ) {
-        if unsetShown, showsGrid {
-          grid(unset)
-        } else {
-          ADESettingsRows {
-            if unsetShown {
-              ForEach(unset) { provider in row(provider) }
-            } else {
-              SettingsProviderUnsetSummaryRow(providers: unset, unchecked: unchecked)
-            }
-          }
-        }
+    .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { listWidth = $0 }
+    .navigationDestination(item: $destinationId) { id in
+      if let provider = providers.first(where: { $0.id == id }) {
+        detail(provider)
       }
-      .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { listWidth = $0 }
-    } else if !unchecked.isEmpty && hasResults {
+    }
+    if !unchecked.isEmpty {
       ADESettingsNotice(message: settingsProviderUncheckedNote(unchecked), tone: .neutral)
     }
 
@@ -891,7 +846,7 @@ struct SettingsEverywhereProvidersList: View {
   /// under the link, never inside it.
   private func card(_ provider: SettingsEverywhereProvider) -> some View {
     VStack(spacing: 0) {
-      NavigationLink { detail(provider) } label: {
+      Button { destinationId = provider.id } label: {
         SettingsProviderEverywhereCard(provider: provider)
       }
       .buttonStyle(ADEPressableCardStyle())
@@ -928,7 +883,7 @@ struct SettingsEverywhereProvidersList: View {
   private func row(_ provider: SettingsEverywhereProvider) -> some View {
     if canSignIn(provider) {
       HStack(spacing: 10) {
-        NavigationLink { detail(provider) } label: {
+        Button { destinationId = provider.id } label: {
           SettingsProviderEverywhereRow(provider: provider, showsTrailing: false)
         }
         .buttonStyle(ADEKitRowButtonStyle())
@@ -942,7 +897,7 @@ struct SettingsEverywhereProvidersList: View {
           .padding(.trailing, ADEKit.inset)
       }
     } else {
-      NavigationLink { detail(provider) } label: {
+      Button { destinationId = provider.id } label: {
         SettingsProviderEverywhereRow(provider: provider, showsTrailing: true)
       }
       .buttonStyle(ADEKitRowButtonStyle())
@@ -1005,38 +960,6 @@ func settingsProviderUncheckedNames(_ providers: [SettingsEverywhereProvider]) -
 func settingsProviderUncheckedNote(_ names: [String]) -> String {
   let shown = names.count > 2 ? "\(names.count) computers" : names.joined(separator: ", ")
   return "Not checked: \(shown)"
-}
-
-/// The one row the folded "Not set up" group shows: the makers' marks, the
-/// count, and which computers nobody could ask.
-struct SettingsProviderUnsetSummaryRow: View {
-  let providers: [SettingsEverywhereProvider]
-  let unchecked: [String]
-
-  var body: some View {
-    HStack(spacing: 12) {
-      ADEBrandTileStack(brands: providers.map { ADEBrand.provider($0.id) }, size: 24, limit: 8)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(providers.count == 1
-          ? "1 provider is not set up on your computers"
-          : "\(providers.count) providers are not set up on your computers")
-          .font(.system(size: 13))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-        if !unchecked.isEmpty {
-          Text(settingsProviderUncheckedNote(unchecked))
-            .font(.system(size: 12.5))
-            .foregroundStyle(ADEColor.textMuted)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      Spacer(minLength: 0)
-    }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 11)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .combine)
-  }
 }
 
 /// The name line of a provider, as the desktop's tile draws it
@@ -1111,7 +1034,7 @@ private struct SettingsProviderStateLine: View {
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
     } else if provider.isUnset {
-      Text("Requires a computer")
+      Text("Not set up")
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textMuted)
         .lineLimit(1)
@@ -1426,7 +1349,7 @@ struct SettingsProviderDetailPage: View {
   @StateObject private var directory = ProviderAccountsMachineDirectory()
   /// Pin the chosen target. A disconnect must never move account actions
   /// to the first available computer.
-  @State private var accountsComputerId: String?
+  @State private var accountsComputer: SettingsProviderComputer?
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @State private var signingIn = false
   @State private var usage: SettingsProviderHeroUsage?
@@ -1944,10 +1867,18 @@ struct SettingsProviderDetailPage: View {
     computers.filter { $0.kind != .cloud || cloudOffered }
   }
 
-  private var selectedId: String? {
-    accountsComputerId ?? choices.first(where: \.isLive)?.id
-      ?? choices.first(where: { $0.kind == .cloud })?.id ?? choices.first?.id
+  private var selectedComputer: SettingsProviderComputer? {
+    guard let pinned = accountsComputer else {
+      return choices.first(where: \.isLive) ?? choices.first(where: { $0.kind == .cloud }) ?? choices.first
+    }
+    if let match = choices.first(where: { $0.id == pinned.id }) { return match }
+    if let key = pinned.colorKey, let match = choices.first(where: { $0.colorKey == key }) { return match }
+    if pinned.id == "open-checkout", let link = choices.first(where: { $0.kind == .projectLink }),
+       link.name == pinned.name { return link }
+    return nil
   }
+
+  private var selectedId: String? { selectedComputer?.id }
 
   private func accountHost(for computer: SettingsProviderComputer) -> ProviderAccountsHost? {
     guard computer.isLive else { return nil }
@@ -1963,11 +1894,13 @@ struct SettingsProviderDetailPage: View {
 
   @ViewBuilder
   private func machineDetails(_ account: ProviderAccountProvider) -> some View {
-    let selected = choices.first { $0.id == selectedId }
+    let selected = selectedComputer
     SettingsProviderHeroBanner(
       providerId: provider.id, title: provider.label, subtitle: selected?.name ?? "Choose a computer"
     )
-    .onAppear { if accountsComputerId == nil { accountsComputerId = selected?.id } }
+    .onChange(of: selected?.id, initial: true) {
+      if let selected { accountsComputer = selected }
+    }
 
     if choices.count > 1 || selected == nil && !choices.isEmpty {
       machineBar
@@ -1979,17 +1912,25 @@ struct SettingsProviderDetailPage: View {
       }
       modelsSection(models: catalogModels)
     } else if let selected {
-      if let host = accountHost(for: selected), host.supportsProviderAccounts {
-        let machine = directory.machine(id: selected.id, name: selected.name, host: host)
+      let host = accountHost(for: selected)
+      let live = host?.supportsProviderAccounts == true ? host : nil
+      let identity = accountsComputer?.identityColorKey ?? selected.identityColorKey
+      let known = live.map { directory.machine(id: identity, name: selected.name, host: $0) }
+        ?? directory.lastKnown(id: identity)
+      if let machine = known {
         ProviderAccountsInlineSection(
           provider: account, machine: machine, store: machine.store(for: account),
-          machineName: selected.name, canChange: host.canChangeProviderAccounts
+          machineName: selected.name, canChange: live?.canChangeProviderAccounts == true
         )
-        .id(selected.id)
-      } else if selected.isLive, let place = provider.places.first(where: { $0.id == selected.id }) {
-        ADESettingsRows { placeRow(place) }
-      } else {
+        .id(identity)
+        .disabled(live == nil)
+      }
+      if !selected.isLive {
         ADESettingsNotice(message: "\(selected.name) is offline. Accounts will be available when it reconnects.", tone: .neutral)
+      } else if let host, !host.supportsProviderAccounts {
+        ADESettingsNotice(message: SettingsPageCopy.updateADE(on: selected.name), tone: .neutral)
+      } else if live == nil {
+        ADESettingsNotice(message: "Checking accounts on \(selected.name)…", tone: .neutral)
       }
       if selected.kind == .projectLink { projectSection }
       if selected.isLive, let status = model.read(for: selected.id)?.status {
@@ -2009,7 +1950,7 @@ struct SettingsProviderDetailPage: View {
       if !own.isEmpty {
         ADEMenu {
           ForEach(own) { computer in
-            Button { accountsComputerId = computer.id } label: {
+            Button { accountsComputer = computer } label: {
               Label(computer.name, systemImage: computer.id == selectedId ? "checkmark" : computer.symbol)
               Text(machineSummary(computer))
             }
@@ -2020,7 +1961,7 @@ struct SettingsProviderDetailPage: View {
         .accessibilityLabel("Choose computer")
       }
       if let cloud = choices.first(where: { $0.kind == .cloud }) {
-        Button { accountsComputerId = cloud.id } label: {
+        Button { accountsComputer = cloud } label: {
           choiceLabel(cloud, cloud: true)
         }
         .buttonStyle(.plain)

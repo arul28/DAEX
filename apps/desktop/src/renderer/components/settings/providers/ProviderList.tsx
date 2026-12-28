@@ -25,7 +25,7 @@ import {
   type ProviderWhere,
 } from "./computers/computerSignInsModel";
 import { useComputerSignIns } from "./computers/useComputerSignIns";
-import { providerStatusFor } from "./descriptors";
+import { availableProviderDescriptors, providerStatusFor } from "./descriptors";
 import { providerSignedIn } from "./providerConnected";
 import { providerBrand } from "./providerBrand";
 import { providerSignIn } from "./providerSignInCommands";
@@ -33,6 +33,7 @@ import { ProviderTileView, providerListMark, type ProviderTileFact } from "./Pro
 import { normalizeProviderVersion } from "./providerUi";
 import { signInMachineWords } from "./signInSheetParts";
 import type { ProviderDescriptor, ProvidersViewContext } from "./types";
+import "../ProvidersSection.css";
 
 /**
  * One provider tile.
@@ -324,6 +325,31 @@ export function ProviderGrid({
   }
   for (const row of unset) children.push(card(row.descriptor, row.view, !open));
   return <div className="ade-pvl-grid">{children}</div>;
+}
+
+/** The same tiles for a computer that can't be asked: they claim nothing, and still open each provider's page. */
+export function UnreachableProviderGrid({ offline, onOpen }: { offline: boolean; onOpen: (id: string) => void }) {
+  return (
+    <section className="ade-pvl" id="ai-providers" data-settings-anchor="ai-providers">
+      <div className="ade-pvl-grid">
+        {availableProviderDescriptors().map((descriptor) => {
+          const brand = providerBrand(descriptor.id);
+          return (
+            <ProviderTileView
+              key={descriptor.id}
+              descriptor={descriptor}
+              state="unknown"
+              chipLabel={offline ? "Offline" : "Unavailable"}
+              chipTone={undefined}
+              facts={[]}
+              accent={brand.neutral ? "var(--color-fg)" : brand.accent}
+              onOpen={() => onOpen(descriptor.id)}
+            />
+          );
+        })}
+      </div>
+    </section>
+  );
 }
 
 /** The way to DAEX Cloud's own sign-ins. */

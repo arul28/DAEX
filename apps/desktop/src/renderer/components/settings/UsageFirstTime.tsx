@@ -3,7 +3,6 @@ import { BRAND } from "../../../shared/brand";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { providerColor } from "../usage/providerColors";
 import { SettingsEmptyPage, type SettingsEmptyPoint } from "./primitives/SettingsEmptyPage";
-import { useProvidersReachable } from "./useAccountProviders";
 import { useLeaveSettingsForHome } from "./useLeaveSettingsForHome";
 
 const POINTS: readonly SettingsEmptyPoint[] = [
@@ -50,7 +49,6 @@ function UsagePreview() {
 /** Settings › Usage before anyone has used anything: what the page is for, and how it fills. */
 export function UsageFirstTime() {
   const goHome = useLeaveSettingsForHome();
-  const providersReachable = useProvidersReachable();
   return (
     <SettingsEmptyPage
       art={<UsagePreview />}
@@ -60,9 +58,7 @@ export function UsageFirstTime() {
       actions={(
         <>
           <button type="button" className="ade-modern-btn" data-tone="primary" onClick={goHome}>Start your first task</button>
-          {providersReachable ? (
-            <button type="button" className="ade-modern-btn" onClick={() => navigateToAppTarget({ kind: "settings", tab: "agents" })}>Connect an AI plan</button>
-          ) : null}
+          <button type="button" className="ade-modern-btn" onClick={() => navigateToAppTarget({ kind: "settings", tab: "agents" })}>Connect an AI plan</button>
         </>
       )}
       points={POINTS}

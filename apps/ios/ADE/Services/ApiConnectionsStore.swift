@@ -624,13 +624,15 @@ extension CloudServerClient {
 }
 
 /// Clear user-facing error copy for API connection requests, never leaking secrets.
-func apiConnectionFailureMessage(_ error: Error, fallback: String) -> String {
+func apiConnectionFailureMessage(_ error: Error, fallback: String, existingConnection: Bool = false) -> String {
   if error is CancellationError { return "" }
   switch error as? CloudServerClient.Failure {
   case .unauthorized:
     return "Sign in to \(Brand.name) again, then try again."
   case .noAccess:
-    return "API connections aren’t available on this server yet."
+    return existingConnection
+      ? "That connection is no longer available."
+      : "API connections aren’t available on this server yet."
   case .refused(_, let message, _):
     return cloudPhoneWords(message) ?? fallback
   case .server(let status, let message):
@@ -777,7 +779,16 @@ final class ApiConnectionsStore: ObservableObject {
     guard let client = await syncService.cloudServerClient() else {
       throw CloudServerClient.Failure.unauthorized
     }
-    return try await client.discoverApiConnectionModels(draft: draft)
+    do {
+      return try await client.discoverApiConnectionModels(draft: draft)
+    } catch CloudServerClient.Failure.noAccess {
+      if nonEmptyTrimmed(draft.id) != nil {
+        Task { @MainActor [weak self] in
+          await self?.load(using: syncService, force: true)
+        }
+      }
+      throw CloudServerClient.Failure.noAccess
+    }
   }
 
   func testModel(draft: ApiConnectionDraft, model: String, using syncService: SyncService) async throws {
@@ -787,7 +798,16 @@ final class ApiConnectionsStore: ObservableObject {
     guard let client = await syncService.cloudServerClient() else {
       throw CloudServerClient.Failure.unauthorized
     }
-    try await client.testApiConnection(draft: draft, model: model)
+    do {
+      try await client.testApiConnection(draft: draft, model: model)
+    } catch CloudServerClient.Failure.noAccess {
+      if nonEmptyTrimmed(draft.id) != nil {
+        Task { @MainActor [weak self] in
+          await self?.load(using: syncService, force: true)
+        }
+      }
+      throw CloudServerClient.Failure.noAccess
+    }
   }
 
   @discardableResult
@@ -826,7 +846,12 @@ final class ApiConnectionsStore: ObservableObject {
         revision: revision
       )
     } catch let error as CloudServerClient.Failure {
+      let isExisting = nonEmptyTrimmed(draft.id) != nil && revision != "absent"
       if case .server(let status, _) = error, status == 409 || status == 412 {
+        Task { @MainActor [weak self] in
+          await self?.load(using: syncService, force: true)
+        }
+      } else if case .noAccess = error, isExisting {
         Task { @MainActor [weak self] in
           await self?.load(using: syncService, force: true)
         }
@@ -849,7 +874,10 @@ final class ApiConnectionsStore: ObservableObject {
     hasLoaded = true
     loadError = nil
     unsupported = false
-    AccountCloudLaunchStore.shared.apiConnectionsChanged(using: syncService)
+    AccountCloudLaunchStore.shared.apiConnectionsChanged(
+      using: syncService,
+      pruningConnectionId: saved.whereScope.allowsCloud ? nil : saved.id
+    )
     // Ensure we hold the latest server revision even if PUT omitted it.
     if saved.revision == nil {
       Task { @MainActor [weak self] in
@@ -886,7 +914,10 @@ final class ApiConnectionsStore: ObservableObject {
     inFlightLoad = nil
     loading = false
     connections.removeAll { $0.id == connection.id }
-    AccountCloudLaunchStore.shared.apiConnectionsChanged(using: syncService)
+    AccountCloudLaunchStore.shared.apiConnectionsChanged(
+      using: syncService,
+      pruningConnectionId: connection.id
+    )
   }
 }
 

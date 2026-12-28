@@ -36,6 +36,7 @@ import {
 } from "../shared/publishToGithubRequest";
 import { listModelDescriptorsForProvider, type ModelProviderGroup } from "../shared/modelRegistry";
 import { CLOUD_REMOTE_SIGN_IN, type CloudAccountSignIns, type CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
+import type { ApiConnection, ApiConnectionOperation } from "../shared/apiConnections";
 
 const SLOW_COPY_MS = 60_000;
 
@@ -299,6 +300,32 @@ export function applyBrowserMockProjectFlows(
     emitChatEvent: (sessionId: string, event: Record<string, unknown>) => void;
   },
 ): void {
+  // Exercise the same account-only setup as the iPhone preview. Only
+  // redacted summaries live in this tab, never key or header values.
+  if (params.has("mockApiConnections")) {
+    const previous = ade.adeCloud?.accountCall;
+    let connections: ApiConnection[] = params.get("mockApiConnections") === "sample" ? [{
+      id: "b937acd7-824e-4ace-9594-699ffd36e529", name: "Local Ollama", format: "ollama",
+      baseUrl: "http://localhost:11434/v1", where: { mode: "only", machines: ["mk_macbook"] },
+      models: ["llama3.2"], headerNames: [], revision: new Date().toISOString(),
+    }] : [];
+    ade.adeCloud = { ...ade.adeCloud, accountCall: async (call: { call: string; operation: ApiConnectionOperation }) => {
+      if (call.call !== "apiConnections") return previous?.(call);
+      if (params.get("mockApiConnections") === "offline") return { ok: false, message: "Couldn’t reach your account vault." };
+      const op = call.operation;
+      if (op.action === "list") return { ok: true, result: { connections } };
+      if (op.action === "models") return { ok: true, result: { models: ["example-chat", "example-reasoning"] } };
+      if (op.action === "save") {
+        const { id = crypto.randomUUID(), name, baseUrl, format, where, headers } = op.draft;
+        const connection = { id, name, baseUrl, format, where, models: op.models, testedModel: op.testedModel,
+          headerNames: headers.map(h => h.name), revision: new Date().toISOString() };
+        connections = [connection, ...connections.filter(item => item.id !== id)];
+        return { ok: true, result: { connection } };
+      }
+      if (op.action === "remove") connections = connections.filter(item => item.id !== op.id);
+      return { ok: true, result: { ok: true } };
+    } };
+  }
   if (params.has("mockWeb") && params.has("mockNoProjects")) {
     ade.cloudLaunches = mockCloudLaunches();
     if (ade.cloud && !ade.cloud.sendLaunchSignInCode) {

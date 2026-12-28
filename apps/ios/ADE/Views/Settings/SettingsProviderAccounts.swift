@@ -423,8 +423,8 @@ struct ProviderAccountsScreen: View {
       await store.load(refresh: true)
       await machine.loadQuota(refresh: true)
     }
-    .task(id: provider) {
-      if !store.loaded { await store.load() }
+    .task(id: ObjectIdentifier(store)) {
+      if !store.loaded && !store.loading { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
     }
     .adeToast($toast)

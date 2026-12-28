@@ -3,12 +3,17 @@ import SwiftUI
 /// Counterpart of CloudComputerList. Opening a provider reads the account
 /// directory only. Only an explicit tap on an awake row can connect a host.
 struct SettingsProviderCloudComputers: View {
+  private struct Selection: Equatable {
+    let instance: String
+    let machine: String
+  }
+
   let syncService: SyncService
   let provider: ProviderAccountProvider
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @EnvironmentObject private var fleet: MachineFleet
   @StateObject private var directory = ProviderAccountsMachineDirectory()
-  @State private var selected: String?
+  @State private var selected: Selection?
   @State private var reading = true
   @State private var failed = false
   @State private var refresh = 0
@@ -47,7 +52,7 @@ struct SettingsProviderCloudComputers: View {
 
   var body: some View {
     let rows = computers
-    let picked = rows.first { $0.id == selected && available($0) }
+    let picked = rows.first { $0.id == selected?.instance && $0.machineKey == selected?.machine && available($0) }
     ADESettingsSection(
       "Cloud computers",
       hint: "Sign in to \(provider.title) separately on each computer.",
@@ -69,9 +74,9 @@ struct SettingsProviderCloudComputers: View {
         }
         ForEach(rows, id: \.id) { computer in
           let name = computer.laneName ?? computer.name ?? Brand.cloudName
-          let expanded = picked?.id == computer.id
-          if available(computer) && !failed {
-            Button { selected = expanded ? nil : computer.id } label: {
+          if available(computer), let key = computer.machineKey, !failed {
+            let expanded = picked?.id == computer.id
+            Button { selected = expanded ? nil : Selection(instance: computer.id, machine: key) } label: {
               ADESettingsRow(title: name, hint: status(computer), symbol: "cloud.fill", tint: .violet) {
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                   .font(.caption.bold()).foregroundStyle(ADEColor.textMuted)
@@ -85,9 +90,28 @@ struct SettingsProviderCloudComputers: View {
           }
         }
       }
-      if !failed, let computer = picked {
-        accountControls(computer)
+      if let computer = picked, let selected {
+        let host = failed ? nil : liveHost(computer)
+        let name = computer.laneName ?? computer.name ?? Brand.cloudName
+        let machine = host.map { directory.machine(id: selected.machine, name: name, host: $0) }
+          ?? retainedMachine(selected)
+        if !failed && (host == nil || host?.supportsProviderAccounts == false) {
+          accountControls(computer)
+        }
+        if let machine, host?.supportsProviderAccounts != false {
+          // Keep the sign-in sheet in place across a short socket reconnect.
+          // A cached section is read-only and scoped to the exact selection.
+          ProviderAccountsInlineSection(
+            provider: provider, machine: machine, store: machine.store(for: provider),
+            machineName: name, canChange: host?.canChangeProviderAccounts == true
+          )
+          .id(selected.machine)
+          .disabled(host == nil)
+        }
       }
+    }
+    .onChange(of: picked?.id) { _, current in
+      if current == nil && !failed { selected = nil }
     }
     .task(id: refresh) {
       #if DEBUG
@@ -110,6 +134,15 @@ struct SettingsProviderCloudComputers: View {
     }
   }
 
+  private func retainedMachine(_ selection: Selection) -> ProviderAccountsMachine? {
+    guard let previous = directory.lastKnown(id: selection.machine) else { return nil }
+    if previous.host === syncService,
+       syncService.workspaceMachineKey != syncService.cloudFleetKey(accountMachineKey: selection.machine) {
+      return nil
+    }
+    return previous
+  }
+
   private func liveHost(_ computer: CloudServerInstance) -> ProviderAccountsHost? {
     guard available(computer), let key = computer.machineKey,
           let current = syncService.cloudServerInstances.first(where: { $0.id == computer.id }),
@@ -120,18 +153,9 @@ struct SettingsProviderCloudComputers: View {
   }
 
   @ViewBuilder private func accountControls(_ computer: CloudServerInstance) -> some View {
-    if let host = liveHost(computer), let key = computer.machineKey {
+    if let host = liveHost(computer), !host.supportsProviderAccounts {
       let name = computer.laneName ?? computer.name ?? Brand.cloudName
-      if host.supportsProviderAccounts {
-        let machine = directory.machine(id: key, name: name, host: host)
-        ProviderAccountsInlineSection(
-          provider: provider, machine: machine, store: machine.store(for: provider),
-          machineName: name, canChange: host.canChangeProviderAccounts
-        )
-        .id(key)
-      } else {
-        ADESettingsNotice(message: SettingsPageCopy.updateADE(on: name), tone: .neutral)
-      }
+      ADESettingsNotice(message: SettingsPageCopy.updateADE(on: name), tone: .neutral)
     } else if connecting {
       ADESettingsLoadingRow(title: "Connecting…")
     } else {
@@ -157,6 +181,7 @@ struct SettingsCloudProviderAccess: View {
   var body: some View {
     let hasSharedConnection: Bool? = apiConnections.hasLoaded && apiConnections.loadError == nil
       ? apiConnections.connections.contains { $0.whereScope.allowsCloud } : nil
+    let keys = signIns ?? launches.accountSignIns
     ADESettingsSection("\(Brand.cloudName) access") {
       if let signInsError {
         ADESettingsNotice(
@@ -165,8 +190,14 @@ struct SettingsCloudProviderAccess: View {
           actionTitle: "Try again",
           action: { Task { await loadSignIns() } }
         )
+      } else if keys?.unknown == true {
+        ADESettingsNotice(
+          message: "Couldn't check your saved keys right now.",
+          tone: .warn,
+          actionTitle: "Try again",
+          action: { Task { await loadSignIns() } }
+        )
       }
-      let keys = signIns ?? launches.accountSignIns
       ADESettingsRows {
         SettingsCloudProviderRow(
           syncService: syncService,
@@ -192,7 +223,9 @@ struct SettingsCloudProviderAccess: View {
         return
       }
       #endif
-      if launches.accountSignIns == nil { await loadSignIns() }
+      if launches.accountSignIns == nil || launches.accountSignIns?.unknown == true {
+        await loadSignIns()
+      }
     }
   }
 

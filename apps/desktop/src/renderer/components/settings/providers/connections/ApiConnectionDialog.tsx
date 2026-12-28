@@ -36,6 +36,7 @@ function startingDraft(existing: ApiConnection | undefined, machines: readonly C
 export function ApiConnectionDialog({ existing, machines, actions, onClose }: Props) {
   const privateMode = useStreamerMode();
   const [draft, setDraft] = useState(() => startingDraft(existing, machines));
+  const [createId] = useState(() => crypto.randomUUID());
   const [models, setModels] = useState(existing?.models ?? []);
   const [choosing, setChoosing] = useState(false);
   const [listed, setListed] = useState<string[]>([]);
@@ -135,7 +136,7 @@ export function ApiConnectionDialog({ existing, machines, actions, onClose }: Pr
         await actions.test(details, computer!.key, testModel, signal);
         if (!signal.aborted) setTested(testModel);
       } else {
-        await actions.save(details, models, tested, existing?.revision);
+        await actions.save(existing ? details : { ...details, id: createId }, models, tested, existing ? existing.revision : "absent");
         if (!signal.aborted) onClose();
       }
     } catch (err) {

@@ -70,7 +70,7 @@ function ConnectionPanel() {
   const [search, setSearch] = useState("");
   const { machines, machinesLoading, machinesError, retryMachines } = useIntegrationScopes();
   const choices = useMemo(() => machines.map(m => ({
-    ...m, canCheck: !!m.isThisMachine && !isWebClientMode(),
+    ...m, isThisMachine: !!m.isThisMachine && !isWebClientMode(), canCheck: !!m.isThisMachine && !isWebClientMode(),
   })), [machines]);
   const launchChoices = useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -134,7 +134,7 @@ function ConnectionPanel() {
   return (
     <div id="api-connections" data-settings-anchor="api-connections">
       <ApiConnections machines={choices} connections={rows} actions={actions}
-        loading={reading || machinesLoading || !!error} startChat={start} />
+        loading={reading || machinesLoading} startChat={start} />
       {(error || machinesError) && <div className="apc-info" role="status">
         {error || machinesError} <button type="button" className="kit-btn kit-btn-ghost" onClick={() => {
           if (error) setRetry(n => n + 1);

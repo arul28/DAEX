@@ -175,7 +175,7 @@ export function SettingsPage({
     () => {
       const all = availableSettingsTabs();
       // With no project open its pages have nothing to show.
-      return standalone ? all.filter((tab) => (STANDALONE_TAB_IDS.has(tab.id) || (tab.id === "agents" && accountProviders)) && !isProjectSettingsTab(tab.id)) : all;
+      return standalone ? all.filter((tab) => STANDALONE_TAB_IDS.has(tab.id) && !isProjectSettingsTab(tab.id)) : all;
     },
     // `machineBound`, `githubRepo` and `cloudEnabled` are read by the manifest's resolvers,
     // not here: the list has to be recomputed when they change.

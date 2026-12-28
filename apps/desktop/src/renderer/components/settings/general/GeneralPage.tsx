@@ -15,7 +15,6 @@ import { GlanceCards } from "./GlanceCards";
 import { NeedsAttentionStrip } from "./NeedsAttentionStrip";
 import { UpdatesRows } from "./UpdatesRows";
 import { updateReadyHere } from "./useComputersWithUpdate";
-import { useAccountProvidersInSettings } from "../useAccountProviders";
 import { SignedOutSky, YouSky } from "./YouSky";
 import "./general.css";
 
@@ -29,7 +28,6 @@ import "./general.css";
 export function GeneralPage() {
   const project = useAppStore((state) => state.project);
   const hasProject = Boolean(project?.rootPath);
-  const accountProviders = useAccountProvidersInSettings();
   const attention = useNeedsAttention({ hasProject });
   const { sources } = attention;
   const { status, refresh } = useAccountStatus();
@@ -70,7 +68,7 @@ export function GeneralPage() {
       {web ? null : (
         <NeedsAttentionStrip attention={attention} hasProject={hasProject} projectRoot={sources.report?.projectRoot ?? project?.rootPath ?? null} />
       )}
-      <GlanceCards sources={sources} hasProject={hasProject || accountProviders} />
+      <GlanceCards sources={sources} />
       {web ? null : <UpdatesRows info={sources.info} />}
       {status.signedIn ? <SettingsMore title="Account"><AccountDetailsRows status={status} /></SettingsMore> : null}
     </div>

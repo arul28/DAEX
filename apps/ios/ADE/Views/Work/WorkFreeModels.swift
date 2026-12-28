@@ -1613,7 +1613,7 @@ struct WorkFreeModelsLockSheet: View {
     .accessibilityLabel("\(Brand.name) Free Models are locked")
     .sheet(isPresented: $providerSignInOpen) {
       NavigationStack {
-        SettingsProviderAccountsPage(syncService: SyncMenuSafePublisher.shared.service)
+        SettingsProvidersPage(syncService: SyncMenuSafePublisher.shared.service)
       }
     }
     // Read once on open (the copy may be old), then cheaply while it waits.

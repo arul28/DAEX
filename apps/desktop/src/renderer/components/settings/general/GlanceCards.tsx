@@ -98,7 +98,7 @@ function needWords(names: readonly string[]): string {
  * account and machine state Settings already holds; the only read of its own
  * is the account's saved list of connected apps.
  */
-export function GlanceCards({ sources, hasProject = true }: { sources: Sources; hasProject?: boolean }) {
+export function GlanceCards({ sources }: { sources: Sources }) {
   const { openTab } = useSettingsMachines();
   return (
     <div
@@ -109,7 +109,7 @@ export function GlanceCards({ sources, hasProject = true }: { sources: Sources; 
     >
       <ComputersCard onOpen={() => openTab("machines")} />
       <CloudCard onOpen={() => openTab("ade-cloud")} />
-      <ProvidersCard sources={sources} hasProject={hasProject} onOpen={hasProject ? () => openTab("agents") : undefined} />
+      <ProvidersCard sources={sources} onOpen={() => openTab("agents")} />
       <IntegrationsCard sources={sources} onOpen={() => openTab("integrations")} />
       <UsageCard sources={sources} onOpen={() => openTab("stats")} />
     </div>
@@ -300,7 +300,7 @@ function CloudCard({ onOpen }: { onOpen: () => void }) {
   );
 }
 
-function ProvidersCard({ sources, hasProject, onOpen }: { sources: Sources; hasProject: boolean; onOpen?: () => void }) {
+function ProvidersCard({ sources, onOpen }: { sources: Sources; onOpen: () => void }) {
   const read = sources.status.ai;
   const found = sources.providers
     .filter((provider) => provider.runtimeDetected)
@@ -319,16 +319,14 @@ function ProvidersCard({ sources, hasProject, onOpen }: { sources: Sources; hasP
     <GlanceCard
       size="small"
       title="Providers"
-      disabled={!hasProject}
       value={found.length > 0
         ? (ready > 0 ? `${ready} ready` : "None ready")
         : read === "pending" ? "Checking…" : read === "failed" ? "Couldn't check" : "None yet"}
-      sub={!hasProject ? "Open a project to manage providers"
-        : need.length > 0 ? needWords(need)
+      sub={need.length > 0 ? needWords(need)
           : ready > 0 ? "Nothing needs you"
             : found.length > 0 ? "Sign in to start a chat"
               : read === "ready" ? "Add one to start a chat" : read === "failed" ? "Open it to try again" : undefined}
-      tone={hasProject && need.length > 0 ? "warn" : undefined}
+      tone={need.length > 0 ? "warn" : undefined}
       onOpen={onOpen}
     >
       {shown.map(({ id, name, ready: isReady, need: isNeeded }) => (

@@ -312,6 +312,7 @@ struct SettingsApiConnectionEditorSheet: View {
   @State private var step: Step = .connection
   @State private var leavingConnection = false
   @State private var name: String
+  @State private var createId = UUID().uuidString.lowercased()
   @State private var formatId: String
   @State private var baseUrl: String
   @State private var key: String = ""
@@ -978,32 +979,15 @@ struct SettingsApiConnectionEditorSheet: View {
               Text("Model to test")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(ADEColor.textSecondary)
-              ADEMenu {
-                ForEach(models, id: \.self) { id in
-                  Button {
-                    selectedTestModel = id
-                    errorMessage = nil
-                  } label: {
-                    if id == effectiveTestModel {
-                      Label(id, systemImage: "checkmark")
-                    } else {
-                      Text(id)
-                    }
-                  }
-                }
-              } label: {
-                HStack(spacing: 6) {
-                  Text(effectiveTestModel)
-                    .font(.adeMono(13))
-                    .foregroundStyle(ADEColor.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                  Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(ADEColor.textMuted)
-                }
+              SettingsApiConnectionTestModelMenu(
+                models: models,
+                selected: effectiveTestModel,
+                disabled: isWaiting
+              ) { id in
+                selectedTestModel = id
+                errorMessage = nil
               }
-              .disabled(isWaiting)
+              .equatable()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1144,9 +1128,9 @@ struct SettingsApiConnectionEditorSheet: View {
     }
   }
 
-  private func currentWireDraft() -> ApiConnectionDraft {
+  private func currentWireDraft(creatingWith newId: String? = nil) -> ApiConnectionDraft {
     ApiConnectionDraft(
-      id: existing?.id,
+      id: existing?.id ?? newId,
       name: name.trimmingCharacters(in: .whitespacesAndNewlines),
       format: formatId,
       baseUrl: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1238,7 +1222,8 @@ struct SettingsApiConnectionEditorSheet: View {
         guard !Task.isCancelled else { return }
         errorMessage = apiConnectionFailureMessage(
           error,
-          fallback: "Couldn’t load models. Check the base URL and key, or enter a model ID below."
+          fallback: "Couldn’t load models. Check the base URL and key, or enter a model ID below.",
+          existingConnection: existing != nil
         )
         ADEHaptics.error()
       }
@@ -1267,7 +1252,8 @@ struct SettingsApiConnectionEditorSheet: View {
         guard !Task.isCancelled else { return }
         errorMessage = apiConnectionFailureMessage(
           error,
-          fallback: "The model didn’t reply. Check the API format, model ID, and key."
+          fallback: "The model didn’t reply. Check the API format, model ID, and key.",
+          existingConnection: existing != nil
         )
         ADEHaptics.error()
       }
@@ -1288,14 +1274,15 @@ struct SettingsApiConnectionEditorSheet: View {
       endpointChanged: endpointChanged
     ) {
       errorMessage = validationError
+      leavingConnection = false
       step = .connection
       ADEHaptics.warning()
       return
     }
-    let draft = currentWireDraft()
+    let draft = currentWireDraft(creatingWith: createId)
     let selectedModels = ApiConnectionValidation.normalizeModelIds(models)
     let verifiedModel = testedModel.flatMap { selectedModels.contains($0) ? $0 : nil }
-    let revision = existing?.revision
+    let revision = existing == nil ? "absent" : existing?.revision
     let isNew = existing == nil
 
     busy = .save
@@ -1318,7 +1305,8 @@ struct SettingsApiConnectionEditorSheet: View {
       } catch {
         errorMessage = apiConnectionFailureMessage(
           error,
-          fallback: "Couldn’t save this connection. Your changes are still here."
+          fallback: "Couldn’t save this connection. Your changes are still here.",
+          existingConnection: !isNew
         )
         ADEHaptics.error()
       }
@@ -1341,9 +1329,64 @@ struct SettingsApiConnectionEditorSheet: View {
       } catch {
         errorMessage = apiConnectionFailureMessage(
           error,
-          fallback: "Couldn’t delete this connection. Try again."
+          fallback: "Couldn’t delete this connection. Try again.",
+          existingConnection: true
         )
         ADEHaptics.error()
+      }
+    }
+  }
+}
+
+private struct SettingsApiConnectionTestModelMenu: View, Equatable {
+  @State private var choosing = false
+  @State private var search = ""
+
+  let models: [String]
+  let selected: String
+  let disabled: Bool
+  let onSelect: (String) -> Void
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.models == rhs.models && lhs.selected == rhs.selected && lhs.disabled == rhs.disabled
+  }
+
+  var body: some View {
+    Button { choosing = true } label: {
+      HStack(spacing: 6) {
+        Text(selected)
+          .font(.adeMono(13))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Image(systemName: "chevron.up.chevron.down")
+          .font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(ADEColor.textMuted)
+      }
+    }
+    .disabled(disabled)
+    .sheet(isPresented: $choosing, onDismiss: { search = "" }) {
+      NavigationStack {
+        List(search.isEmpty ? models : models.filter { $0.localizedCaseInsensitiveContains(search) }, id: \.self) { id in
+          Button {
+            onSelect(id)
+            choosing = false
+          } label: {
+            HStack {
+              Text(id).font(.adeMono(13)).foregroundStyle(ADEColor.textPrimary)
+              Spacer()
+              if id == selected { Image(systemName: "checkmark") }
+            }
+          }
+        }
+        .searchable(text: $search, prompt: "Find a model")
+        .navigationTitle("Model to test")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button("Cancel") { choosing = false }
+          }
+        }
       }
     }
   }

@@ -406,8 +406,8 @@ struct ProviderAccountsInlineSection: View {
         }
       }
     }
-    .task {
-      if !store.loaded { await store.load() }
+    .task(id: ObjectIdentifier(store)) {
+      if !store.loaded && !store.loading { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
     }
     .adeToast($toast)

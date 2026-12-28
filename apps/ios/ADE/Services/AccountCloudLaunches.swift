@@ -249,22 +249,41 @@ final class AccountCloudLaunchStore: ObservableObject {
   }
 
   /// Saved API connections are account-specific. A list started before the
-  /// edit must never put a revoked model back in the picker.
-  func apiConnectionsChanged(using sync: SyncService) {
+  /// edit must never put a revoked model back in the picker, while keeping the
+  /// current catalog visible during refresh.
+  func apiConnectionsChanged(using sync: SyncService, pruningConnectionId: String? = nil) {
     catalogRevision &+= 1
     catalogReadAt = nil
     catalogError = nil
-    let hadCatalog = catalog != nil
-    catalog = nil
-    if hadCatalog {
-      Task { await loadCatalogIfNeeded(using: sync) }
+    if let current = catalog, let id = nonEmptyTrimmed(pruningConnectionId) {
+      let prefix = "opencode/daex-\(id)/"
+      var pruned = false
+      let providers = current.providers.map { entry -> CloudCatalogProvider in
+        guard entry.provider == "opencode" else { return entry }
+        let kept = entry.models.filter { !$0.id.hasPrefix(prefix) }
+        guard kept.count != entry.models.count else { return entry }
+        pruned = true
+        let nextDefault = entry.defaultModelId.flatMap { $0.hasPrefix(prefix) ? kept.first?.id : $0 }
+        return CloudCatalogProvider(
+          provider: entry.provider,
+          label: entry.label,
+          remoteSignIn: entry.remoteSignIn,
+          defaultModelId: nextDefault,
+          models: kept
+        )
+      }
+      if pruned {
+        catalog = CloudModelCatalog(version: current.version, providers: providers)
+        WorkModelCatalogRevision.shared.bump()
+      }
     }
+    Task { await loadCatalogIfNeeded(using: sync) }
   }
 
   func loadCatalogIfNeeded(using sync: SyncService) async {
     let generation = accountGeneration
     let revision = catalogRevision
-    let needsCatalog = catalog == nil || (catalogReadAt.map { Date().timeIntervalSince($0) >= 60 } ?? false)
+    let needsCatalog = catalog == nil || (catalogReadAt.map { Date().timeIntervalSince($0) >= 60 } ?? true)
     let needsSignIns = signInsReadGeneration != generation
     guard needsCatalog || needsSignIns else { return }
     guard let client = await sync.cloudServerClient() else { return }
@@ -337,7 +356,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   private func keepSignIns(_ answer: CloudAccountSignIns) {
     carriedSignIns = answer.carried
     accountSignIns = answer
-    signInsReadGeneration = accountGeneration
+    signInsReadGeneration = answer.unknown ? nil : accountGeneration
   }
 
   /// The model the picker starts on: the last one used, when the list still
