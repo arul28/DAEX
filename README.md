@@ -30,7 +30,7 @@
   <img src="assets/readme/hero.png" alt="DAEX on a Mac, a server, and a phone" width="900" />
 </p>
 
-DAEX (formerly ADE) puts 13 coding agents — including Claude Code, Codex, Cursor, Factory Droid, OpenCode, and Antigravity — in one app. You use the plans you already pay for.
+DAEX (formerly ADE) puts 13 coding agents — including Claude Code, Codex, Cursor, Factory Droid, OpenCode, and Antigravity — in one app. Start with [DAEX Free Models](https://daex.dev/free) or use the plans you already pay for.
 
 You don't need a computer of your own. Every DAEX account has **DAEX Cloud**, a machine that is always there, in every "Run on" menu on the web, the iPhone and the desktop. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or on your phone, start a project (or connect GitHub to open a repo), and work. Each cloud lane gets its own computer that sleeps when idle and wakes when you send it work.
 
@@ -97,12 +97,13 @@ You can skip the account. DAEX still works on that one machine, but you can't re
 
 Go to **Settings → AI Providers**.
 
-- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it. Sign in to Claude Code separately on each computer. On DAEX Cloud, use a CLI session for a Claude subscription or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
+- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it. Claude Code and Codex sign in separately on each computer. On DAEX Cloud, use a CLI session for a Claude subscription or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
+- **Or start free.** Pick a [DAEX Free Model](https://daex.dev/free) or an OpenCode Zen free model with no AI account or API key.
 - **Or paste an API key.** Anthropic, OpenAI, Google, DeepSeek, xAI, Mistral, Groq, OpenRouter, and others. OpenCode reaches 160+ more.
 - **Click Verify, then pick a default model.** You can switch models in any chat.
 - **Mix them.** Under **Advanced**, add any OpenAI- or Anthropic-compatible provider, so you can run, say, DeepSeek inside Claude Code.
 
-You don't need to install the agents. DAEX downloads them the first time a machine needs one. Model calls go straight from the machine that runs the agent to the provider, not through DAEX. Your keys, sign-ins and Passwords follow your account to every machine, DAEX Cloud too.
+You don't need to install the agents. DAEX downloads them the first time a machine needs one. With your own plans and API keys, model calls go straight from the machine running the agent to the provider, not through DAEX (DAEX Free Models route through DAEX's server to Gravity or OpenRouter; see the [Privacy Policy](https://daex.dev/privacy#sponsored)). Your API keys, Passwords, and supported provider sign-ins follow your account to every machine, DAEX Cloud too (Claude Code and Codex sign in separately per computer).
 
 More: [AI providers](https://daex.dev/docs/configuration/ai-providers).
 
@@ -115,7 +116,7 @@ More: [AI providers](https://daex.dev/docs/configuration/ai-providers).
 | Web | Any browser, at [app.ade-app.dev](https://app.ade-app.dev) |
 | Phone | iPhone, on the [App Store](https://daex.dev/ios). Android coming soon. |
 | Brain only | Linux (x64, arm64), plus everything above |
-| DAEX Cloud | Every account. One Linux computer per cloud lane, run by DAEX |
+| DAEX Cloud | Every account. Linux computers, Cloud Macs, Cloud iPhone simulators, and TestFlight builds, run by DAEX |
 
 A Linux server can run just the Brain, and you can use it from any client. A few Mac features aren't on [Windows](https://daex.dev/docs/getting-started/windows) or [Linux](https://daex.dev/docs/getting-started/linux) yet.
 
