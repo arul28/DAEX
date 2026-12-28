@@ -122,6 +122,18 @@ type ProjectFiles = {
   modes: Map<string, string>;
 };
 
+function submoduleCheckedOut(gitPath: string, relisting: boolean): boolean {
+  if (!relisting) return fs.existsSync(gitPath);
+  // On retry, only a missing .git means we can omit the submodule.
+  try {
+    fs.statSync(gitPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 /**
  * The files a build needs: what git tracks or would track (its ignores kept),
  * minus NoMac's skip list, and those that go up with LF where this checkout
@@ -190,7 +202,9 @@ async function projectFiles(
     }
     // A submodule that is checked out; one that isn't has no files to send.
     // Outside a repository, a repository inside the folder is someone else's: not sent.
-    else if (!scratchGitDir && fs.existsSync(path.join(root, relative, ".git"))) await projectFiles(root, relative, into, null, relisting);
+    else if (!scratchGitDir && submoduleCheckedOut(path.join(root, relative, ".git"), relisting)) {
+      await projectFiles(root, relative, into, null, relisting);
+    }
   }
   return into;
 }
@@ -1093,15 +1107,23 @@ function vanishedProjectSource(error: unknown, root: string, files: readonly str
 // Replacing the only Xcode project with another can leave the selected folder unchanged.
 function buildMarkers(files: readonly string[], sub: string | undefined, expo: boolean): string {
   const prefix = sub ? sub + "/" : "";
+  // Retain an explicitly selected bundle's name so its inner workspace isn't a separate target.
+  const start = sub && /\.(xcodeproj|xcworkspace)$/i.test(sub) ? sub.lastIndexOf("/") + 1 : prefix.length;
   const markers = new Set<string>();
   for (const file of files) {
     if (!file.startsWith(prefix)) continue;
-    const relative = file.slice(prefix.length);
+    const relative = file.slice(start);
     const ios = expo && relative.startsWith("ios/") ? "ios/" : "";
     const name = relative.slice(ios.length);
     const bundle = name.split("/", 1)[0]!;
-    if (/\.(xcodeproj|xcworkspace)$/i.test(bundle) || name === "project.yml" || name === "Package.swift") {
+    const definition = /\.xcodeproj$/i.test(bundle) ? "project.pbxproj"
+      : /\.xcworkspace$/i.test(bundle) ? "contents.xcworkspacedata" : null;
+    if (definition) {
       markers.add(ios + bundle);
+      // Sibling metadata can survive the loss of the build definition.
+      if (name === bundle + "/" + definition) markers.add(relative);
+    } else if (name === "project.yml" || name === "Package.swift") {
+      markers.add(relative);
     }
   }
   return [...markers].sort().join("\0");

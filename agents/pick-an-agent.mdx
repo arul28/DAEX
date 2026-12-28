@@ -53,11 +53,11 @@ Claude Code and Codex can hold several accounts on one computer. Click **Add acc
 
 ## Claude Code
 
-Anthropic's coding agent. Sign in with a Claude Pro or Max plan, or add an Anthropic API key. On DAEX Cloud, DAEX does not copy your Claude login. Sign in on each cloud computer.
+Anthropic's coding agent. Sign in with a Claude Pro or Max plan, or add an Anthropic API key. DAEX never copies your Claude login to your account or to DAEX Cloud — sign in separately on each computer. On DAEX Cloud, use a CLI session (run `claude auth login` in its private terminal) for a Claude subscription, add an Anthropic API key for cloud chats, or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
 
 ## Codex
 
-OpenAI's coding agent. Sign in with ChatGPT on each computer, including each DAEX Cloud computer, or add an OpenAI API key. For unattended work, use an API key or another supported provider.
+OpenAI's coding agent. Sign in with ChatGPT on each computer, including each DAEX Cloud computer, or add an OpenAI API key. DAEX never copies your Codex login across computers or to DAEX Cloud. For unattended work, use an API key or another supported provider.
 
 ## Cursor
 
@@ -105,7 +105,11 @@ Google's coding agent. Open its page, pick a method and click **Sign in**: **Goo
 
 ## Use a plan with a different agent
 
+<<<<<<< HEAD
 A custom provider runs one agent on a model from somewhere else, with sign-ins you already have. For example, Claude Code with a saved API key.
+=======
+A custom provider runs one agent on a model from another endpoint using an API key or compatible provider you already have — for example, running DeepSeek or OpenRouter inside Claude Code.
+>>>>>>> 24783ad6c3 (docs: refresh stale wording and 6 public docs screenshots)
 
 1. Open **Settings > Providers** and scroll to **Custom providers**.
 2. Under **Or start from what you have**, click **Create** on a starter built from your sign-ins. Or click **Add** to make a **New custom provider**.

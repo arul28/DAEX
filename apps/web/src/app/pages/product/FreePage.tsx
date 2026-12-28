@@ -517,7 +517,7 @@ function HonestLimitsSection() {
     {
       Icon: Megaphone,
       title: "Paid for by ads in Free Models chats",
-      body: `Free Models and ad-supported Small Linux show a clearly labeled Sponsored card in chat. Chats using your own AI plans on your own computers never show ads.`,
+      body: `Free Models chats and ad-supported Small Linux (chats and tracked interactive CLI sessions) show a clearly labeled Sponsored card. Chats using your own AI plans on your own computers never show ads.`,
     },
     {
       Icon: Globe,
