@@ -1461,8 +1461,9 @@ export function createAccountCacheStore<
           return;
         }
         // Nothing moved remotely and nothing is queued: the cache is as fresh
-        // as a pull would make it. Listeners still get their tick so local
-        // follow-up work (applying vault secrets, migration) keeps its cadence.
+        // as a pull would make it. Sync-completion listeners still get their
+        // tick so local follow-up work (applying vault secrets, migration)
+        // keeps its cadence; remote-rows listeners are not called at all.
         notifySyncListeners("ready");
       }, Math.max(1_000, Math.trunc(intervalMs)));
       // A moved mark pulls at once instead of waiting for the next tick, so a
