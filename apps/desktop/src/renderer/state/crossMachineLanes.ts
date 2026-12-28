@@ -1388,9 +1388,26 @@ function revalidateMissingRetainedForeignSessions(
   const older = olderSettledForeignSessionsByBinding.get(binding.key);
   if (!hydrated?.size && !older?.size) return;
 
+  const rowVerifyStamp = (session: TerminalSessionSummary | undefined): string => (
+    session
+      ? [
+          session.status ?? "",
+          session.runtimeState ?? "",
+          session.lastActivityAt ?? "",
+          session.endedAt ?? "",
+          session.settledAt ?? "",
+          session.archivedAt ?? "",
+          session.pendingInputItemId ?? "",
+          session.title ?? "",
+          session.laneId ?? "",
+          session.pinned ? "1" : "0",
+        ].join("\u001f")
+      : ""
+  );
+
   const listedIds = new Set(listed.map((session) => session.id));
   const nowMs = Date.now();
-  const candidates = new Map<string, { id: string; urgent: boolean; verifiedAtMs: number }>();
+  const candidates = new Map<string, { id: string; urgent: boolean; verifiedAtMs: number; stamp: string }>();
   const consider = (session: TerminalSessionSummary, includeSettled: boolean) => {
     if (listedIds.has(session.id)) {
       retainedForeignVerifyAtMs.delete(retainedForeignVerifyKey(binding.key, session.id));
@@ -1405,17 +1422,30 @@ function revalidateMissingRetainedForeignSessions(
     if (verifiedAtMs > 0 && nowMs - verifiedAtMs < cooldownMs) return;
     const existing = candidates.get(session.id);
     if (!existing || (urgent && !existing.urgent)) {
-      candidates.set(session.id, { id: session.id, urgent, verifiedAtMs });
+      candidates.set(session.id, { id: session.id, urgent, verifiedAtMs, stamp: rowVerifyStamp(session) });
     }
   };
   if (hydrated) for (const entry of hydrated.values()) consider(entry, true);
   if (older) for (const entry of older.values()) consider(entry, false);
   if (candidates.size === 0) return;
 
-  const picked = [...candidates.values()]
-    .sort((a, b) => (Number(b.urgent) - Number(a.urgent)) || (a.verifiedAtMs - b.verifiedAtMs))
-    .slice(0, MAX_MISSING_RETAINED_FOREIGN_VERIFY)
-    .map((item) => item.id);
+  // Fair-share selection: reserve up to 2 slots for non-urgent settled rows when
+  // present so 6+ live urgent rows can never permanently starve deleted settled chats.
+  const urgentCandidates = [...candidates.values()]
+    .filter((item) => item.urgent)
+    .sort((a, b) => a.verifiedAtMs - b.verifiedAtMs);
+  const settledCandidates = [...candidates.values()]
+    .filter((item) => !item.urgent)
+    .sort((a, b) => a.verifiedAtMs - b.verifiedAtMs);
+  const settledReserve = settledCandidates.length > 0 ? Math.min(2, settledCandidates.length) : 0;
+  const urgentTake = Math.min(urgentCandidates.length, MAX_MISSING_RETAINED_FOREIGN_VERIFY - settledReserve);
+  const settledTake = Math.min(settledCandidates.length, MAX_MISSING_RETAINED_FOREIGN_VERIFY - urgentTake);
+  const pickedItems = [
+    ...urgentCandidates.slice(0, urgentTake),
+    ...settledCandidates.slice(0, settledTake),
+  ];
+  const initialStampById = new Map(pickedItems.map((item) => [item.id, item.stamp] as const));
+  const picked = pickedItems.map((item) => item.id);
   for (const id of picked) inFlightRetainedForeignVerifyKeys.add(retainedForeignVerifyKey(binding.key, id));
 
   const timeoutMs = binding.kind === "remote" ? machineReadTimeoutMs(binding.targetId) : MACHINE_READ_TIMEOUT_MS;
@@ -1440,10 +1470,18 @@ function revalidateMissingRetainedForeignSessions(
     const refreshedById = new Map<string, TerminalSessionSummary>();
     const currentHydrated = hydratedForeignSessionsByBinding.get(binding.key);
     const currentOlder = olderSettledForeignSessionsByBinding.get(binding.key);
+    const currentSessionsById = new Map(latestEntry.sessions.map((session) => [session.id, session] as const));
     for (const item of results) {
       const key = retainedForeignVerifyKey(binding.key, item.id);
       if (!item.ok) {
         retainedForeignVerifyAtMs.set(key, doneMs);
+        continue;
+      }
+      // Reject stale verification replies when a targeted refresh or work-group
+      // update already replaced the row while this read was in flight.
+      const expectedStamp = initialStampById.get(item.id) ?? "";
+      const currentRow = currentSessionsById.get(item.id) ?? currentHydrated?.get(item.id) ?? currentOlder?.get(item.id);
+      if (currentRow && rowVerifyStamp(currentRow) !== expectedStamp) {
         continue;
       }
       const hidden = item.row != null && isHiddenFromWork(item.row) && isChatToolType(item.row.toolType);

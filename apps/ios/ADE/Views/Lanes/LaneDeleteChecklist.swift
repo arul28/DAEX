@@ -53,6 +53,7 @@ struct LaneDeleteBranchInfo: Decodable, Equatable, Identifiable {
   var existsLocal: Bool?
   var existsRemote: Bool?
   var otherLaneNames: [String]
+  var otherLanesUnchecked: Bool?
   var githubUrl: String?
 
   enum CodingKeys: String, CodingKey {
@@ -63,6 +64,7 @@ struct LaneDeleteBranchInfo: Decodable, Equatable, Identifiable {
     case existsLocal
     case existsRemote
     case otherLaneNames
+    case otherLanesUnchecked
     case githubUrl
   }
 
@@ -74,6 +76,7 @@ struct LaneDeleteBranchInfo: Decodable, Equatable, Identifiable {
     existsLocal: Bool? = nil,
     existsRemote: Bool? = nil,
     otherLaneNames: [String] = [],
+    otherLanesUnchecked: Bool? = nil,
     githubUrl: String? = nil
   ) {
     self.name = name
@@ -83,6 +86,7 @@ struct LaneDeleteBranchInfo: Decodable, Equatable, Identifiable {
     self.existsLocal = existsLocal
     self.existsRemote = existsRemote
     self.otherLaneNames = otherLaneNames
+    self.otherLanesUnchecked = otherLanesUnchecked
     self.githubUrl = githubUrl
   }
 
@@ -95,6 +99,7 @@ struct LaneDeleteBranchInfo: Decodable, Equatable, Identifiable {
     existsLocal = try container.decodeIfPresent(Bool.self, forKey: .existsLocal)
     existsRemote = try container.decodeIfPresent(Bool.self, forKey: .existsRemote)
     otherLaneNames = try container.decodeIfPresent([String].self, forKey: .otherLaneNames) ?? []
+    otherLanesUnchecked = try container.decodeIfPresent(Bool.self, forKey: .otherLanesUnchecked)
     githubUrl = try container.decodeIfPresent(String.self, forKey: .githubUrl)
   }
 }
@@ -112,8 +117,9 @@ struct LaneDeleteExtraBranches: Equatable {
     for branch in branches where branch.isLaneBranch != true {
       if branch.isCheckedOut == true,
          branch.isProtected != true,
-         branch.existsLocal != false,
-         branch.otherLaneNames.isEmpty
+         branch.existsLocal == true,
+         branch.otherLaneNames.isEmpty,
+         branch.otherLanesUnchecked != true
       {
         out.local.insert(branch.name)
       }
@@ -283,9 +289,15 @@ struct LaneDeleteRisk: Decodable, Equatable {
 
   /// Why the remote branch can't be picked, or nil when it can.
   var remoteBranchBlocked: String? {
+    if isPrimaryBranchProtected { return "Base branch — kept safe" }
     if resolvedRemoteHostKind.isLocalOnly { return "Local repository" }
     if remoteBranchUnchecked == true { return "Couldn’t check the remote" }
     return remoteBranchExists == true ? nil : "Not on remote"
+  }
+
+  /// True when the host marked this lane's primary branch as protected (e.g. base/main/master).
+  var isPrimaryBranchProtected: Bool {
+    relatedBranches?.first(where: { $0.isLaneBranch == true })?.isProtected == true
   }
 }
 
@@ -331,6 +343,8 @@ struct LaneDeleteRiskReason: Identifiable, Equatable {
 enum LaneDeleteRecovery: Equatable {
   case none
   case kept30Days
+  /// Deleted DAEX Cloud lanes are kept 30 days on the account, recoverable from desktop.
+  case kept30DaysOnComputer
   case mixedRemotePermanent
   case noCopy
 }
@@ -344,10 +358,21 @@ struct LaneDeleteRowAssessment: Equatable {
   let remoteHostKind: LaneDeleteRemoteHostKind
   let hasUnsavedOrUnknown: Bool
   let hasBranchMismatch: Bool
+  /// Deterministic fingerprint of every warning/blocker shown to the user,
+  /// used during preflight so newly discovered work halts instead of being auto-approved.
+  let riskSignature: String
 
   var isHardBlocked: Bool { !hardBlockers.isEmpty }
   /// Always false in the redesigned flow (no Discard toggle). Kept for clear call-site intent.
   var needsConfirmation: Bool { false }
+
+  /// True when a preflight re-check discovered a hard blocker or new/changed warning
+  /// that the user has not yet seen and reviewed.
+  func hasUnseenRiskCompared(to prior: LaneDeleteRowAssessment) -> Bool {
+    if isHardBlocked { return true }
+    guard !reasons.isEmpty else { return false }
+    return riskSignature != prior.riskSignature
+  }
 
   static let clean = LaneDeleteRowAssessment(
     hardBlockers: [],
@@ -355,7 +380,8 @@ struct LaneDeleteRowAssessment: Equatable {
     recovery: .none,
     remoteHostKind: .github,
     hasUnsavedOrUnknown: false,
-    hasBranchMismatch: false
+    hasBranchMismatch: false,
+    riskSignature: ""
   )
 
   /// Evaluates a local git worktree lane.
@@ -475,8 +501,8 @@ struct LaneDeleteRowAssessment: Equatable {
       }
     }
 
+    var remoteList: [String] = []
     if !hostKind.isLocalOnly {
-      var remoteList: [String] = []
       if deleteRemoteBranch {
         let primary = normalizedPrBranchName(risk?.branchRef ?? branchName ?? "")
         remoteList.append(primary.isEmpty ? "this branch" : primary)
@@ -502,13 +528,32 @@ struct LaneDeleteRowAssessment: Equatable {
       recovery = .none
     }
 
+    let unpushedForSig = deleteLocalBranch ? (risk?.unpushedCommitCount ?? 0) : (risk?.folderOnlyCommitCount ?? 0)
+    let filesForSig = (risk?.changedFiles ?? []).sorted().joined(separator: "\u{1F}")
+    let signatureParts: [String] = [
+      "hard:\(hard.map(\.kind.rawValue).joined(separator: ","))",
+      "failed:\(checkFailed ? 1 : 0)",
+      "dirty:\(risk?.dirty == true ? 1 : 0)",
+      "fc:\(risk?.changedFileCount ?? risk?.changedFiles?.count ?? 0)",
+      "files:\(filesForSig)",
+      "mm:\(hasMismatch ? 1 : 0)",
+      "co:\(normalizedPrBranchName(risk?.checkedOutBranchRef ?? ""))",
+      "br:\(normalizedPrBranchName(risk?.branchRef ?? branchName ?? ""))",
+      "up:\(unpushedForSig)",
+      "uu:\((deleteLocalBranch && !hostKind.isLocalOnly && risk?.unpushedUnchecked == true) ? 1 : 0)",
+      "ac:\(risk?.activeChatCount ?? 0)",
+      "ap:\(risk?.activePtyCount ?? 0)",
+      "rm:\(remoteList.sorted().joined(separator: ","))",
+    ]
+
     return LaneDeleteRowAssessment(
       hardBlockers: hard,
       reasons: reasons,
       recovery: recovery,
       remoteHostKind: hostKind,
       hasUnsavedOrUnknown: hasUnsaved || hasUnknown,
-      hasBranchMismatch: hasMismatch
+      hasBranchMismatch: hasMismatch,
+      riskSignature: signatureParts.joined(separator: "|")
     )
   }
 
@@ -517,6 +562,7 @@ struct LaneDeleteRowAssessment: Equatable {
     laneName: String,
     unpushed: Bool?,
     asleep: Bool,
+    copyKept: Bool = false,
     missingChatsNote: String? = nil,
     remoteHostKind: LaneDeleteRemoteHostKind = .github
   ) -> LaneDeleteRowAssessment {
@@ -544,13 +590,16 @@ struct LaneDeleteRowAssessment: Equatable {
     }
 
     guard !reasons.isEmpty else { return .clean }
+    let unpushedTag = unpushed == true ? "1" : (unpushed == false ? "0" : "nil")
+    let signature = "cloud|up:\(unpushedTag)|asleep:\(asleep ? 1 : 0)|copy:\(copyKept ? 1 : 0)|miss:\(missingChatsNote ?? "")|host:\(remoteHostKind.rawValue)"
     return LaneDeleteRowAssessment(
       hardBlockers: [],
       reasons: reasons,
-      recovery: .noCopy,
+      recovery: copyKept ? .kept30DaysOnComputer : .noCopy,
       remoteHostKind: remoteHostKind,
       hasUnsavedOrUnknown: true,
-      hasBranchMismatch: false
+      hasBranchMismatch: false,
+      riskSignature: signature
     )
   }
 
@@ -568,7 +617,8 @@ struct LaneDeleteRowAssessment: Equatable {
       recovery: .noCopy,
       remoteHostKind: .github,
       hasUnsavedOrUnknown: false,
-      hasBranchMismatch: false
+      hasBranchMismatch: false,
+      riskSignature: "gone|\(count)"
     )
   }
 }
@@ -619,6 +669,8 @@ struct LaneDeleteBranchBadge: View {
       let first = branch.otherLaneNames[0]
       let label = branch.otherLaneNames.count == 1 ? "Used by \(first)" : "Used by \(first) +\(branch.otherLaneNames.count - 1)"
       pill(text: label, icon: "exclamationmark.triangle.fill", foreground: ADEColor.warningText, background: ADEColor.warning.opacity(0.14))
+    } else if branch.otherLanesUnchecked == true {
+      pill(text: "Usage unverified", icon: "exclamationmark.triangle.fill", foreground: ADEColor.warningText, background: ADEColor.warning.opacity(0.14))
     } else {
       pill(text: "Only this lane", icon: nil, foreground: ADEColor.successText, background: ADEColor.success.opacity(0.13))
     }
@@ -959,6 +1011,18 @@ struct LaneDeleteRiskCallout: View {
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
         }
+      }
+    case .kept30DaysOnComputer:
+      HStack(alignment: .firstTextBaseline, spacing: 7) {
+        Image(systemName: "checkmark.shield.fill")
+          .font(.caption2)
+          .foregroundStyle(ADEColor.successText)
+          .frame(width: 15, alignment: .center)
+          .accessibilityHidden(true)
+        Text("Saved 30 days — restore on your computer in Settings › Deleted & Archived.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
     case .mixedRemotePermanent:
       HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -1343,6 +1407,8 @@ struct LaneDeleteSingleTargetsView: View {
           }
           .buttonStyle(.plain)
           .disabled(localDisabled)
+          .accessibilityLabel("Delete local branch \(branch.name)")
+          .accessibilityValue(localOn ? "On" : "Off")
 
           if hasRemote {
             Button {
@@ -1361,6 +1427,8 @@ struct LaneDeleteSingleTargetsView: View {
             }
             .buttonStyle(.plain)
             .disabled(disabled)
+            .accessibilityLabel("\(hostKind.remoteCheckLabel), origin/\(branch.name)")
+            .accessibilityValue(remoteOn ? "On" : "Off")
           } else if !hostKind.isLocalOnly && branch.existsRemote == false {
             Text("Local only")
               .font(.caption)

@@ -671,7 +671,7 @@ export function ManageLaneDialog({
         const key = outcome.pick.target.key;
         if (outcome.deleted) {
           nextCompleted.add(key);
-        } else {
+        } else if (!result.preflightFailed || outcome.stays.length > 0) {
           nextErrors[key] = outcome.stays.join(" ") || "This lane couldn't be deleted.";
           // Freeze confirmed choices on failed lanes so retry never silently changes scope.
           deletePlan.setChoice("localBranch", outcome.pick.choices.localBranch, key);
@@ -693,7 +693,7 @@ export function ManageLaneDialog({
   const deleteProgressSummary = completedDeleteKeys.size > 0
     ? {
       deleted: completedDeleteKeys.size,
-      remaining: Math.max(0, deleteTargets.length - completedDeleteKeys.size),
+      remaining: deleteTargets.filter((target) => !completedDeleteKeys.has(target.key)).length,
       noun: completedDeleteKeys.size === 1 ? "lane" : "lanes",
     }
     : null;

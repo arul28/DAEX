@@ -452,13 +452,7 @@ func laneArchiveChange(_ laneId: String, archived: Bool, at place: Result<SyncPl
         lane.archivedAt = ISO8601DateFormatter().string(from: Date())
       }
     },
-    send: {
-      if archived {
-        try await sync.archiveLane(laneId, at: place.get())
-      } else {
-        try await sync.unarchiveLane(laneId, at: place.get())
-      }
-    }
+    send: { try await sync.setLaneArchived(laneId, archived: archived, at: place) }
   )
 }
 

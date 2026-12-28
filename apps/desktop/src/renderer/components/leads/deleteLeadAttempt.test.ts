@@ -4,10 +4,12 @@ import {
   assessLaneDeleteRowRisk,
   defaultExtraBranchSelected,
   keepChatsDestinationCopy,
+  laneDeleteChoiceState,
   type LaneDeletePick,
   type LaneDeleteTarget,
   type LaneDeleteWork,
 } from "../lanes/laneDelete/laneDeletePlan";
+import { comparePreflightWork } from "../lanes/laneDelete/laneDeleteRun";
 import { chatKey, leadAttempt, leadProgress } from "./deleteLeadAttempt";
 import { buildLeadLaneRows, readLeadSource, type LeadSource } from "./deleteLeadPlan";
 
@@ -456,5 +458,84 @@ describe("Delete Lead preflight, stale-cache isolation, and partial-retry reconc
     expect(keepChatsDestinationCopy([localRow]).label).toContain("Main checkout");
     expect(keepChatsDestinationCopy([cloudRow]).label).toContain("Work");
     expect(keepChatsDestinationCopy([localRow, cloudRow]).label).toContain("Main checkout");
+
+    // Protected primary branch is locked off for both local and remote branch deletion.
+    const protectedWork = makeWork({
+      relatedBranches: [{ name: "main", isLaneBranch: true, isCheckedOut: true, existsLocal: true, existsRemote: true, otherLaneNames: [], isProtected: true }],
+    });
+    const protectedTarget = makeLanePick(rowA, "refs/heads/main").target;
+    expect(laneDeleteChoiceState(protectedTarget, protectedWork, "localBranch", true, null).on).toBe(false);
+    expect(laneDeleteChoiceState(protectedTarget, protectedWork, "githubBranch", true, null).on).toBe(false);
+
+    // Preflight catches swapped dirty file paths even when file count is unchanged.
+    const basePick = makeLanePick(rowA, "refs/heads/feat/clean");
+    const dirtyPickA: LaneDeletePick = { ...basePick, work: dirtyWork1 };
+    const swappedDirtyWork = makeWork({
+      lines: [{ kind: "lane", laneId: "lane-a", laneName: "clean-lane", branchRef: "feat/clean", primary: false, dirty: true, files: 1, ahead: 0, state: "unpushed", reason: null }],
+      changedFiles: ["src/other.ts"],
+    });
+    expect(comparePreflightWork(dirtyPickA, swappedDirtyWork)).not.toBeNull();
+  });
+
+  it("deletes selected helper chats in a kept Lead worktree lane without releasing them first", async () => {
+    const ownLane = makeLane("lane-own", "lead-lane", "refs/heads/daex/lead-lane");
+    const lead = makeSession({ id: "lead-wt", laneId: "lane-own", laneName: "lead-lane", laneType: "worktree" });
+    const helperDelete = makeSession({
+      id: "h-del",
+      laneId: "lane-own",
+      laneName: "lead-lane",
+      laneType: "worktree",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-wt",
+    });
+    const helperKeep = makeSession({
+      id: "h-keep",
+      laneId: "lane-own",
+      laneName: "lead-lane",
+      laneType: "worktree",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-wt",
+    });
+    const source = makeSource([lead, helperDelete, helperKeep], [ownLane]);
+    const rows = buildLeadLaneRows(lead, REMOTE_PIN, [source]);
+    const ownRow = rows.find((r) => r.own)!;
+
+    const order: string[] = [];
+    installWindowAde({
+      sessions: { list: async () => [lead, helperDelete, helperKeep] },
+      agentChat: {
+        delete: async (args: { sessionId: string }) => {
+          order.push(`delete:${args.sessionId}`);
+          return { ok: true };
+        },
+        updateSession: async (args: { sessionId: string }) => {
+          order.push(`release:${args.sessionId}`);
+          return { ok: true };
+        },
+      },
+      pty: {
+        deleteSession: async (args: { sessionId: string }) => {
+          order.push(`delete:${args.sessionId}`);
+          return { ok: true };
+        },
+      },
+    });
+
+    const attempt = leadAttempt({
+      lead,
+      pin: REMOTE_PIN,
+      sources: [source],
+      rows,
+      current: () => [source],
+      picks: [],
+      selected: new Set([chatKey(ownRow, "h-del")]),
+      locked: new Map(),
+      progress: leadProgress(),
+      protectedComputers: new Set(),
+      deleteLead: async () => { order.push("delete:lead"); },
+    });
+
+    await attempt.removeLead();
+    expect(order).toEqual(["delete:h-del", "release:h-keep", "delete:lead"]);
   });
 });

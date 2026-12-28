@@ -399,5 +399,85 @@ final class WorkUnifiedToolsContractTests: XCTestCase {
     XCTAssertFalse(model.goes(helperChat, in: ownRow))
     model.toggle(helperChat, in: ownRow, true)
     XCTAssertTrue(model.goes(helperChat, in: ownRow))
+
+    // Preflight riskSignature comparison halts when newly discovered work, swapped dirty files,
+    // or a new branch switch appears after initial preview, while identical or cleaner checks proceed.
+    let priorClean = LaneDeleteRowAssessment.local(
+      laneName: "a", branchName: "feat/a",
+      risk: LaneDeleteRisk(branchRef: "refs/heads/feat/a", dirty: false),
+      checkFailed: false, deleteLocalBranch: true, deleteRemoteBranch: false
+    )
+    let freshDirtyA = LaneDeleteRowAssessment.local(
+      laneName: "a", branchName: "feat/a",
+      risk: LaneDeleteRisk(branchRef: "refs/heads/feat/a", dirty: true, changedFileCount: 1, changedFiles: ["a.swift"]),
+      checkFailed: false, deleteLocalBranch: true, deleteRemoteBranch: false
+    )
+    let freshDirtyB = LaneDeleteRowAssessment.local(
+      laneName: "a", branchName: "feat/a",
+      risk: LaneDeleteRisk(branchRef: "refs/heads/feat/a", dirty: true, changedFileCount: 1, changedFiles: ["b.swift"]),
+      checkFailed: false, deleteLocalBranch: true, deleteRemoteBranch: false
+    )
+    let freshMismatch = LaneDeleteRowAssessment.local(
+      laneName: "a", branchName: "feat/a",
+      risk: LaneDeleteRisk(branchRef: "refs/heads/feat/a", dirty: false, checkedOutBranchRef: "other", branchMismatch: true),
+      checkFailed: false, deleteLocalBranch: true, deleteRemoteBranch: false
+    )
+    XCTAssertTrue(freshDirtyA.hasUnseenRiskCompared(to: priorClean))
+    XCTAssertTrue(freshDirtyB.hasUnseenRiskCompared(to: freshDirtyA))
+    XCTAssertFalse(freshDirtyA.hasUnseenRiskCompared(to: freshDirtyA))
+    XCTAssertFalse(priorClean.hasUnseenRiskCompared(to: freshDirtyA))
+    XCTAssertTrue(freshMismatch.hasUnseenRiskCompared(to: priorClean))
+
+    // Protected primary branch reports isPrimaryBranchProtected and blocks remote branch deletion.
+    let protectedRisk = LaneDeleteRisk(
+      branchRef: "refs/heads/main",
+      dirty: false,
+      remoteBranchExists: true,
+      relatedBranches: [LaneDeleteBranchInfo(name: "main", isLaneBranch: true, isCheckedOut: true, isProtected: true, existsLocal: true, existsRemote: true)]
+    )
+    XCTAssertTrue(protectedRisk.isPrimaryBranchProtected)
+    XCTAssertNotNil(protectedRisk.remoteBranchBlocked)
+
+    // DAEX Cloud lane parity contracts: optional archivedAt wire decoding & 30-day computer recovery wording.
+    let overviewWithArchive = try JSONDecoder().decode(
+      CloudLaneOverview.self,
+      from: Data(#"{"laneId":"cl-1","laneName":"cloud-a","archivedAt":1766898000000}"#.utf8)
+    )
+    XCTAssertEqual(overviewWithArchive.archivedAt, 1_766_898_000_000)
+
+    let overviewLegacy = try JSONDecoder().decode(
+      CloudLaneOverview.self,
+      from: Data(#"{"laneId":"cl-2","laneName":"cloud-b"}"#.utf8)
+    )
+    XCTAssertNil(overviewLegacy.archivedAt)
+
+    let keptWithArchive = try JSONDecoder().decode(
+      CloudLaneWithoutComputer.self,
+      from: Data(#"{"laneId":"cl-3","laneName":"kept-a","archivedAt":1766901600000}"#.utf8)
+    )
+    XCTAssertEqual(keptWithArchive.archivedAt, 1_766_901_600_000)
+
+    let cloudWithCopy = LaneDeleteRowAssessment.cloud(
+      laneName: "cloud-a",
+      unpushed: true,
+      asleep: true,
+      copyKept: true
+    )
+    let cloudNoCopy = LaneDeleteRowAssessment.cloud(
+      laneName: "cloud-a",
+      unpushed: true,
+      asleep: true,
+      copyKept: false
+    )
+    let cloudAsleepUnknown = LaneDeleteRowAssessment.cloud(
+      laneName: "cloud-a",
+      unpushed: nil,
+      asleep: true,
+      copyKept: true
+    )
+    XCTAssertEqual(cloudWithCopy.recovery, .kept30DaysOnComputer)
+    XCTAssertEqual(cloudNoCopy.recovery, .noCopy)
+    XCTAssertNotEqual(cloudWithCopy.riskSignature, cloudNoCopy.riskSignature)
+    XCTAssertTrue(cloudAsleepUnknown.reasons.contains { $0.text.localizedCaseInsensitiveContains("asleep") })
   }
 }

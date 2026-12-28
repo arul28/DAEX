@@ -131,9 +131,79 @@ enum CloudBorrowedPreviews {
             )
           }
       )
+    case "duo-delete-ux-cloud-asleep":
+      let cloudSnap = previewCloudLaneSnapshot(id: "cloud-lane-asleep", name: "cloud-billing-fix", branch: "daex/cloud-billing-fix")
+      let opened = CloudLaneDeleteOpenedRead(unpushed: true, restedAt: 1_767_000_000_000, asleep: true, keepsCopy: true)
+      let previewChats = [
+        previewChat(id: "cloud-chat-1", lane: cloudSnap.lane, title: "Fix invoice retry loop", toolType: "codex-chat", running: false),
+        previewChat(id: "cloud-chat-2", lane: cloudSnap.lane, title: "Verify webhook idempotency", toolType: "claude-chat", running: false),
+      ]
+      return AnyView(
+        ADEColor.pageBackground.ignoresSafeArea()
+          .sheet(isPresented: .constant(true)) {
+            LaneManageSheet(
+              previewCloudSnapshot: cloudSnap,
+              previewCloudOpened: opened,
+              previewCloudComputerId: "cloud-inst-asleep",
+              previewChats: previewChats,
+              previewTab: .delete
+            )
+          }
+      )
+    case "duo-delete-ux-cloud-awake":
+      let cloudSnap = previewCloudLaneSnapshot(id: "cloud-lane-awake", name: "cloud-auth-refresh", branch: "daex/cloud-auth-refresh")
+      let opened = CloudLaneDeleteOpenedRead(unpushed: false, restedAt: nil, asleep: false, keepsCopy: true)
+      let previewChats = [
+        previewChat(id: "cloud-chat-3", lane: cloudSnap.lane, title: "Rotate token signing key", toolType: "claude-chat", running: true),
+      ]
+      return AnyView(
+        ADEColor.pageBackground.ignoresSafeArea()
+          .sheet(isPresented: .constant(true)) {
+            LaneManageSheet(
+              previewCloudSnapshot: cloudSnap,
+              previewCloudOpened: opened,
+              previewCloudComputerId: "cloud-inst-awake",
+              previewChats: previewChats,
+              previewTab: .delete
+            )
+          }
+      )
     default:
       return nil
     }
+  }
+
+  private static func previewCloudLaneSnapshot(id: String, name: String, branch: String) -> LaneListSnapshot {
+    let lane = LaneSummary(
+      id: id,
+      name: name,
+      description: nil,
+      laneType: "worktree",
+      baseRef: "main",
+      branchRef: branch,
+      worktreePath: "/workspace/\(name)",
+      attachedRootPath: nil,
+      isEditProtected: false,
+      status: LaneStatus(dirty: false, ahead: 0, behind: 0, remoteBehind: 0, rebaseInProgress: false),
+      color: "#5b8def",
+      icon: nil,
+      tags: [],
+      folder: nil,
+      createdAt: DuoSplitFixtureData.iso(3600),
+      archivedAt: nil,
+      devicesOpen: nil,
+      createdBy: nil
+    )
+    return LaneListSnapshot(
+      lane: lane,
+      runtime: LaneRuntimeSummary(
+        bucket: "none",
+        runningCount: 0,
+        awaitingInputCount: 0,
+        endedCount: 2,
+        sessionCount: 2
+      )
+    )
   }
 
   private static func previewChat(

@@ -989,12 +989,14 @@ export type LaneDeleteBranchInfo = {
   isCheckedOut?: boolean;
   /** True when this is the lane's recorded/saved branch. */
   isLaneBranch?: boolean;
-  /** True when the local ref `refs/heads/<name>` currently exists. */
-  existsLocal: boolean;
+  /** True when the local ref `refs/heads/<name>` currently exists, false when confirmed absent, null when local refs couldn't be read. */
+  existsLocal: boolean | null;
   /** True when `origin/<name>` exists, false when confirmed absent, null when remote couldn't be read. */
   existsRemote: boolean | null;
-  /** Names of other lanes in this project referencing or checking out this branch (empty = only this lane). */
+  /** Names of other lanes in this project referencing or checking out this branch (empty = only this lane unless `otherLanesUnchecked`). */
   otherLaneNames: string[];
+  /** True when active git worktrees couldn't be listed, so shared usage could not be verified. */
+  otherLanesUnchecked?: boolean;
   /** True for the repository base/default branch or primary lane's branch (never auto-deleted). */
   isProtected?: boolean;
   /** Direct GitHub web URL to inspect the branch when origin is GitHub and the remote branch exists. */

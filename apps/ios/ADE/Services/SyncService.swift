@@ -6565,6 +6565,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// delete leaves that lane out, and one that started after it decides.
   var cloudDeletedLaneTicks: [String: UInt64] = [:]
   var cloudLaneDeleteTick: UInt64 = 0
+  /// Cloud lanes this phone archived or restored on the account, by lane id,
+  /// each on that same clock, until a read that started after it answers.
+  var cloudLaneArchiveEdits: [String: CloudLaneArchiveEdit] = [:]
   /// Names, pins, snoozes and settles this phone put on saved chats, each with
   /// its tick on that same clock: a read that started before one keeps it.
   var cloudSavedChatChanges: [(tick: UInt64, change: CloudSavedChatChange)] = []
@@ -16825,11 +16828,25 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   func fetchLanes(includeArchived: Bool = false) async throws -> [LaneSummary] {
-    await readDatabaseOffMain { $0.fetchLanes(includeArchived: includeArchived) }
+    guard accountDecidesFocusedArchive else {
+      return await readDatabaseOffMain { $0.fetchLanes(includeArchived: includeArchived) }
+    }
+    return await readDatabaseOffMain { $0.fetchLanes(includeArchived: true) }
+      .map(withAccountArchive)
+      .filter { includeArchived || $0.archivedAt == nil }
   }
 
   func fetchLaneListSnapshots(includeArchived: Bool = true) async throws -> [LaneListSnapshot] {
-    await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: includeArchived) }
+    guard accountDecidesFocusedArchive else {
+      return await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: includeArchived) }
+    }
+    return await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: true) }
+      .map { snapshot in
+        var next = snapshot
+        next.lane = withAccountArchive(snapshot.lane)
+        return next
+      }
+      .filter { includeArchived || $0.lane.archivedAt == nil }
   }
 
   func refreshLaneDetail(laneId rawLaneId: String) async throws -> LaneDetailPayload {
@@ -22093,7 +22110,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if allowBranchMismatch { args["allowBranchMismatch"] = true }
     if !extraLocalBranches.isEmpty { args["extraLocalBranches"] = extraLocalBranches }
     if !extraRemoteBranches.isEmpty { args["extraRemoteBranches"] = extraRemoteBranches }
-    if let expectedBranch { args["expectedBranch"] = expectedBranch }
+    if let expectedBranch {
+      args["expectedBranch"] = expectedBranch
+      args["expectedBranchRef"] = expectedBranch
+    }
     if let expectedRemoteCommit { args["expectedRemoteCommit"] = expectedRemoteCommit }
     let response = try await sendCommand(
       action: "lanes.delete",
@@ -22307,7 +22327,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     force: Bool = false,
     allowBranchMismatch: Bool = false,
     extraLocalBranches: [String] = [],
-    extraRemoteBranches: [String] = []
+    extraRemoteBranches: [String] = [],
+    expectedBranch: String? = nil,
+    expectedRemoteCommit: String? = nil
   ) -> Bool {
     guard !pendingLaneDeletionIds.contains(laneId) else { return false }
     // A namespaced lane names its own machine and copy, and needs no open project.
@@ -22334,7 +22356,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           force: force,
           allowBranchMismatch: allowBranchMismatch,
           extraLocalBranches: extraLocalBranches,
-          extraRemoteBranches: extraRemoteBranches
+          extraRemoteBranches: extraRemoteBranches,
+          expectedBranch: expectedBranch,
+          expectedRemoteCommit: expectedRemoteCommit
         )
       } catch {
         self.laneDeletionFailure = LaneDeletionFailure(

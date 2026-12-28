@@ -72,6 +72,8 @@ struct LaneBatchManageSheet: View {
   @State private var extraBranchesSeeded: Set<String> = []
   @State private var expandedIds: Set<String> = []
   @State private var riskByLaneId: [String: LaneDeleteRisk] = [:]
+  @State private var riskFailedLaneIds: Set<String> = []
+  @State private var cloudOpenedByLaneId: [String: CloudLaneDeleteOpenedRead] = [:]
   @State private var loadingRisks = false
   @State private var deletedIds: Set<String> = []
   @State private var rowErrors: [String: String] = [:]
@@ -94,7 +96,7 @@ struct LaneBatchManageSheet: View {
     ))
     let initialSelectable = snapshots
       .map(\.lane)
-      .filter { $0.laneType != "primary" && cloudLaneComputer($0.id, sync: sync) == nil && !laneRestsOnCloud($0.id, sync: sync) }
+      .filter { $0.laneType != "primary" }
       .map(\.id)
     _selectedIds = State(initialValue: Set(initialSelectable))
     #if DEBUG
@@ -134,14 +136,23 @@ struct LaneBatchManageSheet: View {
   }
   #endif
 
-  private var cloudLaneIds: Set<String> {
-    Set(snapshots.map(\.lane.id).filter { cloudLaneComputer($0, sync: syncService) != nil || laneRestsOnCloud($0, sync: syncService) })
+  private func cloudTarget(for snapshot: LaneListSnapshot) -> CloudLaneDeleteTarget? {
+    cloudLaneDeleteTarget(laneId: snapshot.lane.id, laneName: snapshot.lane.name, sync: syncService)
+  }
+
+  private func keptCloudLane(for snapshot: LaneListSnapshot) -> CloudLaneWithoutComputer? {
+    cloudTarget(for: snapshot) == nil ? syncService.keptCloudLane(snapshot.lane.id) : nil
+  }
+
+  private func isCloudSnapshot(_ snapshot: LaneListSnapshot) -> Bool {
+    cloudTarget(for: snapshot) != nil
+      || keptCloudLane(for: snapshot) != nil
+      || laneRestsOnCloud(snapshot.lane.id, sync: syncService)
   }
 
   private var selectableSnapshots: [LaneListSnapshot] {
-    let cloud = cloudLaneIds
-    return snapshots.filter {
-      $0.lane.laneType != "primary" && !cloud.contains($0.lane.id) && !deletedIds.contains($0.lane.id)
+    snapshots.filter {
+      $0.lane.laneType != "primary" && !deletedIds.contains($0.lane.id)
     }
   }
 
@@ -149,16 +160,19 @@ struct LaneBatchManageSheet: View {
     selectableSnapshots.filter { selectedIds.contains($0.lane.id) }
   }
 
-  private var cloudLaneNames: [String] {
-    let ids = cloudLaneIds
-    return snapshots.map(\.lane).filter { ids.contains($0.id) && $0.laneType != "primary" }.map(\.name)
-  }
-
   private var borrowedComputers: [CloudServerInstance] {
     var seen = Set<String>()
     var out: [CloudServerInstance] = []
     for snapshot in activeSelectedSnapshots {
-      for box in syncService.cloudBorrowedInstances(forLaneId: snapshot.lane.id) where seen.insert(box.id).inserted {
+      let boxes: [CloudServerInstance]
+      if let target = cloudTarget(for: snapshot) {
+        boxes = syncService.cloudBorrowedInstances(onComputer: target.instanceId, laneId: target.laneId)
+      } else if let kept = keptCloudLane(for: snapshot) {
+        boxes = syncService.cloudBorrowedInstances(ofKeptLane: kept.laneId, chats: KeptCloudLane.savedChats(kept, sync: syncService))
+      } else {
+        boxes = syncService.cloudBorrowedInstances(forLaneId: snapshot.lane.id)
+      }
+      for box in boxes where seen.insert(box.id).inserted {
         out.append(box)
       }
     }
@@ -168,7 +182,7 @@ struct LaneBatchManageSheet: View {
   private var archivableLaneIds: [String] {
     snapshots
       .map(\.lane)
-      .filter { $0.archivedAt == nil && $0.laneType != "primary" && !deletedIds.contains($0.id) && !laneRestsOnCloud($0.id, sync: syncService) }
+      .filter { $0.archivedAt == nil && $0.laneType != "primary" && !deletedIds.contains($0.id) }
       .map(\.id)
   }
 
@@ -209,15 +223,34 @@ struct LaneBatchManageSheet: View {
 
   private func assessment(for snapshot: LaneListSnapshot) -> LaneDeleteRowAssessment {
     guard selectedIds.contains(snapshot.lane.id), !deletedIds.contains(snapshot.lane.id) else { return .clean }
+    if let kept = keptCloudLane(for: snapshot) {
+      let chatCount = KeptCloudLane.savedChats(kept, sync: syncService).count
+      return LaneDeleteRowAssessment.goneChats(count: max(1, chatCount))
+    }
+    if let target = cloudTarget(for: snapshot) {
+      let opened = cloudOpenedByLaneId[snapshot.lane.id]
+      let asleep = opened?.asleep ?? laneRestsOnCloud(snapshot.lane.id, sync: syncService)
+      return LaneDeleteRowAssessment.cloud(
+        laneName: snapshot.lane.displayName,
+        unpushed: opened?.unpushed ?? target.unpushed,
+        asleep: asleep,
+        copyKept: opened?.keepsCopy ?? false
+      )
+    }
+    if laneRestsOnCloud(snapshot.lane.id, sync: syncService) {
+      return LaneDeleteRowAssessment.cloud(laneName: snapshot.lane.displayName, unpushed: nil, asleep: true)
+    }
+    let checkFailed = riskFailedLaneIds.contains(snapshot.lane.id)
     let risk = effectiveRisk(for: snapshot)
+    let protected = risk.isPrimaryBranchProtected
     let d = depth(for: snapshot.lane.id)
-    let takesRemote = d.remoteBranch && risk.remoteBranchBlocked == nil && !risk.resolvedRemoteHostKind.isLocalOnly
+    let takesRemote = !checkFailed && d.remoteBranch && !protected && risk.remoteBranchBlocked == nil && !risk.resolvedRemoteHostKind.isLocalOnly
     return LaneDeleteRowAssessment.local(
       laneName: snapshot.lane.displayName,
       branchName: normalizedPrBranchName(risk.branchRef ?? snapshot.lane.branchRef),
-      risk: risk,
-      checkFailed: false,
-      deleteLocalBranch: d.localBranch,
+      risk: checkFailed ? nil : risk,
+      checkFailed: checkFailed,
+      deleteLocalBranch: d.localBranch && !protected,
       deleteRemoteBranch: takesRemote,
       extraRemoteBranches: selectedExtraRemoteBranches(for: snapshot)
     )
@@ -351,13 +384,6 @@ struct LaneBatchManageSheet: View {
         ADESettingsNotice(message: borrowedWarning, tone: .warn)
       }
 
-      if !cloudLaneNames.isEmpty {
-        ADESettingsNotice(
-          message: "Not deleted here: \(cloudLaneNames.joined(separator: ", ")). Delete a \(Brand.cloudName) lane from its own menu so its computer goes with it.",
-          tone: .neutral
-        )
-      }
-
       VStack(alignment: .leading, spacing: 8) {
         HStack {
           HStack(spacing: 6) {
@@ -403,14 +429,16 @@ struct LaneBatchManageSheet: View {
   private func batchLaneRow(_ snapshot: LaneListSnapshot) -> some View {
     let lane = snapshot.lane
     let isDone = deletedIds.contains(lane.id)
-    let isCloud = cloudLaneIds.contains(lane.id)
+    let isCloud = isCloudSnapshot(snapshot)
+    let isKeptCloud = keptCloudLane(for: snapshot) != nil
+    let isCloudAsleep = isCloud && !isKeptCloud && (cloudOpenedByLaneId[lane.id]?.asleep ?? laneRestsOnCloud(lane.id, sync: syncService))
     let isPrimary = lane.laneType == "primary"
-    let locked = isPrimary || isCloud || isDone
+    let locked = isPrimary || isDone
     let isSelected = !locked && selectedIds.contains(lane.id)
     let risk = effectiveRisk(for: snapshot)
     let fallbackBranch = normalizedPrBranchName(risk.branchRef ?? lane.branchRef)
-    let branches = risk.effectiveBranches(fallbackBranch: fallbackBranch)
-    let canExpand = isSelected && !branches.isEmpty
+    let branches = isCloud ? [] : risk.effectiveBranches(fallbackBranch: fallbackBranch)
+    let canExpand = isSelected && !isCloud && !branches.isEmpty
     let isExpanded = canExpand && expandedIds.contains(lane.id)
     let assessed = assessment(for: snapshot)
     let rowError = rowErrors[lane.id]
@@ -457,14 +485,24 @@ struct LaneBatchManageSheet: View {
                     .foregroundStyle(nameColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                  if isCloud {
+                    Image(systemName: ADECloudMachine.symbol)
+                      .font(.caption2.weight(.semibold))
+                      .foregroundStyle(ADEColor.textMuted)
+                      .accessibilityLabel(Brand.cloudName)
+                  }
                   if rowError != nil {
                     ADEKitTag(text: "Failed", tone: .crit)
                   } else if isSelected && assessed.isHardBlocked {
                     ADEKitTag(text: "Blocked", tone: .crit)
+                  } else if isKeptCloud {
+                    ADEKitTag(text: "Computer deleted", tone: .neutral)
+                  } else if isCloudAsleep {
+                    ADEKitTag(text: "Asleep", tone: .neutral)
                   }
                 }
-                Text(isPrimary ? "Main checkout stays" : isCloud ? "Manage from its own menu" : (isSelected ? fallbackBranch : "Lane stays"))
-                  .font(isPrimary || isCloud || !isSelected ? .caption : .caption2.monospaced())
+                Text(isPrimary ? "Main checkout stays" : (isSelected ? (fallbackBranch.isEmpty ? (isCloud ? Brand.cloudName : "Lane") : fallbackBranch) : "Lane stays"))
+                  .font(isPrimary || !isSelected || fallbackBranch.isEmpty ? .caption : .caption2.monospaced())
                   .foregroundStyle(ADEColor.textMuted)
                   .lineLimit(1)
                   .truncationMode(.middle)
@@ -542,8 +580,11 @@ struct LaneBatchManageSheet: View {
   }
 
   private var archiveBody: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text("Hides \(archivableLaneIds.count) active lane\(archivableLaneIds.count == 1 ? "" : "s") from active work. Files and branches stay on disk.")
+    let hasCloud = snapshots.contains { isCloudSnapshot($0) && $0.lane.archivedAt == nil }
+    return VStack(alignment: .leading, spacing: 12) {
+      Text(hasCloud
+        ? "Hides \(archivableLaneIds.count) active lane\(archivableLaneIds.count == 1 ? "" : "s") from active work. Their work and chats stay."
+        : "Hides \(archivableLaneIds.count) active lane\(archivableLaneIds.count == 1 ? "" : "s") from active work. Files and branches stay on disk.")
         .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
       Button {
@@ -625,23 +666,50 @@ struct LaneBatchManageSheet: View {
     #if DEBUG
     if isPreviewFixture { return }
     #endif
-    let localTargets = selectableSnapshots
-    guard !localTargets.isEmpty else { return }
+    let targets = selectableSnapshots
+    guard !targets.isEmpty else { return }
     loadingRisks = true
     defer { loadingRisks = false }
-    for snapshot in localTargets {
-      await refreshRisk(for: snapshot)
+    let cloudTargets = targets.filter { cloudTarget(for: $0) != nil }
+    let keepsCopy: Bool
+    if !cloudTargets.isEmpty, let client = await syncService.cloudServerClient() {
+      keepsCopy = await client.keepsDeletedLanes()
+    } else {
+      keepsCopy = false
+    }
+    for snapshot in targets {
+      await refreshRisk(for: snapshot, cloudKeepsCopy: keepsCopy)
     }
   }
 
   @MainActor
-  private func refreshRisk(for snapshot: LaneListSnapshot) async {
+  private func refreshRisk(for snapshot: LaneListSnapshot, cloudKeepsCopy: Bool? = nil) async {
     #if DEBUG
     if isPreviewFixture { return }
     #endif
-    guard let resolvedPlace = try? place(snapshot.lane.id) else { return }
+    if let target = cloudTarget(for: snapshot) {
+      guard let client = await syncService.cloudServerClient() else { return }
+      let keeps: Bool
+      if let cloudKeepsCopy { keeps = cloudKeepsCopy } else { keeps = await client.keepsDeletedLanes() }
+      let instance = try? await client.instance(target.instanceId)
+      cloudOpenedByLaneId[snapshot.lane.id] = CloudLaneDeleteOpenedRead(
+        unpushed: instance?.laneWork?.unpushed ?? target.unpushed,
+        restedAt: instance?.savedRestStamp,
+        asleep: instance?.isResting ?? laneRestsOnCloud(snapshot.lane.id, sync: syncService),
+        keepsCopy: keeps
+      )
+      return
+    }
+    if keptCloudLane(for: snapshot) != nil || laneRestsOnCloud(snapshot.lane.id, sync: syncService) {
+      return
+    }
+    guard let resolvedPlace = try? place(snapshot.lane.id) else {
+      riskFailedLaneIds.insert(snapshot.lane.id)
+      return
+    }
     if let fetched = await syncService.laneDeleteRisk(for: snapshot.lane.id, at: resolvedPlace) {
       riskByLaneId[snapshot.lane.id] = fetched
+      riskFailedLaneIds.remove(snapshot.lane.id)
       if !extraBranchesSeeded.contains(snapshot.lane.id) {
         let fallback = normalizedPrBranchName(fetched.branchRef ?? snapshot.lane.branchRef)
         extraBranchesByLane[snapshot.lane.id] = LaneDeleteExtraBranches.initial(
@@ -650,6 +718,8 @@ struct LaneBatchManageSheet: View {
         )
         extraBranchesSeeded.insert(snapshot.lane.id)
       }
+    } else {
+      riskFailedLaneIds.insert(snapshot.lane.id)
     }
   }
 
@@ -664,7 +734,7 @@ struct LaneBatchManageSheet: View {
 
     for laneId in archivableLaneIds {
       do {
-        try await syncService.archiveLane(laneId, at: place(laneId))
+        try await syncService.setLaneArchived(laneId, archived: true, at: places[laneId] ?? .failure(syncPlaceChangedError))
         archivedLaneIds.append(laneId)
       } catch {
         failures.append("\(laneId) (\(error.localizedDescription))")
@@ -685,20 +755,30 @@ struct LaneBatchManageSheet: View {
     defer { busy = false }
 
     let targets = activeSelectedSnapshots
+    let localTargets = targets.filter { !isCloudSnapshot($0) }
+    let cloudTargets = targets.filter { isCloudSnapshot($0) }
 
-    // Preflight all selected lanes BEFORE deleting any of them (only hard blockers like nested repos halt).
+    // Preflight all selected local lanes BEFORE deleting any lane so newly discovered
+    // work, branch switches, or nested repos halt for review instead of being auto-approved.
     var preflightFailed = false
-    for snapshot in targets {
+    for snapshot in localTargets {
+      let priorAssessment = assessment(for: snapshot)
       if let resolvedPlace = try? place(snapshot.lane.id),
          let fresh = await syncService.laneDeleteRisk(for: snapshot.lane.id, at: resolvedPlace)
       {
         riskByLaneId[snapshot.lane.id] = fresh
         let freshAssessment = assessment(for: snapshot)
-        if freshAssessment.isHardBlocked {
+        if freshAssessment.hasUnseenRiskCompared(to: priorAssessment) {
           rowErrors[snapshot.lane.id] = freshAssessment.hardBlockers.first?.title
-            ?? "This lane can’t be deleted right now."
+            ?? "This lane changed since it was checked. Review its warnings and try again."
+          if freshAssessment.hasBranchMismatch && !priorAssessment.hasBranchMismatch {
+            expandedIds.insert(snapshot.lane.id)
+          }
           preflightFailed = true
         }
+      } else if !priorAssessment.hasUnsavedOrUnknown {
+        rowErrors[snapshot.lane.id] = "Couldn’t re-check this lane before deleting. Try again."
+        preflightFailed = true
       }
     }
     if preflightFailed {
@@ -707,16 +787,21 @@ struct LaneBatchManageSheet: View {
       return
     }
 
-    let results = await runLaneDeleteBatchWithConcurrency(laneIds: targets.map(\.lane.id)) { laneId in
-      guard let snapshot = targets.first(where: { $0.lane.id == laneId }) else { return }
+    var newlyDeleted: [String] = []
+
+    // 1. Delete local lanes with bounded concurrency.
+    let localResults = await runLaneDeleteBatchWithConcurrency(laneIds: localTargets.map(\.lane.id)) { laneId in
+      guard let snapshot = localTargets.first(where: { $0.lane.id == laneId }) else { return }
       let assessed = assessment(for: snapshot)
       let risk = effectiveRisk(for: snapshot)
+      let protected = risk.isPrimaryBranchProtected
       let d = depth(for: laneId)
-      let takesRemote = d.remoteBranch && risk.remoteBranchBlocked == nil && !risk.resolvedRemoteHostKind.isLocalOnly
+      let takesLocal = d.localBranch && !protected
+      let takesRemote = d.remoteBranch && !protected && risk.remoteBranchBlocked == nil && !risk.resolvedRemoteHostKind.isLocalOnly
       try await syncService.deleteLane(
         laneId,
         at: place(laneId),
-        deleteBranch: d.localBranch,
+        deleteBranch: takesLocal,
         deleteRemoteBranch: takesRemote,
         force: assessed.hasUnsavedOrUnknown,
         allowBranchMismatch: assessed.hasBranchMismatch,
@@ -727,8 +812,7 @@ struct LaneBatchManageSheet: View {
       )
     }
 
-    var newlyDeleted: [String] = []
-    for result in results {
+    for result in localResults {
       switch result.result {
       case .success:
         deletedIds.insert(result.laneId)
@@ -740,6 +824,64 @@ struct LaneBatchManageSheet: View {
       }
     }
 
+    // 2. Delete cloud lanes one at a time (each may ask "Delete without a copy").
+    var touchedCloud = false
+    for snapshot in cloudTargets {
+      let laneId = snapshot.lane.id
+      if let kept = keptCloudLane(for: snapshot) {
+        touchedCloud = true
+        if await KeptCloudLane.delete(kept, sync: syncService) {
+          deletedIds.insert(laneId)
+          selectedIds.remove(laneId)
+          newlyDeleted.append(laneId)
+        } else {
+          rowErrors[laneId] = "Couldn’t delete \(snapshot.lane.displayName)."
+        }
+        continue
+      }
+      guard let target = cloudTarget(for: snapshot) else {
+        rowErrors[laneId] = "\(Brand.name) couldn’t find this lane’s computer on your account."
+        continue
+      }
+      touchedCloud = true
+      guard let client = await syncService.cloudServerClient() else {
+        rowErrors[laneId] = "Sign in to \(Brand.name), then try again."
+        continue
+      }
+      if let why = await CloudLaneComputerDelete.notOnThisAccount(target.instanceId, client: client) {
+        rowErrors[laneId] = why
+        continue
+      }
+      let opened = cloudOpenedByLaneId[laneId]
+      let outcome = await CloudLaneComputerDelete.run(
+        client: client,
+        instanceId: target.instanceId,
+        accountMachineKey: target.accountMachineKey,
+        laneId: target.laneId,
+        name: target.laneName,
+        onlyIfRestedAt: opened?.restedAt,
+        sync: syncService
+      )
+      if outcome.keptByPerson {
+        rowErrors[laneId] = "Kept."
+        continue
+      }
+      if outcome.checkAgain {
+        rowErrors[laneId] = outcome.failure ?? "This computer was used after \(Brand.name) checked its work. Check again, then delete."
+        await refreshRisk(for: snapshot)
+        continue
+      }
+      if let why = outcome.failure {
+        rowErrors[laneId] = why
+        continue
+      }
+      CloudLaneActions.shared.deleted(instanceId: target.instanceId)
+      deletedIds.insert(laneId)
+      selectedIds.remove(laneId)
+      newlyDeleted.append(laneId)
+    }
+
+    if touchedCloud { await syncService.refreshCloudServerInstances() }
     if !newlyDeleted.isEmpty { await onComplete() }
     if rowErrors.isEmpty { dismiss(); return }
     retry = true

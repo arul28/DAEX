@@ -96,6 +96,32 @@ export function jumpToLaneDeleteBlocker(key: string): void {
   focusable?.focus({ preventScroll: true });
 }
 
+/** Decorative checkmark box for buttons that already provide accessible state (e.g. Select all with aria-pressed). */
+function DeleteCheckGlyph({
+  checked,
+  indeterminate = false,
+  disabled = false,
+  tone = "crit",
+}: {
+  checked: boolean;
+  indeterminate?: boolean;
+  disabled?: boolean;
+  tone?: "crit" | "accent";
+}) {
+  return (
+    <span
+      className="lane-del-chk"
+      data-checked={checked ? "true" : undefined}
+      data-indeterminate={indeterminate ? "true" : undefined}
+      data-disabled={disabled ? "true" : undefined}
+      data-tone={tone}
+      aria-hidden="true"
+    >
+      {checked ? <Check size={11} weight="bold" aria-hidden /> : indeterminate ? <Minus size={11} weight="bold" aria-hidden /> : null}
+    </span>
+  );
+}
+
 /** Crisp custom checkbox shared across all delete controls. */
 function DeleteCheck({
   checked,
@@ -211,6 +237,14 @@ function branchUsageBadge(branch: LaneDeleteBranchInfo): ReactNode {
       </span>
     );
   }
+  if (branch.otherLanesUnchecked) {
+    return (
+      <span className="lane-del-pill" data-tone="warn" title="Could not check whether another worktree has this branch checked out">
+        <Warning size={10} weight="fill" />
+        Usage unverified
+      </span>
+    );
+  }
   return <span className="lane-del-pill" data-tone="safe">Only this lane</span>;
 }
 
@@ -308,14 +342,16 @@ function SingleLaneDeleteTargets({
   // Select all toggles all non-protected, exclusively-used local + remote branches.
   const toggleableTargets: Array<{ branch: LaneDeleteBranchInfo; scope: "local" | "remote" }> = [];
   for (const branch of branches) {
-    if (branch.isProtected || branch.otherLaneNames.length > 0) continue;
-    const localFixed = branch.isLaneBranch ? row.choices.localBranch.fixed != null : !branch.existsLocal;
+    if (branch.isProtected || branch.otherLaneNames.length > 0 || branch.otherLanesUnchecked) continue;
+    const localFixed = branch.isLaneBranch ? row.choices.localBranch.fixed != null : branch.existsLocal === false;
     if (!localFixed && target.place.kind === "local") {
       toggleableTargets.push({ branch, scope: "local" });
     }
-    const remoteFixed = remoteMeta.isLocalOnly
-      || (branch.isLaneBranch ? row.choices.githubBranch.fixed != null : branch.existsRemote !== true);
-    if (!remoteFixed && branch.existsRemote === true) {
+    const remoteAvailable = !remoteMeta.isLocalOnly
+      && (branch.isLaneBranch
+        ? row.choices.githubBranch.fixed == null && (isCloud ? branch.existsRemote !== false : branch.existsRemote === true)
+        : branch.existsRemote === true);
+    if (remoteAvailable) {
       toggleableTargets.push({ branch, scope: "remote" });
     }
   }
@@ -326,20 +362,21 @@ function SingleLaneDeleteTargets({
   const toggleAll = () => {
     const next = !allSelected;
     for (const { branch, scope } of toggleableTargets) {
-      setBranchSelected(row, plan, branch, scope, next);
+      setBranchSelected(row, plan, branch, scope, next, target.key);
     }
   };
 
   const renderSingleBranchRows = (branch: LaneDeleteBranchInfo) => {
     const isLocalDisabled = disabled
       || branch.isProtected === true
-      || (branch.isLaneBranch ? row.choices.localBranch.fixed != null : !branch.existsLocal)
+      || (branch.isLaneBranch ? row.choices.localBranch.fixed != null : branch.existsLocal === false)
       || target.place.kind !== "local";
     const localChecked = isBranchSelected(row, plan, branch, "local");
     const remoteAvailable = !remoteMeta.isLocalOnly
       && !branch.isProtected
-      && branch.existsRemote === true
-      && (branch.isLaneBranch ? row.choices.githubBranch.fixed == null : true);
+      && (branch.isLaneBranch
+        ? row.choices.githubBranch.fixed == null && (isCloud ? branch.existsRemote !== false : branch.existsRemote === true)
+        : branch.existsRemote === true);
     const remoteChecked = remoteAvailable && isBranchSelected(row, plan, branch, "remote");
     const prWarning = branch.isLaneBranch && openPrs.length > 0
       ? (openPrs.length === 1 ? `Closes PR #${openPrs[0]!.githubPrNumber}` : `Closes ${openPrs.length} open PRs`)
@@ -354,7 +391,7 @@ function SingleLaneDeleteTargets({
             data-selected={localChecked || undefined}
             data-disabled={isLocalDisabled || undefined}
             onClick={() => {
-              if (!isLocalDisabled) setBranchSelected(row, plan, branch, "local", !localChecked);
+              if (!isLocalDisabled) setBranchSelected(row, plan, branch, "local", !localChecked, target.key);
             }}
           >
             <span className="lane-del-rail" onClick={(event) => event.stopPropagation()}>
@@ -365,7 +402,7 @@ function SingleLaneDeleteTargets({
                   checked={localChecked}
                   disabled={isLocalDisabled}
                   ariaLabel={`Delete local branch ${branch.name}`}
-                  onChange={(on) => setBranchSelected(row, plan, branch, "local", on)}
+                  onChange={(on) => setBranchSelected(row, plan, branch, "local", on, target.key)}
                 />
               )}
             </span>
@@ -396,7 +433,7 @@ function SingleLaneDeleteTargets({
             data-selected={remoteChecked || undefined}
             data-disabled={disabled || undefined}
             onClick={() => {
-              if (!disabled) setBranchSelected(row, plan, branch, "remote", !remoteChecked);
+              if (!disabled) setBranchSelected(row, plan, branch, "remote", !remoteChecked, target.key);
             }}
           >
             <span className="lane-del-rail" onClick={(event) => event.stopPropagation()}>
@@ -404,7 +441,7 @@ function SingleLaneDeleteTargets({
                 checked={remoteChecked}
                 disabled={disabled}
                 ariaLabel={`${remoteMeta.checkLabel} ${branch.name}`}
-                onChange={(on) => setBranchSelected(row, plan, branch, "remote", on)}
+                onChange={(on) => setBranchSelected(row, plan, branch, "remote", on, target.key)}
               />
             </span>
             <span className="lane-del-icon" data-tone={remoteChecked ? "crit" : undefined} aria-hidden>
@@ -443,11 +480,10 @@ function SingleLaneDeleteTargets({
             aria-pressed={allSelected}
             onClick={toggleAll}
           >
-            <DeleteCheck
+            <DeleteCheckGlyph
               checked={allSelected}
               indeterminate={someSelected && !allSelected}
               disabled={disabled}
-              onChange={() => {}}
             />
             {allSelected ? "Unselect all" : "Select all"}
           </button>
@@ -505,13 +541,14 @@ function SingleLaneDeleteTargets({
             {branches.map((branch) => {
               const isLocalDisabled = disabled
                 || branch.isProtected === true
-                || (branch.isLaneBranch ? row.choices.localBranch.fixed != null : !branch.existsLocal)
+                || (branch.isLaneBranch ? row.choices.localBranch.fixed != null : branch.existsLocal === false)
                 || target.place.kind !== "local";
               const localChecked = isBranchSelected(row, plan, branch, "local");
               const remoteAvailable = !remoteMeta.isLocalOnly
                 && !branch.isProtected
-                && branch.existsRemote === true
-                && (branch.isLaneBranch ? row.choices.githubBranch.fixed == null : true);
+                && (branch.isLaneBranch
+                  ? row.choices.githubBranch.fixed == null && (isCloud ? branch.existsRemote !== false : branch.existsRemote === true)
+                  : branch.existsRemote === true);
               const remoteChecked = remoteAvailable && isBranchSelected(row, plan, branch, "remote");
               const prWarning = branch.isLaneBranch && openPrs.length > 0
                 ? (openPrs.length === 1 ? `Closes PR #${openPrs[0]!.githubPrNumber}` : `Closes ${openPrs.length} open PRs`)
@@ -551,7 +588,7 @@ function SingleLaneDeleteTargets({
                               checked={localChecked}
                               disabled={isLocalDisabled}
                               ariaLabel={`Delete local branch ${branch.name}`}
-                              onChange={(on) => setBranchSelected(row, plan, branch, "local", on)}
+                              onChange={(on) => setBranchSelected(row, plan, branch, "local", on, target.key)}
                             />
                             <span>Delete local</span>
                           </label>
@@ -567,7 +604,7 @@ function SingleLaneDeleteTargets({
                               checked={remoteChecked}
                               disabled={disabled}
                               ariaLabel={`${remoteMeta.checkLabel} ${branch.name}`}
-                              onChange={(on) => setBranchSelected(row, plan, branch, "remote", on)}
+                              onChange={(on) => setBranchSelected(row, plan, branch, "remote", on, target.key)}
                             />
                             {remoteMeta.icon}
                             <span>{remoteMeta.checkLabel}</span>
@@ -688,7 +725,7 @@ function SingleLaneChatsSection({
             disabled={disabled}
             tone="accent"
             ariaLabel="Keep saved chats in Work to read"
-            onChange={(on) => plan.setChoice("keepChats", on)}
+            onChange={(on) => plan.setChoice("keepChats", on, row.target.key)}
           />
           <span>Keep saved chats in Work to read</span>
         </label>
@@ -1103,7 +1140,9 @@ function ExpandedLaneBranches({
   disabled: boolean;
 }) {
   const { target } = row;
-  if (target.place.kind !== "local" || !row.ticked) return null;
+  const isCloud = target.place.kind === "cloud" || target.place.kind === "gone";
+  if ((target.place.kind !== "local" && !isCloud) || !row.ticked) return null;
+  if (isCloud && row.choices.githubBranch.fixed != null) return null;
   const branches = effectiveBranchesForRow(row);
   if (!branches.length) return null;
   const remoteMeta = remoteDeleteMeta(row);
@@ -1120,9 +1159,11 @@ function ExpandedLaneBranches({
         const localOn = isBranchSelected(row, plan, branch, "local");
         const remoteAvailable = !remoteMeta.isLocalOnly
           && !branch.isProtected
-          && branch.existsRemote === true
-          && (branch.isLaneBranch ? row.choices.githubBranch.fixed == null : true);
+          && (branch.isLaneBranch
+            ? row.choices.githubBranch.fixed == null && (isCloud ? branch.existsRemote !== false : branch.existsRemote === true)
+            : branch.existsRemote === true);
         const remoteOn = remoteAvailable && isBranchSelected(row, plan, branch, "remote");
+        if (isCloud && !remoteAvailable) return null;
         return (
           <div key={branch.name} className="lane-del-row-branch-entry">
             <div className="lane-del-row-branch-top">
@@ -1144,15 +1185,17 @@ function ExpandedLaneBranches({
                 <span className="lane-del-sub">Base branch — kept safe</span>
               ) : (
                 <>
-                  <label className="lane-del-branch-check" data-disabled={localDisabled || undefined}>
-                    <DeleteCheck
-                      checked={localOn}
-                      disabled={localDisabled}
-                      ariaLabel={`Delete local branch ${branch.name}`}
-                      onChange={(on) => setBranchSelected(row, plan, branch, "local", on, target.key)}
-                    />
-                    <span>Delete local</span>
-                  </label>
+                  {target.place.kind === "local" ? (
+                    <label className="lane-del-branch-check" data-disabled={localDisabled || undefined}>
+                      <DeleteCheck
+                        checked={localOn}
+                        disabled={localDisabled}
+                        ariaLabel={`Delete local branch ${branch.name}`}
+                        onChange={(on) => setBranchSelected(row, plan, branch, "local", on, target.key)}
+                      />
+                      <span>Delete local</span>
+                    </label>
+                  ) : null}
                   {remoteAvailable ? (
                     <label
                       className="lane-del-branch-check"
@@ -1219,12 +1262,14 @@ function MultiLaneRow({
   const color = lead?.mark?.color ? toneText(lead.mark.color) : undefined;
 
   const chatCount = lead ? lead.chats.length : (target.chats?.length ?? 0);
-  const branchCount = target.place.kind === "local" ? effectiveBranchesForRow(row).length : 0;
+  const branchCount = target.place.kind === "local"
+    ? effectiveBranchesForRow(row).length
+    : (isCloud && row.choices.githubBranch.fixed == null ? effectiveBranchesForRow(row).length : 0);
   const otherChatCount = lead ? lead.chats.filter((c) => c.role === "other" && !c.done).length : 0;
   const ownSelectedHelpers = lead?.own
     ? lead.chats.filter((c) => c.role !== "lead" && !c.done && c.checked).length
     : 0;
-  const showBranchControlsInBody = target.place.kind === "local" && row.ticked && branchCount > 0;
+  const showBranchControlsInBody = (target.place.kind === "local" || (isCloud && row.choices.githubBranch.fixed == null)) && row.ticked && branchCount > 0;
   const canExpand = !rowDone && (chatCount > 0 || showBranchControlsInBody || (isCloud && row.choices.keepChats.fixed == null));
   const showCloudKeep = isCloud && row.ticked && row.choices.keepChats.fixed == null;
   const quiet = rowDone || (!row.ticked && !lead?.own);
@@ -1553,7 +1598,7 @@ export function LaneDeleteForm({
                           for (const row of selectableCrew) if (row.ticked !== on) plan.setTicked(row.target.key, on);
                         }}
                       >
-                        <DeleteCheck checked={crewAll} indeterminate={crewMixed} disabled={disabled} onChange={() => {}} />
+                        <DeleteCheckGlyph checked={crewAll} indeterminate={crewMixed} disabled={disabled} />
                         {crewAll ? "Unselect all" : "Select all"}
                       </button>
                     ) : null}
@@ -1589,7 +1634,7 @@ export function LaneDeleteForm({
                       for (const row of selectableBatch) if (row.ticked !== on) plan.setTicked(row.target.key, on);
                     }}
                   >
-                    <DeleteCheck checked={batchAll} indeterminate={batchMixed} disabled={disabled} onChange={() => {}} />
+                    <DeleteCheckGlyph checked={batchAll} indeterminate={batchMixed} disabled={disabled} />
                     {batchAll ? "Unselect all" : "Select all"}
                   </button>
                 </div>

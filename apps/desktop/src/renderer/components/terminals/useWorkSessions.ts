@@ -2830,7 +2830,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       const pendingRevalidations = pendingHydratedRevalidationIdsRef.current;
       const pageIds = new Set(rows.map((session) => session.id));
-      for (const presentId of pageIds) retainedLocalVerifyAtMsRef.current.delete(presentId);
+      for (const presentId of pageIds) {
+        retainedLocalVerifyAtMsRef.current.delete(presentId);
+        // Invalidate any in-flight retained-row verification so an older verify
+        // reply cannot overwrite the fresher row just delivered by sessions.list.
+        if (sessionHydrationGenRef.current.has(presentId)) {
+          bumpSessionHydrationGen(presentId);
+        }
+      }
       if (pendingRevalidations.size > 0) {
         for (const hydratedId of [...pendingRevalidations]) {
           if (pageIds.has(hydratedId) || !hydratedLocal.has(hydratedId)) {
@@ -2863,8 +2870,21 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         };
         for (const entry of hydratedLocal.values()) considerMissing(entry, true);
         for (const entry of olderLocal.values()) considerMissing(entry, false);
-        missingCandidates.sort((a, b) => (Number(b.urgent) - Number(a.urgent)) || (a.verifiedAtMs - b.verifiedAtMs));
-        for (const item of missingCandidates.slice(0, 6)) openTabIdsToVerify.push(item.id);
+        const urgentMissing = missingCandidates.filter((c) => c.urgent).sort((a, b) => a.verifiedAtMs - b.verifiedAtMs);
+        const settledMissing = missingCandidates.filter((c) => !c.urgent).sort((a, b) => a.verifiedAtMs - b.verifiedAtMs);
+        const settledReserve = settledMissing.length > 0 ? Math.min(2, settledMissing.length) : 0;
+        const urgentTake = Math.min(urgentMissing.length, 6 - settledReserve);
+        const settledTake = Math.min(settledMissing.length, 6 - urgentTake);
+        const selected = [
+          ...urgentMissing.slice(0, urgentTake),
+          ...settledMissing.slice(0, settledTake),
+        ];
+        // Stamp cooldown only for candidates actually queued so slow links don't
+        // re-queue and supersede in-flight reads without starving skipped rows.
+        for (const item of selected) {
+          retainedLocalVerifyAtMsRef.current.set(item.id, nowMs);
+          openTabIdsToVerify.push(item.id);
+        }
       }
       if (hydratedLocal.size > 0 || olderLocal.size > 0) {
         const rowById = new Map(rows.map((session) => [session.id, session] as const));

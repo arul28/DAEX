@@ -40,8 +40,8 @@ func cloudLaneFleetKey(_ laneId: String, sync: SyncService) -> String? {
 }
 
 /// Whether a lane lives on an ADE Cloud computer that is not up. Such a lane
-/// offers only what needs no wake: its computer (size, free, delete) and its
-/// delete. Color, rename and archive need the computer.
+/// offers only what needs no wake: its computer, its archive and its delete.
+/// Color and rename need the computer.
 @MainActor
 func laneRestsOnCloud(_ laneId: String, sync: SyncService) -> Bool {
   cloudLaneShowsAtRest(fleetKey: cloudLaneFleetKey(laneId, sync: sync), sync: sync)
@@ -135,21 +135,20 @@ struct CloudLaneAtRestScreen: View {
   @State private var changedFileAsk: CloudGitChangedFile?
   @State private var movePresented = false
 
-  /// The account delete of this lane (its computer goes with it); none once
-  /// the computer was deleted or for a computer that holds other lanes.
-  private var deleteTarget: CloudLaneDeleteTarget? {
-    guard manageInstanceId != nil,
-          let instance = syncService.cloudServerInstance(fleetKey: subject.fleetKey),
-          instance.laneId == subject.laneId
-    else { return nil }
-    return CloudLaneDeleteTarget(
-      instanceId: instance.id,
-      accountMachineKey: instance.machineKey,
-      laneId: subject.laneId,
-      laneName: subject.laneName,
-      unpushed: instance.laneWork?.unpushed,
-      onDeleted: { dismiss() }
-    )
+  /// Manage lane from what the account keeps of it.
+  private var manageRequest: LaneManageRequest {
+    let lane = RemoteRosterLane(
+      id: workRemoteLaneId(machineKey: subject.fleetKey, laneId: subject.laneId),
+      name: subject.laneName,
+      color: store.lane(machineKey: subject.accountMachineKey, laneId: subject.laneId)?.laneColor,
+      icon: nil,
+      laneType: "worktree",
+      branchRef: branch
+    ).asLaneSummary()
+    var request = LaneManageRequest(savedLane: syncService.withAccountArchive(lane), sync: syncService, onDeleted: { dismiss() })
+    // This page is the lane's work.
+    request.showsOpenWork = false
+    return request
   }
 
   private var summaryRead: CloudAtRestStore.Read<CloudGitSummary>? {
@@ -236,23 +235,12 @@ struct CloudLaneAtRestScreen: View {
         .accessibilityLabel(laneInstance?.signedOut == true ? "Sign in the lane's computer again" : onMac ? "Start the lane's Mac" : "Wake the lane's computer")
         .adeInspectable("CloudLane.AtRest.Wake")
       }
-      // Size, free and delete are account actions: none of them wakes the
-      // computer, so a resting lane manages it from here.
-      if let manageInstanceId {
-        ToolbarItem(placement: .secondaryAction) {
-          Button("Manage computer", systemImage: "slider.horizontal.3") {
-            CloudLaneActions.shared.manageComputer(instanceId: manageInstanceId, showsOpenWork: false)
-          }
-          .adeInspectable("CloudLane.AtRest.Manage")
+      // All of it goes through the account: none of it wakes the computer.
+      ToolbarItem(placement: .secondaryAction) {
+        Button("Manage lane", systemImage: "slider.horizontal.3") {
+          CloudLaneActions.shared.manageLane(manageRequest)
         }
-      }
-      if let deleteTarget {
-        ToolbarItem(placement: .secondaryAction) {
-          Button("Delete lane", systemImage: "trash", role: .destructive) {
-            CloudLaneActions.shared.delete(deleteTarget)
-          }
-          .adeInspectable("CloudLane.AtRest.Delete")
-        }
+        .adeInspectable("CloudLane.AtRest.Manage")
       }
       // The system puts a secondary action in the bar's ⋯ menu. An asleep
       // lane moves from its computer's saved copy, with no wake (the review

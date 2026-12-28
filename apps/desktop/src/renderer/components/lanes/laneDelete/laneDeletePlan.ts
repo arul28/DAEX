@@ -288,13 +288,18 @@ export function laneDeleteChoiceState(
 ): LaneDeleteChoiceState {
   const { place } = target;
   const hostName = remoteHostDisplayName(work?.remoteHostKind);
+  const primaryBranchProtected = Boolean(
+    work?.relatedBranches?.some((branch) => branch.isLaneBranch && branch.isProtected),
+  );
   switch (choice) {
     case "localBranch":
       if (place.kind === "chats") return { on: false, fixed: "It stays." };
+      if (primaryBranchProtected) return { on: false, fixed: "Base branch — kept safe." };
       return place.kind === "local" ? { on: wanted, fixed: null } : { on: true, fixed: `On ${BRAND.CLOUD_NAME} it goes with the lane.` };
     case "githubBranch":
       if (place.kind === "chats") return { on: false, fixed: "It stays." };
       if (!target.branchRef) return { on: false, fixed: `${BRAND.NAME} doesn't know its branch.` };
+      if (primaryBranchProtected) return { on: false, fixed: "Base branch — kept safe." };
       if (hostName == null) return { on: false, fixed: "This project isn't published to a remote." };
       if (work?.remoteBranchUnchecked) return { on: false, fixed: `Couldn't check whether this branch is on ${hostName}.` };
       if (work?.githubBranch === false) return { on: false, fixed: `Not on ${hostName}.` };
@@ -727,8 +732,8 @@ export type ExtraBranchSelections = {
 export function defaultExtraBranchSelected(branch: LaneDeleteBranchInfo, scope: "local" | "remote"): boolean {
   if (branch.isProtected) return false;
   if (scope === "remote") return false;
-  if (!branch.existsLocal) return false;
-  if (branch.otherLaneNames.length > 0) return false;
+  if (branch.existsLocal !== true) return false;
+  if (branch.otherLaneNames.length > 0 || branch.otherLanesUnchecked) return false;
   return branch.isCheckedOut === true;
 }
 

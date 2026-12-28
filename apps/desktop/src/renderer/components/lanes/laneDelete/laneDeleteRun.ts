@@ -60,12 +60,12 @@ function count(value: number, noun: string): string {
 }
 
 function lossFingerprint(pick: LaneDeletePick, answer: LaneDeleteWork): string {
-  return JSON.stringify(
-    laneDeleteLoss(pick.target, answer, pick.choices)
-      .map(({ kind, laneId, branchRef, dirty, files, ahead, reason }) =>
-        JSON.stringify([kind, laneId, branchRef, dirty, files, ahead, reason]))
-      .sort(),
-  );
+  const loss = laneDeleteLoss(pick.target, answer, pick.choices)
+    .map(({ kind, laneId, branchRef, dirty, files, ahead, reason }) =>
+      JSON.stringify([kind, laneId, branchRef, dirty, files, ahead, reason]))
+    .sort();
+  const changedFiles = answer.changedFiles ? [...answer.changedFiles].sort() : [];
+  return JSON.stringify({ loss, changedFiles });
 }
 
 /**

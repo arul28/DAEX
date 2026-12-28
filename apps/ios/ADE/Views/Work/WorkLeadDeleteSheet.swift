@@ -7,15 +7,7 @@ struct WorkLeadDeleteSheet: View {
   @Environment(\.dismiss) private var dismiss
   @StateObject private var model: WorkLeadDeleteModel
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  @State private var managing: ManagedLane?
   @State private var openingManage: String?
-
-  private struct ManagedLane: Identifiable {
-    let row: WorkLeadDeleteRow
-    let snapshots: [LaneListSnapshot]
-    let target: LaneListSnapshot
-    var id: String { row.id }
-  }
 
   @ScaledMetric(relativeTo: .footnote) private var textScale: CGFloat = 1
   private var markSize: CGFloat { 14 * min(textScale, 1.5) }
@@ -71,17 +63,6 @@ struct WorkLeadDeleteSheet: View {
         ToolbarItem(placement: .cancellationAction) {
           Button(model.isRunning ? "Hide" : "Cancel") { dismiss() }
         }
-      }
-      .sheet(item: $managing) { lane in
-        LaneManageSheet(
-          snapshot: lane.target,
-          allLaneSnapshots: lane.snapshots,
-          onDeleted: {
-            managing = nil
-            model.deletedElsewhere(lane.row)
-          },
-          onComplete: { managing = nil }
-        )
       }
     }
     .onAppear { model.start() }
@@ -720,10 +701,11 @@ struct WorkLeadDeleteSheet: View {
     Task {
       defer { openingManage = nil }
       do {
-        guard let found = try await syncPublishes.service.manageLaneSnapshots(of: row.listedLaneId) else {
+        guard var request = try await syncPublishes.service.laneManageRequest(laneId: row.listedLaneId, laneName: row.name) else {
           throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: "That lane is no longer on this machine."])
         }
-        managing = ManagedLane(row: row, snapshots: found.snapshots, target: found.target)
+        request.onDeleted = { model.deletedElsewhere(row) }
+        CloudLaneActions.shared.manageLane(request)
       } catch {
         ADEHaptics.error()
         CloudLaneActions.shared.toast = ADEToastMessage(

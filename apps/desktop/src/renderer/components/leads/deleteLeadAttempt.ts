@@ -239,7 +239,7 @@ export function leadAttempt(input: {
   async function releaseKept(row: LeadLaneRow) {
     for (const { session, role } of row.chats) {
       const key = chatKey(row, session.id);
-      if (role !== "crew" || !isGoing(parentOf(session) ?? "") || progress.chats.has(key) || confirmedDeleted.has(key) || progress.released.has(key)) continue;
+      if (role !== "crew" || selected.has(key) || !isGoing(parentOf(session) ?? "") || progress.chats.has(key) || confirmedDeleted.has(key) || progress.released.has(key)) continue;
       await verify(row.source, row, session);
       // Never try to release a chat that was already confirmed deleted.
       if (progress.chats.has(key) || confirmedDeleted.has(key)) continue;
@@ -397,8 +397,14 @@ export function leadAttempt(input: {
   }
 
   async function removeLead() {
-    // Only release named helpers whose parent goes. Children of a kept chat
-    // still belong to it. Never wake another computer to change a parent.
+    // If the Lead's own worktree lane stays, delete any individually ticked
+    // helper chats inside it BEFORE releasing remaining unselected helpers.
+    if (!ownLanePick && own.kind !== "chats" && !progress.lanes.has(own.key)) {
+      await removeChats(own);
+    }
+    // Only release named helpers whose parent goes and that were NOT ticked
+    // for deletion. Children of a kept chat still belong to it. Never wake
+    // another computer to change a parent.
     for (const row of rows) {
       if (row.source.state !== "live" || progress.lanes.has(row.key)) continue;
       if (ownLanePick && row.key === ownLanePick.target.key) continue;
@@ -412,10 +418,6 @@ export function leadAttempt(input: {
       progress.lanes.add(own.key);
       for (const chat of own.chats) progress.chats.add(chatKey(own, chat.session.id));
       return;
-    }
-    // If the Lead's own worktree lane was left unchecked, still delete any individually ticked helper chats inside it.
-    if (own.kind !== "chats" && !progress.lanes.has(own.key)) {
-      await removeChats(own);
     }
     await verifyChat(own, lead);
     await input.deleteLead();

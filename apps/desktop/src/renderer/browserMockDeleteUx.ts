@@ -610,9 +610,51 @@ export function applyBrowserMockDeleteUx(
     };
   };
 
+  const baseGetDeletedDetail = typeof ade.agentChat.getDeletedDetail === "function" ? ade.agentChat.getDeletedDetail.bind(ade.agentChat) : null;
+  const baseReopenDeleted = typeof ade.agentChat.reopenDeleted === "function" ? ade.agentChat.reopenDeleted.bind(ade.agentChat) : null;
+  const baseRemoveDeleted = typeof ade.agentChat.removeDeleted === "function" ? ade.agentChat.removeDeleted.bind(ade.agentChat) : null;
+
   ade.sessions.list = async () => [...activeSessions];
   ade.agentChat.listDeleted = async () => ({ chats: [...deletedChatRows] });
-  ade.agentChat.deleteSession = async (args: { sessionId: string }) => {
+  ade.agentChat.getDeletedDetail = async (args: { id: string }) => {
+    const found = deletedChatRows.find((row) => row.id === args.id);
+    if (found) {
+      return {
+        chat: found,
+        messages: [],
+      };
+    }
+    return baseGetDeletedDetail ? baseGetDeletedDetail(args) : { chat: null, messages: [] };
+  };
+  ade.agentChat.reopenDeleted = async (args: { id: string }) => {
+    const idx = deletedChatRows.findIndex((row) => row.id === args.id);
+    if (idx >= 0) {
+      const [restored] = deletedChatRows.splice(idx, 1);
+      activeSessions.push({
+        id: restored.id,
+        title: restored.title,
+        toolType: "claude-chat",
+        laneId: restored.laneExists ? restored.laneId : "lane-primary",
+        laneName: restored.laneExists ? restored.laneName : "Primary",
+        laneType: restored.laneExists ? "worktree" : "primary",
+        status: "idle",
+        runtimeState: "idle",
+        startedAt: restored.createdAt,
+        lastActivityAt: restored.lastActiveAt,
+      });
+      return { sessionId: restored.id, laneId: restored.laneExists ? restored.laneId : "lane-primary" };
+    }
+    return baseReopenDeleted ? baseReopenDeleted(args) : { sessionId: args.id, laneId: "lane-primary" };
+  };
+  ade.agentChat.removeDeleted = async (args: { id: string }) => {
+    const idx = deletedChatRows.findIndex((row) => row.id === args.id);
+    if (idx >= 0) {
+      deletedChatRows.splice(idx, 1);
+      return { ok: true };
+    }
+    return baseRemoveDeleted ? baseRemoveDeleted(args) : { ok: true };
+  };
+  const deleteChatHandler = async (args: { sessionId: string }) => {
     const idx = activeSessions.findIndex((s) => s.id === args.sessionId);
     if (idx >= 0) {
       const [removed] = activeSessions.splice(idx, 1);
@@ -633,6 +675,8 @@ export function applyBrowserMockDeleteUx(
     }
     return { ok: true };
   };
+  ade.agentChat.delete = deleteChatHandler;
+  ade.agentChat.deleteSession = deleteChatHandler;
   ade.agentChat.updateSession = async (args: { sessionId: string; spawnKind?: string; orchestrationParentSessionId?: string | null }) => {
     const found = activeSessions.find((s) => s.id === args.sessionId);
     if (found) {

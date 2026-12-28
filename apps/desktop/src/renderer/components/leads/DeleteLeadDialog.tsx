@@ -214,8 +214,8 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       const key = chatKey(row, item.id);
       const chatDeleted = progress.chats.has(key);
       const finished = done || chatDeleted;
-      // When the Lead's own worktree lane is left unticked, individual helper chats inside it remain toggleable.
-      const individual = row.kind === "chats" || (row.own && !state.ticked);
+      // Only helper ("crew") chats are individually toggleable in chats-only rows or when the Lead's own worktree lane stays.
+      const individual = role === "crew" && (row.kind === "chats" || (row.own && !state.ticked));
       const released = progress.released.has(key);
       if (released && !individual && state.ticked && !state.choices.keepChats.on) {
         conflict = `A chat in ${row.laneName} was already released. Keep chats or untick the lane.`;
@@ -237,7 +237,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
         checked,
         done: chatDeleted,
         isNew: arrivals.has(key),
-        onChange: individual && role !== "lead" && !finished && !released && !fixed && !state.choices.keepChats.on
+        onChange: individual && !finished && !released && !fixed && !state.choices.keepChats.on
           ? (on: boolean) => setTicks((prev) => ({ ...prev, [key]: on })) : undefined,
       };
     });

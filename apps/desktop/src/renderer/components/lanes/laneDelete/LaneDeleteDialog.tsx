@@ -103,11 +103,12 @@ function LaneDeleteDialog({ targets, initial, note, borrowedWarning, onClose, on
       const nextCompleted = new Set(completedKeys);
       const nextErrors: Record<string, string> = {};
       for (const outcome of result.outcomes) {
-        recordedOutcomesRef.current.set(outcome.pick.target.key, outcome);
         const key = outcome.pick.target.key;
         if (outcome.deleted) {
+          recordedOutcomesRef.current.set(key, outcome);
           nextCompleted.add(key);
-        } else {
+        } else if (!result.preflightFailed || outcome.stays.length > 0) {
+          recordedOutcomesRef.current.set(key, outcome);
           nextErrors[key] = outcome.stays.join(" ") || "This lane couldn't be deleted.";
           // Freeze confirmed choices on failed lanes so retry never silently changes scope.
           plan.setChoice("localBranch", outcome.pick.choices.localBranch, key);
@@ -134,17 +135,24 @@ function LaneDeleteDialog({ targets, initial, note, borrowedWarning, onClose, on
   };
 
   const progressSummary = completedKeys.size > 0
-    ? { deleted: completedKeys.size, remaining: Math.max(0, targets.length - completedKeys.size), noun: completedKeys.size === 1 ? "lane" : "lanes" }
+    ? {
+      deleted: completedKeys.size,
+      remaining: targets.filter((t) => !completedKeys.has(t.key)).length,
+      noun: completedKeys.size === 1 ? "lane" : "lanes",
+    }
     : null;
+
+  const dismissDialog = () => {
+    if (busyRef.current) return;
+    if (recordedOutcomesRef.current.size > 0) onFinish([...recordedOutcomesRef.current.values()]);
+    else onClose();
+  };
 
   return (
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !busyRef.current) {
-          if (recordedOutcomesRef.current.size > 0) onFinish([...recordedOutcomesRef.current.values()]);
-          else onClose();
-        }
+        if (!open) dismissDialog();
       }}
       title={only ? `Delete ${only.laneName}?` : `Delete ${targets.length} lanes?`}
       icon={<Trash size={16} weight="duotone" />}
@@ -170,17 +178,14 @@ function LaneDeleteDialog({ targets, initial, note, borrowedWarning, onClose, on
           label: completedKeys.size > 0 ? "Close" : "Cancel",
           variant: "secondary",
           disabled: running,
-          onClick: () => {
-            if (recordedOutcomesRef.current.size > 0) onFinish([...recordedOutcomesRef.current.values()]);
-            else onClose();
-          },
+          onClick: dismissDialog,
         },
       ]}
     >
       <LaneDeleteForm
         plan={plan}
         disabled={running}
-        onLeave={() => { if (!busyRef.current) onClose(); }}
+        onLeave={dismissDialog}
         note={note}
         borrowedWarning={borrowedWarning}
         completedKeys={completedKeys}

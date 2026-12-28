@@ -429,8 +429,7 @@ private struct CloudWorkFixture: View {
       deleteSessionAvailable: true,
       laneMenu: WorkSessionLaneMenuActions(
         restsOnCloud: { _ in true },
-        hasCloudComputer: { _ in asleep },
-        canDelete: { _ in asleep }
+        hasCloudComputer: { _ in asleep }
       ),
       restartAvailable: asleep,
       localHandoffAvailable: asleep,

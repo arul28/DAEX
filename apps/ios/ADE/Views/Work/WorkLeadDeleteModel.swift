@@ -213,6 +213,8 @@ final class WorkLeadDeleteModel: ObservableObject {
   @Published private(set) var failures: [WorkLeadDeleteFailure] = []
   /// The projects whose computer still says which chats it has.
   @Published private(set) var reading: Set<String> = []
+  /// Whether the DAEX Cloud server retains a 30-day copy of deleted cloud lanes.
+  @Published private(set) var cloudKeepsDeletedLanes = false
   /// Why the last press deleted nothing: a chat came that was not on screen.
   @Published private(set) var stopped: String?
   @Published private(set) var newChats: Set<String> = []
@@ -428,13 +430,14 @@ final class WorkLeadDeleteModel: ObservableObject {
       let takesRemote = d.remoteBranch && remoteBlocked(row) == nil
       switch work[row.id] {
       case .lane(let risk):
+        let protected = risk.isPrimaryBranchProtected
         return LaneDeleteRowAssessment.local(
           laneName: row.name,
           branchName: branch(row),
           risk: risk,
           checkFailed: false,
-          deleteLocalBranch: d.localBranch,
-          deleteRemoteBranch: takesRemote,
+          deleteLocalBranch: d.localBranch && !protected,
+          deleteRemoteBranch: takesRemote && !protected,
           extraRemoteBranches: selectedExtraRemoteBranches(for: row)
         )
       case .failed:
@@ -456,6 +459,7 @@ final class WorkLeadDeleteModel: ObservableObject {
           laneName: row.name,
           unpushed: unpushed,
           asleep: asleep || row.asleep,
+          copyKept: cloudKeepsDeletedLanes,
           missingChatsNote: missingChatsFact(row)?.text
         )
       case .failed:
@@ -463,6 +467,7 @@ final class WorkLeadDeleteModel: ObservableObject {
           laneName: row.name,
           unpushed: nil,
           asleep: row.asleep,
+          copyKept: cloudKeepsDeletedLanes,
           missingChatsNote: missingChatsFact(row)?.text
         )
       case .checking, .lane, nil:
@@ -770,6 +775,8 @@ final class WorkLeadDeleteModel: ObservableObject {
       } else if goes(row), states[row.id] != .done {
         found += row.cloud.map { sync.cloudBorrowedInstances(onComputer: $0.instanceId, laneId: $0.laneId) }
           ?? sync.cloudBorrowedInstances(forLaneId: row.listedLaneId, archived: ids)
+      } else if allowsPerChatSelection(row), !ids.isEmpty {
+        found += sync.cloudBorrowedInstances(deletingChats: ids, keepsSubagents: !row.gone)
       }
     }
     var seen = Set<String>()
@@ -858,6 +865,13 @@ final class WorkLeadDeleteModel: ObservableObject {
     readNew()
     markPartial()
     for row in rows { checkWork(row) }
+    if rows.contains(where: { $0.kind == .cloud }) {
+      Task { [weak self, sync] in
+        guard let client = await sync.cloudServerClient() else { return }
+        let keeps = await client.keepsDeletedLanes()
+        self?.cloudKeepsDeletedLanes = keeps
+      }
+    }
   }
 
   /// Asks each project that can have a chat of this Lead, once: the ones of the
@@ -1022,6 +1036,10 @@ final class WorkLeadDeleteModel: ObservableObject {
   private func holdsAny() async -> Bool {
     let targets = lanesGoing
     let choices = rows.filter { $0.kind == .chats && goes($0) }
+    let priorAssessments = Dictionary(
+      targets.filter { $0.kind == .lane }.map { ($0.id, assessment(for: $0)) },
+      uniquingKeysWith: { first, _ in first }
+    )
     reading.insert(Self.leadItself)
     async let saidTask = ask(targets)
     async let freshWorkTask = preflightWorkChecks(for: targets.filter { $0.kind == .lane })
@@ -1031,12 +1049,14 @@ final class WorkLeadDeleteModel: ObservableObject {
     for row in targets { hold(row, said[row.id]) }
     for (rowId, fresh) in freshWork {
       guard let row = rows.first(where: { $0.id == rowId }), goes(row) else { continue }
+      let prior = priorAssessments[rowId] ?? .clean
       let token = checks.start(rowId)
       checks.finish(token, of: rowId, fresh)
       confirmedChecks = checks
       let assessed = assessment(for: row)
-      if assessed.isHardBlocked {
+      if assessed.hasUnseenRiskCompared(to: prior) {
         held[rowId] = .changed
+        opened.insert(rowId)
       }
     }
     // The ticked chats of a computer that went off are not left out without a word.
@@ -1302,9 +1322,13 @@ final class WorkLeadDeleteModel: ObservableObject {
   }
 
   private func deleteLane(_ row: WorkLeadDeleteRow) async throws {
-    let depth = depth(row)
+    var effectiveDepth = depth(row)
     var risk: LaneDeleteRisk?
     if case .lane(let known) = confirmedChecks.answers[row.id] { risk = known }
+    if risk?.isPrimaryBranchProtected == true {
+      effectiveDepth.localBranch = false
+      effectiveDepth.remoteBranch = false
+    }
     if let nested = risk?.nestedRepoWarning, !nested.isEmpty {
       throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: nested])
     }
@@ -1315,7 +1339,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     do {
       try await sync.deleteLeadLane(
         row,
-        depth: depth,
+        depth: effectiveDepth,
         risk: risk,
         force: assessed.hasUnsavedOrUnknown,
         allowBranchMismatch: risk?.branchMismatch == true,
@@ -1931,10 +1955,14 @@ extension SyncService {
       instanceId: target.instanceId,
       accountMachineKey: target.accountMachineKey,
       laneId: target.laneId,
+      name: target.laneName,
       onlyIfRestedAt: onlyIfRestedAt,
       sync: self
     )
     await refreshCloudServerInstances()
+    if outcome.keptByPerson {
+      return "Kept. Unselect this lane to delete the rest."
+    }
     if outcome.checkAgain {
       return outcome.failure ?? "This computer was used after \(Brand.name) checked its work. Look at its row, then try again."
     }

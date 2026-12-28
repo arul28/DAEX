@@ -54,6 +54,11 @@
   cursor: default;
 }
 
+.lane-del-chk:has(input:focus-visible) {
+  outline: 2px solid var(--color-accent, #60a5fa);
+  outline-offset: 2px;
+}
+
 .lane-del-chk-input {
   position: absolute;
   inset: -4px;
