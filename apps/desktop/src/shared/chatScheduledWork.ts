@@ -9,6 +9,7 @@ import type {
 } from "./types";
 import { isRealSubagent, normalizeSubagentLifecycleEvent } from "./chatSubagents";
 import { BRAND } from "./brand";
+import { fnv1aHashHex } from "./workGroups";
 import { zonedWallParts, zoneFormatter } from "./timeZones";
 
 
@@ -20,6 +21,7 @@ export type ChatScheduledWorkSnapshot = {
   title: string;
   summary: string | null;
   prompt?: string;
+  savedPromptHash?: string;
   reason?: string;
   cron?: string;
   /** IANA zone the cron is read in, when it is not the brain's local time. */
@@ -190,7 +192,6 @@ export function mergeManagedScheduledWorkSnapshots(
   // A schedule can fire and its replacement arrive before the summary refresh.
   // Replay only newer durable transitions. In particular, a fresh inventory can
   // remove an old timer without a cancellation in the loaded transcript.
-  const throughSequence = coverage?.throughSequence;
   const rows = deriveScheduledWorkSnapshots(events);
   const managed = new Map(managedWork?.map((item) => [item.id, item]));
   // Older hosts lack the position. A delivered one-shot action has a unique
@@ -205,12 +206,15 @@ export function mergeManagedScheduledWorkSnapshots(
       if (Number.isFinite(time)) deliveredAt = Math.min(deliveredAt, time);
     }
   }
-  const afterInventory = (row: ChatScheduledWorkSnapshot) => row.durable === true && (
-    throughSequence != null
-      ? row.sequence != null && row.sequence > throughSequence
-      : coverage ? !managed.has(row.id) && Date.parse(row.updatedAt) > coverage.changedAt
-        : Date.parse(row.updatedAt) >= deliveredAt
-  );
+  const afterInventory = (row: ChatScheduledWorkSnapshot) => {
+    if (!row.durable) return false;
+    const position = managed.get(row.id)?.heldPosition ?? coverage;
+    if (!position) return Date.parse(row.updatedAt) >= deliveredAt;
+    if (position.throughSequence != null) return row.sequence != null && row.sequence > position.throughSequence;
+    // An unloaded chat can start emitting events before the next read.
+    // Only a strictly later host timestamp supersedes its scheduler state.
+    return Date.parse(row.updatedAt) > position.changedAt;
+  };
   // The scheduler can cancel work while the chat is unloaded, even after
   // the last persisted event. A later reuse of the same ID starts a new row.
   const removed = (row: ChatScheduledWorkSnapshot) => {
@@ -243,7 +247,9 @@ export function mergeManagedScheduledWorkSnapshots(
       // Cancel only on the same schedule, never on a replacement.
       if (SCHEDULED_WORK_PENDING_STATUSES.has(event.status)
         && event.kind === item.kind && event.cron === item.cron
-        && (event.prompt == null || event.prompt.trim() === item.prompt.trim())
+        && (event.prompt == null || (item.savedPromptHash
+          ? fnv1aHashHex(event.prompt.trim()) === item.savedPromptHash
+          : event.prompt.trim() === item.prompt.trim()))
         && (event.kind === "cron" || event.nextRunAt === item.nextRunAt)) {
         event.createdAt = item.createdAt;
         event.cancellable = item.cancellable;
@@ -258,6 +264,7 @@ export function mergeManagedScheduledWorkSnapshots(
       title: item.title,
       summary: item.outcomeSummary ?? null,
       prompt: item.prompt,
+      ...(item.savedPromptHash ? { savedPromptHash: item.savedPromptHash } : {}),
       ...(item.reason ? { reason: item.reason } : {}),
       ...(item.cron ? { cron: item.cron } : {}),
       ...(item.timeZone ? { timeZone: item.timeZone } : {}),

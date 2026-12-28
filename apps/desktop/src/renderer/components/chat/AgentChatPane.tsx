@@ -28141,7 +28141,9 @@ function AgentChatPaneContent({
           Boolean(live.scheduledWork?.length) && (live.scheduledWorkPaused === true) !== paused
         ), async (pin) => {
           const result = await agentChatApiRef.current.setScheduledWorkPaused({ sessionId: selectedSessionId, paused }, pin);
-          patchSessionSummary(selectedSessionId, { scheduledWorkPaused: result.paused, nextWakeAt: result.nextWakeAt });
+          patchSessionSummary(selectedSessionId, {
+            scheduledWorkPaused: result.paused, nextWakeAt: result.nextWakeAt, scheduledWorkConfirmedAtMs: Date.now(),
+          });
           refreshAfterScheduleChange(selectedSessionId);
         });
       } : undefined}
@@ -28162,7 +28164,9 @@ function AgentChatPaneContent({
           // mask a later provider timer reusing the same ID.
           const lastUpdate = selectedEvents.findLast(({ event }) => event.type === "scheduled_work_update" && event.id === schedule.id);
           const endedAt = Date.parse(lastUpdate?.timestamp ?? schedule.updatedAt);
+          const scheduledWorkConfirmedAtMs = Date.now();
           patchSessionSummary(selectedSessionId, ({ scheduledWork = [], scheduledWorkCoverage }) => ({
+            scheduledWorkConfirmedAtMs,
             ...(gone && scheduledWorkCoverage && Number.isFinite(endedAt) ? {
               scheduledWorkCoverage: {
                 ...scheduledWorkCoverage,

@@ -15,6 +15,7 @@
  */
 
 import { useEffect, useState } from "react";
+import { fnv1aHashHex } from "../../shared/workGroups";
 import type { AgentChatScheduledWorkItem, AgentChatSessionSummary, ComputerUseArtifactView } from "../../shared/types";
 import { accountScope, accountScopeGeneration, isAccountReadCurrent, onAccountScope, type AccountReadStamp } from "./accountScopedStorage";
 
@@ -25,6 +26,8 @@ const SUMMARY_KEYS = [
 ] as const satisfies ReadonlyArray<keyof AgentChatSessionSummary>;
 
 export type SavedChatSummary = {
+  /** Device time at the start of the live read, stored in the uses index. */
+  readAtMs?: number;
   fields: Pick<Partial<AgentChatSessionSummary>, (typeof SUMMARY_KEYS)[number]>;
   /** The goal's text was too long to keep whole: it is shown, never edited. */
   goalCut?: boolean;
@@ -91,6 +94,7 @@ export function savedSummaryOf(summary: AgentChatSessionSummary): string | null 
   if (rest.length + 10 > MAX_PART_CHARS) return null;
   const texts = textsWithin(fromTheEnd(work), MAX_PART_CHARS - rest.length - 10, (item) => ({
     ...item, title: cutSavedText(item.title), prompt: cutSavedText(item.prompt),
+    ...(item.prompt.trim().length > MAX_TEXT_CHARS ? { savedPromptHash: fnv1aHashHex(item.prompt.trim()) } : {}),
     ...(item.reason ? { reason: cutSavedText(item.reason) } : {}),
     ...(item.outcomeSummary ? { outcomeSummary: cutSavedText(item.outcomeSummary) } : {}),
   })).reverse();
@@ -138,12 +142,13 @@ export const savedAccountOf = (account: SavedChatAccount): string => JSON.string
 
 type StoredSummary = { work: AgentChatScheduledWorkItem[]; fields: Record<string, unknown>; goalCut?: boolean };
 
-function parsePart<P extends Part>(part: P, text: string): SavedParts[P] {
+function parsePart<P extends Part>(part: P, text: string, readAtMs?: number): SavedParts[P] {
   const value: unknown = JSON.parse(text);
   if (part !== "summary") return value as SavedParts[P];
   const { work, fields, goalCut } = value as StoredSummary;
   const hasInventory = work.length > 0 || fields.scheduledWorkCoverage != null;
   return {
+    readAtMs,
     fields: { ...fields, ...(hasInventory ? { scheduledWork: work } : {}) },
     ...(goalCut ? { goalCut } : {}),
   } as SavedParts[P];
@@ -234,13 +239,18 @@ function writePart(account: string, sessionId: string, part: Part, text: string 
 export async function readSavedChatPart<P extends Part>(account: string, sessionId: string, part: P): Promise<SavedParts[P] | null> {
   const key = keyOf(account, sessionId, part);
   let text: string | null = null;
+  let readAtMs: number | undefined;
   await transact((parts, uses) => {
     const read: IDBRequest<string | undefined> = parts.get(key);
     read.onsuccess = () => { text = read.result ?? null; };
     const use: IDBRequest<Use | undefined> = uses.get(key);
-    use.onsuccess = () => { if (use.result) uses.put({ ...use.result, usedAtMs: Date.now() }); };
+    use.onsuccess = () => {
+      if (!use.result) return;
+      readAtMs = use.result.readAtMs;
+      uses.put({ ...use.result, usedAtMs: Date.now() });
+    };
   });
-  return text != null && accountScope() === account ? parsePart(part, text) : null;
+  return text != null && accountScope() === account ? parsePart(part, text, readAtMs) : null;
 }
 
 function dropSavedChatParts(goes: (key: string) => boolean): Promise<void> {

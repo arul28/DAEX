@@ -148,6 +148,29 @@ describe("chatActionsCache", () => {
     expect(ends).not.toContain(0);
   });
 
+  it("keeps cancellation identity across a long saved prompt only for the same timer", async () => {
+    const cache = await openWindow("user-a");
+    const item = {
+      sessionId: "chat", id: "wakeup:chat", kind: "wakeup" as const, status: "scheduled" as const,
+      createdAt: "2026-12-28T15:30:00Z", nextRunAt: "2026-12-28T16:30:00Z", title: "Wake",
+      prompt: "a".repeat(600) + "1", durable: true, cancellable: true,
+    };
+    await cache.answered("chat", 100, {
+      ...summary("Check the build"), scheduledWork: [item],
+      scheduledWorkCoverage: { throughSequence: 1, complete: true, changedAt: Date.parse(item.createdAt), endedAt: {} },
+    });
+    const saved = (await cache.readSavedChatPart("user-a", "chat", "summary"))!;
+    expect(saved.readAtMs).toBe(100);
+    const { scheduledWork, scheduledWorkCoverage } = saved.fields;
+    expect(scheduledWork![0]!.prompt.length).toBeLessThan(item.prompt.length);
+    const paused = (prompt: string) => mergeManagedScheduledWorkSnapshots([{
+      sessionId: item.sessionId, timestamp: "2026-12-28T15:31:00Z", sequence: 2,
+      event: { ...item, type: "scheduled_work_update", status: "paused", prompt },
+    }], scheduledWork, scheduledWorkCoverage)[0];
+    expect(paused(item.prompt)).toMatchObject({ status: "paused", createdAt: item.createdAt, cancellable: true });
+    expect(paused("a".repeat(600) + "2")?.cancellable).not.toBe(true);
+  });
+
   it("keeps the size limit over the records of every window, oldest use first", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {

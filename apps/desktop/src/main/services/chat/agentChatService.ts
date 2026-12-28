@@ -117854,12 +117854,12 @@ ${schedule.prompt}`
       });
     },
   });
-  scheduledWorkReady = scheduledWorkScheduler.start().catch((error) => {
+  scheduledWorkReady = scheduledWorkScheduler.start().then(() => {
+    scheduledWorkLoaded = true;
+  }).catch((error) => {
     logger.warn("agent_chat.scheduled_work_start_failed", {
       error: error instanceof Error ? error.message : String(error),
     });
-  }).finally(() => {
-    scheduledWorkLoaded = true;
   });
   // The CTO's memory no longer runs a nightly job. Rows it left behind (ids
   // under this prefix) are cancelled once, when the scheduler first loads.

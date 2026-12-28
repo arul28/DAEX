@@ -4557,6 +4557,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   scheduledWorkPaused?: boolean;
   /** KV-backed durable schedules. This is the management source of truth. */
   scheduledWork?: AgentChatScheduledWorkItem[];
+  /** Device time when a local schedule change was acknowledged, until a live read replaces it. */
+  scheduledWorkConfirmedAtMs?: number;
   /** Read with scheduledWork. Only scheduler-created actions are guaranteed
    * to be present before their transcript announcement. */
   scheduledWorkCoverage?: {
@@ -7712,6 +7714,10 @@ export type AgentChatScheduledWorkState = {
 };
 
 export type AgentChatScheduledWorkItem = {
+  /** Device cache only. Distinguishes long prompts with identical saved prefixes. */
+  savedPromptHash?: string;
+  /** A held row omitted from a clipped device copy still has its own read position. */
+  heldPosition?: { throughSequence?: number; changedAt: number };
   id: string;
   sessionId: string;
   kind: "wakeup" | "cron" | "loop";

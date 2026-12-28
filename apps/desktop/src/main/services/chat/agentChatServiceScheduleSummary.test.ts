@@ -6,6 +6,7 @@ import {
   installClaudeResponseFixture,
   installClaudeWakeupFixture,
   SCHEDULE_TEST_START,
+  SCHEDULED_WORK_STATE_KEY,
   waitForFakeTimerCondition,
 } from "./agentChatService.testHarness";
 import { isEarlierScheduleItem, mergeManagedScheduledWorkSnapshots, scheduledNextFireLabel } from "../../../shared/chatScheduledWork";
@@ -38,8 +39,9 @@ describe("Chat Actions schedule and transcript arriving out of order", () => {
         event.type === "user_message" && event.metadata?.scheduledWake?.scheduleId === first.item.id
       ), "the first wake to reach the chat");
       const second = await arm();
-      // A saved summary from an older host lacks a transcript position.
-      for (const position of [before?.scheduledWorkCoverage, undefined]) {
+      // An unloaded host uses transition time, and a legacy host has neither cursor.
+      const live = before!.scheduledWorkCoverage!;
+      for (const position of [live, { ...live, throughSequence: undefined }, undefined]) {
         const rows = mergeManagedScheduledWorkSnapshots(events, before?.scheduledWork, position);
         const active = rows.filter((row) => !isEarlierScheduleItem(row));
         expect(active.map((row) => row.id)).toEqual([second.item.id]);
@@ -86,7 +88,7 @@ describe("Chat Actions schedule and transcript arriving out of order", () => {
       await service.cancelScheduledWork({ sessionId, scheduleId: item.id });
       const write = db.setJson.getMockImplementation()!;
       db.setJson.mockImplementation((key, value) => {
-        if (key === "agent-chat:scheduled-work:v1") throw new Error("Storage unavailable");
+        if (key === SCHEDULED_WORK_STATE_KEY) throw new Error("Storage unavailable");
         write(key, value);
       });
       await service.runSessionTurn({ sessionId, text: "Check again later." });
@@ -98,6 +100,28 @@ describe("Chat Actions schedule and transcript arriving out of order", () => {
       ]);
     } finally {
       service.forceDisposeAll();
+    }
+  });
+
+  it("retains a pending transcript wake when the scheduler cannot load its inventory", async () => {
+    const { service, sessionId, events, arm, db } = await openChat();
+    const wake = await arm();
+    service.forceDisposeAll();
+    const read = db.getJson.getMockImplementation()!;
+    db.getJson.mockImplementation((key) => {
+      if (key === SCHEDULED_WORK_STATE_KEY) throw new Error("Storage unavailable");
+      return read(key);
+    });
+    const restarted = createService({ db }).service;
+    try {
+      await restarted.listScheduledWork({ sessionId });
+      const after = await restarted.getSessionSummary(sessionId);
+      expect(after?.scheduledWork).toEqual([]);
+      expect(after?.scheduledWorkCoverage).toBeUndefined();
+      expect(mergeManagedScheduledWorkSnapshots(events, after?.scheduledWork, after?.scheduledWorkCoverage))
+        .toMatchObject([{ id: wake.item.id, status: "scheduled" }]);
+    } finally {
+      restarted.forceDisposeAll();
     }
   });
 

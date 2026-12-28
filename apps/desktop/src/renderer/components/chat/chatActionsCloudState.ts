@@ -8,6 +8,7 @@ import {
   type MutableRefObject, type ReactNode,
 } from "react";
 import { BRAND } from "../../../shared/brand";
+import { fnv1aHashHex } from "../../../shared/workGroups";
 import { CHANGED_WHILE_WAKING_MESSAGE } from "../../../shared/chatActionsGuard";
 import { parseProofCitationUrl, proofCompareBlocks } from "../../../shared/proofCitation";
 import { readChatTurns } from "../../../shared/proofDrawerModel";
@@ -90,7 +91,9 @@ export function liveScheduleMatchesShown(live: AgentChatScheduledWorkItem | unde
     && (live.cron ?? null) === (shown.cron ?? null)
     && live.createdAt === shown.createdAt
     && cutSavedText(live.title) === cutSavedText(shown.title)
-    && cutSavedText(live.prompt) === cutSavedText(shown.prompt);
+    && (shown.savedPromptHash
+      ? fnv1aHashHex(live.prompt.trim()) === shown.savedPromptHash
+      : live.prompt.trim() === (shown.prompt ?? "").trim());
 }
 
 /** The account key of the cloud computer behind a pin: a saved chats pin and the live pin it becomes have the same one. */
@@ -484,15 +487,32 @@ export function resolveSavedChatSummary(args: {
   if (saved) {
     // The inventory and its transcript position belong to one read. In
     // particular, never attach a saved position to an older held list.
-    const { scheduledWork, scheduledWorkCoverage, ...other } = saved.fields;
+    const { scheduledWork, scheduledWorkCoverage, scheduledWorkPaused, ...other } = saved.fields;
     fill(other);
+    // Both times come from this device. Never replace a confirmed change
+    // with a read another window started before the acknowledgement.
+    if (next.scheduledWorkConfirmedAtMs != null && (saved.readAtMs ?? 0) <= next.scheduledWorkConfirmedAtMs) return next;
+    next.scheduledWorkPaused ??= scheduledWorkPaused;
     const held = next.scheduledWorkCoverage;
     const newer = scheduledWorkCoverage && (!held || scheduledWorkCoverage.changedAt > held.changedAt
       || (scheduledWorkCoverage.changedAt === held.changedAt
         && (scheduledWorkCoverage.throughSequence ?? -1) > (held.throughSequence ?? -1)));
     if (scheduledWork && (next.scheduledWork == null || newer)) {
-      next.scheduledWork = scheduledWork;
-      next.scheduledWorkPaused = saved.fields.scheduledWorkPaused;
+      let work = scheduledWork;
+      if (scheduledWorkCoverage?.complete === false && next.scheduledWork?.length) {
+        // A clipped read can add or update a timer, but omission says
+        // nothing about the held timers. Keep their original read position.
+        const present = new Set(work.map((item) => item.id));
+        const retained = next.scheduledWork.filter((item) => {
+          const end = scheduledWorkCoverage.endedAt[item.id];
+          return !present.has(item.id) && !(typeof end === "number" && end >= Date.parse(item.createdAt));
+        });
+        work = [...work, ...retained.map((item) => ({
+          ...item, heldPosition: item.heldPosition ?? (held && { throughSequence: held.throughSequence, changedAt: held.changedAt }),
+        }))];
+      }
+      next.scheduledWork = work;
+      next.scheduledWorkPaused = scheduledWorkPaused;
       next.scheduledWorkCoverage = scheduledWorkCoverage;
     }
   }
