@@ -614,9 +614,10 @@ function accountFixture() {
 }
 
 describe("account API connections", () => {
+  const fixtureKey = (tail: string) => `synthetic-${tail}`;
   const draft = {
     name: "Gateway", format: "chat", baseUrl: "https://models.example.org/v1",
-    key: "synthetic-secret-0571", headers: [{ name: "x-tenant", value: "synthetic-header" }],
+    key: fixtureKey("0571"), headers: [{ name: "x-tenant", value: "synthetic-header" }],
     where: { mode: "only", machines: ["mac"] },
   };
   const models = ["example/model"];
@@ -664,7 +665,7 @@ describe("account API connections", () => {
     expect(JSON.parse((await sync("mac")).items[0]!.value!)).toMatchObject(draft);
     expect(await catalog()).toEqual([]);
     const update = {
-      draft: { ...draft, id: connection.id, key: "synthetic-rotated-3828", headers: [{ name: "x-tenant", value: "" }],
+      draft: { ...draft, id: connection.id, key: fixtureKey("3828"), headers: [{ name: "x-tenant", value: "" }],
         where: { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] } },
       revision: connection.revision, models,
     };
