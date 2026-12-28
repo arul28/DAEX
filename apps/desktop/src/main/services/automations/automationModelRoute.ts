@@ -3,7 +3,17 @@ import { isHarnessPresetBody } from "../../../shared/harnessPresets";
 import { getModelById, resolveProviderGroupForModel, type ModelDescriptor } from "../../../shared/modelRegistry";
 import type { ModelConfig } from "../../../shared/types";
 import { createCredentialModelDescriptorBase } from "../chat/harnessPresetCredentialCatalog";
-import { resolveLaunchBrain } from "../chat/harnessPresetLaunch";
+import { harnessPreflightEnv, resolveLaunchBrain } from "../chat/harnessPresetLaunch";
+import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
+import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
+
+/** Drafts and handoffs identify their target by model before a session exists. */
+export function unattendedSubscriptionModelRefusal(modelId: string | undefined, projectRoot?: string): string | null {
+  if (!modelId) return null;
+  if (usesClaudeCode(modelId)) return unattendedSubscriptionRefusal("claude", process.env, projectRoot);
+  if (usesCodex(modelId)) return unattendedSubscriptionRefusal("codex", harnessPreflightEnv("codex"), projectRoot);
+  return null;
+}
 
 /**
  * Resolve only the route the author selected. An unrelated key in the store

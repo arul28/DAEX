@@ -115,8 +115,9 @@ import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
 import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
-import { resolveAutomationModelRoute } from "./automationModelRoute";
-import { unattendedSubscriptionModelRefusal, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
+import { resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
+import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
+import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
@@ -5030,7 +5031,7 @@ export function createAutomationService({
     if (provider !== "claude" && provider !== "codex") return;
     const refusal = await unattendedSubscriptionTurnRefusal(
       provider,
-      { ...process.env, ...route?.env },
+      harnessPreflightEnv(provider, route?.env),
       laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
     );
     if (refusal) throw new AdeExpectedError(refusal, "user");

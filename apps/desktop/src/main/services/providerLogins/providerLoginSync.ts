@@ -17,8 +17,7 @@
  * - The person's reads (`providerLoginAllow.ts`): the OS keyring (Antigravity) and
  *   Copilot's GitHub CLI login.
  * - Which computers have an account (`providerLoginWhere.ts`, its actions in
- *   `providerLoginWhereActions.ts`), and the Codex accounts besides the base
- *   login (`providerLoginCodexAccounts.ts`).
+ *   `providerLoginWhereActions.ts`).
  * - The person's writes (`providerLoginWrites.ts`) and the status
  *   (`providerLoginStatus.ts`).
  * - The ticks (`providerLoginAccess.ts`): the service rides the vault and
@@ -82,7 +81,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
   const allow = createAllow(s);
   const access = createAccess(s);
   const where = createWhere(s);
-  const codexAccounts = null;
   // The jobs call each other only when they run, never while they are built.
   const jobs: SyncJobs = {
     ...capture,
@@ -96,7 +94,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     appliedSourceOf: apply.appliedSourceOf,
     ...takeover,
     ...where.jobs,
-    codexAccounts,
     keychainStatus: allow.keychainStatus,
     ghCliStatus: allow.ghCliStatus,
     leaveTicks: access.leaveTicks,

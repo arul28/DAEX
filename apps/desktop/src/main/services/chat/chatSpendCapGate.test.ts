@@ -90,9 +90,28 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
       }));
       expect(await setup({ CODEX_HOME: codexHome }).turn({ provider: "codex", identityKey: "cto" })).toBe(UNATTENDED_CODEX_NOTICE);
 
-      // A custom non-OpenAI base_url in config.toml allows unattended runs.
-      fs.writeFileSync(path.join(codexHome, "config.toml"), 'model_provider = "custom"\nbase_url = "https://gateway.example.org/v1"\n');
-      expect(await setup({ CODEX_HOME: codexHome }).turn({ provider: "codex", surface: "automation" })).toBeNull();
+      const turn = (env = {}) => setup({ CODEX_HOME: codexHome, ...env }).turn({ provider: "codex", surface: "automation" });
+      const tokens = { access_token: "oauth-token" };
+      for (const OPENAI_API_KEY of [null, "", "sk-key"]) {
+        fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens, OPENAI_API_KEY }));
+        expect(await turn({ OPENAI_API_KEY: "sk-inherited" })).toBe(UNATTENDED_CODEX_NOTICE);
+      }
+      const config = path.join(codexHome, "config.toml");
+      const custom = 'base_url = "https://gateway.example.org/v1"';
+      for (const body of [
+        '# ' + custom, '[mcp_servers.foo]\n' + custom, '[model_providers.unused]\n' + custom,
+        'model_provider = "work"\n[model_providers.work]\nbase_url = "https://api.openai.com/v1"',
+        'model_provider = "work"\n[model_providers.work]\nrequires_openai_auth = true\n' + custom,
+        'model_provider = "work"\nprofile = "native"\n[profiles.native]\nmodel_provider = "openai"\n[model_providers.work]\n' + custom,
+      ]) {
+        fs.writeFileSync(config, body);
+        expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
+      }
+      fs.writeFileSync(config, 'model_provider = "work" # active\n[model_providers."work"]\n' + custom);
+      expect(await turn()).toBeNull();
+      fs.unlinkSync(config);
+      fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ tokens, OPENAI_API_KEY: "sk-key" }));
+      expect(await turn()).toBeNull();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

@@ -186,7 +186,7 @@ export function createTakeover(s: SyncShared) {
   /**
    * Claim the renewal of one sign-in with the 60 s grace, wait the 30 s claim
    * settle, check again, then get the full copy here (apply sees the new
-   * owner) and renew it: ADE's renew call for Codex and Grok (one CLI
+   * owner) and renew it: DAEX's renew call for Grok (one CLI
    * process), the CLI itself on start for Kimi and Pi. Capture then pushes
    * the renewed copy into the same key, with this computer as the owner.
    * "No renewals for nobody": only a sign-in that is on and in use for ADE

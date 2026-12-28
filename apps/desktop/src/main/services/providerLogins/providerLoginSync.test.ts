@@ -8,7 +8,9 @@ import { createHeadlessAccountVaultBridge } from "../../../../../ade-cli/src/ser
 import { createAccountVaultStore, type AccountVaultRelay } from "../../../../../ade-cli/src/services/account/accountVaultStore";
 import { whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
 import { holdProviderLoginGate, onProviderLoginPass, providerLoginGate, registerProviderLoginRuntime } from "./providerLoginHooks";
-import { originId } from "./providerLoginPayload";
+import { emptyAppliedState, readAppliedState, writeAppliedState } from "./providerLoginApply";
+import { emptyState, writeProviderLoginState } from "./providerLoginState";
+import { loginContentHash, originId, shortHash } from "./providerLoginPayload";
 import { ownLoginCode } from "./removedOwnLogins";
 import { createProviderLoginSync } from "./providerLoginSync";
 import { pickCloudSignIn } from "./providerLoginSyncShared";
@@ -470,14 +472,8 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     });
     await vault.sync();
     const renewCalls: string[] = [];
-    /** Codex accounts besides the base login, as Settings › Providers › Accounts keeps them. */
-    let codexHomes: Array<{ id: string; configHome: string }> = [];
-    const addCodexHome = () => {
-      const id = `extra-${crypto.randomUUID()}`;
-      codexHomes.push({ id, configHome: path.join(home, id) });
-      return codexHomes.at(-1)!;
-    };
-    const removeCodexHome = (id: string) => { codexHomes = codexHomes.filter((account) => account.id !== id); };
+    const extra = { id: "extra-work", configHome: path.join(home, "extra-work") };
+    const extraPath = path.join(extra.configHome, "auth.json");
     const sync = createProviderLoginSync({
       adeDir,
       staticOff: null,
@@ -502,11 +498,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       },
       cloudComputerExists: async () => true,
       rotatingVault: () => createHeadlessAccountVaultBridge(() => vault),
-      codexAccounts: {
-        list: () => codexHomes,
-        create: addCodexHome,
-        remove: removeCodexHome,
-      },
+      codexAccounts: { list: () => [extra] },
       ...(opts.now ? { now: opts.now } : {}),
       ...(opts.signOutOfOwnLogin ? { signOutOfOwnLogin: opts.signOutOfOwnLogin } : {}),
       ...(opts.removedHere ? {
@@ -529,8 +521,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     };
     const writeCodex = (data: string, file = codexPath) => writeFile(data, file);
     const writeGrok = (data: string, file = grokPath) => writeFile(data, file);
-    const codexExtras = () => codexHomes.map(({ configHome }) => path.join(configHome, "auth.json"));
-    return { name, home, adeDir, vault, sync, renewCalls, codexPath, grokPath, writeCodex, writeGrok, addCodexHome, removeCodexHome, codexExtras };
+    return { name, home, adeDir, vault, sync, renewCalls, codexPath, grokPath, writeCodex, writeGrok, extra, extraPath };
   }
 
   async function syncPasses(computers: Array<Awaited<ReturnType<typeof makeComputer>>>, passes: number) {
@@ -621,27 +612,50 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     expect([...relay.rows.values()].some((entry) => entry.key.startsWith("grok/") && !entry.deleted)).toBe(false);
   });
 
-  // Codex subscription logins are retired from cross-machine carry; saved OPENAI_API_KEY still applies on Cloud.
   it("never carries Codex subscription logins across computers while still applying saved OpenAI API keys", async () => {
     const relay = makeRelay();
     const a = await makeComputer("a", { relay, device: "device-a", machineKey: "machine-a", cloud: false });
     const b = await makeComputer("b", { relay, device: "device-b", machineKey: "machine-b", cloud: false });
     const cloud = await makeComputer("cloud", { relay, device: "device-cloud", machineKey: "machine-cloud", cloud: true });
+    // An older sync installed these files. Only the unchanged copies may be removed.
+    const legacy = codexLogin("legacy", Date.now() + 90 * HOUR, "refresh-legacy");
+    for (const computer of [b, cloud]) {
+      computer.writeCodex(legacy);
+      const state = emptyAppliedState(USER);
+      state.applied.codex = {
+        provider: "codex", source: "codex/123456789abc.base", contentHash: "legacy",
+        accessOnly: true, renewalSafe: true, appliedAt: Date.now(), loginHashes: ["legacy"],
+        files: [{ abs: computer.codexPath, hash: shortHash(legacy) }],
+      };
+      writeAppliedState(computer.adeDir, state);
+      computer.writeCodex(legacy, computer.extraPath);
+      const localContent = loginContentHash({ files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data: legacy }] });
+      writeProviderLoginState(computer.adeDir, {
+        ...emptyState(USER),
+        codexAccounts: { [computer.extra.id]: {
+          key: "codex/123456789abc/x.work", copy: true, owned: false, off: false,
+          absentSince: null, account: null, accountContent: "legacy", localContent, expiresAt: null,
+        } },
+      });
+    }
     a.writeCodex(codexLogin("base", Date.now() + 90 * HOUR, "refresh-base", "base@example.test"));
-    a.writeCodex(codexLogin("second", Date.now() + 90 * HOUR, "refresh-second", "second@example.test"), path.join(a.addCodexHome().configHome, "auth.json"));
+    a.writeCodex(codexLogin("second", Date.now() + 90 * HOUR, "refresh-second", "second@example.test"), a.extraPath);
     await syncPasses([a, b, cloud], 2);
     expect([...relay.rows.values()].some((row) => row.key.startsWith("codex/"))).toBe(false);
-    expect([fs.existsSync(b.codexPath), fs.existsSync(cloud.codexPath), b.codexExtras().some((file) => fs.existsSync(file))]).toEqual([false, false, false]);
+    for (const computer of [b, cloud]) {
+      expect([computer.codexPath, computer.extraPath].filter(fs.existsSync)).toEqual([]);
+      expect(readAppliedState(computer.adeDir)?.applied.codex).toBeUndefined();
+    }
 
     // Legacy vault rows from older clients are never applied to own or Cloud computers.
-    relay.rows.set("all|provider_login|codex/legacy.base", {
-      scope: "all", kind: "provider_login", key: "codex/legacy.base", updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: "device-a",
+    relay.rows.set("all|provider_login|codex/123456789abc.base", {
+      scope: "all", kind: "provider_login", key: "codex/123456789abc.base", updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: "device-a",
       value: JSON.stringify({
         v: 1, provider: "codex", slot: "base", class: "renewing",
         origin: { machineKey: "machine-a", deviceId: "device-a", label: "a", platform: "linux" },
         account: { email: "base@example.test", id: "acct" }, capturedAt: Date.now(), renewedAt: null, expiresAt: Date.now() + 90 * HOUR,
         familyHash: "0123456789abcdef", contentHash: "fedcba9876543210",
-        files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data: codexLogin("legacy", Date.now() + 90 * HOUR, "refresh-legacy") }],
+        files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data: legacy }],
       }),
     });
     await syncPasses([b, cloud], 2);
@@ -652,8 +666,16 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       scope: "all", kind: "integration", key: "cloud-key-codex", value: JSON.stringify({ v: 1, token: "sk-proj-cloud-key" }),
       updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: null,
     });
-    await syncPasses([cloud], 1);
-    expect(JSON.parse(fs.readFileSync(cloud.codexPath, "utf8"))).toMatchObject({ OPENAI_API_KEY: "sk-proj-cloud-key" });
+    await syncPasses([cloud, b], 2);
+    expect(JSON.parse(fs.readFileSync(cloud.codexPath, "utf8"))).toMatchObject({ auth_mode: "apikey", OPENAI_API_KEY: "sk-proj-cloud-key" });
+    expect(fs.existsSync(b.codexPath)).toBe(false);
+    const saved = relay.rows.get("all|integration|cloud-key-codex")!;
+    saved.deleted = true;
+    saved.value = null;
+    saved.updatedAt = new Date(Date.now() + 1_000).toISOString();
+    await syncPasses([cloud], 2);
+    expect(fs.existsSync(cloud.codexPath)).toBe(false);
+    expect(readAppliedState(cloud.adeDir)?.env.OPENAI_API_KEY).toBeUndefined();
   });
 
   it("keeps the account a computer has when the one it should switch to can't sign in there", async () => {

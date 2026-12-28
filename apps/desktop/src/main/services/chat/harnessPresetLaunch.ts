@@ -75,7 +75,7 @@ import {
 import type { ApiCredentialSummary } from "../../../shared/types/apiCredentials";
 import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore";
 import { noteLentLoginUse } from "../tools/agentToolDemand";
-import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getMachineProviderInstanceStore, providerInstanceEnvPatch, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { isBaseProviderInstance } from "../../../shared/types/providerInstances";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import {
@@ -240,6 +240,16 @@ export { buildKeySourceLaunch, stripTrailingV1 };
 // The resolver
 // ---------------------------------------------------------------------------
 
+
+/** Before a session exists, an unqualified Codex launch uses the machine's
+ * selected default. An explicit route (including the base account) wins. */
+export function harnessPreflightEnv(provider: string, routeEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (provider === "codex" && !routeEnv) {
+    const instance = getMachineProviderInstanceStore().getDefault("codex");
+    return { ...process.env, ...providerInstanceEnvPatch(instance) };
+  }
+  return { ...process.env, ...routeEnv };
+}
 
 /**
  * A plan's base without the subagent settings.
@@ -475,7 +485,8 @@ export function resolveHarnessPresetPlan(
   const accountInstance = preset.source.kind === "account"
     ? (deps.resolveInstance ?? resolveProviderInstanceForLaunch)(preset.source.provider, preset.source.instanceId)
     : null;
-  if (preset.source.kind === "account" && !accountInstance) {
+  if (preset.source.kind === "account" && (!accountInstance
+    || (preset.source.provider === "codex" && accountInstance.id !== preset.source.instanceId))) {
     return {
       status: "unsupported",
       presetId: preset.id,

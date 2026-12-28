@@ -46,3 +46,9 @@ export type SubscriptionProxyMutationResult = {
   ok: true;
   login?: SubscriptionProxyLogin;
 };
+
+/** Provider fields used by different generations of CLIProxyAPI auth files. */
+export function isRetiredProxyAuth(file: { type?: unknown; provider?: unknown; ade_provider?: unknown }): boolean {
+  return [file.type, file.provider, file.ade_provider].some((value) =>
+    typeof value === "string" && /^(claude|codex)$/i.test(value.trim()));
+}

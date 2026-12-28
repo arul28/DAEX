@@ -1,49 +1,40 @@
+import fs from "node:fs";
+import path from "node:path";
+import { loginContentHash } from "./providerLoginPayload";
+import type { SyncShared } from "./providerLoginSyncShared";
+
 /**
- * Retired extra Codex account vault sync. Codex accounts stay local to each
- * computer and are never copied, renewed, or taken over through the vault.
+ * Older clients recorded extra Codex copies in state.json, outside the
+ * applied.json list. Only remove a copy whose bytes still match that mark.
+ * Paths come from the local registry. Leave account cards and history alone.
  */
-
-import type { ProviderLoginCodexAccount } from "../../../shared/types/providerLogins";
-import type { ProviderLoginStateFile } from "./providerLoginState";
-import type { ProviderLoginVault, SyncShared } from "./providerLoginSyncShared";
-import type { ProviderLoginMachine } from "./providerLoginPayload";
-
-/** The computer's own list of Codex accounts (kept for compatibility with callers). */
-export type CodexAccountStore = {
-  /** Every Codex account but the base login. */
-  list(): Array<{ id: string; configHome: string }>;
-  create(): { id: string; configHome: string };
-  /** Take the account card away; its home stays. */
-  remove(id: string): void;
-  /** A login changed in one of these homes: read the accounts' names again. */
-  changed?(): void;
-};
-
-const EXTRA_KEY = /^codex\/([0-9a-f]{12})\/x\.([a-z0-9-]+)$/;
-
-export function isCodexAccountKey(key: string): boolean {
-  return EXTRA_KEY.test(key);
+export function retireCodexCopies(s: SyncShared, accountUserId: string): void {
+  const state = s.loadState(accountUserId);
+  if (!state.codexAccounts || !s.deps.codexAccounts) return;
+  let changed = false;
+  for (const { id, configHome } of s.deps.codexAccounts.list()) {
+    const mark = state.codexAccounts[id];
+    if (!mark) continue;
+    if (mark.copy && mark.localContent && id !== "codex") {
+      const file = path.join(configHome, "auth.json");
+      try {
+        const data = fs.readFileSync(file, "utf8");
+        const hash = loginContentHash({ files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data }] });
+        if (hash === mark.localContent) {
+          fs.unlinkSync(file);
+          changed = true;
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT") {
+          s.deps.logger.warn("provider_login.remove_failed", { provider: "codex", code });
+          continue;
+        }
+      }
+    }
+    delete state.codexAccounts[id];
+  }
+  if (!Object.keys(state.codexAccounts).length) delete state.codexAccounts;
+  s.saveState(state);
+  if (changed) s.deps.codexAccounts.changed?.();
 }
-
-export function createCodexAccounts(_s: SyncShared) {
-  return {
-    async pass(_vault: ProviderLoginVault, _state: ProviderLoginStateFile, _machine: ProviderLoginMachine): Promise<void> {},
-    async forgetOthers(_accountUserId: string | null): Promise<void> {},
-    keepOut(_state: ProviderLoginStateFile, _identity: string | null): void {},
-    expiring(_instanceId?: string | null): string[] {
-      return [];
-    },
-    async ensureFresh(_instanceId?: string | null): Promise<void> {},
-    instanceOf(_state: ProviderLoginStateFile, _keys: ReadonlySet<string>): string | null {
-      return null;
-    },
-    status(_accountUserId: string | null, _vault: ProviderLoginVault | null): ProviderLoginCodexAccount[] {
-      return [];
-    },
-  };
-}
-
-/** A login back this soon after it was removed was written by a running CLI: no person signs in again that fast. */
-export const REWRITE_MS = 8_000;
-
-export type CodexAccountJobs = ReturnType<typeof createCodexAccounts>;

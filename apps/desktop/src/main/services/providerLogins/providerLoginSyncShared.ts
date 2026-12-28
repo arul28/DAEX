@@ -38,7 +38,6 @@ import { isRecord } from "../shared/utils";
 import { ACCOUNT_GITHUB_VAULT_KIND, GITHUB_CLI_VAULT_KEY, GITHUB_PAT_VAULT_KEY, decodeAccountGithubToken } from "../github/accountGithubTokenItem";
 import { ROTATING_OWNER_RELEASED, type RotatingCredentialVault, type RotatingRenewalVerdict } from "../account/rotatingCredentialOwner";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
-import type { CodexAccountJobs, CodexAccountStore } from "./providerLoginCodexAccounts";
 import { carryRow, type CarryBundle, type CarryContext, type ParsedLogin } from "./providerLoginCarry";
 import type { ProviderLoginRenewer } from "./providerLoginRenew";
 import { writeAppliedState, type AppliedEntry, type AppliedStateFile } from "./providerLoginApply";
@@ -466,8 +465,8 @@ export type ProviderLoginSyncDeps = {
    * takeover on a cloud computer and no claim back on the origin (step 3b).
    */
   rotatingVault?: () => RotatingCredentialVault | null;
-  /** This computer's Codex accounts besides its base login. Absent: only the base login is copied. */
-  codexAccounts?: CodexAccountStore;
+  /** Migration only. Never create accounts or copy sign-ins. */
+  codexAccounts?: { list(): Array<{ id: string; configHome: string }>; changed?(): void };
   /**
    * "Remove login" in this computer's account registry (`removedOwnLogins.ts`).
    * Absent: no login is removed here.
@@ -668,10 +667,6 @@ export type SyncJobs = {
   noteOffHere(state: ProviderLoginStateFile, key: string, login: Omit<OffHereMark, "at">): void;
   settleWhere(vault: ProviderLoginVault, accountUserId: string, machine: ProviderLoginMachine): Promise<void>;
   offHereStatus(accountUserId: string | null, vault: ProviderLoginVault | null): ProviderLoginOffHere[];
-  /** The vault keys of the base Codex login that is here now. */
-  baseCodexKeys(state: ProviderLoginStateFile): string[];
-  // the extra Codex accounts (providerLoginCodexAccounts.ts)
-  codexAccounts: CodexAccountJobs | null;
   // the ticks (providerLoginAccess.ts)
   leaveTicks(): void;
   refreshAccess(options?: { failureTtlMs?: number }): Promise<CloudAccessState | null>;

@@ -211,7 +211,8 @@ export type ChatFallbackChainDeps<M extends ChatFallbackChainSession> = {
    */
   restartHoldFor: (managed: M, since: string) => string | null;
   providerAccountEmail: (provider: string, instanceId: string | null | undefined) => string | null;
-  localProviderAccountByEmail: (provider: string, email: string) => string | null;
+  providerAccountIdentity: (provider: string, instanceId: string | null | undefined) => { email: string | null; accountId: string | null };
+  localProviderAccountByEmail: (provider: string, email: string | null, accountId?: string | null) => string | null;
   currentDefaultInstanceId: (provider: string) => string | undefined;
   requestedAccountId: (provider: string, requested: string | null | undefined) => string | undefined;
   validateReasoningEffort: (args: { provider: string; effort: string; descriptor: ModelDescriptor }) => string | null;
@@ -584,57 +585,48 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
           return skip("account_signed_out", "that account is signed out or not on this machine");
         }
         instanceId = instance.id;
-      } else if (step.account?.kind === "most_room") {
-        // OpenAI Terms §3.1 prohibit rotating Codex accounts to bypass usage limits:
-        // a legacy `most_room` Codex step stays on the default account only.
-        if (provider === "codex") {
-          const defaultId = deps.currentDefaultInstanceId(provider) ?? null;
-          const instance = defaultId ? readInstance(defaultId) : null;
-          if (!instance?.signedIn) return skip("account_signed_out", `${usageLimitResumeProviderLabel(provider)} is not signed in on this machine`);
-          instanceId = instance.id;
-        } else {
-          const signedIn = store.list(provider).filter((instance) => instance.signedIn && !instance.sameLoginAs && live(instance.id));
-          let picked: string | null = null;
-          const usage = deps.getAccountUsage();
-          if (usage && signedIn.length > 1) {
-            const snapshot = usage.getUsageSnapshot();
-            const windowsByAccountId = new Map<string, UsageWindow[]>();
-            for (const window of snapshot.windows ?? []) {
-              if (window.provider !== provider || !window.accountId) continue;
-              windowsByAccountId.set(window.accountId, [...(windowsByAccountId.get(window.accountId) ?? []), window]);
-            }
-            picked = pickAlternateInstanceForLimitedChat({
-              provider,
-              // Blocks nothing: the limited account is already filtered out.
-              currentInstanceId: "\u0000none",
-              instances: signedIn,
-              accounts: (snapshot.accounts ?? []).filter((account) => account.provider === provider),
-              windowsByAccountId,
-              nowMs,
-              loadByInstanceId: usage.getAccountBalanceLoad(provider),
-            })?.instanceId ?? null;
+      } else if (step.account?.kind === "most_room" && provider !== "codex") {
+        const signedIn = store.list(provider).filter((instance) => instance.signedIn && !instance.sameLoginAs && live(instance.id));
+        let picked: string | null = null;
+        const usage = deps.getAccountUsage();
+        if (usage && signedIn.length > 1) {
+          const snapshot = usage.getUsageSnapshot();
+          const windowsByAccountId = new Map<string, UsageWindow[]>();
+          for (const window of snapshot.windows ?? []) {
+            if (window.provider !== provider || !window.accountId) continue;
+            windowsByAccountId.set(window.accountId, [...(windowsByAccountId.get(window.accountId) ?? []), window]);
           }
-          // No reading to rank by: the default account when it is free, else any free one.
-          const defaultId = deps.currentDefaultInstanceId(provider);
-          picked ??= signedIn.find((instance) => instance.id === defaultId)?.id ?? signedIn[0]?.id ?? null;
-          if (!picked) return skip("no_account_with_room", `no other ${usageLimitResumeProviderLabel(provider)} account has room`);
-          instanceId = picked;
+          picked = pickAlternateInstanceForLimitedChat({
+            provider,
+            // Blocks nothing: the limited account is already filtered out.
+            currentInstanceId: "\u0000none",
+            instances: signedIn,
+            accounts: (snapshot.accounts ?? []).filter((account) => account.provider === provider),
+            windowsByAccountId,
+            nowMs,
+            loadByInstanceId: usage.getAccountBalanceLoad(provider),
+          })?.instanceId ?? null;
         }
+        // No reading to rank by: the default account when it is free, else any free one.
+        const defaultId = deps.currentDefaultInstanceId(provider);
+        picked ??= signedIn.find((instance) => instance.id === defaultId)?.id ?? signedIn[0]?.id ?? null;
+        if (!picked) return skip("no_account_with_room", `no other ${usageLimitResumeProviderLabel(provider)} account has room`);
+        instanceId = picked;
       } else {
         const defaultId = deps.currentDefaultInstanceId(provider) ?? null;
         const instance = defaultId ? readInstance(defaultId) : null;
         if (!instance?.signedIn) return skip("account_signed_out", `${usageLimitResumeProviderLabel(provider)} is not signed in on this machine`);
         instanceId = instance.id;
       }
-      // OpenAI Terms §3.1: never rotate a limited Codex chat onto a different Codex account.
-      if (
-        provider === "codex"
-        && managed.session.provider === "codex"
-        && failure === null
-      ) {
-        const currentId = managed.session.instanceId ?? deps.currentDefaultInstanceId("codex") ?? null;
-        if (currentId && instanceId && instanceId !== currentId) {
-          return skip("unavailable", "DAEX does not automatically rotate Codex chats between accounts on usage limits");
+      if (provider === "codex") {
+        // Also cover failures other than limits and a chain that left Codex
+        // for another provider before coming back to a different workspace.
+        const current = sessionRun(managed);
+        const prior = current.provider === "codex" ? current
+          : state.origin?.provider === "codex" ? state.origin
+          : state.limited.find((run) => run.provider === "codex");
+        if (prior && prior.instanceId !== instanceId) {
+          return skip("unavailable", "DAEX does not switch Codex accounts automatically");
         }
       }
     }
@@ -1213,7 +1205,9 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       if (step.account?.kind !== "account") return step;
       const email = portableAccountEmail(step);
       const { accountLabel: _label, ...rest } = step;
-      return email ? { ...rest, accountLabel: email } : rest;
+      const accountId = step.provider === "codex"
+        ? deps.providerAccountIdentity(step.provider, step.account.instanceId).accountId ?? step.accountId : null;
+      return { ...rest, ...(email ? { accountLabel: email } : {}), ...(accountId ? { accountId } : {}) };
     }),
   });
 
@@ -1259,7 +1253,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     const { instanceId, ...origin } = state.origin;
     return {
       stepIndex: state.stepIndex,
-      origin: { ...origin, accountEmail: deps.providerAccountEmail(origin.provider, instanceId) },
+      origin: {
+        ...origin,
+        accountEmail: deps.providerAccountEmail(origin.provider, instanceId),
+        ...(origin.provider === "codex" ? { accountId: deps.providerAccountIdentity(origin.provider, instanceId).accountId } : {}),
+      },
       returnAt: state.returnAt,
     };
   };
@@ -1289,7 +1287,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       steps: chain.steps.map((step) => {
         if (step.account?.kind !== "account") return step;
         const email = step.accountLabel?.includes("@") ? step.accountLabel : null;
-        const local = email ? deps.localProviderAccountByEmail(step.provider, email) : null;
+        const local = email || step.accountId ? deps.localProviderAccountByEmail(step.provider, email, step.accountId) : null;
         const localLabel = local ? accountLabel(step.provider, local) : null;
         return {
           ...step,
@@ -1309,8 +1307,9 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
   const arrivedState = (raw: unknown, chain: AgentChatFallbackChain): AgentChatFallbackChainState | null => {
     const place = parsePortableFallbackPlace(raw, chain);
     if (!place) return null;
-    const { accountEmail, presetId, credentialId, ...origin } = place.origin;
-    const instanceId = accountEmail ? deps.localProviderAccountByEmail(origin.provider, accountEmail) : null;
+    const { accountEmail, accountId, presetId, credentialId, ...origin } = place.origin;
+    const instanceId = accountEmail || accountId ? deps.localProviderAccountByEmail(origin.provider, accountEmail, accountId) : null;
+    if (origin.provider === "codex" && (accountId || accountEmail) && !instanceId) return null;
     // A Custom provider or a stored key is this machine's own: kept only when it is here too.
     const keptPreset = presetId && deps.launchRouteUsableHere(origin.provider, { presetId }) ? presetId : null;
     const keptCredential = !keptPreset && credentialId && deps.launchRouteUsableHere(origin.provider, { credentialId })

@@ -108,7 +108,7 @@ export function isHarnessPresetAccountProvider(value: unknown): value is Harness
  *
  * - `account` — a native sign-in ADE already holds, named by provider instance.
  * - `key` — a credential in the API-key store, named by id. Never the value.
- * - `subscription` — a supported sign-in (Grok, Kimi, Devin, Muse or Codex)
+ * - `subscription` — a supported sign-in (Grok, Kimi, Devin or Muse)
  *   used from another harness through DAEX's proxy, on
  *   the login that provider's CLI already has here. A machine without that
  *   login reports it missing on import.

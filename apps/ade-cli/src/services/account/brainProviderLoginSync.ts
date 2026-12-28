@@ -152,19 +152,23 @@ export async function installBrainProviderLoginSync(args: {
     // OpenCode renews through ADE's own OpenCode server.
     renewer: {
       aheadMs: { grok: BORROW_RENEW_AHEAD_MS.grok, opencode: OPENCODE_RENEW_AHEAD_MS },
-      renew: async (provider, home) => {
+      renew: async (provider) => {
         if (provider === "opencode") return await withMachineRenewLock(renewLockDir, () => renewOpenCodeLogin(args.logger));
         if (provider !== "grok") return false;
-        const configHome = home ?? grokConfigHome({ env: process.env });
+        const configHome = grokConfigHome({ env: process.env });
         return await withMachineRenewLock(
           renewLockDir,
-          () => renewProviderLogin({ id: home ? path.basename(home) : provider, provider, configHome, isDefault: !home }, process.env),
+          () => renewProviderLogin({ id: provider, provider, configHome, isDefault: true }, process.env),
         );
       },
       // The write-back on the origin takes the same lock: never a write while ADE's keeper renews the file.
       withLock: (fn) => withMachineRenewLock(renewLockDir, fn),
     },
     rotatingVault: () => rotatingVault,
+    codexAccounts: {
+      list: () => accountStore().list("codex").filter((instance) => instance.id !== "codex"),
+      changed: () => { void accountStore().refreshAccounts("codex").catch(() => {}); },
+    },
     ownLogins: {
       isRemoved: (provider, account) => isProviderInstanceProvider(provider) && accountStore().isOwnLoginRemoved(provider, account),
       removedCodes: (provider) => (isProviderInstanceProvider(provider) ? accountStore().removedHereCodes(provider) : []),

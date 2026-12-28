@@ -40,6 +40,7 @@ import type { AgentChatCodexApprovalPolicy } from "../../../shared/types/chat";
 import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../../shared/cliLaunch";
 import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
+import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
 import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
 import { resolveAutomationModelRoute } from "./automationModelRoute";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -1165,7 +1166,7 @@ function normalizeDraft(args: {
             : null;
       if (targetProvider !== "claude" && targetProvider !== "codex") return;
       const root = resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId || execution.targetLaneId || null);
-      const message = unattendedSubscriptionRefusal(targetProvider, { ...process.env, ...route?.env }, root);
+      const message = unattendedSubscriptionRefusal(targetProvider, harnessPreflightEnv(targetProvider, route?.env), root);
       if (message) issues.push({ level: "error", path, message });
     } catch (error) {
       issues.push({ level: "error", path, message: getErrorMessage(error) });

@@ -271,20 +271,26 @@ def conversations():
         for home in homes:
             if not real_dir(home):
                 continue
-            for transcript in glob.glob(os.path.join(home, "projects", "*", "*.jsonl")):
-                if not real_file(transcript):
-                    continue
-                paths, size = [transcript], os.path.getsize(transcript)
-                beside = transcript[:-len(".jsonl")]
-                if real_dir(beside):
-                    more, more_size = tree(beside)
-                    paths += more
-                    size += more_size
-                found.append((os.path.getmtime(transcript), size, home, paths))
-            for transcript in glob.glob(os.path.join(home, "projects", "*", "chats", "*.jsonl")):
-                if real_file(transcript):
-                    found.append((os.path.getmtime(transcript), os.path.getsize(transcript), home, [transcript]))
-            for folder in ("sessions", "archived_sessions", os.path.join(".factory", "sessions")):
+            # Codex has no Claude projects or agent session-state trees.
+            codex = os.path.basename(os.path.dirname(home)) == "codex"
+            if not codex:
+                for transcript in glob.glob(os.path.join(home, "projects", "*", "*.jsonl")):
+                    if not real_file(transcript):
+                        continue
+                    paths, size = [transcript], os.path.getsize(transcript)
+                    beside = transcript[:-len(".jsonl")]
+                    if real_dir(beside):
+                        more, more_size = tree(beside)
+                        paths += more
+                        size += more_size
+                    found.append((os.path.getmtime(transcript), size, home, paths))
+                for transcript in glob.glob(os.path.join(home, "projects", "*", "chats", "*.jsonl")):
+                    if real_file(transcript):
+                        found.append((os.path.getmtime(transcript), os.path.getsize(transcript), home, [transcript]))
+            folders = ("sessions", "archived_sessions")
+            if not codex:
+                folders += (os.path.join(".factory", "sessions"),)
+            for folder in folders:
                 folder_root = os.path.join(home, folder)
                 if not real_dir(folder_root):
                     continue
@@ -298,6 +304,8 @@ def conversations():
                 index_path = os.path.join(home, index_name)
                 if real_file(index_path):
                     found.append((os.path.getmtime(index_path), os.path.getsize(index_path), home, [index_path]))
+            if codex:
+                continue
             for state_entry in glob.glob(os.path.join(home, "session-state", "*")):
                 if real_dir(state_entry):
                     paths, size = tree(state_entry)

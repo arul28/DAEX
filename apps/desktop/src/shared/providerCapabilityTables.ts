@@ -192,7 +192,7 @@ export const PROVIDER_RATE_LIMIT_RECOVERY: Readonly<Record<ProviderId, Support>>
   claude: none("Claude Code's `fallbackModel` covers an overloaded or unavailable model, not a plan rate limit, and switches without asking; DAEX does not set it. DAEX can continue on another signed-in account."),
   // 0.172 lifts a limit with a reset credit (`account/rateLimitResetCredit/consume`,
   // offered on DAEX's usage surface), not by switching model.
-  codex: none("Codex has no switch to another model on a rate limit; a reset credit (offered with the usage limits) lifts the limit instead. DAEX can continue on another signed-in account."),
+  codex: none("Codex can wait for the reset or use an available reset credit. DAEX keeps the chat on its account."),
   cursor: NO_RATE_LIMIT_RECOVERY,
   droid: NO_RATE_LIMIT_RECOVERY,
   opencode: NO_RATE_LIMIT_RECOVERY,

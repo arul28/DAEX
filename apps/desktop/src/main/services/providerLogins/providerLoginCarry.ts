@@ -36,7 +36,8 @@ import {
   piAgentDir,
   qwenConfigHome,
 } from "../shared/providerConfigHomes";
-import { kimiCodeLoginInKeyring, parseKimiConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
+import { isRetiredProxyAuth } from "../../../shared/types/subscriptionProxy";
+import { kimiCodeLoginInKeyring, parseProviderConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { parseQwenUserSettings } from "../ai/qwenUserSettings";
 import { ANTIGRAVITY_TOKEN_FILE, peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
 import { isRecord } from "../shared/utils";
@@ -272,7 +273,7 @@ function kimiProviderPart(configText: string | null): Record<string, unknown> | 
   if (!configText) return null;
   let providers: unknown;
   try {
-    providers = parseKimiConfigToml(configText).providers;
+    providers = parseProviderConfigToml(configText).providers;
   } catch {
     return null;
   }
@@ -689,7 +690,7 @@ const ROWS: CarryRow[] = [
         const buffer = contents.get(spec.rel);
         // A file the proxy can't read either is not carried.
         if (!data || !buffer || !proxyAccessToken(data)) continue;
-        if ([data.type, data.provider, data.ade_provider].some((value) => typeof value === "string" && (value.toLowerCase() === "claude" || value.toLowerCase() === "codex"))) continue;
+        if (isRetiredProxyAuth(data)) continue;
         files.push(carriedFile(spec, buffer));
         const email = str(data, "email");
         if (email) emails.add(email);

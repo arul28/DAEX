@@ -4,6 +4,7 @@
 // rules; the chat service applies them.
 // ---------------------------------------------------------------------------
 
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { normalizeHarnessPreset, presetLabel, presetSourceLabel, type HarnessPresetSource } from "../../../shared/harnessPresets";
 import { decodeRoutePresetId, harnessRouteSourceKey, isRoutePresetId, launchModelIdFor } from "../../../shared/harnessRoutes";
 import type { AgentChatCrossMachineRoute, AgentChatProvider } from "../../../shared/types";
@@ -115,8 +116,8 @@ export function launchRouteTransition(args: {
 /**
  * What a chat moved to another machine keeps of its route, by the rule above:
  * a preset only for the same model (it names the model it launches), a stored
- * key or an account only for the same provider (an account as its email:
- * its id means nothing on another machine). Null when the chat has no
+ * key or an account only for the same provider. Carry the workspace id,
+ * never the machine-local instance id. Null when the chat has no
  * route of its own; `dropped` when it has one the move can't keep.
  */
 export function crossMachineRouteFor(args: {
@@ -126,11 +127,8 @@ export function crossMachineRouteFor(args: {
     presetId?: string | null;
     credentialId?: string | null;
     instanceId?: string | null;
-    /** The signed-in email of `instanceId` on the source machine, when known. */
-    accountEmail?: string | null;
-    /** The provider-level account/workspace id of `instanceId` on the source machine, when known. */
-    accountId?: string | null;
   };
+  accountIdentity: (provider: string, instanceId: string) => { email: string | null; accountId: string | null };
   targetProvider: string;
   targetModelId: string;
   adeHome: string;
@@ -140,9 +138,24 @@ export function crossMachineRouteFor(args: {
   const credentialId = source.credentialId?.trim();
   const instanceId = source.instanceId?.trim();
   const sameProvider = args.targetProvider === source.provider;
+  const nativeAccount = (id: string, fromPreset = false): AgentChatCrossMachineRoute => {
+    const { email, accountId } = args.accountIdentity(source.provider, id);
+    const label = `${source.provider === "claude" ? "Claude" : "Codex"} account · ${email ?? id}`.slice(0, 200);
+    if (!sameProvider) return { label, dropped: true };
+    if (fromPreset && !email && !accountId) {
+      throw new AdeExpectedError("Sign in to the preset’s Codex workspace before moving this chat.", "user");
+    }
+    return { label, account: { email, ...(accountId ? { accountId } : {}) } };
+  };
   if (presetId) {
     const route = decodeRoutePresetId(presetId);
     const saved = route ? null : readHarnessPresetsFromMachine(args.adeHome)?.find((preset) => preset.id === presetId) ?? null;
+    // Native account presets also contain machine-local ids. Resolve the
+    // account they actually launch, which can differ from the chat default.
+    const via = route?.source ?? saved?.source;
+    if (source.provider === "codex" && via?.kind === "account" && via.provider === "codex") {
+      return nativeAccount(via.instanceId, true);
+    }
     const label = route
       ? presetSourceLabel(route.source)
       : saved ? `${presetLabel(saved)} (${presetSourceLabel(saved.source)})` : "a saved Custom provider";
@@ -154,12 +167,7 @@ export function crossMachineRouteFor(args: {
     return sameProvider ? { label, credentialId } : { label, dropped: true };
   }
   if (instanceId && (source.provider === "claude" || source.provider === "codex")) {
-    const email = source.accountEmail?.trim() || null;
-    const accountId = source.accountId?.trim() || null;
-    const label = `${source.provider === "claude" ? "Claude" : "Codex"} account · ${email ?? instanceId}`;
-    return sameProvider
-      ? { label, account: { email, ...(accountId ? { accountId } : {}) } }
-      : { label, dropped: true };
+    return nativeAccount(instanceId);
   }
   return null;
 }

@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { claudeApiKeyHelperConfigured, claudeApiKeyHelperConfiguredSync } from "../ai/claudeApiKeyHelper";
+import { parseProviderConfigToml } from "../shared/kimiCodeLogin";
+import { isRecord } from "../shared/utils";
 import { codexConfigHome } from "../shared/providerConfigHomes";
-import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE, usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
+import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
 
 function isNonOpenAiEndpointUrl(raw: string | undefined): boolean {
   const trimmed = raw?.trim();
@@ -17,65 +19,59 @@ function isNonOpenAiEndpointUrl(raw: string | undefined): boolean {
   }
 }
 
-function parseCodexAuthJsonAllowsApiKey(raw: string): boolean {
+// Missing files are normal for an isolated API route. Other read failures
+// must not be mistaken for the absence of an existing subscription.
+function missingFile(error: unknown): null | undefined {
+  return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+}
+
+function readConfigSync(file: string): string | null | undefined {
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    const record = parsed as Record<string, unknown>;
-    const apiKey = typeof record.OPENAI_API_KEY === "string" ? record.OPENAI_API_KEY.trim() : "";
-    if (!apiKey) return false;
-    const authMode = typeof record.auth_mode === "string" ? record.auth_mode.trim().toLowerCase() : "";
-    if (authMode === "apikey" || authMode === "api_key") return true;
-    const tokens = record.tokens && typeof record.tokens === "object" && !Array.isArray(record.tokens)
-      ? record.tokens as Record<string, unknown>
-      : null;
-    const accessToken = typeof tokens?.access_token === "string" ? tokens.access_token.trim() : "";
-    return !accessToken;
+    return fs.readFileSync(file, "utf8");
+  } catch (error) {
+    return missingFile(error);
+  }
+}
+
+function codexAllows(
+  env: NodeJS.ProcessEnv,
+  authRaw: string | null | undefined,
+  configRaw: string | null | undefined,
+): boolean {
+  if (configRaw === undefined) return false;
+  try {
+    const config = parseProviderConfigToml(configRaw ?? "");
+    const profile = typeof config.profile === "string" && isRecord(config.profiles)
+      ? config.profiles[config.profile] : null;
+    const selected = (isRecord(profile) && profile.model_provider) || config.model_provider;
+    if (typeof selected === "string" && selected !== "openai" && isRecord(config.model_providers)) {
+      const provider = config.model_providers[selected];
+      if (isRecord(provider)) {
+        // Codex prefers provider-specific credentials over OpenAI auth.
+        if (typeof provider.env_key === "string" && env[provider.env_key]?.trim()) return true;
+        if (typeof provider.experimental_bearer_token === "string" && provider.experimental_bearer_token.trim()) return true;
+        if (provider.requires_openai_auth !== true && typeof provider.base_url === "string"
+          && isNonOpenAiEndpointUrl(provider.base_url)) return true;
+      }
+    }
+    // A keyring can shadow a file. Ambient variables do not override a
+    // ChatGPT login in the Codex app-server.
+    if (config.cli_auth_credentials_store && config.cli_auth_credentials_store !== "file") return false;
+    if (authRaw === undefined) return false;
+    if (authRaw !== null) {
+      const auth: unknown = JSON.parse(authRaw);
+      if (!isRecord(auth)) return false;
+      // Explicit auth_mode wins. Legacy files infer apikey from a present
+      // OPENAI_API_KEY before falling back to tokens.
+      if (auth.auth_mode != null && auth.auth_mode !== "apikey") return false;
+      if (typeof auth.OPENAI_API_KEY === "string" && auth.OPENAI_API_KEY.trim()) return true;
+      if (auth.tokens || auth.auth_mode != null) return false;
+    }
+    return Boolean(env.OPENAI_API_KEY?.trim() || env.ADE_PRESET_OPENAI_API_KEY?.trim()
+      || env.ADE_PRESET_API_KEY?.trim() || isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL));
   } catch {
     return false;
   }
-}
-
-function parseCodexConfigAllowsCustomBaseUrl(raw: string): boolean {
-  const matches = raw.matchAll(/^\s*base_url\s*=\s*["']([^"']+)["']/gm);
-  for (const match of matches) {
-    if (isNonOpenAiEndpointUrl(match[1])) return true;
-  }
-  return false;
-}
-
-function codexDiskCredentialAllowsSync(env: NodeJS.ProcessEnv): boolean {
-  const home = codexConfigHome({ env });
-  try {
-    const authRaw = fs.readFileSync(path.join(home, "auth.json"), "utf8");
-    if (parseCodexAuthJsonAllowsApiKey(authRaw)) return true;
-  } catch {
-    // Missing or unreadable auth.json cannot authorize an API route.
-  }
-  try {
-    const configRaw = fs.readFileSync(path.join(home, "config.toml"), "utf8");
-    if (parseCodexConfigAllowsCustomBaseUrl(configRaw)) return true;
-  } catch {
-    // Missing or unreadable config.toml cannot authorize a custom endpoint.
-  }
-  return false;
-}
-
-async function codexDiskCredentialAllows(env: NodeJS.ProcessEnv): Promise<boolean> {
-  const home = codexConfigHome({ env });
-  try {
-    const authRaw = await fs.promises.readFile(path.join(home, "auth.json"), "utf8");
-    if (parseCodexAuthJsonAllowsApiKey(authRaw)) return true;
-  } catch {
-    // Missing or unreadable auth.json cannot authorize an API route.
-  }
-  try {
-    const configRaw = await fs.promises.readFile(path.join(home, "config.toml"), "utf8");
-    if (parseCodexConfigAllowsCustomBaseUrl(configRaw)) return true;
-  } catch {
-    // Missing or unreadable config.toml cannot authorize a custom endpoint.
-  }
-  return false;
 }
 
 /** Check the launch environment on the computer doing the work. A model name
@@ -101,23 +97,6 @@ function claudeEnvironmentRefusal(env: NodeJS.ProcessEnv): string | null | undef
   return undefined;
 }
 
-/** Check Codex launch env for an OpenAI API key, preset/route key, or non-OpenAI custom base URL. */
-function codexEnvironmentRefusal(env: NodeJS.ProcessEnv): string | null | undefined {
-  if (env.OPENAI_API_KEY?.trim() || env.ADE_PRESET_OPENAI_API_KEY?.trim() || env.ADE_PRESET_API_KEY?.trim()) {
-    return null;
-  }
-  if (isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL)) return null;
-  return undefined;
-}
-
-/** Drafts and handoffs identify their target by model before a session exists. */
-export function unattendedSubscriptionModelRefusal(modelId: string | undefined, projectRoot?: string): string | null {
-  if (!modelId) return null;
-  if (usesClaudeCode(modelId)) return unattendedSubscriptionRefusal("claude", process.env, projectRoot);
-  if (usesCodex(modelId)) return unattendedSubscriptionRefusal("codex", process.env, projectRoot);
-  return null;
-}
-
 /** Synchronous preflight for draft validation and save (Claude and Codex). */
 export function unattendedSubscriptionRefusal(provider: string, env: NodeJS.ProcessEnv, projectRoot?: string): string | null {
   if (provider === "claude") {
@@ -126,9 +105,9 @@ export function unattendedSubscriptionRefusal(provider: string, env: NodeJS.Proc
     return claudeApiKeyHelperConfiguredSync(env, projectRoot) ? null : UNATTENDED_CLAUDE_NOTICE;
   }
   if (provider === "codex") {
-    const refusal = codexEnvironmentRefusal(env);
-    if (refusal !== undefined) return refusal;
-    return codexDiskCredentialAllowsSync(env) ? null : UNATTENDED_CODEX_NOTICE;
+    const home = codexConfigHome({ env });
+    return codexAllows(env, readConfigSync(path.join(home, "auth.json")), readConfigSync(path.join(home, "config.toml")))
+      ? null : UNATTENDED_CODEX_NOTICE;
   }
   return null;
 }
@@ -145,25 +124,10 @@ export async function unattendedSubscriptionTurnRefusal(
     return await claudeApiKeyHelperConfigured(env, projectRoot) ? null : UNATTENDED_CLAUDE_NOTICE;
   }
   if (provider === "codex") {
-    const refusal = codexEnvironmentRefusal(env);
-    if (refusal !== undefined) return refusal;
-    return await codexDiskCredentialAllows(env) ? null : UNATTENDED_CODEX_NOTICE;
+    const home = codexConfigHome({ env });
+    const [auth, config] = await Promise.all(["auth.json", "config.toml"].map((name) =>
+      fs.promises.readFile(path.join(home, name), "utf8").catch(missingFile)));
+    return codexAllows(env, auth, config) ? null : UNATTENDED_CODEX_NOTICE;
   }
   return null;
-}
-
-export function unattendedClaudeModelRefusal(modelId: string | undefined, projectRoot?: string): string | null {
-  return modelId && usesClaudeCode(modelId) ? unattendedSubscriptionRefusal("claude", process.env, projectRoot) : null;
-}
-
-export function unattendedClaudeRefusal(provider: string, env: NodeJS.ProcessEnv, projectRoot?: string): string | null {
-  return provider === "claude" ? unattendedSubscriptionRefusal("claude", env, projectRoot) : null;
-}
-
-export async function unattendedClaudeTurnRefusal(
-  provider: string,
-  env: NodeJS.ProcessEnv,
-  projectRoot?: string,
-): Promise<string | null> {
-  return provider === "claude" ? await unattendedSubscriptionTurnRefusal("claude", env, projectRoot) : null;
 }

@@ -1133,8 +1133,8 @@ Antigravity names in its turn outcome, `antigravityTurnOutcome.ts`),
   chat-bound agent may aim both only at its own chat; the CTO thread (and a
   scout) may also aim them at a chat it started, so `daex chat
   continue-on-account <child>` works from the CTO's shell.
-- **Another account:** with `alternateAccount` set (another signed-in Claude or
-  Codex account with room), Continue on (or Smart balance) copies the provider
+- **Another account:** with `alternateAccount` set (another signed-in Claude
+  account with room), Continue on (or Smart balance) copies the provider
   thread to that account's config home (`providerThreadMove.ts`) and continues
   in place; if the thread cannot move, a new chat in the same lane continues.
   Never offered to subagents.

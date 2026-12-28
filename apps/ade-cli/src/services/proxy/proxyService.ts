@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
 import path from "node:path";
+import { isRetiredProxyAuth } from "../../../../desktop/src/shared/types/subscriptionProxy";
 
 import type {
   SubscriptionProxyLogin,
@@ -15,9 +15,6 @@ import {
   CliProxyApiManagementClient,
   createCliProxyApiManagementClient,
   type CliProxyApiAuthFile,
-  type CliProxyApiAuthStatusResponse,
-  type CliProxyApiAuthUrlResponse,
-  type CliProxyApiProvider,
 } from "./cliProxyApiManagement";
 import {
   createCliProxyApiSupervisor,
@@ -34,16 +31,12 @@ import {
   type BorrowableAccount,
   type BorrowedLoginOutcome,
 } from "./borrowedLogins";
-import { BRAND } from "../../../../desktop/src/shared/brand";
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
-import { openExternalUrl } from "../../lib/externalLinks";
 import {
   captureFeatureUsedAnalytics,
   type FeatureAnalytics,
 } from "../../../../desktop/src/main/services/analytics/featureProductAnalytics";
 
-export const PROXY_AUTH_TIMEOUT_MS = 5 * 60_000;
-export const PROXY_AUTH_POLL_INTERVAL_MS = 1_000;
 /**
  * The longest a running proxy waits between passes that re-lend this machine's
  * logins. The next pass runs sooner when a token enters its renewal window.
@@ -54,7 +47,7 @@ const PROXY_BORROW_KEEPER_MIN_DELAY_MS = 5_000;
  * After a pass that left a token still due (offline, a refresh error, the
  * pinned CLI still downloading), the next pass waits this long, doubling up to
  * the regular interval: retrying at the floor would spawn the provider's CLI
- * every few seconds for as long as the failure lasts (Codex's window is a day).
+ * every few seconds for as long as the failure lasts.
  */
 const PROXY_BORROW_KEEPER_RETRY_MS = 30_000;
 
@@ -70,10 +63,7 @@ const keeperWaiters = new Map<string, Map<symbol, () => void>>();
 type ProxyManagementClient = Pick<
   CliProxyApiManagementClient,
   | "listAuthFiles"
-  | "getAuthUrl"
-  | "getAuthStatus"
   | "deleteAuthFile"
-  | "patchAuthFileFields"
   | "setAuthFileStatus"
 >;
 
@@ -83,11 +73,7 @@ export type ProxyServiceOptions = {
   adeHome?: string;
   supervisor?: ProxySupervisor;
   managementClientFactory?: (status: CliProxyApiSupervisorStatus) => ProxyManagementClient;
-  openExternal?: (url: string) => Promise<void> | void;
   now?: () => number;
-  sleep?: (milliseconds: number) => Promise<void>;
-  authTimeoutMs?: number;
-  pollIntervalMs?: number;
   /**
    * Main/brain-owned product analytics, read at capture time. The accessor form
    * is the only form: a caller that builds the proxy service lazily, before its
@@ -95,7 +81,7 @@ export type ProxyServiceOptions = {
    * scope at wiring time. Omitted in isolated CLI tests.
    */
   getAnalytics?: () => FeatureAnalytics | null | undefined;
-  /** The Codex accounts whose logins the proxy may borrow. */
+  /** The accounts whose logins the proxy may borrow. */
   listBorrowableAccounts?: () => BorrowableAccount[];
   /** Replaces the login sync in tests. */
   syncLogins?: typeof syncBorrowedLogins;
@@ -129,7 +115,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function requireProvider(_value: unknown): never {
+function retiredSignIn(): never {
   throw new Error("Direct proxy sign-in is retired. Sign in to Claude Code or Codex natively on this computer instead.");
 }
 
@@ -173,18 +159,6 @@ function summarizeLogin(file: CliProxyApiAuthFile): SubscriptionProxyLogin {
   };
 }
 
-function isSuccessStatus(status: string): boolean {
-  return ["ok", "success", "authorized", "complete", "completed"].includes(status.toLowerCase());
-}
-
-function isErrorStatus(status: string): boolean {
-  return ["error", "failed", "failure", "denied", "cancelled", "canceled"].includes(status.toLowerCase());
-}
-
-function errorMessage(value: unknown, fallback: string): string {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : fallback;
-}
-
 function defaultBorrowableAccounts(): BorrowableAccount[] {
   return cliLoginBorrowableAccounts();
 }
@@ -199,10 +173,6 @@ async function fetchProxyModels(port: number, apiKey: string): Promise<Array<{ i
   return Array.isArray(body.data) ? body.data as Array<{ id?: unknown; owned_by?: unknown }> : [];
 }
 
-function defaultSleep(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
 export function createProxyService(options: ProxyServiceOptions = {}): ProxyService {
   const supervisor = options.supervisor ?? createCliProxyApiSupervisor({ adeHome: options.adeHome });
   const managementClientFactory = options.managementClientFactory ?? ((status: CliProxyApiSupervisorStatus) => {
@@ -214,12 +184,7 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
       managementKey: status.managementKey,
     });
   });
-  /** The link comes back to a localhost port here, so only a browser on this computer can finish it. */
-  const openExternal = options.openExternal ?? openExternalUrl;
   const now = options.now ?? (() => Date.now());
-  const sleep = options.sleep ?? defaultSleep;
-  const authTimeoutMs = options.authTimeoutMs ?? PROXY_AUTH_TIMEOUT_MS;
-  const pollIntervalMs = options.pollIntervalMs ?? PROXY_AUTH_POLL_INTERVAL_MS;
   const captureProxy = (
     action: "sign_in" | "start" | "stop",
     outcome: "success" | "completed",
@@ -373,7 +338,7 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
       // Older builds also supported separate Claude and Codex logins in the proxy.
       // Disable those, retaining the person's ability to list and sign out.
       for (const file of await clientFor(after).listAuthFiles()) {
-        if ((file.provider === "claude" || file.provider === "codex") && !file.disabled) {
+        if (isRetiredProxyAuth(file) && !file.disabled) {
           await clientFor(after).setAuthFileStatus({ name: file.id, disabled: true });
         }
       }
@@ -389,15 +354,6 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
     const file = (await client.listAuthFiles()).find((candidate) => candidate.id === loginId);
     if (!file) throw new Error(`Proxy login not found: ${loginId}`);
     return { client, file };
-  };
-
-  const createUniquePrefix = (files: readonly CliProxyApiAuthFile[]): string => {
-    const used = new Set(files.map(authFilePrefix).filter((value): value is string => value !== null));
-    let prefix = "";
-    do {
-      prefix = `sub-${randomBytes(4).toString("hex")}`;
-    } while (used.has(prefix));
-    return prefix;
   };
 
   const service: ProxyService = {
@@ -431,61 +387,8 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
       return { ok: true };
     },
 
-    async signIn(args) {
-      const provider = requireProvider(args?.provider);
-      const status = await ensureRunningStatus();
-      const client = clientFor(status);
-      const before = await client.listAuthFiles();
-      const auth: CliProxyApiAuthUrlResponse = await client.getAuthUrl(provider as CliProxyApiProvider);
-      const authStatus = auth.status?.toLowerCase() ?? "";
-      if (isErrorStatus(authStatus)) {
-        return { status: "error", error: errorMessage(auth.error, "Proxy sign-in could not start.") };
-      }
-      const url = optionalString(auth.url);
-      const state = optionalString(auth.state);
-      if (!url || !state) {
-        return { status: "error", error: "Proxy sign-in did not return an authorization URL." };
-      }
-      try {
-        await openExternal(url);
-      } catch {
-        return {
-          status: "error",
-          error: `${BRAND.NAME} could not open a browser on the computer that runs the proxy, and this sign-in finishes only there. `
-            + `The proxy already uses the sign-ins you have in ${BRAND.NAME}, so it needs no login of its own.`,
-        };
-      }
-
-      const deadline = now() + Math.max(0, authTimeoutMs);
-      let lastStatus: CliProxyApiAuthStatusResponse | null = null;
-      for (;;) {
-        lastStatus = await client.getAuthStatus(state);
-        const polledStatus = lastStatus.status?.toLowerCase() ?? "";
-        if (isSuccessStatus(polledStatus)) break;
-        if (isErrorStatus(polledStatus)) {
-          return { status: "error", error: errorMessage(lastStatus.error, "Proxy sign-in failed.") };
-        }
-        const remaining = deadline - now();
-        if (remaining <= 0) {
-          return { status: "timeout", error: "Proxy sign-in timed out after five minutes." };
-        }
-        await sleep(Math.min(pollIntervalMs, remaining));
-      }
-
-      const after = await client.listAuthFiles();
-      const beforeIds = new Set(before.map((file) => file.id));
-      const login = after.find((file) => file.provider === provider && !beforeIds.has(file.id))
-        ?? [...after].reverse().find((file) => file.provider === provider);
-      if (!login) {
-        return { status: "error", error: "Proxy sign-in completed without creating a login." };
-      }
-      const prefix = createUniquePrefix(after);
-      await client.patchAuthFileFields({ name: login.id, prefix });
-      captureProxy("sign_in", "success", provider);
-      return {
-        status: "ok",
-        login: summarizeLogin({ ...login, prefix }),
-      };
+    async signIn() {
+      return retiredSignIn();
     },
 
     async signOut(args) {
@@ -503,8 +406,10 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
       requireOwnLogin(loginId);
       const status = await ensureRunningStatus();
       const { client, file } = await findLogin(status, loginId);
-      if (!disabled && file.provider === "claude") throw new Error("Sign in to Claude Code on this computer instead.");
-      if (!disabled && file.provider === "codex") throw new Error("Sign in to Codex on this computer instead.");
+      if (!disabled && isRetiredProxyAuth(file)) {
+        const name = file.provider === "claude" ? "Claude Code" : "Codex";
+        throw new Error(`Sign in to ${name} on this computer instead.`);
+      }
       await client.setAuthFileStatus({ name: loginId, disabled });
       return { ok: true, login: summarizeLogin({ ...file, disabled }) };
     },
@@ -539,7 +444,7 @@ export function createProxyActionDomainService(service: ProxyService): ProxyActi
     status: () => service.status(),
     ensureRunning: () => service.ensureRunning(),
     stop: () => service.stop(),
-    signIn: (args) => service.signIn({ provider: requireProvider(isRecord(args) ? args.provider : undefined) }),
+    signIn: retiredSignIn,
     signOut: (args) => service.signOut({ loginId: requireNonEmptyString(isRecord(args) ? args.loginId : undefined, "loginId") }),
     setDisabled: (args) => service.setDisabled({
       loginId: requireNonEmptyString(isRecord(args) ? args.loginId : undefined, "loginId"),

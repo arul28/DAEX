@@ -6158,7 +6158,8 @@ export type AgentChatCrossMachineCliMove = {
     /** A saved harness preset (synced with the account; a missing one falls back to the CLI's own sign-in). */
     presetId?: string | null;
   };
-  /** The CLI's account, by its signed-in email (account ids are per machine). */
+  /** The signed-in workspace id, independent of the local instance id. */
+  accountId?: string | null;
   accountEmail?: string | null;
   /** The source row's goal (its first prompt), kept on the destination row. */
   goal?: string | null;

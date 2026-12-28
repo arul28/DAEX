@@ -195,19 +195,9 @@ export function countProviderLogins(instances: readonly Pick<ProviderInstance, "
 /** Per-provider settings that are about the set of accounts, not one account. */
 export type ProviderInstanceSettings = {
   compaction?: ProviderCompactionSettings;
-  /**
-   * Spread new chats across signed-in accounts instead of always using the
-   * default. Stored here; the scheduler that reads it lands with the UI.
-   */
+  /** Spread new Claude chats across signed-in accounts. Always false for Codex. */
   smartBalance: boolean;
-  /**
-   * Auto-start 5-hour quota windows. When an account's five-hour window
-   * closes, ADE sends one tiny request on the provider's cheapest model
-   * through that account's own config home so the next window opens at
-   * once. Off by default; once on it runs at all hours for every account of
-   * this provider that reports a five-hour window. Unrelated to the Windows
-   * operating system.
-   */
+  /** Retired. Kept false for older clients. */
   autoStartWindows: boolean;
   /**
    * Read-only, set by the host: this computer's own login holds a login the
@@ -216,19 +206,9 @@ export type ProviderInstanceSettings = {
   ownLoginRemoved?: boolean;
 };
 
-/**
- * No provider currently offers Auto-start. A saved switch from older builds
- * can never enable any provider in windowAutoStart.ts.
- */
-export const AUTOSTART_WINDOW_TYPE = {} as const satisfies Partial<Record<ProviderInstanceProvider, UsageWindowType>>;
-
-export type AutoStartProvider = keyof typeof AUTOSTART_WINDOW_TYPE;
-
-export const AUTOSTART_PROVIDERS = Object.keys(AUTOSTART_WINDOW_TYPE) as AutoStartProvider[];
-
-/** The window ADE auto-starts for this provider, or undefined when it offers none. */
-export function autoStartWindowType(provider: ProviderInstanceProvider): UsageWindowType | undefined {
-  return (AUTOSTART_WINDOW_TYPE as Partial<Record<ProviderInstanceProvider, UsageWindowType>>)[provider];
+/** Legacy clients can still ask whether a provider offers Auto-start. */
+export function autoStartWindowType(_provider: ProviderInstanceProvider): UsageWindowType | undefined {
+  return undefined;
 }
 
 export const DEFAULT_PROVIDER_INSTANCE_SETTINGS: ProviderInstanceSettings = {

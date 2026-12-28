@@ -16808,9 +16808,8 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Account ids are per machine, so a moved chat names its account by email:
-   * the email of `instanceId` here (source side), and the signed-in account
-   * here with that email (destination side). Null when there is none.
+   * Instance ids are machine-local. A moved Codex chat carries the provider's
+   * workspace id as well as the email because one person can have several.
    */
   const providerAccountIdentity = (
     provider: string,
@@ -16839,23 +16838,32 @@ export function createAgentChatService(args: {
     if (!isProviderInstanceProvider(provider)) return null;
     try {
       const signedIn = getMachineProviderInstanceStore().list(provider).filter((instance) => instance.signedIn);
-      const wantedId = accountId?.trim() || null;
+      const wantedId = accountId?.trim();
+      const wantedEmail = email?.trim().toLowerCase();
       if (wantedId) {
-        const exact = signedIn.find((instance) => instance.account?.id?.trim() === wantedId);
-        if (exact) return exact.id;
+        const exact = signedIn.find((instance) =>
+          instance.account?.id?.trim() === wantedId
+          && (!wantedEmail || instance.account.email?.trim().toLowerCase() === wantedEmail));
+        if (exact || provider === "codex") return exact?.id ?? null;
       }
-      const wantedEmail = email?.trim().toLowerCase() || null;
       if (!wantedEmail) return null;
-      // When an explicit workspace/accountId was provided, only fall back to email
-      // for accounts whose workspace id was not read, so Work never matches Personal.
-      return signedIn.find((instance) =>
-        instance.account?.email?.trim().toLowerCase() === wantedEmail
-        && (!wantedId || !instance.account?.id?.trim()),
-      )?.id ?? null;
+      const matches = signedIn.filter((instance) => instance.account?.email?.trim().toLowerCase() === wantedEmail);
+      if (provider === "codex" && matches.length > 1) return null;
+      return matches[0]?.id ?? null;
     } catch (error) {
       logger.warn("agent_chat.cross_machine_account_resolve_failed", { provider, error: getErrorMessage(error) });
       return null;
     }
+  };
+
+  // A machine-local default is not a substitute for a workspace the source named.
+  const movedAccountInstance = (provider: string, email?: string | null, accountId?: string | null) => {
+    if (!email && !accountId) return null;
+    const local = localProviderAccountByEmail(provider, email, accountId);
+    if (!local && provider === "codex") {
+      throw new AdeExpectedError("Could not match the original Codex workspace. Sign in to that account on the destination computer before moving this chat.", "user");
+    }
+    return local;
   };
 
   /**
@@ -16888,7 +16896,7 @@ export function createAgentChatService(args: {
 
   /**
    * The account a new session runs on when its caller names none: smart
-   * balance's pick for Claude and Codex (which also counts the session on that
+   * balance's pick for Claude (which also counts the session on that
    * account), else the provider's default. Returns a `release()` callback so a
    * launch that fails before creating its session/PTY rolls back any pending
    * smart-balance assignment instead of distorting later picks.
@@ -16898,7 +16906,7 @@ export function createAgentChatService(args: {
     modelId: string | null | undefined,
     logEvent: "chat.account_balance_pick" | "cli.account_balance_pick",
   ): { instanceId: string | undefined; release: () => void } => {
-    if (provider === "claude" || provider === "codex") {
+    if (provider === "claude") {
       const accountUsage = getAccountUsage();
       if (accountUsage) {
         const balanced = accountUsage.resolveBalancedInstance(provider, modelId);
@@ -16965,8 +16973,8 @@ export function createAgentChatService(args: {
    * nothing: no pointer is cleared, so a reader (a title call, an account
    * switch) can never drop the conversation. Removing an account deletes no
    * folder, so its home still holds the chat's real thread. Before the chat's
-   * next turn `moveChatOffRemovedAccount` copies the newest copy of that
-   * thread to the default (or another signed-in account) and records the new
+   * next turn `moveChatOffRemovedAccount` asks for a manual choice on Codex.
+   * For Claude it copies the newest thread to a signed-in account and records the new
    * account; a Claude resume in between pulls the newest copy itself
    * (`ensureClaudeThreadInSessionHome`). Only a thread found in no home on
    * this machine fails its resume, and the chat rebuilds it from its history.
@@ -17088,7 +17096,7 @@ export function createAgentChatService(args: {
     if (provider !== "claude" && provider !== "codex") return undefined;
     try {
       const accountUsage = getAccountUsage();
-      const pick = accountUsage?.peekBalancedInstance(provider);
+      const pick = provider === "claude" ? accountUsage?.peekBalancedInstance(provider) : null;
       // As in chat creation, a pick that no longer names an account falls back
       // to the default.
       const instance = pick?.instanceId ? resolveProviderInstanceForLaunch(provider, pick.instanceId) : null;
@@ -33617,6 +33625,7 @@ export function createAgentChatService(args: {
       const store = getMachineProviderInstanceStore();
       resolved = store.resolve(provider, requestedId);
       if (!resolved.fellBack) return null;
+      if (provider === "codex") return "This Codex account was removed. Choose an account for this chat before continuing.";
       removed = store.removedAccount(provider, requestedId);
       instances = store.list(provider);
     } catch (error) {
@@ -33819,10 +33828,8 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
   ): (AgentChatUsageLimitAlternateAccount & { autoContinue: boolean }) | null => {
     if (managed.session.spawnKind === "subagent") return null;
-    const rawProvider = managed.session.provider;
-    // OpenAI Terms §3.1: never auto-move or suggest alternate Codex accounts on a limit.
-    const provider: "claude" | null = rawProvider === "claude" ? "claude" : null;
-    if (!provider) return null;
+    if (managed.session.provider !== "claude") return null;
+    const provider = "claude";
     try {
       const store = getMachineProviderInstanceStore();
       const settings = store.getProviderSettings(provider);
@@ -34195,7 +34202,7 @@ export function createAgentChatService(args: {
         message: "No usage limit is live for this chat.",
       };
     }
-    const alternate = live.alternateAccount ?? null;
+    const alternate = managed.session.provider === "codex" ? null : live.alternateAccount ?? null;
     if (!alternate?.instanceId || !alternate.label) {
       return {
         ok: false,
@@ -74897,6 +74904,7 @@ export function createAgentChatService(args: {
     if (cli.freshReason != null) portable(cli.freshReason, 1_000, "fresh reason");
     if (cli.goal != null) portable(cli.goal, 2_000, "goal");
     if (cli.accountEmail != null) portable(cli.accountEmail, 320, "account");
+    if (cli.accountId != null) portable(cli.accountId, 200, "workspace");
     const launch = cli.launch;
     if (!launch || typeof launch !== "object" || !isTrackedCliPermissionMode(launch.permissionMode)) {
       throw new Error("The handoff capsule has invalid CLI launch settings.");
@@ -75888,9 +75896,9 @@ export function createAgentChatService(args: {
       ? args.cursorModeId
       : managed.session.cursorModeId;
     // The chat's own sign-in route travels when the moved chat can keep it.
-    const sourceAccount = providerAccountIdentity(managed.session.provider, managed.session.instanceId);
     const route = crossMachineRouteFor({
-      source: { ...managed.session, accountEmail: sourceAccount.email, accountId: sourceAccount.accountId },
+      source: managed.session,
+      accountIdentity: providerAccountIdentity,
       targetProvider,
       targetModelId: targetDescriptor.id,
       adeHome: resolveMachineAdeDir(),
@@ -76327,7 +76335,7 @@ export function createAgentChatService(args: {
     const title = agentCliRowTitle(current.goal ?? current.title, current.toolType) ?? cliName;
     const sourceTitle = cutTextAtCodePoint(portableText(title), 300);
     const goal = current.goal?.trim() ? cutTextAtCodePoint(portableText(current.goal.trim()), 2_000) : null;
-    const accountEmail = providerAccountEmail(provider, instanceId);
+    const { email: accountEmail, accountId } = providerAccountIdentity(provider, instanceId);
     const localMachineKey = localCrossMachineKey();
     const parentId = metadata?.orchestrationParentSessionId?.trim() || null;
     const batchMove = args.batchMove;
@@ -76378,6 +76386,7 @@ export function createAgentChatService(args: {
         ...(conversation ? { conversation } : {}),
         launch,
         ...(accountEmail ? { accountEmail } : {}),
+        ...(provider === "codex" && accountId ? { accountId } : {}),
         ...(goal ? { goal } : {}),
       },
       // As for a chat: children still here report to the moved CLI through
@@ -77314,7 +77323,7 @@ export function createAgentChatService(args: {
     if (!lane?.worktreePath) throw new Error(`${BRAND.NAME} couldn't find the lane on this computer, so it can't continue the CLI.`);
     const cli = restoreArgs.capsule?.cli && restoreArgs.capsule.cli.provider === provider ? restoreArgs.capsule.cli : null;
     const title = restoreArgs.title?.trim() || cliProviderName(provider);
-    const keptInstanceId = cli?.accountEmail ? localProviderAccountByEmail(provider, cli.accountEmail) : null;
+    const keptInstanceId = movedAccountInstance(provider, cli?.accountEmail, cli?.accountId);
     const instanceId = keptInstanceId ?? currentDefaultInstanceId(provider) ?? null;
     let resumeTargetId: string | null = null;
     if (cli?.continuation === "resume" && cli.conversation) {
@@ -77588,9 +77597,8 @@ export function createAgentChatService(args: {
       });
     }
     const notices: string[] = [];
-    // The account travels as its email; this machine's account with that
-    // email, else this machine's default account for the agent.
-    const keptInstanceId = cli.accountEmail ? localProviderAccountByEmail(cli.provider, cli.accountEmail) : null;
+    // A named Codex workspace must also exist on this computer.
+    const keptInstanceId = movedAccountInstance(cli.provider, cli.accountEmail, cli.accountId);
     if (cli.accountEmail && !keptInstanceId && isProviderInstanceProvider(cli.provider)) {
       notices.push(`${cli.accountEmail} isn't signed in here, so the CLI uses this machine's default ${cliProviderName(cli.provider)} account.`);
     }
@@ -77962,11 +77970,11 @@ export function createAgentChatService(args: {
       const deterministicSessionId = crossMachineDestinationSessionId(handoffId);
       const reusedSession = Boolean(sessionService.get(deterministicSessionId));
       // The source chat's route, kept where this machine can honour it. An
-      // account is kept only when the same login (its email) is signed in here.
+      // account must match the source workspace when its id is available.
       const carriedRoute = readCrossMachineRoute(capsule.route);
       const route = carriedRoute && !carriedRoute.dropped ? carriedRoute : null;
       const keptInstanceId = route?.account && (route.account.accountId || route.account.email)
-        ? localProviderAccountByEmail(targetProvider, route.account.email, route.account.accountId)
+        ? movedAccountInstance(targetProvider, route.account.email, route.account.accountId)
         : null;
       const session = await createSessionInternal({
         laneId: destinationLane.id,
@@ -78009,6 +78017,9 @@ export function createAgentChatService(args: {
         surface: "work",
         idempotencyKey: crossMachineDestinationIdempotencyKey(handoffId),
       });
+      if (targetProvider === "codex" && keptInstanceId && session.instanceId !== keptInstanceId) {
+        throw new AdeExpectedError("The destination Codex account changed during the move. Check the workspace before retrying.", "user");
+      }
       record = { ...record, state: "chat_ready", sessionId: session.id, updatedAt: nowIso(), lastError: null };
       crossMachineDestination.persistHandoffRecord(record);
 
@@ -105034,6 +105045,7 @@ export function createAgentChatService(args: {
       recent: withinRestartResumeAge(since),
     }),
     providerAccountEmail,
+    providerAccountIdentity,
     localProviderAccountByEmail,
     currentDefaultInstanceId,
     requestedAccountId,

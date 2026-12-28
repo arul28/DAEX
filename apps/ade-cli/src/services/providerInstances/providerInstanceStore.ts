@@ -347,7 +347,7 @@ function decodeStoredInstance(value: unknown): StoredInstance | null {
     ...(provider === "claude" && value.onExtraUsage === "stop" ? { onExtraUsage: "stop" as const } : {}),
     configHome,
     createdAt: createdAt ?? DEFAULT_INSTANCE_CREATED_AT,
-    ...(account && (account.email || account.plan) ? { account } : {}),
+    ...(account && (account.email || account.plan || (provider === "codex" && account.id)) ? { account } : {}),
     ...(replacedAccount ? { replacedAccount } : {}),
     ...(claudeLoginEndsAt ? { claudeLoginEndsAt } : {}),
     ...(cloudPass ? { cloudPass } : {}),
@@ -1246,7 +1246,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         ...(account.plan ? { plan: account.plan } : {}),
         ...(account.id ? { id: account.id } : {}),
       };
-      const hasAccount = Boolean(next.email || next.plan);
+      const hasAccount = Boolean(next.email || next.plan || (record.provider === "codex" && next.id));
       const index = file.instances.findIndex((entry) => entry.id === record.id);
       // The machine's own login is one the person removed here: nothing of it
       // is kept, not even its email. Another login there (or none) ends that.
@@ -1258,7 +1258,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       }
       const wasRemoved = record.ownLoginRemoved === true;
       const previous = wasRemoved ? undefined : record.account;
-      // As stored: an id alone is not kept.
+      // A Codex workspace id can be known before its email.
       const same = !wasRemoved
         && previous?.email === next.email
         && previous?.plan === next.plan

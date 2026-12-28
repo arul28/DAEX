@@ -761,6 +761,7 @@ export function createApplyPass(s: SyncShared) {
     const marksBefore = JSON.stringify(marks);
     const changed = new Set<string>();
     if (policy.down && captureRan) await pruneSupersededApplied(state, marks, providers, changed);
+    if (state.chosen?.codex) delete state.chosen.codex;
     const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
     // ADE Cloud's pick changed for a provider (not a renewal, not the first pick here): its open chats say so (step 3d).
     const switches = new Map<string, NonNullable<ProviderLoginRestartOptions["switched"]>>();
@@ -777,7 +778,7 @@ export function createApplyPass(s: SyncShared) {
       let want = wants.get(place) ?? null;
       let have: AppliedEntry | null = state.applied[place] ?? null;
       const source = have ? rows.get(have.source) : undefined;
-      if (have && isOffHere(source)) {
+      if (have && provider !== "codex" && isOffHere(source)) {
         // Turned off on this computer: the copy leaves, after the account has the newest of it.
         if (have.owned && pending.has(have.source)) continue;
         // A sign-out everywhere leaves nothing in the account to know this login by, so it is read here first.
@@ -835,7 +836,6 @@ export function createApplyPass(s: SyncShared) {
         // What the sync down wrote is gone, and nobody wrote another: the person signed out here. It stays signed out.
         if (!chosenHere && have && have.loginHashes.length && noLoginHere(provider, place)) {
           state.declined = { ...(state.declined ?? {}), [place]: now() };
-          if (provider === "codex" && source) jobs.codexAccounts?.keepOut(marks, accountIdentityOf("codex", metaFor(vault, source)?.account ?? null));
           deps.logger.info("provider_login.down_declined", { provider, place, reason: "signed_out_here" });
         }
         const outAt = chosenHere ? null : downDeclinedAt(state, marks, origin12, place);
@@ -857,7 +857,9 @@ export function createApplyPass(s: SyncShared) {
         // pick), as the off switch for all does; ADE sign-out takes it. Only a
         // sign-out here (nothing at the place any more) forgets it, or a login
         // the person removed from DAEX ("Remove login": someone else's).
-        if (policy.down && !(captureRan && noLoginHere(provider, place)) && !removedOwnCopy(provider, have)) continue;
+        // Retired copies no longer have a capture probe. Remove only the
+        // unchanged file we installed, even on an own computer.
+        if (policy.down && provider !== "codex" && !(captureRan && noLoginHere(provider, place)) && !removedOwnCopy(provider, have)) continue;
         try {
           await removeApplied(have);
         } catch (error) {
