@@ -339,7 +339,14 @@ function parseQueueRows(rows: unknown): CliInputQueueItem[] {
 }
 
 function loadQueue(sessionId: string): readonly CliInputQueueItem[] {
-  const items = parseQueueRows(readJsonArray(`${QUEUE_KEY_PREFIX}${sessionId}`))
+  const rows = parseQueueRows(readJsonArray(`${QUEUE_KEY_PREFIX}${sessionId}`));
+  if (!rows.length) return EMPTY_QUEUE;
+  // A crash or a failed rollback can leave both copies on disk. Until the
+  // continuation releases a row, its live copy cannot be claimed here.
+  const draft = readContinuation(sessionId);
+  const parked = new Set([...draft.items, ...draft.pendingItems].map((item) => item.id));
+  const items = rows
+    .filter((item) => (item.state !== "queued" && item.state !== "offline") || !parked.has(item.id))
     .map((item) => {
       // A send this window started before a reload, or one a window that went
       // away started: nobody can say whether it was typed.
@@ -368,14 +375,21 @@ function getQueue(sessionId: string): readonly CliInputQueueItem[] {
   return queue;
 }
 
+function persistQueue(sessionId: string, items: readonly CliInputQueueItem[]): boolean {
+  return writeStorage(`${QUEUE_KEY_PREFIX}${sessionId}`, items.length ? JSON.stringify(items) : null);
+}
+
+function publishQueue(sessionId: string, items: readonly CliInputQueueItem[]): void {
+  queues.set(sessionId, items.length ? Object.freeze(items) : EMPTY_QUEUE);
+  for (const listener of queueListeners.get(sessionId) ?? []) listener();
+}
+
 /** False when the queue could not be saved: it lives in this window only. */
 function setQueue(sessionId: string, items: readonly CliInputQueueItem[]): boolean {
-  const next = items.length > 0 ? Object.freeze([...items]) : EMPTY_QUEUE;
-  queues.set(sessionId, next);
-  const saved = writeStorage(`${QUEUE_KEY_PREFIX}${sessionId}`, next.length > 0 ? JSON.stringify(next) : null);
+  const saved = persistQueue(sessionId, items);
   if (saved) unsavedQueues.delete(sessionId);
   else unsavedQueues.add(sessionId);
-  for (const listener of queueListeners.get(sessionId) ?? []) listener();
+  publishQueue(sessionId, items);
   return saved;
 }
 
@@ -387,8 +401,7 @@ function updateItem(sessionId: string, itemId: string, patch: Partial<CliInputQu
 
 function refreshQueue(sessionId: string): void {
   if (unsavedQueues.has(sessionId)) return;
-  queues.set(sessionId, loadQueue(sessionId));
-  for (const listener of queueListeners.get(sessionId) ?? []) listener();
+  publishQueue(sessionId, loadQueue(sessionId));
 }
 
 // Live rosters also cover a queue first created by another window after load.
@@ -534,8 +547,16 @@ function restoreContinuedQueue(sessionId: string): void {
   const queue = getQueue(sessionId);
   const ids = new Set(queue.map((item) => item.id));
   const restored = draft.items.filter((item) => !ids.has(item.id));
-  if ((restored.length || unsavedQueues.has(sessionId)) && !setQueue(sessionId, [...restored, ...queue])) return;
-  writeCliContinueDraft(sessionId, draft);
+  // Ordinary enqueue can send from memory. A transfer must first save the
+  // destination and retire the source, or a later resume could send it again.
+  const merged = [...restored, ...queue];
+  if (!persistQueue(sessionId, merged)) return;
+  if (!writeCliContinueDraft(sessionId, draft)) {
+    persistQueue(sessionId, queue);
+    return;
+  }
+  unsavedQueues.delete(sessionId);
+  publishQueue(sessionId, merged);
 }
 
 /** Bring the person's own edits back as unsent text and machine-local files. */

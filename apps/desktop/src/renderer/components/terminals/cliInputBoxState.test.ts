@@ -257,3 +257,46 @@ it("does not submit a stale draft if a live route reclaimed the rows before the 
   expect(send).not.toHaveBeenCalled();
   expect(JSON.parse(storage.get(key)!)).toMatchObject([{ text: "original", state: "queued" }]);
 });
+
+it.each(["queue write", "continuation clear"])("keeps a steer parked on %s failure while unrelated messages drain", async (failure) => {
+  box.enqueueCliInput("cli", "steer", [file], true);
+  const [original] = JSON.parse(storage.get(key)!);
+  box.moveCliInputQueueToContinueDraft("cli");
+  box.enqueueCliInput("cli", "unrelated", []);
+  const fail = () => { throw new Error("storage unavailable"); };
+  if (failure === "queue write") vi.spyOn(window.localStorage, "setItem").mockImplementationOnce(fail);
+  else vi.spyOn(window.localStorage, "removeItem").mockImplementationOnce(fail);
+
+  box.setCliInputRoute("cli", { pin, offline: false });
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(steer).not.toHaveBeenCalled();
+  expect(typeIntoCli).toHaveBeenCalledWith(expect.objectContaining({ text: "unrelated" }), pin);
+  expect(box.readCliContinueDraft("cli")).toEqual({ text: "steer", attachments: [file] });
+  expect(storage.has(key)).toBe(false);
+
+  vi.resetModules();
+  const reloaded = await import("./cliInputBoxState");
+  reloaded.hydrateSavedCliInputQueues([live], pin, false);
+  await vi.advanceTimersByTimeAsync(0);
+  reloaded.setCliInputRoute("cli", { pin, offline: false });
+  expect(steer).toHaveBeenCalledTimes(1);
+  expect(steer).toHaveBeenCalledWith(expect.objectContaining({ clientSendId: original.id }), pin);
+  expect(typeIntoCli).toHaveBeenCalledTimes(1);
+  expect(reloaded.readCliContinueDraft("cli").text).toBe("");
+});
+
+it("ignores a partial transfer on storage events even when rollback also fails", async () => {
+  box.enqueueCliInput("cli", "steer", [], true);
+  box.moveCliInputQueueToContinueDraft("cli");
+  const remove = vi.spyOn(window.localStorage, "removeItem").mockImplementation(() => { throw new Error("read only"); });
+  box.setCliInputRoute("cli", { pin, offline: false });
+  expect(storage.has(key)).toBe(true);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+  expect(steer).not.toHaveBeenCalled();
+  remove.mockRestore();
+  box.hydrateSavedCliInputQueues([live], pin, false);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(steer).toHaveBeenCalledTimes(1);
+  expect(storage.has(key)).toBe(false);
+  expect(box.readCliContinueDraft("cli").text).toBe("");
+});

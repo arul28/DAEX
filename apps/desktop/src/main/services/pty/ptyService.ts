@@ -1170,7 +1170,7 @@ type PtyEntry = CliPromptDraft & {
    */
   cliLaunchPending?: Promise<boolean>;
   signInReleasing?: Promise<boolean>;
-  /** The caller's create args, to start the CLI again after a sign-in. Tracked agent CLIs only. */
+  /** Original launch to retry after sign-in. Null resumes without replaying a failed automation. */
   signInRelaunchArgs?: PtyCreateArgs | null;
   unconfirmedOpening?: CliOpeningSubmit;
   /** `fresh` for a new launch (its relaunch keeps nothing of this run), `resume` for a resume. */
@@ -9072,11 +9072,11 @@ export function createPtyService({
    */
   const relaunchCliAfterSignIn = async (entry: PtyEntry): Promise<void> => {
     const original = entry.signInRelaunchArgs;
-    if (!original || entry.disposed) return;
+    if (original === undefined || entry.disposed) return;
     await relaunchCli(liveEntryBySessionId(entry.sessionId), async () => {
       if (entry.refusedSubmit) {
         const row = sessionService.get(entry.sessionId);
-        if (entry.signInRelaunchMode === "fresh" && row && !resumeTargetIdForProvider(row, entry.refusedSubmit.provider)) {
+        if (original && entry.signInRelaunchMode === "fresh" && row && !resumeTargetIdForProvider(row, entry.refusedSubmit.provider)) {
           // Cursor can refuse a prompt before assigning a chat id. Reopen
           // this fresh launch, never the provider's most recent conversation.
           const created = await service.create({
@@ -9090,6 +9090,10 @@ export function createPtyService({
         } else {
           await entry.refusedSubmit.resume();
         }
+        return;
+      }
+      if (!original) {
+        await service.resumeSession({ sessionId: entry.sessionId });
         return;
       }
       await service.create(
@@ -9145,7 +9149,7 @@ export function createPtyService({
   // The message went in, and the CLI may still refuse it (FIRST_MESSAGE_REFUSALS).
   const watchFirstMessageRefusal = (
     entry: PtyEntry, ptyId: string, cli: TerminalResumeProvider, submitted: string,
-    retry?: PtyEntry["refusedSubmit"],
+    retry?: PtyEntry["refusedSubmit"] | null,
   ): void => {
     entry.refusalWatchStop?.();
     const { sessionId } = entry;
@@ -9193,11 +9197,18 @@ export function createPtyService({
       if (entry.disposed || entry.signInHold) return stop();
       const label = LAUNCH_PROFILE_TITLE[cli] ?? cli;
       if (signInRefusal) {
-        if (retry) {
+        if (retry === null) {
+          entry.signInRelaunchArgs = null;
+          entry.signInFirstMessage = false;
+          entry.refusedSubmit = undefined;
+        } else if (retry) {
           entry.signInFirstMessage = true;
           entry.refusedSubmit = retry;
         }
-        entry.processOutputData?.(`\r\n${BRAND.NAME} sent your message, but ${label} did not take it: ${refusal}\r\n${label} is not signed in on this machine. Sign in below, and ${BRAND.NAME} sends the message again.\r\n`);
+        const next = entry.signInFirstMessage
+          ? `Sign in below, and ${BRAND.NAME} sends the message again.`
+          : "Sign in below, then retry the automation.";
+        entry.processOutputData?.(`\r\n${BRAND.NAME} sent your message, but ${label} did not take it: ${refusal}\r\n${label} is not signed in on this machine. ${next}\r\n`);
         holdRunningCliForSignIn(entry, cli, "refused", refusal);
         return stop();
       }
@@ -11805,7 +11816,7 @@ export function createPtyService({
           ? await readCliLaunchSignIn(gateProvider, launchEnv, { projectRoot })
           : null;
         const signInHoldProvider = launchSignIn === "signed-out" ? gateProvider : null;
-        if (signInHoldProvider && effectiveArgs.awaitInitialInput) {
+        if (signInHoldProvider && (effectiveArgs.awaitInitialInput || internal.wake?.automationRun)) {
           // Nobody may be at this screen to sign in: say so instead of waiting.
           throw new AdeExpectedError(
             `${LAUNCH_PROFILE_TITLE[signInHoldProvider] ?? signInHoldProvider} isn't signed in on this machine. Sign in to it there, then start it again.`,
@@ -12688,9 +12699,11 @@ export function createPtyService({
       // the watch for a CLI that opens signed out though the disk said yes.
       const signInWatchProvider = tracked && isTrackedAgentCliToolType(toolTypeHint) ? providerFromTool(toolTypeHint) : null;
       if (signInWatchProvider) {
-        entry.signInRelaunchArgs = args;
+        // A late signed-out screen must not replay an automation's argv on sign-in or restart.
+        entry.signInRelaunchArgs = internal.wake?.automationRun ? null : args;
         entry.signInRelaunchMode = !existingSession || freshSignInRelaunch ? "fresh" : "resume";
-        entry.signInFirstMessage = requestedInitialInput.trim().length > 0 || effectiveArgs.promptSubmittedAtLaunch === true;
+        entry.signInFirstMessage = !internal.wake?.automationRun
+          && (requestedInitialInput.trim().length > 0 || effectiveArgs.promptSubmittedAtLaunch === true);
         const launchInstanceId = initialResumeMetadata?.launch?.instanceId?.trim() || initialResumeMetadata?.instanceId?.trim() || "";
         entry.signInReportsHealth = !launchInstanceId || isDefaultProviderInstanceId(launchInstanceId);
         // A prompt typed into a shell as part of the launch line is echoed,
@@ -13339,7 +13352,7 @@ export function createPtyService({
                 if (entry.userInputGeneration !== generation) pureWake = undefined;
                 if (provider && data === submitKey) {
                   entry.signInScreenWatchStop?.();
-                  watchFirstMessageRefusal(entry, ptyId, provider, line, {
+                  watchFirstMessageRefusal(entry, ptyId, provider, line, wake?.automationRun ? null : {
                     prompt: inputText,
                     provider,
                     resume: () => service.sendToSession({ sessionId, text: inputText }, wake, cliOrigin),
@@ -13496,6 +13509,8 @@ export function createPtyService({
       // Wait until launch succeeds before clearing the previous turn's state.
       clearTrackedCliTurnStartMarkers(sessionId);
       const heldResult = (hold: PtySignInHold): PtySendToSessionResult => {
+        // A blocking automation fails here. Never attach its text to a later release.
+        if (wake?.automationRun) throw new AdeExpectedError("Sign in to the CLI on its machine, then retry the automation.", "user");
         if (!resumeFlightCreated) throw ptySendPreDeliveryError("The CLI is waiting for sign-in.");
         onSignInHold?.(hold.completion);
         // A resumed send can live in argv or in a release callback. Keep

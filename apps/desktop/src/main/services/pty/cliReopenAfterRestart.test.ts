@@ -264,6 +264,31 @@ describe("a Claude or Codex terminal after /clear", () => {
     }
   });
 
+  it("does not park an automation prompt for later delivery when a Codex resume needs sign-in", async () => {
+    const { sessionService, makeService, spawn } = await terminal("codex");
+    const service = makeService();
+    try {
+      const { sessionId, ptyId } = await service.create({
+        laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex",
+        runtimeCliLaunch: { provider: "codex", permissionMode: "default" },
+      });
+      sessionService.updateMeta({ sessionId, resumeMetadata: {
+        provider: "codex", targetKind: "thread", targetId: "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        launch: { model: "gpt-5.5" },
+      } });
+      service.dispose({ sessionId, ptyId });
+      vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
+      await expect(service.sendToSession({ sessionId, text: "Deploy once" }, {
+        automationRun: { automationId: "rule", name: "Webhook" },
+      })).rejects.toThrow(/sign.in|signed in/i);
+      expect(service.getSignInNeed(sessionId)?.holdsFirstMessage).toBeFalsy();
+      expect((await service.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(false);
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      service.disposeAll();
+    }
+  });
+
   it("marks the exit before waiting for the PID and restores settings on failed resume", async () => {
     const { sessionService, makeService, broadcastExit } = await terminal("codex", DEAD_PID);
     const service = makeService();

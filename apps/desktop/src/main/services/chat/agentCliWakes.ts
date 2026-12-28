@@ -101,7 +101,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     try {
       const sent = onSignInHold
         ? await ptyService.sendToSession({ sessionId, text }, metadata ?? undefined, cliOrigin, onSignInHold)
-        : metadata?.prWatchWake || metadata?.scheduledWake || metadata?.hostContinuation
+        : metadata?.prWatchWake || metadata?.scheduledWake || metadata?.hostContinuation || metadata?.automationRun
           ? await ptyService.sendToSession({ sessionId, text }, metadata)
           : cliOrigin
             ? await ptyService.sendToSession({ sessionId, text }, undefined, cliOrigin)

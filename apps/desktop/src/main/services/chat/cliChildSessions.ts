@@ -56,7 +56,8 @@ export function createCliChildSessionAccess(options: CliChildSessionAccessOption
   const cliReadHint = (terminalId: string): string => `daex terminal read ${terminalId}`;
   const cliSessionStatusFields = (row: TrackedCliRow, lineage: CliChildLineage | null): CliSessionFacts => ({
     toolType: row.toolType ?? null,
-    provider: lineage?.provider ?? row.resumeMetadata?.provider ?? null,
+    provider: row.resumeMetadata?.provider ?? lineage?.provider ?? providerFromTool(row.toolType),
+    model: row.resumeMetadata?.launch?.model ?? row.model ?? null,
     status: row.status,
     exitCode: row.exitCode ?? null,
     laneId: row.laneId,

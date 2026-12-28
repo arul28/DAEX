@@ -687,11 +687,13 @@ describe("createAgentChatService", () => {
         fireTurnEnded(row.id, new Date().toISOString());
         return { sessionId: row.id, resumed: false };
       });
-      const args = { sessionId: row.id, text: "Check build", timeoutMs: 1000 };
+      const metadata = { automationRun: { automationId: "rule", name: "Webhook" } };
+      const args = { sessionId: row.id, text: "Check build", timeoutMs: 1000, metadata };
       const turn = service.runSessionTurn(args);
       fireTurnEnded(row.id, new Date().toISOString()); // prior turn finishes during message preparation
       await expect(turn).resolves.toMatchObject({ status: "completed", provider: "codex", outputText: "Build succeeded" });
-      expect(ptyService.sendToSession).toHaveBeenCalledWith({ sessionId: row.id, text: args.text });
+      expect(ptyService.sendToSession).toHaveBeenCalledWith({ sessionId: row.id, text: args.text }, metadata);
+      expect((await service.getTurnStatus(row.id))?.cliSession).toMatchObject({ provider: "codex", model: "gpt-5.6-sol" });
       row.attentionSource = "sign_in";
       row.attentionRequestedAt = CLI_ENDED_AT;
       await expect(service.getTurnStatus(row.id)).resolves.toMatchObject({ phase: "blocked", pendingInputUserOnly: true });
