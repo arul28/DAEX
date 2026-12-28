@@ -388,7 +388,7 @@ def scout_archives():
  * old computer goes (`moveCopyProblem`).
  *
  * `~/.ade` stays behind: it holds ADE's identity and every sign-in. But a chat
- * on one of ADE's own accounts (a Claude pass, an added account, a preset or
+ * on one of ADE's own accounts (a retired Claude account, an added account, a preset or
  * route) keeps its agent's conversation in that account's home under
  * `~/.ade/provider-homes`, and without it the agent can't resume its own
  * session on the new machine. So a second archive follows the first inside

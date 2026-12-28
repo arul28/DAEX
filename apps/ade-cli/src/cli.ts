@@ -49,7 +49,6 @@ import {
 } from "../../desktop/src/shared/chatFallbackChain";
 import { githubSlugUrl, isGitRemoteAddress } from "../../desktop/src/shared/accountSettingsScope";
 import type { RemoteWorkChatEnded, RemoteWorkMachineRef, RemoteWorkTurnRelease } from "../../desktop/src/shared/chatRemoteWork";
-import type { CloudSignInStatus } from "../../desktop/src/shared/cloudSignIns";
 import {
   LANE_SHARE_AGENT_WATCH_ONLY_MESSAGE,
   laneShareNextDayStart,
@@ -952,7 +951,7 @@ import {
   watchMachineWipeReceipt,
   wipeUserHome,
 } from "./services/account/machineWipe";
-import { createRemoteProviderSignIn, type ClaudePassRunner } from "./services/account/remoteProviderSignIn";
+import { createRemoteProviderSignIn } from "./services/account/remoteProviderSignIn";
 import { startCloudBootLaunch, takeCloudLaunch } from "./services/account/cloudBootLaunch";
 import { createBrainProviderReady } from "./services/account/cloudLaunchSignInWait";
 import {
@@ -5934,8 +5933,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   A harness is the agent program ${BRAND.NAME} runs (the --provider list: claude, codex,
   opencode, droid, pi, cursor, ...). Every launch names its model with --model.
 
-  See what each harness can reach (your Claude, Codex and Grok sign-ins,
-  OpenCode sign-ins, stored keys), and how:
+  See the accounts, OpenCode sign-ins and keys available to each harness.
+  A Claude account works only in Claude Code, on the computer signed in.
+  On DAEX Cloud, use a CLI session for a Claude subscription.
     $ daex harness routes --provider claude --text
 
   Launch any of them with nothing saved (chat or CLI):
@@ -5943,7 +5943,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex new chat --mode cli --lane <lane> --provider codex --via opencode-go --model glm-5.3
     $ daex chat create --lane <lane> --provider droid --via account:codex:codex --model gpt-6-luna
     --via takes opencode-go | opencode | opencode:<provider> | key:<provider>[:<credentialId>]
-      | account:<claude|codex>:<accountId> | subscription:<claude|codex|grok|kimi|devin|muse>
+      | account:<claude|codex>:<accountId> | subscription:<${HARNESS_PRESET_SUBSCRIPTION_PROVIDERS.join("|")}>
     Model ids are examples; the routes list has the current ones.
 
   Custom providers: a harness, where it runs and one model, saved under a name
@@ -10621,9 +10621,9 @@ function readLaunchIdentitySelectors(
  *   opencode-go | opencode | opencode:<provider>   a provider signed in to OpenCode
  *   key:<provider>[:<credentialId>]                a stored API key
  *   account:<claude|codex>:<accountId>             a Claude or Codex account on this machine
- *   subscription:<claude|codex|grok|kimi|devin|muse>  that provider's sign-in on this machine
- * An account or subscription in another harness runs through ADE's proxy on
- * the account's own login; there is no extra sign-in.
+ *   subscription:<codex|grok|kimi|devin|muse>     a supported sign-in on this machine
+ * Claude accounts are native to Claude Code. Only eligible sign-ins can
+ * use the proxy in another harness.
  */
 export function parseViaSourceSpec(spec: string): HarnessPresetSource {
   const value = spec.trim();
@@ -27653,7 +27653,8 @@ function buildProxyPlan(args: string[]): CliPlan {
  * link and code. `sign-in-code <job> --stdin` passes a code pasted from the
  * provider's page (on stdin only, so it is not in this process's arguments);
  * `sign-in-status <job>` reads where it stands. Only `--remote` exists: a
- * sign-in on this screen is Settings › Providers.
+ * sign-in on this screen is Settings › Providers. Claude uses a private
+ * terminal on the target computer and cannot use this command.
  */
 function buildRemoteSignInPlan(group: "sign-in" | "sign-in-code" | "sign-in-status", args: string[]): CliPlan {
   if (group === "sign-in") {
@@ -34653,8 +34654,8 @@ async function spawnMachineRuntimeDaemon(
   // cloud env (`ADE_CLOUD_INSTANCE_ID`, `--role cto`, sleep/wake checkpoint
   // ancestry). Never spawn a detached rival beside it: a command run during a
   // brief restart backoff would steal `ade.sock` without `ADE_CLOUD_INSTANCE_ID`,
-  // wipe Claude passes as a "personal computer", and trap the real entrypoint in
-  // a 60s CPU-burning crash loop. Return true so the caller waits for the loop.
+  // run as a personal computer and trap the real entrypoint in a crash loop.
+  // Return true so the caller waits for the loop.
   if (isMachineDefaultRuntimeSocket(socketPath)) {
     const { isEntrypointSupervisedMachine } = await import("./serviceManager/entrypointSupervisor");
     if (isEntrypointSupervisedMachine({ socketPath })) return true;
@@ -36501,7 +36502,7 @@ async function runServe(
   const copiedHomeGuardAdeDir = earlyMachineLayout.adeDir;
   try {
   // Fail fast before any heavy startup work (project opens, DB locks, provider
-  // login / Claude pass sync, watchdog, `ps` probes) when another live brain
+  // login sync, watchdog, `ps` probes) when another live brain
   // already owns this RPC socket. Without this early check, a rival brain
   // supervised by a restart loop burned 10+ seconds of CPU opening projects
   // and mutating shared state before discovering the socket was busy at bind.
@@ -36516,7 +36517,7 @@ async function runServe(
   // Defense-in-depth on Linux DAEX Cloud computers: if a brain was started
   // without inheriting `ADE_CLOUD_INSTANCE_ID` from `ade-entrypoint.sh`, recover
   // it from the VM's `AGENT37_INSTANCE_ID` before any cloud-scoped service
-  // (copied-home guard, cloud sign-ins, Claude pass sync) runs.
+  // (copied-home guard, cloud sign-ins, legacy account cleanup) runs.
   if (
     !embedded
     && process.platform === "linux"
@@ -37129,17 +37130,14 @@ async function runServe(
   // comes first waits for its gate instead of starting with no sign-in written.
   if (!providerLoginStaticOff && isAdeCloudComputer()) holdProviderLoginGate();
   // Remove obsolete Claude pass accounts before releasing the boot hold.
-  const claudePassInstallReady = import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
-    staticOff: providerLoginStaticOff,
-    adeDir: layout.adeDir,
-    secretsDir: layout.secretsDir,
-    logger: headlessProjectLogger,
-  })).catch((error: unknown) => {
-    headlessProjectLogger.warn("claude_pass.install_failed", { name: error instanceof Error ? error.name : "unknown" });
-  });
+  const claudeCleanupReady = embedded ? Promise.resolve() : import("./services/providerInstances/providerInstanceStore")
+    .then(({ getMachineProviderInstanceStore }) => getMachineProviderInstanceStore().retireClaudePassAccounts())
+    .catch((error: unknown) => {
+      headlessProjectLogger.warn("claude_pass.install_failed", { name: error instanceof Error ? error.name : "unknown" });
+    });
   void Promise.all([
     import("./services/account/brainProviderLoginSync"),
-    claudePassInstallReady,
+    claudeCleanupReady,
   ]).then(([{ installBrainProviderLoginSync }]) => installBrainProviderLoginSync({
     staticOff: providerLoginStaticOff,
     adeDir: layout.adeDir,
@@ -40490,7 +40488,6 @@ async function runServe(
   // A provider sign-in a person finishes on another screen (`ade providers
   // sign-in --remote`): the login runners live here, in the brain, so they
   // outlive the short command ADE's server runs over exec.
-  let claudePassRunner: Promise<ClaudePassRunner> | null = null;
   const remoteProviderSignIn = embedded ? null : createRemoteProviderSignIn({
     providerAccounts: async () => (await import("../../desktop/src/main/services/providerAccounts/machineProviderLoginRunner")).getMachineProviderLoginRunner(),
     defaultInstanceId: async (provider) => {
@@ -40505,30 +40502,6 @@ async function runServe(
         submitCode: (loginId, code) => runner.submitCode(loginId, code),
         cancel: (loginId) => runner.cancel(loginId),
       };
-    },
-    // Claude's pass (`claude setup-token`) through this machine's own cloud
-    // sign-in actions, which save the pass to the account vault. Built once.
-    claudePass: () => {
-      claudePassRunner ??= (async (): Promise<ClaudePassRunner> => {
-        const cloud = (await machineAccountDomains()).cloud as Record<string, ((args?: unknown) => Promise<unknown>) | undefined>;
-        const call = async (action: string, args?: unknown): Promise<CloudSignInStatus["claude"]> => {
-          const run = cloud[action];
-          if (typeof run !== "function") throw new Error(`${BRAND.NAME} on this computer can't run Claude's sign-in.`);
-          const status = await run(args) as CloudSignInStatus | null;
-          return status?.claude ?? null;
-        };
-        return {
-          start: (options?: { timeoutMs?: number }) => call("cloud_sign_in_start", options?.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
-          status: () => call("cloud_sign_in_status"),
-          submitCode: (code: string) => call("cloud_sign_in_code", { code }),
-          cancel: () => call("cloud_sign_in_cancel"),
-        };
-      })().catch((error: unknown) => {
-        // A failed build is tried again on the next sign-in.
-        claudePassRunner = null;
-        throw error;
-      });
-      return claudePassRunner;
     },
   });
 
@@ -40577,7 +40550,7 @@ async function runServe(
     }
     : undefined;
   // Pulls the vault and settings, then runs one sign-in pass on it, so a pass
-  // or key saved on another screen is applied here now (the Claude pass reconcile hears the pass).
+  // or key saved on another screen is applied here now.
   const cloudRefreshVault = async () => {
     const runtime = await getMachineAccountRuntime();
     await Promise.all([
@@ -40589,10 +40562,10 @@ async function runServe(
     await sync?.refreshAccess({ failureTtlMs: 0 });
     await sync?.pass(null);
   };
-  // Waits for the initial provider-login sync (and Claude pass reconcile) on a
+  // Waits for the initial provider-login sync (and legacy account cleanup) on a
   // booting or waking cloud computer before deciding a provider sign-in is missing.
   const cloudSyncProviderLogins = async (provider: string) => {
-    await claudePassInstallReady;
+    await claudeCleanupReady;
     const { providerLoginGate } = await import("../../desktop/src/main/services/providerLogins/providerLoginHooks");
     // The gate's pass may have run before the account's saved logins arrived,
     // so a vault pull and a fresh pass still follow it.

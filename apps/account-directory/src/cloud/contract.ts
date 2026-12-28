@@ -4885,12 +4885,10 @@ export type CloudCopyList = { copies: CloudCopyRecord[] };
 /**
  * What a launch waiting on a provider sign-in shows (`waiting_for_sign_in`).
  * By `kind` (`CloudRemoteSignInKind`):
- * - `terminal`: open the provider CLI on this computer. No link or code travels here.
+ * - `terminal`: open Claude Code's private sign-in terminal on this computer. No link or code travels here.
  * - `device`: open `url` and enter `userCode`; the computer sees it finish.
  * - `url_paste`: open `url`, then paste the code the page shows with
  *   `POST /cloud/instances/:instanceId/sign-ins/:jobId/code` (`{ code }`).
- *   Claude is this one: `claude setup-token` on the computer, and the pass
- *   it makes is saved to the account vault for every later computer.
  * - `api_key`: save the key with `PUT /cloud/sign-ins/:signInId`; the
  *   computer reads it from the account vault.
  * - `desktop`: this provider signs in only in ADE desktop (`reason` says why).
@@ -5177,8 +5175,9 @@ export const CLOUD_REMOTE_SIGN_IN_ELSEWHERE = "Sign in from DAEX desktop; it rea
 /**
  * One row per provider ADE runs (machine-agnostic data: nothing here knows
  * the computer's OS or who runs it). The CLI picks the provider's own sign-in
- * runner from it, the server refuses an `api_key` or `desktop` sign-in on a
- * computer before it wakes anything, and the phone and the web show `reason`.
+ * runner from it. The server refuses `terminal`, `api_key` and `desktop`
+ * rows on the background sign-in route before waking a computer. The phone
+ * and the web show `reason`.
  */
 export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "codex", label: "Codex", remoteSignIn: "device", reason: null, accountSignIn: "codex" },
@@ -5243,8 +5242,7 @@ export type CloudAccountSignIn = {
   label: string;
   /** The providers it signs in. */
   providers: string[];
-  /** `claude-token`: a Claude pass (`sk-ant-oat…`, from `claude setup-token`). `key`: an API key. */
-  method: "claude-token" | "key";
+  method: "key";
   /** What the key is called where the person makes it, and where that is. */
   keyName: string;
   keyUrl: string | null;
@@ -5255,10 +5253,10 @@ export type CloudAccountSignIn = {
 /**
  * `GET /cloud/sign-ins`, and the answer to a save or a removal. `unknown`:
  * the vault didn't answer, so `saved` may be wrong (never shows "not saved"
- * as a fact). `claudePasses`: how many Claude passes the account keeps.
+ * as a fact).
  */
-export type CloudAccountSignIns = { signIns: CloudAccountSignIn[]; claudePasses: number; unknown: boolean };
-/** `PUT /cloud/sign-ins/:id`: the key (or, for `claude`, a Claude pass). Kept in the account vault; never sent back. */
+export type CloudAccountSignIns = { signIns: CloudAccountSignIn[]; unknown: boolean };
+/** `PUT /cloud/sign-ins/:id`: the API key. Kept in the account vault; never sent back. */
 export type CloudAccountSignInSave = { key: string };
 
 /* ---- Models per provider, for a client with no computer (`/cloud/models`) ---- */

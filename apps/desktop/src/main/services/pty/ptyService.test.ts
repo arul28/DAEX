@@ -5740,16 +5740,27 @@ describe("ptyService", () => {
         const sessionId = "expired-cli";
         createDetachedResumableSession(sessionService, { sessionId });
         if (mode === "live") await service.sendToSession({ sessionId, text: "previous message" });
-        const send = service.sendToSession({ sessionId, text: "recover this prompt" });
+        const echo = "Invalid API key · Please run /login";
+        const settled = vi.fn();
+        const send = service.sendToSession({ sessionId, text: "recover this prompt about " + echo },
+          undefined, undefined, (receipt) => void receipt.then(settled));
         await vi.advanceTimersByTimeAsync(1000);
-        await send;
+        expect((await send).outcome).toBe("held_for_sign_in");
+        mockPty._emitter.emit("data", echo + "\nExample: API Error: 401 · Please run /login\n");
+        await vi.advanceTimersByTimeAsync(200);
+        expect(service.enrichSessions([sessionService.get(sessionId)])[0]?.signInNeeded).toBeFalsy();
         mockPty._emitter.emit("data", "API Error: 401 · Please run /login\n");
         await vi.advanceTimersByTimeAsync(200);
         expect(service.enrichSessions([sessionService.get(sessionId)])[0]?.signInNeeded)
           .toMatchObject({ provider: "claude", reason: "refused", holdsFirstMessage: true });
+        await vi.advanceTimersByTimeAsync(16000);
+        expect(settled).not.toHaveBeenCalled();
         const released = service.releaseSignInHold({ sessionId, action: "signed-in" });
         await vi.advanceTimersByTimeAsync(5000);
         expect((await released).released).toBe(true);
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(15000);
+        expect(settled).toHaveBeenCalledWith(true);
         const command = loadPty.mock.results.at(-1)!.value.spawn.mock.calls.at(-1)![1].join(" ");
         expect(command).toContain("recover this prompt");
         expect(command).not.toContain("previous message");
@@ -5759,7 +5770,7 @@ describe("ptyService", () => {
     });
 
     it.each(["claude", "codex", "signed-out codex"])("delivers a queued Cloud message once through the saved %s CLI after a cold restart", async (provider) => {
-      const { service, sessionService, loadPty, logger } = createHarness();
+      const { service, sessionService, loadPty, logger, mockPty } = createHarness();
       const sessionId = "cloud-queued-cli";
       if (provider === "claude") createDetachedResumableSession(sessionService, { sessionId });
       else createEndedCodexSession(sessionService, sessionId, "thread-queued", "default");
@@ -5791,7 +5802,14 @@ describe("ptyService", () => {
       // Ordinary input cannot restart a closed terminal. The Cloud queue can.
       expect(await typeIntoAgentCliWhenFree(message)).toEqual({ outcome: "ended" });
       expect(loadPty).not.toHaveBeenCalled();
-      const deliver = () => typeIntoAgentCliWhenFree(message, { resumeIfEnded: true });
+      const receipt = vi.fn();
+      const deliver = () => typeIntoAgentCliWhenFree(message, { resumeIfEnded: true, onSignInSettled: receipt });
+      const accepted = async () => {
+        expect(receipt).not.toHaveBeenCalled();
+        mockPty._emitter.emit("data", "⏺ Read(file)\nYour access token could not be refreshed\n");
+        await vi.waitFor(() => expect(receipt).toHaveBeenCalledWith(true));
+        expect(await deliver()).toEqual({ outcome: "delivered" });
+      };
       if (provider === "signed-out codex") {
         vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
         expect(await deliver()).toEqual({ outcome: "held_for_sign_in" });
@@ -5802,7 +5820,7 @@ describe("ptyService", () => {
           .toEqual({ outcome: "held_for_sign_in" });
         expect(arm).not.toHaveBeenCalled();
         await service.releaseSignInHold({ sessionId, action: "signed-in" });
-        expect(await deliver()).toEqual({ outcome: "delivered" });
+        await accepted();
         expect(arm).not.toHaveBeenCalled();
         expect(settled).toHaveBeenCalledOnce();
         expect(await typeIntoAgentCliWhenFree(followUp, { resumeIfEnded: true })).toEqual({ outcome: "held" });
@@ -5810,7 +5828,8 @@ describe("ptyService", () => {
         expect(loadPty).toHaveBeenCalledTimes(1);
         return;
       }
-      expect((await Promise.all([deliver(), deliver()])).map((result) => result.outcome)).toEqual(["delivered", "delivered"]);
+      expect((await Promise.all([deliver(), deliver()])).map((result) => result.outcome)).toEqual(["held_for_sign_in", "held_for_sign_in"]);
+      await accepted();
       expect(service.hasLivePty(sessionId)).toBe(true);
       const spawn = loadPty.mock.results[0]!.value.spawn;
       expect(spawn).toHaveBeenCalledTimes(1);

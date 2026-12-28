@@ -182,10 +182,10 @@ export type CloudBootLaunchDeps = {
     /** Stops a sign-in the wait started, once the wait ends. Left out: it runs to its own timeout. */
     cancel?: (jobId: string) => Promise<void>;
   };
-  /** Pulls the account vault now, so a key or a pass saved on another screen is read. */
+  /** Pulls the account vault now, so a key saved on another screen is read. */
   refreshVault?: () => Promise<void>;
   /**
-   * Waits (bounded by the caller) for the account's first provider-login / Claude-pass
+   * Waits (bounded by the caller) for the account's first provider-login
    * sync to apply on this cloud computer before deciding a sign-in card is needed.
    */
   waitForProviderLoginSync?: (provider: string) => Promise<void>;

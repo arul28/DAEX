@@ -7,7 +7,7 @@
  */
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, withClaudePassOnMachine } from "../../../shared/providerLoginsCloudSetting";
+import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, withoutClaudePassOnMachine } from "../../../shared/providerLoginsCloudSetting";
 import {
   accountIdentityOf,
   claudePassAccountId,
@@ -528,7 +528,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     if (!vault || !settings?.set) return failed(`${OFF_MESSAGES.vault_unavailable} Nothing changed.`);
     const targetMachine = elsewhere ?? (deps.machine()?.machineKey?.trim() || null);
     if (targetMachine === DAEX_CLOUD_WHERE_KEY) {
-      return failed(`${BRAND.CLOUD_NAME} has its own switch for this Claude pass. Nothing changed.`);
+      return failed(CLAUDE_PASS_RETIRED);
     }
     if (!targetMachine) return failed(`${BRAND.NAME} couldn't tell which computer this is. Nothing changed.`);
     if (on) return { result: "sign_in_there", message: CLAUDE_PASS_RETIRED };
@@ -537,14 +537,14 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       if (chats > 0) return inUse("claude", chats);
     }
     const raw = settings.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);
-    if (!settings.set(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING, withClaudePassOnMachine(raw, targetMachine, key, on))) {
+    if (!settings.set(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING, withoutClaudePassOnMachine(raw, targetMachine, key))) {
       return failed(WHERE_FAILED.unavailable);
     }
     if (elsewhere) {
-      return { result: "later_offline", message: `That computer stops using this Claude pass at its next check, or when it is back on.` };
+      return { result: "later_offline", message: "That computer will clear the old Claude selection when it reconnects." };
     }
     notifyProviderLoginPass({ accountUserId, cloudComputer: deps.cloudComputer, providers: ["claude"], captureOff: null });
-    return { result: "done", message: "This computer no longer uses this Claude pass." };
+    return { result: "done", message: "Removed the old Claude selection for this computer." };
   }
 
   async function copilot(on: boolean, elsewhere: boolean, evenIfInUse: boolean): Promise<ProviderLoginChange> {
@@ -580,7 +580,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       const elsewhere = args.machineKey && args.machineKey !== thisMachine ? args.machineKey : deps.cloudComputer ? DAEX_CLOUD_WHERE_KEY : null;
       const change = await (async (): Promise<ProviderLoginChange> => {
         if (provider === "copilot") return copilot(on, Boolean(elsewhere), args.evenIfInUse === true);
-        // A Claude pass is never a carried login: the account setting names the computers that use it.
+        // Only removal of legacy selections is supported.
         if (provider === "claude" && args.key && isClaudePassKey(args.key)) {
           return await claudePassOnComputer(args.key, on, elsewhere, args.evenIfInUse === true);
         }

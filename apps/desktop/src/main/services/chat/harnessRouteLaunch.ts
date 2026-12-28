@@ -834,9 +834,9 @@ export function buildRouteLaunch(args: {
 }
 
 /**
- * A Claude or Codex subscription (held by ADE's proxy) in a harness that takes
- * an endpoint of its own shape — Grok, Droid, Qwen. Claude, Codex and OpenCode
- * keep their dedicated subscription path in `harnessPresetLaunch.ts`.
+ * A supported subscription in a harness that takes an endpoint of its own
+ * shape (Grok, Droid, Qwen). For Claude Code, Codex and OpenCode as the
+ * target harness, see `harnessPresetLaunch.ts`.
  */
 export function buildSubscriptionRouteLaunch(args: {
   harness: HarnessPresetBody;

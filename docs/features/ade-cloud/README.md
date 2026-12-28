@@ -93,10 +93,10 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   the brain from `crossScopeChats` before scouts start), so a `--project-root`
   or machine-scoped `cloud.call` (which stamps verified caller approval) still
   asks in that chat.
-- `cloudSignInStore.ts`, `cloudSignInActions.ts`, `cloudClaudeSignIn.ts`,
-  `claudePassStore.ts`, `claudePassVerify.ts`, `cloudSignInEndWarning.ts` -
-  DAEX Cloud keys, Claude passes; `services/providerLogins/` carries sign-ins to
-  every computer.
+- `cloudSignInStore.ts` and `cloudSignInActions.ts` manage DAEX Cloud API keys.
+  `services/providerLogins/` carries eligible sign-ins. For Claude, the old
+  `cloudClaudeSignIn.ts` entry points refuse capture and `claudePassStore.ts`
+  supports removal of legacy entries only.
 - `cloudComputerRules.ts`, `cloudComputerLaneHold.ts` - rules on a cloud
   computer.
 - `cloudDiskUsage.ts`, `cloudDiskGrowHost.ts`, `cloudLaneNameSync.ts`,
@@ -638,7 +638,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 
 A send to a chat whose computer was deleted starts a server launch with
 `continueChat { machineKey, chatId, kind }` on the same lane and branch; the chat
-continues in the same row. Claude, Codex and OpenCode chats and Claude Code and
+continues in the same row. The host checks the provider route again. A Claude
+subscription requires a CLI session on DAEX Cloud, even for a saved chat.
+For supported routes, Claude, Codex and OpenCode chats and Claude Code and
 Codex CLIs restore a native capsule (`forkCapsules.ts`); other providers replay
 the saved transcript. The new computer moves the saved copy to its machine key
 (`POST /cloud/chats/:m/:c/move`, `/cloud/sessions/:m/:s/move`). One continue
@@ -659,7 +661,7 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
 (iOS: `workCloudFreeDefaultModelId`).
 
 - **Nothing signed in** means no sign-in that reaches DAEX Cloud (carried, with
-  its DAEX Cloud switch on), no saved DAEX Cloud key and no Claude pass. One
+  its DAEX Cloud switch on), no saved DAEX Cloud key. One
   rule, `cloudNothingSignedIn` over `CloudSignInFacts` (iOS:
   `workCloudNothingSignedIn` over `WorkCloudSignInFacts`), with one adapter per
   source. The desktop reads the facts from the account read its DAEX Cloud
@@ -2548,7 +2550,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
 
 - Kind `integration`, scope `all`: `cloud-budget` (always-allow rules),
   `cloud-key-<provider>` (saved DAEX Cloud keys). Kind `provider_login`:
-  `<provider>/<origin>.<slot>` and Claude passes `claude-pass/<12 hex>`. The
+  `<provider>/<origin>.<slot>` for eligible providers. The
   setting `providerLogins.cloud` says which sign-in DAEX Cloud uses per provider.
 - A computer keeps marks only (`<ade home>/provider-logins/`), never a token in
   its env; its brain pulls sign-ins from the vault (`providerLoginApplyPass.ts`).
@@ -2560,15 +2562,12 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   and frees the renewal for another computer. It never runs the logout of a
   copied provider; only "Sign out everywhere" ends a login (Codex at OpenAI,
   OpenCode at opencode.ai; the answer says when it could not). A login that is
-  never copied (Copilot's own, Muse's, one in the OS keyring) signs out on its
+  never copied (Claude's, Copilot's own, Muse's, one in the OS keyring) signs out on its
   own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a working
   login aside and puts it back when the new sign-in does not finish
   (`agentCliLoginSetAside.ts`); capture does not read that as a sign-out.
-  Claude, Copilot and Muse sign in once on each computer: the list queues one
-  sign-in per checked computer (`signInQueue.tsx`), except that a Claude account
-  with a verified Claude pass can be carried onto an own computer on opt-in
-  (`providerLogins.cloud.claudePassMachines`, stepping aside automatically when
-  a working native login for the same verified email exists there). A sign-in from before this choice
+  Claude, Copilot and Muse sign in once on each computer. The list queues one
+  sign-in per checked computer (`signInQueue.tsx`). A sign-in from before this choice
   stays where it was (`WHERE_AS_BEFORE_KEY`). Extra Codex accounts are copied
   by `providerLoginCodexAccounts.ts`. An account turned on for a computer never
   replaces the base Codex account there: it gets a home of its own, and the
@@ -2576,11 +2575,17 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   relay, then the apps.
 - **The gate** (`providerLoginGate.ts`): on a cloud computer a turn or CLI start
   first waits (<=30 s) for the account's sign-ins to be applied; on a person's own
-  computer it waits when a copied login is about to end and this one can renew it,
-  or when a turn or CLI launch targets an opted-in Claude pass account.
-- Sign-ins also come down to the person's own computers that have none for that
-  provider, never replacing a local one; Claude OAuth tokens never come down
-  (only an opted-in verified Claude pass). A login the person removed
+  computer it waits when a copied login is about to expire and this computer can renew it.
+- **Claude Code** signs in on the target computer. On a remote computer or
+  DAEX Cloud, the person runs `claude auth login` in a private terminal.
+  The `authOnly` session stays out of agent tools and saved transcripts.
+  DAEX never carries that login through the account vault.
+  DAEX Cloud runs a Claude subscription in the CLI only. The host refuses
+  subscription SDK chats. Choose **Run locally + Cloud** to keep the chat on
+  your own computer and offload work, or switch models. A configured API key
+  route can still run on the cloud host.
+- Eligible sign-ins also come down to the person's own computers that have
+  none for that provider, never replacing a local one. A login the person removed
   from DAEX ("Remove login", account setting `providerLogins.removedOwn`,
   one-way codes) is never captured from any computer, and a copy of it the
   sync down wrote is taken away (`removedOwnLogins.ts`). Copilot has no copy
@@ -2594,14 +2599,14 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   on 2.0.29 and 2.4.2).
 - **Sign in from the web with no computer of your own**
   (`settings/providers/cloud/AccountCloudProvidersPanel.tsx`,
-  `CloudProviderSignInSheet.tsx`): Claude, Codex, Grok, Droid, Devin and Kimi run
+  `CloudProviderSignInSheet.tsx`): Codex, Grok, Droid, Devin and Kimi run
   their own sign-in on one of the account's cloud computers
   (`POST /cloud/instances/:id/sign-ins`), and that computer saves it to the
   account. It picks a computer that is awake or already waking, then one that
   wakes without credits; waking any other one asks first. Never a Mac or a
   borrowed computer. With no usable cloud computer, the page opens Home on that
   provider's model and DAEX Cloud, and the first chat asks for the sign-in.
-  Copilot and Muse sign in at the chat, because their login stays on its
+  Claude signs in at the CLI launch. Copilot and Muse sign in at the chat, because their login stays on its
   computer.
 - A card per account picks the freshest usable copy (`cloudPlacePicks`).
 - **Where each sign-in is** (read-only): a provider's page has one Accounts
@@ -3030,7 +3035,16 @@ and cloud automations send it with no computer. Routes:
   (`launchPermissionWord`), not `permissionMode` alone; its fallback `default`
   never replaces a provider's own access fields in the app's `launch` (an older
   app sent it for Claude's full access, and the chat started asking). A provider that needs a sign-in there
-  reports `waiting_for_sign_in` (30 minutes on the computer, 45 on the server).
+  reports `waiting_for_sign_in`. Sign-in and setup can run in parallel. The
+  computer waits **15 minutes on Linux** or **10 minutes on Mac**. The separate
+  45-minute server timeout covers a computer that stops reporting.
+- **Sign-in charges** (`signInWait.ts`). An account gets three uncharged waits
+  per UTC day on computers that use credits. Cancelling or timing out without
+  using the computer consumes one. When the launch succeeds the full wait is
+  charged and does not count toward the three. Using the computer during a
+  wait starts the meter from that point. The private sign-in terminal alone
+  does not count as use. After the daily limit, the step shows that the
+  computer uses credits while waiting.
 - **The sign-in step's free way out**: on each read the server adds
   `signIn.freeModel`, the model **Start with ... instead** moves the chat to, and
   the clients show its `label` as sent. It is the first DAEX Free Model while
@@ -3147,8 +3161,8 @@ and cloud automations send it with no computer. Routes:
   nobody needs stops by itself (no credits) and goes with the idle cleanup. A
   Mac that never signed in is deleted, as before.
 - A Mac's brain also sends `/use` every few minutes while it is busy, so NoMac
-  does not stop it. That says `busy`, and is no use of the computer: a sign-in
-  wait stays free until a chat, a terminal or a person at its live screen.
+  does not stop it. A `busy` report alone keeps the sign-in wait free.
+  A chat, a regular terminal or a person using the live screen starts billing.
 - Messages sent before the chat exists queue on the server (`launchMessages.ts`).
 - Continue launches: see
   [Continue a chat whose computer is gone](#continue-a-chat-whose-computer-is-gone-fork-continue).

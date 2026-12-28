@@ -98,8 +98,8 @@ function personIsHere(): boolean {
  * the web starts and follows it (`cloudMoves.ts`).
  *
  * What only the desktop app can do stays out, so each caller's own guard
- * hides it: saving a key or a Claude pass. The account's cloud sign-ins
- * (saved keys, passes) are read, never written.
+ * hides it: saving a key. The account's cloud sign-ins
+ * (saved keys) are read, never written.
  */
 
 function isMachinesResult(value: unknown): value is CloudMachinesResult {
@@ -857,7 +857,7 @@ export function createWebCloudNamespace(
       if (!answer.ok) throw new Error(answer.message);
       return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
-    // The saved ADE Cloud keys and Claude passes, as names and states only (no key). An older brain has no
+    // The saved ADE Cloud keys, as names and states only (no key). An older brain has no
     // such read: then the sign-ins card shows the account's sign-ins without them.
     cloudSignInStatus: async () => {
       if (!(await access())) return null;

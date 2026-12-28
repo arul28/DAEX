@@ -161,8 +161,9 @@ struct TerminalSessionScreen: View {
         projectId: remoteTerminal?.projectId, live: linkLive
       )
       let hold = cliStatus.signIn
-      let hidePrompt = isAgentCli && messageBarOn && hold == nil && !controller.hasExited
-        && workChatComposerBlocksFreeformInput(pendingInputs)
+      let canCompose = !controller.hasExited && hold == nil
+      let blocked = isAgentCli && workChatComposerBlocksFreeformInput(pendingInputs)
+      let hidePrompt = messageBarOn && canCompose && blocked
       let visibleHeight = hidePrompt ? 0 : inputHeight
       terminalStack(target: target)
         .background(Color.black.ignoresSafeArea())
@@ -173,8 +174,10 @@ struct TerminalSessionScreen: View {
             if isAgentCli, !hidePrompt, let key = sessionMachineKey, syncService.isCloudFleetKey(key),
                let accountKey = syncService.cloudAccountMachineKey(fleetKey: key) {
               CloudQueuedMessagesView(
-                accountMachineKey: accountKey, chatId: session.id, onPutBack: putBack, failuresOnly: true
+                accountMachineKey: accountKey, chatId: session.id,
+                onPutBack: canCompose && !blocked ? putBack : nil, failuresOnly: true
               )
+              .textSelection(.enabled)
               .adeReplayMasked()
             }
             if let hold, !controller.hasExited {

@@ -4024,7 +4024,6 @@ export type SyncRemoteCommandAction =
   | "providerLogins.use"
   | "providerLogins.setCloud"
   | "providerLogins.setCloudAll"
-  | "providerLogins.setCloudBalance"
   | "providerLogins.remove"
   | "providerLogins.setOnComputer"
   | "providerLogins.chooseComputers"

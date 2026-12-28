@@ -123,8 +123,7 @@ function isSameReset(aMs: number, bMs: number): boolean {
 
 /**
  * Whether the armed window has already ended, read from a fresh snapshot of
- * the same account. Providers hand out resets early (Codex does it at random,
- * and both Claude and Codex let a banked reset be spent): the five-hour window
+ * the same account. A provider may reset early or honor a banked reset. The five-hour window
  * then disappears, loses its reset time, or comes back unused with a different
  * end. That last shape counts only for a window seen in use: an idle account
  * whose reported end keeps moving at 0% never had a window to end.

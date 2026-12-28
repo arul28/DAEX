@@ -344,7 +344,6 @@ import { reportProviderRuntimeAuthFailure } from "../ai/providerRuntimeHealth";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import { holdToolInstalls } from "../../../../../ade-cli/src/services/tools/inUse";
 import { museCredentialEnv } from "../ai/museAuth";
-import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { claudeCodeRefusesBypassHere, claudeRootRuleApplies, rootFullAccessAllowed } from "../chat/claudeRootFullAccess";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { awaitCliProviderLogin } from "../providerLogins/providerLoginHooks";
@@ -1070,7 +1069,7 @@ type PtySignInHold = {
   resumeFirstMessage: (() => void) | null;
   /** A Cloud queue claim stays retryable until the held submit finishes. */
   completion: Promise<boolean>;
-  settle: (submitted: boolean) => void;
+  settle: (submitted: boolean | Promise<boolean>) => void;
 };
 
 type PtyEntry = CliPromptDraft & {
@@ -1179,6 +1178,8 @@ type PtyEntry = CliPromptDraft & {
   /** Stops the signed-out screen watch: the first message went in. */
   signInScreenWatchStop?: (() => void) | null;
   refusalWatchStop?: () => void;
+  /** A successful PTY write is provisional until the CLI can refuse it. */
+  refusalReceipt?: Promise<boolean>;
   /** A live submit replaces the original launch prompt on a refusal. */
   refusedSubmit?: {
     resume: () => Promise<PtySendToSessionResult>;
@@ -8989,7 +8990,7 @@ export function createPtyService({
     need: Omit<TerminalSignInNeed, "since">,
     release: (hold: PtySignInHold, action: PtyReleaseSignInHoldArgs["action"]) => Promise<void> | void,
   ): PtySignInHold => {
-    let settle!: (submitted: boolean) => void;
+    let settle!: PtySignInHold["settle"];
     const completion = new Promise<boolean>((resolve) => { settle = resolve; });
     const hold: PtySignInHold = {
       completion, settle,
@@ -9083,10 +9084,16 @@ export function createPtyService({
       if (retry) {
         // Let the person use the terminal to sign in. A timeout restores
         // the card with the same text instead of silently dropping it.
-        void retryRefusedSubmit(entry, entry).catch(() => {
-          if (!entry.disposed && !entry.signInHold) holdRunningCliForSignIn(entry, provider, "refused", evidence);
-        });
+        hold.settle(retryRefusedSubmit(entry, entry).then(
+          () => entry.signInHold?.completion ?? entry.refusalReceipt ?? !entry.disposed,
+          () => {
+            if (!entry.disposed && !entry.signInHold) holdRunningCliForSignIn(entry, provider, "refused", evidence);
+            return entry.signInHold?.completion ?? false;
+          },
+        ));
       } else {
+        // Opening the terminal alone does not resubmit a refused argv prompt.
+        if (reason === "refused") hold.settle(false);
         hold.resumeFirstMessage?.();
       }
     });
@@ -9094,7 +9101,7 @@ export function createPtyService({
 
   // The message went in, and the CLI may still refuse it (FIRST_MESSAGE_REFUSALS).
   const watchFirstMessageRefusal = (
-    entry: PtyEntry, ptyId: string, cli: TerminalResumeProvider,
+    entry: PtyEntry, ptyId: string, cli: TerminalResumeProvider, submitted: string,
     retry?: PtyEntry["refusedSubmit"],
   ): void => {
     entry.refusalWatchStop?.();
@@ -9104,21 +9111,43 @@ export function createPtyService({
     // card takes the terminal and the message goes again after it.
     const signInPattern = SIGN_IN_REFUSALS[cli];
     if (!pattern && !signInPattern) return;
+    const prompt = stripAnsi(submitted).replace(/\s+/g, " ").toLowerCase();
+    let settle!: PtySignInHold["settle"];
+    entry.refusalReceipt = new Promise<boolean>((resolve) => { settle = resolve; });
     let seen = "";
     const stop = (): void => {
       clearTimeout(timer);
       unsubscribe();
-      if (entry.refusalWatchStop === stop) entry.refusalWatchStop = undefined;
+      if (entry.refusalWatchStop === stop) {
+        entry.refusalWatchStop = undefined;
+        entry.refusalReceipt = undefined;
+      }
+      settle(entry.signInHold?.completion ?? !entry.disposed);
     };
     const unsubscribe = service.onData((event) => {
       if (event.ptyId !== ptyId) return;
-      seen = (seen + stripAnsi(event.data)).slice(-4_000);
-      const signInRefusal = signInPattern?.exec(seen)?.[0].replace(/[\s│─╮╯]+$/u, "");
-      const refusal = signInRefusal ?? pattern?.exec(seen)?.[0].replace(/[\s│─╮╯]+$/u, "");
+      // Only a provider diagnostic at the start of a line counts. A
+      // rendered prompt, shell echo, tool transcript or assistant reply can
+      // quote the same words, including verbatim on a line of their own.
+      seen += stripAnsi(event.data);
+      let signInRefusal: string | undefined;
+      let refusal: string | undefined;
+      for (const line of seen.split(/[\r\n]/)) {
+        if (/^\s*(?:[⏺●]|(?:assistant|tool(?: output)?):|\x60{3})/i.test(line)) return stop();
+        const diagnostic = line.replace(/^\s*(?:[│✗✕⚠!■]\s*)?(?:error:\s*)?/i, "");
+        const match = signInPattern?.exec(diagnostic) ?? pattern?.exec(diagnostic);
+        if (!match || match.index !== 0) continue;
+        const message = match[0].replace(/[\s│─╮╯]+$/u, "");
+        if (prompt.includes(message.replace(/\s+/g, " ").toLowerCase())) continue;
+        refusal = message;
+        if (signInPattern?.test(message)) signInRefusal = message;
+        break;
+      }
+      seen = seen.slice(Math.max(seen.lastIndexOf("\n"), seen.lastIndexOf("\r")) + 1).slice(0, 4_000);
       if (!refusal) return;
-      stop();
+      unsubscribe();
       logger.warn("pty.initial_input_refused", { ptyId, sessionId, provider: cli, signIn: Boolean(signInRefusal) });
-      if (entry.disposed || entry.signInHold) return;
+      if (entry.disposed || entry.signInHold) return stop();
       const label = LAUNCH_PROFILE_TITLE[cli] ?? cli;
       if (signInRefusal) {
         if (retry) {
@@ -9127,8 +9156,9 @@ export function createPtyService({
         }
         entry.processOutputData?.(`\r\n${BRAND.NAME} sent your message, but ${label} did not take it: ${refusal}\r\n${label} is not signed in on this machine. Sign in below, and ${BRAND.NAME} sends the message again.\r\n`);
         holdRunningCliForSignIn(entry, cli, "refused", refusal);
-        return;
+        return stop();
       }
+      stop();
       entry.processOutputData?.(`\r\n${BRAND.NAME} sent your message, but ${label} did not take it: ${refusal}\r\n`);
     });
     const timer = setTimeout(stop, 15_000);
@@ -11709,7 +11739,7 @@ export function createPtyService({
           || initialResumeMetadata?.launch?.routeHomeId?.trim(),
         );
         const launchSignIn = gateProvider && !launchBringsOwnSignIn
-          ? await readCliLaunchSignIn(gateProvider, gateProvider === "claude" ? withClaudePassEnv(launchEnv) : launchEnv, { projectRoot })
+          ? await readCliLaunchSignIn(gateProvider, launchEnv, { projectRoot })
           : null;
         const signInHoldProvider = launchSignIn === "signed-out" ? gateProvider : null;
         if (signInHoldProvider && effectiveArgs.awaitInitialInput) {
@@ -11773,17 +11803,10 @@ export function createPtyService({
           });
         }
         const ptyLib = loadPty();
-        // A Claude CLI on a Claude pass account gets the pass here, at the
-        // spawn: never in `launchEnv`, which a tracked command can carry. The
-        // Copilot CLI on a cloud computer gets the account's Copilot token the same way.
-        const claudePassEnv = isClaudeTrackedCliToolType(toolTypeHint) ? withClaudePassEnv(launchEnv) : null;
-        // Claude CLI as root: the person allowed Full access for agents on this
-        // machine (`claudeRootFullAccess.ts`), so Claude is told it runs in a sandbox.
-        const claudeSpawnEnv = claudePassEnv && claudeRootRuleApplies(claudePassEnv) && rootFullAccessAllowed()
-          ? { ...claudePassEnv, IS_SANDBOX: "1" }
-          : claudePassEnv;
-        const spawnEnv = claudeSpawnEnv
-          ?? (toolTypeHint === "copilot" ? withCopilotCarriedEnv(launchEnv) : launchEnv);
+        // Only Claude CLI running as root with Full access needs the sandbox flag.
+        const spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
+          ? { ...launchEnv, IS_SANDBOX: "1" }
+          : toolTypeHint === "copilot" ? withCopilotCarriedEnv(launchEnv) : launchEnv;
         const opts: IWindowsPtyForkOptions = {
           name: "xterm-256color",
           cols,
@@ -12674,13 +12697,14 @@ export function createPtyService({
       if (pinnedLaunchStarted) entry.cliLaunchPending = pinnedLaunchStarted;
 
       if (signInWatchProvider && effectiveArgs.promptSubmittedAtLaunch) {
+        const submitted = launchFirstPrompt || effectiveArgs.startupCommand || effectiveArgs.args?.join(" ") || "";
         // A held launch can wait much longer than the refusal window.
         if (pinnedLaunchStarted) {
           void pinnedLaunchStarted.then((started) => {
-            if (started && !entry.disposed) watchFirstMessageRefusal(entry, ptyId, signInWatchProvider);
+            if (started && !entry.disposed) watchFirstMessageRefusal(entry, ptyId, signInWatchProvider, submitted);
           });
         } else {
-          watchFirstMessageRefusal(entry, ptyId, signInWatchProvider);
+          watchFirstMessageRefusal(entry, ptyId, signInWatchProvider, submitted);
         }
       }
 
@@ -12852,7 +12876,7 @@ export function createPtyService({
                 if (!wrote) throw new Error("PTY rejected initial input writes.");
                 if (provider === "codex") {
                   let submitNoted = false;
-                  watchFirstMessageRefusal(entry, ptyId, provider);
+                  watchFirstMessageRefusal(entry, ptyId, provider, submittedInitialInput);
                   const submitted = await submitCodexPaste(entry, submittedInitialInput, () => {
                     if (entry.disposed) return false;
                     if (!submitNoted && entry.cliTurn) {
@@ -12871,7 +12895,7 @@ export function createPtyService({
                   await delay(agentCliSubmitDelayMs(provider, agentCliTextNeedsPaste(provider, submittedInitialInput)));
                   noteOpeningSubmit();
                   if (entry.cliTurn) noteCliTurnSubmit(entry.cliTurn, entry.cliTurn.phase);
-                  watchFirstMessageRefusal(entry, ptyId, provider);
+                  watchFirstMessageRefusal(entry, ptyId, provider, submittedInitialInput);
                   pty.write(AGENT_CLI_LINE_SUBMIT_KEY);
                 }
               }
@@ -13188,6 +13212,16 @@ export function createPtyService({
           `Terminal session '${sessionId}' is owned by another live ${BRAND.NAME} runtime.`,
         );
       }
+      // Cloud keeps its durable claim until the refusal window closes.
+      // Ordinary sends still return immediately after Enter.
+      const submittedResult = (entry: PtyEntry | undefined, result: PtySendToSessionResult): PtySendToSessionResult => {
+        if (!onSignInHold || !entry) return result;
+        const receipt = entry.signInHold?.completion ?? entry.refusalReceipt
+          ?? entry.cliLaunchPending?.then((started) => entry.signInHold?.completion ?? entry.refusalReceipt ?? started);
+        if (!receipt) return result;
+        onSignInHold(receipt);
+        return { ...result, outcome: "held_for_sign_in" };
+      };
       const writeSubmittedText = async (
         targetSessionId: string,
         inputText: string,
@@ -13234,7 +13268,7 @@ export function createPtyService({
                 if (entry.userInputGeneration !== generation) pureWake = undefined;
                 if (provider && data === submitKey) {
                   entry.signInScreenWatchStop?.();
-                  watchFirstMessageRefusal(entry, ptyId, provider, {
+                  watchFirstMessageRefusal(entry, ptyId, provider, line, {
                     provider,
                     resume: () => service.sendToSession({ sessionId, text: inputText }, wake, cliOrigin),
                     submit: (expectedEntry) => writeSubmittedText(sessionId, inputText, provider, { expectedEntry }),
@@ -13296,10 +13330,10 @@ export function createPtyService({
           waitForReady: provider === "cursor",
         });
         if (!written) throw new Error(`Terminal session '${sessionId}' is not accepting input.`);
-        return buildSessionActionResult(
+        return submittedResult(entry, buildSessionActionResult(
           { ptyId, sessionId, pid: entry.pty.pid ?? null },
           { resumed: false, reusedExistingRuntime: true },
-        );
+        ));
       }
 
       const resolvedResume = await resolveEndedResumeSession(sessionId, session);
@@ -13415,7 +13449,7 @@ export function createPtyService({
         // This prompt was accepted as part of the launched command, so there
         // will be no Enter write to clear its prior activity report.
         sessionService.clearSessionActivity(sessionId);
-        return buildSessionActionResult(created, { resumed: true, reusedExistingRuntime: false });
+        return submittedResult(launchedEntry, buildSessionActionResult(created, { resumed: true, reusedExistingRuntime: false }));
       }
 
       const written = await writeSubmittedText(created.sessionId, text, provider, {
@@ -13446,7 +13480,7 @@ export function createPtyService({
           : `Terminal session '${sessionId}' could not receive the message.`);
       }
 
-      return buildSessionActionResult(created, { resumed: true, reusedExistingRuntime: false });
+      return submittedResult(launchedEntry, buildSessionActionResult(created, { resumed: true, reusedExistingRuntime: false }));
     },
 
     async resumeSession(
@@ -13746,7 +13780,9 @@ export function createPtyService({
       announceSignInHold(entry);
       try {
         await hold.release(action);
-        hold.settle(true);
+        // A relaunch or retry can itself be refused, even after login.
+        const target = liveEntryBySessionId(sessionId)?.[1];
+        hold.settle(target?.signInHold?.completion ?? target?.refusalReceipt ?? Boolean(target));
         return { released: true };
       } catch (error) {
         hold.settle(false);

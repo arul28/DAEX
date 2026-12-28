@@ -813,7 +813,7 @@ export function createAccountVaultStore(args: {
 
   /**
    * The cached items' keys, split and sorted by key, for each scope and for
-   * all of them. Every provider login pass, Claude pass check, Jira read and
+   * all of them. Every provider login pass, Jira read and
    * project secret read lists the vault, and each list split every key again.
    * Built once per cache revision (any write, pull, reset or account switch
    * changes it); the items themselves are always read live.

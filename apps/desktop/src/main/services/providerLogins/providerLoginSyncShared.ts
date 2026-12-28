@@ -115,7 +115,7 @@ export const PROVIDER_NAMES: Partial<Record<ProviderLoginProvider, string>> = {
 
 /**
  * The saved ADE Cloud keys (`integration/cloud-key-<id>`) by the provider they
- * sign in. Claude's token is P6's and is not here. A key several providers
+ * sign in. Claude signs in separately. A key several providers
  * share (OpenRouter: OpenCode and Pi) has no one place: it is always in its
  * env variable when saved. A single provider's key is there only when ADE
  * Cloud uses the key for it.
@@ -132,7 +132,6 @@ export const SAVED_KEYS: ReadonlyArray<{
   provider: ProviderLoginProvider | null;
   providers: readonly ProviderLoginProvider[];
 }> = CLOUD_SIGN_INS
-  .filter((spec) => spec.method === "key")
   .map((spec) => ({
     id: spec.id,
     env: spec.env,
@@ -526,7 +525,6 @@ export const LOCAL_STATE_RANK: ProviderLoginLocalState[] = [
   "from_account", "from_saved_key", "os_store", "not_signed_in", "not_checked",
 ];
 
-/** `smartBalance` is read only for the status; its writes go through `setCloudBalance` (P6 reads it too). */
 export type CloudSetting = ProviderLoginsCloudSetting;
 
 export type LoginMemo = {
@@ -605,7 +603,7 @@ export type SyncJobs = {
   ofSameSignIn(meta: { familyHash: string; lineage: string[]; takenFrom: string | null }, login: LoginMemo, state: ProviderLoginStateFile): boolean;
   // status and the person's writes (providerLoginStatus.ts, providerLoginWrites.ts)
   status(provider?: ProviderLoginProvider | null): Promise<ProviderLoginStatus>;
-  saveSetting(next: CloudSetting, dropKey?: string | null, claude?: Record<string, unknown> | null): Promise<ProviderLoginStatus>;
+  saveSetting(next: CloudSetting): Promise<ProviderLoginStatus>;
   // apply on a cloud computer, the sync down on an own computer (providerLoginApplyPass.ts)
   runApply(
     vault: ProviderLoginVault,

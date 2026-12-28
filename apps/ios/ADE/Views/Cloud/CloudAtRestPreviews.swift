@@ -342,9 +342,8 @@ enum CloudAtRestPreviews {
 
     static let signIns: CloudAccountSignIns = CloudNoComputerFixtureData.decode(#"""
     {"signIns":[
-      {"id":"claude","label":"Claude","providers":["claude"],"method":"claude-token","keyName":"Claude pass","keyUrl":null,"saved":true,"savedAt":null},
       {"id":"qwen","label":"Qwen Code","providers":["qwen"],"method":"key","keyName":"DashScope API key","keyUrl":"https://bailian.console.alibabacloud.com/?apiKey=1","saved":false,"savedAt":null}
-    ],"claudePasses":1,"unknown":false,"carried":{"antigravity":true}}
+    ],"unknown":false,"carried":{"antigravity":true}}
     """#)
 
     /// Two open chats, one with a subagent under it (it moves with its parent).

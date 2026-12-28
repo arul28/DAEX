@@ -301,7 +301,6 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "providerLogins.use",
   "providerLogins.setCloud",
   "providerLogins.setCloudAll",
-  "providerLogins.setCloudBalance",
   "providerLogins.remove",
   "providerLogins.setOnComputer",
   "providerLogins.chooseComputers",

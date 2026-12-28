@@ -1,6 +1,6 @@
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { recheckSignedOutLogins, reportProviderAccountAuthRestored } from "../usage/usageTrackingService";
-import { probeClaudeKeychainLogin, readClaudeCredentials } from "../ai/providerCredentialSources";
+import { probeClaudeKeychainLogin, readClaudeFileLogin } from "../ai/providerCredentialSources";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { createProviderLoginRunner, type ProviderLoginRunner } from "./providerLoginRunner";
 
@@ -19,7 +19,7 @@ export function claudeTerminalConfigHome(id?: string | null): string | undefined
  * child computer, without accepting an ambient API key or prompting Keychain. */
 export async function requireSavedClaudeLogin(id?: string | null): Promise<void> {
   const configHome = claudeTerminalConfigHome(id);
-  if (await readClaudeCredentials({ configHome, allowKeychain: false, skipMissCache: true })) return;
+  if (await readClaudeFileLogin(configHome)) return;
   if (process.platform === "darwin" && await probeClaudeKeychainLogin(configHome, { bypassCache: true }) === "present") return;
   throw new Error("Claude hasn’t confirmed sign-in yet.");
 }

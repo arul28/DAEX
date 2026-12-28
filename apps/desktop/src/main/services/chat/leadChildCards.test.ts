@@ -83,7 +83,7 @@ describe("cards of a Lead's crew", () => {
     const top = await lead("Lead");
     sessionService.create({ sessionId: "held-cli", laneId: "lane-1", toolType: "claude", title: "Worker" });
     Object.assign(sessionService.get("held-cli"), { orchestrationParentSessionId: top, spawnKind: "subagent" });
-    const saved = vi.spyOn(loginSources, "readClaudeCredentials").mockResolvedValue(null);
+    const saved = vi.spyOn(loginSources, "readClaudeFileLogin").mockResolvedValue(null);
     const keychain = vi.spyOn(loginSources, "probeClaudeKeychainLogin").mockResolvedValue("absent");
     vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloud-computer");
     try {
@@ -93,7 +93,7 @@ describe("cards of a Lead's crew", () => {
       await expect(service.approveToolUse({ sessionId: top, itemId, decision: "accept" })).rejects.toThrow();
       await expect(service.respondToInput({ sessionId: top, itemId, decision: "accept" })).rejects.toThrow(/confirmed sign-in/);
       expect(releaseSignInHold).not.toHaveBeenCalled();
-      saved.mockResolvedValue({ accessToken: "test" });
+      saved.mockResolvedValue({ source: "claude-credentials-file" });
       await service.respondToInput({ sessionId: top, itemId, decision: "accept" });
       expect(releaseSignInHold).toHaveBeenCalledWith({ sessionId: "held-cli", action: "signed-in" });
       expect(cards(top)).toEqual([]);
@@ -146,7 +146,7 @@ describe("cards of a Lead's crew", () => {
       contextAttachments: [makeLinearIssueContextAttachment(makeLaneLinearIssue(), "manual")],
       metadata: { plainPrompt: true as const },
     };
-    const saved = vi.spyOn(loginSources, "readClaudeCredentials").mockResolvedValue({ accessToken: "test" });
+    const saved = vi.spyOn(loginSources, "readClaudeFileLogin").mockResolvedValue({ source: "claude-credentials-file" });
     const keychain = vi.spyOn(loginSources, "probeClaudeKeychainLogin").mockResolvedValue("absent");
     vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloud-computer");
     let authenticated = false;

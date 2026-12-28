@@ -18,8 +18,8 @@
 }
 
 /*
- * The sign-in card itself (`data-provider`; the Claude pass and the
- * account-switch cards share the frame and set none). Its body follows the
+ * The sign-in card itself (`data-provider`; the account-switch card
+ * shares the frame and sets none). Its body follows the
  * app's theme, as the prompt box under it does: the surface is the box's own
  * panel with a trace of the brand, and the ink is the page's.
  */

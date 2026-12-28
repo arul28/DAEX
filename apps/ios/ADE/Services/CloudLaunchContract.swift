@@ -481,20 +481,17 @@ struct CloudAccountSignIns: Decodable, Equatable {
   /// Provider sign-ins carried from ADE desktop to ADE Cloud, by provider
   /// (`carried.antigravity`). Empty when the server left it out.
   let carried: [String: Bool]
-  /// How many Claude passes the account keeps.
-  let claudePasses: Int
   /// Of `carried`, what reaches DAEX Cloud (`CloudCarriedSignInsOn`): nil from
   /// a server that leaves it out, which reads every carried sign-in as on.
   let carriedOn: CloudCarriedSignInsOn?
 
-  private enum CodingKeys: String, CodingKey { case signIns, unknown, carried, claudePasses, carriedOn }
+  private enum CodingKeys: String, CodingKey { case signIns, unknown, carried, carriedOn }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     signIns = c.lenient([CloudAccountSignIn].self, forKey: .signIns) ?? []
     unknown = c.lenient(Bool.self, forKey: .unknown) ?? false
     carried = c.lenient([String: Bool].self, forKey: .carried) ?? [:]
-    claudePasses = c.lenient(Int.self, forKey: .claudePasses) ?? 0
     carriedOn = c.lenient(CloudCarriedSignInsOn.self, forKey: .carriedOn)
   }
 }

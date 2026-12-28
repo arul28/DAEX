@@ -5,6 +5,14 @@ webhooks) silently when a run is low-confidence or held for review. Scoring,
 the queue, cwd checks and secret resolution all run in the brain that owns the
 project; the renderer edits and shows them.
 
+## Unattended Claude runs
+
+Standalone unattended Automations and always-on Scouts require a route that
+does not use a Claude subscription. `unattendedClaude.ts` checks the launch
+environment on the computer doing the work. A saved model name alone cannot
+establish that the run uses an API key. The brain validates drafts and checks
+again at turn start, including for a configured API key helper.
+
 ## Source file map
 
 - `apps/desktop/src/main/services/automations/automationService.ts`: confidence (`computeConfidence`), queue status (`deriveQueueStatus`, `normalizeQueueStatus`), publish gate (`requiresPublishGate`), dry-run permission modes, cwd checks (`resolveAutomationCwdBase`, `validateAutomationCwd`).
