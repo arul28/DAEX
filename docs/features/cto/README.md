@@ -288,9 +288,10 @@ the transcript's end returns nothing.
 
 `getChatTranscript` pages a chat back to its first message: each answer carries
 `nextBefore` (a byte cursor; null at the start), passed back as `before`. A
-child's report cut at 3,500 characters names the read that returns its whole
-final turn (`daex chat read <id> --limit 10 --max-chars 120000`, or
-`getChatTranscript` with limit 10 and maxChars 120000).
+child's report cut at 3,500 characters preserves extracted key facts (PR refs,
+labeled SHAs, asks/blockers, errors) from the omitted start and names a bounded
+read (`daex chat read <id> --limit 20 --max-chars 24000`, or `getChatTranscript`
+with limit 20 and maxChars 24000).
 
 `watchPullRequest` takes any open PR of this project's repository by number or
 URL, including one whose lane is on another machine; that watch reads GitHub by

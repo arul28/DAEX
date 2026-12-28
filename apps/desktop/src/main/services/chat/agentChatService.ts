@@ -7295,6 +7295,18 @@ type ManagedChatSession = {
   /** A person wrote in the running turn, so a wake that joins it is not a background turn. */
   leadTurnPersonWrote?: boolean;
   /**
+   * Immutable turn origin: true when the active/most-recently-settled turn was
+   * opened by background work (a child report, PR watch, scheduled wake, etc.)
+   * and no person message steered it. Survives `done` so deferred idle
+   * side-LLM hooks (`maybeRefreshIdleStatusLine`, work-org Jev) skip
+   * unattended background turns.
+   */
+  lastTurnWasBackgroundWake?: boolean;
+  /** Turn id of the latest `done` event committed on this session. */
+  lastDoneTurnId?: string | null;
+  /** Turn id of the latest `done` event that `commitChatEvent` stamped `quiet: true` (passed to `notifyTurnSettled`, which receives the raw normalized event). */
+  lastDoneQuietTurnId?: string | null;
+  /**
    * The failed turn's report a pending fallback-chain move is holding back.
    * The chain continues the same task on the next model, so the parent must
    * not hear "failed" (and reassign the work) while it goes on. Dropped
@@ -7802,6 +7814,8 @@ type ManagedChatSession = {
     turnId?: string;
     /** The latest assistant message joined into this entry. */
     messageId?: string;
+    /** False when a user_message came from a background wake/relay rather than a person. */
+    personAuthored?: boolean;
     /** Its assistant messages apart, in memory only, so a `transcript_retraction` can take one back. */
     parts?: Array<{ messageId?: string; text: string }>;
   }>;
@@ -24144,7 +24158,7 @@ export function createAgentChatService(args: {
       /** Filled, in the same pass, with what tools returned (the CTO story's facts). */
       toolSink?: CtoStoryToolEntry[];
     },
-  ): Array<SessionMetadataConversationEntry & { displayText?: string; at?: string }> => {
+  ): Array<SessionMetadataConversationEntry & { displayText?: string; at?: string; personAuthored?: boolean }> => {
     const sinceIso = options?.sinceIso ?? null;
     const toolSink = options?.toolSink ?? null;
     // Assistant replies are stored as streamed chunks ("raises a", " Windows
@@ -24154,7 +24168,7 @@ export function createAgentChatService(args: {
     // disk, so a refresh right after a turn ends sees that turn's last words.
     // `at` is when the message ended (a reply's last chunk), so a story that
     // covers through it covers all of it.
-    const fromTranscript: Array<SessionMetadataConversationEntry & { displayText?: string; turnId?: string; messageId?: string; at?: string }> = [];
+    const fromTranscript: Array<SessionMetadataConversationEntry & { displayText?: string; turnId?: string; messageId?: string; at?: string; personAuthored?: boolean }> = [];
     try {
       const envelopes = readRecentTranscriptEnvelopes(managed);
       const retracted = retractedMessageIds(envelopes);
@@ -24164,7 +24178,15 @@ export function createAgentChatService(args: {
         if (event.type === "user_message") {
           const text = event.text.trim();
           const displayText = event.displayText?.trim();
-          if (text) fromTranscript.push({ role: "user", text, at: timestamp, ...(displayText ? { displayText } : {}) });
+          if (text) {
+            fromTranscript.push({
+              role: "user",
+              text,
+              at: timestamp,
+              personAuthored: isPersonAuthoredUserMessage(event.metadata),
+              ...(displayText ? { displayText } : {}),
+            });
+          }
         } else if (event.type === "text") {
           if (retracted.has(event.messageId?.trim() ?? "")) continue;
           const last = fromTranscript[fromTranscript.length - 1];
@@ -24192,13 +24214,19 @@ export function createAgentChatService(args: {
     // The ring has no times, so it can't say what came after `sinceIso`.
     const source = fromTranscript.length || sinceIso
       ? fromTranscript
-      : managed.recentConversationEntries.map((entry) => ({ role: entry.role, text: entry.text, displayText: entry.displayText }));
+      : managed.recentConversationEntries.map((entry) => ({
+        role: entry.role,
+        text: entry.text,
+        displayText: entry.displayText,
+        ...(entry.personAuthored !== undefined ? { personAuthored: entry.personAuthored } : {}),
+      }));
     return source
       .map((entry) => ({
         role: entry.role,
         text: entry.text.trim(),
         ...(entry.displayText?.trim() ? { displayText: entry.displayText.trim() } : {}),
         ...("at" in entry && typeof entry.at === "string" ? { at: entry.at } : {}),
+        ...("personAuthored" in entry && typeof entry.personAuthored === "boolean" ? { personAuthored: entry.personAuthored } : {}),
       }))
       .filter((entry) => entry.text.length > 0);
   };
@@ -24411,6 +24439,7 @@ export function createAgentChatService(args: {
       ...(displayText ? { displayText } : {}),
       turnId,
       ...(messageId ? { messageId } : {}),
+      ...(event.type === "user_message" ? { personAuthored: isPersonAuthoredUserMessage(event.metadata) } : {}),
       ...(event.type === "text" ? { parts: [{ messageId, text }] } : {}),
     });
     if (managed.recentConversationEntries.length > MAX_RECENT_CONVERSATION_ENTRIES) {
@@ -31947,6 +31976,7 @@ export function createAgentChatService(args: {
   ): void => {
     if (!turnStartedAt || managed.deleted || lastTurnWasStopped(managed)) return;
     if ((managed.session.surface ?? "work") === "automation") return;
+    const isBackgroundWake = managed.lastTurnWasBackgroundWake === true;
     const idleSinceAt = managed.session.idleSinceAt;
     const isUnchanged = () =>
       !managed.deleted
@@ -31954,15 +31984,16 @@ export function createAgentChatService(args: {
       && managed.session.idleSinceAt === idleSinceAt;
 
     const entries = collectConversationEntries(managed);
-    const userEntries = entries.filter((entry) => entry.role === "user");
+    const userEntries = entries.filter((entry) => entry.role === "user" && entry.personAuthored !== false);
     const lastUser = userEntries.at(-1);
     const userMessage = lastUser ? lastUser.displayText ?? lastUser.text : null;
     const reply = extractLatestAssistantParagraphs(entries);
     const sessionId = managed.session.id;
 
-    // 1. Title-drift gate (only when the provider isn't self-hosted, not Cursor Cloud, not an identity/CTO chat, and >= 2 user turns).
+    // 1. Title-drift gate (only on person-driven turns; not self-hosted, not Cursor Cloud, not an identity/CTO chat, and >= 2 user turns).
     if (
-      !sessionRunsOnSelfHostedModel(managed)
+      !isBackgroundWake
+      && !sessionRunsOnSelfHostedModel(managed)
       && !cursorOwnsSessionName(managed.session.cursorCloudAgentId)
       && !managed.session.identityKey
     ) {
@@ -31974,9 +32005,9 @@ export function createAgentChatService(args: {
       });
     }
 
-    // 2. Auto-match ungrouped top-level chats into existing active Workstream Groups.
+    // 2. Auto-match ungrouped top-level chats into existing active Workstream Groups (only on person-driven turns).
     const isSubagent = managed.session.spawnKind === "subagent" && Boolean(managed.session.orchestrationParentSessionId);
-    if (!isSubagent && !managed.session.identityKey) {
+    if (!isBackgroundWake && !isSubagent && !managed.session.identityKey) {
       autoMatchWorkGroup({
         sessionId,
         readContext: () => ({ userMessage, reply }),
@@ -31984,7 +32015,7 @@ export function createAgentChatService(args: {
       });
     }
 
-    // 3. Merged-PR follow-up judge (only when the lane's primary PR is merged and no hard blocker exists).
+    // 3. Merged-PR follow-up judge (runs on background wakes too, since PR merges normally wake via PR Watch / Ship).
     const lanePr = prService?.getForLane(managed.session.laneId) ?? null;
     const sessionRow = sessionService.get(sessionId);
     if (
@@ -32041,11 +32072,12 @@ export function createAgentChatService(args: {
     if (!turnStartedAt) return;
     if (managed.deleted) return;
     // The opening turn's title is its naming call (`statusLineCoveredByTitle`).
-    // Not for a Lead: that turn usually starts its crew, and the footer shows
-    // this line for as long as the crew works.
+    // Always consume it on this turn so it never leaks to a later person turn.
     const coveredByTitle = managed.statusLineCoveredByTitle === true;
     managed.statusLineCoveredByTitle = false;
-    if (coveredByTitle && !getSessionLead(managed.session.id)) return;
+    const isLead = Boolean(getSessionLead(managed.session.id));
+    const isLeadBackgroundWake = isLead && managed.lastTurnWasBackgroundWake === true;
+    if (coveredByTitle && !isLead) return;
     // A chat on a self-hosted model gets no status call: the agent's own note
     // stands, and the row shows the reply's tail without one.
     if (sessionRunsOnSelfHostedModel(managed)) return;
@@ -32060,6 +32092,12 @@ export function createAgentChatService(args: {
       if (managed.deleted || lastTurnWasStopped(managed)) return;
       // The next turn already runs: its own end writes the line.
       if (managed.session.status !== "idle" || managed.session.idleSinceAt !== idleSinceAt) return;
+      // Quiet Lead background wakes produced nothing user-facing; skip status-line calls.
+      // Checked here (after `done` commits) and matched against `lastDoneTurnId` so an
+      // unset/previous quiet id or an idle-before-done runtime (Codex) never skips a real wake.
+      const lastTurnWasQuiet = typeof managed.lastDoneQuietTurnId === "string"
+        && managed.lastDoneQuietTurnId === managed.lastDoneTurnId;
+      if (isLeadBackgroundWake && lastTurnWasQuiet) return;
       const noteUpdatedAt = sessionService.getStatusNoteUpdatedAt?.(managed.session.id);
       if (noteUpdatedAt) {
         const noteMs = Date.parse(noteUpdatedAt);
@@ -32068,6 +32106,13 @@ export function createAgentChatService(args: {
           checkAgentWrittenStatusLine(managed);
           return;
         }
+      }
+      // On a non-quiet Lead background wake (e.g. PR merged via PR Watch), skip
+      // blind status-line rewrites, but still let Jev clear/refresh an older
+      // status note if one exists so it never goes stale.
+      if (isLeadBackgroundWake) {
+        if (sessionService.get(managed.session.id)?.statusNote) checkAgentWrittenStatusLine(managed);
+        return;
       }
       void regenerateSessionMetadata({
         sessionId: managed.session.id,
@@ -34764,6 +34809,7 @@ export function createAgentChatService(args: {
       && getSessionLead(managed.session.id)
     ) {
       managed.leadWakeTurn = newLeadWakeTurn();
+      managed.lastTurnWasBackgroundWake = true;
     }
     const leadWake = managed.leadWakeTurn;
     if (leadWake && !options.historicalReceipt) decoratedEvent = stepLeadWakeTurn(leadWake, decoratedEvent, managed.session.provider);
@@ -34825,6 +34871,8 @@ export function createAgentChatService(args: {
       managed.leadTurnPersonWrote = false;
       const quiet = (managed.session.identityKey === "cto" && ctoTurnEndsQuiet(managed.ctoTurn, decoratedEvent.turnId))
         || leadQuietDone;
+      managed.lastDoneTurnId = decoratedEvent.turnId;
+      managed.lastDoneQuietTurnId = quiet ? decoratedEvent.turnId : null;
       const subagent = managed.session.spawnKind === "subagent";
       if (quiet || subagent) {
         decoratedEvent = {
@@ -34954,22 +35002,40 @@ export function createAgentChatService(args: {
       managed.turnTrigger = turnTriggerOf(decoratedEvent.metadata, isPersonAuthoredUserMessage(decoratedEvent.metadata));
       if (decoratedEvent.deliveryState !== "queued") {
         const personTyped = isPersonTypedMessage(decoratedEvent.metadata);
-        if (isLeadBackgroundWakeMetadata(decoratedEvent.metadata)) {
-          // A wake that joins a running turn (Codex and others steer some
-          // inline) does not make the person's turn a background one. A queued
-          // one opens its own turn, on its steer id.
-          const opensTurn = !decoratedEvent.steerId
-            || (decoratedEvent.deliveryState === "delivered" && !managed.leadTurnPersonWrote && !managed.leadWakeTurn);
+        const isDropped = isDroppedSteerDeliveryState(decoratedEvent.deliveryState);
+        const isLeadWake = isLeadBackgroundWakeMetadata(decoratedEvent.metadata);
+        const isBackgroundOrigin = !isPersonAuthoredUserMessage(decoratedEvent.metadata)
+          && !decoratedEvent.metadata?.boardMove;
+        const steerReached = !decoratedEvent.steerId || steerReachedModel(decoratedEvent.deliveryState);
+        const opensTurn = !decoratedEvent.steerId
+          || (decoratedEvent.deliveryState === "delivered" && !managed.leadTurnPersonWrote && !managed.leadWakeTurn);
+        // Lead quiet-turn ownership: any non-dropped message that is not a Lead
+        // background wake (including manual Resume-now, parent dispatches, and
+        // accepted Codex steers) means this turn owes a visible answer.
+        if (isLeadWake) {
           if (opensTurn && getSessionLead(managed.session.id)) {
             managed.leadWakeTurn = newLeadWakeTurn();
             managed.leadTurnPersonWrote = false;
           }
-        } else if (!isDroppedSteerDeliveryState(decoratedEvent.deliveryState)) {
-          // The person wrote or acted in this turn, so it owes them an answer.
+        } else if (!isDropped) {
           managed.leadWakeTurn = null;
           managed.leadTurnPersonWrote = true;
           if (isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
             storageOwed.run(() => leadAvatars.personWrote(managed.session.id));
+          }
+        }
+        // Turn-origin flag for side-LLM gating and batcher Stop release: only
+        // confirmed steers flip a running turn's origin.
+        if (isBackgroundOrigin) {
+          if (opensTurn) {
+            managed.lastTurnWasBackgroundWake = true;
+            managed.lastDoneQuietTurnId = null;
+          }
+        } else if (steerReached && !isDropped) {
+          managed.lastTurnWasBackgroundWake = false;
+          managed.lastDoneQuietTurnId = null;
+          if (isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
+            parentWakes.parentHumanTurnStarted(managed.session.id);
           }
         }
         // A Lead's status line tells of the work before this message. A steer
@@ -35524,20 +35590,26 @@ export function createAgentChatService(args: {
     }
     warnIfServedModelDiffers(managed, event);
     try {
-      const entries = managed.recentConversationEntries;
-      const lastUser = [...entries].reverse().find((entry) => entry.role === "user");
-      turnEndQuestion.onTurnDone({
-        sessionId: managed.session.id,
-        turnId: event.turnId,
-        completed: doneFinishedWork(event),
-        isSubagentWithParent: managed.session.spawnKind === "subagent"
-          && Boolean(managed.session.orchestrationParentSessionId?.trim()),
-        backgroundWorkCount: totalBackgroundWork(runtimeBackgroundWork(managed.runtime)),
-        liveChildCount: countLiveChildChats(managed.session.id),
-        provider: managed.session.provider,
-        lastUserMessage: lastUser ? lastUser.displayText ?? lastUser.text : null,
-        isStillCurrent: () => !managed.deleted && managedSessions.get(managed.session.id) === managed,
-      });
+      // Quiet background wakes have nothing for the person; skip the turn-end
+      // question check so they cannot raise a spurious Needs-you flag. Non-quiet
+      // background escalations still run it.
+      const doneWasQuiet = event.quiet === true || managed.lastDoneQuietTurnId === event.turnId;
+      if (!(managed.lastTurnWasBackgroundWake === true && doneWasQuiet)) {
+        const entries = managed.recentConversationEntries;
+        const lastUser = [...entries].reverse().find((entry) => entry.role === "user");
+        turnEndQuestion.onTurnDone({
+          sessionId: managed.session.id,
+          turnId: event.turnId,
+          completed: doneFinishedWork(event),
+          isSubagentWithParent: managed.session.spawnKind === "subagent"
+            && Boolean(managed.session.orchestrationParentSessionId?.trim()),
+          backgroundWorkCount: totalBackgroundWork(runtimeBackgroundWork(managed.runtime)),
+          liveChildCount: countLiveChildChats(managed.session.id),
+          provider: managed.session.provider,
+          lastUserMessage: lastUser ? lastUser.displayText ?? lastUser.text : null,
+          isStillCurrent: () => !managed.deleted && managedSessions.get(managed.session.id) === managed,
+        });
+      }
     } catch (error) {
       logger.warn("agent_chat.turn_end_question_check_failed", {
         sessionId: managed.session.id,
@@ -35550,6 +35622,7 @@ export function createAgentChatService(args: {
       // started (a scheduled wake, a restart or usage-limit resume, a host
       // continuation, a child's report), so those make none.
       const suppress = isUnattendedChatSession(managed.session)
+        || managed.lastTurnWasBackgroundWake === true
         || (managed.turnTrigger !== undefined && managed.turnTrigger !== "user");
       nextPromptSuggestion.onTurnDone({
         sessionId: managed.session.id,
@@ -69035,6 +69108,7 @@ export function createAgentChatService(args: {
       const childRow = sessionRowIfAnswering(completion.childSessionId);
       if (childRow?.attentionRequestedAt || (child && hasLivePendingInput(child))) return 0;
       if (completion.alertParent) return 0;
+      if ((completion.humanMessageCount ?? 0) > 0) return 0;
       return LEAD_WAKE_BATCH_HOLD_MS;
     },
     // Children one restart cut off are reported one by one, seconds apart.
@@ -71120,6 +71194,9 @@ export function createAgentChatService(args: {
     if (wake.surfaced) {
       return { silent: false, note: "Not done: this turn already surfaced an error or question for the user, so it stays visible." };
     }
+    if (wake.hasQuestionMark) {
+      return { silent: false, note: "Not done: this turn already asked the user a question, so it stays visible." };
+    }
     if (wake.silent) return { silent: true };
     if (wake.replyChars >= LEAD_FINAL_REPLY_MIN_CHARS && countRunningCrew(sessionId) === 0) {
       return {
@@ -71622,7 +71699,7 @@ export function createAgentChatService(args: {
     let baseSummary: string;
     let failureKind: string | undefined;
     if (resultStatus === "completed" && assistantFinal?.trim()) {
-      baseSummary = boundChildReport(assistantFinal, { childSessionId });
+      baseSummary = boundChildReport(assistantFinal, { childSessionId, childTurnId: resolvedTurnId });
     } else if (resultStatus === "completed") {
       baseSummary = spawnKind === "subagent" ? "Subagent turn finished." : "Chat turn finished.";
     } else if (resultStatus === "stopped") {

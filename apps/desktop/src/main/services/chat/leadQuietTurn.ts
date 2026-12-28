@@ -20,8 +20,14 @@ export type LeadWakeTurn = {
   updated?: boolean;
   /** Characters of normal reply text written in this turn. */
   replyChars: number;
-  /** The text the person would see: this turn's, or since news reopened it. */
+  /** The bounded preview of the text the person would see: this turn's, or since news reopened it. */
   reply: string;
+  /** Whether any visible reply text in this turn contained `?`, even past the reply buffer. */
+  hasQuestionMark: boolean;
+  /** Message id of the latest visible text block (tracks the final message the person actually sees). */
+  lastMessageId: string | null;
+  /** Bounded preview of the latest visible message block (reset when a new message starts after tools). */
+  lastMessageReply: string;
   /** The dots and spaces a message opens with after news: hidden until words follow in the same message (".env is missing"). */
   held: { text: string; message: string } | null;
   /** Commands and helpers this turn started that still run: what comes of them can be news. */
@@ -33,7 +39,20 @@ export type LeadWakeTurn = {
 };
 
 export function newLeadWakeTurn(): LeadWakeTurn {
-  return { silent: false, reopened: false, surfaced: false, replyChars: 0, reply: "", held: null, runningWork: new Set(), housekeeping: new Set(), judged: new Map() };
+  return {
+    silent: false,
+    reopened: false,
+    surfaced: false,
+    replyChars: 0,
+    reply: "",
+    hasQuestionMark: false,
+    lastMessageId: null,
+    lastMessageReply: "",
+    held: null,
+    runningWork: new Set(),
+    housekeeping: new Set(),
+    judged: new Map(),
+  };
 }
 
 /**
@@ -41,8 +60,22 @@ export function newLeadWakeTurn(): LeadWakeTurn {
  * an exact match: any other reply shows, however short ("OK?", "Noted, the deploy broke").
  */
 const ACKNOWLEDGEMENT = /^(?:noted|got it|ok|understood|acknowledged|will do|thanks)[.!]?$/i;
-/** A reply longer than this is none, so no more of it is kept. */
-const ACKNOWLEDGEMENT_MAX_CHARS = 16;
+/** Bare quiet sentinel a model sometimes writes as its final message after `no-reply` or on a reopened turn. */
+const NO_REPLY_SENTINEL = /^(?:\(|\[)?(?:no[\s_-]?reply|no[\s_-]?update|silent)(?:\)|\])?[.!]?$/i;
+/** Reply text is captured up to this many characters for the end-of-turn quiet check; a flag covers `?` beyond it. */
+const REPLY_CAPTURE_MAX_CHARS = 512;
+/** A self-declared quiet reply is only hidden when it is short and status-only. */
+const NO_REPLY_PREFACE_MAX_CHARS = 320;
+const NO_REPLY_PREFACE_MAX_LINES = 2;
+const NO_REPLY_PREFACE_MAX_LINE_CHARS = 200;
+/** Self-declared quiet preface the Lead sometimes writes instead of `daex chat no-reply`. */
+const NO_REPLY_PREFACE = /^(?:no (?:reply|user (?:reply|update)|update) (?:needed|due))(?:[\s—–:,-.]|$)/i;
+/**
+ * Fail-closed guard: any error, failure, blocker, milestone, or user-decision
+ * phrase keeps a self-declared quiet reply visible so nothing actionable is
+ * ever hidden.
+ */
+const NO_REPLY_ACTIONABLE_PHRASE = /\b(?:fail(?:ed|ure|ing|s)?|errors?|broken|crash(?:ed|es)?|timeout|timed out|block(?:ed|er|ing)|stuck|merged|deployed|released|shipped|open(?:ed)?|ready|approv\w*|cannot|can't|unable|denied|rejected|conflict\w*|red|paused|limit|should i|would you like|do you want|please (?:confirm|run|arrange|advise|review|relay|check|approve)|needs? you(?:r)?|your (?:call|decision|approval|input)|pick|choose|decide|waiting (?:on|for) you(?:r)?|tell me|let me know)\b/i;
 
 /** The events of a silent Lead turn that say what it did; status, errors, cards and `done` stay as they are. */
 const LEAD_INTERNAL_EVENT_TYPES: ReadonlySet<AgentChatEvent["type"]> = new Set<AgentChatEvent["type"]>([
@@ -111,6 +144,8 @@ export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, prov
     wake.silent = false;
     wake.reopened = true;
     wake.reply = "";
+    wake.lastMessageId = null;
+    wake.lastMessageReply = "";
     wake.held = null;
     // The result itself belongs to the work that was hidden.
     return asLeadInternalEvent(event);
@@ -131,7 +166,20 @@ export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, prov
       wake.held = null;
       event = { ...event, text: opening };
     }
-    if (!wake.silent && wake.reply.trim().length <= ACKNOWLEDGEMENT_MAX_CHARS) wake.reply = (wake.reply + event.text).trimStart();
+    if (!wake.silent && event.metadata?.leadInternal !== true) {
+      if (event.text.includes("?")) wake.hasQuestionMark = true;
+      const msgKey = message || null;
+      if (msgKey !== null && wake.lastMessageId !== null && msgKey !== wake.lastMessageId) {
+        wake.lastMessageReply = "";
+      }
+      if (msgKey !== null) wake.lastMessageId = msgKey;
+      if (wake.lastMessageReply.length < REPLY_CAPTURE_MAX_CHARS) {
+        wake.lastMessageReply = (wake.lastMessageReply + event.text).trimStart().slice(0, REPLY_CAPTURE_MAX_CHARS);
+      }
+      if (wake.reply.length < REPLY_CAPTURE_MAX_CHARS) {
+        wake.reply = (wake.reply + event.text).trimStart().slice(0, REPLY_CAPTURE_MAX_CHARS);
+      }
+    }
     wake.replyChars += event.text.trim().length;
   }
   return wake.silent ? asLeadInternalEvent(event) : event;
@@ -139,20 +187,40 @@ export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, prov
 
 /**
  * Whether the turn ends with nothing for the person: hidden by a no-reply, or
- * all it says is that a report came in. Decided at the end, as text comes in
- * pieces. `hidesRoutineWakes`: the person did not ask to see every wake.
+ * all it says is that a report came in or a short self-declared quiet status.
+ * Decided at the end, as text comes in pieces. `hidesRoutineWakes`: the person
+ * did not ask to see every wake.
  */
 export function leadWakeEndsQuiet(wake: LeadWakeTurn | null | undefined, hidesRoutineWakes: () => boolean): boolean {
   if (!wake) return false;
-  if (wake.silent) return true;
   if (wake.surfaced) return false;
+  if (wake.silent) return true;
+  if (wake.updated) return false;
   const reply = wake.reply.trim();
-  if (!reply) return wake.reopened;
-  return ACKNOWLEDGEMENT.test(reply) && (wake.reopened || hidesRoutineWakes());
+  if (!reply) return wake.reopened && !wake.hasQuestionMark;
+  const hides = wake.reopened || hidesRoutineWakes();
+  if (!hides || wake.hasQuestionMark) return false;
+  if (ACKNOWLEDGEMENT.test(reply) || NO_REPLY_SENTINEL.test(reply)) return true;
+  // Whole-turn guard: if the turn already emitted a substantial or actionable
+  // message earlier, a trailing "No reply needed" / "(no-reply)" must NEVER
+  // hide the whole turn.
+  if (wake.replyChars > NO_REPLY_PREFACE_MAX_CHARS) return false;
+  if (NO_REPLY_ACTIONABLE_PHRASE.test(reply)) return false;
+  const finalReply = (wake.lastMessageReply || reply).trim();
+  if (!finalReply) return false;
+  if (NO_REPLY_SENTINEL.test(finalReply)) return true;
+  if (!NO_REPLY_PREFACE.test(finalReply)) return false;
+  if (finalReply.length > NO_REPLY_PREFACE_MAX_CHARS) return false;
+  if (NO_REPLY_ACTIONABLE_PHRASE.test(finalReply)) return false;
+  if (/\n[ \t]*\n/.test(finalReply)) return false;
+  const lines = finalReply.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (lines.length > NO_REPLY_PREFACE_MAX_LINES) return false;
+  if (lines.length > 1 && lines.some((line) => line.length > NO_REPLY_PREFACE_MAX_LINE_CHARS)) return false;
+  return true;
 }
 
 /** What `no-reply` answers while work of this turn still runs; null when nothing does. */
 export function leadNoReplyRunningNote(wake: LeadWakeTurn): string | null {
   if (wake.runningWork.size === 0) return null;
-  return "Quiet for now: write nothing yet. Something you started in this turn still runs. When it ends, tell the user what came of it if they need to know; otherwise run no-reply again.";
+  return "Quiet for now. If the result has nothing for the user, end the turn without writing anything — do not run no-reply again.";
 }
