@@ -797,7 +797,7 @@ struct WorkNewChatScreen: View {
   @State var selectedLaneId: String = ""
   @ObservedObject var cloudLaunches = AccountCloudLaunchStore.shared
   @ObservedObject var cloudStore = AccountCloudStore.shared
-  /// The machine the chat starts on. Nil = the primary (focused) machine.
+  /// The machine the chat starts on. Nil = the computer running the open checkout.
   @State var selectedMachineKey: String?
   /// This copy of the page looked for its picks (`WorkNewChatPoseCarry`).
   @State private var poseCarryChecked = false
@@ -830,7 +830,7 @@ struct WorkNewChatScreen: View {
   /// This copy of the page (`WorkNewChatPoseCarry.layoutId`).
   @State private var layoutId = UUID()
   @State private var importPresented = false
-  /// That machine's lanes (namespaced ids), when it is not the primary one.
+  /// That machine's lanes (namespaced ids), when it is not the workspace owner one.
   @State private var remoteLanes: [LaneSummary] = []
   @State private var remoteLanesLoading = false
   /// The newest read of a computer's lanes; an older one changes nothing.
@@ -1021,7 +1021,7 @@ struct WorkNewChatScreen: View {
   }
 
   /// Open a new chat on what this machine used last, from any client. Only a
-  /// chat on the focused machine, and only before the user picks anything here.
+  /// chat on the workspace owner, and only before the user picks anything here.
   @MainActor
   private func applyHostLaunchDefaults() async {
     guard !hostLaunchDefaultsChecked else { return }
@@ -1200,17 +1200,17 @@ struct WorkNewChatScreen: View {
     return nil
   }
 
-  /// The lanes of the chosen machine. A focused cloud lane computer exists
+  /// The lanes of the chosen machine. An open cloud lane computer exists
   /// for its one lane: its main checkout is only the clone that lane came
   /// from, so it is left out (the desktop's rule, `crossMachineLanes.ts`).
   var visibleLanes: [LaneSummary] {
     guard copyFirst == nil else { return [] }
     guard selectedMachineKey == nil else { return remoteLanes }
-    return focusedIsCloudComputer ? lanes.filter { $0.laneType != "primary" } : lanes
+    return workspaceIsCloudComputer ? lanes.filter { $0.laneType != "primary" } : lanes
   }
 
-  private var focusedIsCloudComputer: Bool {
-    syncService.isCloudFleetKey(syncService.focusedMachineKey)
+  private var workspaceIsCloudComputer: Bool {
+    syncService.isCloudFleetKey(syncService.workspaceMachineKey)
   }
 
   private var defaultNewSessionLane: LaneSummary? {
@@ -1218,7 +1218,7 @@ struct WorkNewChatScreen: View {
       return lane
     }
     // A cloud lane computer has no main checkout listed: its own lane.
-    return workNewChatPrimaryLane(visibleLanes) ?? (focusedIsCloudComputer && selectedMachineKey == nil ? visibleLanes.first : nil)
+    return workNewChatPrimaryLane(visibleLanes) ?? (workspaceIsCloudComputer && selectedMachineKey == nil ? visibleLanes.first : nil)
   }
 
   private var selectedConcreteLane: LaneSummary? {
@@ -1235,7 +1235,7 @@ struct WorkNewChatScreen: View {
     return options.first { $0.machineKey == selectedMachineKey } ?? options[0]
   }
 
-  /// The chosen machine's checkout of the focused repository (nil = primary):
+  /// The chosen machine's checkout of the open repository (nil uses the open checkout):
   /// the one that holds the picked lane, else the main one.
   var selectedRemoteRepo: WorkRemoteMachineRepo? {
     selectedMachineKey.flatMap(remoteRepo(machineKey:))
@@ -1301,7 +1301,7 @@ struct WorkNewChatScreen: View {
   /// computer while ads are on. The CLI uses the full price. Never
   /// for an agent's or an automation's CLI: only this composer asks.
   var cliPriceNoticeText: String? {
-    guard sessionMode == .cli, isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.focusedMachineKey) else { return nil }
+    guard sessionMode == .cli, isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.workspaceMachineKey) else { return nil }
     return CloudAdPriceWords(AccountCloudStore.shared.account)?.cliStartNotice
   }
 
@@ -1310,7 +1310,7 @@ struct WorkNewChatScreen: View {
   /// chat runs on a DAEX Cloud computer. Only where this screen sends the
   /// opener itself: an opener left for the chat screen counts there.
   func noteOpeningMessageSent(chatId: String, machineKey: String? = nil) {
-    cloudNoteOpeningMessageSent(machineKey: machineKey ?? selectedMachineKey ?? syncService.focusedMachineKey, chatId: chatId, sync: syncService)
+    cloudNoteOpeningMessageSent(machineKey: machineKey ?? selectedMachineKey ?? syncService.workspaceMachineKey, chatId: chatId, sync: syncService)
   }
 
   private var screenBody: some View {
@@ -1496,7 +1496,7 @@ struct WorkNewChatScreen: View {
       // No computer of the person's own serves this project: start on ADE Cloud.
       if selectDefaultMachine() {
         // Opened from a lane of the focused cloud computer: that lane stays picked.
-        if focusedIsCloudComputer, let preferredLaneId, let key = syncService.focusedMachineKey {
+        if workspaceIsCloudComputer, let preferredLaneId, let key = syncService.workspaceMachineKey {
           let ids = [preferredLaneId, workRemoteLaneId(machineKey: key, laneId: preferredLaneId)]
           if let id = ids.first(where: { id in remoteLanes.contains { $0.id == id } }) { selectedLaneId = id }
         }
@@ -1505,7 +1505,7 @@ struct WorkNewChatScreen: View {
       if selectedMachineKey == nil, openingPlace == nil, copyFirst == nil,
          let preferredLaneId,
          let remote = workParseRemoteLaneId(preferredLaneId),
-         remote.machineKey != syncService.focusedMachineKey {
+         remote.machineKey != syncService.workspaceMachineKey {
         selectedMachineKey = remote.machineKey
         selectedLaneId = preferredLaneId
         startRemoteLanesLoad(keepSelection: true)
@@ -1630,12 +1630,12 @@ struct WorkNewChatScreen: View {
         }
       )
     }
-    .task(id: syncService.focusedHostInventoryMachineKey ?? "") {
+    .task(id: syncService.workspaceHostInventoryMachineKey ?? "") {
       await loadHarnessPresets()
     }
   }
 
-  /// The chosen machine's connection: the primary one, or the roster
+  /// The chosen machine's connection: the workspace owner one, or the roster
   /// connection to another machine. Nil for ADE Cloud and for a machine the
   /// phone has no connection to.
   private var selectedMachineHost: ProviderAccountsHost? {
@@ -1666,7 +1666,7 @@ struct WorkNewChatScreen: View {
     let link = selectedMachineLink.showsLive
     // A new free list (OpenCode finished downloading), a sign-in on this
     // machine and the end of a launch all run the free default again.
-    // The machine itself, too: the primary connection can move to another one.
+    // The machine itself, too: the project connection can move to another one.
     let host = selectedMachineHost
     let machine = host.map { WorkFreeModelsStatusStore.key(for: $0) } ?? (isCloudSelected ? "cloud" : "none")
     let generation = host.map { freeModelsStore.generation(for: $0) } ?? 0
@@ -1745,9 +1745,9 @@ struct WorkNewChatScreen: View {
   }
 
   /// The machine the chat launches on, by its key: the chosen one, else the
-  /// focused one, so a focus that moves to another host reads that host's list.
+  /// workspace owner, so a change of checkout reads that host's list.
   private var modelUpgradeMachineKey: String {
-    selectedMachineKey ?? syncService.focusedMachineKey ?? "primary"
+    selectedMachineKey ?? syncService.workspaceMachineKey ?? workOpenCheckoutFilterId
   }
 
   /// ADE Cloud starts chats only in Chat mode: no suggestion for a CLI start there.
@@ -1755,7 +1755,7 @@ struct WorkNewChatScreen: View {
     !(isCloudSelected && sessionMode == .cli)
   }
 
-  /// The machine (the primary one, another, ADE Cloud) and mode the
+  /// The machine (the workspace owner one, another, ADE Cloud) and mode the
   /// composer launches on now.
   private var modelUpgradeScope: String {
     "\(modelUpgradeMachineKey)|\(isCloudSelected ? "cloud" : "local")|\(sessionMode)"
@@ -2181,7 +2181,7 @@ struct WorkNewChatScreen: View {
     } else {
       // A saved Custom harness resolves against the machine that owns its key
       // and sign-in. Another machine's picker hides presets for exactly that
-      // reason, so a selection made on the primary host must not ride along.
+      // reason, so a selection made on the workspace owner must not ride along.
       selectedPreset = nil
       selectedLaneId = keepsAutoCreate ? workAutoCreateLaneSentinelId : ""
       startRemoteLanesLoad(keepSelection: keepsAutoCreate)
@@ -2204,8 +2204,8 @@ struct WorkNewChatScreen: View {
   private var cloudLanes: [LaneSummary] {
     workNewChatCloudLanes(
       listed: syncService.cloudLanesForActiveProject(),
-      focusedCloudKey: focusedIsCloudComputer ? syncService.focusedMachineKey : nil,
-      focusedLanes: lanes
+      workspaceCloudKey: workspaceIsCloudComputer ? syncService.workspaceMachineKey : nil,
+      workspaceLanes: lanes
     )
   }
 
@@ -2223,7 +2223,7 @@ struct WorkNewChatScreen: View {
     WorkNewChatStartScope(
       projectId: syncService.activeProjectId ?? syncService.activeAccountProjectForCloud?.id,
       root: syncService.activeProjectRootPath,
-      machineKey: machineKey ?? syncService.focusedMachineKey
+      machineKey: machineKey ?? syncService.workspaceMachineKey
     )
   }
 
@@ -2297,7 +2297,7 @@ struct WorkNewChatScreen: View {
   @MainActor
   private func loadHarnessPresets() async {
     guard syncService.supportsRemoteAction("account.getMachineInventory"),
-          let machineKey = syncService.focusedHostInventoryMachineKey,
+          let machineKey = syncService.workspaceHostInventoryMachineKey,
           !machineKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else {
       harnessPresets = []
@@ -2338,7 +2338,7 @@ struct WorkNewChatScreen: View {
 
   /// The computer an account pick belongs to, by its own key: "the open one"
   /// can be another computer after a fold.
-  private var launchAccountMachineKey: String? { selectedMachineKey ?? syncService.focusedMachineKey }
+  private var launchAccountMachineKey: String? { selectedMachineKey ?? syncService.workspaceMachineKey }
 
   /// The account pick with the provider and the computer it was made for.
   private var launchAccountPick: WorkNewChatPoseCarry.LaunchAccount? {
@@ -2439,7 +2439,7 @@ struct WorkNewChatScreen: View {
   }
 
   private var githubIssuesAvailable: Bool {
-    // The issue pickers read the focused machine's project. A chat on another
+    // The issue pickers read the workspace owner's project. A chat on another
     // machine would show that machine's repo, so the phone offers no issue
     // context there until its pickers are machine-scoped.
     guard canAttachGitHubLaunchIssue,
@@ -2595,7 +2595,7 @@ struct WorkNewChatScreen: View {
   /// Re-adopt the harness the last send ran under, once the machine's list
   /// proves the preset still exists and is bound. A manual pick already made
   /// while the fetch was in flight wins, and a preset only belongs to the
-  /// primary host — the picker hides them for any other machine for the same
+  /// workspace owner — the picker hides them for any other machine for the same
   /// reason.
   @MainActor
   private func resolveRestoredPreset() {
@@ -2623,7 +2623,7 @@ struct WorkNewChatScreen: View {
     let machineName = selectedMachineOption.name
     let mode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
     switch workNewChatModelCheck(
-      machineKey: selectedMachineKey ?? syncService.focusedMachineKey,
+      machineKey: selectedMachineKey ?? syncService.workspaceMachineKey,
       provider: provider,
       mode: mode
     ) {
@@ -2833,7 +2833,7 @@ struct WorkNewChatScreen: View {
     guard !isSending, openingPlace == nil else { return }
     clearPlacePicks()
     selectedPreset = nil
-    selectedMachineKey = candidate.fleetKey == syncService.focusedMachineKey
+    selectedMachineKey = candidate.fleetKey == syncService.workspaceMachineKey
       ? nil : candidate.fleetKey ?? candidate.accountMachineKey
     copyFirst = WorkCopyFirstPick(
       project: project, candidate: candidate, accountUserId: AccountProjectStore.shared.activeUserId
@@ -2880,7 +2880,7 @@ struct WorkNewChatScreen: View {
     let isOpen = syncService.activeProjectId == target.copy.project.id
       || (root != nil && syncNormalizedProjectRootScope(syncService.activeProjectRootPath) == root)
     guard waiting.target == target, waiting.accountUserId == AccountProjectStore.shared.activeUserId,
-          selectedMachineKey == nil, syncService.focusedMachineKey == target.machineKey, isOpen else {
+          selectedMachineKey == nil, syncService.workspaceMachineKey == target.machineKey, isOpen else {
       noteCopiedWithoutSend()
       return
     }
@@ -2966,7 +2966,7 @@ struct WorkNewChatScreen: View {
       copies.map { copy in
         WorkRunOnRow(
           id: copy.id, name: copy.machineName,
-          symbol: machineSymbol(machineKey: copy.machineKey ?? syncService.focusedMachineKey, name: copy.machineName),
+          symbol: machineSymbol(machineKey: copy.machineKey ?? syncService.workspaceMachineKey, name: copy.machineName),
           detail: folder(copy) ?? "Connected"
         )
       }
@@ -3005,7 +3005,7 @@ struct WorkNewChatScreen: View {
     guard let project = syncService.activeAccountProjectForCloud else { return [] }
     return workCopyFirstMachines(
       for: project, syncService: syncService,
-      listed: Set(options.map { $0.machineKey ?? syncService.focusedMachineKey ?? "" })
+      listed: Set(options.map { $0.machineKey ?? syncService.workspaceMachineKey ?? "" })
     )
   }
 
@@ -3048,7 +3048,7 @@ struct WorkNewChatScreen: View {
     )
   }
 
-  /// A shell opens in a lane that exists on the primary machine.
+  /// A shell opens in a lane that exists on the workspace owner.
   private var shellLane: LaneSummary? {
     selectedMachineKey == nil ? selectedConcreteLane : nil
   }
@@ -3056,18 +3056,18 @@ struct WorkNewChatScreen: View {
   private var shellBlocked: String? {
     if let shellLane { return queuedShellLaneIds.contains(shellLane.id) ? "Queued" : nil }
     guard selectedMachineKey == nil else {
-      return syncService.isAccountProjectScope ? "Needs a computer with this project" : "Only on \(syncService.focusedMachineDisplayName)"
+      return syncService.isAccountProjectScope ? "Needs a computer with this project" : "Only on \(syncService.workspaceMachineDisplayName)"
     }
     return "Pick a lane first"
   }
 
   /// Where the import browser starts: the picked lane on a live computer, else
-  /// the focused main checkout. Another computer's sessions can be imported too.
+  /// the open checkout. Another computer's sessions can be imported too.
   private var importLane: LaneSummary? {
     if !isCloudSelected, selectedMachineKey != nil, let lane = selectedConcreteLane {
       return lane
     }
-    guard !syncService.isAccountProjectScope, !focusedIsCloudComputer else { return nil }
+    guard !syncService.isAccountProjectScope, !workspaceIsCloudComputer else { return nil }
     return shellLane ?? workNewChatPrimaryLane(lanes)
   }
 
@@ -3814,7 +3814,7 @@ final class WorkNewChatPoseCarry {
         target.copy.project, onMachine: target.machineKey, accountProjectId: target.entry.accountProjectId
       )
       let failed = sync.projectOpenFailure?.machineKey == target.machineKey
-      if !failed, sync.focusedMachineKey == target.machineKey { return .reached }
+      if !failed, sync.workspaceMachineKey == target.machineKey { return .reached }
       // The Hub shows the failure itself when it is up.
       if sync.projectHubPresented { return .elsewhere }
       if failed {

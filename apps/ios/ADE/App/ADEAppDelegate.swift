@@ -75,6 +75,9 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
     /// system says it wants memory back, give it these first.
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
         workPurgeMarkdownRenderCaches()
+        hubResetFleetMergeCaches()
+        hubResetPresentationMemoCache()
+        rosterResetProjectIndexCache()
         ADECodeRenderingCache.shared.purgeOnMemoryWarning()
         MainActor.assumeIsolated {
             WorkPendingUploadPreviewStore.shared.purge()
@@ -495,7 +498,7 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
     }
 
     /// The Approve/Deny command payload. Carries the push's `accountMachineKey`
-    /// so the command goes to the machine that asked, not the focused one.
+    /// so the command goes to the machine that asked, not the workspace owner.
     static func approvalPayload(
         sessionId: String,
         itemId: String,

@@ -20,7 +20,7 @@ struct StartOnCandidate: Equatable, Identifiable {
 
   /// The account machine key (`AccountMachine.machineKey`).
   let accountMachineKey: String
-  /// The phone's key for the computer (the primary's key or a fleet key).
+  /// The phone's key for the computer (one key per pairing).
   /// Nil when this phone never paired it.
   let fleetKey: String?
   let name: String
@@ -174,10 +174,10 @@ extension SyncService {
   /// Nil signed out, on an older server, or for a folder not on the account.
   func accountProjectForActiveProject() -> AccountProject? {
     guard let activeProject else { return nil }
-    if let project = accountProject(forCheckout: activeProject, onMachine: focusedMachineKey) { return project }
+    if let project = accountProject(forCheckout: activeProject, onMachine: workspaceMachineKey) { return project }
     let store = AccountProjectStore.shared
     guard store.governsHub,
-          let id = hubAccountProjectId(forCheckout: activeProject.id, onMachine: focusedMachineKey)
+          let id = hubAccountProjectId(forCheckout: activeProject.id, onMachine: workspaceMachineKey)
     else { return nil }
     return store.liveProjects.first { $0.id == id }
   }
@@ -197,7 +197,7 @@ extension SyncService {
   }
 
   /// The account project of one machine folder (`project` as `machineKey`
-  /// lists it; nil = the primary). Pass a `resolver` for a pass over many
+  /// lists it; nil = the workspace owner). Pass a `resolver` for a pass over many
   /// folders; without one, a single folder is looked up in the list
   /// directly, with the resolver's order and no tables to build (views ask
   /// on every render).
@@ -222,7 +222,7 @@ extension SyncService {
       let id = store.mergedTargets[sentId] ?? sentId
       return live.first { $0.id == id }
     }
-    if let accountKey = AccountService.shared.machine(forFleetKey: machineKey ?? focusedMachineKey)?.machineKey,
+    if let accountKey = AccountService.shared.machine(forFleetKey: machineKey ?? workspaceMachineKey)?.machineKey,
        let byCopy = live.first(where: { candidate in
          candidate.copies.contains { $0.machineKey == accountKey && $0.checkoutId == project.id }
        }) {
@@ -232,7 +232,7 @@ extension SyncService {
     return live.first { accountProjectIdentities($0).contains(identity) }
   }
 
-  /// The id `resolver` gives one machine folder (nil = the primary): a live,
+  /// The id `resolver` gives one machine folder (nil = the workspace owner): a live,
   /// removed or unknown project. Nil when nothing names it.
   func accountProjectId(
     forCheckout project: MobileProjectSummary,
@@ -240,19 +240,19 @@ extension SyncService {
     resolver: HubAccountResolver
   ) -> String? {
     resolver.accountProjectId(
-      fleetKey: machineKey ?? focusedMachineKey,
+      fleetKey: machineKey ?? workspaceMachineKey,
       checkoutId: project.id,
       repoIdentity: workRepoIdentity(owner: project.repoOwner, name: project.repoName),
       sentId: project.accountProjectId
     )
   }
 
-  /// The phone's key for an account computer: the primary's key, or the
+  /// The phone's key for an account computer: the workspace owner's key, or the
   /// fleet key of a computer it holds a pairing for. Nil when never paired.
   func startOnPhoneKey(for machine: AccountMachine) -> String? {
     let account = AccountService.shared
-    if let focused = focusedMachineKey, account.machine(forFleetKey: focused)?.machineKey == machine.machineKey {
-      return focused
+    if let projectLink = workspaceMachineKey, account.machine(forFleetKey: projectLink)?.machineKey == machine.machineKey {
+      return projectLink
     }
     guard let deviceId = machine.deviceId, !deviceId.isEmpty else { return nil }
     let key = HiddenMachineStore.fleetKey(deviceId: deviceId)
@@ -262,7 +262,7 @@ extension SyncService {
   /// The computer of a phone key counts as live on screen (`presentedLink`):
   /// a call to one whose link is coming back waits for it.
   func startOnIsLive(_ key: String) -> Bool {
-    key == focusedMachineKey ? presentedLink.showsLive : (machineFleet?.isLive(key) ?? false)
+    key == workspaceMachineKey ? presentedLink.showsLive : (machineFleet?.isLive(key) ?? false)
   }
 
   /// The ordered Start-on list of an account project for this phone.
@@ -278,11 +278,11 @@ extension SyncService {
     return resolveStartOn(candidates, lastMachineKey: StartOnMemory.lastMachine(for: project.id))
   }
 
-  /// Connects a Start-on computer next to the primary and returns its phone
+  /// Connects a Start-on computer independently and returns its phone
   /// key once its link is live. A computer this phone holds a pairing for
   /// joins the connected set (past the limit the oldest choice drops, and the
   /// Hub says so); one it never paired pairs through the account first. The
-  /// primary's connection is never touched.
+  /// project connection is never touched.
   func connectForStartOn(accountMachineKey: String) async -> Result<String, SyncPairAlongsideFailure> {
     func fail(_ message: String) -> Result<String, SyncPairAlongsideFailure> {
       .failure(SyncPairAlongsideFailure(message: message))
@@ -292,7 +292,7 @@ extension SyncService {
     }
     guard let fleet = machineFleet else { return fail("\(Brand.name) could not reach \(machine.displayName).") }
     if let key = startOnPhoneKey(for: machine) {
-      if key == focusedMachineKey {
+      if key == workspaceMachineKey {
         // The user picked this computer: bring its link back, as the
         // Reconnect button does, before saying it is out of reach.
         if connectionState != .connected { await reconnectIfPossible(userInitiated: true) }
@@ -307,7 +307,7 @@ extension SyncService {
     guard let authorization = AccountService.shared.currentPairingAuthorization else {
       return fail("Your account session ended. Sign in again, then try again.")
     }
-    switch await pairAccountMachineAlongsidePrimary(machine, authorization: authorization) {
+    switch await pairAccountMachineAlongside(machine, authorization: authorization) {
     case .failure(let failure):
       return .failure(failure)
     case .success(let key):
@@ -595,7 +595,7 @@ struct PhoneCopySheet: View {
 struct ProjectAddTarget: Identifiable, Equatable {
   /// The phone key when known, else the account machine key.
   let id: String
-  /// The phone's key for the computer (primary or fleet). Nil until paired.
+  /// The phone's key for the computer (any connection). Nil until paired.
   let phoneKey: String?
   let accountMachineKey: String?
   let name: String
@@ -610,7 +610,7 @@ func isAccountComputer(_ machine: AccountMachine) -> Bool {
 }
 
 extension SyncService {
-  /// The computers Add project offers: the primary, the other live computers,
+  /// The computers Add project offers: the workspace owner, the other live computers,
   /// then the online account computers that are not connected.
   func projectAddTargets() -> [ProjectAddTarget] {
     let account = AccountService.shared
@@ -628,10 +628,10 @@ extension SyncService {
         isLive: true
       ))
     }
-    if let focused = focusedMachineKey, presentedLink.showsLive, !isCloudFleetKey(focused) {
-      add(phoneKey: focused, name: focusedMachineDisplayName)
+    if let projectLink = workspaceMachineKey, presentedLink.showsLive, !isCloudFleetKey(projectLink) {
+      add(phoneKey: projectLink, name: workspaceMachineDisplayName)
     }
-    for machine in machineFleet?.machines ?? [] where machine.state == .live && machine.machineKey != focusedMachineKey && !isCloudFleetKey(machine.machineKey) {
+    for machine in machineFleet?.machines ?? [] where machine.state == .live && machine.machineKey != workspaceMachineKey && !isCloudFleetKey(machine.machineKey) {
       add(phoneKey: machine.machineKey, name: machine.name)
     }
     for machine in account.machines where machine.online && isAccountComputer(machine) && !settingsMachineIsCloud(machine, syncService: self) && !seenAccountKeys.contains(machine.machineKey) {
@@ -651,7 +651,7 @@ extension SyncService {
   /// The projects a computer the phone has a live link to reports now. Nil
   /// for a computer with no live link (its last roster is old).
   func liveRoster(forPhoneKey phoneKey: String) -> [RemoteRosterProject]? {
-    if phoneKey == focusedMachineKey {
+    if phoneKey == workspaceMachineKey {
       return presentedLink.showsLive ? rosterProjects : nil
     }
     guard let fleet = machineFleet?.machines.first(where: { $0.machineKey == phoneKey }), fleet.state == .live else { return nil }
@@ -670,7 +670,7 @@ extension SyncService {
     }
   }
 
-  /// The `onMachine` value for a phone key: nil for the primary.
+  /// The `onMachine` value for a phone key: nil for the workspace owner.
   /// "Use for new lanes": connects the computer when it is not live, then
   /// asks its brain to make `checkoutId` the folder its new lanes start from
   /// (`projects.setMainCheckout`, runtime scope, on that computer only). The
@@ -709,7 +709,7 @@ extension SyncService {
   }
 
   func machineCallKey(_ phoneKey: String?) -> String? {
-    guard let phoneKey, phoneKey != focusedMachineKey else { return nil }
+    guard let phoneKey, phoneKey != workspaceMachineKey else { return nil }
     return phoneKey
   }
 }

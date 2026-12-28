@@ -290,7 +290,7 @@ extension AccountProject {
     return ""
   }
 
-  /// Every scope key this project can match (primary key, rename aliases, and
+  /// Every scope key this project can match (workspace key, rename aliases, and
   /// machine-bound checkout keys for legacy local scopes).
   var mcpScopeKeys: [String] {
     var seen = Set<String>()

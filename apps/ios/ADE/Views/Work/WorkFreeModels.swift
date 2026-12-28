@@ -655,11 +655,11 @@ final class WorkFreeModelsStatusStore: ObservableObject {
   #endif
 
   /// The machine behind a host: the connection object and the machine it
-  /// talks to (the primary connection can move to another machine).
+  /// talks to (the project connection can move to another machine).
   static func key(for host: ProviderAccountsHost) -> String {
     let machine: String
     if let sync = host as? SyncService {
-      machine = sync.focusedMachineKey ?? "focused"
+      machine = sync.workspaceMachineKey ?? "focused"
     } else if let connection = host as? MachineConnection {
       machine = connection.machineKey
     } else {
@@ -738,7 +738,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
 }
 
 /// The model catalog of the machine behind `host`, or nil when it cannot be
-/// read. The primary connection reads its project catalog; another machine
+/// read. The project connection reads its project catalog; another machine
 /// its machine-wide one. Free-model reads use this, so they go to the same
 /// machine as the free-models status and the OpenCode download.
 @MainActor

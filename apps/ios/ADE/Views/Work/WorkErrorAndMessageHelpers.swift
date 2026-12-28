@@ -2,6 +2,7 @@ import SwiftUI
 import CryptoKit
 import UIKit
 import AVKit
+import os
 import OSLog
 
 private let workChatTranscriptLog = Logger(subsystem: "com.ade.ios", category: "WorkChatTranscript")
@@ -3306,38 +3307,113 @@ final class WorkPureStringMemo<Value>: @unchecked Sendable {
     let text: String
 
     static func == (lhs: ExactKey, rhs: ExactKey) -> Bool {
-      lhs.text.utf8.elementsEqual(rhs.text.utf8)
+      if let inner = lhs.text.utf8.withContiguousStorageIfAvailable({ left in
+        rhs.text.utf8.withContiguousStorageIfAvailable { right -> Bool in
+          guard left.count == right.count else { return false }
+          guard left.count > 0 else { return true }
+          if left.baseAddress == right.baseAddress { return true }
+          return memcmp(left.baseAddress!, right.baseAddress!, left.count) == 0
+        }
+      }), let equal = inner {
+        return equal
+      }
+      return lhs.text.utf8.elementsEqual(rhs.text.utf8)
     }
 
     func hash(into hasher: inout Hasher) {
-      for byte in text.utf8 { hasher.combine(byte) }
+      if text.utf8.withContiguousStorageIfAvailable({ buffer in
+        hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+      }) != nil {
+        return
+      }
+      var copy = text
+      copy.withUTF8 { buffer in
+        hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+      }
     }
   }
 
-  private let lock = NSLock()
-  private var values: [ExactKey: Value] = [:]
-  private let capacity: Int
-  private let compute: (String) -> Value
+  private struct Storage: @unchecked Sendable {
+    var current: [ExactKey: Value] = [:]
+    var previous: [ExactKey: Value] = [:]
+    var generation: UInt64 = 0
+  }
 
-  init(capacity: Int = 1_024, _ compute: @escaping (String) -> Value) {
-    self.capacity = capacity
-    self.compute = compute
+  private let storage = OSAllocatedUnfairLock(initialState: Storage())
+  private let generationCapacity: Int
+  private let maxKeyUTF8Bytes: Int?
+  private let compute: (String) -> (value: Value, cacheable: Bool)
+
+  init(
+    capacity: Int = 1_024,
+    maxKeyUTF8Bytes: Int? = nil,
+    _ compute: @escaping (String) -> Value
+  ) {
+    self.generationCapacity = max(1, capacity / 2)
+    self.maxKeyUTF8Bytes = maxKeyUTF8Bytes
+    self.compute = { (compute($0), true) }
+  }
+
+  private init(
+    capacity: Int,
+    maxKeyUTF8Bytes: Int?,
+    guardedCompute: @escaping (String) -> (value: Value, cacheable: Bool)
+  ) {
+    self.generationCapacity = max(1, capacity / 2)
+    self.maxKeyUTF8Bytes = maxKeyUTF8Bytes
+    self.compute = guardedCompute
+  }
+
+  static func withCacheControl(
+    capacity: Int = 1_024,
+    maxKeyUTF8Bytes: Int? = nil,
+    _ compute: @escaping (String) -> (value: Value, cacheable: Bool)
+  ) -> WorkPureStringMemo<Value> {
+    WorkPureStringMemo(capacity: capacity, maxKeyUTF8Bytes: maxKeyUTF8Bytes, guardedCompute: compute)
   }
 
   func callAsFunction(_ input: String) -> Value {
-    let key = ExactKey(text: input)
-    lock.lock()
-    if let cached = values[key] {
-      lock.unlock()
-      return cached
+    if let maxKeyUTF8Bytes, input.utf8.count > maxKeyUTF8Bytes {
+      return compute(input).value
     }
-    lock.unlock()
-    let value = compute(input)
-    lock.lock()
-    if values.count >= capacity { values.removeAll(keepingCapacity: true) }
-    values[key] = value
-    lock.unlock()
-    return value
+    let key = ExactKey(text: input)
+    let lookup: (hit: Value?, generation: UInt64) = storage.withLockUnchecked { state in
+      if let cached = state.current[key] {
+        return (cached, state.generation)
+      }
+      if let cached = state.previous[key] {
+        if state.current.count < generationCapacity {
+          state.current[key] = cached
+        }
+        return (cached, state.generation)
+      }
+      return (nil, state.generation)
+    }
+    if let hit = lookup.hit {
+      return hit
+    }
+    let computed = compute(input)
+    guard computed.cacheable else { return computed.value }
+    storage.withLockUnchecked { state in
+      // Anti-resurrection: drop the write if `removeAll()` ran while computing.
+      guard state.generation == lookup.generation else { return }
+      if state.current.count >= generationCapacity {
+        let rotated = state.current
+        state.current = state.previous
+        state.previous = rotated
+        state.current.removeAll(keepingCapacity: true)
+      }
+      state.current[key] = computed.value
+    }
+    return computed.value
+  }
+
+  func removeAll() {
+    storage.withLockUnchecked { state in
+      state.generation &+= 1
+      state.current.removeAll()
+      state.previous.removeAll()
+    }
   }
 }
 
@@ -3349,6 +3425,7 @@ final class WorkPureStringMemo<Value>: @unchecked Sendable {
 final class WorkKeyedLastValueMemo<Key: Equatable, Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var entries: [String: (key: Key, value: Value)] = [:]
+  private var generation: UInt64 = 0
   private let capacity: Int
 
   init(capacity: Int) {
@@ -3361,23 +3438,32 @@ final class WorkKeyedLastValueMemo<Key: Equatable, Value>: @unchecked Sendable {
       lock.unlock()
       return entry.value
     }
+    let capturedGeneration = generation
     lock.unlock()
     let value = make()
     lock.lock()
-    if entries[id] == nil, entries.count >= capacity { entries.removeAll(keepingCapacity: true) }
-    entries[id] = (key, value)
+    // Anti-resurrection: drop the write if `removeAll()` ran while computing.
+    if generation == capturedGeneration {
+      if entries[id] == nil, entries.count >= capacity { entries.removeAll(keepingCapacity: true) }
+      entries[id] = (key, value)
+    }
     lock.unlock()
     return value
   }
 
   func removeAll() {
     lock.lock()
+    generation &+= 1
     entries.removeAll()
     lock.unlock()
   }
 }
 
 private let normalizedWorkToolIdentityMemo = WorkPureStringMemo<String>(computeNormalizedWorkToolIdentity)
+
+func clearWorkErrorAndMessageMemos() {
+  normalizedWorkToolIdentityMemo.removeAll()
+}
 
 private func normalizedWorkToolIdentity(_ tool: String) -> String {
   normalizedWorkToolIdentityMemo(tool)

@@ -261,6 +261,16 @@ struct WorkProofSheet: View {
           .pickerStyle(.segmented)
         }
 
+        if !artifacts.isEmpty, let refreshError {
+          WorkProofRetryCard(
+            title: "Couldn’t refresh proof",
+            message: refreshError,
+            isRetrying: isRefreshing,
+            compact: true,
+            onRetry: { Task { await onRefresh() } }
+          )
+        }
+
         if groups.isEmpty {
           if filtered && !artifacts.isEmpty {
             Text("No proof matches.")
@@ -338,13 +348,16 @@ struct WorkProofSheet: View {
   @ViewBuilder
   private var emptyRow: some View {
     Group {
-      if isRefreshing {
+      if let refreshError {
+        WorkProofRetryCard(
+          title: "Couldn’t load proof",
+          message: refreshError,
+          isRetrying: isRefreshing,
+          compact: false,
+          onRetry: { Task { await onRefresh() } }
+        )
+      } else if isRefreshing {
         ProgressView()
-      } else if let refreshError {
-        Text(refreshError)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.danger)
-          .multilineTextAlignment(.center)
       } else {
         // A lone sentence on an otherwise black screen reads as a screen that
         // failed to load. The glyph and the second line say what proof is and
@@ -427,6 +440,92 @@ struct WorkProofSheet: View {
   private func open(_ artifact: ComputerUseArtifactSummary) {
     ADEHaptics.light()
     viewerRequest = WorkProofViewerRequest(id: artifact.id)
+  }
+}
+
+/// Retry card shown when proof metadata fails to load (full card when the
+/// sheet is empty, or a compact banner above cached proof when a refresh fails).
+private struct WorkProofRetryCard: View {
+  let title: String
+  let message: String
+  let isRetrying: Bool
+  let compact: Bool
+  let onRetry: () -> Void
+
+  var body: some View {
+    if compact {
+      HStack(alignment: .center, spacing: 10) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(ADEColor.warning)
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+          Text(message)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        Button(isRetrying ? "Retrying…" : "Retry", action: onRetry)
+          .font(.footnote.weight(.semibold))
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .disabled(isRetrying)
+          .adeInspectable("Work.Proof.RetryButton")
+      }
+      .padding(12)
+      .background(ADEColor.recessedBackground.opacity(0.8), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .strokeBorder(ADEColor.border.opacity(0.35))
+      )
+      .adeInspectable("Work.Proof.RetryCard")
+    } else {
+      VStack(spacing: 10) {
+        Image(systemName: "exclamationmark.triangle")
+          .font(.system(size: 28, weight: .regular))
+          .foregroundStyle(ADEColor.warning)
+          .accessibilityHidden(true)
+        Text(title)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Text(message)
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.horizontal, 16)
+        Button {
+          onRetry()
+        } label: {
+          HStack(spacing: 6) {
+            if isRetrying {
+              ProgressView()
+                .controlSize(.small)
+            }
+            Text(isRetrying ? "Retrying…" : "Retry")
+          }
+          .font(.subheadline.weight(.semibold))
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .disabled(isRetrying)
+        .padding(.top, 4)
+        .adeInspectable("Work.Proof.RetryButton")
+      }
+      .padding(20)
+      .frame(maxWidth: 340)
+      .background(ADEColor.recessedBackground.opacity(0.8), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+          .strokeBorder(ADEColor.border.opacity(0.35))
+      )
+      .adeInspectable("Work.Proof.RetryCard")
+    }
   }
 }
 

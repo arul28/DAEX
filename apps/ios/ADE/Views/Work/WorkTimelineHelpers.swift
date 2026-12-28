@@ -913,19 +913,44 @@ struct WorkBackgroundCommandPresentation: Equatable {
 /// for the same command on every pass, and redaction runs about twenty
 /// patterns over it.
 func workBackgroundCommandPresentation(_ command: String) -> WorkBackgroundCommandPresentation {
-  workBackgroundCommandPresentationMemo(command)
+  guard !command.isEmpty else {
+    return WorkBackgroundCommandPresentation(label: "", cwd: nil)
+  }
+  return workBackgroundCommandPresentationMemo(command)
 }
 
-private let workBackgroundCommandPresentationMemo = WorkPureStringMemo(
-  capacity: 512,
+/// Two-generation memo (512 entries per generation, 1,024 max) so a 500-row
+/// transcript fold keeps its full working set hot across refolds. Inputs
+/// longer than 4 KB or modified by secret redaction bypass the cache so raw
+/// secrets and oversized inline scripts are never retained in memory.
+private let workBackgroundCommandPresentationMemo = WorkPureStringMemo<WorkBackgroundCommandPresentation>.withCacheControl(
+  capacity: 1_024,
+  maxKeyUTF8Bytes: 4_096,
   makeWorkBackgroundCommandPresentation
 )
 
-private func makeWorkBackgroundCommandPresentation(_ command: String) -> WorkBackgroundCommandPresentation {
-  let original = workRedactCommandLine(command)
+func clearWorkTimelineMemos() {
+  workBackgroundCommandPresentationMemo.removeAll()
+  workSubagentPlaceholderSummaryMemo.removeAll()
+}
+
+private func makeWorkBackgroundCommandPresentation(_ command: String) -> (
+  value: WorkBackgroundCommandPresentation,
+  cacheable: Bool
+) {
+  let redacted = workRedactCommandLine(command)
+  let wasRedacted = !redacted.utf8.elementsEqual(command.utf8)
+  if let presentation = makeASCIIWorkBackgroundCommandPresentation(redacted) {
+    return (presentation, !wasRedacted)
+  }
+  return (makeUnicodeWorkBackgroundCommandPresentation(redacted), !wasRedacted)
+}
+
+private func makeUnicodeWorkBackgroundCommandPresentation(_ redacted: String) -> WorkBackgroundCommandPresentation {
+  let original = redacted
     .split(whereSeparator: { $0.isNewline })
-    .map(String.init)
-    .map(workCollapsedCommandWhitespace)
+    .lazy
+    .map { workCollapsedCommandWhitespace(String($0)) }
     .first(where: { !$0.isEmpty }) ?? ""
   guard !original.isEmpty else {
     return WorkBackgroundCommandPresentation(label: "", cwd: nil)
@@ -951,6 +976,7 @@ private func makeWorkBackgroundCommandPresentation(_ command: String) -> WorkBac
     }
     label = workRemovingRegexPrefix(workBackgroundCommandEnvironmentPrefix, from: label)
     label = workRemovingRegexPrefix(workBackgroundCommandWrapperPrefix, from: label)
+    if label == before { break }
     label = workCollapsedCommandWhitespace(label)
     if label == before || label.isEmpty { break }
   }
@@ -959,6 +985,332 @@ private func makeWorkBackgroundCommandPresentation(_ command: String) -> WorkBac
     label: label.isEmpty ? original : label,
     cwd: nonEmptyWorkTimelineText(cwd)
   )
+}
+
+@inline(__always)
+private func isASCIINewlineByte(_ byte: UInt8) -> Bool {
+  byte >= 0x0A && byte <= 0x0D
+}
+
+@inline(__always)
+private func isASCIIIdentStart(_ byte: UInt8) -> Bool {
+  (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
+    || (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+    || byte == UInt8(ascii: "_")
+}
+
+@inline(__always)
+private func isASCIIIdentContinue(_ byte: UInt8) -> Bool {
+  isASCIIIdentStart(byte) || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+}
+
+/// Pure-ASCII fast path matching `makeUnicodeWorkBackgroundCommandPresentation`
+/// identically. Returns `nil` when `redacted` contains any non-ASCII byte or
+/// uses non-contiguous storage so Unicode whitespace, case folding, and `\\.`
+/// multi-byte escapes fall back to the `NSRegularExpression` implementation.
+private func makeASCIIWorkBackgroundCommandPresentation(
+  _ redacted: String
+) -> WorkBackgroundCommandPresentation? {
+  redacted.utf8.withContiguousStorageIfAvailable { buffer -> WorkBackgroundCommandPresentation? in
+    let count = buffer.count
+    guard count > 0, let ptr = buffer.baseAddress else {
+      return WorkBackgroundCommandPresentation(label: "", cwd: nil)
+    }
+
+    var scanIdx = 0
+    while scanIdx < count {
+      if ptr[scanIdx] >= 0x80 { return nil }
+      scanIdx &+= 1
+    }
+
+    var lineStart = 0
+    var trimmedStart = 0
+    var trimmedEnd = 0
+    var foundNonEmptyLine = false
+    var needsWhitespaceCollapse = false
+
+    while lineStart < count {
+      var lineEnd = lineStart
+      while lineEnd < count && !isASCIINewlineByte(ptr[lineEnd]) {
+        lineEnd &+= 1
+      }
+      var s = lineStart
+      while s < lineEnd && (ptr[s] == 0x20 || ptr[s] == 0x09) {
+        s &+= 1
+      }
+      var e = lineEnd
+      while e > s && (ptr[e - 1] == 0x20 || ptr[e - 1] == 0x09) {
+        e &-= 1
+      }
+      if s < e {
+        trimmedStart = s
+        trimmedEnd = e
+        foundNonEmptyLine = true
+        var prevSpace = false
+        var k = s
+        while k < e {
+          let b = ptr[k]
+          if b == 0x09 {
+            needsWhitespaceCollapse = true
+            break
+          }
+          if b == 0x20 {
+            if prevSpace {
+              needsWhitespaceCollapse = true
+              break
+            }
+            prevSpace = true
+          } else {
+            prevSpace = false
+          }
+          k &+= 1
+        }
+        break
+      }
+      lineStart = lineEnd &+ 1
+    }
+
+    guard foundNonEmptyLine else {
+      return WorkBackgroundCommandPresentation(label: "", cwd: nil)
+    }
+
+    if !needsWhitespaceCollapse {
+      let sliceLen = trimmedEnd - trimmedStart
+      let slicePtr = ptr.advanced(by: trimmedStart)
+      let originalSlice: String? = (trimmedStart == 0 && trimmedEnd == count) ? redacted : nil
+      return parseCollapsedASCIIBackgroundCommand(
+        slicePtr,
+        count: sliceLen,
+        originalIfWhole: originalSlice
+      )
+    }
+
+    var collapsed: [UInt8] = []
+    collapsed.reserveCapacity(trimmedEnd - trimmedStart)
+    var inSpace = false
+    var k = trimmedStart
+    while k < trimmedEnd {
+      let b = ptr[k]
+      if b == 0x20 || b == 0x09 {
+        if !inSpace {
+          collapsed.append(0x20)
+          inSpace = true
+        }
+      } else {
+        collapsed.append(b)
+        inSpace = false
+      }
+      k &+= 1
+    }
+    return collapsed.withUnsafeBufferPointer { collapsedBuf in
+      parseCollapsedASCIIBackgroundCommand(
+        collapsedBuf.baseAddress!,
+        count: collapsedBuf.count,
+        originalIfWhole: nil
+      )
+    }
+  } ?? nil
+}
+
+private func parseCollapsedASCIIBackgroundCommand(
+  _ ptr: UnsafePointer<UInt8>,
+  count: Int,
+  originalIfWhole: String?
+) -> WorkBackgroundCommandPresentation {
+  var offset = 0
+  var cwdRange: Range<Int>?
+
+  for _ in 0..<32 {
+    let before = offset
+    if let cdMatch = matchASCIICdPrefix(ptr, from: offset, count: count) {
+      if cwdRange == nil {
+        cwdRange = cdMatch.cwdRange
+      }
+      offset = cdMatch.nextOffset
+    }
+    offset = skipASCIIEnvironmentPrefix(ptr, from: offset, count: count)
+    offset = skipASCIIWrapperPrefix(ptr, from: offset, count: count)
+    while offset < count && ptr[offset] == 0x20 {
+      offset &+= 1
+    }
+    if offset == before || offset >= count { break }
+  }
+
+  let label: String
+  if offset == 0 || offset >= count {
+    label = originalIfWhole ?? String(
+      decoding: UnsafeBufferPointer(start: ptr, count: count),
+      as: UTF8.self
+    )
+  } else {
+    label = String(
+      decoding: UnsafeBufferPointer(start: ptr.advanced(by: offset), count: count - offset),
+      as: UTF8.self
+    )
+  }
+
+  var cwd: String?
+  if let range = cwdRange {
+    var s = range.lowerBound
+    var e = range.upperBound
+    while s < e && ptr[s] == 0x20 { s &+= 1 }
+    while e > s && ptr[e - 1] == 0x20 { e &-= 1 }
+    if s < e {
+      cwd = String(
+        decoding: UnsafeBufferPointer(start: ptr.advanced(by: s), count: e - s),
+        as: UTF8.self
+      )
+    }
+  }
+
+  return WorkBackgroundCommandPresentation(label: label, cwd: cwd)
+}
+
+private func matchASCIICdPrefix(
+  _ ptr: UnsafePointer<UInt8>,
+  from offset: Int,
+  count: Int
+) -> (cwdRange: Range<Int>, nextOffset: Int)? {
+  guard offset + 4 <= count,
+        (ptr[offset] | 0x20) == UInt8(ascii: "c"),
+        (ptr[offset + 1] | 0x20) == UInt8(ascii: "d"),
+        ptr[offset + 2] == 0x20
+  else { return nil }
+
+  let p = offset + 3
+  guard p < count else { return nil }
+
+  @inline(__always)
+  func matchAmpersands(from pos: Int) -> Int? {
+    var r = pos
+    while r < count && ptr[r] == 0x20 { r &+= 1 }
+    guard r + 1 < count && ptr[r] == UInt8(ascii: "&") && ptr[r + 1] == UInt8(ascii: "&") else {
+      return nil
+    }
+    r &+= 2
+    while r < count && ptr[r] == 0x20 { r &+= 1 }
+    return r
+  }
+
+  let first = ptr[p]
+  if first == UInt8(ascii: "\"") || first == UInt8(ascii: "'") {
+    let quote = first
+    var q = p + 1
+    while q < count {
+      let b = ptr[q]
+      if b == UInt8(ascii: "\\") && q + 1 < count {
+        q &+= 2
+      } else if b == quote {
+        if let next = matchAmpersands(from: q + 1) {
+          return ((p + 1)..<q, next)
+        }
+        break
+      } else {
+        q &+= 1
+      }
+    }
+  }
+
+  var q = p
+  while q < count {
+    let b = ptr[q]
+    if b == UInt8(ascii: "\\") && q + 1 < count {
+      q &+= 2
+    } else if b != 0x20 && b != UInt8(ascii: "&") {
+      q &+= 1
+    } else {
+      break
+    }
+    if let next = matchAmpersands(from: q) {
+      return (p..<q, next)
+    }
+  }
+  return nil
+}
+
+private func skipASCIIEnvironmentPrefix(
+  _ ptr: UnsafePointer<UInt8>,
+  from offset: Int,
+  count: Int
+) -> Int {
+  var current = offset
+  while current < count {
+    guard isASCIIIdentStart(ptr[current]) else { break }
+    var p = current + 1
+    while p < count && isASCIIIdentContinue(ptr[p]) {
+      p &+= 1
+    }
+    guard p < count && ptr[p] == UInt8(ascii: "=") else { break }
+    p &+= 1
+
+    var nextPos: Int?
+    if p < count && (ptr[p] == UInt8(ascii: "\"") || ptr[p] == UInt8(ascii: "'")) {
+      let quote = ptr[p]
+      var q = p + 1
+      while q < count {
+        let b = ptr[q]
+        if b == UInt8(ascii: "\\") && q + 1 < count {
+          q &+= 2
+        } else if b == quote {
+          if q + 1 < count && ptr[q + 1] == 0x20 {
+            var r = q + 2
+            while r < count && ptr[r] == 0x20 { r &+= 1 }
+            nextPos = r
+          }
+          break
+        } else {
+          q &+= 1
+        }
+      }
+    }
+
+    if nextPos == nil {
+      var q = p
+      while q < count && ptr[q] != 0x20 {
+        q &+= 1
+      }
+      if q < count && ptr[q] == 0x20 {
+        var r = q + 1
+        while r < count && ptr[r] == 0x20 { r &+= 1 }
+        nextPos = r
+      }
+    }
+
+    guard let matched = nextPos else { break }
+    current = matched
+  }
+  return current
+}
+
+private func skipASCIIWrapperPrefix(
+  _ ptr: UnsafePointer<UInt8>,
+  from offset: Int,
+  count: Int
+) -> Int {
+  if offset + 6 <= count,
+     (ptr[offset] | 0x20) == UInt8(ascii: "n"),
+     (ptr[offset + 1] | 0x20) == UInt8(ascii: "o"),
+     (ptr[offset + 2] | 0x20) == UInt8(ascii: "h"),
+     (ptr[offset + 3] | 0x20) == UInt8(ascii: "u"),
+     (ptr[offset + 4] | 0x20) == UInt8(ascii: "p"),
+     ptr[offset + 5] == 0x20
+  {
+    var r = offset + 6
+    while r < count && ptr[r] == 0x20 { r &+= 1 }
+    return r
+  }
+  if offset + 5 <= count,
+     (ptr[offset] | 0x20) == UInt8(ascii: "e"),
+     (ptr[offset + 1] | 0x20) == UInt8(ascii: "x"),
+     (ptr[offset + 2] | 0x20) == UInt8(ascii: "e"),
+     (ptr[offset + 3] | 0x20) == UInt8(ascii: "c"),
+     ptr[offset + 4] == 0x20
+  {
+    var r = offset + 5
+    while r < count && ptr[r] == 0x20 { r &+= 1 }
+    return r
+  }
+  return offset
 }
 
 private func workCollapsedCommandWhitespace(_ value: String) -> String {

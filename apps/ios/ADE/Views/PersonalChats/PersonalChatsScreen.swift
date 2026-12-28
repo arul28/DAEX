@@ -39,7 +39,7 @@ struct PersonalChatsScreen: View {
   /// The preview screens' plain chats; nil reads the machines.
   var fixtureChats: [AgentChatSessionSummary]? = nil
   /// The preview screens' machines: one computer of the person's own,
-  /// focused, that can't be reached; false reads the real machines.
+  /// hosting the open checkout and currently unreachable.
   var fixtureOwnComputerOff = false
   #endif
 
@@ -104,7 +104,7 @@ struct PersonalChatsScreen: View {
       let key = row.entry.machineKey
       actions[key ?? ""] = Set([.archive, .unarchive, .delete].filter { canPerform($0, on: key) })
     }
-    let unreachable = focusedHostUnreachable
+    let unreachable = workspaceHostUnreachable
     let homes = Dictionary(bots.bots.map { ($0.id, homeView($0)) }, uniquingKeysWith: { first, _ in first })
     return PersonalChatsInputs(
       isColumn: isColumn,
@@ -123,7 +123,7 @@ struct PersonalChatsScreen: View {
       actions: actions,
       // Never for DAEX Cloud alone: only one of the person's own computers
       // can be offline.
-      showsSavedChats: hasOwnComputer && ownComputerFocused && unreachable,
+      showsSavedChats: hasOwnComputer && workspaceIsPersonalComputer && unreachable,
       failedMachines: hasOwnComputer || rows.isEmpty ? chats.failedNames.values.sorted() : [],
       // Nothing to read from is an answer too; a link that is dialing is not.
       isReading: !chats.hasAnswered && !sync.personalChatsWereRead && (sync.presentedLink.showsLive || !unreachable || !machineFleet.liveMachineKeys.isEmpty),
@@ -135,15 +135,15 @@ struct PersonalChatsScreen: View {
     #if DEBUG
     if let fixtureChats { return PersonalChatsModel.fixtureRows(fixtureChats, pins: bots.pins) }
     #endif
-    let focusedKey = syncService.focusedMachineKey
+    let workspaceLinkKey = syncService.workspaceMachineKey
     let listedKeys = machineFleet.listedMachines.map(\.machineKey)
     let source = PersonalChatsModel.Source(
       accountGeneration: syncService.accountDataGeneration,
-      focusedKey: focusedKey,
-      focusedListsWork: syncService.focusedMachineListsWork,
-      focusedChats: syncService.personalChatSessions,
+      workspaceLinkKey: workspaceLinkKey,
+      workspaceListsWork: syncService.workspaceMachineListsWork,
+      workspaceChats: syncService.personalChatSessions,
       listedKeys: listedKeys,
-      accountKeys: ([focusedKey] + listedKeys).map { AccountService.shared.accountMachineKey(forFleetKey: $0) },
+      accountKeys: ([workspaceLinkKey] + listedKeys).map { AccountService.shared.accountMachineKey(forFleetKey: $0) },
       pins: bots.pins
     )
     return chats.rows(for: source, sync: syncService)
@@ -168,30 +168,30 @@ struct PersonalChatsScreen: View {
   }
 
   private func canPerform(_ action: PersonalChatLifecycleAction, on machineKey: String?) -> Bool {
-    if let machineKey, machineKey != syncService.focusedMachineKey {
+    if let machineKey, machineKey != syncService.workspaceMachineKey {
       guard let connection = machineFleet.connection(for: machineKey) else { return false }
       return connection.presentedLink.showsLive && connection.supportsAction("personalChats.\(action.rawValue)")
     }
     return syncService.presentsRemoteAction("personalChats.\(action.rawValue)")
   }
 
-  private var focusedHostUnreachable: Bool {
+  private var workspaceHostUnreachable: Bool {
     #if DEBUG
     if fixtureOwnComputerOff { return true }
     #endif
     return syncService.presentedConnectionState.isHostUnreachable
   }
 
-  private var ownComputerFocused: Bool {
+  private var workspaceIsPersonalComputer: Bool {
     #if DEBUG
     if fixtureOwnComputerOff { return true }
     #endif
-    guard let key = syncService.focusedMachineKey else { return false }
+    guard let key = syncService.workspaceMachineKey else { return false }
     return !syncService.cloudMachineFleetKeys.contains(key)
   }
 
   private var hasOwnComputer: Bool {
-    ownComputerFocused || machineFleet.machines.contains { !$0.isCloud }
+    workspaceIsPersonalComputer || machineFleet.machines.contains { !$0.isCloud }
   }
 }
 
@@ -209,9 +209,9 @@ struct PersonalChatsInputs: Equatable {
   var legacyCtoName: String?
   var legacyCtoAwaiting: Bool
   var canCreateChat: Bool
-  /// What each computer's app can do to a chat, by machine key ("" the focused one).
+  /// What each computer's app can do to a chat, by machine key ("" the workspace owner).
   var actions: [String: Set<PersonalChatLifecycleAction>]
-  /// The focused computer is the person's own and can't be reached.
+  /// The workspace owner is the person's own and can't be reached.
   var showsSavedChats: Bool
   var failedMachines: [String]
   /// No read or saved copy has said yet what chats there are.
@@ -822,7 +822,7 @@ private struct PersonalChatRow: View, Equatable {
 
 struct PersonalChatDestination: View {
   let summary: AgentChatSessionSummary
-  /// The machine that owns the chat; nil for the focused machine.
+  /// The machine that owns the chat; nil for the workspace owner.
   var machineKey: String? = nil
 
   var body: some View {
@@ -972,12 +972,12 @@ struct PersonalChatNewScreen: View {
     // project started there would strand when it sleeps, so it is no choice
     // here, as on desktop and the web. Chats already on one still list.
     // No computer known or connected: no phantom "This computer" to pick.
-    if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
-       syncService.focusedMachineKey != nil || syncService.presentedLink.showsLive {
+    if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.workspaceMachineKey),
+       syncService.workspaceMachineKey != nil || syncService.presentedLink.showsLive {
       options.append(WorkNewChatMachineOption(
         machineKey: nil,
-        name: syncService.focusedMachineDisplayName,
-        symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: syncService.focusedMachineDisplayName),
+        name: syncService.workspaceMachineDisplayName,
+        symbol: machineSymbol(machineKey: syncService.workspaceMachineKey, name: syncService.workspaceMachineDisplayName),
         isLive: syncService.canInvokeRemoteAction("personalChats.create")
       ))
     }
@@ -1005,7 +1005,7 @@ struct PersonalChatNewScreen: View {
             let connection = machineFleet.connection(for: machineKey) else { return false }
       return connection.presentedLink.showsLive && connection.supportsAction("personalChats.create")
     }
-    guard !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) else { return false }
+    guard !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.workspaceMachineKey) else { return false }
     return syncService.canInvokeRemoteAction("personalChats.create")
   }
 
@@ -1016,7 +1016,7 @@ struct PersonalChatNewScreen: View {
             let connection = machineFleet.connection(for: machineKey) else { return false }
       return connection.presentedLink.showsLive && connection.supportsAction("personalChats.modelCatalog")
     }
-    guard !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) else { return false }
+    guard !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.workspaceMachineKey) else { return false }
     return syncService.canInvokeRemoteAction("personalChats.modelCatalog")
   }
 
@@ -1233,7 +1233,7 @@ struct PersonalChatNewScreen: View {
       )
       ADEHaptics.success()
       syncService.setPersonalChatScope(sessionId: summary.sessionId, machineKey: targetMachineKey)
-      let machineKey = targetMachineKey ?? syncService.focusedMachineKey
+      let machineKey = targetMachineKey ?? syncService.workspaceMachineKey
       onCreated(PersonalChatRowEntry(summary: summary, machineKey: machineKey), draft)
     } catch {
       ADEHaptics.error()

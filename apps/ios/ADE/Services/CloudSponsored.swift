@@ -1319,7 +1319,7 @@ final class CloudSponsoredStore: ObservableObject {
     if folded { foldedPicks.insert(cardId) } else { foldedPicks.remove(cardId) }
   }
 
-  /// Takes the one place for `slotId`; yields immediately if a primary card replaces a yielding holder (routed card).
+  /// Takes the one place for `slotId`; yields immediately if a workspace card replaces a yielding holder (routed card).
   @discardableResult
   func hold(_ slotId: String, yields: Bool = false) -> Bool {
     if holder == slotId {

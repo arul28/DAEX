@@ -271,7 +271,7 @@ private extension View {
 private struct WorkViewStateScopeModifier: ViewModifier {
   let filterPanelOpen: Bool
   let signature: WorkProjectViewState
-  /// The focused computer, once it has told which folders it has.
+  /// The workspace owner, once it has told which folders it has.
   let checkoutsKnownOn: String?
   let autoExpandFilterKey: String
   let applyScope: () -> Void
@@ -376,7 +376,7 @@ func resolvedWorkArchivedSessionIds(
   let marks = Dictionary(grouping: WorkArchiveMark.marks(in: localStorage), by: \.sessionId)
   let local = Set(marks.isEmpty ? [] : sessions.compactMap { session -> String? in
     guard let marks = marks[session.id] else { return nil }
-    let copy = workSessionCopy(session, focusedMachineKey: openPlace?.machineKey)
+    let copy = workSessionCopy(session, workspaceMachineKey: openPlace?.machineKey)
     let place = copy.isOpenProject
       ? openPlace
       : SyncPlace(machineKey: copy.machineKey, projectId: copy.projectId, rootPath: nil)
@@ -425,7 +425,7 @@ struct WorkSessionRoute: Hashable {
   /// machine's roster connection.
   var remoteChat: WorkChatCrossProjectContext? = nil
   /// Set for another machine's CLI or shell session that streams over that
-  /// machine's light link, without a focus switch.
+  /// machine's light link, without a workspace change.
   var remoteTerminal: WorkRemoteTerminalContext? = nil
   var openingPrompt: String? = nil
   var openingPromptDispatchHandled = false
@@ -547,11 +547,11 @@ struct WorkRootSyncInputs: Equatable {
   var suppressHydrationNotices = false
   var workStatus = SyncDomainStatus.disconnected
   var rosterRevision = 0
-  /// The focused computer's roster arrived on this connection. Its first
+  /// The workspace owner's roster arrived on this connection. Its first
   /// answer after a reconnect can be an empty delta that moves no revision,
   /// yet it is what lets Work leave out rows whose lane no computer has.
   var rosterLiveOnConnection = false
-  /// `focusedMachineKey`, once `SyncService.focusedCheckoutsAreKnown`.
+  /// `workspaceMachineKey`, once `SyncService.workspaceCheckoutsAreKnown`.
   var checkoutsKnownOn: String?
   var chatLaunchRevision = 0
   /// Side chats opened or ended live: the rows' marks and hiding follow.
@@ -574,7 +574,7 @@ struct WorkRootSyncInputs: Equatable {
   var deleteSessionAvailable = false
   var generateNamesAvailable = false
   /// Session-menu parity with desktop: Set tag, Restart agent, Hand off ▸.
-  /// The focused host's answer only — it re-renders the list when its
+  /// The workspace owner's answer only — it re-renders the list when its
   /// capabilities change. Each row asks the brain that owns its chat
   /// (`sessionListRow`), since a chat on another machine or project may differ.
   var chatTagAvailable = false
@@ -582,23 +582,23 @@ struct WorkRootSyncInputs: Equatable {
   var localHandoffAvailable = false
   var crossMachineHandoffAvailable = false
   var autoHandoffAvailable = false
-  /// Other machines' checkouts of the focused repository (their chats join
+  /// Other machines' checkouts of the open repository (their chats join
   /// the list). Tracked only while the list is visible.
   var remoteMachineRepos: [WorkRemoteMachineRepo] = []
   /// The project `remoteMachineRepos` was matched for: a rebuild that runs
   /// after a project switch drops rows matched for the old one.
   var remoteMachineReposProjectId: String?
-  /// The Machine filter's choices: the focused machine, then the machines in
+  /// The Machine filter's choices: the workspace owner, then the machines in
   /// `remoteMachineRepos`. Tracked only while the list is visible.
   var machineFilterOptions: [WorkMachineFilterOption] = []
-  /// False while the focused machine is off: its rows are not listed.
-  var primaryListsWork = true
-  /// What is over the rows while the focused machine is away.
-  var focusedRowState = MachineRowState.connected
-  var focusedUpdatingLine: String?
-  var focusedMachineName = ""
-  /// Why the focused machine does not connect again by itself.
-  var focusedTrouble: WorkFocusedTrouble?
+  /// False while the workspace owner is off: its rows are not listed.
+  var workspaceListsWork = true
+  /// What is over the rows while the workspace owner is away.
+  var workspaceRowState = MachineRowState.connected
+  var workspaceUpdatingLine: String?
+  var workspaceMachineName = ""
+  /// Why the workspace owner does not connect again by itself.
+  var workspaceTrouble: WorkWorkspaceTrouble?
   /// The other machines in `remoteMachineRepos` whose rows are not plain, by
   /// machine key.
   var awayMachines: [String: WorkAwayMachine] = [:]
@@ -646,7 +646,7 @@ struct WorkRootSyncInputs: Equatable {
     let activeProject = sync.activeProject
     rosterRevision = sync.rosterRevision(for: activeProject)
     rosterLiveOnConnection = sync.rosterLiveOnConnection
-    checkoutsKnownOn = sync.focusedCheckoutsAreKnown ? sync.focusedMachineKey : nil
+    checkoutsKnownOn = sync.workspaceCheckoutsAreKnown ? sync.workspaceMachineKey : nil
     chatLaunchRevision = sync.chatLaunchRevision
     sideChatRevision = sync.sideChatRevision
     knownIdentitySessionIds = sync.knownIdentitySessionIds
@@ -681,24 +681,24 @@ struct WorkRootSyncInputs: Equatable {
     crossMachineHandoffAvailable = sync.canInvokeRemoteAction("chat.getCrossMachineHandoffOptions")
       && sync.canInvokeRemoteAction("chat.startCrossMachineHandoff")
     autoHandoffAvailable = sync.autoHandoffRulesAvailable && sync.canInvokeRemoteAction("automations.saveDraft")
-    primaryListsWork = sync.focusedRowState != .off
+    workspaceListsWork = sync.workspaceRowState != .off
     // With no computer paired there is none to wait for.
-    focusedRowState = sync.focusedMachineKey == nil ? .connected : sync.focusedRowState
-    focusedUpdatingLine = sync.focusedUpdatingLine
-    focusedMachineName = sync.focusedMachineDisplayName
-    if !primaryListsWork {
+    workspaceRowState = sync.workspaceMachineKey == nil ? .connected : sync.workspaceRowState
+    workspaceUpdatingLine = sync.workspaceUpdatingLine
+    workspaceMachineName = sync.workspaceMachineDisplayName
+    if !workspaceListsWork {
       if let requirement = sync.relayAuthorizationRequirement {
-        focusedTrouble = WorkFocusedTrouble(message: requirement.errorDescription, needsPairing: false)
+        workspaceTrouble = WorkWorkspaceTrouble(message: requirement.errorDescription, needsPairing: false)
       } else if sync.lastPairingFailure != nil {
-        focusedTrouble = WorkFocusedTrouble(message: sync.lastError, needsPairing: true)
+        workspaceTrouble = WorkWorkspaceTrouble(message: sync.lastError, needsPairing: true)
       }
     }
     isAccountProjectScope = sync.isAccountProjectScope
     #if DEBUG
     // The fixture owns the local rows even without a paired computer.
     if WorkRootPreviewFixture.active != nil {
-      primaryListsWork = true
-      focusedRowState = .connected
+      workspaceListsWork = true
+      workspaceRowState = .connected
     }
     #endif
     cloudWakeFailureKey = sync.anyCloudWakeFailure?.fleetKey
@@ -709,15 +709,15 @@ struct WorkRootSyncInputs: Equatable {
     // Every paired machine with a copy whose rows show: live, reconnecting,
     // or an ADE Cloud computer. An offline, parked or disconnected computer's
     // rows are not listed.
-    // The focused computer's other folders of the repository are listed first,
+    // The workspace owner's other folders of the repository are listed first,
     // for as long as its own rows show.
     remoteMachineReposProjectId = activeProject?.id
-    let focusedOthers = primaryListsWork ? sync.focusedMachineOtherCheckouts() : []
-    remoteMachineRepos = focusedOthers
+    let workspaceOthers = workspaceListsWork ? sync.workspaceMachineOtherCheckouts() : []
+    remoteMachineRepos = workspaceOthers
     let shownMachines = fleet?.shownMachines ?? []
     if let fleet, !shownMachines.isEmpty {
       remoteMachineRepos += sync.remoteReposForActiveProject(machines: shownMachines)
-      for repo in remoteMachineRepos where repo.machineKey != sync.focusedMachineKey {
+      for repo in remoteMachineRepos where repo.machineKey != sync.workspaceMachineKey {
         awayMachines[repo.machineKey] = fleet.machine(for: repo.machineKey).flatMap { WorkAwayMachine($0) }
       }
     }
@@ -730,14 +730,14 @@ struct WorkRootSyncInputs: Equatable {
     cloudRowFacts = workCloudRowFacts(repos: remoteMachineRepos, sync: sync, fleet: fleet)
     // The filter says "offline" from when the rows stop to open, not before.
     machineFilterOptions = workMachineFilterOptions(
-      primaryName: sync.focusedMachineDisplayName,
-      primaryIsLive: isLive || focusedRowState == .holding,
+      workspaceOwnerName: sync.workspaceMachineDisplayName,
+      workspaceIsLive: isLive || workspaceRowState == .holding,
       remote: remoteMachineRepos,
       isLive: { fleet?.machine(for: $0)?.rowState.countsOnline ?? false },
       isCloud: { sync.isCloudFleetKey($0) },
-      primaryIsCloud: sync.isCloudFleetKey(sync.focusedMachineKey),
-      primaryMachineKey: sync.focusedMachineKey,
-      includePrimary: !sync.isAccountProjectScope
+      workspaceIsCloud: sync.isCloudFleetKey(sync.workspaceMachineKey),
+      workspaceMachineKey: sync.workspaceMachineKey,
+      includeWorkspaceOwner: !sync.isAccountProjectScope
     )
     #if DEBUG
     // The fixture has no machine to probe Cursor credentials on; show the entry
@@ -751,8 +751,8 @@ struct WorkRootSyncInputs: Equatable {
         WorkRemoteMachineRepo(machineKey: key, machineName: name, projectId: "preview", rootPath: nil, lanes: [], chats: [])
       }
       machineFilterOptions = workMachineFilterOptions(
-        primaryName: "MacBook Pro",
-        primaryIsLive: isLive,
+        workspaceOwnerName: "MacBook Pro",
+        workspaceIsLive: isLive,
         remote: [
           previewRepo("preview-studio", "Mac Studio"),
           previewRepo("preview-cloud-1", "ade-cloud-lane-1"),
@@ -767,7 +767,7 @@ struct WorkRootSyncInputs: Equatable {
   }
 }
 
-struct WorkFocusedTrouble: Equatable {
+struct WorkWorkspaceTrouble: Equatable {
   let message: String?
   /// Else it wants the person signed in, as its own account.
   let needsPairing: Bool
@@ -940,17 +940,17 @@ struct WorkRootListScreen: View, Equatable {
     )
   }
 
-  private var primaryMachineIncludedInFilter: Bool {
+  private var workspaceOwnerIncludedInFilter: Bool {
     guard inputs.activeProjectId != nil,
-          inputs.primaryListsWork,
+          inputs.workspaceListsWork,
           !inputs.isAccountProjectScope
     else { return false }
     let filter = expandedMachineFilter
-    return filter.isEmpty || filter.contains(workPrimaryMachineFilterId)
+    return filter.isEmpty || filter.contains(workOpenCheckoutFilterId)
   }
 
-  private var focusedHasMoreOlderSessions: Bool {
-    primaryMachineIncludedInFilter && inputs.workHasMoreOlderSessions
+  private var workspaceHasMoreOlderSessions: Bool {
+    workspaceOwnerIncludedInFilter && inputs.workHasMoreOlderSessions
   }
 
   private var filteredRemoteOlderChatRepos: [WorkRemoteMachineRepo] {
@@ -971,25 +971,25 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private var hasAnyMoreOlderWorkSessions: Bool {
-    focusedHasMoreOlderSessions || hasMoreRemoteOlderChats
+    workspaceHasMoreOlderSessions || hasMoreRemoteOlderChats
   }
 
   private var isLoadingAnyMoreOlderWorkSessions: Bool {
-    (primaryMachineIncludedInFilter && inputs.workLoadingMoreSessions)
+    (workspaceOwnerIncludedInFilter && inputs.workLoadingMoreSessions)
       || !filteredRemoteRepos(inputs.remoteLoadingOlderChatRepoIds).isEmpty
   }
 
-  /// True when older sessions can include non-settled rows (focused host hit
+  /// True when older sessions can include non-settled rows (workspace owner hit
   /// the 200-row cap, or a remote fleet machine has unloaded roster chats).
   /// In that case Load More must be visible independent of Settled shelf state.
   private var hasMoreBeyondSettledShelf: Bool {
-    (focusedHasMoreOlderSessions && inputs.workOlderSessionsMode == .allHistory)
+    (workspaceHasMoreOlderSessions && inputs.workOlderSessionsMode == .allHistory)
       || hasMoreRemoteOlderChats
   }
 
   @MainActor
   private func loadMoreWorkSessions() async {
-    let loadFocused = focusedHasMoreOlderSessions
+    let loadFocused = workspaceHasMoreOlderSessions
     let remoteRepos = filteredRemoteOlderChatRepos
     guard loadFocused || !remoteRepos.isEmpty else { return }
     let syncService = self.syncService
@@ -1018,11 +1018,11 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   /// Whether a chat destination's own computer is live. A chat on another
-  /// computer follows that computer's link; the focused computer's chats keep
-  /// the focused gate (connected and its project host ready).
+  /// computer follows that computer's link; the workspace owner's chats keep
+  /// the workspace gate (connected and its project host ready).
   func workDestinationIsLive(sessionId: String, remoteChat: WorkChatCrossProjectContext?) -> Bool {
     guard let key = remoteChat?.machineKey ?? syncService.remoteChatMachineKey(sessionId: sessionId),
-          key != syncService.focusedMachineKey
+          key != syncService.workspaceMachineKey
     else { return inputs.isLive }
     return inputs.liveMachineKeys.contains(key)
   }
@@ -1279,13 +1279,13 @@ struct WorkRootListScreen: View, Equatable {
   /// Swaps the in-memory view state over to the active project+host, saving the
   /// outgoing scope first so switching away never drops what the user had.
   /// `handsOver`: the same project, now from the copy of a computer that just
-  /// became the focused one. The view on screen stays and becomes that copy's.
+  /// became the workspace owner. The view on screen stays and becomes that copy's.
   func applyWorkViewStateScope(handsOver: Bool = false) {
     let nextScope = currentWorkViewScopeKey
     guard nextScope != workViewStateScopeKey else { return }
     if workViewStateScopeKey != nil { persistWorkViewState() }
     workViewStateScopeKey = nextScope
-    if handsOver, syncService.focusedMachineKey != nil {
+    if handsOver, syncService.workspaceMachineKey != nil {
       rekeyWorkViewState()
       persistWorkViewState()
       return
@@ -1296,17 +1296,17 @@ struct WorkRootListScreen: View, Equatable {
     showWorkViewState(WorkViewStateStore.load(scope: nextScope))
   }
 
-  /// The view's lane ids as the focused computer's rows name them. Until that
+  /// The view's lane ids as the workspace owner's rows name them. Until that
   /// computer has told which folders it has, no id says if its lane is the open
   /// project's: they all stay, and this runs again when it has.
   func rekeyWorkViewState() {
-    guard let machineKey = syncService.focusedMachineKey else { return }
-    let areKnown = syncService.focusedCheckoutsAreKnown
+    guard let machineKey = syncService.workspaceMachineKey else { return }
+    let areKnown = syncService.workspaceCheckoutsAreKnown
     let isOther = { (laneId: String) in !areKnown || syncService.isLaneOfOtherCheckout(laneId) }
     workViewStateBeforeDeeplink = workViewStateBeforeDeeplink?
-      .rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther)
+      .rekeyed(forWorkspaceMachine: machineKey, isLaneOfOtherCheckout: isOther)
     let current = currentWorkViewState
-    let next = current.rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther)
+    let next = current.rekeyed(forWorkspaceMachine: machineKey, isLaneOfOtherCheckout: isOther)
     if next != current { showWorkViewState(next) }
   }
 
@@ -1434,7 +1434,7 @@ struct WorkRootListScreen: View, Equatable {
   /// The project's computer is off, so its chats left the list until it is
   /// back (`MachineRowState.off`), and no other computer has any.
   private var computerIsAway: Bool {
-    inputs.activeProjectId != nil && !inputs.primaryListsWork
+    inputs.activeProjectId != nil && !inputs.workspaceListsWork
       && inputs.remoteMachineRepos.isEmpty && mergedSessions.isEmpty
   }
 
@@ -1443,10 +1443,10 @@ struct WorkRootListScreen: View, Equatable {
     guard inputs.activeProjectId != nil else { return inputs.accountReadEnded }
     // The phone keeps dialing a computer that is off. Nothing is on its way
     // until one of those answers, and that brings its rows back by itself.
-    if !inputs.primaryListsWork { return true }
+    if !inputs.workspaceListsWork { return true }
     // Nor from one that is dialed for minutes: each try would show the loading
     // rows again.
-    if inputs.focusedRowState == .redialing || inputs.focusedRowState == .updating { return true }
+    if !inputs.workspaceRowState.countsOnline { return true }
     switch inputs.workStatus.phase {
     case .hydrating, .syncingInitialData: return false
     case .disconnected: return !inputs.hostConnecting
@@ -1643,7 +1643,7 @@ struct WorkRootListScreen: View, Equatable {
 
   func pushNewChatRoute() {
     // A lane of another folder on this computer opens that folder first.
-    if workParseRemoteLaneId(selectedLaneId)?.machineKey == syncService.focusedMachineKey,
+    if workParseRemoteLaneId(selectedLaneId)?.machineKey == syncService.workspaceMachineKey,
        let lane = laneById[selectedLaneId] {
       startChatInLane(lane)
       return
@@ -1985,7 +1985,7 @@ struct WorkRootListScreen: View, Equatable {
       return
     }
     // Another machine's terminal is not restored at launch: the restore opens
-    // chats and the focused machine's sessions. A launch page is not either:
+    // chats and the workspace owner's sessions. A launch page is not either:
     // no machine knows its id.
     guard let route = new.route, route.remoteTerminal == nil,
           workCloudLaunchId(routeSessionId: route.sessionId) == nil
@@ -1995,7 +1995,7 @@ struct WorkRootListScreen: View, Equatable {
       return
     }
     // Another machine's chat saves its machine, so a launch never reads it
-    // from the focused one.
+    // from the workspace owner.
     let machineKey = route.remoteChat?.machineKey
     syncService.persistOpenWorkSessionRoute(sessionId: route.sessionId, machineKey: machineKey)
     store.setRoute(
@@ -2175,7 +2175,7 @@ struct WorkRootListScreen: View, Equatable {
     guard duoLayout.isWide, duoComposeRoute == nil, let route = openRoute else { return false }
     let key = route.remoteChat?.machineKey
       ?? syncService.remoteChatMachineKey(sessionId: route.sessionId)
-      ?? syncService.focusedMachineKey
+      ?? syncService.workspaceMachineKey
     return syncService.wakingCloudMachineName(fleetKey: key) != nil
       || syncService.cloudWakeFailure(fleetKey: key) != nil
   }
@@ -2431,10 +2431,10 @@ struct WorkRootListScreen: View, Equatable {
 
   @ViewBuilder
   private var workEmptyChats: some View {
-    if computerIsAway, let trouble = inputs.focusedTrouble {
+    if computerIsAway, let trouble = inputs.workspaceTrouble {
       ADEEmptyStateView(
         symbol: "wifi.slash",
-        title: "Can’t reach \(inputs.focusedMachineName)",
+        title: "Can’t reach \(inputs.workspaceMachineName)",
         message: trouble.message ?? "Pair this phone with it again.",
         tint: ADEColor.warning,
         centered: true
@@ -2473,7 +2473,7 @@ struct WorkRootListScreen: View, Equatable {
       ADEEmptyStateView(
         symbol: "terminal",
         title: title,
-        message: inputs.focusedUpdatingLine != nil
+        message: inputs.workspaceUpdatingLine != nil
           ? "Your chats show again as soon as the update finishes."
           : "Your chats show again as soon as it answers",
         centered: true
@@ -2489,7 +2489,7 @@ struct WorkRootListScreen: View, Equatable {
   private var workAwayComputerLine: some View {
     if let title = awayComputerLineTitle {
       let listsItsRows = displaySessions.contains { workParseRemoteLaneId($0.laneId) == nil }
-      let detail = inputs.focusedUpdatingLine != nil
+      let detail = inputs.workspaceUpdatingLine != nil
         ? "These are the chats it last sent. They update again as soon as the update finishes."
         : "These are the chats it last sent."
       WorkAwayComputerLine(title: title, detail: listsItsRows ? detail : nil)
@@ -2508,10 +2508,11 @@ struct WorkRootListScreen: View, Equatable {
 
   private var awayComputerTitle: String? {
     guard inputs.activeProjectId != nil, !inputs.isAccountProjectScope else { return nil }
-    switch inputs.focusedRowState {
+    switch inputs.workspaceRowState {
     case .connected, .off: return nil
-    case .holding, .redialing: return inputs.focusedUpdatingLine ?? "Reconnecting to \(inputs.focusedMachineName)…"
-    case .updating: return inputs.focusedUpdatingLine ?? "Updating \(inputs.focusedMachineName)…"
+    case .cached: return "\(inputs.workspaceMachineName) is offline"
+    case .holding, .redialing: return inputs.workspaceUpdatingLine ?? "Reconnecting to \(inputs.workspaceMachineName)…"
+    case .updating: return inputs.workspaceUpdatingLine ?? "Updating \(inputs.workspaceMachineName)…"
     }
   }
 
@@ -2986,7 +2987,7 @@ struct WorkRootListScreen: View, Equatable {
 
   /// How a terminal a start just made opens, from its row's machine.
   private func startedTerminalOpening(_ session: TerminalSessionSummary) -> WorkStartedTerminalOpening {
-    guard workIsRemoteMachineTerminalRow(session) else { return .focused }
+    guard workIsRemoteMachineTerminalRow(session) else { return .projectLink }
     return startedRemoteTerminalContext(for: session).map(WorkStartedTerminalOpening.streamed) ?? .throughRow(laneId: session.laneId)
   }
 
@@ -3000,7 +3001,7 @@ struct WorkRootListScreen: View, Equatable {
   @ViewBuilder
   private func phoneLaunchTerminalView(_ session: TerminalSessionSummary, handOver: WorkPhoneLaunchHandOver, inColumn: Bool) -> some View {
     switch phoneLaunchTerminalOpening(handOver, session: session) {
-    case .focused:
+    case .projectLink:
       WorkSessionDestinationView(
         sessionId: session.id,
         initialOpeningPrompt: nil,
@@ -3065,7 +3066,7 @@ struct WorkRootListScreen: View, Equatable {
   private func focusedSessionDestinationView(_ route: WorkSessionRoute, inColumn: Bool) -> some View {
 
     // Never another machine's terminal row: it is a roster stub with no PTY,
-    // and its terminal cannot stream from the focused machine.
+    // and its terminal cannot stream from the workspace owner.
     let rosterRow = liveRemoteRosterChat(route)
     // Nor another copy's chat with the same id.
     let listedSession = optimisticSessions[route.sessionId]
@@ -3105,7 +3106,7 @@ struct WorkRootListScreen: View, Equatable {
       sessions: mergedSessions,
       chatSummaries: effectiveChatSummaries,
       archivedSessionIds: sessionPresentation.archivedSessionIds,
-      focusedMachineKey: syncService.focusedMachineKey,
+      workspaceMachineKey: syncService.workspaceMachineKey,
       sharedChatIds: sessionPresentation.sharedChatIds,
       now: Date()
     ))
@@ -3177,7 +3178,7 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   /// Where a chat just started from this phone lives, when that is not the open
-  /// project: another machine, or another copy on the focused one.
+  /// project: another machine, or another copy on the workspace owner.
   private func startedRemoteChat(_ sessionId: String) -> WorkChatCrossProjectContext? {
     syncService.remoteMachineChat(sessionId: sessionId).map(WorkChatCrossProjectContext.init(remote:))
   }
@@ -3223,13 +3224,13 @@ struct WorkRootListScreen: View, Equatable {
           return
         }
         switch startedTerminalOpening(session) {
-        case .focused:
+        case .projectLink:
           optimisticSessions[session.id] = session
           await showNewChatRoute(WorkSessionRoute(sessionId: session.id))
         case .streamed(let remote):
           await showNewChatRoute(WorkSessionRoute(sessionId: session.id, remoteTerminal: remote))
         case .throughRow(let laneId):
-          // Leave the compose page; the open lands once that machine is focused.
+          // Leave the compose page; the open lands once that machine is workspace.
           if duoLayout.isWide { duoComposeRoute = nil } else { path = NavigationPath() }
           openRemoteMachineTerminal(sessionId: session.id, laneId: laneId)
         }
@@ -3329,7 +3330,7 @@ struct WorkRootListScreen: View, Equatable {
       open(workRemoteChatRow(found.chat, in: found.repo))
       return .ready
     }
-    // A computer the person focused: the chat is in its open project.
+    // A computer the person workspace: the chat is in its open project.
     if let local = syncService.localSession(id: chatId) {
       open(local)
       return .ready
@@ -4242,7 +4243,7 @@ struct WorkRootListScreen: View, Equatable {
         ? syncService.machineFleet?.machine(for: machineKey).flatMap { WorkAwayMachine($0) }
         : inputs.awayMachines[machineKey]
     }
-    let factsKey = machineKey ?? workPrimaryMachineFilterId
+    let factsKey = machineKey ?? workOpenCheckoutFilterId
     let linkNote = carriesNote ? away?.note : nil
     let laneNote = namesLane ? facts.notes[laneId] ?? facts.notes[factsKey] : nil
     return WorkRowComputer(

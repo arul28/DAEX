@@ -967,7 +967,7 @@ extension SyncService {
   /// The person's answer to an agent's size request card, and later how the
   /// change ended (`cloud.tier_request_answer`), on the CHAT's own machine:
   /// that machine marks the card answered for every surface and tells the
-  /// agent. Routed by the chat (`chatCommandScope`), never the focused machine.
+  /// agent. Routed by the chat (`chatCommandScope`), never the workspace owner.
   /// `moved`: the chat went with its computer to a new one, and hears it there.
   func answerCloudTierRequest(
     chatSessionId: String,
@@ -995,7 +995,7 @@ extension SyncService {
       let ownScope = seatProjectId == Self.botsScopeProjectId
       let projectId = ownScope ? "" : seatProjectId
       let targetProjectId: String?
-      if let homeFleetKey, homeFleetKey != focusedMachineKey {
+      if let homeFleetKey, homeFleetKey != workspaceMachineKey {
         targetProjectId = syncFleetMarkedProjectId(machineKey: homeFleetKey, projectId: projectId)
       } else {
         targetProjectId = nonEmptyTrimmed(projectId)
@@ -1040,7 +1040,7 @@ extension SyncService {
       throw NSError(domain: "ADE", code: 47, userInfo: [NSLocalizedDescriptionKey: "The new computer isn't connected yet."])
     }
     let fleetKey = cloudFleetKey(accountMachineKey: machineKey)
-    let connected = fleetKey == focusedMachineKey ? connectionState == .connected : machineFleet?.hasLink(fleetKey) == true
+    let connected = fleetKey == workspaceMachineKey ? connectionState == .connected : machineFleet?.hasLink(fleetKey) == true
     if connected { return fleetKey }
     guard await wakeCloudComputer(fleetKey: fleetKey, reason: .userCommand) else {
       throw NSError(domain: "ADE", code: 47, userInfo: [
@@ -1201,7 +1201,7 @@ extension SyncService {
         guard self.cloudRestAnnouncedAt[accountKey] == nil else { return }
         self.cloudRestAnnouncedAt[accountKey] = announcedAt
       }
-      if self?.focusedMachineKey == fleetKey { self?.focusedMachineMayAnswer() }
+      if self?.workspaceMachineKey == fleetKey { self?.workspaceMachineMayAnswer() }
     }
   }
 
@@ -1230,15 +1230,15 @@ extension SyncService {
     timeout: Duration? = nil,
     notePersonStart: Bool? = nil
   ) async -> Bool {
-    cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake chokepoint reason=\(reason.rawValue, privacy: .public) focused=\(fleetKey == self.focusedMachineKey, privacy: .public)")
+    cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake chokepoint reason=\(reason.rawValue, privacy: .public) projectLink=\(fleetKey == self.workspaceMachineKey, privacy: .public)")
     if notePersonStart ?? (reason == .userButton) {
       await cloudNotePersonStart(fleetKey: fleetKey, sync: self)
     }
-    if fleetKey == focusedMachineKey {
+    if fleetKey == workspaceMachineKey {
       if reason == .userButton {
-        return await wakeFocusedCloudMachineForPerson(reason: reason)
+        return await wakeWorkspaceCloudMachineForPerson(reason: reason)
       }
-      return await wakeFocusedCloudMachineIfAsleep(reason: reason)
+      return await wakeWorkspaceCloudMachineIfAsleep(reason: reason)
     }
     return await machineFleet?.connect(
       machineKey: fleetKey,
@@ -1254,7 +1254,7 @@ extension SyncService {
   func isCloudFleetMachineResting(_ fleetKey: String) -> Bool {
     guard isCloudFleetKey(fleetKey),
           !wakingCloudMachineKeys.contains(fleetKey),
-          !(fleetKey == focusedMachineKey && connectionState == .connected),
+          !(fleetKey == workspaceMachineKey && connectionState == .connected),
           machineFleet?.hasLink(fleetKey) != true
     else { return false }
     if let instance = cloudServerInstance(fleetKey: fleetKey) {
@@ -1270,7 +1270,7 @@ extension SyncService {
     let key = accountMachineKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !key.isEmpty else { return false }
     let fleetKey = cloudFleetKey(accountMachineKey: key)
-    if (fleetKey == focusedMachineKey && connectionState == .connected) || machineFleet?.hasLink(fleetKey) == true { return false }
+    if (fleetKey == workspaceMachineKey && connectionState == .connected) || machineFleet?.hasLink(fleetKey) == true { return false }
     if wakingCloudMachineKeys.contains(fleetKey) { return false }
     if let instance = cloudServerInstances.first(where: { $0.machineKey?.lowercased() == key }) {
       return instance.isResting || instance.isGone
@@ -1422,7 +1422,7 @@ extension SyncService {
     setCloudMachines([])
     cloudAccountMachineKeys = nil
     cloudAccountKeyByFleetKey = [:]
-    DeletedFocusedCloudComputer.left = []
+    DeletedWorkspaceCloudComputer.left = []
     clearCloudWakeFailures()
   }
 
@@ -1500,12 +1500,12 @@ extension SyncService {
     let row = cloudSavedChats[index]
     let machineKey = row.machineKey
     // If a live connected machine owns this chat right now, let the live RPC path handle it.
-    // `focusedMachineKey` is a fleet key (`machine:<device>`); the row carries the
+    // `workspaceMachineKey` is a fleet key (`machine:<device>`); the row carries the
     // account machine key, so compare through the account key.
     let computerDeleted = row.computer?.isDeleted == true
-    let focusedAccountKey = focusedMachineKey.flatMap { cloudAccountMachineKey(fleetKey: $0) }
+    let workspaceAccountKey = workspaceMachineKey.flatMap { cloudAccountMachineKey(fleetKey: $0) }
     let hasLiveHost = !computerDeleted
-      && focusedAccountKey?.lowercased() == machineKey.lowercased()
+      && workspaceAccountKey?.lowercased() == machineKey.lowercased()
       && connectionState == .connected
     if hasLiveHost { return false }
     let owner = AccountService.shared.currentPairingAuthorization
@@ -1543,7 +1543,7 @@ extension SyncService {
   /// Why a Work row's own computer can't take a change now; nil when it can.
   /// Prefer `cloudSessionRest(for:)` when a `TerminalSessionSummary` is on hand
   /// so unrouted cross-machine rows resolve against their own machine rather
-  /// than falling back to `focusedMachineKey`.
+  /// than falling back to `workspaceMachineKey`.
   func cloudSessionRest(_ rowId: String) -> CloudSessionRest? {
     guard let saved = savedCloudSession(rowId) else { return nil }
     let fleetKey = cloudFleetKey(accountMachineKey: saved.accountKey)
@@ -1552,8 +1552,8 @@ extension SyncService {
 
   /// Why `session`'s own computer can't take a change now; nil when it can.
   /// Resolves against the session's own fleet key (from its namespaced lane id,
-  /// active route, or focused machine) so unrouted cross-machine or resting
-  /// Cloud rows never inherit `focusedMachineKey`.
+  /// active route, or workspace owner) so unrouted cross-machine or resting
+  /// Cloud rows never inherit `workspaceMachineKey`.
   func cloudSessionRest(for session: TerminalSessionSummary) -> CloudSessionRest? {
     if let copy = cloudSessionCopyRef(rowId: session.id) {
       let fleetKey = cloudFleetKey(accountMachineKey: copy.machineKey)
@@ -1561,10 +1561,10 @@ extension SyncService {
     }
     guard let machineKey = workParseRemoteLaneId(session.laneId)?.machineKey
       ?? remoteChatMachineKey(sessionId: session.id)
-      ?? focusedMachineKey,
+      ?? workspaceMachineKey,
       isCloudFleetKey(machineKey)
     else { return nil }
-    if machineKey == focusedMachineKey {
+    if machineKey == workspaceMachineKey {
       guard connectionState != .connected else { return nil }
     } else if machineFleet?.connection(for: machineKey)?.isLive == true {
       return nil
@@ -1665,7 +1665,7 @@ extension SyncService {
       let fleetKey = cloudFleetKey(accountMachineKey: waiting.accountKey)
       // The socket, not the presented link: a computer that slept while the app
       // was away has not answered yet, and its first minute has not begun.
-      let live = fleetKey == focusedMachineKey ? connectionState == .connected : machineFleet?.hasLink(fleetKey) == true
+      let live = fleetKey == workspaceMachineKey ? connectionState == .connected : machineFleet?.hasLink(fleetKey) == true
       guard live else { continue }
       let backSince = waiting.backSince ?? now
       cloudDeletesWaiting[sessionId] = now.timeIntervalSince(backSince) < 60
@@ -1784,7 +1784,7 @@ extension SyncService {
     }
     // An account switch while it read: the answer is the old account's.
     guard !Task.isCancelled, AccountService.shared.isPairingCommitAuthorized(owner) else { return }
-    let restingFocusedKey = focusedMachineKey.flatMap { isCloudFleetMachineResting($0) ? $0 : nil }
+    let restingFocusedKey = workspaceMachineKey.flatMap { isCloudFleetMachineResting($0) ? $0 : nil }
     let previousReadFailed = cloudServerLastReadFailed
     let nextReadFailed = instances == nil
     cloudServerLastReadFailed = nextReadFailed
@@ -1807,15 +1807,15 @@ extension SyncService {
       noteCloudComputersKnown(true)
       // Note these computers as ADE Cloud: every machine row names them "ADE Cloud".
       CloudLaneComputerLabels.noteServerInstances(cloudServerInstances)
-      // The focused cloud computer is no longer on the account server (not
+      // The workspace cloud computer is no longer on the account server (not
       // listed, or kept as deleted after its own read): the
       // account's machine list still names it until it reads again, and that
       // read is how the phone leaves it (`resolveCloudMachineKeys`).
-      if let focusedKey = focusedMachineKey, isCloudFleetKey(focusedKey),
-         cloudServerInstance(fleetKey: focusedKey)?.isGone ?? true,
-         AccountService.shared.machine(forFleetKey: focusedKey) != nil,
+      if let workspaceLinkKey = workspaceMachineKey, isCloudFleetKey(workspaceLinkKey),
+         cloudServerInstance(fleetKey: workspaceLinkKey)?.isGone ?? true,
+         AccountService.shared.machine(forFleetKey: workspaceLinkKey) != nil,
          // Once per gone computer: a list that still names it never loops the reads.
-         cloudJoinedKeysAsked.insert("gone:\(focusedKey)").inserted {
+         cloudJoinedKeysAsked.insert("gone:\(workspaceLinkKey)").inserted {
         Task { await AccountService.shared.loadMachines() }
       }
       // A computer joined the account since its machine list was read (a
@@ -1842,7 +1842,7 @@ extension SyncService {
       for (_, change) in cloudSavedChatChanges {
         for index in cloudSavedChats.indices { change.apply(to: &cloudSavedChats[index]) }
       }
-      if let machineKey = focusedMachineKey.flatMap({ cloudAccountMachineKey(fleetKey: $0) }) {
+      if let machineKey = workspaceMachineKey.flatMap({ cloudAccountMachineKey(fleetKey: $0) }) {
         showAccountChanges(
           in: cloudSavedChats,
           openMachineKey: machineKey,
@@ -1862,22 +1862,22 @@ extension SyncService {
       resolveCloudMachineKeys()
     }
     machineFleet?.cloudServerChanged()
-    updateFocusedMachineListing()
+    updateWorkspaceMachineListing()
     // It woke somewhere else since the last list: dial it now. Only on that
     // change, so a computer that is up but does not answer is not dialed after
     // each read.
-    if instances != nil, let restingFocusedKey, restingFocusedKey == focusedMachineKey,
+    if instances != nil, let restingFocusedKey, restingFocusedKey == workspaceMachineKey,
        !isCloudFleetMachineResting(restingFocusedKey) {
-      focusedMachineMayAnswer()
+      workspaceMachineMayAnswer()
     }
-    probeFocusedLinkIfCloudComputerRests()
-    leaveDeletedFocusedCloudComputer()
+    probeWorkspaceLinkIfCloudComputerRests()
+    leaveDeletedWorkspaceCloudComputer()
   }
 
   /// Every fleet key that has left this phone's ADE Cloud computer set (a
   /// deleted computer, or one before this build). Only grows (capped): the
   /// live set drops a deleted computer, and this is how the phone still knows
-  /// the focused machine was one.
+  /// the workspace owner was one.
   static let seenCloudFleetKeysDefaultsKey = "ade.cloudFleetKeysSeen.v1"
 
   func rememberSeenCloudFleetKeys(_ keys: Set<String>) {
@@ -1886,12 +1886,12 @@ extension SyncService {
     let fresh = keys.subtracting(seen).sorted()
     guard !fresh.isEmpty else { return }
     seen.append(contentsOf: fresh)
-    // Bounded, but never past the focused machine: it is the one the
+    // Bounded, but never past the workspace owner: it is the one the
     // deleted-computer check needs.
     if seen.count > 500 {
-      let focused = focusedMachineKey.flatMap { seen.contains($0) ? $0 : nil }
+      let projectLink = workspaceMachineKey.flatMap { seen.contains($0) ? $0 : nil }
       seen = Array(seen.suffix(500))
-      if let focused, !seen.contains(focused) { seen.append(focused) }
+      if let projectLink, !seen.contains(projectLink) { seen.append(projectLink) }
     }
     UserDefaults.standard.set(seen, forKey: Self.seenCloudFleetKeysDefaultsKey)
   }
@@ -1908,19 +1908,19 @@ extension SyncService {
     return true
   }
 
-  /// The focused machine was an ADE Cloud computer the account has since
+  /// The workspace owner was an ADE Cloud computer the account has since
   /// deleted: this phone saw it as one, and the account's computers no
   /// longer include it. Its cached lanes and chats belong to a computer
   /// that is gone, so they are not listed.
-  var focusedIsDeletedCloudComputer: Bool {
-    guard let focusedKey = focusedMachineKey, !cloudMachineFleetKeys.contains(focusedKey) else { return false }
-    return (UserDefaults.standard.stringArray(forKey: Self.seenCloudFleetKeysDefaultsKey) ?? []).contains(focusedKey)
+  var workspaceIsDeletedCloudComputer: Bool {
+    guard let workspaceLinkKey = workspaceMachineKey, !cloudMachineFleetKeys.contains(workspaceLinkKey) else { return false }
+    return (UserDefaults.standard.stringArray(forKey: Self.seenCloudFleetKeysDefaultsKey) ?? []).contains(workspaceLinkKey)
   }
 
-  /// The deleted focused computers this launch has left. Once left (and no
+  /// The deleted workspace computers this launch has left. Once left (and no
   /// longer linked), `forgetDeletedCloudComputerPairings` forgets that pairing
-  /// too, focused or not.
-  @MainActor enum DeletedFocusedCloudComputer { static var left: Set<String> = [] }
+  /// too, workspace or not.
+  @MainActor enum DeletedWorkspaceCloudComputer { static var left: Set<String> = [] }
 
   /// The project open on this phone was on an ADE Cloud computer the account
   /// has since deleted (its lane was deleted, here or on another device). A
@@ -1930,38 +1930,24 @@ extension SyncService {
   /// tell yet (still connected, list not loaded) is simply made again. An
   /// offline computer of the person's own is never left this way (it was
   /// never an ADE Cloud computer).
-  func leaveDeletedFocusedCloudComputer() {
+  func leaveDeletedWorkspaceCloudComputer() {
     let account = AccountService.shared
-    guard let focusedKey = focusedMachineKey,
+    guard let workspaceLinkKey = workspaceMachineKey,
           account.machinesState == .loaded,
-          account.machine(forFleetKey: focusedKey) == nil,
-          focusedIsDeletedCloudComputer
+          account.machine(forFleetKey: workspaceLinkKey) == nil,
+          workspaceIsDeletedCloudComputer
     else { return }
     // The relay can hold a deleted computer's link half-open: prove it is
     // gone first. The drop calls this again.
     if connectionState == .connected {
-      probeFocusedLinkIfCloudComputerRests()
+      probeWorkspaceLinkIfCloudComputerRests()
       return
     }
     // Once per computer per launch: a person who opens it again stays.
-    guard DeletedFocusedCloudComputer.left.insert(focusedKey).inserted else { return }
-    // Another live computer takes the focus (its projects stay on the Hub);
-    // with none, the Hub shows instead of the deleted computer's lanes.
-    if let next = machineFleet?.machines.first(where: { $0.hasLink && !isCloudFleetKey($0.machineKey) })?.machineKey {
-      cloudServerLog.notice("cloud_server focused_computer=deleted action=focus_live_machine")
-      Task { @MainActor [weak self] in
-        // The deleted computer is no longer focused: drop its pairing.
-        guard await self?.switchFocus(toMachineKey: next) == true else { return }
-        self?.forgetDeletedCloudComputerPairings()
-      }
-    } else {
-      if !projectHubPresented, activeAccountProjectId == nil {
-        cloudServerLog.notice("cloud_server focused_computer=deleted action=show_hub")
-        showProjectHub()
-      }
-      // Its pairing goes too, or it reconnects to a computer that is gone.
-      forgetDeletedCloudComputerPairings()
-    }
+    guard DeletedWorkspaceCloudComputer.left.insert(workspaceLinkKey).inserted else { return }
+    // Deleting one computer cannot select an unrelated checkout.
+    if !projectHubPresented, activeAccountProjectId == nil { showProjectHub() }
+    forgetDeletedCloudComputerPairings()
   }
 
   /// One computer's own read (`GET /cloud/instances/:id`): 404 is gone; no
@@ -2004,7 +1990,7 @@ extension SyncService {
       let justSlept = waitsForSleep && previous.contains { $0.machineKey == machineKey && $0.saidItRests }
       if justSlept, let box = found {
         let fleetKey = cloudFleetKey(accountMachineKey: machineKey)
-        let isBack = { (fleetKey == self.focusedMachineKey && self.connectionState == .connected) || self.machineFleet?.hasLink(fleetKey) == true }
+        let isBack = { (fleetKey == self.workspaceMachineKey && self.connectionState == .connected) || self.machineFleet?.hasLink(fleetKey) == true }
         var looks = 0
         found = await cloudInstanceAfterAnnouncedSleep(box, pause: {
           looks += 1
@@ -2117,7 +2103,7 @@ extension SyncService {
         guard rows?.isEmpty == false else { continue }
         fleetKey = cloudSavedFleetKey(accountMachineKey: machineKey)
       }
-      guard !skip.contains(fleetKey), fleetKey != focusedMachineKey else { continue }
+      guard !skip.contains(fleetKey), fleetKey != workspaceMachineKey else { continue }
       let projects = cloudSavedRosterProjects(machineKey: machineKey, from: saved)
       guard !projects.isEmpty else { continue }
       // ADE Cloud is one machine to the person: never a computer's own name.
@@ -2126,7 +2112,7 @@ extension SyncService {
     return out
   }
 
-  /// Every lane the phone lists for a repository: the focused project's
+  /// Every lane the phone lists for a repository: the open project's
   /// (when it is that repository) and each other machine's, ADE Cloud's
   /// resting lanes too. A new ADE Cloud lane picks a color none of them uses:
   /// its computer holds only that lane, so only a list of them all can tell
@@ -2193,7 +2179,7 @@ extension SyncService {
   /// ran), pairs the computer once, keeps it in the connected set, and waits
   /// for a live link that reaches that very computer and for its roster to
   /// list the chat in the tabs' project. A launched computer is a fleet
-  /// machine: it never becomes the focused one (`loadProfile` skips cloud
+  /// machine: it never becomes the workspace owner (`loadProfile` skips cloud
   /// pairings). Each end is a named outcome the launch page shows with a
   /// button; no wait is silent. `wake`: the person tapped Wake, so an asleep
   /// computer is woken and given the time it needs to start. `onPhase` says
@@ -2218,13 +2204,13 @@ extension SyncService {
     resolveCloudMachineKeys()
     let fleetKey = cloudFleetKey(accountMachineKey: accountKey)
     let launchProject = accountProject(forLaunchOrigin: origin)
-    // The fleet never dials the focused machine. A launch's computer is not
-    // made the focused one by this build, so only a computer the person
-    // focused themselves (or that an older build promoted) gets here: its own
+    // The fleet never dials the workspace owner. A launch's computer is not
+    // made the workspace owner by this build, so only a computer the person
+    // workspace themselves (or that an older build promoted) gets here: its own
     // link carries it, dialed once as the person's request, with no project
     // switch and no change to the session's automatic reconnects.
-    let focused = fleetKey == focusedMachineKey
-    guard focused || machineFleet != nil else { return finishLaunchGate(.notAnswering, fleetKey: fleetKey, chatId: chatId) }
+    let projectLink = fleetKey == workspaceMachineKey
+    guard projectLink || machineFleet != nil else { return finishLaunchGate(.notAnswering, fleetKey: fleetKey, chatId: chatId) }
     let shares = Self.otherLiveMachineShares(fleetKey: fleetKey, accountMachineKey: accountKey)
     let name = machineFleet?.machine(for: fleetKey)?.name ?? "The cloud computer"
     let waking = wake && !shares ? await beginCloudWakeIfAsleep(fleetKey: fleetKey, reason: wakeReason) : false
@@ -2233,15 +2219,15 @@ extension SyncService {
     if wake, !waking, cloudServerInstance(fleetKey: fleetKey)?.signedOut == true, let refusal = cloudWakeFailure(fleetKey: fleetKey) {
       return finishLaunchGate(.pairingFailed(refusal), fleetKey: fleetKey, chatId: chatId)
     }
-    if focused, !shares {
-      await dialFocusedLinkForPerson()
+    if projectLink, !shares {
+      await dialWorkspaceLinkForPerson()
     } else if !shares, let machine = machineFleet?.machine(for: fleetKey) {
       // A link that stopped retrying or asked for attention: Try again means now.
       var stuck = machine.gaveUp
       if case .needsAttention = machine.state { stuck = true }
       if stuck { machineFleet?.retry(machineKey: fleetKey) }
     }
-    var paired = focused || hasSavedFleetPairing(fleetKey)
+    var paired = projectLink || hasSavedFleetPairing(fleetKey)
     var pairingFailure: String?
     let clock = ContinuousClock()
     var nextPair = clock.now
@@ -2250,9 +2236,9 @@ extension SyncService {
     var lastPhase: CloudLaunchConnectPhase?
     while true {
       if Task.isCancelled { return finishLaunchGate(.cancelled, fleetKey: fleetKey, chatId: chatId) }
-      var look = CloudLaunchGateLook(sharesFleetKey: shares, focused: focused, paired: paired, pairingFailure: pairingFailure)
-      if focused {
-        look.live = connectionState == .connected && focusedMachineKey == fleetKey
+      var look = CloudLaunchGateLook(sharesFleetKey: shares, projectLink: projectLink, paired: paired, pairingFailure: pairingFailure)
+      if projectLink {
+        look.live = connectionState == .connected && workspaceMachineKey == fleetKey
         look.reachesAccountKey = look.live && routeReaches(currentAddress, accountMachineKey: accountKey)
       } else if let fleet = machineFleet {
         look.pinned = fleet.isPinned(fleetKey)
@@ -2260,16 +2246,16 @@ extension SyncService {
         look.reachesAccountKey = look.live && routeReaches(fleet.connection(for: fleetKey)?.liveAddress, accountMachineKey: accountKey)
       }
       if look.live, look.reachesAccountKey, let chatId {
-        look.chatListed = focused
+        look.chatListed = projectLink
           ? localSession(id: chatId) != nil
           : listedRemoteChat(sessionId: chatId)?.repo.machineKey == fleetKey
         // A cloud computer with no live roster yet lists the account's saved
         // rows (MachineFleet `cloudMachineProjects`); those never count.
-        look.chatInLiveRoster = focused
+        look.chatInLiveRoster = projectLink
           ? look.chatListed == true
           : machineFleet?.connection(for: fleetKey)?.rosterProjects.contains { $0.chats.contains { $0.id == chatId } } == true
         look.tabsShowLaunchProject = launchProject.map { project in
-          focused
+          projectLink
             ? activeProjectId != nil && accountProjectForActiveProject()?.id == project.id
             : activeAccountProjectForCloud?.id == project.id
         }
@@ -2320,7 +2306,7 @@ extension SyncService {
     let roster = machineFleet?.connection(for: fleetKey)?.rosterProjects ?? []
     let matched = listedRemoteReposForActiveProject().contains { $0.machineKey == fleetKey }
     let anyProjectLists = chatId.map { id in roster.contains { $0.chats.contains { $0.id == id } } } ?? false
-    cloudServerLog.notice("cloud_launch connect=launched_computer outcome=\(outcome.traceName, privacy: .public) focused=\(fleetKey == self.focusedMachineKey, privacy: .public) roster_projects=\(roster.count, privacy: .public) tabs_project_matched=\(matched, privacy: .public) chat_in_roster=\(anyProjectLists, privacy: .public)")
+    cloudServerLog.notice("cloud_launch connect=launched_computer outcome=\(outcome.traceName, privacy: .public) projectLink=\(fleetKey == self.workspaceMachineKey, privacy: .public) roster_projects=\(roster.count, privacy: .public) tabs_project_matched=\(matched, privacy: .public) chat_in_roster=\(anyProjectLists, privacy: .public)")
     if outcome != .ready {
       CrashReporting.breadcrumb("cloud_launch", message: "connect_\(outcome.traceName)", data: [:])
     }
@@ -2334,12 +2320,12 @@ extension SyncService {
   }
 
   /// The person tapped Open on a launch whose chat lists in another project:
-  /// the tabs open it. A computer the person focused lists its chats from its
+  /// the tabs open it. A computer the person workspace lists its chats from its
   /// own copy; a fleet computer's chats list in the account project's scope.
   func openProjectOfLaunchedChat(accountProjectId: String, instanceId: String) {
     guard let project = AccountProjectStore.shared.liveProjects.first(where: { $0.id == accountProjectId }) else { return }
     if let accountKey = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey,
-       cloudFleetKey(accountMachineKey: accountKey) == focusedMachineKey {
+       cloudFleetKey(accountMachineKey: accountKey) == workspaceMachineKey {
       let copyIds = Set(project.copies.filter { $0.machineKey == accountKey }.map(\.checkoutId))
       if let copy = projects.first(where: { copyIds.contains($0.id) }) {
         selectProject(copy, accountProjectId: project.id)
@@ -2742,7 +2728,7 @@ extension SyncService {
 
   /// Opens a link to an ADE Cloud computer this phone never paired: wakes it
   /// through the account server, waits for the account to list it online,
-  /// then pairs it next to the primary (the primary is never touched).
+  /// then pairs it next to the workspace owner (the workspace owner is never touched).
   /// `.skipped` when it is not one or the account changed meanwhile.
   ///
   /// `waking` says the phone just asked the computer to start. Its last
@@ -2784,7 +2770,7 @@ extension SyncService {
           cloudServerLog.notice("ADE_SYNC_TRACE cloud_pair attempt waking=\(waking) endpoints=\(machine.reachableEndpoints.count)")
           // The caller adds it to the connected set, after it checked that no
           // newer choice was made during the wait.
-          switch await pairAccountMachineAlongsidePrimary(machine, authorization: owner, keepConnected: false) {
+          switch await pairAccountMachineAlongside(machine, authorization: owner, keepConnected: false) {
           case .success: return .started
           case .failure(let failure):
             lastFailure = failure.message
@@ -2889,8 +2875,8 @@ enum CloudLaunchConnectOutcome: Equatable {
 struct CloudLaunchGateLook: Equatable {
   /// Another live account machine maps to the same fleet key.
   var sharesFleetKey = false
-  /// The computer is the focused one: its own link carries it, with no pairing or pin.
-  var focused = false
+  /// The computer is the workspace owner: its own link carries it, with no pairing or pin.
+  var projectLink = false
   /// A saved pairing for the fleet key.
   var paired = false
   var pairingFailure: String?
@@ -2903,7 +2889,7 @@ struct CloudLaunchGateLook: Equatable {
   /// (no chat to list). Read once the link reaches the computer.
   var chatListed: Bool?
   /// The computer's live roster has the chat (not only the account's saved
-  /// rows that stand in before it arrives); the focused computer's open
+  /// rows that stand in before it arrives); the workspace owner's open
   /// project has it.
   var chatInLiveRoster = false
   /// Whether the tabs show the chat's project; nil when the chat's project is not known.
@@ -2927,7 +2913,7 @@ enum CloudLaunchGateStep: Equatable {
 enum CloudLaunchGate {
   static func next(_ look: CloudLaunchGateLook, connectTimedOut: Bool, listTimedOut: Bool) -> CloudLaunchGateStep {
     if look.sharesFleetKey { return .done(.answersAsAnother) }
-    if !look.focused {
+    if !look.projectLink {
       if let failure = look.pairingFailure { return .done(.pairingFailed(failure)) }
       if !look.paired { return connectTimedOut ? .done(.notAnswering) : .pair }
       if !look.pinned { return .pin }
@@ -3095,12 +3081,12 @@ extension SyncService {
     // The computer they go from speaks first: another one can hold a copy of the same project, with the same chats.
     let own: Set<String> = fleetKey.map { [$0] } ?? Set(chatIds.compactMap(cachedChatMachineKey))
     func isOwn(_ machineKey: String?) -> Bool { machineKey.map(own.contains) == true }
-    var lists: [(machineKey: String?, projects: [RemoteRosterProject])] = [(focusedMachineKey, rosterProjectsIncludingOlderChats)]
+    var lists: [(machineKey: String?, projects: [RemoteRosterProject])] = [(workspaceMachineKey, rosterProjectsIncludingOlderChats)]
     lists += (machineFleet?.machines ?? []).map { (machineKey: $0.machineKey, projects: $0.projects) }
     for (machineKey, projects) in lists.filter({ isOwn($0.machineKey) }) + lists.filter({ !isOwn($0.machineKey) }) {
       for project in projects { project.chats.forEach { placeRow($0, on: machineKey) } }
     }
-    personalChatSessions.forEach { placeSummary($0, on: focusedMachineKey) }
+    personalChatSessions.forEach { placeSummary($0, on: workspaceMachineKey) }
     // What this phone opened once can be old; what was read since (`unlistedBorrowers`) goes before it.
     for (id, chat) in chatSummaryCache where unlistedBorrowers[id] == nil || cachedChatMachineKey(id) != nil { placeSummary(chat, on: cachedChatMachineKey(id)) }
     unlistedBorrowers.values.forEach { placeSummary($0.chat, on: $0.machineKey) }
@@ -3118,7 +3104,7 @@ extension SyncService {
 
   /// The computer of a chat this phone opened; nil when nothing here says it any more.
   private func cachedChatMachineKey(_ chatId: String) -> String? {
-    remoteChatMachineKey(sessionId: chatId) ?? (localSession(id: chatId) == nil ? nil : focusedMachineKey)
+    remoteChatMachineKey(sessionId: chatId) ?? (localSession(id: chatId) == nil ? nil : workspaceMachineKey)
   }
 
   private func parents(of chat: AgentChatSessionSummary) -> Set<String> {
@@ -3191,13 +3177,13 @@ extension SyncService {
       projects.filter { $0.booted && (anyProject || workRepoIdentity(originUrl: $0.repoOriginUrl).map(repositories.contains) == true) }.map(\.projectId)
     }
     var found: [(machineKey: String, projectId: String)] = []
-    if let focused = focusedMachineKey, canSendLiveRequests(), supportsRemoteAction(action) {
+    if let projectLink = workspaceMachineKey, canSendLiveRequests(), supportsRemoteAction(action) {
       let listed = rosterProjectsIncludingOlderChats
       // Its own row says whether the open project runs there now.
       let unlisted = activeProjectId.flatMap { id in listed.contains { $0.projectId == id } ? nil : id }
-      found += Set(open(listed) + [unlisted].compactMap { $0 }).map { (focused, $0) }
+      found += Set(open(listed) + [unlisted].compactMap { $0 }).map { (projectLink, $0) }
     }
-    for machine in machineFleet?.machines ?? [] where machine.machineKey != focusedMachineKey && machine.rosterAnswered {
+    for machine in machineFleet?.machines ?? [] where machine.machineKey != workspaceMachineKey && machine.rosterAnswered {
       guard machineFleet?.connection(for: machine.machineKey)?.supportsAction(action) == true else { continue }
       found += open(machine.projects).map { (machine.machineKey, $0) }
     }
@@ -3263,7 +3249,7 @@ extension SyncService {
     guard !liveBorrowedInstances.isEmpty else { return [] }
     let remote = workParseRemoteLaneId(laneId)
     let plainLaneId = remote?.laneId ?? laneId
-    let fleetKey = remote?.machineKey ?? focusedMachineKey
+    let fleetKey = remote?.machineKey ?? workspaceMachineKey
     var chats = chatIds(on: fleetKey, accountMachineKey: fleetKey.flatMap { cloudAccountMachineKey(fleetKey: $0) }, inLane: plainLaneId)
     // Another copy of the project there can hold a lane with this id too: what only that copy holds stays.
     let ownProject = remote == nil && hasLocalLane(id: plainLaneId) ? activeProject.flatMap { rosterProject(for: $0) }?.projectId : remote?.checkoutProjectId
@@ -3306,7 +3292,7 @@ extension SyncService {
   /// The projects this phone lists on one computer (`fleetKey` nil: on any).
   private func listedProjects(on fleetKey: String?) -> [RemoteRosterProject] {
     let machines = (machineFleet?.machines ?? []).filter { fleetKey == nil || $0.machineKey == fleetKey }
-    return (fleetKey == nil || fleetKey == focusedMachineKey ? rosterProjectsIncludingOlderChats : []) + machines.flatMap(\.projects)
+    return (fleetKey == nil || fleetKey == workspaceMachineKey ? rosterProjectsIncludingOlderChats : []) + machines.flatMap(\.projects)
   }
 
   /// The chats this phone knows on one computer (`fleetKey` nil: on any), all of them or those of one lane.
@@ -3319,7 +3305,7 @@ extension SyncService {
     func here(_ machineKey: String?) -> Bool { fleetKey == nil || machineKey == fleetKey }
     var ids = Set<String>()
     for project in listedProjects(on: fleetKey) { ids.formUnion(project.chats.filter { inLane($0.laneId) }.map(\.id)) }
-    if laneId == nil, here(focusedMachineKey) { ids.formUnion(personalChatSessions.map(\.sessionId)) }
+    if laneId == nil, here(workspaceMachineKey) { ids.formUnion(personalChatSessions.map(\.sessionId)) }
     for (id, chat) in chatSummaryCache where inLane(chat.laneId) && here(cachedChatMachineKey(id)) { ids.insert(id) }
     for (id, read) in unlistedBorrowers where inLane(read.chat.laneId) && here(read.machineKey) { ids.insert(id) }
     let accountKey = accountMachineKey?.lowercased()

@@ -11,11 +11,10 @@ import SwiftUI
 // through `onCreated`, and collapses. The hub surfaces a toast; it does NOT
 // navigate into the chat.
 //
-// The picker also lists the projects of the other live machines. Sending to
-// one of those makes its machine primary first (the old primary stays
-// connected), then creates the chat there the same way. The draft stays in the
-// box until the switch succeeds, and the hub keeps the composer on screen
-// while it runs (`onMachineSwitch`), so a failed switch shows its error here.
+// The picker also lists the projects of the other live machines. Sending,
+// starting a shell, or importing a session on one of those runs directly over
+// that machine's peer connection, scoped to the owning project and lane,
+// without switching the workspace owner.
 
 // MARK: - Public surface (the hub depends on these names)
 
@@ -75,9 +74,6 @@ struct HubInlineComposer: View {
   /// Owned by the hub so taps on the list behind the composer can collapse it.
   @Binding var expanded: Bool
   let onCreated: (HubCreatedChat) -> Void
-  /// True while a send is switching the primary machine. The hub keeps the
-  /// composer mounted meanwhile, though the primary is not connected.
-  var onMachineSwitch: (Bool) -> Void = { _ in }
 
   // Composer selection (seeded from the app-wide "last used" record in init so
   // the provider/model onChange handlers don't reset runtimeMode on first
@@ -134,14 +130,14 @@ struct HubInlineComposer: View {
   // auto-create sentinel; both are resolved against the TARGET project on send.
   @State var pickedProjectId: String = ""
   @State var selectedLaneId: String = ""
-  /// The machine of the picked project when it is not the primary one.
+  /// The machine of the picked project when it is not the workspace owner one.
   @State var pickedMachineKey: String?
   /// The picked computer has no copy of the project: Send copies it there
   /// first. `pickedProjectId` is the account project's id meanwhile.
   @State private var copyFirst: WorkCopyFirstPick?
   /// The copy Send asks the person to confirm. The message stays in the box.
   @State private var copySheet: WorkCopyFirstPick?
-  /// A send to another machine is switching the primary and then sending:
+  /// A send to another machine is switching the workspace owner and then sending:
   /// the roster refreshes this causes must not reset the chosen destination.
   @State var holdsDestination = false
 
@@ -177,12 +173,10 @@ struct HubInlineComposer: View {
 
   init(
     expanded: Binding<Bool>,
-    onCreated: @escaping (HubCreatedChat) -> Void,
-    onMachineSwitch: @escaping (Bool) -> Void = { _ in }
+    onCreated: @escaping (HubCreatedChat) -> Void
   ) {
     self._expanded = expanded
     self.onCreated = onCreated
-    self.onMachineSwitch = onMachineSwitch
     var restoredProvider = "claude"
     var restoredModelId = ""
     if let saved = WorkComposerPreferences.load() {
@@ -280,8 +274,19 @@ struct HubInlineComposer: View {
   var pickedProject: MobileProjectSummary? {
     if let copyFirst { return hubAccountCloudSummary(copyFirst.project) }
     if pickedAccountCloud { return accountCloudProject.map(hubAccountCloudSummary) }
-    if pickedMachineKey != nil { return pickedRemoteProject?.asRemoteMachineProjectSummary }
+    if pickedPeerMachineKey != nil { return pickedRemoteProject?.asRemoteMachineProjectSummary }
     return syncService.projects.first { $0.id == pickedProjectId }
+  }
+
+  /// Non-nil when the picked destination lives on a paired peer machine
+  /// (neither the workspace owner nor DAEX Cloud's account-server route).
+  private var pickedPeerMachineKey: String? {
+    guard copyFirst == nil,
+          let key = pickedMachineKey,
+          key != ADECloudMachine.id,
+          key != syncService.workspaceMachineKey
+    else { return nil }
+    return key
   }
 
   private var pickedRemoteMachine: MachineFleet.Machine? {
@@ -332,13 +337,20 @@ struct HubInlineComposer: View {
   }
 
   /// DAEX Cloud takes the files with the start itself, so it needs no computer.
+  /// A peer machine advertises its own capability over its fleet connection.
   private var attachmentsAvailable: Bool {
-    pickedAccountCloud || syncService.supportsViewerRemoteAction("chat.saveTempAttachment")
+    if pickedAccountCloud || copyFirst != nil { return true }
+    if let key = pickedPeerMachineKey {
+      return machineFleet.connection(for: key)?.commandDescriptor(for: "chat.saveTempAttachment")?.policy.allowsPhone == true
+    }
+    return syncService.supportsViewerRemoteAction("chat.saveTempAttachment")
   }
 
   var canUploadAttachments: Bool {
-    // Another machine's project: that machine is checked once it is primary.
-    if pickedMachineKey != nil { return true }
+    if pickedAccountCloud || copyFirst != nil { return true }
+    if let key = pickedPeerMachineKey {
+      return attachmentsAvailable && machineFleet.connection(for: key)?.presentedLink.showsLive == true
+    }
     return attachmentsAvailable
       && syncService.presentedLink.showsLive
   }
@@ -387,6 +399,9 @@ struct HubInlineComposer: View {
         WorkImportSessionScreen(
           lane: target.lane,
           lanes: target.lanes,
+          machineKey: target.peerCheckout?.machineKey,
+          machineLanes: target.peerCheckout == nil ? [] : target.lanes,
+          peerCheckout: target.peerCheckout,
           onCliImported: { session in
             finishImport(target, sessionId: session.id, laneId: session.laneId, isCli: true, provider: session.toolType)
           },
@@ -444,7 +459,7 @@ struct HubInlineComposer: View {
       )
       .environmentObject(syncService)
     }
-    // The pickers read the focused machine's active project (Linear through
+    // The pickers read the workspace owner's active project (Linear through
     // the account when no computer answers); the menu offers them only when
     // that is the picked project (`hubLinearIssuesAvailable`).
     .sheet(isPresented: $linearIssuePickerPresented, onDismiss: { composerFocused = true }) {
@@ -463,7 +478,7 @@ struct HubInlineComposer: View {
 
   /// The computer the picker reads its models from.
   private var pickedCatalogMachine: WorkFreeModelsMachine {
-    guard let key = copyFirst?.candidate.fleetKey ?? pickedMachineKey, !pickedAccountCloud, key != syncService.focusedMachineKey else { return .automatic }
+    guard let key = copyFirst?.candidate.fleetKey ?? pickedMachineKey, !pickedAccountCloud, key != syncService.workspaceMachineKey else { return .automatic }
     return machineFleet.connection(for: key).map { .host($0) } ?? .unreachable
   }
 
@@ -659,7 +674,7 @@ struct HubInlineComposer: View {
     .onChange(of: accountProjects.phase) { _, _ in reconcileDestination() }
     .onChange(of: syncService.presentedLink.showsLive) { _, live in if live { reconcileDestination() } }
     .onChange(of: accountProjects.removedProjects.map(\.id)) { _, _ in reconcileDestination() }
-    // A project added to the account (or read late) is the ADE Cloud pick when there is no primary.
+    // A project added to the account (or read late) is the ADE Cloud pick when no personal computer has it.
     .onChange(of: accountProjects.liveProjects.map(\.id)) { _, _ in reconcileDestination() }
     .onChange(of: cloudStore.account?.needsGitHubForFreeCredits) { _, needsGitHub in
       if needsGitHub != true, errorIsGitHubHold {
@@ -692,8 +707,12 @@ struct HubInlineComposer: View {
         : .init(
           name: pickedMachineName,
           symbol: copyFirst?.candidate.symbol
-            ?? machineSymbol(machineKey: pickedMachineKey ?? syncService.focusedMachineKey, name: pickedMachineName),
-          isLive: copyFirst.map(\.candidate.isLive) ?? (pickedMachineKey != nil || syncService.presentedLink.showsLive)
+            ?? machineSymbol(machineKey: pickedMachineKey ?? syncService.workspaceMachineKey, name: pickedMachineName),
+          isLive: copyFirst.map(\.candidate.isLive) ?? (
+            pickedPeerMachineKey.map { key in
+              machineFleet.connection(for: key)?.presentedLink.showsLive == true || pickedRemoteMachine?.state == .live
+            } ?? syncService.presentedLink.showsLive
+          )
         ),
       // Fixed while a send runs: it switches machines to reach this destination.
       disabled: isSending,
@@ -714,7 +733,7 @@ struct HubInlineComposer: View {
   }
 
   private var pickedMachineName: String {
-    copyFirst?.candidate.name ?? pickedRemoteMachine?.name ?? syncService.focusedMachineDisplayName
+    copyFirst?.candidate.name ?? pickedRemoteMachine?.name ?? syncService.workspaceMachineDisplayName
   }
 
   // MARK: Project and lane
@@ -861,7 +880,7 @@ struct HubInlineComposer: View {
         WorkRunOnRow(
           id: copy.id,
           name: copy.machineName,
-          symbol: machineSymbol(machineKey: copy.machineKey ?? syncService.focusedMachineKey, name: copy.machineName),
+          symbol: machineSymbol(machineKey: copy.machineKey ?? syncService.workspaceMachineKey, name: copy.machineName),
           detail: hubComposerFolderLabel(copy, among: computers) ?? "Connected",
           isSelected: isPicked(copy)
         )
@@ -889,7 +908,7 @@ struct HubInlineComposer: View {
   /// The computers a copy of the project can go to first.
   private func copyFirstMachines(of entry: HubComposerProjectEntry) -> [StartOnCandidate] {
     guard let project = accountProjects.liveProjects.first(where: { $0.id == entry.accountProjectId }) else { return [] }
-    let listed = entry.copies.compactMap { $0.machineKey ?? syncService.focusedMachineKey }
+    let listed = entry.copies.compactMap { $0.machineKey ?? syncService.workspaceMachineKey }
       + offlineMachines(of: entry).map(\.machineKey)
     return workCopyFirstMachines(for: project, syncService: syncService, listed: Set(listed))
   }
@@ -917,7 +936,7 @@ struct HubInlineComposer: View {
   private func offlineMachines(of entry: HubComposerProjectEntry) -> [MachineFleet.Machine] {
     guard entry.accountProjectId != nil, let resolver = syncService.accountProjectResolver() else { return [] }
     return machineFleet.machines.filter { machine in
-      machine.state != .live && machine.machineKey != syncService.focusedMachineKey
+      machine.state != .live && machine.machineKey != syncService.workspaceMachineKey
         && !syncService.isCloudFleetKey(machine.machineKey)
         && machine.projects.contains { project in
           syncService.accountProjectId(
@@ -973,7 +992,7 @@ struct HubInlineComposer: View {
         func matches(_ id: String, _ path: String?) -> Bool {
           id == folder.id || (root != nil && syncNormalizedProjectRootScope(path) == root)
         }
-        if phoneKey == syncService.focusedMachineKey {
+        if phoneKey == syncService.workspaceMachineKey {
           return syncService.projects.first { matches($0.id, $0.rootPath) }?.id
         }
         return machineFleet.machine(for: phoneKey)?.projects.first { matches($0.projectId, $0.rootPath) }?.projectId
@@ -992,7 +1011,7 @@ struct HubInlineComposer: View {
         return
       }
       copyFirst = nil
-      pickedMachineKey = phoneKey == syncService.focusedMachineKey ? nil : phoneKey
+      pickedMachineKey = phoneKey == syncService.workspaceMachineKey ? nil : phoneKey
       pickedProjectId = projectId
       selectedLaneId = workAutoCreateLaneSentinelId
       keepPick()
@@ -1049,50 +1068,183 @@ struct HubInlineComposer: View {
       },
       shell: .init(
         blocked: pickedAccountCloud ? "Pick a computer first" : isAutoCreateLane || selectedLaneId.isEmpty ? "Pick a lane first" : nil,
-        action: { startOnPickedComputer(startShell) }
+        action: { startShellOnPickedComputer() }
       ),
       importSession: .init(
         blocked: pickedMachineIsCloud || copyFirst != nil || pickedProjectId.isEmpty ? "Pick a computer first" : nil,
-        action: { startOnPickedComputer(openImport) }
+        action: { openImportOnPickedComputer() }
       )
     )
   }
 
-  /// Runs `start` with the picked project on the primary machine.
-  private func startOnPickedComputer(_ start: @escaping (MobileProjectSummary) async -> Void) {
+  /// Starts a shell on the picked computer without switching the workspace owner
+  /// when the destination lives on a paired peer machine.
+  private func startShellOnPickedComputer() {
     guard !isSending else { return }
     noteDestinationPick()
     errorMessage = nil
+    errorIsGitHubHold = false
     holdsDestination = true
     busy = true
+    let peerKey = pickedPeerMachineKey
+    let targetProjectId = pickedProjectId
+    let targetRootPath = syncNormalizedProjectRootScope(pickedRemoteProject?.rootPath)
+    let targetLaneId = hubComposerPlainLaneId(selectedLaneId)
+    let laneName = selectedLaneName
     Task { @MainActor in
       defer {
         holdsDestination = false
         busy = false
       }
-      if let key = pickedMachineKey, key != syncService.focusedMachineKey {
-        guard await focusPickedMachine(key) else { return }
-        busy = true
+      if let peerKey {
+        let machineName = machineFleet.machine(for: peerKey)?.name ?? "that computer"
+        guard await ensurePeerMachineConnected(peerKey, machineName: machineName) else { return }
+        if peerKey == syncService.workspaceMachineKey {
+          guard let project = syncService.projects.first(where: { candidate in
+            candidate.id == targetProjectId
+              || (targetRootPath != nil && syncNormalizedProjectRootScope(candidate.rootPath) == targetRootPath)
+          }) else {
+            errorMessage = "\(machineName) no longer has that project."
+            return
+          }
+          pickedMachineKey = nil
+          pickedProjectId = project.id
+          selectedLaneId = targetLaneId
+          keepPick()
+          await startShell(in: project, machineKey: nil, laneId: targetLaneId, laneName: laneName)
+          return
+        }
+        guard let resolved = await resolvePeerProject(
+          machineKey: peerKey,
+          projectId: targetProjectId,
+          normalizedRootPath: targetRootPath,
+          waitForRoster: true
+        ) else {
+          errorMessage = "\(machineName) no longer has that project."
+          return
+        }
+        let isCloudPeer = syncService.isCloudFleetKey(peerKey)
+        let visibleLanes = isCloudPeer
+          ? resolved.project.lanes.filter { ($0.laneType ?? "") != "primary" }
+          : resolved.project.lanes
+        guard let lane = visibleLanes.first(where: { $0.id == targetLaneId }) else {
+          errorMessage = "Pick a lane."
+          return
+        }
+        pickedProjectId = resolved.project.projectId
+        await startShell(
+          in: resolved.project.asRemoteMachineProjectSummary,
+          machineKey: peerKey,
+          laneId: lane.id,
+          laneName: lane.displayName
+        )
+        return
       }
       guard let project = pickedProject else { return }
-      await start(project)
+      await startShell(in: project, machineKey: nil, laneId: targetLaneId, laneName: laneName)
     }
   }
 
-  private func startShell(in project: MobileProjectSummary) async {
-    let laneName = selectedLaneName
+  /// Opens the import browser for the picked computer: peer destinations open
+  /// directly against their explicit checkout without switching the workspace
+  /// owner; workspace-owner projects open in place as before.
+  private func openImportOnPickedComputer() {
+    guard !isSending else { return }
+    noteDestinationPick()
+    errorMessage = nil
+    errorIsGitHubHold = false
+    holdsDestination = true
+    busy = true
+    let peerKey = pickedPeerMachineKey
+    let targetProjectId = pickedProjectId
+    let targetRootPath = syncNormalizedProjectRootScope(pickedRemoteProject?.rootPath)
+    let targetLaneId = hubComposerPlainLaneId(selectedLaneId)
+    Task { @MainActor in
+      defer {
+        holdsDestination = false
+        busy = false
+      }
+      if let peerKey {
+        let machineName = machineFleet.machine(for: peerKey)?.name ?? "that computer"
+        guard await ensurePeerMachineConnected(peerKey, machineName: machineName) else { return }
+        if peerKey == syncService.workspaceMachineKey {
+          guard let project = syncService.projects.first(where: { candidate in
+            candidate.id == targetProjectId
+              || (targetRootPath != nil && syncNormalizedProjectRootScope(candidate.rootPath) == targetRootPath)
+          }) else {
+            errorMessage = "\(machineName) no longer has that project."
+            return
+          }
+          pickedMachineKey = nil
+          pickedProjectId = project.id
+          selectedLaneId = targetLaneId
+          keepPick()
+          await openImport(in: project)
+          return
+        }
+        guard let resolved = await resolvePeerProject(
+          machineKey: peerKey,
+          projectId: targetProjectId,
+          normalizedRootPath: targetRootPath,
+          waitForRoster: true
+        ) else {
+          errorMessage = "\(machineName) no longer has that project."
+          return
+        }
+        pickedProjectId = resolved.project.projectId
+        let repo = workRemoteMachineRepo(
+          resolved.project,
+          machineKey: peerKey,
+          machineName: resolved.machine.name
+        )
+        let projectSummary = resolved.project.asRemoteMachineProjectSummary
+        var rawLanes = resolved.project.lanes.map { $0.asLaneSummary() }
+        if rawLanes.isEmpty,
+           let snapshots = try? await syncService.fetchRemoteLaneSnapshots(
+             repo: repo,
+             timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
+           ) {
+          rawLanes = snapshots.map(\.lane).filter { $0.archivedAt == nil }
+        }
+        let taggedLanes = hubComposerTaggedPeerLanes(rawLanes, in: repo)
+        guard let lane = taggedLanes.first(where: { hubComposerPlainLaneId($0.id) == targetLaneId })
+          ?? workNewChatPrimaryLane(taggedLanes) else {
+          errorMessage = "Can\u{2019}t open \(projectSummary.displayName) right now."
+          return
+        }
+        importTarget = HubImportTarget(
+          project: projectSummary,
+          lane: lane,
+          lanes: taggedLanes,
+          peerCheckout: repo
+        )
+        return
+      }
+      guard let project = pickedProject else { return }
+      await openImport(in: project)
+    }
+  }
+
+  private func startShell(
+    in project: MobileProjectSummary,
+    machineKey: String?,
+    laneId: String,
+    laneName: String
+  ) async {
+    let scopedProjectId = machineKey.map { syncFleetMarkedProjectId(machineKey: $0, projectId: project.id) } ?? project.id
     do {
       let result = try await syncService.startShellSession(
-        laneId: selectedLaneId,
-        targetProjectId: project.id,
+        laneId: laneId,
+        targetProjectId: scopedProjectId,
         targetProjectRootPath: project.rootPath
       )
-      saveLastDestination(projectId: project.id, laneId: selectedLaneId)
+      saveLastDestination(projectId: project.id, laneId: laneId)
       ADEHaptics.success()
       collapse()
       onCreated(HubCreatedChat(
         projectId: project.id, projectRootPath: project.rootPath, projectName: project.displayName,
-        laneName: laneName, sessionId: result.sessionId, isCli: true, provider: "shell"
+        laneName: laneName, sessionId: result.sessionId, isCli: true, provider: "shell",
+        machineKey: machineKey
       ))
     } catch {
       ADEHaptics.error()
@@ -1123,17 +1275,31 @@ struct HubInlineComposer: View {
   private func finishImport(_ target: HubImportTarget, sessionId: String, laneId: String, isCli: Bool, provider: String?) {
     // Imported on another computer: the toast opens it through that one.
     let remote = workParseRemoteLaneId(laneId)
-    let repo = syncService.remoteLaneRepo(laneId: laneId)
-    let id = remote?.laneId ?? laneId
-    let laneName = (repo?.lanes.first { $0.id == id }?.displayName) ?? target.lanes.first { $0.id == id }?.displayName
+    let chatRemote = isCli ? nil : syncService.remoteMachineChat(sessionId: sessionId)
+    let repo = target.peerCheckout ?? syncService.remoteLaneRepo(laneId: laneId)
+    let plainLaneId = hubComposerPlainLaneId(laneId)
+    let laneName = (repo?.lanes.first { hubComposerPlainLaneId($0.id) == plainLaneId }?.displayName)
+      ?? target.lanes.first { hubComposerPlainLaneId($0.id) == plainLaneId }?.displayName
+    let rawMachineKey = target.peerCheckout?.machineKey
+      ?? remote?.machineKey
+      ?? chatRemote?.machineKey
+    let machineKey = rawMachineKey == syncService.workspaceMachineKey ? nil : rawMachineKey
+    let rawProjectId = repo?.projectId ?? chatRemote?.projectId ?? target.project.id
+    let projectId = hubComposerPlainProjectId(rawProjectId)
+    let projectRootPath = repo?.rootPath
+      ?? (chatRemote?.rootPath.isEmpty == false ? chatRemote?.rootPath : nil)
+      ?? target.project.rootPath
     importTarget = nil
     collapse()
     onCreated(HubCreatedChat(
-      projectId: repo?.projectId ?? target.project.id,
-      projectRootPath: repo?.rootPath ?? target.project.rootPath,
+      projectId: projectId,
+      projectRootPath: projectRootPath,
       projectName: target.project.displayName,
       laneName: laneName ?? target.lane.displayName,
-      sessionId: sessionId, isCli: isCli, provider: provider, machineKey: remote?.machineKey
+      sessionId: sessionId,
+      isCli: isCli,
+      provider: provider,
+      machineKey: machineKey
     ))
   }
 
@@ -1323,25 +1489,11 @@ struct HubInlineComposer: View {
     draft = ""
     attachments.removeAll()
     launchIssues.removeAll()
-    // Another machine's project: make that machine primary first, then start.
-    if let key = pickedMachineKey, key != syncService.focusedMachineKey, !pickedAccountCloud {
-      holdsDestination = true
-      busy = true
-      Task {
-        guard await focusPickedMachine(key) else {
-          holdsDestination = false
-          liveSelection.fail(submissionId, message: errorMessage)
-          return
-        }
-        launch(submissionId)
-      }
-      return
-    }
     launch(submissionId)
   }
 
-  /// Starts the held message on the picked destination, whose computer is the
-  /// primary one by now.
+  /// Starts the held message on the picked destination (workspace owner, DAEX
+  /// Cloud account server, or directly across a paired peer machine).
   @MainActor
   private func launch(_ submissionId: UUID) {
     // Gone after a sign-out: nothing starts for the next account.
@@ -1352,11 +1504,18 @@ struct HubInlineComposer: View {
     // The computer this send starts on, saved as the project's next default
     // only when the chat starts.
     let remembered: (machine: String, project: String)? = pickedAccountProject.flatMap { project in
-      AccountService.shared.machine(forFleetKey: pickedMachineKey ?? syncService.focusedMachineKey)
+      AccountService.shared.machine(forFleetKey: pickedMachineKey ?? syncService.workspaceMachineKey)
         .map { (machine: $0.machineKey, project: project.id) }
     }
+    let peerKey = pickedPeerMachineKey
+    if peerKey != nil { holdsDestination = true }
     Task {
-      let started = await submit(submission)
+      let started: Bool
+      if let peerKey {
+        started = await submitOnPeerMachine(submission, machineKey: peerKey)
+      } else {
+        started = await submit(submission)
+      }
       holdsDestination = false
       if started {
         if let remembered { StartOnMemory.remember(remembered.machine, for: remembered.project) }
@@ -1365,6 +1524,297 @@ struct HubInlineComposer: View {
         liveSelection.fail(submissionId, message: errorMessage, isGitHubHold: errorIsGitHubHold)
       }
     }
+  }
+
+  /// Launches a chat, CLI or Lead directly on a paired peer machine via
+  /// `WorkPhoneLaunches` scoped to that machine's owning project and lane,
+  /// without switching the workspace owner connection.
+  @MainActor
+  private func submitOnPeerMachine(
+    _ submission: HubComposerLiveSelection.Submission,
+    machineKey key: String
+  ) async -> Bool {
+    let rawOpener = submission.text
+    let issues = submission.issues
+    let files = workChatInputReadyAttachments(submission.attachments)
+    let rawText = rawOpener.trimmingCharacters(in: .whitespacesAndNewlines)
+    let opener = workChatOutgoingText(rawOpener, attachmentCount: files.count)
+    guard canStart, !opener.isEmpty, !modelId.isEmpty else { return false }
+    errorIsGitHubHold = false
+    let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
+    guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
+      errorMessage = sessionMode == .cli
+        ? "This model is available for chat only. Choose a CLI-capable model."
+        : "This model is available for CLI only. Choose a chat-capable model."
+      return false
+    }
+    let targetProjectId = pickedProjectId
+    let targetRootPath = syncNormalizedProjectRootScope(pickedRemoteProject?.rootPath)
+    let targetLaneId = selectedLaneId
+    let isCloudPeer = syncService.isCloudFleetKey(key)
+    let machineName = machineFleet.machine(for: key)?.name ?? "that computer"
+
+    let request: WorkChatStartRequest
+    do {
+      request = try WorkChatStartRequest.composer(
+        provider: provider,
+        modelId: modelId,
+        reasoningEffort: reasoningEffort,
+        codexFastMode: codexFastMode,
+        fastModeSupported: fastModeSupported,
+        runtimeMode: runtimeMode,
+        copilotContextTier: copilotContextTier,
+        copilotAutoTier: copilotAutoTier,
+        modelOption: selectedModelOption,
+        presetId: nil,
+        accountId: nil,
+        issues: issues,
+        rawText: rawText,
+        opener: opener,
+        cli: sessionMode == .cli,
+        lead: startChoice == .lead,
+        namingSurface: .hubComposer
+      )
+    } catch {
+      ADEHaptics.error()
+      errorMessage = error.localizedDescription
+      return false
+    }
+
+    busy = true
+    errorMessage = nil
+    errorIsGitHubHold = false
+    defer { busy = false }
+
+    guard await ensurePeerMachineConnected(
+      key,
+      machineName: machineName,
+      shouldContinue: { self.liveSelection.submission(submission.id) != nil }
+    ) else {
+      pickedMachineKey = key
+      pickedProjectId = targetProjectId
+      selectedLaneId = targetLaneId
+      return false
+    }
+    guard liveSelection.submission(submission.id) != nil else { return false }
+
+    // Pairing on a phone with no workspace owner can promote this peer to the
+    // workspace owner; match the project there and hand off to `submit`.
+    if key == syncService.workspaceMachineKey {
+      guard let project = syncService.projects.first(where: { candidate in
+        candidate.id == targetProjectId
+          || (targetRootPath != nil && syncNormalizedProjectRootScope(candidate.rootPath) == targetRootPath)
+      }) else {
+        errorMessage = "\(machineName) no longer has that project."
+        return false
+      }
+      pickedMachineKey = nil
+      pickedProjectId = project.id
+      selectedLaneId = targetLaneId
+      keepPick()
+      busy = false
+      return await submit(submission)
+    }
+
+    guard let resolved = await resolvePeerProject(
+      machineKey: key,
+      projectId: targetProjectId,
+      normalizedRootPath: targetRootPath,
+      waitForRoster: true,
+      shouldContinue: { self.liveSelection.submission(submission.id) != nil }
+    ) else {
+      pickedMachineKey = key
+      pickedProjectId = targetProjectId
+      selectedLaneId = targetLaneId
+      errorMessage = "\(machineName) no longer has that project."
+      ADEHaptics.error()
+      return false
+    }
+    guard liveSelection.submission(submission.id) != nil else { return false }
+
+    let peerConnection = machineFleet.connection(for: key)
+    let peerShowsLive = peerConnection?.presentedLink.showsLive == true
+    guard peerShowsLive else {
+      pickedMachineKey = key
+      pickedProjectId = resolved.project.projectId
+      selectedLaneId = targetLaneId
+      errorMessage = syncService.cloudWakeFailure(fleetKey: key) ?? "Can\u{2019}t reach \(resolved.machine.name) right now."
+      ADEHaptics.error()
+      return false
+    }
+    let peerSupportsAttachments = peerConnection?.commandDescriptor(for: "chat.saveTempAttachment")?.policy.allowsPhone == true
+    guard files.isEmpty || peerSupportsAttachments else {
+      errorMessage = "Reconnect to attach images."
+      return false
+    }
+
+    let projectSummary = resolved.project.asRemoteMachineProjectSummary
+    let visibleLanes = isCloudPeer
+      ? resolved.project.lanes.filter { ($0.laneType ?? "") != "primary" }
+      : resolved.project.lanes
+    let plainTargetLaneId = hubComposerPlainLaneId(targetLaneId)
+    let existingLane: LaneSummary?
+    if targetLaneId == workAutoCreateLaneSentinelId {
+      if isCloudPeer {
+        // A live DAEX Cloud lane computer hosts one lane; new cloud lanes start through the account.
+        errorMessage = "Pick a lane."
+        return false
+      }
+      existingLane = nil
+    } else {
+      existingLane = visibleLanes.first { $0.id == plainTargetLaneId }?.asLaneSummary()
+      if existingLane == nil {
+        errorMessage = "Pick a lane."
+        return false
+      }
+    }
+
+    pickedProjectId = resolved.project.projectId
+    let repo = workRemoteMachineRepo(
+      resolved.project,
+      machineKey: key,
+      machineName: resolved.machine.name
+    )
+    let target = WorkChatStartTarget(repo: repo)
+    WorkComposerPreferences.save(composerSelection)
+
+    let plan = WorkPhoneLaunchPlan(
+      kind: request.cliProvider == nil ? .chat : .cli,
+      displayText: opener,
+      sentText: workLaunchChatOpener(opener, issues: issues),
+      files: files,
+      issues: issues.compactMap(\.launchContext),
+      provider: provider,
+      modelId: modelId,
+      existingLane: existingLane,
+      newLaneName: workDeterministicAutoLaneName(from: opener, genericSuffix: workAutoLaneGenericSuffix()),
+      remoteRepo: repo,
+      wakeName: nil,
+      machineName: repo.machineName,
+      // Fleet-marked project id with nil rootPath keeps this peer launch from
+      // colliding with a workspace-owner project that shares an id or path.
+      projectId: target.commandScope.projectId,
+      projectRootPath: nil,
+      originClientId: syncService.pairingDeviceId,
+      lead: request.lead
+    )
+    let syncService = syncService
+    let machine = peerPhoneLaunchMachine(sync: syncService, request: request, target: target)
+    let snapshot = WorkPhoneLaunches.shared.begin(
+      plan,
+      machine: machine,
+      target: target,
+      store: syncService.chatLaunchStore
+    )
+    saveLastDestination(
+      projectId: resolved.project.projectId,
+      laneId: existingLane == nil ? workAutoCreateLaneSentinelId : plainTargetLaneId
+    )
+    ADEHaptics.success()
+    picksLead = false
+    collapse()
+    onCreated(HubCreatedChat(
+      projectId: resolved.project.projectId,
+      projectRootPath: resolved.project.rootPath,
+      projectName: projectSummary.displayName,
+      laneName: snapshot.laneName,
+      sessionId: snapshot.launchId,
+      isCli: request.cliProvider != nil,
+      provider: provider,
+      machineKey: key,
+      opensLaunchPage: true
+    ))
+    return true
+  }
+
+  /// Ensures `key` has a live (or resuming) peer connection without switching
+  /// the workspace owner. Sets `errorMessage` on failure.
+  @MainActor
+  private func ensurePeerMachineConnected(
+    _ key: String,
+    machineName: String,
+    shouldContinue: @MainActor () -> Bool = { true }
+  ) async -> Bool {
+    if machineFleet.connection(for: key)?.presentedLink.showsLive == true {
+      return true
+    }
+    let connected = await machineFleet.connect(
+      machineKey: key,
+      timeout: .seconds(10),
+      wake: true,
+      wakeReason: .userMessage
+    )
+    guard shouldContinue() else { return false }
+    guard connected else {
+      errorMessage = syncService.cloudWakeFailure(fleetKey: key) ?? "Can\u{2019}t reach \(machineName) right now."
+      ADEHaptics.error()
+      return false
+    }
+    return true
+  }
+
+  /// Looks up the picked project on `machineKey`, waiting briefly when a fresh
+  /// peer connection has not received its first roster yet.
+  @MainActor
+  private func resolvePeerProject(
+    machineKey key: String,
+    projectId: String,
+    normalizedRootPath: String?,
+    waitForRoster: Bool,
+    shouldContinue: @MainActor () -> Bool = { true }
+  ) async -> (machine: MachineFleet.Machine, project: RemoteRosterProject)? {
+    func lookup() -> (machine: MachineFleet.Machine, project: RemoteRosterProject)? {
+      guard let machine = machineFleet.machine(for: key),
+            let project = hubComposerMatchingRemoteProject(
+              in: machine.projects,
+              projectId: projectId,
+              normalizedRootPath: normalizedRootPath
+            ) else { return nil }
+      return (machine, project)
+    }
+    if let found = lookup() { return found }
+    guard waitForRoster else { return nil }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+    while ContinuousClock.now < deadline, !Task.isCancelled, shouldContinue() {
+      guard let conn = machineFleet.connection(for: key),
+            conn.presentedLink.showsLive,
+            !conn.rosterAnswered
+      else { break }
+      try? await Task.sleep(for: .milliseconds(150))
+      if let found = lookup() { return found }
+    }
+    return lookup()
+  }
+
+  /// Phone-run launch machine for a peer destination: preserves plain lane ids
+  /// so follow-up commands route via `target`'s fleet-marked project scope
+  /// rather than `remoteReposForActiveProject()`.
+  @MainActor
+  private func peerPhoneLaunchMachine(
+    sync: SyncService,
+    request: WorkChatStartRequest,
+    target: WorkChatStartTarget
+  ) -> WorkPhoneLaunchMachine {
+    var machine = WorkPhoneLaunchMachine.live(
+      sync: sync,
+      request: request,
+      target: target,
+      wake: nil,
+      refreshLanes: {}
+    )
+    let rawCreateLane = machine.createLane
+    machine.createLane = { run in
+      var lane = try await rawCreateLane(run)
+      lane.id = hubComposerPlainLaneId(lane.id)
+      return lane
+    }
+    let rawFindLateLane = machine.findLateLane
+    machine.findLateLane = { run in
+      var lane = try await rawFindLateLane(run)
+      lane.id = hubComposerPlainLaneId(lane.id)
+      return lane
+    }
+    return machine
   }
 
   /// Puts a message that did not start back in this composer, before anything
@@ -1384,54 +1834,12 @@ struct HubInlineComposer: View {
     }
   }
 
-  /// Makes the picked project's machine primary so the chat can be created
-  /// there; the previous primary stays connected. False (with the error set)
-  /// when that machine cannot be reached or does not list the project.
-  @MainActor
-  private func focusPickedMachine(_ key: String) async -> Bool {
-    let machineName = pickedRemoteMachine?.name ?? "that computer"
-    let projectId = pickedProjectId
-    let rootPath = syncNormalizedProjectRootScope(pickedRemoteProject?.rootPath)
-    // The switch reconciles the destination against a roster that may not have
-    // its lanes yet; the lane the user chose belongs to that machine and stays.
-    let laneId = selectedLaneId
-    busy = true
-    errorMessage = nil
-    errorIsGitHubHold = false
-    onMachineSwitch(true)
-    defer { onMachineSwitch(false) }
-    let switched = await syncService.switchFocusKeepingPrevious(toMachineKey: key, wakeReason: .userMessage)
-    busy = false
-    guard switched else {
-      // The switch can retarget the destination mid-way; a retry must still go
-      // to the machine the user picked.
-      pickedMachineKey = key
-      pickedProjectId = projectId
-      selectedLaneId = laneId
-      errorMessage = "Can’t reach \(machineName) right now."
-      return false
-    }
-    // The catalog can name the project by a cached id: match its folder too.
-    guard let project = syncService.projects.first(where: { candidate in
-      candidate.id == projectId
-        || (rootPath != nil && syncNormalizedProjectRootScope(candidate.rootPath) == rootPath)
-    }) else {
-      errorMessage = "\(machineName) no longer has that project."
-      return false
-    }
-    pickedMachineKey = nil
-    pickedProjectId = project.id
-    selectedLaneId = laneId
-    keepPick()
-    return true
-  }
-
   // MARK: Destination resolution
 
   /// An ADE Cloud lane computer exists for its one lane: its main checkout is
   /// left out and no new lane is made there.
   private var pickedMachineIsCloud: Bool {
-    pickedAccountCloud || syncService.isCloudFleetKey(pickedMachineKey ?? syncService.focusedMachineKey)
+    pickedAccountCloud || syncService.isCloudFleetKey(pickedMachineKey ?? syncService.workspaceMachineKey)
   }
 
   /// What runs DAEX Cloud's free default again: the pick, its answer, a start ending.
@@ -1476,7 +1884,7 @@ struct HubInlineComposer: View {
     useCloudModel(provider: pick.provider, modelId: pick.modelId)
   }
 
-  /// A fresh composer (no saved pick, nothing chosen) on the focused
+  /// A fresh composer (no saved pick, nothing chosen) on the workspace
   /// computer takes that computer's launch defaults, so it never shows a
   /// provider the person hasn't signed in to. DAEX Cloud has its own default.
   @MainActor
@@ -1644,7 +2052,7 @@ struct HubInlineComposer: View {
   func lanes(forProjectId id: String) -> [RemoteRosterLane] {
     if pickedAccountCloud { return accountCloudLanes(accountProjectId: id) }
     let lanes: [RemoteRosterLane]
-    if pickedMachineKey != nil {
+    if pickedPeerMachineKey != nil {
       lanes = pickedRemoteMachine?.projects.first { $0.projectId == id }?.lanes ?? []
     } else {
       guard !id.isEmpty, let project = syncService.projects.first(where: { $0.id == id }) else { return [] }
@@ -1692,7 +2100,7 @@ struct HubInlineComposer: View {
   private func returnToKeptPick(isRemoved: (MobileProjectSummary, String?) -> Bool) {
     let live = syncService.presentedLink.showsLive ? syncService.projects.filter { !isRemoved($0, nil) } : []
     if let kept = liveSelection.keptPick {
-      let key = kept.machineKey == syncService.focusedMachineKey ? nil : kept.machineKey
+      let key = kept.machineKey == syncService.workspaceMachineKey ? nil : kept.machineKey
       let isHere: Bool
       if key == ADECloudMachine.id {
         isHere = cloudProjects.contains { $0.id == kept.projectId }
@@ -1757,8 +2165,8 @@ struct HubInlineComposer: View {
       pickedProjectId = ""
     }
     if let key = pickedMachineKey {
-      if key == syncService.focusedMachineKey {
-        // That machine became primary: the same project id names it there.
+      if key == syncService.workspaceMachineKey {
+        // The picked checkout is now open on its own project link.
         pickedMachineKey = nil
       } else if pickedRemoteProject != nil {
         if !isAutoCreateLane, !lanesForPickedProject.contains(where: { $0.id == selectedLaneId }) {
@@ -1776,8 +2184,17 @@ struct HubInlineComposer: View {
       ? syncService.projects.filter { !isRemoved($0, nil) }
       : []
     guard !projects.isEmpty else {
-      // No primary to start on (none, or it is unreachable): ADE Cloud,
-      // for the open project when the account has it.
+      // Prefer a reachable computer to a new cloud launch. Keep the user's
+      // last computer for that project when it still offers a live checkout.
+      if let entry = composerEntries.first(where: { $0.copies.contains { !$0.isCloud } }) {
+        var local = entry
+        local.copies.removeAll { $0.isCloud }
+        if let copy = hubComposerDefaultCopy(local) {
+          move(to: copy)
+          selectedLaneId = defaultLaneId(forProjectId: copy.project.id)
+          return
+        }
+      }
       let live = cloudProjects
       let active = syncService.activeProject
       let openProject = active?.accountProjectId.flatMap { id in live.first { $0.id == id } }
@@ -1995,11 +2412,12 @@ final class HubComposerLiveSelection: WorkPendingSubmissionStore {
   }
 }
 
-/// A session import opened from the composer: its project, on the primary
-/// machine by then, and the lane the scan starts from.
+/// A session import opened from the composer: its project, its lane, and
+/// (for a peer machine) the explicit peer checkout target.
 struct HubImportTarget: Identifiable {
   let id = UUID()
   let project: MobileProjectSummary
   let lane: LaneSummary
   let lanes: [LaneSummary]
+  var peerCheckout: WorkRemoteMachineRepo? = nil
 }

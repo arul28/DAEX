@@ -225,7 +225,7 @@ enum ProviderAccountProvider: String, CaseIterable, Identifiable {
 
 // MARK: - Host calls
 
-/// A machine the phone can manage accounts on: the primary connection
+/// A machine the phone can manage accounts on: the project connection
 /// (`SyncService`) or the light roster connection to another paired machine
 /// (`MachineConnection`). The account commands are machine-wide (runtime
 /// scope), so they need no project on either.

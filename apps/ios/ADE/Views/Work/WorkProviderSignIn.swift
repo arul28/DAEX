@@ -162,7 +162,7 @@ enum WorkSignedOutAgents {
 
   /// Names a computer: hashed.
   private static func entry(_ provider: String, on host: ProviderAccountsHost) -> String? {
-    let machine = (host as? SyncService)?.focusedMachineKey ?? (host as? MachineConnection)?.machineKey
+    let machine = (host as? SyncService)?.workspaceMachineKey ?? (host as? MachineConnection)?.machineKey
     guard let machine else { return nil }
     return DpopKeyService.sha256Hex("\(machine)|\(provider.lowercased())")
   }

@@ -28,7 +28,7 @@ struct FilesRootInputs: Equatable {
   var projectIconDataUrl: String?
   var hasHostProfile = false
   var needsRelayAuthorization = false
-  /// `SyncService.isReachingFocusedComputer`.
+  /// `SyncService.isReachingWorkspaceOwner`.
   var isReachingComputer = false
   /// Another computer's workspace is usable while that computer is live
   /// (`canUseLiveFileActions`). With the open computer's other folders of the
@@ -39,9 +39,9 @@ struct FilesRootInputs: Equatable {
   /// The other computers that are off (`showsOffline`), sorted.
   var offlineMachineKeys: [String] = []
   /// The open project's own computer. A DAEX Cloud computer is never off.
-  var focusedMachineIsOffline = false
-  var focusedMachineKey: String?
-  var focusedMachineName = ""
+  var workspaceOwnerIsOffline = false
+  var workspaceMachineKey: String?
+  var workspaceMachineName = ""
   /// Why that computer is not reached, while it is not.
   var connectionError: String?
 
@@ -65,19 +65,19 @@ struct FilesRootInputs: Equatable {
     projectIconDataUrl = sync.projects.first { $0.id == sync.activeProjectId }?.iconDataUrl
     hasHostProfile = sync.activeHostProfile != nil
     needsRelayAuthorization = sync.relayAuthorizationRequirement != nil
-    isReachingComputer = sync.isReachingFocusedComputer
+    isReachingComputer = sync.isReachingWorkspaceOwner
     liveMachineKeys = sync.machineFleet?.liveMachineKeys ?? []
-    if isConnected { liveMachineKeys += sync.focusedMachineOtherCheckouts().map(\.id) }
+    if isConnected { liveMachineKeys += sync.workspaceMachineOtherCheckouts().map(\.id) }
     let machineKeys = (sync.machineFleet?.machines ?? []).map(\.machineKey)
     machineLinks = Dictionary(
       machineKeys.map { ($0, sync.laneComputerLink(workRemoteLaneId(machineKey: $0, laneId: "any"))) },
       uniquingKeysWith: { first, _ in first }
     )
     offlineMachineKeys = (sync.machineFleet?.machines ?? []).filter(\.showsOffline).map(\.machineKey).sorted()
-    focusedMachineIsOffline = sync.focusedMachineShowsOffline
-    focusedMachineKey = sync.focusedMachineKey
-    focusedMachineName = sync.focusedMachineDisplayName
-    if focusedMachineIsOffline || connectionState != .connected || needsRelayAuthorization {
+    workspaceOwnerIsOffline = sync.workspaceMachineShowsOffline
+    workspaceMachineKey = sync.workspaceMachineKey
+    workspaceMachineName = sync.workspaceMachineDisplayName
+    if workspaceOwnerIsOffline || connectionState != .connected || needsRelayAuthorization {
       // Kept from the drop on, so the notice has its reason when it comes.
       // Each automatic try clears the text first: the last one stays until the
       // next, or the notice would change every half minute.
@@ -268,17 +268,17 @@ struct FilesRootContent: View, Equatable {
 
   /// The workspace is on another computer, and that one is off.
   func isOnOfflineMachine(_ workspace: FilesWorkspace) -> Bool {
-    guard !isOnFocusedMachine(workspace), let remote = workParseRemoteLaneId(workspace.id) else { return false }
+    guard !isOnWorkspaceOwner(workspace), let remote = workParseRemoteLaneId(workspace.id) else { return false }
     return inputs.offlineMachineKeys.contains(remote.machineKey)
   }
 
   /// The project's own computer has it: in the open folder, or in another
   /// folder of the repository there, which the same link reads.
-  private func isOnFocusedMachine(_ workspace: FilesWorkspace) -> Bool {
+  private func isOnWorkspaceOwner(_ workspace: FilesWorkspace) -> Bool {
     guard workspace.machineName != nil, let remote = workParseRemoteLaneId(workspace.id) else {
       return workspace.machineName == nil
     }
-    return remote.machineKey == inputs.focusedMachineKey
+    return remote.machineKey == inputs.workspaceMachineKey
   }
 
   /// Why the workspace of an open file is not listed. Nil while it may come.
@@ -299,14 +299,14 @@ struct FilesRootContent: View, Equatable {
   /// The saved list stays, and says why it is not the computer's own. Not over
   /// a tree of another computer, which works.
   private var refreshFailure: String? {
-    guard inputs.focusedMachineIsOffline, let workspace = selectedWorkspace, isOnFocusedMachine(workspace) else { return nil }
-    return "Couldn’t refresh workspaces: \(focusedMachineFailure)"
+    guard inputs.workspaceOwnerIsOffline, let workspace = selectedWorkspace, isOnWorkspaceOwner(workspace) else { return nil }
+    return "Couldn’t refresh workspaces: \(workspaceMachineFailure)"
   }
 
-  private var focusedMachineFailure: String {
+  private var workspaceMachineFailure: String {
     if let error = inputs.connectionError { return error }
-    let isOffline = inputs.focusedMachineIsOffline || inputs.connectionState.isHostUnreachable
-    return "\(inputs.focusedMachineName) \(isOffline ? "is offline" : "did not answer")"
+    let isOffline = inputs.workspaceOwnerIsOffline || inputs.connectionState.isHostUnreachable
+    return "\(inputs.workspaceMachineName) \(isOffline ? "is offline" : "did not answer")"
   }
 
   private func retryWorkspaces(reconnects: Bool) {
@@ -378,7 +378,7 @@ struct FilesRootContent: View, Equatable {
   var filesNoWorkspaceState: some View {
     let needsPairing = !inputs.hasHostProfile
     // A computer that is off is dialed again and again behind the message.
-    let isConnecting = isReconnecting || (!inputs.needsRelayAuthorization && !inputs.focusedMachineIsOffline
+    let isConnecting = isReconnecting || (!inputs.needsRelayAuthorization && !inputs.workspaceOwnerIsOffline
       && (inputs.connectionState == .connecting || inputs.isReachingComputer))
     if isConnecting && !needsPairing {
       ADELoadingStateView(title: "Connecting…")
@@ -387,7 +387,7 @@ struct FilesRootContent: View, Equatable {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
       let isDisconnected = needsPairing
-        || inputs.focusedMachineIsOffline
+        || inputs.workspaceOwnerIsOffline
         || inputs.connectionState.isHostUnreachable
         || (!canUseLiveFileActions && filesStatus.phase == .disconnected)
       let state = noWorkspaceTexts(needsPairing: needsPairing, isDisconnected: isDisconnected)
@@ -429,7 +429,7 @@ struct FilesRootContent: View, Equatable {
       )
     }
     let listFailure = errorMessage ?? filesStatus.lastError
-    let failure = isDisconnected ? (inputs.connectionError ?? listFailure ?? focusedMachineFailure) : listFailure
+    let failure = isDisconnected ? (inputs.connectionError ?? listFailure ?? workspaceMachineFailure) : listFailure
     if let failure {
       return NoWorkspaceTexts(title: "Couldn’t load workspaces: \(failure)", action: "Retry")
     }
@@ -478,8 +478,8 @@ struct FilesRootContent: View, Equatable {
   }
 
   private func filesTreeStateCard(_ workspace: FilesWorkspace, failure: String?) -> some View {
-    let offline = failure != nil && isOnFocusedMachine(workspace)
-      && (inputs.connectionState.isHostUnreachable || inputs.focusedMachineIsOffline)
+    let offline = failure != nil && isOnWorkspaceOwner(workspace)
+      && (inputs.connectionState.isHostUnreachable || inputs.workspaceOwnerIsOffline)
     return ADEEmptyStateView(
       symbol: failure == nil ? "folder" : "exclamationmark.triangle.fill",
       title: failure == nil ? "Empty workspace" : "Couldn’t load files",
@@ -508,7 +508,7 @@ struct FilesRootContent: View, Equatable {
   /// off, no skeleton stands for rows that cannot come.
   private func treePhase(_ workspace: FilesWorkspace) -> FilesTreeModel.RootPhase {
     let phase = treeModel.rootPhase
-    let isOffline = isOnFocusedMachine(workspace) ? inputs.focusedMachineIsOffline : isOnOfflineMachine(workspace)
+    let isOffline = isOnWorkspaceOwner(workspace) ? inputs.workspaceOwnerIsOffline : isOnOfflineMachine(workspace)
     return phase == .loading && isOffline ? .failed("") : phase
   }
 
@@ -771,7 +771,7 @@ struct FilesRootContent: View, Equatable {
         workspaces: workspaces,
         lanes: lanes,
         selectedWorkspaceId: selectedWorkspaceBinding,
-        focusedMachineKey: syncService.focusedMachineKey,
+        workspaceMachineKey: syncService.workspaceMachineKey,
         offlineMachineKeys: Set(inputs.offlineMachineKeys),
         cloudLanesAtRest: { cloudLanesAtRest() }
       )

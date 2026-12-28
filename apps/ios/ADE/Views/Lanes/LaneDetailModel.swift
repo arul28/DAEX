@@ -166,10 +166,9 @@ final class LaneDetailModel {
   private init(laneId: String, sync: SyncService) {
     self.laneId = laneId
     self.sync = sync
-    // Another computer's lane has no saved copy on the phone.
-    guard workParseRemoteLaneId(laneId) == nil,
+    guard let address = try? sync.laneDetailAddress(laneId),
           let saved = sync.firstFrameRead({
-            ($0.fetchLaneDetail(laneId: laneId), $0.fetchPullRequestListItems(forLane: laneId))
+            ($0.cachedLaneDetail(at: address), address.routed ? [] : $0.fetchPullRequestListItems(forLane: address.plainId))
           }) else { return }
     lastRead = saved.value.0
     detail = saved.value.0

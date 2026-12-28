@@ -32,7 +32,7 @@ enum MachineDesktopSceneState: Equatable {
 /// Which live socket carries commands and video for a machine desktop target.
 enum MachineDesktopTransportRoute: Equatable {
   case disconnected
-  case focused
+  case projectLink
   case fleet
 
   var isConnected: Bool { self != .disconnected }
@@ -49,7 +49,7 @@ enum MachineDesktopStreamAction: Equatable {
   /// Underlying socket dropped: release control and clean up local stream state
   /// without tearing down the player view tree or stopping the host display.
   case handleDisconnect
-  /// Live socket switched between focused and fleet connections: release
+  /// Live socket switched between workspace and fleet connections: release
   /// control, re-register handlers on the new socket, and re-subscribe.
   case restartForRouteChange
 }
@@ -431,8 +431,8 @@ final class MachineDesktopPlayerController: ObservableObject {
   // MARK: - Internals
 
   private func currentRoute() -> MachineDesktopTransportRoute {
-    if target.host.key == service.focusedMachineKey {
-      return service.connectionState == .connected ? .focused : .disconnected
+    if target.host.key == service.workspaceMachineKey {
+      return service.connectionState == .connected ? .projectLink : .disconnected
     }
     if let fleet {
       return fleet.hasLink(target.host.key) ? .fleet : .disconnected

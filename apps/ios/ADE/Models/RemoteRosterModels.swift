@@ -988,24 +988,41 @@ extension RemoteRosterProject {
     if let head = patch.head { next.apply(head: head) }
     var rows = next.chats
     if let upserts = patch.chats, !upserts.isEmpty {
-      var indexById: [String: Int] = [:]
-      for (index, chat) in rows.enumerated() { indexById[chat.id] = index }
-      for chat in upserts {
-        if let index = indexById[chat.id] {
-          rows[index] = chat
-        } else {
-          indexById[chat.id] = rows.count
-          rows.append(chat)
+      if upserts.count <= 4 {
+        for chat in upserts {
+          if let index = rows.lastIndex(where: { $0.id == chat.id }) {
+            rows[index] = chat
+          } else {
+            rows.append(chat)
+          }
+        }
+      } else {
+        var indexById: [String: Int] = [:]
+        indexById.reserveCapacity(rows.count + upserts.count)
+        for index in rows.indices { indexById[rows[index].id] = index }
+        for chat in upserts {
+          if let index = indexById[chat.id] {
+            rows[index] = chat
+          } else {
+            indexById[chat.id] = rows.count
+            rows.append(chat)
+          }
         }
       }
     }
     if let removed = patch.removedChatIds, !removed.isEmpty {
-      let removedIds = Set(removed)
-      rows.removeAll { removedIds.contains($0.id) }
+      if removed.count == 1 {
+        let removedId = removed[0]
+        rows.removeAll { $0.id == removedId }
+      } else {
+        let removedIds = Set(removed)
+        rows.removeAll { removedIds.contains($0.id) }
+      }
     }
     if let order = patch.order {
       var byId: [String: RemoteRosterChat] = [:]
-      for chat in rows { byId[chat.id] = chat }
+      byId.reserveCapacity(rows.count)
+      for index in rows.indices { byId[rows[index].id] = rows[index] }
       // The host's order is authoritative. An id this app does not hold is an
       // identity chat it filtered out, so it is skipped.
       rows = order.compactMap { byId[$0] }
@@ -1049,27 +1066,49 @@ func rosterChangedProjectIds(
 /// name — so the projects that need the user float to the top. Each
 /// project's newest activity is read once, before sorting.
 func rosterHubOrdered(_ projects: [RemoteRosterProject]) -> [RemoteRosterProject] {
-  let keyed = projects.map { project in
-    // A plain loop: the lazy `compactMap().max()` costs twice as much here.
-    var newest: String?
-    for chat in project.chats {
-      guard let at = chat.lastActivityAt else { continue }
-      if newest.map({ at > $0 }) ?? true { newest = at }
-    }
-    return (project: project, attention: project.attentionCount > 0, activity: newest ?? project.lastOpenedAt ?? "")
+  guard projects.count > 1 else { return projects }
+  let newestByProject = RosterProjectIndexCache.shared.newestActivities(for: projects)
+  var keys: [(index: Int, attention: Bool, activity: String)] = []
+  keys.reserveCapacity(projects.count)
+  for index in projects.indices {
+    keys.append((
+      index: index,
+      attention: projects[index].attentionCount > 0,
+      activity: newestByProject[index] ?? projects[index].lastOpenedAt ?? ""
+    ))
   }
-  return keyed.sorted { lhs, rhs in
+  func isOrderedBefore(
+    _ lhs: (index: Int, attention: Bool, activity: String),
+    _ rhs: (index: Int, attention: Bool, activity: String)
+  ) -> Bool {
     if lhs.attention != rhs.attention {
       return lhs.attention
     }
     if lhs.activity != rhs.activity {
       return lhs.activity > rhs.activity
     }
-    return lhs.project.displayName.localizedCaseInsensitiveCompare(rhs.project.displayName) == .orderedAscending
-  }.map(\.project)
+    return projects[lhs.index].displayName.localizedCaseInsensitiveCompare(
+      projects[rhs.index].displayName
+    ) == .orderedAscending
+  }
+  var alreadyOrdered = true
+  for index in 1..<keys.count {
+    if isOrderedBefore(keys[index], keys[index - 1]) {
+      alreadyOrdered = false
+      break
+    }
+  }
+  if alreadyOrdered { return projects }
+  keys.sort(by: isOrderedBefore)
+  var ordered: [RemoteRosterProject] = []
+  ordered.reserveCapacity(projects.count)
+  for key in keys {
+    ordered.append(projects[key.index])
+  }
+  return ordered
 }
 
-/// `rosterApplyDelta` for the focused connection's Hub roster: the applied
+/// `rosterApplyDelta` for the project connection's Hub roster: the applied
 /// projects come back without identity chats and in `rosterHubOrdered` order.
 func rosterHubApplyDelta(
   current: [RemoteRosterProject],
@@ -1156,10 +1195,11 @@ extension RemoteRosterChat {
   /// Identity sessions (currently the per-project CTO) have their own tab and
   /// attention endpoint. They are never ordinary Work or Hub rows.
   var isIdentityChat: Bool {
-    guard let identityKey = identityKey?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-      return false
+    guard let identityKey, !identityKey.isEmpty else { return false }
+    if identityKey.first?.isWhitespace == true || identityKey.last?.isWhitespace == true {
+      return !identityKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    return !identityKey.isEmpty
+    return true
   }
 
   /// Only explicit chat tool types stream the chat-event surface. An unknown or
@@ -1168,10 +1208,18 @@ extension RemoteRosterChat {
   /// sessions have no chat JSONL). The activation/terminal path handles both
   /// kinds, so it is the safe default.
   var isChatTool: Bool {
-    let raw = toolType?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-      .lowercased() ?? ""
-    guard !raw.isEmpty else { return false }
+    guard let toolType, !toolType.isEmpty else { return false }
+    if toolType == "claude-chat" || toolType == "codex-chat" || toolType == "cursor" || toolType == "chat" {
+      return true
+    }
+    if toolType == "claude" || toolType == "codex" {
+      return false
+    }
+    let trimmed = (toolType.first?.isWhitespace == true || toolType.last?.isWhitespace == true)
+      ? toolType.trimmingCharacters(in: .whitespacesAndNewlines)
+      : toolType
+    guard !trimmed.isEmpty else { return false }
+    let raw = trimmed.utf8.allSatisfy({ $0 < 65 || $0 > 90 }) ? trimmed : trimmed.lowercased()
     return raw == "cursor"
       || raw.hasSuffix("-chat")
       || raw == "chat"
@@ -1193,10 +1241,18 @@ extension RemoteRosterChat {
   var needsAttention: Bool {
     guard awaitingInput == true || status == .awaiting || status == .failed else { return false }
     if isChatTool { return true }
-    let parentId = chatSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if !parentId.isEmpty && parentId != id { return true }
-    let raw = toolType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-    return status == .awaiting && exitCode == nil && Self.agentCliToolTypes.contains(raw)
+    if let rawParent = chatSessionId, !rawParent.isEmpty {
+      let parentId = (rawParent.first?.isWhitespace == true || rawParent.last?.isWhitespace == true)
+        ? rawParent.trimmingCharacters(in: .whitespacesAndNewlines)
+        : rawParent
+      if !parentId.isEmpty && parentId != id { return true }
+    }
+    guard status == .awaiting, exitCode == nil, let toolType, !toolType.isEmpty else { return false }
+    let trimmed = (toolType.first?.isWhitespace == true || toolType.last?.isWhitespace == true)
+      ? toolType.trimmingCharacters(in: .whitespacesAndNewlines)
+      : toolType
+    let raw = trimmed.utf8.allSatisfy({ $0 < 65 || $0 > 90 }) ? trimmed : trimmed.lowercased()
+    return Self.agentCliToolTypes.contains(raw)
   }
 
   var isRunning: Bool {
@@ -1259,7 +1315,14 @@ extension RemoteRosterProject {
   func excludingIdentityChats() -> RemoteRosterProject {
     // Every roster delta runs this over every project; almost none holds an
     // identity chat, and without one there are no descendants to drop either.
-    guard chats.contains(where: \.isIdentityChat) else { return self }
+    var hasIdentity = false
+    for index in chats.indices {
+      if chats[index].isIdentityChat {
+        hasIdentity = true
+        break
+      }
+    }
+    guard hasIdentity else { return self }
     var identitySessionIds = Set(chats.filter(\.isIdentityChat).map(\.id))
     var identityDescendantAdded = true
     while identityDescendantAdded {
@@ -1652,6 +1715,7 @@ final class RosterChatLiveMetaStore {
   /// Forget everything (an account left the phone): rows fall back to their own values.
   func removeAll() {
     metas.removeAll()
+    RosterProjectIndexCache.shared.removeAll()
     for (id, entry) in boxes {
       if let box = entry.value {
         if box.meta != nil { box.meta = nil }
@@ -1703,6 +1767,354 @@ private struct RosterChatChange {
   let new: RemoteRosterChat
 }
 
+/// Per-project CoW-buffer-keyed index for `rosterHubOrdered` and
+/// `rosterTimeOrderHolds`. Because unchanged projects keep the exact same
+/// `[RemoteRosterChat]` CoW backing buffer across deltas, matching by live
+/// buffer identity is O(1) and avoids scanning thousands of unchanged chats
+/// on every 250 ms streaming delta.
+private struct RosterChatTimeEntry {
+  let time: String
+  let localOffset: Int
+  let working: Bool
+}
+
+private final class RosterProjectSortedIndex {
+  let sortedByActivity: [RosterChatTimeEntry]
+  /// Nil when no chat in the project has a non-nil `lifecycleUpdatedAt`, so
+  /// `lifecycleUpdatedAt ?? lastActivityAt ?? ""` equals `sortedByActivity`.
+  let sortedByLifecycle: [RosterChatTimeEntry]?
+
+  init(chats: [RemoteRosterChat]) {
+    var byActivity: [RosterChatTimeEntry] = []
+    byActivity.reserveCapacity(chats.count)
+    var hasLifecycleOverride = false
+    for index in chats.indices {
+      if chats[index].lifecycleUpdatedAt != nil { hasLifecycleOverride = true }
+      byActivity.append(RosterChatTimeEntry(
+        time: chats[index].lastActivityAt ?? "",
+        localOffset: index,
+        working: chats[index].status == .running
+      ))
+    }
+    byActivity.sort { $0.time < $1.time }
+    self.sortedByActivity = byActivity
+
+    if hasLifecycleOverride {
+      var byLifecycle: [RosterChatTimeEntry] = []
+      byLifecycle.reserveCapacity(chats.count)
+      for index in chats.indices {
+        byLifecycle.append(RosterChatTimeEntry(
+          time: chats[index].lifecycleUpdatedAt ?? chats[index].lastActivityAt ?? "",
+          localOffset: index,
+          working: chats[index].status == .running
+        ))
+      }
+      byLifecycle.sort { $0.time < $1.time }
+      self.sortedByLifecycle = byLifecycle
+    } else {
+      self.sortedByLifecycle = nil
+    }
+  }
+}
+
+/// Drops cached per-project roster timestamp indices on logout or memory warning.
+func rosterResetProjectIndexCache() {
+  RosterProjectIndexCache.shared.removeAll()
+}
+
+private final class RosterProjectIndex {
+  let projectId: String
+  let chats: [RemoteRosterChat]
+  let newestActivity: String?
+  /// Guarded by `RosterProjectIndexCache.lock`.
+  var sortedIndex: RosterProjectSortedIndex?
+  /// Intrusive LRU links guarded by `RosterProjectIndexCache.lock`.
+  weak var prev: RosterProjectIndex?
+  var next: RosterProjectIndex?
+  var inCache: Bool = false
+
+  init(
+    projectId: String,
+    chats: [RemoteRosterChat],
+    newestActivity: String?,
+    sortedIndex: RosterProjectSortedIndex? = nil
+  ) {
+    self.projectId = projectId
+    self.chats = chats
+    self.newestActivity = newestActivity
+    self.sortedIndex = sortedIndex
+  }
+
+  func matches(_ other: [RemoteRosterChat]) -> Bool {
+    guard chats.count == other.count else { return false }
+    if chats.isEmpty { return true }
+    return chats.withUnsafeBufferPointer { lhs in
+      other.withUnsafeBufferPointer { rhs in
+        lhs.baseAddress == rhs.baseAddress
+      }
+    }
+  }
+}
+
+private func computeNewestChatActivity(_ chats: [RemoteRosterChat]) -> String? {
+  var newest: String?
+  for index in chats.indices {
+    guard let at = chats[index].lastActivityAt else { continue }
+    if let current = newest {
+      if at > current { newest = at }
+    } else {
+      newest = at
+    }
+  }
+  return newest
+}
+
+private final class RosterProjectIndexCache: @unchecked Sendable {
+  static let shared = RosterProjectIndexCache()
+
+  private let lock = NSLock()
+  private var buckets: [String: [RosterProjectIndex]] = [:]
+  private var lruHead: RosterProjectIndex?
+  private var lruTail: RosterProjectIndex?
+  private var totalEntries: Int = 0
+  private var totalCachedChats: Int = 0
+  private var purgeGeneration: UInt64 = 0
+  /// Sized for a 200-project, 4-machine hub working set without rotation
+  /// thrashing while strictly capping retained `[RemoteRosterChat]` arrays by
+  /// entry count, per-project slot count, and total cached chats.
+  private let maxEntries = 256
+  private let maxSlotsPerProject = 4
+  private let maxCachedChats = 32_000
+
+  func removeAll() {
+    lock.lock()
+    purgeGeneration &+= 1
+    var node = lruHead
+    while let current = node {
+      let next = current.next
+      current.prev = nil
+      current.next = nil
+      current.inCache = false
+      node = next
+    }
+    lruHead = nil
+    lruTail = nil
+    buckets.removeAll(keepingCapacity: false)
+    totalEntries = 0
+    totalCachedChats = 0
+    lock.unlock()
+  }
+
+  func newestActivities(for projects: [RemoteRosterProject]) -> [String?] {
+    var results = Array<String?>(repeating: nil, count: projects.count)
+    var misses: [Int] = []
+
+    lock.lock()
+    let capturedGeneration = purgeGeneration
+    for index in projects.indices {
+      if projects[index].chats.isEmpty { continue }
+      let projectId = projects[index].projectId
+      if let hit = findLocked(projectId: projectId, chats: projects[index].chats) {
+        results[index] = hit.newestActivity
+      } else {
+        misses.append(index)
+      }
+    }
+    lock.unlock()
+
+    guard !misses.isEmpty else { return results }
+    var built: [RosterProjectIndex] = []
+    built.reserveCapacity(misses.count)
+    for index in misses {
+      let chats = projects[index].chats
+      let newest = computeNewestChatActivity(chats)
+      results[index] = newest
+      built.append(RosterProjectIndex(
+        projectId: projects[index].projectId,
+        chats: chats,
+        newestActivity: newest
+      ))
+    }
+
+    lock.lock()
+    // Anti-resurrection: drop writes if `removeAll()` ran while computing.
+    if purgeGeneration == capturedGeneration {
+      for entry in built {
+        insertLocked(entry)
+      }
+    }
+    lock.unlock()
+    return results
+  }
+
+  func sortedIndices(for projects: [RemoteRosterProject]) -> [RosterProjectSortedIndex?] {
+    var results = Array<RosterProjectSortedIndex?>(repeating: nil, count: projects.count)
+    var existingNeedingSort: [(index: Int, entry: RosterProjectIndex)] = []
+    var fullMisses: [Int] = []
+
+    lock.lock()
+    let capturedGeneration = purgeGeneration
+    for index in projects.indices {
+      if projects[index].chats.isEmpty { continue }
+      let projectId = projects[index].projectId
+      if let hit = findLocked(projectId: projectId, chats: projects[index].chats) {
+        if let sorted = hit.sortedIndex {
+          results[index] = sorted
+        } else {
+          existingNeedingSort.append((index: index, entry: hit))
+        }
+      } else {
+        fullMisses.append(index)
+      }
+    }
+    lock.unlock()
+
+    if existingNeedingSort.isEmpty && fullMisses.isEmpty { return results }
+
+    var attachedSorts: [(entry: RosterProjectIndex, sorted: RosterProjectSortedIndex)] = []
+    attachedSorts.reserveCapacity(existingNeedingSort.count)
+    for item in existingNeedingSort {
+      let sorted = RosterProjectSortedIndex(chats: projects[item.index].chats)
+      results[item.index] = sorted
+      attachedSorts.append((entry: item.entry, sorted: sorted))
+    }
+
+    var built: [RosterProjectIndex] = []
+    built.reserveCapacity(fullMisses.count)
+    for index in fullMisses {
+      let chats = projects[index].chats
+      let newest = computeNewestChatActivity(chats)
+      let sorted = RosterProjectSortedIndex(chats: chats)
+      results[index] = sorted
+      built.append(RosterProjectIndex(
+        projectId: projects[index].projectId,
+        chats: chats,
+        newestActivity: newest,
+        sortedIndex: sorted
+      ))
+    }
+
+    lock.lock()
+    // Anti-resurrection: drop writes if `removeAll()` ran while computing.
+    if purgeGeneration == capturedGeneration {
+      for item in attachedSorts where item.entry.inCache {
+        item.entry.sortedIndex = item.sorted
+      }
+      for entry in built {
+        insertLocked(entry)
+      }
+    }
+    lock.unlock()
+    return results
+  }
+
+  private func findLocked(projectId: String, chats: [RemoteRosterChat]) -> RosterProjectIndex? {
+    guard var bucket = buckets[projectId] else { return nil }
+    for idx in bucket.indices where bucket[idx].matches(chats) {
+      let entry = bucket[idx]
+      if idx != bucket.count - 1 {
+        bucket.remove(at: idx)
+        bucket.append(entry)
+        buckets[projectId] = bucket
+      }
+      touchLocked(entry)
+      return entry
+    }
+    return nil
+  }
+
+  private func insertLocked(_ entry: RosterProjectIndex) {
+    // Skip oversized single-project snapshots that cannot fit in the chat budget
+    // so one huge roster never wipes the working set.
+    guard entry.chats.count <= maxCachedChats else { return }
+
+    var bucket = buckets[entry.projectId] ?? []
+    if let existingIndex = bucket.firstIndex(where: { $0.matches(entry.chats) }) {
+      let existing = bucket[existingIndex]
+      if entry.sortedIndex == nil, let existingSort = existing.sortedIndex {
+        entry.sortedIndex = existingSort
+      }
+      unlinkLocked(existing)
+      bucket.remove(at: existingIndex)
+    } else if bucket.count >= maxSlotsPerProject {
+      let evicted = bucket.removeFirst()
+      unlinkLocked(evicted)
+    }
+    bucket.append(entry)
+    buckets[entry.projectId] = bucket
+    appendToTailLocked(entry)
+
+    while totalEntries > maxEntries || totalCachedChats > maxCachedChats {
+      guard let oldest = lruHead, oldest !== entry else { break }
+      unlinkLocked(oldest)
+      removeFromBucketLocked(oldest)
+    }
+  }
+
+  private func appendToTailLocked(_ entry: RosterProjectIndex) {
+    entry.prev = lruTail
+    entry.next = nil
+    if let tail = lruTail {
+      tail.next = entry
+    } else {
+      lruHead = entry
+    }
+    lruTail = entry
+    entry.inCache = true
+    totalEntries += 1
+    totalCachedChats += entry.chats.count
+  }
+
+  private func touchLocked(_ entry: RosterProjectIndex) {
+    guard entry.inCache, lruTail !== entry else { return }
+    let prev = entry.prev
+    let next = entry.next
+    if let prev {
+      prev.next = next
+    } else {
+      lruHead = next
+    }
+    next?.prev = prev
+    entry.prev = lruTail
+    entry.next = nil
+    lruTail?.next = entry
+    lruTail = entry
+  }
+
+  private func unlinkLocked(_ entry: RosterProjectIndex) {
+    guard entry.inCache else { return }
+    let prev = entry.prev
+    let next = entry.next
+    if let prev {
+      prev.next = next
+    } else {
+      lruHead = next
+    }
+    if let next {
+      next.prev = prev
+    } else {
+      lruTail = prev
+    }
+    entry.prev = nil
+    entry.next = nil
+    entry.inCache = false
+    totalEntries -= 1
+    totalCachedChats -= entry.chats.count
+  }
+
+  private func removeFromBucketLocked(_ entry: RosterProjectIndex) {
+    guard var bucket = buckets[entry.projectId] else { return }
+    if let idx = bucket.firstIndex(where: { $0 === entry }) {
+      bucket.remove(at: idx)
+      if bucket.isEmpty {
+        buckets.removeValue(forKey: entry.projectId)
+      } else {
+        buckets[entry.projectId] = bucket
+      }
+    }
+  }
+}
+
 /// True when `next` differs from `previous` at most in its chats' live meta
 /// (`RosterChatLiveMeta`), their lifecycle times, and the order of chats that
 /// work now: the same projects with the same heads, the same chats with the
@@ -1721,35 +2133,102 @@ func rosterChangeIsLiveMetaOnly(
   next: [RemoteRosterProject],
   changedProjectIds: Set<String>? = nil
 ) -> Bool {
-  guard let projects = rosterPairsInOrder(
-    previous, next, isWorking: { $0.chats.contains { $0.status == .running } }
-  ) else { return false }
+  guard previous.count == next.count else { return false }
+
+  var sameProjectOrder = true
+  for index in previous.indices {
+    if previous[index].projectId != next[index].projectId {
+      sameProjectOrder = false
+      break
+    }
+  }
 
   var changes: [RosterChatChange] = []
   var chatCount = 0
-  for (old, new) in projects {
-    let base = chatCount
-    chatCount += old.chats.count
-    if let changedProjectIds, !changedProjectIds.contains(new.projectId) { continue }
-    guard old != new else { continue }
+
+  func diffProject(_ old: RemoteRosterProject, _ new: RemoteRosterProject, base: Int) -> Bool {
+    if let changedProjectIds, !changedProjectIds.contains(new.projectId) { return true }
+    guard old != new else { return true }
     var oldHead = old
     var newHead = new
     oldHead.chats = []
     newHead.chats = []
-    guard oldHead == newHead,
-          let chats = rosterPairsInOrder(old.chats, new.chats, isWorking: { $0.status == .running })
-    else { return false }
+    guard oldHead == newHead, old.chats.count == new.chats.count else { return false }
+
+    var sameChatOrder = true
+    for index in old.chats.indices {
+      if old.chats[index].id != new.chats[index].id {
+        sameChatOrder = false
+        break
+      }
+    }
+    if sameChatOrder {
+      for index in old.chats.indices where old.chats[index] != new.chats[index] {
+        guard old.chats[index].withoutLiveMeta == new.chats[index].withoutLiveMeta else { return false }
+        changes.append(RosterChatChange(offset: base + index, old: old.chats[index], new: new.chats[index]))
+      }
+      return true
+    }
+
+    guard let chats = rosterPairsInOrder(old.chats, new.chats, isWorking: { $0.status == .running }) else {
+      return false
+    }
     for (index, pair) in chats.enumerated() where pair.old != pair.new {
       guard pair.old.withoutLiveMeta == pair.new.withoutLiveMeta else { return false }
       changes.append(RosterChatChange(offset: base + index, old: pair.old, new: pair.new))
     }
+    return true
   }
 
-  return rosterTimeOrderHolds(previous: previous, next: next, chatCount: chatCount, changes: changes) {
-    $0.lastActivityAt ?? ""
-  } && rosterTimeOrderHolds(previous: previous, next: next, chatCount: chatCount, changes: changes) {
-    $0.lifecycleUpdatedAt ?? $0.lastActivityAt ?? ""
+  if sameProjectOrder {
+    for index in previous.indices {
+      let base = chatCount
+      chatCount += previous[index].chats.count
+      guard diffProject(previous[index], next[index], base: base) else { return false }
+    }
+  } else {
+    guard let projects = rosterPairsInOrder(
+      previous, next, isWorking: { project in
+        for index in project.chats.indices where project.chats[index].status == .running { return true }
+        return false
+      }
+    ) else { return false }
+    for (old, new) in projects {
+      let base = chatCount
+      chatCount += old.chats.count
+      guard diffProject(old, new, base: base) else { return false }
+    }
   }
+
+  guard !changes.isEmpty else { return true }
+
+  if chatCount <= 64 {
+    return rosterTimeOrderHoldsDirect(previous: previous, next: next, chatCount: chatCount, changes: changes, useLifecycle: false)
+      && rosterTimeOrderHoldsDirect(previous: previous, next: next, chatCount: chatCount, changes: changes, useLifecycle: true)
+  }
+
+  let sortedIndices = RosterProjectIndexCache.shared.sortedIndices(for: previous)
+  guard rosterTimeOrderHoldsIndexed(
+    previous: previous,
+    next: next,
+    sortedIndices: sortedIndices,
+    chatCount: chatCount,
+    changes: changes,
+    useLifecycle: false
+  ) else { return false }
+
+  let needsLifecyclePass = changes.contains { $0.old.lifecycleUpdatedAt != nil || $0.new.lifecycleUpdatedAt != nil }
+    || sortedIndices.contains { $0?.sortedByLifecycle != nil }
+  guard needsLifecyclePass else { return true }
+
+  return rosterTimeOrderHoldsIndexed(
+    previous: previous,
+    next: next,
+    sortedIndices: sortedIndices,
+    chatCount: chatCount,
+    changes: changes,
+    useLifecycle: true
+  )
 }
 
 /// The items of both lists paired by id, in the order of `previous`. Nil when
@@ -1765,6 +2244,7 @@ private func rosterPairsInOrder<Item: Identifiable>(
   }
   // The order holds when each item keeps its number of resting items before it.
   var places: [String: (index: Int, restingBefore: Int)] = [:]
+  places.reserveCapacity(next.count)
   var resting = 0
   for (index, item) in next.enumerated() {
     guard places.updateValue((index, resting), forKey: item.id) == nil else { return nil }
@@ -1790,30 +2270,75 @@ private struct RosterTimeMove {
 
 private let rosterTimePairwiseLimit = 24
 
-/// True when all chats of `previous`, newest first by `time` with ties in
-/// roster order, keep that order after `changes`. Working chats that pass each
-/// other do not count.
-private func rosterTimeOrderHolds(
+@inline(__always)
+private func rosterTimeIsBefore(_ lhs: String, _ lhsOffset: Int, _ rhs: String, _ rhsOffset: Int) -> Bool {
+  lhs != rhs ? lhs > rhs : lhsOffset < rhsOffset
+}
+
+private func rosterBuildTimeMoves(
+  changes: [RosterChatChange],
+  useLifecycle: Bool
+) -> [RosterTimeMove] {
+  var moves: [RosterTimeMove] = []
+  moves.reserveCapacity(changes.count)
+  for change in changes {
+    let from = useLifecycle
+      ? (change.old.lifecycleUpdatedAt ?? change.old.lastActivityAt ?? "")
+      : (change.old.lastActivityAt ?? "")
+    let to = useLifecycle
+      ? (change.new.lifecycleUpdatedAt ?? change.new.lastActivityAt ?? "")
+      : (change.new.lastActivityAt ?? "")
+    guard from != to else { continue }
+    moves.append(RosterTimeMove(offset: change.offset, working: change.new.status == .running, from: from, to: to))
+  }
+  return moves
+}
+
+private func rosterShouldUsePairwiseTimeCheck(moveCount: Int, chatCount: Int) -> Bool {
+  let projectedPairs = (moveCount * (moveCount - 1)) / 2 + moveCount * max(0, chatCount - moveCount)
+  return moveCount <= 4
+    || (moveCount <= rosterTimePairwiseLimit && projectedPairs <= max(chatCount * 4, 1_024))
+}
+
+/// Checks pairwise consistency among `moves` themselves and returns their
+/// `[oldest, newest]` time bounds, or `nil` when two moved chats swapped
+/// across a resting chat.
+private func rosterMovesTimeRange(_ moves: [RosterTimeMove]) -> (oldest: String, newest: String)? {
+  guard let first = moves.first else { return nil }
+  var oldest = first.from
+  var newest = first.from
+  for index in moves.indices {
+    let move = moves[index]
+    if move.from < oldest { oldest = move.from }
+    if move.to < oldest { oldest = move.to }
+    if move.from > newest { newest = move.from }
+    if move.to > newest { newest = move.to }
+    for otherIndex in (index + 1)..<moves.count {
+      let other = moves[otherIndex]
+      if move.working && other.working { continue }
+      guard rosterTimeIsBefore(move.from, move.offset, other.from, other.offset)
+        == rosterTimeIsBefore(move.to, move.offset, other.to, other.offset)
+      else { return nil }
+    }
+  }
+  return (oldest, newest)
+}
+
+/// Direct zero-copy scan for tiny rosters (`chatCount <= 64`).
+private func rosterTimeOrderHoldsDirect(
   previous: [RemoteRosterProject],
   next: [RemoteRosterProject],
   chatCount: Int,
   changes: [RosterChatChange],
-  time: (RemoteRosterChat) -> String
+  useLifecycle: Bool
 ) -> Bool {
-  let moves = changes.compactMap { change -> RosterTimeMove? in
-    let from = time(change.old)
-    let to = time(change.new)
-    guard from != to else { return nil }
-    return RosterTimeMove(offset: change.offset, working: change.new.status == .running, from: from, to: to)
-  }
-  guard let first = moves.first else { return true }
+  let moves = rosterBuildTimeMoves(changes: changes, useLifecycle: useLifecycle)
+  guard !moves.isEmpty else { return true }
 
-  // Comparing pairs costs no sort for the usual one or two moved chats. A
-  // burst that moves many at once is cheaper to sort.
-  let projectedPairs = (moves.count * (moves.count - 1)) / 2 + moves.count * max(0, chatCount - moves.count)
-  guard moves.count <= 4
-    || (moves.count <= rosterTimePairwiseLimit && projectedPairs <= max(chatCount * 4, 1_024))
-  else {
+  guard rosterShouldUsePairwiseTimeCheck(moveCount: moves.count, chatCount: chatCount) else {
+    let time: (RemoteRosterChat) -> String = useLifecycle
+      ? { $0.lifecycleUpdatedAt ?? $0.lastActivityAt ?? "" }
+      : { $0.lastActivityAt ?? "" }
     return rosterPairsInOrder(
       rosterChatsNewestFirst(previous, time: time),
       rosterChatsNewestFirst(next, time: time),
@@ -1821,39 +2346,99 @@ private func rosterTimeOrderHolds(
     ) != nil
   }
 
-  func isBefore(_ lhs: String, _ lhsOffset: Int, _ rhs: String, _ rhsOffset: Int) -> Bool {
-    lhs != rhs ? lhs > rhs : lhsOffset < rhsOffset
-  }
+  guard let range = rosterMovesTimeRange(moves) else { return false }
 
-  var oldest = first.from
-  var newest = first.from
-  for (index, move) in moves.enumerated() {
-    oldest = min(oldest, move.from, move.to)
-    newest = max(newest, move.from, move.to)
-    for other in moves[(index + 1)...] where !(move.working && other.working) {
-      guard isBefore(move.from, move.offset, other.from, other.offset)
-        == isBefore(move.to, move.offset, other.to, other.offset)
-      else { return false }
-    }
-  }
-
-  // `moves` has ascending offsets, as `changes` has.
   var cursor = 0
   var offset = -1
-  for project in previous {
-    for chat in project.chats {
+  for projectIndex in previous.indices {
+    let chats = previous[projectIndex].chats
+    for chatIndex in chats.indices {
       offset += 1
       if cursor < moves.count, moves[cursor].offset == offset {
         cursor += 1
         continue
       }
-      let at = time(chat)
-      guard at >= oldest, at <= newest else { continue }
-      let working = chat.status == .running
+      let at = useLifecycle
+        ? (chats[chatIndex].lifecycleUpdatedAt ?? chats[chatIndex].lastActivityAt ?? "")
+        : (chats[chatIndex].lastActivityAt ?? "")
+      guard at >= range.oldest, at <= range.newest else { continue }
+      let working = chats[chatIndex].status == .running
       for move in moves where !(move.working && working) {
-        guard isBefore(move.from, move.offset, at, offset) == isBefore(move.to, move.offset, at, offset) else {
-          return false
-        }
+        guard rosterTimeIsBefore(move.from, move.offset, at, offset)
+          == rosterTimeIsBefore(move.to, move.offset, at, offset)
+        else { return false }
+      }
+    }
+  }
+  return true
+}
+
+/// Binary-search check over cached per-project sorted timestamp indices so
+/// checking a 50-project × 100-chat roster inspects only entries inside
+/// `[oldest, newest]` instead of scanning all 5,000 chats.
+private func rosterTimeOrderHoldsIndexed(
+  previous: [RemoteRosterProject],
+  next: [RemoteRosterProject],
+  sortedIndices: [RosterProjectSortedIndex?],
+  chatCount: Int,
+  changes: [RosterChatChange],
+  useLifecycle: Bool
+) -> Bool {
+  let moves = rosterBuildTimeMoves(changes: changes, useLifecycle: useLifecycle)
+  guard !moves.isEmpty else { return true }
+
+  guard rosterShouldUsePairwiseTimeCheck(moveCount: moves.count, chatCount: chatCount) else {
+    let time: (RemoteRosterChat) -> String = useLifecycle
+      ? { $0.lifecycleUpdatedAt ?? $0.lastActivityAt ?? "" }
+      : { $0.lastActivityAt ?? "" }
+    return rosterPairsInOrder(
+      rosterChatsNewestFirst(previous, time: time),
+      rosterChatsNewestFirst(next, time: time),
+      isWorking: { $0.status == .running }
+    ) != nil
+  }
+
+  guard let range = rosterMovesTimeRange(moves) else { return false }
+  let oldest = range.oldest
+  let newest = range.newest
+
+  var base = 0
+  for projectIndex in previous.indices {
+    let projectChatCount = previous[projectIndex].chats.count
+    defer { base += projectChatCount }
+    guard let index = sortedIndices[projectIndex] else { continue }
+    let entries = useLifecycle ? (index.sortedByLifecycle ?? index.sortedByActivity) : index.sortedByActivity
+    guard let first = entries.first, let last = entries.last, last.time >= oldest, first.time <= newest else {
+      continue
+    }
+
+    var lo = 0
+    var hi = entries.count
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if entries[mid].time < oldest {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+
+    var idx = lo
+    while idx < entries.count {
+      let entry = entries[idx]
+      if entry.time > newest { break }
+      idx += 1
+      let offset = base + entry.localOffset
+      var isMoved = false
+      for move in moves where move.offset == offset {
+        isMoved = true
+        break
+      }
+      if isMoved { continue }
+      for move in moves where !(move.working && entry.working) {
+        guard rosterTimeIsBefore(move.from, move.offset, entry.time, offset)
+          == rosterTimeIsBefore(move.to, move.offset, entry.time, offset)
+        else { return false }
       }
     }
   }

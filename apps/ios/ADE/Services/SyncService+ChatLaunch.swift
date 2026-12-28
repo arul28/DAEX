@@ -389,7 +389,7 @@ extension SyncService {
       // The computer the app is on needs the name too: the tabs may show
       // another of its projects, or an account project no copy serves.
       var listed: [(projectId: String, rootPath: String?, identity: String?)] = []
-      if fleetKey == focusedMachineKey {
+      if fleetKey == workspaceMachineKey {
         for project in projects {
           listed.append((project.id, project.rootPath, workRepoIdentity(owner: project.repoOwner, name: project.repoName)))
         }
@@ -403,7 +403,7 @@ extension SyncService {
       // A launch's computer holds one project; a kept one may hold more.
       if match == nil, listed.count == 1 { match = listed.first }
       // A computer that names no repository: the project the tabs show there.
-      if match == nil, fleetKey == focusedMachineKey {
+      if match == nil, fleetKey == workspaceMachineKey {
         match = listed.first { $0.projectId == activeProjectId && $0.identity == nil }
       }
       if let match {
@@ -769,7 +769,7 @@ extension SyncService {
     do {
       return try await send()
     } catch where syncLaunchWaitsForCloudWake(error) {
-      let fleetKey = syncFleetParseMarkedProjectId(projectId)?.machineKey ?? focusedMachineKey
+      let fleetKey = syncFleetParseMarkedProjectId(projectId)?.machineKey ?? workspaceMachineKey
       guard let fleetKey, isCloudFleetKey(fleetKey),
             let accountKey = cloudAccountMachineKey(fleetKey: fleetKey)
       else { throw error }

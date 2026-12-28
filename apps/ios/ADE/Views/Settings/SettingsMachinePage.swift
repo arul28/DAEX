@@ -54,12 +54,12 @@ struct SettingsMachinePage: View {
           // Not for a DAEX Cloud computer: its Delete erases the whole disk.
           wipeFromAccount: machine.account == nil || isCloud ? nil : { confirmWipe = true },
           forgetOnAccount: machine.account == nil || isCloud ? nil : { confirmForgetOnAccount = true },
-          accountsPage: settingsMachineCanManageAccounts(machine, fleet: fleet)
+          accountsPage: settingsMachineCanManageAccounts(machine, syncService: service, fleet: fleet)
             ? { provider in
               SettingsProviderAccountsPage(
                 syncService: syncService,
                 provider: provider,
-                machineKey: machine.isPrimary ? nil : machine.machineKey,
+                machineKey: machine.machineKey,
                 showsMachinePicker: false
               )
             }
@@ -74,10 +74,9 @@ struct SettingsMachinePage: View {
           error: controller.errors[machine.id],
           updateOrigin: updateOrigin,
           actions: actions,
-          memoryFleetKey: machine.isPrimary ? (service.focusedMachineKey ?? machine.machineKey) : machine.machineKey,
+          memoryFleetKey: machine.machineKey,
           loadStats: { [syncService] in
-            let fleetKey = machine.isPrimary ? nil : machine.machineKey
-            if !machine.isPrimary, fleetKey == nil { return nil }
+            guard let fleetKey = machine.machineKey else { return nil }
             return try? await syncService.fetchMachineStats(fleetKey: fleetKey)
           },
           onRefresh: {
@@ -377,19 +376,18 @@ struct SettingsMachinePageActions {
   var accountsPage: ((ProviderAccountProvider) -> SettingsProviderAccountsPage)?
 }
 
-/// A live machine whose accounts the phone can manage: the primary over its
-/// main connection, any other over its roster connection.
+/// A live machine whose accounts the phone can manage.
 @MainActor
-func settingsMachineCanManageAccounts(_ machine: SettingsMachine, fleet: MachineFleet) -> Bool {
-  switch machine.link {
-  case .primary(let live, _):
-    return live
-  case .connected(.live, _):
-    guard let key = machine.machineKey else { return false }
-    return fleet.connection(for: key)?.supportsProviderAccounts == true
-  default:
-    return false
+func settingsMachineCanManageAccounts(
+  _ machine: SettingsMachine,
+  syncService: SyncService,
+  fleet: MachineFleet
+) -> Bool {
+  guard machine.isLive, let key = machine.machineKey else { return false }
+  if let connection = fleet.connection(for: key) {
+    return connection.supportsProviderAccounts
   }
+  return key == syncService.workspaceMachineKey && syncService.connectionState == .connected
 }
 
 /// The unified per-computer page body: compact flat inline status header on top,

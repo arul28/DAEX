@@ -677,7 +677,7 @@ private struct RootContentView: View, Equatable {
       if !visible && selectedTab == .prs { selectedTab = .work }
     }
     .overlay {
-      FocusedProjectOfflineGate()
+      WorkspaceProjectOfflineGate()
     }
     .overlay {
       if syncService.shouldShowProjectHostRecovery {
@@ -688,7 +688,7 @@ private struct RootContentView: View, Equatable {
     // Over everything on this machine's tabs while its ADE is below its
     // track's minimum. Other machines, the Hub and Settings stay reachable.
     .overlay {
-      FocusedMachineUpdateGate()
+      WorkspaceMachineUpdateGate()
     }
   }
 
@@ -1194,7 +1194,7 @@ private struct WorkSessionNavigationModifier: ViewModifier {
         syncService.chatThreadRegistry.model(for: key)
       }
       // A chat another live machine already streams opens in the Hub through
-      // that machine's roster connection: no focus switch, no socket teardown.
+      // that machine's roster connection: no workspace change, no socket teardown.
       if request.origin == .external, syncService.fleetChatTarget(for: request) != nil {
         adeWithoutAnimation { syncService.showProjectHub() }
         return

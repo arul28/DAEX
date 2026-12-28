@@ -201,10 +201,12 @@ the change.
 - `Services/SyncConnectionRace.swift`, `SyncRecoveryPolicy.swift` — the route
   race, route memory, reconnect and roam policy.
 - `Services/MachineFleet.swift`, `MachineConnection.swift`,
-  `MachineConnection+Terminal.swift`, `TerminalStreamClient.swift` — connected
-  machines and their roster sockets (eight-machine limit).
+  `MachineConnection+Terminal.swift`, `TerminalStreamClient.swift` — equal live
+  machine connections (eight-machine limit) and roster streaming sharing the
+  same streaming, paging and command capabilities across links.
 - `Services/Database.swift`, `Resources/DatabaseBootstrap.sql` — native SQLite
-  with pure-SQL CRR emulation.
+  with local-first scoped caches (including per-owner `machine_lane_details`)
+  plus pure-SQL CRR emulation for legacy hosts.
 - `Services/KeychainService.swift`, `SyncMachineWake.swift` — secrets and
   presence (must match `machinePresence.ts`).
 - `Services/AccountDirectory.swift`, `AccountService.swift`,
@@ -370,7 +372,12 @@ transfer readiness need a project. Lane presence waits for the host.
 - **Machine runtime** — per-channel, per-machine `daex serve`. Owns agents,
   PTYs, worktrees and the sync server; several projects behind one listener.
 - **Desktop renderer** — client of the local or a remote runtime.
-- **iOS app** — always a client.
+- **iOS app** — always a client (`device_type: "phone"`). Connects equally to
+  the account's computers under one account with machine- and project-scoped
+  routes and roster streaming across machines. Negotiates opt-in
+  `mobileCacheV1` with current project hosts for compact `invalidation_batch`
+  hints and local-first conditional reads (no changeset replay), falling back
+  to its local SQLite CRR replica for older hosts.
 - **Web client** — always a client (`device_type: "browser"`). Adopts a
   same-account machine through the directory and Relay, then uses a per-device
   secret and WebCrypto DPoP. No SQLite replica: changesets are invalidation
@@ -413,7 +420,7 @@ together.
 
 | Data | Mechanism | Who |
 |---|---|---|
-| Replicated tables in `.ade/ade.db` | cr-sqlite over WebSocket | All connected devices |
+| Replicated tables in `.ade/ade.db` | cr-sqlite over WebSocket (desktops and legacy phones); compact `invalidation_batch` hints + scoped conditional reads (`mobileCacheV1` phones and browsers) | Connected devices |
 | Source code | Git | Desktop peers |
 | Shared scaffold (`.ade/.gitignore`, templates, `.ade/workflows/linear/**`) | Git | Desktop peers |
 | Account settings (launch defaults, quick slots, new-lane defaults, lane templates, lane rules, CTO home, automation rules) | Account settings store via the push relay, last writer wins per key; lane templates of two computers are joined by template (`laneTemplateRow.ts`), and those that don't fit in 16,000 characters stay on their computer with a notice | Every signed-in client |
@@ -453,7 +460,9 @@ host-local `sync_peer_changeset_watermarks` table and
 `resolveInitialPeerCursor` (`syncPeerCursorResolution.ts`) seeds the cursor as
 `min(claimed, watermark)`, or `0` when there is no watermark (one full,
 idempotent replay). A rewind logs `sync_host.peer_cursor_rewound`. iOS advances
-its cursor only from a batch's `toDbVersion`.
+its cursor only from a batch's `toDbVersion`. Invalidation-only peers (browsers
+with `invalidationOnlyV1`, and non-roster phones that negotiate `mobileCacheV1`) skip this table entirely and start at the host's
+current `db_version`.
 
 ## DAEX Cloud and the account server
 
@@ -542,9 +551,13 @@ A project host on the shared listener advertises
 `features.projectSwitchInPlaceV1`. The projectless brain does not: it hands no
 sockets over. Rules of the contract:
 
-- Every outbound `changeset_batch` names its database in `serverDbSiteId`. The
-  phone drops a batch from another database than the one its socket is bound to:
-  no cursor moves and no ack goes out.
+- Every outbound `changeset_batch` names its database in `serverDbSiteId`. A
+  CRDT-replica phone drops a batch from another database than the one its
+  socket is bound to: no cursor moves and no ack goes out. On a negotiated
+  `mobileCacheV1` route, the host sends compact `invalidation_batch` hints
+  instead of changeset rows, preserves only the deposited cursor boundary on
+  same-DB seamless adoption, and ignores `dbVersionBySite` and inbound
+  `changeset_batch` envelopes.
 - `project_switch_request.dbVersionBySite` carries the phone's whole cursor map,
   which replaces the one from its hello. The host's delivery watermark still
   caps it.
@@ -990,7 +1003,14 @@ Each is gated so old and new sides keep the old behavior:
 - `commandRoutingDigest` / `projectCatalogDigest` skip unchanged lists.
 - Roster head rows and `roster_chats_request` pages (`rosterChatPagesV1`);
   roster resume by `sinceSeq`.
-- Changeset ack window (`changesetAckWindowV1`, up to 8 batches / 1 MiB).
+- Changeset ack window (`changesetAckWindowV1`, up to 8 batches / 1 MiB) for
+  legacy CRDT-replicated phones.
+- Opt-in scoped mobile cache (`mobileCacheV1`
+  and confirmed via `hello_ok.features.mobileCacheV1`): starts at the host's
+  current `db_version` with no changeset replay or delivery watermarks, sends
+  compact `invalidation_batch` hints instead of changeset batches, and ignores
+  inbound `changeset_batch` envelopes. Older hosts omit the feature and fall
+  back to legacy CRDT sync; older phones keep full CRDT sync unchanged.
 - Conditional read arguments (`ifNoneMatch`, `acceptDelta`, `headRows`, …) that
   old hosts ignore.
 
@@ -1076,7 +1096,8 @@ callers must keep the path inside the project.
 
 | Sub-protocol | Notes |
 |---|---|
-| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. A step (one `db_version`) over 1 MB goes out in 1 MB parts of whole rows, one at a time; only the last part moves the receiver's cursor (`LargeChangesetStep`). |
+| Changesets | 250-row / 256 KB batches for CRDT peers (desktops and legacy phones); compact reseed for far-behind legacy phones. A step (one `db_version`) over 1 MB goes out in 1 MB parts of whole rows, one at a time; only the last part moves the receiver's cursor (`LargeChangesetStep`). |
+| Invalidation hints | Compact `invalidation_batch` envelopes (changed table names within 16 KB, or `fullRefresh: true` when past bounds or on an oversized version group) for browsers (`invalidationOnlyV1` + `compactInvalidationV1`) and opt-in phones (`mobileCacheV1`); no changeset replay, delivery watermark, ack state, or inbound changesets on the negotiated route. |
 | Files | On-demand reads, listings, writes. Desktop-local `external` workspaces are never exposed to phones. |
 | Terminals | Offset-stamped snapshot plus live output behind a snapshot barrier; `sinceOffset` resume; acked, deduped input (`inputId`); the desktop size returns after the last phone leaves. |
 | Chat stream | Per-session `seq` with a 500-event / 2 MB replay buffer; `sinceSeq` replay or snapshot; byte-capped tail snapshot clamped to the client's `maxBytes`; `turnActive` in the ack; `chat_history` paging only for a subscribed session. |
@@ -1089,9 +1110,10 @@ callers must keep the path inside the project.
 
 ## Command routing and execution isolation
 
-Controllers never run agents. State-only writes replicate as changesets;
-execution (worktrees, terminals, PRs, chat sends) goes as a `command` the
-runtime runs. Each action has a `SyncRemoteCommandPolicy` (`viewerAllowed`,
+Controllers never run agents. State-only writes replicate as changesets on CRDT
+peers (desktops and legacy phones); `mobileCacheV1` phones and browsers receive
+`invalidation_batch` hints and revalidate via conditional reads. Execution
+(worktrees, terminals, PRs, chat sends) goes as a `command` the runtime runs. Each action has a `SyncRemoteCommandPolicy` (`viewerAllowed`,
 `controllerAllowed`, `runtimeHostOnly`, `requiresApproval`, `localOnly`,
 `queueable`) and a scope; clients read the runtime's descriptors and gate on
 them.

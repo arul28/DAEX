@@ -23,17 +23,17 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     XCTAssertEqual(checkouts.map(\.projectId), ["main", "clone"], "A folder that only shares the name is no second checkout.")
 
     let filters = workMachineFilterOptions(
-      primaryName: "MacBook",
-      primaryIsLive: true,
+      workspaceOwnerName: "MacBook",
+      workspaceIsLive: true,
       remote: [("studio", "main"), ("studio", "clone"), ("macbook", "clone")].map { key, id in
         WorkRemoteMachineRepo(machineKey: key, machineName: key, projectId: id, rootPath: nil, lanes: [], chats: [])
       },
       isLive: { _ in true },
-      primaryMachineKey: "macbook"
+      workspaceMachineKey: "macbook"
     )
     XCTAssertEqual(
-      workExpandMachineFilter([workPrimaryMachineFilterId], options: filters),
-      [workPrimaryMachineFilterId, "macbook"]
+      workExpandMachineFilter(["macbook"], options: filters),
+      [workOpenCheckoutFilterId, "macbook"]
     )
   }
 

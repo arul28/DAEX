@@ -380,10 +380,10 @@ final class PrMergeMergeStateTests: XCTestCase {
     XCTAssertEqual(reconciled[0].updatedAt, mapped.updatedAt)
   }
 
-  /// Another machine's lane fills only a row the focused machine does not
-  /// link; the focused link always wins, the first other machine wins over a
+  /// Another machine's lane fills only a row the workspace owner does not
+  /// link; the project link always wins, the first other machine wins over a
   /// later one, and no other machine's PR row id ever becomes `linkedPrId`.
-  func testRemoteLaneLinksFillOnlyRowsTheFocusedMachineDoesNotLink() {
+  func testRemoteLaneLinksFillOnlyRowsTheWorkspaceMachineDoesNotLink() {
     func link(_ machineKey: String, owner: String = "arul28", number: Int = 849) -> PrRemoteLaneLink {
       PrRemoteLaneLink(
         repoOwner: owner, repoName: "ADE", githubPrNumber: number,
@@ -391,9 +391,9 @@ final class PrMergeMergeStateTests: XCTestCase {
         laneName: "lane on \(machineKey)", machineKey: machineKey, machineName: machineKey
       )
     }
-    var focusedLinked = githubItem(state: "open")
-    focusedLinked.linkedPrId = "pr-849"
-    focusedLinked.linkedLaneId = "lane-849"
+    var workspaceLinked = githubItem(state: "open")
+    workspaceLinked.linkedPrId = "pr-849"
+    workspaceLinked.linkedLaneId = "lane-849"
     var external = githubItem(state: "open")
     external.scope = "external"
 
@@ -402,7 +402,7 @@ final class PrMergeMergeStateTests: XCTestCase {
       (githubItem(state: "open"), [link("mac-b", owner: "ARUL28")], workRemoteLaneId(machineKey: "mac-b", laneId: "lane-mac-b"), "lane on mac-b"),
       (githubItem(state: "open"), [link("mac-b"), link("pc-c")], workRemoteLaneId(machineKey: "mac-b", laneId: "lane-mac-b"), "lane on mac-b"),
       (githubItem(state: "open"), [link("mac-b", number: 850)], nil, nil),
-      (focusedLinked, [link("mac-b")], "lane-849", nil),
+      (workspaceLinked, [link("mac-b")], "lane-849", nil),
       (external, [link("mac-b")], nil, nil),
     ]
     for (index, testCase) in cases.enumerated() {
@@ -545,6 +545,108 @@ final class PrMergeMergeStateTests: XCTestCase {
 
     XCTAssertEqual(merged.checks.map(\.name), ["CI"])
     XCTAssertEqual(merged.files.map(\.filename), ["new.swift"])
+  }
+
+  // MARK: - mobileCacheV1 PR chat link snapshots & legacy precedence
+
+  func testMobileCachePrChatLinkSnapshotsOverrideStaleCrrAndClearOnLegacyHydration() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ade-pr-links-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: dir)
+    defer {
+      database.close()
+      try? FileManager.default.removeItem(at: dir)
+    }
+    XCTAssertNil(database.initializationError)
+
+    try database.executeSqlForTesting("""
+      insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at)
+      values ('project-1', '/tmp/project-1', 'ADE', 'main', '2026-03-17T00:00:00.000Z', '2026-03-17T00:00:00.000Z');
+      insert into lanes(id, project_id, name, lane_type, base_ref, branch_ref, worktree_path, status, created_at)
+      values ('lane-primary', 'project-1', 'Primary', 'primary', 'main', 'main', '/tmp/project-1', 'active', '2026-03-17T00:00:00.000Z');
+    """)
+    database.setActiveProjectId("project-1")
+
+    let wireJson = """
+      {
+        "id": "pr-links",
+        "laneId": "lane-primary",
+        "projectId": "project-1",
+        "repoOwner": "arul28",
+        "repoName": "ADE",
+        "githubPrNumber": 101,
+        "githubUrl": "https://github.com/arul28/ADE/pull/101",
+        "title": "PR with chat links",
+        "state": "open",
+        "baseBranch": "main",
+        "headBranch": "ade/pr-links",
+        "checksStatus": "passing",
+        "reviewStatus": "approved",
+        "additions": 3,
+        "deletions": 1,
+        "createdAt": "2026-03-17T00:10:00.000Z",
+        "updatedAt": "2026-03-17T00:12:00.000Z",
+        "chatSessionIds": ["chat-own", "chat-coord"],
+        "crossLaneChatSessionIds": ["chat-coord"],
+        "dismissedChatSessionIds": ["chat-unlinked"]
+      }
+      """
+    let decodedPr = try JSONDecoder().decode(PrSummary.self, from: Data(wireJson.utf8))
+    XCTAssertEqual(decodedPr.chatSessionIds, ["chat-own", "chat-coord"])
+    XCTAssertEqual(decodedPr.crossLaneChatSessionIds, ["chat-coord"])
+    XCTAssertEqual(decodedPr.dismissedChatSessionIds, ["chat-unlinked"])
+
+    // Stale legacy CRR rows that predate mobileCacheV1.
+    try database.executeSqlForTesting("""
+      insert into pull_request_chat_sessions(id, project_id, pr_id, lane_id, session_id, created_at, updated_at)
+      values ('crr-edge-1', 'project-1', 'pr-links', 'lane-primary', 'chat-stale-crr', '2026-03-17T00:00:00.000Z', '2026-03-17T00:00:00.000Z');
+      insert into pull_request_chat_session_dismissals(id, project_id, pr_id, session_id, created_at, updated_at)
+      values ('crr-dismiss-1', 'project-1', 'pr-links', 'chat-stale-dismiss', '2026-03-17T00:00:00.000Z', '2026-03-17T00:00:00.000Z');
+    """)
+
+    // mobileCacheV1 hydration persists authoritative link snapshots, overriding stale CRR rows.
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [decodedPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: false,
+      expectedProjectId: "project-1",
+      persistChatLinks: true
+    )
+
+    let cached = try XCTUnwrap(database.fetchPullRequestListItems().first(where: { $0.id == "pr-links" }))
+    XCTAssertEqual(cached.chatSessionIds, ["chat-own", "chat-coord"])
+    XCTAssertEqual(cached.crossLaneChatSessionIds, ["chat-coord"])
+    XCTAssertEqual(cached.dismissedChatSessionIds, ["chat-unlinked"])
+
+    // Unlinking the last chat omits chatSessionIds (nil); snapshot stays authoritative
+    // and must not resurrect the stale CRR row.
+    var unlinkedPr = decodedPr
+    unlinkedPr.chatSessionIds = nil
+    unlinkedPr.crossLaneChatSessionIds = nil
+    unlinkedPr.dismissedChatSessionIds = ["chat-unlinked", "chat-own"]
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [unlinkedPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: false,
+      expectedProjectId: "project-1",
+      persistChatLinks: true
+    )
+
+    let afterUnlink = try XCTUnwrap(database.fetchPullRequestListItems().first(where: { $0.id == "pr-links" }))
+    XCTAssertNil(afterUnlink.chatSessionIds)
+    XCTAssertNil(afterUnlink.crossLaneChatSessionIds)
+    XCTAssertEqual(afterUnlink.dismissedChatSessionIds, ["chat-unlinked", "chat-own"])
+
+    // Legacy CRR hydration clears the snapshot so live CRR rows are authoritative again.
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [unlinkedPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: false,
+      expectedProjectId: "project-1",
+      persistChatLinks: false
+    )
+
+    let legacy = try XCTUnwrap(database.fetchPullRequestListItems().first(where: { $0.id == "pr-links" }))
+    XCTAssertEqual(legacy.chatSessionIds, ["chat-stale-crr"])
+    XCTAssertEqual(legacy.dismissedChatSessionIds, ["chat-stale-dismiss"])
   }
 
   // MARK: - Helpers

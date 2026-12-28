@@ -29,7 +29,7 @@ private struct HubChatCoverModifier: ViewModifier {
       HubChatCover(target: target, syncService: syncService) { self.target = nil }
         .machineVersionGate(machineKey: target.machineKey)
         .overlay {
-          if target.machineKey == nil { FocusedMachineUpdateGate(coversHubChat: true) }
+          if target.machineKey == nil { WorkspaceMachineUpdateGate(coversHubChat: true) }
         }
         .environmentObject(syncService)
         .environmentObject(dictationController)
@@ -44,7 +44,7 @@ struct WorkChatCrossProjectContext: Hashable {
   let projectId: String
   let projectRootPath: String?
   let displayName: String
-  /// Set when the chat lives on another paired machine (not the focused one).
+  /// Set when the chat lives on another paired machine (not the workspace owner).
   /// Every read, write and stream then goes through that machine's roster
   /// connection, and the project is never activated.
   var machineKey: String? = nil
@@ -64,7 +64,7 @@ extension WorkChatCrossProjectContext {
 
 extension SyncService {
   /// The checkout a Work row or a link with a namespaced lane id opens its chat
-  /// through: another machine's, or another folder's on the focused one. Nil
+  /// through: another machine's, or another folder's on the workspace owner. Nil
   /// for a chat of the open project. The rosters answer for a chat the Work
   /// list does not hold (an archived one, or one of another project).
   func otherCheckoutChatContext(sessionId: String, laneId: String?) -> WorkChatCrossProjectContext? {
@@ -88,7 +88,7 @@ extension SyncService {
             preferredMachineKey: lane.machineKey,
             preferredProjectId: lane.checkoutProjectId
           ),
-          location.machineKey != focusedMachineKey
+          location.machineKey != workspaceMachineKey
             || !isActiveProject(id: location.projectId, rootPath: location.rootPath)
     else { return nil }
     return WorkChatCrossProjectContext(remote: SyncRemoteMachineChat(
@@ -181,20 +181,20 @@ func hubChatCrossProjectContext(
   )
 }
 
-/// The chat lives on a paired machine other than the focused one.
-func hubChatTargetIsOnOtherMachine(_ target: HubChatTarget, focusedMachineKey: String?) -> Bool {
+/// The chat lives on a paired machine other than the workspace owner.
+func hubChatTargetIsOnOtherMachine(_ target: HubChatTarget, workspaceMachineKey: String?) -> Bool {
   guard let machineKey = target.machineKey else { return false }
-  return machineKey != focusedMachineKey
+  return machineKey != workspaceMachineKey
 }
 
 /// Cross-project context for a Hub chat cover, carrying the machine for a
 /// chat on another machine.
 func hubChatCoverCrossProjectContext(
   target: HubChatTarget,
-  focusedMachineKey: String?,
+  workspaceMachineKey: String?,
   isActiveProject: Bool
 ) -> WorkChatCrossProjectContext? {
-  if hubChatTargetIsOnOtherMachine(target, focusedMachineKey: focusedMachineKey) {
+  if hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: workspaceMachineKey) {
     return WorkChatCrossProjectContext(
       projectId: target.project.id,
       projectRootPath: target.project.rootPath,
@@ -297,10 +297,10 @@ private struct HubChatCover: View {
     self.syncService = syncService
     self.onClose = onClose
     let stub = makeRosterSessionStub(chat: target.chat, lane: target.lane)
-    if hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey) {
+    if hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey) {
       // Another machine: paint from the roster stub and stream through that
       // machine's roster connection. Never activate the project (that would
-      // tear down the focused socket for nothing).
+      // tear down the project socket for nothing).
       _mode = State(initialValue: stub.map { .activated($0) } ?? .failed(
         "Terminal sessions open from their machine's project. Open this project on its machine to see it."
       ))
@@ -343,7 +343,7 @@ private struct HubChatCover: View {
           // start this phone ran hands over to the chat or terminal it made,
           // in place.
           WorkChatLaunchGate(sessionId: target.chat.id) { handOver in
-            // A terminal on a machine that is not the focused one (now, not
+            // A terminal on a machine that is not the workspace owner (now, not
             // at Send) streams from that machine when its link can (Work's
             // rule, `terminalOpening`).
             switch handOver?.terminalOpening(sync: syncService) {
@@ -357,7 +357,7 @@ private struct HubChatCover: View {
                 message: "It runs on its machine. Open the project there to see it."
               )
               .adeScreenBackground()
-            case .focused, nil:
+            case .projectLink, nil:
               WorkSessionDestinationView(
                 sessionId: handOver?.sessionId ?? target.chat.id,
                 initialOpeningPrompt: handOver?.openingPrompt,
@@ -371,7 +371,7 @@ private struct HubChatCover: View {
                 initialSession: handOver != nil ? handOver?.terminal : sessionStub,
                 // A chat on another machine has no host summary on this phone;
                 // its roster row names the provider and model the composer shows.
-                initialChatSummary: handOver != nil ? handOver?.chat : (hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey)
+                initialChatSummary: handOver != nil ? handOver?.chat : (hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey)
                   ? target.chat.rosterChatSummary
                   : nil),
                 isLive: true,
@@ -379,7 +379,7 @@ private struct HubChatCover: View {
                 lanes: target.lane.map { [$0.asLaneSummary()] } ?? [],
                 crossProjectContext: hubChatCoverCrossProjectContext(
                   target: target,
-                  focusedMachineKey: syncService.focusedMachineKey,
+                  workspaceMachineKey: syncService.workspaceMachineKey,
                   isActiveProject: syncService.isActiveProject(target.project)
                 )
               )
@@ -402,7 +402,7 @@ private struct HubChatCover: View {
       activationGeneration &+= 1
       activationWatchdog?.cancel()
       activationWatchdog = nil
-      if !hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey) {
+      if !hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey) {
         syncService.abandonInFlightHubProjectActivation(for: target.project)
       }
     }
@@ -413,7 +413,7 @@ private struct HubChatCover: View {
   }
 
   private func decideAndOpen() async {
-    guard !hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey) else { return }
+    guard !hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey) else { return }
     let generation = beginActivationAttempt()
     let sessionStub = makeRosterSessionStub(chat: target.chat, lane: target.lane)
     let ownerIsActive = syncService.isActiveProject(target.project)

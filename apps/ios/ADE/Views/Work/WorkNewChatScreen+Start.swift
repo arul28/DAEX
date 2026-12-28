@@ -120,7 +120,7 @@ extension WorkNewChatScreen {
   enum StartRoute {
     /// Handled here (a start through the account, or a refusal); its answer.
     case done(Bool)
-    /// A machine: another one's checkout, the focused one (nil), or a cloud
+    /// A machine: another one's checkout, the workspace owner (nil), or a cloud
     /// lane whose computer wakes as the start's first step.
     case machine(repo: WorkRemoteMachineRepo?, wakeLane: LaneSummary?)
   }
@@ -188,14 +188,14 @@ extension WorkNewChatScreen {
       return false
     }
     // The machine and project every step, Retry and cleanup go to.
-    let target = remoteRepo.map(WorkChatStartTarget.init(repo:)) ?? focusedStartTarget(existingLane)
+    let target = remoteRepo.map(WorkChatStartTarget.init(repo:)) ?? workspaceStartTarget(existingLane)
     // The last pick the person sent with, not a free model DAEX picked.
     if !isOnFreeDefault { WorkComposerPreferences.save(composerSelection) }
     busy = true
     errorMessage = nil
     defer { busy = false }
 
-    // A new lane and a plain chat on the focused machine: the machine owns
+    // A new lane and a plain chat on the workspace owner: the machine owns
     // the whole start (`chat.startLaunch`) and its page opens at once.
     if let launch = ChatLaunchRequest(
       composerOpener: opener,
@@ -319,12 +319,12 @@ extension WorkNewChatScreen {
     }
   }
 
-  /// The focused machine, held by its key, and the lane's project (or the
+  /// The workspace owner, held by its key, and the lane's project (or the
   /// open one for a new lane): a later switch of either never moves a step.
-  func focusedStartTarget(_ existingLane: LaneSummary?) -> WorkChatStartTarget {
+  func workspaceStartTarget(_ existingLane: LaneSummary?) -> WorkChatStartTarget {
     let laneScope = existingLane.map { workShellProjectScope(for: $0, projects: syncService.projects) }
     return WorkChatStartTarget(
-      machineKey: syncService.focusedMachineKey,
+      machineKey: syncService.workspaceMachineKey,
       projectId: laneScope?.projectId ?? activeProjectId,
       projectRootPath: laneScope?.projectRootPath ?? activeProjectRootPath
     )
@@ -370,7 +370,7 @@ extension WorkNewChatScreen {
     await onLaunchStarted(snapshot)
   }
 
-  /// A start on the focused machine while its link is down: the calls go in
+  /// A start on the workspace owner while its link is down: the calls go in
   /// one go, and the sync queue keeps what it can't send yet. Another
   /// machine keeps no queue for this phone, so a start there is refused.
   func runChainedStart(

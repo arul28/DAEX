@@ -1305,7 +1305,11 @@ func sessionStatusLabel(for status: String) -> String {
 
 /// Computers send timestamps with and without fractional seconds.
 func workParsedDate(_ value: String?) -> Date? {
-  RemoteRosterTimestamp.parseDate(value)
+  guard let value, !value.isEmpty else { return nil }
+  if let fast = RemoteRosterTimestamp.fastParseASCII(value) {
+    return fast
+  }
+  return RemoteRosterTimestamp.parseDate(value)
 }
 
 func formattedSessionDuration(startedAt: String, endedAt: String?) -> String {

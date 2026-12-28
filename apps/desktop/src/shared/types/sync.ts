@@ -101,6 +101,16 @@ export const SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY = "relayReauthorizeV1" as cons
 export const SYNC_INVALIDATION_ONLY_V1_CAPABILITY = "invalidationOnlyV1" as const;
 /** Browser can consume compact `invalidation_batch` envelopes. */
 export const SYNC_COMPACT_INVALIDATION_V1_CAPABILITY = "compactInvalidationV1" as const;
+/**
+ * Additive hello capability for phones using scoped host-backed caches instead
+ * of a full CRDT replica. A phone may keep declaring legacy `changesetAck` and
+ * `changesetAckWindowV1` alongside this capability for compatibility with
+ * older hosts; a host that honors `mobileCacheV1` gives it precedence over all
+ * changeset-ack and replica semantics, starts at the host's current
+ * db_version, sends compact `invalidation_batch` hints instead of replay or
+ * changesets, stores no delivery watermark, and ignores inbound changesets.
+ */
+export const SYNC_MOBILE_CACHE_V1_CAPABILITY = "mobileCacheV1" as const;
 
 /** Hard bounds for compact browser invalidation hints. */
 export const SYNC_INVALIDATION_BATCH_MAX_ENVELOPE_BYTES = 16 * 1024;
@@ -1148,6 +1158,22 @@ export type SyncFeatureFlags = {
    * negotiated history suppression but only understood `changeset_batch`.
    */
   compactInvalidationV1?: {
+    enabled: true;
+  };
+  /**
+   * Scoped mobile cache sync contract. The host includes this only when the
+   * concrete hello came from a non-roster phone declaring `mobileCacheV1`.
+   * When present, `mobileCacheV1` wins over any legacy `changesetAck` /
+   * `changesetAckWindowV1` capabilities declared for older-host compatibility:
+   * the host starts at its current db_version, sends compact
+   * `invalidation_batch` hints instead of CRDT replay/changesets, suppresses
+   * changeset ack/window/reseed state, stores no delivery watermark, and
+   * ignores inbound `changeset_batch` envelopes.
+   *
+   * Older hosts omit this additive feature; legacy phones keep full CRDT
+   * replica sync unchanged.
+   */
+  mobileCacheV1?: {
     enabled: true;
   };
   /**
@@ -2386,10 +2412,12 @@ export type SyncChangesetBatchPayload = {
 export const CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE = "crsql_export_version_group_too_large";
 
 /**
- * Compact live-change hint for an invalidation-only browser. The browser has
- * no CRR replica and therefore needs table names, never row values. When a
- * table list cannot be represented inside the hard protocol bounds, the host
- * sends `fullRefresh: true` and the browser invalidates every owned domain.
+ * Compact live-change hint for an invalidation-only peer (browser with
+ * `compactInvalidationV1` or phone with `mobileCacheV1`). Such peers keep no
+ * CRR replica and therefore need table names, never row values. When a table
+ * list cannot be represented inside the hard protocol bounds (or a single
+ * commit exceeds the bounded export limit), the host sends `fullRefresh: true`
+ * and the client invalidates every owned domain.
  */
 export type SyncInvalidationBatchPayload = {
   fromDbVersion: number;

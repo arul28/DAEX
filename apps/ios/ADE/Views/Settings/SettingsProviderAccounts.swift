@@ -88,7 +88,7 @@ struct ProviderAccountsMachineOption: Identifiable, Equatable {
 /// Settings → AI accounts: the Claude and Codex logins of each connected
 /// machine. Logins live on the machine, so each machine has its own accounts,
 /// default and smart balance; the picker switches between them without
-/// changing which machine is primary.
+/// changing connections.
 struct SettingsProviderAccountsPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -102,7 +102,7 @@ struct SettingsProviderAccountsPage: View {
   private let showsMachinePicker: Bool
 
   /// `machineKey` opens on that machine (from its machine page); nil opens on
-  /// the primary machine.
+  /// an available connected computer.
   init(
     syncService: SyncService,
     provider: ProviderAccountProvider = .claude,
@@ -114,26 +114,30 @@ struct SettingsProviderAccountsPage: View {
     _provider = State(initialValue: provider)
     // Pin the machine chosen when the page opened so automatic failover cannot
     // silently retarget an open AI accounts screen onto a different computer.
-    _selectedMachineId = State(initialValue: machineKey ?? syncService.focusedMachineKey)
+    let initialMachineKey = machineKey ?? (syncService.workspaceDisconnectedByUser ? nil : syncService.workspaceMachineKey)
+    _selectedMachineId = State(initialValue: initialMachineKey)
   }
 
-  private var primaryId: String { syncService.focusedMachineKey ?? "primary" }
+  private var currentSocketId: String { syncService.workspaceMachineKey ?? "current" }
   /// Machines that have already rendered `ProviderAccountsScreen` during this
   /// visit. Keeping them mounted across a brief reconnect (such as >10 s in
   /// Safari during OAuth) prevents tearing down an open `ProviderAccountSignInSheet`.
   @State private var mountedMachineIds: Set<String> = []
 
-  /// The primary machine, then every live machine on the phone's fleet that
-  /// can manage its accounts from here (plus a pinned machine that is briefly
-  /// reconnecting so its open sign-in sheet stays alive).
+  /// Every live computer that can manage its accounts from here (plus a pinned
+  /// computer that is briefly reconnecting so its open sign-in sheet stays alive).
   private var choices: [(option: ProviderAccountsMachineOption, host: ProviderAccountsHost)] {
-    var result: [(ProviderAccountsMachineOption, ProviderAccountsHost)] = [(
-      ProviderAccountsMachineOption(id: primaryId, name: syncService.hostName ?? "Connected computer"),
-      syncService
-    )]
+    var result: [(ProviderAccountsMachineOption, ProviderAccountsHost)] = []
+    let socketMounted = mountedMachineIds.contains(currentSocketId) && selectedMachineId == currentSocketId
+    if !syncService.workspaceDisconnectedByUser && (syncService.providerAccountsConnected || socketMounted) {
+      result.append((
+        ProviderAccountsMachineOption(id: currentSocketId, name: syncService.hostName ?? "Connected computer"),
+        syncService
+      ))
+    }
     // DAEX Cloud's sign-ins are the account's (the DAEX Cloud sign-ins card),
     // never one cloud computer's: its computers are not choices here.
-    for machine in fleet.machines where machine.machineKey != primaryId
+    for machine in fleet.machines where machine.machineKey != syncService.workspaceMachineKey
       && !syncService.isCloudFleetKey(machine.machineKey) {
       guard let connection = fleet.connection(for: machine.machineKey) else { continue }
       let isMountedSelection = mountedMachineIds.contains(machine.machineKey) && machine.machineKey == selectedMachineId
@@ -145,39 +149,48 @@ struct SettingsProviderAccountsPage: View {
 
   var body: some View {
     let choices = self.choices
-    let wantedId = selectedMachineId ?? primaryId
-    let selected = choices.first { $0.option.id == wantedId } ?? choices[0]
-    let canShowSelected = selected.option.id == wantedId
-      && (selected.host.supportsProviderAccounts || mountedMachineIds.contains(selected.option.id))
+    let wantedId = selectedMachineId ?? choices.first?.option.id
+    let selected = wantedId.flatMap { id in choices.first { $0.option.id == id } }
+    let canShowSelected = selected.map {
+      $0.host.supportsProviderAccounts || mountedMachineIds.contains($0.option.id)
+    } ?? false
     Group {
-      if selected.option.id != wantedId {
-        // The machine picked here dropped off the fleet. Say so rather than
-        // quietly showing the primary's accounts, where the next tap would
-        // change a different machine than the one the user chose.
-        ProviderAccountsMachineGoneView(
-          machineName: fleet.machine(for: wantedId)?.name ?? "That machine",
-          primaryName: choices[0].option.name
-        ) { selectedMachineId = nil }
-      } else if !canShowSelected {
-        ProviderAccountsUnavailableView(hostName: selected.option.name, connected: selected.host.providerAccountsConnected)
-      } else {
-        let machine = directory.machine(id: selected.option.id, name: selected.option.name, host: selected.host)
-        ProviderAccountsScreen(
-          provider: $provider,
-          machine: machine,
-          store: machine.store(for: provider),
-          canChange: selected.host.canChangeProviderAccounts,
-          machines: showsMachinePicker ? choices.map(\.option) : [],
-          selectedMachineId: showsMachinePicker
-            ? Binding(get: { selected.option.id }, set: { selectedMachineId = $0 })
-            : nil
-        )
-        .id(machine.id)
-        .onAppear {
-          if selected.host.supportsProviderAccounts {
-            mountedMachineIds.insert(selected.option.id)
+      if let selected {
+        if !canShowSelected {
+          ProviderAccountsUnavailableView(hostName: selected.option.name, connected: selected.host.providerAccountsConnected)
+        } else {
+          let machine = directory.machine(id: selected.option.id, name: selected.option.name, host: selected.host)
+          ProviderAccountsScreen(
+            provider: $provider,
+            machine: machine,
+            store: machine.store(for: provider),
+            canChange: selected.host.canChangeProviderAccounts,
+            machines: showsMachinePicker ? choices.map(\.option) : [],
+            selectedMachineId: showsMachinePicker
+              ? Binding(get: { selected.option.id }, set: { selectedMachineId = $0 })
+              : nil
+          )
+          .id(machine.id)
+          .onAppear {
+            if selected.host.supportsProviderAccounts {
+              mountedMachineIds.insert(selected.option.id)
+            }
           }
         }
+      } else if let wantedId {
+        // The machine picked here dropped off. Say so rather than quietly
+        // showing another computer's accounts, where the next tap would
+        // change a different machine than the one the user chose.
+        let fallback = choices.first
+        ProviderAccountsMachineGoneView(
+          machineName: fleet.machine(for: wantedId)?.name
+            ?? (wantedId == currentSocketId ? syncService.hostName : nil)
+            ?? "That computer",
+          fallbackName: fallback?.option.name,
+          showFallback: fallback.map { choice in { selectedMachineId = choice.option.id } }
+        )
+      } else {
+        ProviderAccountsUnavailableView(hostName: syncService.hostName, connected: false)
       }
     }
     .navigationTitle("AI accounts")
@@ -902,8 +915,8 @@ struct ProviderAccountDetailPage: View {
 /// The machine the page was showing is no longer connected.
 struct ProviderAccountsMachineGoneView: View {
   let machineName: String
-  let primaryName: String
-  let showPrimary: () -> Void
+  var fallbackName: String? = nil
+  var showFallback: (() -> Void)? = nil
 
   var body: some View {
     ADEEmptyStateView(
@@ -911,8 +924,10 @@ struct ProviderAccountsMachineGoneView: View {
       title: "\(machineName) is not connected",
       message: "Its accounts show here again when it reconnects."
     ) {
-      Button("Show \(primaryName)", action: showPrimary)
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
+      if let fallbackName, let showFallback {
+        Button("Show \(fallbackName)", action: showFallback)
+          .buttonStyle(ADEKitButtonStyle(prominent: true))
+      }
     }
   }
 }
@@ -926,7 +941,7 @@ struct ProviderAccountsUnavailableView: View {
       symbol: connected ? "arrow.down.circle" : "desktopcomputer.trianglebadge.exclamationmark",
       title: connected ? "Update \(Brand.name) to manage accounts" : "Connect a machine",
       message: connected
-        ? "\(hostName ?? "Your primary machine") runs a \(Brand.name) that cannot manage accounts from the phone yet. Update \(Brand.name) there, then reconnect."
+        ? "\(hostName ?? "That computer") runs a \(Brand.name) that cannot manage accounts from the phone yet. Update \(Brand.name) there, then reconnect."
         : "AI accounts live on your computer. Connect to it from Settings to manage them here."
     ) {
       EmptyView()

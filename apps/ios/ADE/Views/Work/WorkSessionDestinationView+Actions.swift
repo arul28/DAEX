@@ -656,9 +656,9 @@ extension WorkSessionDestinationContent {
   }
 
   /// The machine this chat lives on: a roster machine for a chat on another
-  /// machine, else the focused one.
+  /// machine, else the workspace owner.
   var chatMachineKey: String {
-    syncService.routedRemoteMachineChat(sessionId)?.machineKey ?? syncService.focusedMachineKey ?? "focused"
+    syncService.routedRemoteMachineChat(sessionId)?.machineKey ?? syncService.workspaceMachineKey ?? "focused"
   }
 
   /// The sign-in card may run here.
@@ -669,12 +669,12 @@ extension WorkSessionDestinationContent {
   /// never sign in this one instead.
   var providerSignInHost: ProviderAccountsHost? {
     // Resting DAEX Cloud chats read at rest and must never probe live provider
-    // auth on a sleeping cloud computer (or on another focused machine).
+    // auth on a sleeping cloud computer (or on another workspace owner).
     if savedCloudCopyAccountKey != nil { return nil }
-    // A chat opened on a machine that is no longer focused must resolve through
+    // A chat opened on a machine that is no longer workspace must resolve through
     // the fleet connection for its own machine, never falling back to `syncService`.
     if let contextMachineKey = personalChat ? personalChatMachineKey : chatContext?.machineKey,
-       contextMachineKey != syncService.focusedMachineKey {
+       contextMachineKey != syncService.workspaceMachineKey {
       return syncService.machineFleet?.connection(for: contextMachineKey)
     }
     let remote = syncService.remoteChatConnection(for: sessionId)
@@ -1483,44 +1483,22 @@ extension WorkSessionDestinationContent {
     if let owned = artifacts.first(where: { $0.id == artifact.id }) {
       return owned.uri == artifact.uri
     }
-    let usesRemoteProofHost = readsProofFromScoutHome
-      || isCrossProject
-      || isRemoteOnlyChat
-      || isRemoteMachineChat
-      || registeredRemoteMachineKey != nil
-    if !usesRemoteProofHost {
-      if let local = syncService.fetchComputerUseArtifact(id: artifact.id) {
-        guard local.uri == artifact.uri else {
-          if citedProofArtifacts[artifact.id] != nil {
-            citedProofArtifacts[artifact.id] = local
-            localReplicaCitedProofIds.insert(artifact.id)
-          }
-          return false
-        }
-        if registerLookup {
-          // Register accepted DB-only citations so periodic `refreshArtifacts`
-          // does not prune or cancel their in-flight preview loads.
-          if citedProofArtifacts[artifact.id] != local {
-            citedProofArtifacts[artifact.id] = local
-          }
-          localReplicaCitedProofIds.insert(artifact.id)
-        } else if citedProofArtifacts[artifact.id] != nil {
-          // Record replica provenance even during `publish()` so a host-fetched
-          // citation that synced mid-load will be evicted if later deleted.
-          localReplicaCitedProofIds.insert(artifact.id)
-        }
-        return true
-      }
-      if localReplicaCitedProofIds.contains(artifact.id) {
-        // Previously replica-backed and now deleted from the local DB.
-        localReplicaCitedProofIds.remove(artifact.id)
-        citedProofArtifacts.removeValue(forKey: artifact.id)
-        return false
-      }
-      // Preserve host-fetched citations whose replica row has not synced yet.
-      return citedProofArtifacts[artifact.id]?.uri == artifact.uri
+    if let cited = citedProofArtifacts[artifact.id] {
+      return cited.uri == artifact.uri
     }
-    return citedProofArtifacts[artifact.id]?.uri == artifact.uri
+    if let ownerCached = syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: artifact.id) {
+      guard ownerCached.uri == artifact.uri else { return false }
+      if registerLookup {
+        // Register owner-scoped cross-chat citations so subsequent list
+        // refreshes preserve their loaded previews and in-flight downloads.
+        citedProofArtifacts[artifact.id] = ownerCached
+        if let ownerKey = currentProofOwnerKey {
+          WorkChatProofMetadataCache.shared.storeCitedArtifact(ownerCached, for: ownerKey)
+        }
+      }
+      return true
+    }
+    return false
   }
 
   @MainActor
@@ -1530,8 +1508,10 @@ extension WorkSessionDestinationContent {
     scope: WorkArtifactLoadScope,
     token: UUID
   ) async {
+    let expectedOwnerKey = currentProofOwnerKey
     func publish(_ content: WorkLoadedArtifactContent) {
       guard scope.isActive,
+            currentProofOwnerKey == expectedOwnerKey,
             artifactContentLoadTasks[artifact.id]?.token == token,
             isCurrentArtifact(artifact)
       else {
@@ -1714,7 +1694,7 @@ extension WorkSessionDestinationContent {
       return
     }
     guard !isRemoteMachineChat else {
-      // The Files tab shows the focused machine only.
+      // The Files tab shows the workspace owner only.
       let machine = syncService.chatMachineName(sessionId: sessionId) ?? "that machine"
       errorMessage = "Open \(machine)'s projects from the Hub to browse its files."
       return
@@ -2753,8 +2733,8 @@ extension WorkSessionDestinationContent {
     }
 
     // Remote-machine chats carry a PR row UUID from that remote machine, which
-    // does not exist in the focused machine's local SQLite table. Never send it
-    // to `refreshPullRequestSnapshots(prId:)` (which targets the focused project
+    // does not exist in the workspace owner's local SQLite table. Never send it
+    // to `refreshPullRequestSnapshots(prId:)` (which targets the open project
     // and would fail and poison `.prs`); `resolveLaneOpenPr` already queried the
     // remote machine and `PrDetailView` loads live detail via GitHub coordinates.
     let isLocalProjectRow = sharesActiveProjectRepo

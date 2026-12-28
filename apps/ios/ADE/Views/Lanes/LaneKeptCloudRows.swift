@@ -58,7 +58,7 @@ extension LanesTabView {
     guard !inputs.keptCloudLanes.isEmpty else { return [] }
     switch machineFilter {
     case .all: break
-    case .focused: return []
+    case .projectLink: return []
     case .machine(let key): if key != ADECloudMachine.id { return [] }
     }
     var listed = Set<String>()

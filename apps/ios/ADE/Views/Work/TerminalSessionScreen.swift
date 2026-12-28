@@ -95,7 +95,7 @@ struct TerminalSessionScreen: View {
       }
       .onChange(of: syncService.connectionState) { (_, _: RemoteConnectionState) in refreshLinkLive() }
       .onChange(of: syncService.presentedLink) { (_, _: SyncPresentedLink) in refreshLinkLive() }
-      .onChange(of: syncService.focusedMachineKey) { (_, _: String?) in refreshLinkLive() }
+      .onChange(of: syncService.workspaceMachineKey) { (_, _: String?) in refreshLinkLive() }
       .onReceive(fleetPublisher) { _ in
         activateRemoteTerminalWhenLinked()
         refreshLinkLive()
@@ -247,7 +247,7 @@ struct TerminalSessionScreen: View {
       controller.activate(transport: connection, sessionId: session.id, sessionStatus: session.status)
       remoteTerminalActivated = true
     } else {
-      sessionMachineKey = syncService.focusedMachineKey
+      sessionMachineKey = syncService.workspaceMachineKey
       controller.activate(transport: syncService, sessionId: session.id, sessionStatus: session.status)
     }
   }
@@ -263,7 +263,7 @@ struct TerminalSessionScreen: View {
     remoteTerminal.flatMap { syncService.machineFleet?.connection(for: $0.machineKey) }
   }
 
-  /// Fires when a machine's light link or the focused connection changes.
+  /// Fires when a machine's light link or the project connection changes.
   private var fleetPublisher: AnyPublisher<Void, Never> {
     guard let fleet = syncService.machineFleet else {
       return Empty<Void, Never>().eraseToAnyPublisher()
@@ -272,7 +272,7 @@ struct TerminalSessionScreen: View {
   }
 
   /// The screen's connection is live only while it still serves the
-  /// session's machine. After a focus change the focused connection serves
+  /// session's machine. After a focus change the project connection serves
   /// another machine, and the screen shows offline instead of sending there.
   private func refreshLinkLive() {
     let live: Bool
@@ -282,10 +282,10 @@ struct TerminalSessionScreen: View {
       resuming = remoteConnection?.presentedLink == .resuming
     } else if let sessionMachineKey {
       live = syncService.connectionState == .connected
-        && syncService.focusedMachineKey == sessionMachineKey
-        && syncService.focusedSocketMachineKey == sessionMachineKey
+        && syncService.workspaceMachineKey == sessionMachineKey
+        && syncService.workspaceSocketMachineKey == sessionMachineKey
       resuming = syncService.presentedLink == .resuming
-        && syncService.focusedMachineKey == sessionMachineKey
+        && syncService.workspaceMachineKey == sessionMachineKey
     } else {
       live = syncService.connectionState == .connected
       resuming = syncService.presentedLink == .resuming
@@ -555,7 +555,7 @@ struct TerminalSessionScreen: View {
         // is showing, or an earlier queued message going first.
         return .sent("Queued. It's typed when \(runtimeLabel) is free.")
       case .queuedOffline:
-        return .sent("\(syncService.focusedMachineDisplayName) is offline. What you send goes out when it reconnects.")
+        return .sent("\(syncService.workspaceMachineDisplayName) is offline. What you send goes out when it reconnects.")
       case .ended:
         return .kept("This CLI has ended. Resume it to continue.")
       }

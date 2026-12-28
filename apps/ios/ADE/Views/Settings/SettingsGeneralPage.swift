@@ -69,8 +69,6 @@ struct SettingsGeneralPage: View {
     return ScreenMemory.shared.value("settings-general", scope: scope) ?? Known(scope: scope)
   }
 
-  private var primary: SettingsMachine? { machines.first(where: \.isPrimary) }
-
   var body: some View {
     ADESettingsPage(route: .general) {
       if !attentionItems.isEmpty {
@@ -88,7 +86,9 @@ struct SettingsGeneralPage: View {
       }
       SettingsAdeHeroCard(
         machines: machines,
-        compatibility: syncService.hostCompatibilityMode,
+        limitedCompatibilityMachineKey: syncService.hostCompatibilityMode == .limited
+          ? syncService.workspaceMachineKey
+          : nil,
         advancedPage: advancedPage
       )
     }
@@ -108,7 +108,7 @@ struct SettingsGeneralPage: View {
       case .appUpdate: EmptyView()
       }
     }
-    .task(id: "\(syncService.connectionState.rawValue):\(primary?.id ?? "-")") {
+    .task(id: "\(syncService.connectionState.rawValue):\(syncService.settingsScope)") {
       await load()
     }
   }
@@ -220,31 +220,35 @@ struct SettingsGeneralPage: View {
 
   // MARK: Machines
 
-  /// The machines the phone works on. Two or more read as one set: the
-  /// section names them all and Machines owns each one's actions, so the
-  /// machine the phone happens to be focused on is never singled out.
+  /// The machines the phone works on. Every connected computer is equal;
+  /// two or more read as one set and Machines owns each one's actions.
   private var connectedMachines: [SettingsMachine] { machines.filter(\.isConnectedSet) }
 
   private var machineSection: some View {
     let several = connectedMachines.count > 1
+    let single = connectedMachines.count == 1 ? connectedMachines[0] : nil
+    let showsSocketConnection = connectedMachines.isEmpty
+      || (single != nil && single?.machineKey == syncService.workspaceMachineKey)
     return ADESettingsSection("Machines", symbol: "desktopcomputer", tint: .pink) {
       ADESettingsRows {
         ADESettingsPageLink(title: SettingsRoute.machines.title, destination: machinesPage) { _, pushes in
           SettingsGeneralLeadRow(
-            title: several ? "\(connectedMachines.count) computers" : (primary?.name ?? "No computer yet"),
-            subtitle: several ? connectedMachines.map(\.title).joined(separator: ", ") : machineSubtitle
+            title: several
+              ? "\(connectedMachines.count) computers"
+              : (single?.name ?? (machines.isEmpty ? "No computer yet" : "No computers connected")),
+            subtitle: several ? connectedMachines.map(\.title).joined(separator: ", ") : machineSubtitle(single)
           ) {
             ADESettingsIconTile(
-              symbol: several ? "desktopcomputer" : (primary?.symbol ?? "desktopcomputer"),
-              tint: primary == nil ? .slate : .accent,
+              symbol: several ? "desktopcomputer" : (single?.symbol ?? "desktopcomputer"),
+              tint: connectedMachines.isEmpty ? .slate : .accent,
               size: 44
             )
           } trailing: {
             if pushes { ADESettingsChevron() }
           }
         }
-        if !several {
-          connection(primary != nil)
+        if showsSocketConnection {
+          connection(single != nil)
             .padding(.horizontal, ADEKit.inset)
             .padding(.vertical, 12)
         }
@@ -252,9 +256,13 @@ struct SettingsGeneralPage: View {
     }
   }
 
-  private var machineSubtitle: String {
-    guard let primary else { return "The computer this phone works on." }
-    return [primary.appVersion.map(adeVersionDisplayLabel), primary.detail]
+  private func machineSubtitle(_ machine: SettingsMachine?) -> String {
+    guard let machine else {
+      return machines.isEmpty
+        ? "Connect a computer to work from this phone."
+        : "Open Machines to connect a computer."
+    }
+    return [machine.appVersion.map(adeVersionDisplayLabel), machine.detail]
       .compactMap { $0 }
       .joined(separator: " · ")
   }
@@ -275,12 +283,6 @@ struct SettingsGeneralPage: View {
 
   // MARK: Needs attention
 
-  /// Every machine but the focused one that the phone is live on right now.
-  /// The phone keeps several, so "not connected" to one is not "cut off".
-  private var liveOtherMachines: [SettingsMachine] {
-    machines.filter { $0.isLive && !$0.isPrimary }
-  }
-
   private var attentionItems: [SettingsAttentionItem] {
     var items: [SettingsAttentionItem] = []
     if let version = appUpdateAdvisor.availableVersion {
@@ -290,22 +292,9 @@ struct SettingsGeneralPage: View {
         target: appUpdateAdvisor.storeURL.map(SettingsAttentionTarget.appUpdate)
       ))
     }
-    if !showsConnected, let primary {
-      // The phone can be off this computer and still working, on another of
-      // the account's. Saying only "Not connected" there reads as cut off.
-      let live = liveOtherMachines
-      let others: String? = {
-        guard !live.isEmpty else { return nil }
-        if live.count == 1 { return "\(live[0].title) is still live" }
-        return "\(live.count) other computers are still live"
-      }()
-      items.append(.init(
-        text: others.map { "Not connected to \(primary.name) · \($0)" } ?? "Not connected to \(primary.name)",
-        tone: others == nil ? .crit : .warn,
-        target: .machines
-      ))
-    }
-    if showsConnected, syncService.hostCompatibilityMode == .limited, let name = primary?.name {
+    if showsConnected, syncService.hostCompatibilityMode == .limited,
+       let key = syncService.workspaceMachineKey,
+       let name = machines.first(where: { $0.machineKey == key })?.title {
       items.append(.init(text: "\(name) runs an older \(Brand.name)", tone: .warn, target: .machines))
     }
     if case .needsReauth = github.state {
@@ -332,12 +321,13 @@ struct SettingsGeneralPage: View {
         target: .machines
       ))
     }
-    for machine in machines where !machine.isPrimary && machine.isConnectedSet && machine.subtitleIsProblem {
+    let anyLive = machines.contains(where: \.isLive)
+    for machine in machines where machine.isConnectedSet && machine.subtitleIsProblem {
       // Two machines can share a name, so the machine's id keeps each row its own.
       items.append(.init(
         id: "machine:\(machine.id)",
         text: "\(machine.title): \(machine.subtitle)",
-        tone: .warn,
+        tone: anyLive ? .warn : .crit,
         target: .machines
       ))
     }
@@ -643,7 +633,7 @@ struct SettingsAttentionStrip: View {
 /// action, pending machine updates, version details and Advanced.
 struct SettingsAdeHeroCard: View {
   let machines: [SettingsMachine]
-  let compatibility: SyncHostCompatibilityMode
+  let limitedCompatibilityMachineKey: String?
   let advancedPage: () -> AnyView
   @EnvironmentObject private var appUpdateAdvisor: AppUpdateAdvisor
   @ObservedObject private var machineUpdates = MachineUpdateStore.shared
@@ -663,7 +653,8 @@ struct SettingsAdeHeroCard: View {
         machineVersions
         Rectangle().fill(ADEKit.rule).frame(height: 0.75)
       }
-      if compatibility == .limited, let name = machines.first(where: \.isPrimary)?.title {
+      if let limitedKey = limitedCompatibilityMachineKey,
+         let name = machines.first(where: { $0.machineKey == limitedKey })?.title {
         // A row of this card, not a notice card inside it: a second rounded
         // plane inside the first reads as a box that slipped in.
         SettingsInlineNotice(message: "\(name) runs an older \(Brand.name), so some things here stay read-only. Update \(Brand.name) on it to use everything.")
@@ -845,7 +836,7 @@ struct SettingsAdeHeroCard: View {
 
   private func status(_ machine: SettingsMachine) -> (text: String, tone: ADEKitTone)? {
     if machine.updating != nil { return ("Updating", .warn) }
-    if machine.isPrimary, compatibility == .limited { return ("Update", .warn) }
+    if let limitedKey = limitedCompatibilityMachineKey, machine.machineKey == limitedKey { return ("Update", .warn) }
     if case .connected(.needsUpdate, _) = machine.link { return ("Update", .warn) }
     // Behind, but too old to take an update from here: say so instead of "Live".
     if machineUpdates.needsUpdateOnMachine(machine) { return ("Update on it", .warn) }

@@ -32,11 +32,11 @@ func cloudLaneShowsAtRest(fleetKey: String?, sync: SyncService) -> Bool {
 }
 
 /// The fleet key of the machine a lane lives on: the machine its remote id
-/// names, else the focused machine (a focused ADE Cloud computer's own lanes
+/// names, else the workspace owner (a focused ADE Cloud computer's own lanes
 /// carry plain ids).
 @MainActor
 func cloudLaneFleetKey(_ laneId: String, sync: SyncService) -> String? {
-  workParseRemoteLaneId(laneId)?.machineKey ?? sync.focusedMachineKey
+  workParseRemoteLaneId(laneId)?.machineKey ?? sync.workspaceMachineKey
 }
 
 /// Whether a lane lives on an ADE Cloud computer that is not up. Such a lane

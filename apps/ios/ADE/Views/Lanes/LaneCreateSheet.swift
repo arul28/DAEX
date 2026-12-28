@@ -8,7 +8,7 @@ struct LaneCreateTarget: Equatable {
 }
 
 /// Machines to create a lane on, least busy first; ties keep the given order
-/// (the focused machine first).
+/// (the workspace owner first).
 func machineChoicesLeastBusyFirst<Choice>(_ choices: [Choice], runningCount: (Choice) -> Int) -> [Choice] {
   choices.enumerated()
     .sorted { (runningCount($0.element), $0.offset) < (runningCount($1.element), $1.offset) }
@@ -100,7 +100,7 @@ struct LaneCreateSheet: View {
   let lanes: [LaneSummary]
   let showsModePicker: Bool
   /// The project on another machine that a new lane goes to (a machine-marked
-  /// project id). Nil for the focused machine.
+  /// project id). Nil for the workspace owner.
   let target: LaneCreateTarget?
   let onComplete: @MainActor (String) async -> Void
 

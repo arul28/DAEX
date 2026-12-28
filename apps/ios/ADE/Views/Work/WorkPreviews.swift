@@ -2350,7 +2350,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The Scouts tab and a scout's screens over fixture rows. See `BotsPreviews.swift`.
   case botsList = "bots-list"
   case botsListEmpty = "bots-list-empty"
-  /// The Scouts tab while the person's own computer (the focused one) is off.
+  /// The Scouts tab while the person's own computer (the workspace owner) is off.
   case botsListOwnOff = "bots-list-own-off"
   case botsNew = "bots-new"
   case botsNewLook = "bots-new-look"
@@ -6813,7 +6813,7 @@ private func workLeadPreview(_ leadId: String, status: String) -> some View {
       parentId: leadId,
       sessions: fixture.sessions,
       chatSummaries: fixture.chatSummaries,
-      focusedMachineKey: nil,
+      workspaceMachineKey: nil,
       now: now
     ),
     summary: { fixture.chatSummaries[$0] },

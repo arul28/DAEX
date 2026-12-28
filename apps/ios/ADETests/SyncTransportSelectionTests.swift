@@ -427,3 +427,222 @@ final class SyncTransportSelectionTests: XCTestCase {
     ))
   }
 }
+
+// MARK: - Scoped mobile cache transport
+
+extension SyncTransportSelectionTests {
+  @MainActor
+  func testLaneAnswersSurviveRelaunchAndStayWithTheirComputerAndCheckout() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let writer = DatabaseService(baseURL: base)
+    let local = LaneDetailAddress(machine: "machine:a", project: "repo", id: "lane", routed: false)
+    let other = LaneDetailAddress(machine: "machine:b", project: "repo", id: "lane", routed: false)
+    let clone = LaneDetailAddress(machine: "machine:a", project: "repo2", id: "lane", routed: false)
+    for (address, signature) in [(local, "old"), (other, "B"), (clone, "C"), (local, "A")] {
+      let payload = makeLaneDetail(lane: makeLane(id: "lane", name: signature), signature: signature)
+      try writer.cacheLaneDetail(payload, at: address, replicaEpoch: writer.replicaEpoch)
+    }
+    writer.close()
+    let reader = DatabaseService(baseURL: base)
+    defer { reader.close() }
+    let tagged = workRemoteLaneId(machineKey: "machine:a", laneId: "lane", checkoutProjectId: "repo")
+    let routed = LaneDetailAddress(machine: "machine:a", project: "repo", id: tagged, routed: true)
+    let reopened = try XCTUnwrap(reader.cachedLaneDetail(at: routed))
+    XCTAssertEqual(reopened.signature, "A")
+    XCTAssertEqual(reopened.lane.id, tagged)
+    XCTAssertEqual(reader.cachedLaneDetail(at: clone)?.signature, "C")
+    try reader.removeLaneDetails(machine: "machine:a")
+    XCTAssertNil(reader.cachedLaneDetail(at: local))
+    XCTAssertNil(reader.cachedLaneDetail(at: clone))
+    XCTAssertEqual(reader.cachedLaneDetail(at: other)?.signature, "B")
+    let epoch = reader.replicaEpoch
+    try reader.resetReplica()
+    XCTAssertNil(reader.cachedLaneDetail(at: other))
+    XCTAssertThrowsError(try reader.cacheLaneDetail(reopened, at: routed, replicaEpoch: epoch))
+  }
+
+  private func makeLane(id: String, name: String) -> LaneSummary {
+    LaneSummary(id: id, name: name, description: nil, laneType: "worktree", baseRef: "main", branchRef: "feature/\(id)", worktreePath: "/tmp/\(id)", attachedRootPath: nil, isEditProtected: false, status: LaneStatus(dirty: false, ahead: 0, behind: 0, remoteBehind: 0, rebaseInProgress: false), color: nil, icon: nil, tags: [], folder: nil, linearIssue: nil, linearIssueLinks: nil, createdAt: "", archivedAt: nil, devicesOpen: nil)
+  }
+
+  private func makeLaneDetail(
+    lane: LaneSummary,
+    signature: String? = nil
+  ) -> LaneDetailPayload {
+    LaneDetailPayload(
+      lane: lane,
+      runtime: LaneRuntimeSummary(
+        bucket: "none",
+        runningCount: 0,
+        awaitingInputCount: 0,
+        endedCount: 0,
+        sessionCount: 0
+      ),
+      stateSnapshot: nil,
+      conflictStatus: nil,
+      overlaps: [],
+      syncStatus: nil,
+      conflictState: nil,
+      recentCommits: [],
+      diffChanges: nil,
+      stashes: [],
+      envInitProgress: nil,
+      sessions: [],
+      chatSessions: [],
+      signature: signature
+    )
+  }
+
+  @MainActor
+  func testNegotiatedMobileCacheInvalidatesWithoutAdoptingReplicaVersions() async throws {
+    let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles"]
+    let savedDefaults = keys.map { UserDefaults.standard.data(forKey: $0) }
+    keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+    let (service, database, baseURL) = try makeService()
+    defer {
+      service.endOutboundEnvelopeCaptureForTesting()
+      service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+      for (key, value) in zip(keys, savedDefaults) {
+        UserDefaults.standard.set(value, forKey: key)
+      }
+    }
+    service.beginOutboundEnvelopeCaptureForTesting()
+    service.configureConnectedTransportForTesting()
+    try service.applyHelloPayloadForTesting([
+      "brain": ["deviceId": "cache-host", "deviceName": "Desktop"],
+      "serverDbSiteId": "cache-site", "serverDbVersion": 700,
+      "features": ["mobileCacheV1": ["enabled": true], "changesetAck": ["enabled": true]],
+    ])
+    XCTAssertTrue(service.usesMobileCache)
+    let previous = service.latestRemoteDbVersionForTesting()
+    let proofs = service.proofArtifactsProjectionRevision
+    try await service.receiveEnvelopeForTesting(type: "invalidation_batch", payload: [
+      "fromDbVersion": 700, "toDbVersion": 701, "tables": ["computer_use_artifacts"], "fullRefresh": false,
+    ])
+    XCTAssertEqual(service.proofArtifactsProjectionRevision, proofs + 1)
+    try await service.receiveEnvelopeForTesting(type: "changeset_batch", payload: [
+      "fromDbVersion": previous, "toDbVersion": 702, "changes": [Any](), "serverDbSiteId": "cache-site",
+    ])
+    XCTAssertEqual(service.latestRemoteDbVersionForTesting(), previous)
+    XCTAssertEqual(service.capturedOutboundEnvelopeCountForTesting(type: "changeset_ack"), 0)
+  }
+
+  @MainActor
+  func testConcurrentProofReadsShareOneScopedRequestWithAnEmptyPhoneCache() async throws {
+    let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles", "ade.sync.remoteCommandDescriptors"]
+    let defaults = UserDefaults.standard
+    let previous = keys.map { defaults.data(forKey: $0) }
+    keys.forEach { defaults.removeObject(forKey: $0) }
+    let (service, database, baseURL) = try makeService()
+    defer {
+      service.endOutboundEnvelopeCaptureForTesting()
+      service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+      WorkChatProofMetadataCache.shared.removeAll()
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+      for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) }
+    }
+    service.beginOutboundEnvelopeCaptureForTesting()
+    service.configureConnectedTransportForTesting()
+    try service.applyHelloPayloadForTesting([
+      "brain": ["deviceId": "win", "deviceName": "Windows"],
+      "serverDbSiteId": "test-site", "serverDbVersion": 80,
+      "features": ["mobileCacheV1": ["enabled": true]],
+    ])
+    service.setActiveProjectForTesting(projectId: "checkout", rootPath: "/checkout")
+    service.setRemoteCommandDescriptorsForTesting([
+      SyncRemoteCommandDescriptor(action: "computerUse.listArtifacts", scope: "project",
+        policy: SyncRemoteCommandPolicy(viewerAllowed: true, queueable: false, readOnly: true)),
+    ])
+    let chat = UUID().uuidString
+    let key = try XCTUnwrap(service.chatProofRoute(for: chat)?.ownerKey)
+    let ids = (0..<5).map { _ in UUID().uuidString }
+    let reads = ids.map { _ in
+      Task { @MainActor in try await service.fetchChatProofArtifacts(sessionId: chat, maxCacheAge: 15) }
+    }
+    defer { reads.forEach { $0.cancel() } }
+    func requests() -> [String] {
+      service.capturedOutboundRequestIdsForTesting(type: "command").filter {
+        service.capturedCommandForTesting(requestId: $0)?.action == "computerUse.listArtifacts"
+      }
+    }
+    for _ in 0..<100 where requests().isEmpty { await Task.yield() }
+    let request = try XCTUnwrap(requests().first)
+    XCTAssertEqual(service.capturedCommandForTesting(requestId: request)?.projectId, "checkout")
+    XCTAssertEqual(service.capturedCommandArgsForTesting(requestId: request)?["ownerId"] as? String, chat)
+    service.completeCapturedRequestForTesting(requestId: request, result: ids.map {
+      ["id": $0, "uri": "proof/\($0).png", "kind": "screenshot"]
+    })
+    for read in reads {
+      guard case let .loaded(rows) = try await read.value else { return XCTFail("Proof list unavailable") }
+      XCTAssertEqual(Set(rows.map(\.id)), Set(ids))
+    }
+    XCTAssertEqual(requests().count, 1)
+    XCTAssertEqual(service.activeProjectId, "checkout")
+    XCTAssertEqual(service.workspaceMachineKey, "machine:win")
+    XCTAssertEqual(service.chatProofRoute(for: chat)?.ownerKey, key)
+    XCTAssertEqual(WorkChatProofMetadataCache.shared.cachedEntry(for: key)?.artifacts.count, 5)
+    XCTAssertEqual(service.cachedChatProofArtifacts(sessionId: chat).count, 5)
+    service.setActiveProjectForTesting(projectId: "different", rootPath: "/different")
+    XCTAssertTrue(service.cachedChatProofArtifacts(sessionId: chat).isEmpty)
+  }
+
+  @MainActor
+  func testQueuePolicyFollowsItsMachineWhenAnotherCheckoutOpens() throws {
+    let defaults = UserDefaults.standard
+    let a = UUID().uuidString.lowercased()
+    let b = UUID().uuidString.lowercased()
+    let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles", "ade.sync.remoteCommandDescriptors",
+                "ade.sync.remoteCommandDescriptorsDigest"]
+    let saved = keys.map { defaults.object(forKey: $0) }
+    keys.forEach { defaults.removeObject(forKey: $0) }
+    let (service, database, baseURL) = try makeService()
+    defer {
+      service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+      for id in [a, b] { SyncSavedActions.remove("machine:" + id) }
+      for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) }
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+    let action = "lanes.archive"
+    func connect(_ machine: String, queueable: Bool) throws -> HostConnectionProfile {
+      let descriptor: [String: Any] = [
+        "action": action, "scope": "project",
+        "policy": ["viewerAllowed": true, "queueable": queueable],
+      ]
+      try service.applyHelloPayloadForTesting([
+        "brain": ["deviceId": machine, "deviceName": "Same name"],
+        "features": [
+          "mobileCacheV1": ["enabled": true],
+          "commandRouting": ["mode": "allowlisted", "actions": [descriptor]],
+        ],
+      ])
+      return try XCTUnwrap(service.loadProfile())
+    }
+    let first = try connect(a, queueable: true)
+    XCTAssertTrue(service.isRemoteActionQueueable(action))
+    let second = try connect(b, queueable: false)
+    XCTAssertFalse(service.isRemoteActionQueueable(action))
+    func offlineLink(_ id: String, profile: HostConnectionProfile) -> MachineConnection {
+      MachineConnection(machineKey: "machine:" + id, profile: profile, syncService: service, registry: service.chatThreadRegistry)
+    }
+    // Neither peer has received a new hello. The persisted policies must
+    // still apply to their own computers before either one reconnects.
+    XCTAssertEqual(offlineLink(a, profile: first).commandDescriptor(for: action)?.policy.queueable, true)
+    XCTAssertEqual(offlineLink(b, profile: second).commandDescriptor(for: action)?.policy.queueable, false)
+    XCTAssertEqual(service.workspaceMachineKey, "machine:" + b)
+  }
+
+  @MainActor
+  private func makeService() throws -> (SyncService, DatabaseService, URL) {
+    let baseURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: baseURL)
+    return (SyncService(database: database), database, baseURL)
+  }
+}

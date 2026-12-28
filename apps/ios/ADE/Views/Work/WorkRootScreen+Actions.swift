@@ -212,7 +212,7 @@ extension WorkRootListScreen {
     let activeProjectId = syncService.activeProjectId
     let localProjectionIsCurrent = activeProjectId != nil
       && loadedProjectionProjectId == activeProjectId
-    let focusedListed = inputs.primaryListsWork
+    let workspaceListed = inputs.workspaceListsWork
     let activeRoster = syncService.activeProject.flatMap { syncService.rosterProject(for: $0) }
     let remoteRowsAreCurrent = (localProjectionIsCurrent || syncService.isAccountProjectScope)
       && inputs.remoteMachineReposProjectId == syncService.activeProject?.id
@@ -224,20 +224,20 @@ extension WorkRootListScreen {
       localChatSummaries: localProjectionIsCurrent ? chatSummaries : [:],
       syncChatSummaryCache: syncService.chatSummaryCache,
       activeRoster: activeRoster,
-      focusedMachineKey: syncService.focusedMachineKey,
+      workspaceMachineKey: syncService.workspaceMachineKey,
       openPlace: syncService.openProjectPlace,
-      focusedListed: focusedListed,
+      workspaceListed: workspaceListed,
       remoteMachineRepos: remoteRowsAreCurrent ? inputs.remoteMachineRepos : [],
-      activeLaunches: localProjectionIsCurrent && focusedListed ? syncService.activeProjectChatLaunches() : [],
+      activeLaunches: localProjectionIsCurrent && workspaceListed ? syncService.activeProjectChatLaunches() : [],
       sideChatPointerOverrides: syncService.sideChatPointerOverrides,
       knownSideChatSessionIds: syncService.knownSideChatSessionIds,
       knownIdentitySessionIds: syncService.knownIdentitySessionIds,
       deletingLaneIds: syncService.pendingLaneDeletionIds,
-      focusedRosterLive: focusedRosterShowsLive() && localProjectionIsCurrent && focusedListed && activeRoster != nil,
+      workspaceRosterLive: workspaceRosterShowsLive() && localProjectionIsCurrent && workspaceListed && activeRoster != nil,
       pullRequests: localProjectionIsCurrent ? pullRequests : [],
       githubPrs: localProjectionIsCurrent ? syncService.laneGithubPrItems : [],
       optimisticSessions: optimisticSessions,
-      includeFocusedOptimistic: localProjectionIsCurrent && focusedListed,
+      includeWorkspaceOptimistic: localProjectionIsCurrent && workspaceListed,
       pendingCreationOptimisticSessions: pendingChatCreationOptimisticSessions,
       archivedSessionIdsStorage: archivedSessionIdsStorage,
       selectedStatus: selectedStatus,
@@ -485,12 +485,12 @@ extension WorkRootListScreen {
   /// over with every connection, and a return to the app makes a new one: the
   /// roster from before stands until the new one is here.
   @MainActor
-  private func focusedRosterShowsLive() -> Bool {
+  private func workspaceRosterShowsLive() -> Bool {
     guard syncService.presentedLink.showsLive else {
       bookkeeping.rosterLiveMachineKey = nil
       return false
     }
-    let machineKey = syncService.focusedMachineKey
+    let machineKey = syncService.workspaceMachineKey
     if syncService.rosterLiveOnConnection {
       bookkeeping.rosterLiveMachineKey = machineKey
       return true
@@ -503,7 +503,7 @@ extension WorkRootListScreen {
   func hydrateSearchOutputBuffersIfNeeded() async {
     guard isLive, isWorkRootActive else { return }
     guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-    // Another machine's terminal rows are left out: the focused machine
+    // Another machine's terminal rows are left out: the workspace owner
     // cannot serve their output.
     let candidates = mergedSessions
       .filter { session in
@@ -1182,7 +1182,7 @@ extension WorkRootListScreen {
       return
     }
     // Another machine's CLI or shell row streams over that machine's light
-    // link when it can. Otherwise that machine is focused first.
+    // link when it can. Otherwise that machine is workspace first.
     if workIsRemoteMachineTerminalRow(session) {
       if let remote = remoteTerminalContextOrOpen(session: session, sessionId: session.id, laneId: session.laneId) {
         navigationMutationPending = true
@@ -1243,7 +1243,7 @@ extension WorkRootListScreen {
     }
     // A CLI or shell session on another machine (a Lanes dashboard row) opens
     // on that machine, never as a chat route: over its light link when it can,
-    // else once that machine is focused (the open then asks again with the
+    // else once that machine is workspace (the open then asks again with the
     // session's own lane id).
     if let laneId = request.laneId, isWorkRemoteLaneId(laneId) {
       let row = mergedSessions.first(where: { $0.id == request.sessionId })
@@ -1319,7 +1319,7 @@ extension WorkRootListScreen {
   }
 
   /// The light-link context of another machine's CLI or shell row, or nil
-  /// when that machine has to be focused first. `laneId` is the row's
+  /// when that machine has to be workspace first. `laneId` is the row's
   /// namespaced lane id; it names the machine.
   func remoteTerminalContext(
     for session: TerminalSessionSummary,
@@ -1433,7 +1433,7 @@ extension WorkRootListScreen {
     guard !navigationMutationPending else { return }
     guard let lane = workParseRemoteLaneId(laneId) else { return }
     let machineKey = lane.machineKey
-    // One of the focused computer's other checkouts opens there: its rows are
+    // One of the workspace owner's other checkouts opens there: its rows are
     // not on a light link that could stream them.
     let ownProjectId: String?
     do {
@@ -1458,9 +1458,9 @@ extension WorkRootListScreen {
       guard ready else {
         ADEHaptics.error()
         let message: String
-        // The machine is focused, but its project did not open: the Hub's
+        // The machine is workspace, but its project did not open: the Hub's
         // own wording for a failed activation.
-        if syncService.focusedMachineKey == machineKey,
+        if syncService.workspaceMachineKey == machineKey,
            case .failed(let reason) = hubChatActivationOutcome(
              projectName: project.displayName,
              isActiveProject: false,
@@ -1469,8 +1469,8 @@ extension WorkRootListScreen {
            ) {
           message = reason
         } else {
-          let machineName = machineKey == syncService.focusedMachineKey
-            ? syncService.focusedMachineDisplayName
+          let machineName = machineKey == syncService.workspaceMachineKey
+            ? syncService.workspaceMachineDisplayName
             : syncService.machineFleet?.machine(for: machineKey)?.name ?? "that machine"
           message = syncService.lastConnectAttemptFailure?.message
             ?? syncService.lastError
@@ -1695,7 +1695,7 @@ extension WorkRootListScreen {
   func startChat(inLane laneId: String) {
     // The new-chat page starts in the open project on this computer, so a lane
     // of its other checkout opens that one first, as "Run on" does there.
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey == syncService.focusedMachineKey {
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey == syncService.workspaceMachineKey {
       do {
         if let checkout = try syncService.laneRepo(laneId: laneId) {
           openCheckout(ofLane: laneId, projectId: checkout.projectId) { plainLaneId in
@@ -2141,21 +2141,21 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var localChatSummaries: [String: AgentChatSessionSummary]
   var syncChatSummaryCache: [String: AgentChatSessionSummary]
   var activeRoster: RemoteRosterProject?
-  var focusedMachineKey: String? = nil
+  var workspaceMachineKey: String? = nil
   /// Where the open project's rows are, for the archive marks.
   var openPlace: SyncPlace? = nil
-  var focusedListed: Bool
+  var workspaceListed: Bool
   var remoteMachineRepos: [WorkRemoteMachineRepo]
   var activeLaunches: [ChatLaunchEntry]
   var sideChatPointerOverrides: [String: SyncSideChatPointer]
   var knownSideChatSessionIds: Set<String>
   var knownIdentitySessionIds: Set<String> = []
   var deletingLaneIds: Set<String>
-  var focusedRosterLive: Bool
+  var workspaceRosterLive: Bool
   var pullRequests: [PullRequestListItem]
   var githubPrs: [GitHubPrListItem]
   var optimisticSessions: [String: TerminalSessionSummary]
-  var includeFocusedOptimistic: Bool
+  var includeWorkspaceOptimistic: Bool
   var pendingCreationOptimisticSessions: [String: TerminalSessionSummary]
   var archivedSessionIdsStorage: String
   var selectedStatus: WorkSessionStatusFilter
@@ -2199,21 +2199,21 @@ extension WorkRootPresentationBuildInput {
       localChatSummaries: chats,
       syncChatSummaryCache: sync.chatSummaryCache,
       activeRoster: roster,
-      focusedMachineKey: sync.focusedMachineKey,
+      workspaceMachineKey: sync.workspaceMachineKey,
       openPlace: sync.openProjectPlace,
-      focusedListed: inputs.primaryListsWork,
+      workspaceListed: inputs.workspaceListsWork,
       remoteMachineRepos: inputs.remoteMachineReposProjectId == project?.id ? inputs.remoteMachineRepos : [],
-      activeLaunches: inputs.primaryListsWork ? sync.activeProjectChatLaunches() : [],
+      activeLaunches: inputs.workspaceListsWork ? sync.activeProjectChatLaunches() : [],
       sideChatPointerOverrides: sync.sideChatPointerOverrides,
       knownSideChatSessionIds: sync.knownSideChatSessionIds,
       knownIdentitySessionIds: sync.knownIdentitySessionIds,
       deletingLaneIds: sync.pendingLaneDeletionIds,
-      focusedRosterLive: roster != nil && inputs.primaryListsWork && sync.presentedLink.showsLive
+      workspaceRosterLive: roster != nil && inputs.workspaceListsWork && sync.presentedLink.showsLive
         && (sync.rosterLiveOnConnection || sync.presentedLink == .resuming),
       pullRequests: rows.pullRequests,
       githubPrs: sync.laneGithubPrItems,
       optimisticSessions: [:],
-      includeFocusedOptimistic: false,
+      includeWorkspaceOptimistic: false,
       pendingCreationOptimisticSessions: [:],
       archivedSessionIdsStorage: defaults.string(forKey: "ade.work.archivedSessionIds") ?? "",
       selectedStatus: WorkSessionStatusFilter(rawValue: view.statusFilter) ?? .all,
@@ -2275,12 +2275,12 @@ func workPrepareAndBuildRootSessionPresentation(
     identitySessionIds: identitySessionIds
   )
   let remoteMerge = workMergeRemoteMachineRows(
-    sessions: input.focusedListed ? activeRosterProjection.sessions : [],
-    lanes: input.focusedListed ? activeRosterProjection.lanes : [],
-    archivedLanes: input.focusedListed ? input.localArchivedLanes : [],
+    sessions: input.workspaceListed ? activeRosterProjection.sessions : [],
+    lanes: input.workspaceListed ? activeRosterProjection.lanes : [],
+    archivedLanes: input.workspaceListed ? input.localArchivedLanes : [],
     remote: input.remoteMachineRepos,
-    focused: input.activeRoster,
-    focusedMachineKey: input.focusedMachineKey
+    projectLink: input.activeRoster,
+    workspaceMachineKey: input.workspaceMachineKey
   )
   var optimisticSessions = input.optimisticSessions
   let startedElsewhere = optimisticSessions.keys.filter { remoteMerge.remoteChats[$0] != nil }
@@ -2325,7 +2325,7 @@ func workPrepareAndBuildRootSessionPresentation(
     rosterLanes: input.activeRoster?.lanes.map { $0.asLaneSummary() } ?? [],
     archivedLanes: input.localArchivedLanes,
     deletingLaneIds: input.deletingLaneIds,
-    focusedRosterLive: input.focusedRosterLive
+    workspaceRosterLive: input.workspaceRosterLive
   )
   var nextRosterStartedAtBySessionId: [String: String] = [:]
   var effectiveChatSummaries = chatSummariesSnapshot
@@ -2451,7 +2451,7 @@ func workPrepareAndBuildRootSessionPresentation(
   }
   let lanesSnapshot = laneFiling.lanes.filter { !input.deletingLaneIds.contains($0.id) }
   let archivedLanesSnapshot = laneFiling.archivedLanes
-  let baseOptimistic = input.includeFocusedOptimistic ? optimisticSessions : [:]
+  let baseOptimistic = input.includeWorkspaceOptimistic ? optimisticSessions : [:]
   let optimisticSessionsSnapshot = baseOptimistic.merging(input.pendingCreationOptimisticSessions) { current, _ in current }
   let archivedSessionIdsSnapshot = resolvedWorkArchivedSessionIds(
     localStorage: input.archivedSessionIdsStorage,
@@ -2489,7 +2489,7 @@ func workPrepareAndBuildRootSessionPresentation(
     seenAtBySessionId: seenAtSnapshot,
     laneReturnState: input.laneReturnState,
     workGroupReturnState: input.workGroupReturnState,
-    focusedMachineKey: input.focusedMachineKey,
+    workspaceMachineKey: input.workspaceMachineKey,
     sharedChatIds: remoteMerge.sharedChatIds
   )
   presentation.sharedChatIds = remoteMerge.sharedChatIds

@@ -30,7 +30,7 @@ extension FilesRootContent {
     if let workspace = selectedWorkspace, workspace.machineName != nil {
       guard let parsed = workParseRemoteLaneId(workspace.id) else { return true }
       // The open computer's other checkout answers over the open link.
-      if parsed.machineKey != syncService.focusedMachineKey {
+      if parsed.machineKey != syncService.workspaceMachineKey {
         return syncService.machineFleet?.isLive(parsed.machineKey) == true
       }
     }
@@ -178,7 +178,7 @@ extension FilesRootContent {
   /// other checkouts stay as its own lanes do.
   @MainActor
   private func workspaceRepos() -> [WorkRemoteMachineRepo] {
-    syncService.focusedMachineOtherCheckouts() + syncService.remoteReposForActiveProject().filter { repo in
+    syncService.workspaceMachineOtherCheckouts() + syncService.remoteReposForActiveProject().filter { repo in
       guard let machine = syncService.machineFleet?.machine(for: repo.machineKey) else { return false }
       if machine.isCloud { return isAwakeCloudMachine(repo.machineKey) }
       return machine.listsWork || machine.answeredRecently()
@@ -195,7 +195,7 @@ extension FilesRootContent {
   /// awake: the picker lists them and opens none. A deleted computer has none.
   @MainActor
   func cloudLanesAtRest() -> [FilesRemoteLane] {
-    if syncService.isCloudFleetKey(syncService.focusedMachineKey), inputs.connectionState == .connected { return [] }
+    if syncService.isCloudFleetKey(syncService.workspaceMachineKey), inputs.connectionState == .connected { return [] }
     let repos = syncService.listedRemoteReposForActiveProject().filter { repo in
       syncService.isCloudFleetKey(repo.machineKey)
         && !repo.machineKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix)
@@ -324,7 +324,7 @@ private func filesRemoteLanes(
   let ids = sync.copyLaneIds(of: repos) { repo in
     (read[repo.id] ?? []).compactMap { workParseRemoteLaneId($0.id)?.laneId }
   }
-  let folders = ProjectCopyMachine.secondCopyFolders(of: repos, focusedMachineKey: sync.focusedMachineKey)
+  let folders = ProjectCopyMachine.secondCopyFolders(of: repos, workspaceMachineKey: sync.workspaceMachineKey)
   return repos.reduce(into: [:]) { byCopy, repo in
     let lanes = read[repo.id] ?? laneRemoteRosterSnapshots(repo).map(\.lane).filter { $0.archivedAt == nil }
     byCopy[repo.id] = lanes.map { lane in
@@ -356,8 +356,8 @@ func filesWorkspaceOfOtherCheckout(laneId: String, sync: SyncService) async thro
 /// With several checkouts on one, a read that failed gives its roster's lanes.
 @MainActor
 func filesRemoteMachineLanes(syncService: SyncService) async -> [String: [FilesRemoteLane]] {
-  let focusedLive = syncService.focusedMachineKey.map(syncService.isFocusedAndLive) == true
-  let repos = (focusedLive ? syncService.focusedMachineOtherCheckouts() : [])
+  let workspaceLinkLive = syncService.workspaceMachineKey.map(syncService.isWorkspaceOwnerLive) == true
+  let repos = (workspaceLinkLive ? syncService.workspaceMachineOtherCheckouts() : [])
     + syncService.listedRemoteReposForActiveProject().filter { repo in
       syncService.machineFleet?.isLive(repo.machineKey) == true
     }

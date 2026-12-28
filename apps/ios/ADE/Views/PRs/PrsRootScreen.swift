@@ -190,7 +190,7 @@ struct PRsTabView: View, Equatable {
         sort: selectedGitHubSort.wrappedValue,
         category: selectedGitHubCategory.wrappedValue
       ),
-      // Rows the focused machine does not link take the lane another machine
+      // Rows the workspace owner does not link take the lane another machine
       // holds for them.
       items: { unfilteredGitHubPrItems }
     )
@@ -262,21 +262,21 @@ struct PRsTabView: View, Equatable {
     return "\(projectId)|\(inputs.liveMachineKeys.joined(separator: ","))"
   }
 
-  private var focusedMachineName: String {
-    syncService.focusedMachineDisplayName
+  private var workspaceMachineName: String {
+    syncService.workspaceMachineDisplayName
   }
 
-  /// The machines of the focused repository: names for the lane chips, and
+  /// The machines of the open repository: names for the lane chips, and
   /// where a lane made from a PR can go (this machine and every live one,
   /// least busy first).
   private var machineContext: PrMachineContext {
-    let focusedRunning = syncService.activeProject
+    let workspaceRunning = syncService.activeProject
       .flatMap { syncService.rosterProject(for: $0) }?.runningCount ?? 0
     var createMachines = [PrLaneMachine(
       id: "",
-      name: focusedMachineName,
+      name: workspaceMachineName,
       target: nil,
-      runningCount: focusedRunning
+      runningCount: workspaceRunning
     )]
     for machine in remotePrs.otherMachines where machine.isLive {
       createMachines.append(PrLaneMachine(
@@ -288,15 +288,15 @@ struct PRsTabView: View, Equatable {
     }
     createMachines = machineChoicesLeastBusyFirst(createMachines, runningCount: \.runningCount)
     return PrMachineContext(
-      focusedName: focusedMachineName,
-      focusedMachineKey: inputs.focusedMachineKey,
+      workspaceOwnerName: workspaceMachineName,
+      workspaceMachineKey: inputs.workspaceMachineKey,
       remoteNames: Dictionary(
         remotePrs.otherMachines.map { ($0.machineKey, $0.name) },
         uniquingKeysWith: { first, _ in first }
       ),
       createMachines: createMachines,
       offlineKeys: Set(inputs.offlineMachineKeys),
-      focusedIsOffline: inputs.focusedMachineIsOffline,
+      workspaceIsOffline: inputs.workspaceOwnerIsOffline,
       laneCopyNames: remotePrs.machines.reduce(into: [:]) { names, machine in
         names.merge(machine.laneCopyNames) { first, _ in first }
       }
@@ -993,11 +993,11 @@ struct PRsTabView: View, Equatable {
   }
 
   /// The machine a row's lane is on, only when that is not the primary
-  /// (focused) machine. Lanes of other machines have namespaced ids.
+  /// computer. Lanes of other machines have namespaced ids.
   private func laneMachine(for item: GitHubPrListItem) -> (name: String, isOffline: Bool)? {
     guard let laneId = item.linkedLaneId ?? linkedPullRequest(for: item)?.laneId,
       let remote = workParseRemoteLaneId(laneId),
-      remote.machineKey != inputs.focusedMachineKey
+      remote.machineKey != inputs.workspaceMachineKey
     else { return nil }
     return (
       remotePrs.machines.first { $0.machineKey == remote.machineKey }?.name ?? "another machine",

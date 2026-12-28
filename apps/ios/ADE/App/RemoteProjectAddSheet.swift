@@ -2,7 +2,7 @@ import SwiftUI
 
 // Add a project (decision 3): from a folder on a computer, a new project, or
 // a repository on GitHub. Each step runs on the computer the user chose, over
-// that computer's own link (`onMachine`), so the primary never changes. A
+// that computer's own link (`onMachine`), so the workspace owner never changes. A
 // GitHub project is then added to the ADE account at once, and the user can
 // put copies on other online computers.
 
@@ -77,7 +77,7 @@ struct RemoteProjectAddSheet: View {
 
   @State private var screen: RemoteProjectAddScreen = .chooser
   @State private var doorSelectionTrigger = 0
-  /// The computer the flow works on (a phone key; nil = the primary).
+  /// The computer the flow works on (a phone key; nil = the workspace owner).
   @State private var targetPhoneKey: String?
   @State private var targetName: String?
   @State private var connectingTargetId: String?
@@ -279,7 +279,7 @@ struct RemoteProjectAddSheet: View {
                 targetLine
                 ProjectGitHubRepoPicker(
                   machineKey: callKey,
-                  computerName: targetName ?? syncService.focusedMachineDisplayName,
+                  computerName: targetName ?? syncService.workspaceMachineDisplayName,
                   isSubmitting: isSubmitting,
                   onPick: { repo in Task { await addGitHubRepo(repo) } },
                   onAccountConnected: governsAccount ? { gitHubDirect = true } : nil,
@@ -783,8 +783,8 @@ struct RemoteProjectAddSheet: View {
     isSubmitting = true
     defer { isSubmitting = false }
     // The computer the step runs on, read before the wait.
-    let phoneKey = targetPhoneKey ?? syncService.focusedMachineKey
-    let computerName = targetName ?? syncService.focusedMachineDisplayName
+    let phoneKey = targetPhoneKey ?? syncService.workspaceMachineKey
+    let computerName = targetName ?? syncService.workspaceMachineDisplayName
     let folder: MobileProjectSummary
     let stepNotice: String?
     do {

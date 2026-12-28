@@ -129,10 +129,10 @@ extension HubInlineComposer {
       return false
     }
     let cliProvider = request.cliProvider
-    // The picked machine is focused by now (`dispatch`): it and the picked
+    // The picked machine is workspace by now (`dispatch`): it and the picked
     // project hold for every step, Retry and cleanup.
     let target = cloudLane?.repo.map(WorkChatStartTarget.init(repo:))
-      ?? WorkChatStartTarget(machineKey: syncService.focusedMachineKey, projectId: project.id, projectRootPath: project.rootPath)
+      ?? WorkChatStartTarget(machineKey: syncService.workspaceMachineKey, projectId: project.id, projectRootPath: project.rootPath)
     WorkComposerPreferences.save(composerSelection)
     busy = true
     errorMessage = nil
@@ -282,7 +282,7 @@ extension HubInlineComposer {
     }
   }
 
-  /// A start on the focused machine while its link is down: the calls go in
+  /// A start on the workspace owner while its link is down: the calls go in
   /// one go, and the sync queue keeps what it can't send yet. Another
   /// machine keeps no queue for this phone, so a start there is refused.
   @MainActor

@@ -80,7 +80,7 @@ struct SettingsMachinesPreviewHost: View {
   static let machines: [SettingsMachine] = [
     SettingsMachine(
       id: "studio", name: "Arul’s Mac Studio · \(Brand.name)", symbol: "desktopcomputer", machineKey: "machine:studio",
-      account: nil, link: .primary(live: true, connecting: false), online: true, isAsleep: false, lastSeenAt: nil,
+      account: nil, link: .connected(.live, gaveUp: false), online: true, isAsleep: false, lastSeenAt: nil,
       hiddenIdentity: "studio", detail: "Local network · plugged in",
       projects: [
         RemoteRosterProject(projectId: "ade", displayName: Brand.name, booted: true, runningCount: 2, attentionCount: 0, lanes: screenLanes, chats: []),

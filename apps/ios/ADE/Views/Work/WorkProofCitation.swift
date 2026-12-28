@@ -31,6 +31,14 @@ struct WorkProofCitationContext {
   var linkLive = false
   /// The chat's proof boxes (`WorkProofBoxes`).
   var boxes: WorkProofBoxes? = nil
+  /// Error from the last proof list refresh, when present.
+  var metadataError: String? = nil
+  /// Per-id failure from `resolveMissing` (distinguishes a failed/offline
+  /// lookup from an authoritative "not found" answer from the owning machine).
+  var missingErrors: [String: String] = [:]
+  /// Bumped when connectivity, capabilities, or ownership recover so failed
+  /// citations automatically re-resolve.
+  var retryGeneration: Int = 0
 }
 
 // MARK: - The room a picture takes
@@ -79,6 +87,7 @@ enum WorkProofShapes {
   static func removeAll() {
     loaded = []
     UserDefaults.standard.removeObject(forKey: defaultsKey)
+    WorkChatProofMetadataCache.shared.removeAll()
   }
 
   nonisolated static func ratio(_ size: CGSize) -> CGFloat? {
@@ -190,6 +199,10 @@ struct WorkProofCitationView: View {
         .task(id: "\(artifactId)|\(failed)|\(citations.linkLive)") {
           if failed || !citations.linkLive { await askSaved(fresh: !citations.linkLive) }
         }
+        .onChange(of: citations.linkLive) { wasLive, isLive in
+          guard !wasLive, isLive, failed, saved?.source != .image else { return }
+          Task { await citations.load(artifact, .retry) }
+        }
         captionRows(artifact)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -229,7 +242,7 @@ struct WorkProofCitationView: View {
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
-        } else if citations?.resolveMissing != nil && !resolvedMissingAttempt {
+        } else if citations?.resolveMissing != nil && (!resolvedMissingAttempt || retrying) {
           // The room the picture will take, and the line its caption will.
           VStack(alignment: .leading, spacing: 6) {
             box(nil) { spinner }
@@ -240,6 +253,48 @@ struct WorkProofCitationView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .accessibilityElement(children: .ignore)
           .accessibilityLabel(caption.isEmpty ? "Loading proof" : "Loading \(caption)")
+        } else if let retryMessage = citationFailureMessage {
+          HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+              .foregroundStyle(ADEColor.warning)
+              .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(caption.isEmpty ? "Couldn’t load proof" : "Couldn’t load \"\(caption)\"")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text(retryMessage)
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let resolve = citations?.resolveMissing {
+              Button("Retry") {
+                retrying = true
+                Task {
+                  await askSaved(fresh: true)
+                  if saved == nil || (saved?.source == .video && citations?.linkLive == true) {
+                    await resolve(artifactId)
+                  }
+                  if saved == nil, !Task.isCancelled { await askHelpers(fresh: true) }
+                  retrying = false
+                }
+              }
+              .font(.footnote.weight(.semibold))
+              .buttonStyle(.bordered)
+              .controlSize(.small)
+              .disabled(retrying)
+              .adeInspectable("Work.Proof.Citation.Retry")
+            }
+          }
+          .padding(10)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(ADEColor.recessedBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+              .strokeBorder(ADEColor.border.opacity(0.3))
+          )
+          .adeInspectable("Work.Proof.Citation.RetryCard")
         } else {
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
@@ -268,7 +323,7 @@ struct WorkProofCitationView: View {
           }
         }
       }
-      .task(id: "\(artifactId)|\(citations?.linkLive ?? false)") {
+      .task(id: "\(artifactId)|\(citations?.linkLive ?? false)|\(citations?.retryGeneration ?? 0)") {
         resolvedMissingAttempt = false
         await askSaved(fresh: citations?.linkLive == false)
         // A saved picture needs nothing more; a video plays only from an awake computer.
@@ -449,6 +504,22 @@ struct WorkProofCitationView: View {
         }
       }
     }
+  }
+
+  private var citationFailureMessage: String? {
+    guard let citations else { return nil }
+    if let specific = citations.missingErrors[artifactId]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !specific.isEmpty {
+      return specific
+    }
+    if let listError = citations.metadataError?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !listError.isEmpty {
+      return listError
+    }
+    if citations.resolveMissing != nil, !citations.linkLive {
+      return "Can’t reach the computer to load this proof."
+    }
+    return nil
   }
 
   private var missingText: String {

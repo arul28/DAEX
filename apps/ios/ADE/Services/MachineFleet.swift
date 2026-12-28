@@ -4,13 +4,9 @@ import OSLog
 
 private let machineFleetLog = Logger(subsystem: "com.ade.ios", category: "fleet")
 
-/// The phone's live view of every paired machine other than the focused one.
-///
-/// `SyncService` keeps the focused machine's full connection. The fleet keeps
-/// one light roster connection (`MachineConnection`) to each other machine, up
-/// to `liveMachineLimit` machines in total, and publishes their rosters for the
-/// Hub and the Work tab. It publishes on its own, so a roster delta from
-/// another machine never re-renders the views that observe `SyncService`.
+/// Maintains the connected set for one account. Each live computer owns one
+/// socket. SyncService handles the socket carrying the open project, if any.
+/// Other owners publish their roster updates here to keep unrelated views idle.
 ///
 /// Policy (the desktop machine model):
 /// - The user chooses which machines are connected (Settings > Machines). Only
@@ -18,12 +14,12 @@ private let machineFleetLog = Logger(subsystem: "com.ade.ios", category: "fleet"
 /// - The open project connects every paired machine with a copy of it, with
 ///   no pick (`setProjectMachines`). Those come first; a machine the user
 ///   disconnected in Settings stays off.
-/// - At most 8 machines live at once, the focused ("primary") one included.
+/// - At most 8 machines live at once, including the open checkout.
 ///   A wanted machine past the limit is parked: its rows do not show.
 /// - All roster connections close when the app goes to the background, and
 ///   open again on foreground. The screens keep a machine that was live as
 ///   live until that dial ends (`MachineConnection.presentedLink`).
-/// - A roster connection never runs to the focused machine (the host keeps one
+/// - A roster connection never runs to the workspace owner (the host keeps one
 ///   socket per phone per machine).
 @MainActor
 final class MachineFleet: ObservableObject {
@@ -170,7 +166,7 @@ final class MachineFleet: ObservableObject {
 
   /// Max fleet sockets dialing concurrently on cellular/expensive links so
   /// foreground resume and backoff retries do not unleash parallel TLS+Relay
-  /// handshakes competing with the focused machine over weak 5G/LTE.
+  /// handshakes competing with the workspace owner over weak 5G/LTE.
   private static let maxConcurrentCellularDials = 2
   private var activeCellularDialTokens: Set<UUID> = []
   private var cellularDialWaiters: [(token: UUID, machineKey: String, continuation: CheckedContinuation<Void, Never>)] = []
@@ -296,7 +292,7 @@ final class MachineFleet: ObservableObject {
     publish()
   }
 
-  /// Every paired machine except the focused one, in display order.
+  /// Every paired machine except the workspace owner, in display order.
   @Published private(set) var machines: [Machine] = []
   /// The phone's pairings were read, so a computer that is not listed is gone.
   /// The machines load just after the first frame.
@@ -349,12 +345,12 @@ final class MachineFleet: ObservableObject {
   /// When the link of each machine that is not live dropped, or the app came
   /// back to the front: the start of its reconnect window.
   private var droppedAt: [String: Date] = [:]
-  /// When a computer that was the focused one last sent anything over that link.
-  private var lastFocusedUpdate: [String: Date] = [:]
+  /// When a computer that was the workspace owner last sent anything over that link.
+  private var lastWorkspaceUpdate: [String: Date] = [:]
   /// Machines that answered since the app started.
   private var liveThisRun: Set<String> = []
   /// The computers whose work was listed when the app went to the background
-  /// (and whether the focused one's was). Only these get a new reconnect
+  /// (and whether the workspace owner's was). Only these get a new reconnect
   /// window back in front: a computer that was already offline before that
   /// stays out of the lists and the counts.
   private var listedWhenBackgrounded: Set<String> = []
@@ -362,10 +358,10 @@ final class MachineFleet: ObservableObject {
   /// until the computer answers.
   private var blockedWhenBackgrounded: Set<String> = []
   /// When the app left the front. Links close only after
-  /// `syncSuspendedSessionBackgroundGapSeconds`, as the focused one is replaced.
+  /// `syncSuspendedSessionBackgroundGapSeconds`, as the workspace owner is replaced.
   private var backgroundedAt: ContinuousClock.Instant?
   private var backgroundCloseTask: Task<Void, Never>?
-  private var focusedListedWhenBackgrounded = true
+  private var workspaceListedWhenBackgrounded = true
   private var reconnectWindowTask: Task<Void, Never>?
   private var reconnectWindowEnd: Date?
   private var lastLiveKeys: Set<String> = []
@@ -452,7 +448,7 @@ final class MachineFleet: ObservableObject {
   /// every other project catches up in one delta.
   func syncFleetRosterFocusScope() {
     guard let syncService else { return }
-    syncService.syncFocusedRosterFocusScope()
+    syncService.syncWorkspaceRosterFocusScope()
     if syncService.shouldShowProjectHub {
       for connection in connections.values {
         connection.setRosterFocusProjectId(nil)
@@ -562,8 +558,8 @@ final class MachineFleet: ObservableObject {
   }
 
   var liveOtherMachineLimit: Int {
-    let hasFocus = syncService?.focusedMachineKey != nil
-    return max(0, Self.liveMachineLimit - (hasFocus ? 1 : 0))
+    let workspaceInUse = syncService?.workspaceMachineKey != nil && syncService?.autoReconnectPausedByUser != true
+    return max(0, Self.liveMachineLimit - (workspaceInUse ? 1 : 0))
   }
 
   // MARK: - Signals
@@ -572,9 +568,10 @@ final class MachineFleet: ObservableObject {
     guard appActive != active else { return }
     appActive = active
     if !active {
-      listedWhenBackgrounded = Set(shownMachines.map(\.machineKey))
-      blockedWhenBackgrounded = Set(shownMachines.filter { !$0.rowState.countsOnline }.map(\.machineKey))
-      focusedListedWhenBackgrounded = syncService?.focusedMachineListsWork ?? true
+      let reconnecting = shownMachines.filter { $0.rowState != .cached }
+      listedWhenBackgrounded = Set(reconnecting.map(\.machineKey))
+      blockedWhenBackgrounded = Set(reconnecting.filter { !$0.rowState.countsOnline }.map(\.machineKey))
+      workspaceListedWhenBackgrounded = syncService?.workspaceMachineListsWork ?? true
       // A glance at another app keeps the live links; only dials stop.
       stopConnectionsForBackground(keepLive: true, keepReading: true)
       backgroundedAt = ContinuousClock.now
@@ -615,8 +612,8 @@ final class MachineFleet: ObservableObject {
       }
       listedWhenBackgrounded = []
       blockedWhenBackgrounded = []
-      syncService?.restartFocusedReconnectWindow(wasListed: focusedListedWhenBackgrounded)
-      focusedListedWhenBackgrounded = true
+      syncService?.restartWorkspaceReconnectWindow(wasListed: workspaceListedWhenBackgrounded)
+      workspaceListedWhenBackgrounded = true
       resumeGivenUpConnections()
       reconcile()
       scheduleProjectMachinesUpdate()
@@ -666,7 +663,7 @@ final class MachineFleet: ObservableObject {
   /// Something on screen needs `machineKey` live now (a scout's home, a chat
   /// on that computer): it is wanted for this app run without joining the
   /// user's connected set, a backoff or a give-up on it ends, and it dials.
-  /// The focused machine is the focused link's job, which recovers instead.
+  /// The workspace owner is the project link's job, which recovers instead.
   func ensureLive(machineKey rawKey: String) {
     let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
@@ -680,7 +677,7 @@ final class MachineFleet: ObservableObject {
     } else {
       key = trimmed
     }
-    if let syncService, key == syncService.focusedMachineKey {
+    if let syncService, key == syncService.workspaceMachineKey {
       syncService.recoverConnectionsIfStale(reason: "ensure_live")
       return
     }
@@ -706,16 +703,16 @@ final class MachineFleet: ObservableObject {
     }
   }
 
-  /// Called synchronously before the focused connection dials `machineKey`.
+  /// Called synchronously before the project connection dials `machineKey`.
   /// Closes any roster connection to it first.
-  func focusedWillDial(machineKey: String) {
+  func workspaceWillDial(machineKey: String) {
     guard let connection = connections[machineKey], connection.isRunning || connection.isLive else { return }
-    machineFleetLog.notice("fleet yields machine=\(machineKey, privacy: .public) to focused dial")
-    connection.stop(reason: "Machine focused.")
+    machineFleetLog.notice("fleet yields machine=\(machineKey, privacy: .public) to project subscription")
+    connection.stop(reason: "Project subscription moved to this connection.")
     schedulePublish()
   }
 
-  func focusedConnectionChanged() {
+  func workspaceConnectionChanged() {
     scheduleReconcile()
   }
 
@@ -784,11 +781,11 @@ final class MachineFleet: ObservableObject {
     machine(for: machineKey)?.hasLink == true
   }
 
-  /// The machine answers now: a live roster link, or the phone's primary link.
+  /// The machine answers now: a live roster link, or the phone's project link.
   private func isServing(_ machineKey: String) -> Bool {
     if hasLink(machineKey) { return true }
     guard let syncService else { return false }
-    return syncService.focusedMachineKey == machineKey && syncService.connectionState == .connected
+    return syncService.workspaceMachineKey == machineKey && syncService.connectionState == .connected
   }
 
   /// Connects `machineKey` (adds it to the connected set and dials it) and
@@ -849,16 +846,15 @@ final class MachineFleet: ObservableObject {
     // the account is read every few seconds during the wake, and each change
     // dials it at once with what it published (`accountMachinesLoaded`).
     var nextAccountRead = clock.now.advanced(by: .seconds(4))
-    var nextFocusedDial = clock.now
+    var nextWorkspaceDial = clock.now
     // A Disconnect (or a newer Connect) the user chose ends this wait at once.
     while clock.now < deadline, !Task.isCancelled, choice == keepLiveChoices {
-      // A pairing on a phone with no primary makes this computer the primary.
-      // The fleet does not dial the primary: its own link does, so wait for it.
-      if let syncService, syncService.focusedMachineKey == machineKey {
+      // The fleet does not dial the workspace owner: its own link does, so wait for it.
+      if let syncService, syncService.workspaceMachineKey == machineKey {
         if syncService.connectionState == .connected { return true }
-        if clock.now >= nextFocusedDial {
-          nextFocusedDial = clock.now.advanced(by: .seconds(5))
-          syncService.focusedMachineMayAnswer()
+        if clock.now >= nextWorkspaceDial {
+          nextWorkspaceDial = clock.now.advanced(by: .seconds(5))
+          syncService.workspaceMachineMayAnswer()
         }
         try? await Task.sleep(for: .milliseconds(250))
         continue
@@ -922,8 +918,8 @@ final class MachineFleet: ObservableObject {
     requestedBefore: String?
   ) {
     let returning = dropped.filter { !pinnedKeys.contains($0) && !userDisconnectedKeys.contains($0) }
-    let focused = syncService?.focusedMachineKey
-    let overLimit = wantedKeys.filter { $0 != focused }.count > liveOtherMachineLimit
+    let projectLink = syncService?.workspaceMachineKey
+    let overLimit = wantedKeys.filter { $0 != projectLink }.count > liveOtherMachineLimit
     let wasRequested = requestedKey == machineKey
     guard wasRequested || !returning.isEmpty || overLimit else { return }
     if !wasPinned, !returning.isEmpty || overLimit { pinnedKeys.removeAll { $0 == machineKey } }
@@ -942,7 +938,7 @@ final class MachineFleet: ObservableObject {
   /// Adds `machineKey` to the user's connected set and dials it now, also when
   /// it had asked for attention or had run out of retries. The caller keeps
   /// the set under the limit (Settings asks which machine to disconnect);
-  /// past it, the oldest choice other than the primary machine falls off.
+  /// past it, the oldest choice other than the workspace owner falls off.
   func keepLive(machineKey: String) {
     keepLiveChoices += 1
     if userDisconnectedKeys.remove(machineKey) != nil { persistUserDisconnected() }
@@ -950,13 +946,12 @@ final class MachineFleet: ObservableObject {
     wakeCellularDialWaiter(for: machineKey)
     pinnedKeys.removeAll { $0 == machineKey }
     pinnedKeys.insert(machineKey, at: 0)
-    // The primary machine may sit in the set (it stays connected when another
-    // machine becomes primary); it never counts toward the limit.
-    let focused = syncService?.focusedMachineKey
+    // The connection carrying the workspace already counts against the limit.
+    let projectLink = syncService?.workspaceMachineKey
     var others = 0
     let before = pinnedKeys
     pinnedKeys = pinnedKeys.filter { key in
-      guard key != focused else { return true }
+      guard key != projectLink else { return true }
       others += 1
       return others <= liveOtherMachineLimit
     }
@@ -1002,11 +997,11 @@ final class MachineFleet: ObservableObject {
     reconcile()
   }
 
-  /// The user's connected set (other than the focused machine), least recently
+  /// The user's connected set (other than the workspace owner), least recently
   /// connected first: who to offer when a new machine would go over the limit.
   var connectedMachinesLeastRecentFirst: [Machine] {
-    let focused = syncService?.focusedMachineKey
-    return pinnedKeys.reversed().filter { $0 != focused }.compactMap(machine(for:))
+    let projectLink = syncService?.workspaceMachineKey
+    return pinnedKeys.reversed().filter { $0 != projectLink }.compactMap(machine(for:))
   }
 
   /// True when connecting one more machine would go over the limit.
@@ -1015,8 +1010,8 @@ final class MachineFleet: ObservableObject {
   /// True when `pending` more machines (pairings still in flight) plus one
   /// more would go over the limit.
   func isAtLiveLimit(pending: Int) -> Bool {
-    let focused = syncService?.focusedMachineKey
-    let connectedOthers = pinnedKeys.filter { $0 != focused }.count
+    let projectLink = syncService?.workspaceMachineKey
+    let connectedOthers = pinnedKeys.filter { $0 != projectLink }.count
     return connectedOthers + pending >= liveOtherMachineLimit
   }
 
@@ -1026,7 +1021,7 @@ final class MachineFleet: ObservableObject {
   }
 
   /// Adds `machineKey` to the connected set without dialing it, e.g. the
-  /// machine that stops being primary stays connected.
+  /// machine stays connected after the workspace changes.
   func markConnected(machineKey: String) {
     if userDisconnectedKeys.remove(machineKey) != nil { persistUserDisconnected() }
     guard !pinnedKeys.contains(machineKey) else { return }
@@ -1073,11 +1068,11 @@ final class MachineFleet: ObservableObject {
 
   func reconcile() {
     guard let syncService else { return }
-    let focusedKey = syncService.focusedMachineKey
+    let workspaceLinkKey = syncService.workspaceMachineKey
     // Focusing a machine is the phone connecting to it: a hidden machine the
     // user connects to again is back in the lists.
-    if let focusedKey,
-       let identity = HiddenMachineStore.identity(fromFleetKey: focusedKey)
+    if let workspaceLinkKey,
+       let identity = HiddenMachineStore.identity(fromFleetKey: workspaceLinkKey)
          ?? syncService.activeHostProfile.flatMap(HiddenMachineStore.nameIdentity(for:)),
        hiddenMachines.isHidden(identity: identity) {
       hiddenMachines.unhide(identity: identity)
@@ -1106,7 +1101,7 @@ final class MachineFleet: ObservableObject {
     }
     demandedKeys.removeAll { !profileKeys.contains($0) }
 
-    let others = profiles.filter { $0.machineKey != focusedKey }
+    let others = profiles.filter { $0.machineKey != workspaceLinkKey }
     var added: [String] = []
     for entry in others {
       if let existing = connections[entry.machineKey] {
@@ -1126,9 +1121,9 @@ final class MachineFleet: ObservableObject {
     // A chat opened before its machine was paired (an ADE Cloud computer
     // this phone never connected to) subscribes on the new link.
     for key in added { syncService.subscribeOpenRemoteChats(onMachine: key) }
-    // The focused machine keeps its full connection in SyncService.
-    if let focusedKey, let focused = connections[focusedKey], holdsLink(focused) {
-      focused.stop(reason: "Machine focused.")
+    // The workspace owner keeps its full connection in SyncService.
+    if let workspaceLinkKey, let projectLink = connections[workspaceLinkKey], holdsLink(projectLink) {
+      projectLink.stop(reason: "Project subscription moved to this connection.")
     }
 
     // The machine the user just asked for, then the open project's machines,
@@ -1167,7 +1162,7 @@ final class MachineFleet: ObservableObject {
         // Up for one read in the background, which also ends it.
         continue
       } else if holdsLink(connection) {
-        connection.stop(reason: liveKeys.contains(key) ? "Machine focused." : "Over the live machine limit.")
+        connection.stop(reason: liveKeys.contains(key) ? "Project subscription moved to this connection." : "Over the live machine limit.")
       }
     }
     publish(order: order, liveKeys: liveKeys)
@@ -1300,7 +1295,8 @@ final class MachineFleet: ObservableObject {
         redials: connection.redials,
         isUpdating: updating != nil,
         droppedAt: droppedAt[key],
-        firstDialWindow: effectiveWorkListReconnectWindow
+        firstDialWindow: effectiveWorkListReconnectWindow,
+        hasCachedRows: !resolvedProjects.projects.isEmpty
       ), now: now)
       return Machine(
         machineKey: key,
@@ -1310,8 +1306,8 @@ final class MachineFleet: ObservableObject {
         rosterAnswered: connection.isLive && connection.rosterAnswered && liveKeys.contains(key),
         projects: resolvedProjects.projects,
         rosterRevision: connection.rosterRevision,
-        // One that was the focused machine until now sent its last over that link.
-        lastUpdateAt: connection.lastUpdateAt ?? lastFocusedUpdate[key],
+        // One that was the workspace owner until now sent its last over that link.
+        lastUpdateAt: connection.lastUpdateAt ?? lastWorkspaceUpdate[key],
         isPinned: pinned.contains(key),
         isWanted: wanted.contains(key),
         isParked: isParked,
@@ -1365,13 +1361,6 @@ final class MachineFleet: ObservableObject {
         scheduleProjectMachinesUpdate()
         syncFleetRosterFocusScope()
       }
-      // If the focused machine is already offline past its reconnect window
-      // and a fleet machine just came live (or published its matching roster),
-      // trigger automatic failover without any polling timer.
-      if let syncService, !syncService.focusedMachineListsWork,
-         next.contains(where: \.hasLink) {
-        syncService.attemptOfflineFailoverIfNeeded(now: now)
-      }
     }
     if !pendingPhaseChangedKeys.isEmpty {
       let changedKeys = pendingPhaseChangedKeys
@@ -1387,11 +1376,11 @@ final class MachineFleet: ObservableObject {
   /// `presenceRefreshInterval`: one small request, only then. It tells when
   /// that computer is back (`accountMachinesLoaded`), so the phone dials it
   /// although its own retries ran out and its rows are hidden.
-  /// The focused machine is down and the person did not disconnect it: the
+  /// The workspace owner is down and the person did not disconnect it: the
   /// account's list is what says it is back (or on a new route), so it is
   /// read on the presence cadence too.
-  private var focusedLinkWaitsForAccount: Bool {
-    guard let syncService, syncService.focusedMachineKey != nil else { return false }
+  private var workspaceLinkWaitsForAccount: Bool {
+    guard let syncService, syncService.workspaceMachineKey != nil else { return false }
     return !syncService.canSendLiveRequests()
       && !syncService.autoReconnectPausedByUser
       && syncService.connectionState != .connecting
@@ -1404,7 +1393,7 @@ final class MachineFleet: ObservableObject {
       if case .offline = connection.phase { return true }
       return false
     } || syncService?.activeProjectHasUnpairedCopies == true
-      || focusedLinkWaitsForAccount)
+      || workspaceLinkWaitsForAccount)
     if !waiting {
       presenceRefreshTask?.cancel()
       presenceRefreshTask = nil
@@ -1440,12 +1429,12 @@ final class MachineFleet: ObservableObject {
       .union(learned)
       .union(presence.resumed)
       .union(presence.advanced.intersection(waking))
-    // The directory lists the focused machine online while its link is down:
+    // The directory lists the workspace owner online while its link is down:
     // dial it, not only on the online transition. A machine online all along
     // whose link dropped never "came online" and was never redialed.
-    if let focused = syncService?.focusedMachineKey,
-       back.contains(focused) || accountOnlineKeys.contains(focused) {
-      syncService?.focusedMachineMayAnswer()
+    if let projectLink = syncService?.workspaceMachineKey,
+       back.contains(projectLink) || accountOnlineKeys.contains(projectLink) {
+      syncService?.workspaceMachineMayAnswer()
     }
     machinesCameOnline(machineKeys: back)
   }
@@ -1531,7 +1520,7 @@ final class MachineFleet: ObservableObject {
   }
 
   /// The focus leaves a computer that is off: its rows go on from its real
-  /// drop, not from this moment. `answered`: it was live as the focused one.
+  /// drop, not from this moment. `answered`: it was live as the workspace owner.
   /// One that never answered there keeps the older time it had here.
   func adoptDrop(machineKey: String, droppedAt drop: Date, answered: Bool) {
     guard answered else {
@@ -1539,7 +1528,7 @@ final class MachineFleet: ObservableObject {
       return
     }
     droppedAt[machineKey] = drop
-    lastFocusedUpdate[machineKey] = drop
+    lastWorkspaceUpdate[machineKey] = drop
     liveThisRun.insert(machineKey)
   }
 
@@ -1599,8 +1588,8 @@ final class MachineFleet: ObservableObject {
   /// of the connected set does not count: project machines go live before
   /// it, and it parks instead.
   var projectMachineRoom: Int {
-    let focused = syncService?.focusedMachineKey
-    return max(0, liveOtherMachineLimit - projectMachineKeys.filter { $0 != focused }.count)
+    let projectLink = syncService?.workspaceMachineKey
+    return max(0, liveOtherMachineLimit - projectMachineKeys.filter { $0 != projectLink }.count)
   }
 
   /// Whether `key` is a resting DAEX Cloud computer that is not live and not
@@ -1820,6 +1809,8 @@ enum MachineRowState: Equatable {
   case redialing
   /// Installs an update: as `redialing`, with its own words.
   case updating
+  /// Last known rows, available for reading while the owner is offline.
+  case cached
   /// Not listed.
   case off
 
@@ -1834,7 +1825,7 @@ enum MachineRowState: Equatable {
   /// When this state can end by time alone.
   func nextChange(droppedAt: Date?, now: Date) -> Date? {
     switch self {
-    case .connected, .off: return nil
+    case .connected, .cached, .off: return nil
     case .holding: return droppedAt?.addingTimeInterval(Self.holdingWindow)
     case .redialing: return droppedAt?.addingTimeInterval(Self.redialingWindow)
     // Its text and its end follow the platform's own limits.
@@ -1860,20 +1851,22 @@ struct MachineRowInput {
   /// How long the saved rows of a computer that has not answered since the app
   /// started show while it is dialed.
   var firstDialWindow: TimeInterval
-  var redialingWindow: TimeInterval = MachineRowState.redialingWindow
+  var hasCachedRows: Bool
 }
 
 func machineRowState(_ input: MachineRowInput, now: Date) -> MachineRowState {
   if input.isDisconnectedByUser { return .off }
   if input.isLive || input.cloud == .atRest { return .connected }
-  let gone: MachineRowState = input.cloud == nil ? .off : .connected
-  guard input.isKeptLive, let droppedAt = input.droppedAt else { return gone }
+  guard input.isKeptLive, let droppedAt = input.droppedAt else {
+    return input.cloud == nil ? .off : .connected
+  }
+  let gone: MachineRowState = input.cloud != nil ? .connected : (input.hasCachedRows ? .cached : .off)
   guard input.wasLiveThisRun else {
     return now.timeIntervalSince(droppedAt) < input.firstDialWindow ? .connected : gone
   }
   if now.timeIntervalSince(droppedAt) < MachineRowState.holdingWindow { return .holding }
   if input.isUpdating { return .updating }
-  return input.redials && now.timeIntervalSince(droppedAt) < input.redialingWindow ? .redialing : gone
+  return input.redials && now.timeIntervalSince(droppedAt) < MachineRowState.redialingWindow ? .redialing : gone
 }
 
 // MARK: - Account presence

@@ -134,6 +134,9 @@ enum WorkProofMediaCache {
   /// Sign-out and a change of account: every cached recording goes.
   static func removeAll() {
     pinnedPaths.withLock { $0.removeAll() }
+    Task { @MainActor in
+      WorkChatProofMetadataCache.shared.removeAll()
+    }
     guard let directory else { return }
     try? FileManager.default.removeItem(at: directory)
   }
