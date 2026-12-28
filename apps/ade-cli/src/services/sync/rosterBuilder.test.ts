@@ -8,7 +8,14 @@ import { removeTestTree } from "../../test/filesystem";
 import { createDefaultLeadConfig } from "../../../../desktop/src/shared/lead";
 import { SYNC_ROSTER_CHAT_PAGE_MAX, type SyncRosterProject } from "../../../../desktop/src/shared/types";
 import { buildRosterSnapshot, type RosterProjectRecord, type RosterScopeRegistry } from "./rosterBuilder";
-import { pagedRosterProject, rosterChatsPage, ROSTER_PRIORITY_SNAPSHOT_CHATS } from "./syncRosterFanout";
+import {
+  createSyncRosterFanout,
+  createSyncRosterPeerState,
+  pagedRosterProject,
+  rosterChatsPage,
+  ROSTER_DEBOUNCE_MS,
+  ROSTER_PRIORITY_SNAPSHOT_CHATS,
+} from "./syncRosterFanout";
 
 const tempRoots: string[] = [];
 
@@ -436,5 +443,110 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
 
     expect(byId.get("cli-child")?.startedAt).toBe("2026-12-09T09:20:00.000Z");
     expect(byId.get("cli-child")?.launchedBySessionId).toBe("chat-coord");
+  });
+});
+
+describe("roster delivery across overlapping builds", () => {
+  function projects(version: string): SyncRosterProject[] {
+    return [{
+      projectId: "p", displayName: version, booted: true, runningCount: 0, attentionCount: 0, lanes: [],
+      chats: [
+        ...Array.from({ length: ROSTER_PRIORITY_SNAPSHOT_CHATS }, (_, i) => ({
+          id: `head-${i}`, laneId: "lane", status: "idle" as const, lastActivityAt: "2026-01-02",
+        })),
+        { id: version, laneId: "lane", status: "idle", lastActivityAt: "2026-01-01" },
+      ],
+    }];
+  }
+
+  it.each(["full", "paged", "priority", "resume", "in-place", "handoff", "empty"])(
+    "keeps the newer delivery and pages when a slow %s build finishes last",
+    async (mode) => {
+      vi.useFakeTimers();
+      const peer = createSyncRosterPeerState();
+      let finish!: (result: SyncRosterProject[]) => void;
+      const slow = new Promise<SyncRosterProject[]>((resolve) => { finish = resolve; });
+      const latest = mode === "empty" ? [] : projects("new");
+      const sent: Array<{ type: string; payload: { seq: number }; requestId?: string | null }> = [];
+      let next = Promise.resolve(projects("initial"));
+      const fanout = createSyncRosterFanout({
+        provider: { buildSnapshot: () => next },
+        subscribers: () => peer.rosterSubscribed ? [peer] : [],
+        send: (_peer, type, payload, requestId) => {
+          sent.push({ type, payload, requestId });
+          return true;
+        },
+        resumeIdentity: () => "device-" + mode,
+        acceptsChatPages: () => mode === "paged",
+        acceptsPrioritySnapshot: () => mode === "priority",
+        isDisposed: () => false,
+        logger: { warn() {} },
+        buildFailedLogEvent: "test",
+      });
+      try {
+        let since: number | undefined;
+        if (mode === "resume" || mode === "in-place") {
+          await fanout.subscribe(peer, "initial");
+          since = peer.rosterSeq;
+          if (mode === "resume") fanout.unsubscribe(peer);
+          sent.length = 0;
+        }
+        next = slow;
+        if (mode === "handoff") peer.rosterSubscribed = true;
+        const pending = mode === "handoff" ? fanout.reprimePeers([peer]) : fanout.subscribe(peer, "start", since);
+        next = Promise.resolve(latest);
+        fanout.markDirty();
+        await vi.advanceTimersByTimeAsync(ROSTER_DEBOUNCE_MS);
+        expect(sent).toHaveLength(1);
+        const delivered = sent[0].payload.seq;
+        if (mode === "in-place") {
+          expect(sent[0].payload).toMatchObject({ changed: [{ displayName: "new" }] });
+        } else {
+          expect(sent[0].payload).toMatchObject({ projects: mode === "empty" ? [] : [{ displayName: "new" }] });
+        }
+        finish(projects("old"));
+        await pending;
+        if (mode === "handoff") {
+          expect(sent).toHaveLength(1);
+        } else {
+          expect(sent.slice(1)).toEqual([{ type: "roster_delta", payload: { seq: delivered + 1 }, requestId: "start" }]);
+        }
+        const expected = mode === "empty" ? [] : ["new"];
+        const page = await fanout.chatPage({ projectId: "p" });
+        const named = await fanout.chatPage({ projectId: "p", ids: ["old", "new"] });
+        expect(page.chats.map((chat) => chat.id)).toEqual(expected);
+        expect(named.chats.map((chat) => chat.id)).toEqual(expected);
+      } finally {
+        fanout.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("does not answer a cancelled subscription on a re-subscribed peer", async () => {
+    const peer = createSyncRosterPeerState();
+    const pending: Array<(rows: SyncRosterProject[]) => void> = [];
+    const replies: Array<string | null | undefined> = [];
+    const fanout = createSyncRosterFanout({
+      provider: { buildSnapshot: () => new Promise((resolve) => pending.push(resolve)) },
+      subscribers: () => peer.rosterSubscribed ? [peer] : [],
+      send: (_peer, _type, _payload, requestId) => { replies.push(requestId); return true; },
+      isDisposed: () => false,
+      logger: { warn() {} },
+      buildFailedLogEvent: "test",
+    });
+    try {
+      const old = fanout.subscribe(peer, "old");
+      fanout.unsubscribe(peer);
+      const fresh = fanout.subscribe(peer, "new");
+      pending[0](projects("old"));
+      await old;
+      expect(replies).toEqual([]);
+      pending[1](projects("new"));
+      await fresh;
+      expect(replies).toEqual(["new"]);
+    } finally {
+      fanout.dispose();
+    }
   });
 });

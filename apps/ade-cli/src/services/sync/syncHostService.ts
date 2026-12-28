@@ -5019,16 +5019,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     }
     // Re-prime any roster subscription carried across the host switch: a fresh
     // snapshot (new seq epoch) re-seeds the peer's baseline on this host.
-    if (args.rosterProvider && adopted.some((peer) => peer.rosterSubscribed)) {
-      rosterFanout.ensureSafetyPoll();
-      const projects = await rosterFanout.buildProjects();
-      if (projects != null) {
-        for (const peer of adopted) {
-          if (!peer.rosterSubscribed || peer.ws.readyState !== WebSocket.OPEN) continue;
-          rosterFanout.sendSnapshot(peer, projects);
-        }
-      }
-    }
+    await rosterFanout.reprimePeers(adopted);
     runPollPump();
     // Adopted peers arrive already authenticated and subscribed; the cadence
     // this host inherited may be the idle one, or no timer at all.

@@ -540,6 +540,14 @@ type DiskProjectReadResult =
   | { kind: "busy" }
   | { kind: "error" };
 
+// A signature probe or worker read can outlive the entry. Another scan can
+// also replace or evict it while we wait, so look it up at the point of use.
+function unexpiredDiskProject(dbPath: string) {
+  const cached = diskProjectCache.get(dbPath);
+  const now = Date.now();
+  return cached && now >= cached.at && now < cached.expiresAt ? cached : undefined;
+}
+
 /**
  * Read a project's lanes + chat sessions straight off disk (read-only). Never
  * throws: a missing, locked, or schema-shifted DB yields empty lanes/chats so
@@ -567,8 +575,8 @@ async function readProjectFromDisk(
     });
     return emptyDiskProject();
   }
-  const now = Date.now();
-  const freshness = await readSqliteFreshnessSignature(dbPath, now);
+  const scanStartedAt = Date.now();
+  const freshness = await readSqliteFreshnessSignature(dbPath, scanStartedAt);
   if (freshness === null) {
     if (current()) {
       diskProjectCache.delete(dbPath);
@@ -577,23 +585,25 @@ async function readProjectFromDisk(
     return emptyDiskProject();
   }
   const { dbInode, signature } = freshness;
-  const cached = diskProjectCache.get(dbPath);
-  const usable = cached && now >= cached.at && now < cached.expiresAt;
-  if (usable && signature !== null && cached.signature === signature) return cached.data;
+  const cached = unexpiredDiskProject(dbPath);
+  if (signature !== null && cached?.signature === signature) return cached.data;
   const readResult = await readProjectFromDiskUncached(dbPath, dbInode, projectRoot, logger);
   if (readResult.kind === "ok") {
     if (!current()) return readResult.data;
     diskProjectCache.set(dbPath, {
       signature,
-      at: now,
-      expiresAt: now + diskProjectCacheTtlMs(dbPath),
+      at: scanStartedAt,
+      expiresAt: scanStartedAt + diskProjectCacheTtlMs(dbPath),
       data: readResult.data,
     });
     return readResult.data;
   }
   // Only preserve a non-expired cached snapshot on transient SQLITE_BUSY /
   // SQLITE_LOCKED contention; corrupt or unreadable DBs must evict stale rows.
-  if (readResult.kind === "busy" && usable) return cached.data;
+  if (readResult.kind === "busy") {
+    const fallback = unexpiredDiskProject(dbPath);
+    if (fallback) return fallback.data;
+  }
   if (current()) {
     diskProjectCache.delete(dbPath);
     if (readResult.kind === "error") diskDbSchemaCache.delete(dbPath);
