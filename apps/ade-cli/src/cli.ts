@@ -26,6 +26,7 @@ import { readShellStartScript, refuseTypedControlCharacters, shellEscapeToken, s
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
+import { defaultUnattendedModelId } from "../../desktop/src/shared/unattendedModel";
 import { REQUEST_CANCEL_METHOD } from "../../desktop/src/shared/runningRequests";
 import { setHostGoingAwayState } from "./services/runtime/hostGoingAwayState";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
@@ -28144,8 +28145,7 @@ function automationsExampleText(): string {
       },
       prompt: "Investigate and propose a fix for {{trigger.issue.title}}.",
       modelConfig: {
-        modelId: "openai/gpt-5.6-sol",
-        thinkingLevel: "xhigh",
+        modelId: defaultUnattendedModelId(),
       },
     },
     null,

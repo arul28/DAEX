@@ -142,6 +142,14 @@ export function sameProviderEmail(a: string | null | undefined, b: string | null
   return Boolean(a?.trim() && b?.trim() && a.trim().toLowerCase() === b.trim().toLowerCase());
 }
 
+/** Codex subscriptions are scoped to a workspace. Other logins are identified by email. */
+export function providerLoginKey(provider: string, account?: { email?: string | null; id?: string | null } | null): string | undefined {
+  const workspace = provider === "codex" && account?.id?.trim();
+  if (workspace) return "workspace:" + workspace;
+  const email = account?.email?.trim().toLowerCase();
+  return email ? "email:" + email : undefined;
+}
+
 /** Shown where an account's name goes before it has signed in. */
 export const PROVIDER_ACCOUNT_NOT_SIGNED_IN = "Not signed in";
 
@@ -155,11 +163,11 @@ export const PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL = "Signed in, no email";
  * before the account signs in, `PROVIDER_ACCOUNT_NOT_SIGNED_IN`.
  */
 export function providerAccountName(
-  instance: { account?: { email?: string | null; plan?: string | null } | null } | null | undefined,
+  instance: { account?: { id?: string | null; email?: string | null; plan?: string | null } | null } | null | undefined,
 ): string {
   const email = instance?.account?.email?.trim();
   if (email) return email;
-  return instance?.account?.plan?.trim() ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL : PROVIDER_ACCOUNT_NOT_SIGNED_IN;
+  return instance?.account?.id?.trim() || instance?.account?.plan?.trim() ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL : PROVIDER_ACCOUNT_NOT_SIGNED_IN;
 }
 
 /**
@@ -168,7 +176,8 @@ export function providerAccountName(
 export function providerAccountDisplayName(
   instance: Pick<ProviderInstance, "label" | "account">,
 ): string {
-  return instance.label?.trim() || providerAccountName(instance);
+  const label = instance.label?.trim();
+  return label && label !== PROVIDER_ACCOUNT_NOT_SIGNED_IN ? label : providerAccountName(instance);
 }
 
 /**

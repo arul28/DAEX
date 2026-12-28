@@ -44,6 +44,7 @@ export type ProviderLoginRunnerDeps = {
   loginCommand: (id: string) => ProviderInstanceLoginCommand;
   /** Re-read the account's saved login and registry after the CLI exits. */
   verify: (instance: ProviderInstance, exitCode: number) => Promise<ProviderInstance | null>;
+  onVerificationFailed?: (provider: ProviderInstance["provider"], instanceId: string) => void;
   /** Called only once the runner accepts the login attempt as succeeded. */
   onSucceeded?: (instance: ProviderInstance) => void;
 };
@@ -140,6 +141,8 @@ export function createProviderLoginRunner(deps: ProviderLoginRunnerDeps) {
         state: "failed",
         message: error instanceof Error ? error.message : "The sign-in could not be checked.",
       });
+    } finally {
+      if (snapshot(record).state !== "succeeded") deps.onVerificationFailed?.(record.status.provider, record.status.instanceId);
     }
   }
 

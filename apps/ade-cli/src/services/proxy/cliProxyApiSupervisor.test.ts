@@ -242,6 +242,12 @@ describe("CLIProxyAPI supervisor", () => {
     const adeHome = makeTemporaryDirectory();
     const statePath = path.join(adeHome, "proxy", "state.json");
     const managementKey = "c".repeat(64);
+    const authDir = path.join(adeHome, "proxy", "auth");
+    fs.mkdirSync(authDir, { recursive: true });
+    const copy = path.join(authDir, "ade-borrow-codex-base.json");
+    const retired = path.join(authDir, "old.json");
+    fs.writeFileSync(copy, "{}");
+    fs.writeFileSync(retired, JSON.stringify({ type: "claude" }));
     fs.mkdirSync(path.dirname(statePath), { recursive: true });
     fs.writeFileSync(path.join(adeHome, "proxy", ".management-key"), managementKey, { mode: 0o600 });
     writeCliProxyApiState(statePath, {
@@ -265,6 +271,8 @@ describe("CLIProxyAPI supervisor", () => {
       port: 43825,
       managementKey,
     });
+    expect(fs.existsSync(copy)).toBe(false);
+    expect(JSON.parse(fs.readFileSync(retired, "utf8")).disabled).toBe(true);
     expect(spawnImpl).not.toHaveBeenCalled();
   });
 
@@ -284,6 +292,10 @@ describe("CLIProxyAPI supervisor", () => {
         startedAt: Date.now() - 1_000,
         healthyAt: Date.now(),
       });
+      const other = makeTemporaryDirectory();
+      const copy = path.join(other, "ade-borrow-codex-work.json");
+      fs.writeFileSync(copy, "{}");
+      fs.symlinkSync(other, path.join(adeHome, "proxy", "auth"), "junction");
       let live = true;
       const fetchImpl = vi.fn(async () => new Response(null, { status: 200 }));
       const supervisor = new CliProxyApiSupervisor({
@@ -301,6 +313,7 @@ describe("CLIProxyAPI supervisor", () => {
       });
 
       await supervisor.ensureRunning();
+      expect(fs.existsSync(copy)).toBe(true);
       const firstHealthyAt = readCliProxyApiState(statePath)?.healthyAt ?? 0;
       await vi.advanceTimersByTimeAsync(10);
 
