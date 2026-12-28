@@ -8303,7 +8303,7 @@ export function createPtyService({
   const relaunchCli = async <T>(live: [string, PtyEntry] | null, launch: () => Promise<T>): Promise<T> => {
     if (!live) return launch();
     const [ptyId, entry] = live;
-    const { sessionId, laneId } = entry;
+    const { sessionId } = entry;
     const pid = entry.pty.pid;
     relaunchingCliSessions.add(sessionId);
     try {
@@ -8313,7 +8313,7 @@ export function createPtyService({
     } catch (error) {
       relaunchingCliSessions.delete(sessionId);
       if (entry.disposed && !liveEntryBySessionId(sessionId)) {
-        notifyExitListeners({ ptyId, sessionId, laneId, projectRoot, exitCode: null });
+        emitPtyExit(entry, { ptyId, sessionId, exitCode: null });
       }
       throw error;
     } finally {

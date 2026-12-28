@@ -6247,6 +6247,8 @@ export type AgentChatCrossMachineArrival = {
   originSessionId: string;
   /** Local sequence before destination work starts, used to package only its transcript suffix. */
   localSequenceAtArrival: number;
+  /** Links carried from the origin. A return sends only additions made here. */
+  importedIssueKeys?: string[];
 };
 
 /** How the agent that asked for a move is related to the chat being moved. */

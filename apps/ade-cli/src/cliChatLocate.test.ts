@@ -30,7 +30,8 @@ const socketPath = () => process.platform === "win32" ? `\\\\.\\pipe\\${path.bas
 it("arms a live CLI webhook and names its DAEX card in the inbox", async () => {
   const armed: string[] = [];
   const sessionId = "cli-child";
-  await startBrain((_method, params) => {
+  fs.mkdirSync(path.join(dir, ".ade"));
+  const calls = await startBrain((_method, params) => {
     const { domain, action, args, argsList } = params.arguments ?? {};
     if (action === "getTurnStatus") return { domain, action, result: argsList[0] === sessionId
       ? { sessionId, phase: "running", cliSession: { status: "running" } } : null };
@@ -45,7 +46,9 @@ it("arms a live CLI webhook and names its DAEX card in the inbox", async () => {
   });
   const chat = (...args: string[]) => runCli(["--socket", socketPath(), "--project-root", dir, "--json", "chat", ...args]);
   expect((await chat("notify", sessionId, "--url", "https://hooks.example.com/cli")).exitCode).toBe(0);
-  await expect(chat("notify", "missing", "--url", "https://hooks.example.com/cli")).rejects.toThrow(/not found/);
+  await expect(chat("notify", "missing-cli", "--url", "https://hooks.example.com/cli")).rejects.toThrow(/not found/);
+  expect(calls).toContainEqual({ method: "chats.locate", params: { sessionId: "missing-cli" } });
+  expect(calls.some(({ method }) => method === "machines.list")).toBe(true);
   expect(armed).toEqual([sessionId]);
   const inbox = await chat("inbox");
   expect(JSON.parse(inbox.output).items).toMatchObject([{

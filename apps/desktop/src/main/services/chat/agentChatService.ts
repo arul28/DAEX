@@ -14043,6 +14043,8 @@ function hydrateSpawnLineageFields(
         handoffId: candidate.handoffId.trim(),
         originSessionId: candidate.originSessionId.trim(),
         localSequenceAtArrival: candidate.localSequenceAtArrival,
+        ...(Array.isArray(candidate.importedIssueKeys) && candidate.importedIssueKeys.every((key) => typeof key === "string")
+          ? { importedIssueKeys: candidate.importedIssueKeys } : {}),
       };
     }
   }
@@ -74858,12 +74860,30 @@ export function createAgentChatService(args: {
     return githubExtraHeaderGitEnv(token);
   };
 
-  const handoffIssueLinks = (chatSessionId: string, portableText: (value: string) => string) => {
-    const links = {
-      linear: laneService.listLinearIssuesForSession?.({ chatSessionId }) ?? [],
-      jira: laneService.listJiraIssuesForSession?.({ chatSessionId }) ?? [],
-      github: laneService.listGitHubIssuesForSession?.({ chatSessionId }) ?? [],
+  const sessionIssueLinks = (chatSessionId: string) => ({
+    linear: laneService.listLinearIssuesForSession?.({ chatSessionId }) ?? [],
+    jira: laneService.listJiraIssuesForSession?.({ chatSessionId }) ?? [],
+    github: laneService.listGitHubIssuesForSession?.({ chatSessionId }) ?? [],
+  });
+  type IssueLinks = ReturnType<typeof sessionIssueLinks>;
+  const issueKey = (tracker: keyof IssueLinks, link: { role: string; issue: { id: string } }) =>
+    `${tracker}:${link.role}:${link.issue.id}`;
+  const issueKeys = (links: IssueLinks) => [
+    ...links.linear.map((link) => issueKey("linear", link)),
+    ...links.jira.map((link) => issueKey("jira", link)),
+    ...links.github.map((link) => issueKey("github", link)),
+  ];
+  const newIssueLinks = (links: IssueLinks, existing: string[]) => {
+    const seen = new Set(existing);
+    return {
+      linear: links.linear.filter((link) => !seen.has(issueKey("linear", link))),
+      jira: links.jira.filter((link) => !seen.has(issueKey("jira", link))),
+      github: links.github.filter((link) => !seen.has(issueKey("github", link))),
     };
+  };
+  const handoffIssueLinks = (chatSessionId: string, portableText: (value: string) => string, imported?: string[]) => {
+    const current = sessionIssueLinks(chatSessionId);
+    const links = imported ? newIssueLinks(current, imported) : current;
     if (!links.linear.length && !links.jira.length && !links.github.length) return undefined;
     // Apply the brief's privacy rules to nested fields (including descriptions).
     return JSON.parse(JSON.stringify(links, (key, value) => {
@@ -74873,8 +74893,10 @@ export function createAgentChatService(args: {
   };
 
   const restoreHandoffIssues = (capsule: AgentChatCrossMachineHandoffCapsule, chatSessionId: string) => {
-    const links = capsule.issueLinks;
-    if (!links) return;
+    if (!capsule.issueLinks) return;
+    // A failed resume drops the terminal row but keeps the session's issue links.
+    // Retrying must not rewrite their evidence or fire link notifications again.
+    const links = newIssueLinks(capsule.issueLinks, issueKeys(sessionIssueLinks(chatSessionId)));
     const attachment = <T,>(link: Omit<typeof links.linear[number], "issue"> & { issue: T }) => ({
       chatSessionId, issues: [link.issue], role: link.role, source: link.source,
       includeInPr: link.includeInPr, closeOnMerge: link.closeOnMerge,
@@ -75796,7 +75818,8 @@ export function createAgentChatService(args: {
       throw new Error("Keep the continuation note under 4,000 characters.");
     }
     const continuationPrompt = portableText(rawContinuationPrompt);
-    const issueLinks = handoffIssueLinks(sourceSessionId, portableText);
+    const issueLinks = handoffIssueLinks(sourceSessionId, portableText,
+      returnTo ? managed.session.crossMachineArrival?.importedIssueKeys : undefined);
     const rawLinearIssues = (issueLinks?.linear ?? [])
       .slice(0, 12)
       .map((link) => ({
@@ -78075,6 +78098,7 @@ export function createAgentChatService(args: {
             handoffId,
             originSessionId: capsule.source.sessionId,
             localSequenceAtArrival: 0,
+            ...(capsule.issueLinks ? { importedIssueKeys: issueKeys(capsule.issueLinks) } : {}),
           };
         }
       }
@@ -78145,6 +78169,7 @@ export function createAgentChatService(args: {
               return highest;
             }, 0);
             destinationManaged.session.crossMachineArrival = {
+              ...destinationManaged.session.crossMachineArrival,
               handoffId,
               originSessionId: capsule.source.sessionId,
               localSequenceAtArrival,

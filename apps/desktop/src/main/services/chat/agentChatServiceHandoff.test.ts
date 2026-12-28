@@ -3575,7 +3575,7 @@ describe("createAgentChatService", () => {
         installCleanCrossMachineGitFixture();
         installRealTranscriptParser();
         process.env.CODEX_HOME = path.join(tmpHomeRoot, "codex-return-suffix");
-        const { service } = createService({ getLocalMachineKey: () => "machine-b" });
+        const { service, laneService } = createService({ getLocalMachineKey: () => "machine-b" });
         const source = await service.createSession({
           laneId: "lane-1",
           provider: "codex",
@@ -3591,10 +3591,12 @@ describe("createAgentChatService", () => {
           laneId: "lane-1",
         };
         source.crossMachineArrival = {
-          handoffId: "first-arrival",
-          originSessionId: "original-chat",
-          localSequenceAtArrival: 2,
+          handoffId: "first-arrival", originSessionId: "original-chat", localSequenceAtArrival: 2,
+          importedIssueKeys: [`linear:worked:${makeLaneLinearIssue().id}`],
         };
+        laneService.attachLinearIssueToSession({
+          chatSessionId: source.id, issues: [makeLaneLinearIssue(), makeLaneLinearIssue({ id: "new" })],
+        });
         const rolloutDir = path.join(process.env.CODEX_HOME, "sessions", "2026", "07", "12");
         fs.mkdirSync(rolloutDir, { recursive: true });
         const rolloutName = `rollout-2026-07-12T00-00-00-${threadId}.jsonl`;
@@ -3664,6 +3666,7 @@ describe("createAgentChatService", () => {
           mode: "fork",
         });
 
+        expect(prepared.capsule.issueLinks?.linear.map((link) => link.issue.id)).toEqual(["new"]);
         expect(prepared.capsule.returnTo).toEqual({
           sessionId: "original-chat",
           laneId: "lane-1",

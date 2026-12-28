@@ -219,6 +219,7 @@ describe("a Claude or Codex terminal after /clear", () => {
         kill: () => { events.emit("exit", { exitCode: 0 }); },
       };
     });
+    const broadcastExit = vi.fn();
     const makeService = () => createPtyService({
       projectRoot: root,
       transcriptsDir: path.join(root, "transcripts"),
@@ -226,12 +227,12 @@ describe("a Claude or Codex terminal after /clear", () => {
       sessionService,
       logger: quietLogger as never,
       broadcastData: () => {},
-      broadcastExit: () => {},
+      broadcastExit,
       runtimeSocketPath: path.join(root, "runtime.sock"),
       getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/ade-test/ade") }),
       loadPty: () => ({ spawn }) as never,
     });
-    return { root, sessionService, makeService, spawn };
+    return { root, sessionService, makeService, spawn, broadcastExit };
   }
 
   it("restores sign-in attention and the held opening prompt without a Codex thread id", async () => {
@@ -260,7 +261,7 @@ describe("a Claude or Codex terminal after /clear", () => {
   });
 
   it("marks the exit before waiting for the PID and restores settings on failed resume", async () => {
-    const { sessionService, makeService } = await terminal("codex", DEAD_PID);
+    const { sessionService, makeService, broadcastExit } = await terminal("codex", DEAD_PID);
     const service = makeService();
     const { sessionId } = await service.create({
       laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex",
@@ -282,6 +283,7 @@ describe("a Claude or Codex terminal after /clear", () => {
       await vi.advanceTimersByTimeAsync(150);
       await failure;
       expect(exits).toEqual([true, false]);
+      expect(broadcastExit.mock.calls.map(([event]) => Boolean(event.relaunching))).toEqual(exits);
       expect(sessionService.get(sessionId)?.resumeMetadata?.launch?.model).toBe("gpt-5.5");
     } finally {
       kill.mockRestore();

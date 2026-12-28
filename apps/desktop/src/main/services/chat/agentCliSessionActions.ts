@@ -100,7 +100,7 @@ export type AgentCliSessionActionDeps = {
   sessionService: Pick<ReturnType<typeof createSessionService>, "get" | "updateMeta">;
   ptyService:
     | (Pick<PtyService, "canAcceptScheduledTurn" | "canTakeTypedMessage" | "sendToSession">
-      & Partial<Pick<PtyService, "hasLivePty" | "getRuntimeState" | "getCliPromptKind" | "interruptAgentCli" | "restartAgentCli" | "regenerateAgentCliTitle" | "writeBySessionId">>)
+      & Partial<Pick<PtyService, "hasLivePty" | "getSignInNeed" | "getRuntimeState" | "getCliPromptKind" | "interruptAgentCli" | "restartAgentCli" | "regenerateAgentCliTitle" | "writeBySessionId">>)
     | null;
   isTrackedAgentCliSession: (sessionId: string) => boolean;
   hasBlockingCliCard: (sessionId: string) => boolean;
@@ -197,11 +197,14 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const statusOf = (row: TerminalSessionSummary): AgentChatSessionStatus =>
     !isLive(row) ? "ended" : isBusy(row) ? "active" : "idle";
 
+  const waitingForSignIn = (row: TerminalSessionSummary): boolean =>
+    Boolean(row.signInNeeded || row.attentionSource === "sign_in" || deps.ptyService?.getSignInNeed?.(row.id));
+
   /** Waiting on its own prompt (a permission question): ADE saw the prompt, or the CLI said so. */
   const awaitingPrompt = (row: TerminalSessionSummary): boolean => {
     if (!isLive(row)) return false;
     const runtimeState = deps.ptyService?.getRuntimeState?.(row.id, row.status) ?? row.runtimeState;
-    if (row.signInNeeded || row.attentionSource === "provider_structured" || row.attentionSource === "sign_in") return false;
+    if (waitingForSignIn(row) || row.attentionSource === "provider_structured") return false;
     return row.attentionSource === "cli_prompt" ? Boolean(row.attentionRequestedAt)
       : !row.attentionSource && runtimeState === "waiting-input";
   };
@@ -274,6 +277,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       logger.info("agent_chat.cli_message_queued", { sessionId, waiterId: queued.id });
       return { ...base, routedAction: "steer", delivery: "queued", queued: true, steerId: queued.id };
     };
+    if (waitingForSignIn(sessionService.get(sessionId) ?? row)) return await queue();
     if (kind === "interrupt-replace" && isBusy(row)) {
       const stopped = await requirePty().interruptAgentCli?.(sessionId);
       if (!stopped) throw new Error(`This ${BRAND.NAME} runtime cannot interrupt a CLI session.`);
@@ -297,15 +301,20 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const steer = async (row: TerminalSessionSummary, args: AgentChatSteerArgs): Promise<AgentChatSteerResult> => {
     const sessionId = row.id;
     assertRunsHere(sessionId, "steer");
-    if (awaitingPrompt(row)) throw pendingPromptError(sessionId);
+    const checkPrompt = () => {
+      const current = sessionService.get(sessionId) ?? row;
+      if (waitingForSignIn(current)) throw new AdeExpectedError("Sign in to the CLI before steering.", "user");
+      if (awaitingPrompt(current)) throw pendingPromptError(sessionId);
+      if (deps.hasBlockingCliCard(sessionId)) throw new AdeExpectedError("Respond to the pending card before steering.", "user");
+    };
+    checkPrompt();
     const text = await promptText(row, args);
+    checkPrompt();
     if (args.dispatchMode === "interrupt" && isBusy(row)) {
       await requirePty().interruptAgentCli?.(sessionId);
       await waitUntilReady(sessionId, CLI_INTERRUPT_SEND_READY_WAIT_MS);
+      checkPrompt();
     }
-    const current = sessionService.get(sessionId);
-    if (current && awaitingPrompt(current)) throw pendingPromptError(sessionId);
-    if (deps.hasBlockingCliCard(sessionId)) throw new AdeExpectedError("Respond to the pending card before steering.", "user");
     const sent = await requirePty().sendToSession({ sessionId, text });
     notifyResumed(sent.sessionId, sent.resumed);
     return { steerId: randomUUID(), queued: false };
@@ -418,8 +427,9 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     const model = (typeof args.model === "string" && args.model.trim()) || (typeof args.modelId === "string" && args.modelId.trim()) || undefined;
     if (model && !usesCustomRoute(row)) {
       const provider = providerOf(row);
-      const descriptor = provider && resolveModelDescriptorForProvider(model, provider);
-      if (!descriptor || resolveProviderGroupForModel(descriptor) !== provider) {
+      // Prefer a provider-local alias. Unknown native IDs can be newer than the catalog.
+      const descriptor = provider && (resolveModelDescriptorForProvider(model, provider) ?? resolveModelDescriptorForProvider(model));
+      if (!provider || (descriptor && resolveProviderGroupForModel(descriptor) !== provider)) {
         throw new AdeExpectedError(`${providerName(row)} requires a compatible model. Check available models with daex chat models.`, "user");
       }
     }

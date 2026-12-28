@@ -671,6 +671,7 @@ describe("createAgentChatService", () => {
       row.attentionRequestedAt = CLI_ENDED_AT;
       await expect(service.getTurnStatus(row.id)).resolves.toMatchObject({ phase: "blocked", pendingInputUserOnly: true });
       await expect(service.waitForCliTurn(args)).resolves.toMatchObject({ status: "needs_input" });
+      await expect(service.steer({ sessionId: row.id, text: "Stop", dispatchMode: "interrupt" })).rejects.toThrow(/sign in/i);
       await expect(service.runSessionTurn(args)).resolves.toMatchObject({ status: "failed" });
       expect(ptyService.sendToSession).toHaveBeenCalledTimes(1);
     });
@@ -720,10 +721,12 @@ describe("createAgentChatService", () => {
     it("refuses another provider's model before a CLI restart", async () => {
       const { service, sessionService, ptyService } = createCliHarness();
       const { id: sessionId } = seedCliChild(sessionService, { id: "cli-model" });
-      const restartAgentCli = vi.fn();
+      const restartAgentCli = vi.fn().mockResolvedValue({ sessionId });
       Object.assign(ptyService, { restartAgentCli });
       await expect(service.updateAgentCliSession({ sessionId, modelId: "anthropic/claude-sonnet-5" })).rejects.toThrow(/codex/i);
       expect(restartAgentCli).not.toHaveBeenCalled();
+      await service.updateAgentCliSession({ sessionId, modelId: "next-native-preview" });
+      expect(restartAgentCli).toHaveBeenCalledWith(expect.objectContaining({ model: "next-native-preview" }), {});
     });
 
     it("answers status, list, and read for a CLI child id", async () => {
