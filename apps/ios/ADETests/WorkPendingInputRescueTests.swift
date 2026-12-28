@@ -1,4 +1,5 @@
 import Combine
+import SwiftUI
 import XCTest
 @testable import ADE
 
@@ -258,21 +259,89 @@ final class WorkPendingInputRescueTests: XCTestCase {
 
     for height in [CGFloat(240), 320, 568] {
       for budget in [workPendingInputMaxHeight, workApplePlanMaxHeight] {
-        let compact = budget(height, 44, false)
+        let compact = budget(height, 44)
         XCTAssertGreaterThanOrEqual(compact, 140)
-        XCTAssertLessThan(compact, budget(height, 0, false))
+        XCTAssertLessThan(compact, budget(height, 0))
         XCTAssertLessThan(compact + 44, height)
       }
     }
 
     // Both section headers, locked composer and its one-line notice.
-    let nonCardHeight: CGFloat = 40 + 44 + 70 + 40
     for height in [CGFloat(343), 350, 375, 413, 568] {
-      for budget in [workPendingInputMaxHeight, workApplePlanMaxHeight] {
-        let card = budget(height, 44, true)
-        XCTAssertGreaterThanOrEqual(card, 140)
-        XCTAssertLessThanOrEqual(card + nonCardHeight, height)
+      for preferred in [workPendingInputMaxHeight, workApplePlanMaxHeight] {
+        let budget = workPendingCardBudget(
+          usableHeight: height, preferred: preferred(height, 44), composerHeight: 48,
+          bottomGap: 4, secondaryHeaderReserve: 44, noticeHeight: 30, emptyPillRow: true
+        )
+        let chrome: CGFloat = 40 + 44 + 48 + 4 + 10 + (budget.collapseEmptyRow ? 0 : 42)
+        XCTAssertNil(budget.noticeMaxHeight)
+        XCTAssertGreaterThanOrEqual(budget.cardMaxHeight, 140)
+        XCTAssertLessThanOrEqual(budget.cardMaxHeight + chrome + 40, height)
       }
+    }
+  }
+
+  func testBlockedQuestionAndPlanFitBelowHeaderWithWrappedNotice() throws {
+    for height in [CGFloat(343), 375] {
+      let usable = workChatUsableHeight(
+        containerHeight: height, viewportHeight: 499, topInset: 62, safeInsets: .init()
+      )
+      XCTAssertEqual(usable, height - 62)
+      for preferred in [workPendingInputMaxHeight, workApplePlanMaxHeight] {
+        for notice in [CGFloat(74), 300] {
+          for empty in [true, false] {
+            let budget = workPendingCardBudget(
+              usableHeight: usable, preferred: preferred(usable, 44), composerHeight: 48,
+              bottomGap: 4, secondaryHeaderReserve: 44, noticeHeight: notice, emptyPillRow: empty
+            )
+            XCTAssertEqual(budget.collapseEmptyRow, empty)
+            let scrollHeight = try XCTUnwrap(budget.noticeMaxHeight)
+            XCTAssertLessThan(scrollHeight, notice)
+            XCTAssertGreaterThanOrEqual(scrollHeight, 44)
+            XCTAssertGreaterThanOrEqual(budget.cardMaxHeight, empty ? 80 : 38)
+            // Headers, composer, bottom padding, two stack gaps and any visible pills.
+            let chrome: CGFloat = 40 + 44 + 48 + 4 + 20 + (empty ? 0 : 42)
+            XCTAssertLessThanOrEqual(chrome + scrollHeight + budget.cardMaxHeight, usable)
+          }
+        }
+      }
+    }
+  }
+
+  func testKeyboardAndSafeAreaCountOnceAndRoomyCardsKeepPreferredSize() {
+    for container in [CGFloat(0), 343] {
+      let usable = workChatUsableHeight(
+        containerHeight: container, viewportHeight: 844, topInset: 106,
+        safeInsets: .init(top: 100, leading: 0, bottom: 401, trailing: 0)
+      )
+      XCTAssertEqual(usable, 337)
+      let budget = workPendingCardBudget(
+        usableHeight: usable,
+        preferred: workPendingInputMaxHeight(chatSurfaceHeight: usable, secondaryHeaderReserve: 44),
+        composerHeight: 48, bottomGap: 4, secondaryHeaderReserve: 44, noticeHeight: 74, emptyPillRow: true
+      )
+      XCTAssertNil(budget.noticeMaxHeight)
+      XCTAssertEqual(budget.cardMaxHeight, 107)
+    }
+
+    let portrait = workPendingInputMaxHeight(chatSurfaceHeight: 720, secondaryHeaderReserve: 44)
+    let roomy = workPendingCardBudget(
+      usableHeight: 720, preferred: portrait, composerHeight: 48,
+      bottomGap: 4, secondaryHeaderReserve: 44, noticeHeight: 74, emptyPillRow: true
+    )
+    XCTAssertFalse(roomy.collapseEmptyRow)
+    XCTAssertNil(roomy.noticeMaxHeight)
+    XCTAssertEqual(roomy.cardMaxHeight, portrait)
+
+    for preferred in [workPendingInputMaxHeight, workApplePlanMaxHeight] {
+      let height = preferred(1000, 0)
+      let budget = workPendingCardBudget(
+        usableHeight: 1000, preferred: height, composerHeight: 48,
+        bottomGap: 4, secondaryHeaderReserve: 0, noticeHeight: nil, emptyPillRow: true
+      )
+      XCTAssertFalse(budget.collapseEmptyRow)
+      XCTAssertNil(budget.noticeMaxHeight)
+      XCTAssertEqual(budget.cardMaxHeight, height)
     }
   }
 

@@ -2099,16 +2099,20 @@ struct WorkStructuredQuestionCard: View {
     ViewThatFits(in: .horizontal) {
       HStack(spacing: 10) {
         footerSideButtons
+          .fixedSize(horizontal: true, vertical: false)
         Spacer(minLength: 0)
         submitButton(wide: false)
+          .fixedSize(horizontal: true, vertical: false)
       }
       if isTight {
         // Done stays on the keyboard toolbar. Keep the other actions on one
         // line if the full Back label and duplicate dismissal control don't fit.
         HStack(spacing: 8) {
           notNowButton
+            .fixedSize(horizontal: true, vertical: false)
           Spacer(minLength: 0)
           submitButton(wide: false, compactBack: true)
+            .fixedSize(horizontal: true, vertical: false)
         }
       }
       VStack(spacing: 8) {
