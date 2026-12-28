@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -201,6 +202,37 @@ describe("CLIProxyAPI supervisor", () => {
       await supervisor.stop();
       expect(readCliProxyApiState(statePath)).toMatchObject({ pid: null, healthyAt: null });
       expect(fs.existsSync(managementKeyPath)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a failed automatic restart loop once while continuing to retry until stopped", async () => {
+    vi.useFakeTimers();
+    try {
+      await withBrainIssueRecorder(async (issues) => {
+        const child = Object.assign(new EventEmitter(), { pid: process.pid, exitCode: null, signalCode: null });
+        const supervisor = new CliProxyApiSupervisor({
+          adeHome: makeTemporaryDirectory(), platform: "linux", arch: "x64",
+          fetchImpl: async () => new Response(null, { status: 200 }),
+          spawnImpl: () => child as never,
+        });
+        const binary = supervisor.getStatus().binaryPath;
+        fs.mkdirSync(path.dirname(binary), { recursive: true });
+        fs.writeFileSync(binary, "fixture");
+        await supervisor.ensureRunning();
+        const restart = vi.spyOn(supervisor, "ensureRunning").mockRejectedValue(new Error("start failed"));
+        child.emit("close", 1, null);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(restart).toHaveBeenCalledTimes(2);
+        expect(issues).toEqual([]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(restart).toHaveBeenCalledTimes(4);
+        expect(issues).toEqual([["brain", "proxy", "restart_loop"]]);
+        await supervisor.stop();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(restart).toHaveBeenCalledTimes(4);
+      });
     } finally {
       vi.useRealTimers();
     }

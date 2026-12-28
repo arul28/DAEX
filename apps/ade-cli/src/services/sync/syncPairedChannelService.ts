@@ -1,3 +1,4 @@
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import net from "node:net";
 import { loopbackDialFailureReason } from "../../../../desktop/src/main/services/remoteRuntime/forwardFailurePage";
 import type {
@@ -753,6 +754,7 @@ export function createSyncPairedChannelService<TPeer extends object>(
     }
     const stop = startJsonRpcServer(handler, transport, {
       nonFatal: true,
+      onInternalError: ({ error }) => reportBrainFailure("paired_rpc", error),
       onError: (error, context) => {
         args.logger.warn("sync_paired.rpc_dispatch_failed", {
           channelId,

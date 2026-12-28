@@ -1,3 +1,4 @@
+import { crashExit, reportChildExit } from "../../sentry/childExit";
 import { notCheckedEffect } from "../../../shared/agentObservation";
 import { findRemoteWorkCopyForLane, isRemoteWorkLaneId, onRemoteWorkCopyReleased, registerRemoteWorkDeviceCheck } from "../remoteWork/remoteWorkCopyService";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
@@ -3789,6 +3790,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // renderer; with no capture behind it the mark describes nothing.
     localViewerLanes.clear();
     const endedRecordings = recordings.helperExited();
+    // The in-flight command's rejection already reaches RPC/IPC reporting.
+    if (event.hadPending === false && (stopped > 0 || endedRecordings.length > 0)) {
+      const reason = crashExit(event.code, event.signal);
+      if (reason) reportChildExit(`simulator_${reason}`);
+    }
     args.logger.warn("apple.sim_helper_exited", {
       pid: deadPid,
       code: event.code ?? null,

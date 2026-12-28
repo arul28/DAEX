@@ -460,10 +460,11 @@ export function buildAnswers(
  * ASKED QUESTION, so a key that matches no question id is dropped on the floor
  * and the model sees an unanswered question it just blocked on. So the text is
  * appended to the LAST question that has an answer (it qualifies the most
- * recent choice, which is the ordering the desktop composer produces), or to
- * the first question when nothing was picked. Only a request with no questions
- * at all — an approval, a bare freeform prompt — still uses `"response"`,
- * because there is no question id to use instead.
+ * recent choice, which is the ordering the desktop composer produces). A skip
+ * marker fills a required provider slot without answering it. With skips but no
+ * answer, the text stays separate. With neither, it goes to the first question.
+ * Only a request with no questions at all uses `"response"`, because there is
+ * no question id to use instead.
  */
 export function normalizePendingInputAnswers(
   request: { questions?: readonly PendingInputQuestion[]; kind?: PendingInputKind } | null | undefined,
@@ -505,9 +506,18 @@ export function normalizePendingInputAnswers(
     // pick qualifies that pick, and a trailing unanswered question would swallow
     // it into a slot the user never touched.
     let target: PendingInputQuestion | undefined;
+    let hasSkippedQuestion = false;
+    const canSkip = request?.kind == null || isQuestionKind(request.kind);
     for (const question of questions) {
-      if ((ownQuestionValue(normalized, question.id)?.length ?? 0) > 0) target = question;
+      const values = ownQuestionValue(normalized, question.id);
+      if (!values?.length) continue;
+      if (canSkip && !question.isSecret && values.every((value) => value === QUESTION_SKIPPED_FOR_REPLY_ANSWER)) {
+        hasSkippedQuestion = true;
+        continue;
+      }
+      target = question;
     }
+    if (!target && hasSkippedQuestion) return normalized;
     target ??= questions[0];
     if (target) {
       const existing = ownQuestionValue(normalized, target.id) ?? [];

@@ -7,6 +7,7 @@
 
 import { CLOUD_PHONE_NATIVE_LOCKFILES, CLOUD_PHONE_NODE_LOCKFILES, CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS } from "./contract";
 import { fail, json } from "./http";
+import { reportProviderFailure, type RevylStep } from "../operationalFailures";
 import { SLOW_REQUEST_TIMEOUT_MS, UUID, callParts, knownWorkspace, revylErrorOf, stringArg, workspaceApp, workspaceJson, workspaceOf, type RevylAnswer, type WorkspaceRow } from "./phoneRevylWorkspace";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
@@ -63,6 +64,25 @@ function revylBuildImage(env: Pick<CloudEnv, "CLOUD_PHONE_REVYL_IMAGE">, xcode: 
 export function revylToolchainOf(image: string): { xcode: string; sdk: string } {
   const version = /xcode-(\d+(?:\.\d+)*)$/.exec(image)?.[1] ?? "?";
   return { xcode: version, sdk: `iOS ${version}` };
+}
+
+// Fast uploads can fall back to a runner, and proxy calls include frequent polls.
+// Keep five timestamps per operation at most, without extra storage calls on the request path.
+const upstreamFailures = new Map<RevylStep, number[]>();
+export function reportRevylFailure(operation: "install" | "upload" | "proxy", step: RevylStep, failure: number | "invalid_response" | "missing_download" | "poll_exhausted" | "timeout"): void {
+  if (typeof failure === "number") {
+    if (failure < 500) return;
+    const now = Date.now();
+    const recent = (upstreamFailures.get(step) ?? []).filter((at) => at > now - 10 * 60_000);
+    recent.push(now);
+    upstreamFailures.set(step, recent);
+    if (recent.length < 5) return;
+    upstreamFailures.delete(step);
+  }
+  reportProviderFailure(`cloud.phone_revyl_${operation}_failed`, {
+    provider: "revyl", step, code: typeof failure === "number" ? "upstream_5xx" : failure,
+  }, operation === "upload" ? "cloud-builds" : "cloud-phone",
+  typeof failure === "number" ? { status: failure, failures: 5, windowMinutes: 10 } : { outcome: "terminal" });
 }
 
 /** A Simulator `.app` built elsewhere, registered as a build with no runner (`routeAppUpload`). */
@@ -864,6 +884,7 @@ export async function routeRevylBuild(
     const size = Number(args.file_size);
     if (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3) return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
     const answer = await workspaceJson(env, workspace, "POST", "/apps/remote/upload-url", { body: { app_id: app, file_size: size, filename: "source.tar.gz" } });
+    reportRevylFailure("upload", "source_upload", answer.status);
     return json(answer.body ?? {}, answer.status);
   }
   const build = await parseSourceBuild(env, app, args);
@@ -950,6 +971,7 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
     if (answer.status >= 300) {
       const { code, message } = revylErrorOf(answer);
       logCloud("cloud.phone_revyl_app_upstream_failed", { action, status: answer.status, code, detail: message.slice(0, 300) });
+      reportRevylFailure("upload", action === "build.app_version" ? "app_version" : action === "build.app_upload" ? "app_upload" : "app_register", answer.status);
     }
     return json(answer.body ?? {}, answer.status);
   };
@@ -978,6 +1000,8 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
     const session = answer.body?.upload_id;
     if (answer.status < 300 && typeof session === "string" && UUID.test(session)) {
       await env.DB.prepare("update cloud_phone_app_uploads set upload_id = ? where user_id = ? and day = ? and digest = ?").bind(session, workspace.user_id, day, digest).run();
+    } else if (answer.status < 300) {
+      reportRevylFailure("upload", "app_upload", "invalid_response");
     }
     return passed(answer);
   }
@@ -993,6 +1017,9 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
   });
   if (created.status >= 300) return passed(created);
   const id = created.body?.id;
-  if (typeof id !== "string" || !UUID.test(id)) return fail("phone_unavailable", "The app was uploaded but no build was made from it.", 502);
+  if (typeof id !== "string" || !UUID.test(id)) {
+    reportRevylFailure("upload", "app_register", "invalid_response");
+    return fail("phone_unavailable", "The app was uploaded but no build was made from it.", 502);
+  }
   return json({ version_id: id, bundle_id: typeof created.body?.package_name === "string" ? created.body.package_name : null });
 }

@@ -10,6 +10,7 @@ import { claimCardForFreeUnlock, isCloudBlocked, sendOwnerAlert } from "./blocks
 import { ACCOUNT_DELETED_MESSAGE, deletionRecorded } from "./deletedAccount";
 import { accountEmail, sendCloudEmail } from "./email";
 import { json } from "./http";
+import { reportProviderFailure } from "../operationalFailures";
 import { cloudReturnPageHtml } from "./returnPage";
 import { checkPlanCleanupPick, planCleanupFor, planCleanupTargetOf, recordPlanCleanupPick, waitingPlanOf, warnPlanCleanupAhead } from "./planCleanup";
 import { CLOUD_PLANS, PAID_PLAN_RANK, type CloudPaidPlanId } from "./plans";
@@ -1597,11 +1598,31 @@ async function claimStripeEvent(env: CloudEnv, eventId: string, type: string, no
   return retaken.meta.changes === 1 ? "claimed" : "in_progress";
 }
 
+// A wrong signing secret rejects every delivery. Count only distinct, fresh delivery seconds
+// with a full digest, never parse an unsigned body or write to D1 on this public endpoint.
+let rejectedDeliveries: number[] = [];
+function noteWebhookMismatch(header: string | null, now: number): void {
+  const match = /^t=(\d+)(?:,v1=[a-fA-F0-9]{64})+(?:,v0=[a-fA-F0-9]{64})?$/.exec(header ?? "");
+  if (!match || Math.abs(now / 1000 - Number(match[1])) > SIGNATURE_TOLERANCE_SECONDS) return;
+  const second = Number(match[1]);
+  rejectedDeliveries = rejectedDeliveries.filter((at) => Math.abs(now / 1000 - at) <= SIGNATURE_TOLERANCE_SECONDS);
+  if (rejectedDeliveries.includes(second)) return;
+  rejectedDeliveries = [...rejectedDeliveries.slice(-4), second];
+  if (rejectedDeliveries.length === 5) {
+    rejectedDeliveries = [];
+    reportProviderFailure("cloud.stripe_webhook_verification_failed", {
+      provider: "stripe", step: "verify_signature", code: "signature_mismatch",
+    }, "cloud", { status: 400, distinctSeconds: 5, windowSeconds: SIGNATURE_TOLERANCE_SECONDS });
+  }
+}
+
 async function handleStripeWebhook(request: Request, env: CloudEnv, waitUntil: CloudWaitUntil): Promise<Response> {
   if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
   const secret = env.STRIPE_WEBHOOK_SECRET?.trim();
   if (!secret) {
-    logCloud("cloud.stripe_webhook_not_configured");
+    reportProviderFailure("cloud.stripe_webhook_not_configured", {
+      provider: "stripe", step: "configuration", code: "missing_secret",
+    }, "cloud", { status: 503 });
     return json({ error: "not configured" }, 503);
   }
   const now = Date.now();
@@ -1611,9 +1632,12 @@ async function handleStripeWebhook(request: Request, env: CloudEnv, waitUntil: C
     return json({ error: "payload too large" }, 413);
   }
   const rawBody = read.text;
-  if (!await verifyStripeSignature(rawBody, request.headers.get("stripe-signature"), secret, now)) {
+  const signature = request.headers.get("stripe-signature");
+  if (!await verifyStripeSignature(rawBody, signature, secret, now)) {
+    if (rawBody.trimStart().startsWith("{") && /"object"\s*:\s*"event"/.test(rawBody)) noteWebhookMismatch(signature, now);
     return json({ error: "invalid signature" }, 400);
   }
+  rejectedDeliveries = [];
   let event: StripeObject;
   try {
     event = JSON.parse(rawBody) as StripeObject;

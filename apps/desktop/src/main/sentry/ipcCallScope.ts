@@ -10,10 +10,22 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 
-const scope = new AsyncLocalStorage<{ open: boolean }>();
+/** The last foreground step entered by this particular invocation. */
+export type CloudLaneProgress = {
+  phase: "dispatch" | "access" | "provider" | "read_catalog" | "cancel_move_wait"
+    | "copy_files" | "resolve_origin" | "pending_start" | "git_preflight" | "found_launch"
+    | "brain" | "server_read" | "server_cancel" | "pipeline_wait" | "cleanup";
+};
 
-export async function runInCapturedIpcCall<T>(fn: () => T | Promise<T>): Promise<T> {
-  const call = { open: true };
+const scope = new AsyncLocalStorage<{ open: boolean; progress?: CloudLaneProgress }>();
+
+export function markCloudLanePhase(phase: CloudLaneProgress["phase"]): void {
+  const call = scope.getStore();
+  if (call?.open && call.progress) call.progress.phase = phase;
+}
+
+export async function runInCapturedIpcCall<T>(fn: () => T | Promise<T>, progress?: CloudLaneProgress): Promise<T> {
+  const call = { open: true, progress };
   try {
     return await scope.run(call, fn);
   } finally {

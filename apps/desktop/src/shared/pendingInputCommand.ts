@@ -2,9 +2,10 @@ import { readAgentCard } from "./agentCard";
 import { oneLine } from "./ansiStrip";
 import { BRAND } from "./brand";
 import type { AgentChatApprovalDecision, PendingInputOption, PendingInputRequest } from "./types/chat";
-import { isUserOnlyConsentCard } from "./types/macDesktop";
+import { isUserOnlyConsentCard, USER_ONLY_CONSENT_CARD_REFUSAL } from "./types/macDesktop";
 import { commandFlag, isCommandId } from "./shell";
 import { buildAnswers, isQuestionKind, optionsForQuestion } from "./pendingInputAnswers";
+import { chooseProviderOption, isModeSwitchOption, requestProviderOptions } from "./providerOptionChooser";
 import { redactCommandLine } from "./secretRedaction";
 
 /**
@@ -39,10 +40,24 @@ export function pendingInputIsAnswerable(request: Pick<PendingInputRequest, "kin
  * each host reads the pick before the decision. Plan approvals are left out:
  * Claude's reads only the decision.
  */
-function approvalCardOptions(request: PendingInputRequest | null): readonly PendingInputOption[] {
-  if (request?.kind !== "approval") return [];
-  const question = request.questions?.[0];
-  return question ? optionsForQuestion(request, question, 0) : [];
+function approvalCard(request: PendingInputRequest | null) {
+  if (request?.kind !== "approval" && request?.kind !== "permissions") {
+    return { options: [], allow: true, allowSession: true };
+  }
+  // Number in card order, not the provider's generic-button preference order.
+  const offered = optionsForQuestion(request, request.questions?.[0], 0);
+  const options = offered.filter(({ value, label }) => !isModeSwitchOption(value, label));
+  const body = readAgentCard(request)?.body;
+  const provider = requestProviderOptions(request).options;
+  const once = chooseProviderOption(provider, "accept");
+  const session = chooseProviderOption(provider, "accept_for_session");
+  // Like the card, name remembered-only choices explicitly. A generic session
+  // answer can fall back to once, or even save a rule beyond this chat.
+  const allow = !(body?.kind === "approve" && body.allow === false)
+    && (!offered.length || options.some((option) => option.value === once?.id));
+  const allowSession = allow && (body?.kind !== "approve" || (body.allowForChat != null && !body.allowForChat.savesRule))
+    && (!offered.length || (session?.kind === "allow_always" && options.some((option) => option.value === session.id)));
+  return { options, allow, allowSession };
 }
 
 export function pendingInputItemId(request: Pick<PendingInputRequest, "itemId" | "requestId">): string {
@@ -97,11 +112,11 @@ export function describePendingInputForAgent(sessionId: string, request: Pending
       lines.push(`  ${clip(description, MAX_QUESTION_CHARS)}`);
     }
     lines.push("  (An approval is the person's to answer unless you were told you may approve.)");
-    const cardOptions = approvalCardOptions(request);
+    const { options: cardOptions, allow, allowSession } = approvalCard(request);
     cardOptions.slice(0, MAX_OPTIONS).forEach((option, optionIndex) => {
       lines.push(`     ${optionIndex + 1}) ${clip(option.label, MAX_OPTION_CHARS)}`);
     });
-    lines.push(`  Approve: ${base} --approve   (or --approve-session to allow it for the rest of the chat)`);
+    if (allow) lines.push(`  Approve: ${base} --approve${allowSession ? " (or --approve-session)" : ""}`);
     if (cardOptions.length > 0) lines.push(`  Pick:    ${base} --option <number or label>`);
     lines.push(`  Deny:    ${base} --deny --text "<why>"`);
     return lines.join("\n");
@@ -226,9 +241,13 @@ export function resolvePendingInputResponse(
   if (picksOrAnswers && !request) {
     throw new Error(`Could not read input ${shownId} on chat ${sessionId} to match --option/--answer; use --answers-json or --text.`);
   }
-  const cardOptions = approvalCardOptions(request);
+  if (!answerable && (picksOrAnswers || !flags.decision) && isUserOnlyConsentCard(request?.providerMetadata)) {
+    throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
+  }
+  const { options: cardOptions, allow } = approvalCard(request);
+  const approvalFlags = cardOptions.length ? "--option or --deny" : allow ? "--approve or --deny" : "--deny";
   if (picksOrAnswers && !answerable && (answerArgs.length > 0 || cardOptions.length === 0)) {
-    throw new Error(`Input ${shownId} is an approval, not a question: use --approve, --approve-session, or --deny.`);
+    throw new Error(`Input ${shownId} is an approval, not a question: use ${approvalFlags}.`);
   }
   // A pick is itself a decision: beside --deny or --cancel it could only
   // contradict it, and some hosts read the pick first.
@@ -236,14 +255,17 @@ export function resolvePendingInputResponse(
     && (flags.decision === "decline" || flags.decision === "cancel")) {
     throw new Error(`Input ${shownId}: --option and --answers-json pick an answer; use --deny or --cancel on its own.`);
   }
+  // Only a matched --option implies acceptance on newly supported cards.
+  // Keep the legacy raw-map shorthand confined to nested approvals.
+  const rawApproval = request?.kind === "approval" && questions.length > 0 && flags.answersJson !== undefined;
   let decision: AgentChatApprovalDecision;
   if (flags.decision) {
     decision = flags.decision;
-  } else if (answerable || (cardOptions.length > 0 && (optionArgs.length > 0 || flags.answersJson !== undefined))) {
+  } else if (answerable || (cardOptions.length > 0 && (optionArgs.length > 0 || rawApproval))) {
     decision = "accept";
   } else {
     throw new Error(
-      `Input ${shownId} is an approval (${oneLine(request?.title ?? request?.description ?? request?.kind ?? "")}): add --approve, --approve-session, or --deny.`,
+      `Input ${shownId} is an approval (${oneLine(request?.title ?? request?.description ?? request?.kind ?? "")}): add ${approvalFlags}.`,
     );
   }
 
@@ -254,7 +276,8 @@ export function resolvePendingInputResponse(
     options.map((option, index) => `${index + 1}) ${oneLine(option.label)}`).join(", ");
   const applyValue = (questionIndex: number, raw: string, mustMatch: boolean): void => {
     const question = questions[questionIndex];
-    const options = question ? optionsForQuestion(request, question, questionIndex) : request?.options ?? [];
+    const options = !answerable ? cardOptions
+      : question ? optionsForQuestion(request, question, questionIndex) : request?.options ?? [];
     const matched = matchPendingInputOption(raw, options);
     if (!question) {
       if (!matched) throw new Error(`"${raw}" matches no option. Options: ${describeOptions(options) || "(none)"}`);
@@ -263,7 +286,8 @@ export function resolvePendingInputResponse(
     }
     if (matched) {
       const picks = picksById[question.id] ?? [];
-      picksById[question.id] = question.multiSelect ? [...picks, matched] : [matched];
+      // Keep every approval pick for the host's refusal-first chooser.
+      picksById[question.id] = !answerable || question.multiSelect ? [...picks, matched] : [matched];
       return;
     }
     if (mustMatch || question.allowsFreeform === false) {
@@ -283,6 +307,9 @@ export function resolvePendingInputResponse(
     }
     applyValue(questionIndex, value, false);
   }
+  if (!answerable && optionArgs.length && flags.answersJson && Object.hasOwn(flags.answersJson, questions[0]?.id ?? "selection")) {
+    throw new Error(`Input ${shownId}: --answers-json cannot overwrite an approval picked with --option.`);
+  }
   const answers: Record<string, string | string[]> = {
     ...buildAnswers(questions, picksById, notesById),
     ...(selection.length ? { selection: selection.length === 1 ? selection[0]! : selection } : {}),
@@ -293,7 +320,7 @@ export function resolvePendingInputResponse(
   // question that takes free text.
   const firstQuestion = questions[0];
   if (decision === "accept" && responseText && !Object.keys(answers).length && firstQuestion?.allowsFreeform === false) {
-    const options = optionsForQuestion(request, firstQuestion, 0);
+    const options = answerable ? optionsForQuestion(request, firstQuestion, 0) : cardOptions;
     throw new Error(`Question 1 takes an option, not free text. Pick one with --option. Options: ${describeOptions(options) || "(none)"}`);
   }
   return {

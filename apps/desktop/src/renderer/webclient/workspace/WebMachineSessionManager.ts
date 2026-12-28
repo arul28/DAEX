@@ -11,6 +11,7 @@ import { isMachineSlotHeld, machineSlotLastHeldAt } from "../../lib/machineSlotH
 import { machineCatalogKey } from "./machineIdentity";
 import {
   AdeSyncClient,
+  AdeSyncError,
   bindProjectHostRecoveryClient,
   type AdeSyncClientStatus,
   type WebClientEnvironmentRecord,
@@ -563,27 +564,33 @@ export class WebMachineSessionManager {
     activate: boolean,
     background = false,
   ): Promise<WebMachineSessionSnapshot> {
-    const environment = this.environments.get(targetId);
-    if (!environment) throw markExpected(new Error("That machine is no longer saved in this browser."), "environment");
-    const session = await this.withAdmission(async () => {
-      const existing = this.sessions.get(targetId);
-      if (existing && connectionState(existing) === "live") {
-        existing.parked = false;
-        this.touch(existing);
-        if (activate) {
-          this.activeTargetId = targetId;
-          this.bindRecoveryToActiveSession();
+    const missingMachine = () => markExpected(new Error("That machine is no longer saved in this browser."), "environment");
+    const requested = this.environments.get(targetId);
+    if (!requested) throw missingMachine();
+    // Directory refreshes can return fresh objects for the same browser pairing.
+    const samePairing = (entry: WebClientEnvironmentRecord | undefined): entry is WebClientEnvironmentRecord =>
+      entry != null && entry.hostDeviceId === requested.hostDeviceId
+      && entry.pairedDeviceId === requested.pairedDeviceId
+      && (entry.accountOwnerUserId ?? null) === (requested.accountOwnerUserId ?? null);
+
+    const { session, sessionClient, environment, previousActive } = await this.withAdmission(async () => {
+      // A queued open must not park a healthy machine for a target that disappeared.
+      let environment = this.environments.get(targetId);
+      if (!samePairing(environment)) throw missingMachine();
+      let existing = this.sessions.get(targetId);
+      if (!existing || connectionState(existing) !== "live") {
+        // A Disconnect pressed while this waited for admission wins.
+        if (this.userDisconnected.has(targetId)) throw new WebMachineConnectSkipped("user_disconnected");
+        if (background && !existing?.client && !this.hasRoom()) throw new WebMachineConnectSkipped("no_room");
+        if (!existing?.client) {
+          await this.makeRoom(targetId);
+          environment = this.environments.get(targetId);
+          if (!samePairing(environment)) throw missingMachine();
+          existing = this.sessions.get(targetId);
+          if (this.userDisconnected.has(targetId)) throw new WebMachineConnectSkipped("user_disconnected");
         }
-        this.emit();
-        return existing;
       }
-      // The person may have pressed Disconnect while this waited for its turn.
-      // A connect someone asked for cleared the mark when it started, so a
-      // mark now is a newer Disconnect, and it wins over that connect too.
-      if (this.userDisconnected.has(targetId)) throw new WebMachineConnectSkipped("user_disconnected");
-      if (background && !existing?.client && !this.hasRoom()) throw new WebMachineConnectSkipped("no_room");
-      // A session that still holds its client needs no room.
-      if (!existing?.client) await this.makeRoom(targetId);
+      const previousActive = this.activeTargetId ? this.sessions.get(this.activeTargetId) : undefined;
       const admitted = existing ?? this.createSession(environment);
       if (!admitted.client) this.attachClient(admitted, this.takeClient());
       admitted.parked = false;
@@ -593,25 +600,55 @@ export class WebMachineSessionManager {
         this.bindRecoveryToActiveSession();
       }
       this.emit();
-      return admitted;
+      return { session: admitted, sessionClient: admitted.client, environment, previousActive };
     });
-    if (connectionState(session) === "live") return this.snapshotSession(session);
-    const sessionClient = session.client;
-    if (!sessionClient) throw new Error("No browser machine session is available.");
+    // replaceEnvironments can update the pairing in place. The old dial still
+    // owns its slot in that case, but can no longer publish its results.
+    const ownsSession = () => this.sessions.get(targetId) === session && session.client === sessionClient;
+    const requireCurrent = () => {
+      if (!ownsSession() || !samePairing(this.environments.get(targetId))) {
+        if (!this.environments.has(targetId)) throw missingMachine();
+        throw markExpected(new Error("The machine session was closed."), "environment");
+      }
+    };
+    let connecting = false;
     try {
+      requireCurrent();
+      if (connectionState(session) === "live") return this.snapshotSession(session);
+      if (!sessionClient) throw new Error("No browser machine session is available.");
+      connecting = true;
       await sessionClient.connect(environment.envId, this.relayAccess);
-      session.projects = (await sessionClient.getProjectCatalog()).projects;
+      connecting = false;
+      requireCurrent();
+      const catalog = await sessionClient.getProjectCatalog();
+      requireCurrent();
+      session.projects = catalog.projects;
       session.lastStatus = sessionClient.getStatus();
       this.rememberCatalog(session);
-      if (activate) this.markMachineActive(targetId);
+      if (activate && this.activeTargetId === targetId) this.markMachineActive(targetId);
     } catch (error) {
-      session.lastStatus = sessionClient.getStatus();
-      this.releaseClient(session);
-      session.parked = false;
-      if (this.activeTargetId === targetId) this.activeTargetId = null;
-      this.bindRecoveryToActiveSession();
-      this.emit();
-      throw error;
+      // Only connect's local storage miss is authoritative. A peer or a later
+      // catalog failure cannot revoke browser trust, even with the same code.
+      const missing = connecting && error instanceof AdeSyncError
+        && error.code === "unknown_environment" && error.details === undefined;
+      if (ownsSession()) {
+        const current = this.environments.get(targetId);
+        if (missing || !samePairing(current)) {
+          if (missing && current === environment) this.environments.delete(targetId);
+          if (this.activeTargetId === targetId && previousActive && previousActive !== session
+            && this.sessions.get(previousActive.targetId) === previousActive && connectionState(previousActive) === "live") {
+            this.activeTargetId = previousActive.targetId;
+          }
+          this.disposeSession(targetId);
+        } else {
+          this.releaseClient(session);
+          session.parked = false;
+          if (this.activeTargetId === targetId) this.activeTargetId = null;
+          this.bindRecoveryToActiveSession();
+        }
+        this.emit();
+      }
+      throw missing ? missingMachine() : error;
     }
     this.touch(session);
     this.emit();

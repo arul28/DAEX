@@ -1768,14 +1768,8 @@ struct WorkChatSessionView: View, Equatable {
   /// Light haptic when a Claude session-quota card first appears.
   @State var quotaCardHapticToken = 0
   @State var lastLiveQuotaCardId: String?
-  /// Id of the pending input the user minimized, if any.
-  ///
-  /// Derived, not synchronized: a minimize applies to the gate the user chose to
-  /// defer, so it has to expire on its own the moment a different gate becomes
-  /// primary. Storing the id and computing the Bool from it makes that
-  /// impossible to get wrong; a Bool reset from an observer would be one more
-  /// thing that can fall out of step and leave a fresh question hidden.
-  @State var collapsedPendingInputId: String?
+  @State var pendingStrip = WorkPendingStripState()
+  @State var pendingDrafts = WorkPendingDrafts()
   /// The sync facts the prompt box draws.
   var composerSync = WorkComposerSyncInputs()
   /// Non-observed fallback pill store used only when a caller doesn't pass one
@@ -2527,24 +2521,24 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   /// Canonical open pending inputs minus the ones the user just answered
-  /// (`ChatThreadOverlays.optimisticallyAnsweredInputIds`), so the strip
+  /// (`ChatThreadOverlays.answeredOccurrenceByItemId`), so the strip
   /// advances to the next request without waiting for the host round-trip.
   var pendingInputs: [WorkPendingInputItem] {
     frame?.pendingInputs ?? []
   }
 
-  /// Number of still-open requests in the consolidated strip; drives the
-  /// "Request 1 of N" header and whether "Accept all" is offered.
   var pendingInputCount: Int {
     pendingInputs.count
   }
 
-  /// Order-sensitive fingerprint of the CANONICAL (host-derived) pending queue,
-  /// ignoring optimistic hides. Changes only when the host adds/removes/reorders
-  /// a request, which is exactly when `reconcileOptimisticallyAnsweredInputs`
-  /// should prune resolved optimistic entries.
-  var canonicalPendingInputSignature: String {
-    canonicalPendingInputs.map(\.itemId).joined(separator: "\u{1F}")
+  /// A receipt or sweep and a new request with the same ID can arrive in one frame.
+  var canonicalPendingInputSignature: [String] {
+    canonicalPendingInputs.compactMap { timelineSnapshot.pendingInputQueue.occurrenceByItemId[$0.itemId] }
+  }
+
+  func pendingInputIdentity(_ item: WorkPendingInputItem) -> String {
+    let occurrence = timelineSnapshot.pendingInputQueue.occurrenceByItemId[item.itemId] ?? item.itemId
+    return "\(item.id)#\(occurrence)"
   }
 
   var pendingSteers: [WorkPendingSteerModel] {
@@ -2572,18 +2566,11 @@ struct WorkChatSessionView: View, Equatable {
     pendingInputs.first
   }
 
-  /// The strip is minimized only while the deferred gate is still the primary
-  /// one. Blocking gates keep the composer locked either way; Codex steering
-  /// does not. Only the card is swapped for a one-line pill.
-  var pendingInputCollapsed: Bool {
-    get {
-      guard let collapsedPendingInputId, let primaryPendingInput else { return false }
-      return collapsedPendingInputId == primaryPendingInput.id
-    }
-    nonmutating set {
-      collapsedPendingInputId = newValue ? primaryPendingInput?.id : nil
-    }
+  var pendingSections: WorkPendingSections {
+    WorkPendingSections(pendingInputs, identity: pendingInputIdentity)
   }
+
+  private var secondaryHeaderReserve: CGFloat { pendingSections.bothCoexist ? 44 : 0 }
 
   /// Total height available to the chat surface, keyboard already subtracted.
   ///
@@ -2599,11 +2586,11 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   var pendingInputMaxHeight: CGFloat {
-    workPendingInputMaxHeight(chatSurfaceHeight: chatSurfaceHeight)
+    workPendingInputMaxHeight(chatSurfaceHeight: chatSurfaceHeight, secondaryHeaderReserve: secondaryHeaderReserve)
   }
 
   var applePlanMaxHeight: CGFloat {
-    workApplePlanMaxHeight(chatSurfaceHeight: chatSurfaceHeight)
+    workApplePlanMaxHeight(chatSurfaceHeight: chatSurfaceHeight, secondaryHeaderReserve: secondaryHeaderReserve)
   }
 
   /// Open approval / permission gates that "Accept all" can sweep. Question,
@@ -2657,7 +2644,7 @@ struct WorkChatSessionView: View, Equatable {
   /// question/plan gate can't be silently missed. A lost link does not clear it:
   /// the same question after a reconnect is not a new one.
   var blockingPendingInputId: String? {
-    pendingInputs.first(where: { $0.blocksComposer })?.id
+    pendingInputs.first(where: { $0.blocksComposer }).map(pendingInputIdentity)
   }
 
   var liveClaudeQuotaCardId: String? {
@@ -5111,6 +5098,9 @@ struct WorkChatSessionView: View, Equatable {
           lastBlockingPendingInputId = blockingPendingInputId
         }
         .onDisappear {
+          pendingDrafts.retain([])
+          pendingDrafts = WorkPendingDrafts()
+          pendingStrip = WorkPendingStripState()
           olderHistoryLoadTask?.cancel()
           olderHistoryLoadTask = nil
           olderHistoryLoadInFlight = false
@@ -5136,11 +5126,22 @@ struct WorkChatSessionView: View, Equatable {
           blockingPendingHapticToken = 0
           lastLiveQuotaCardId = nil
           quotaCardHapticToken = 0
-          collapsedPendingInputId = nil
+          pendingStrip = WorkPendingStripState()
+          pendingDrafts.retain([])
+          pendingDrafts = WorkPendingDrafts()
           composerSettingMutationInFlight = false
           composerSettingMutationGeneration &+= 1
           resetScrollStateForCurrentSession(reason: "session-change")
           toolActivitySheet = nil
+        }
+        // Keep observing when the final card leaves the strip, including
+        // during an optimistic hide while its canonical record is still live.
+        .onChange(of: pendingSections, initial: true) { _, queue in
+          pendingStrip = pendingStrip.resolved(for: queue)
+        }
+        .onChange(of: canonicalPendingInputSignature) { _, canonical in
+          pendingDrafts.retain(canonical)
+          reconcileOptimisticallyAnsweredInputs()
         }
         .onChange(of: CardArrival(id: blockingPendingInputId, answerable: isLive)) { _, card in
           handleBlockingPendingInputChange(card)
@@ -5668,21 +5669,23 @@ func workLaneListRenderSignature(_ lanes: [LaneSummary]) -> Int {
 /// A free function rather than a view property so previews exercise the same
 /// arithmetic the app uses; the numbers had drifted into three hand-copied
 /// literals otherwise.
-func workPendingInputMaxHeight(chatSurfaceHeight: CGFloat) -> CGFloat {
+func workPendingInputMaxHeight(chatSurfaceHeight: CGFloat, secondaryHeaderReserve: CGFloat = 0) -> CGFloat {
   // Roughly the composer card's own height in its resting single-line state.
   // Measuring it for real is not an option: the measured composer band includes the
   // strip we are sizing, so reading it here would be circular.
   let composerReserve: CGFloat = 110
-  let available = max(0, chatSurfaceHeight - composerReserve)
-  return max(160, min(available * 0.82, chatSurfaceHeight * 0.62))
+  let available = max(0, chatSurfaceHeight - composerReserve - secondaryHeaderReserve)
+  let floor: CGFloat = secondaryHeaderReserve > 0 ? 140 : 160
+  return max(floor, min(available * 0.82, chatSurfaceHeight * 0.62 - secondaryHeaderReserve))
 }
 
 /// Budget for the Apple plan card in the strip: about three quarters of the
 /// screen, so a ship card's first build choice shows without scrolling. The
 /// composer keeps its reserve below it.
-func workApplePlanMaxHeight(chatSurfaceHeight: CGFloat) -> CGFloat {
-  let available = max(0, chatSurfaceHeight - 110)
-  return max(160, min(available - 8, chatSurfaceHeight * 0.85))
+func workApplePlanMaxHeight(chatSurfaceHeight: CGFloat, secondaryHeaderReserve: CGFloat = 0) -> CGFloat {
+  let available = max(0, chatSurfaceHeight - 110 - secondaryHeaderReserve)
+  let floor: CGFloat = secondaryHeaderReserve > 0 ? 140 : 160
+  return max(floor, min(available - 8, chatSurfaceHeight * 0.85 - secondaryHeaderReserve))
 }
 
 /// Budget for the inline-in-transcript question card, which is bounded by the

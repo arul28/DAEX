@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizePermissionOption } from "../main/services/chat/acpHost/acpPermissionBridge";
+import { describePendingInputForAgent, resolvePendingInputResponse } from "./pendingInputCommand";
 import {
   chooseProviderOption,
   claudeProviderOptions,
@@ -9,10 +10,12 @@ import {
   fullAccessAllowOption,
   museProviderOptions,
   OPENCODE_APPROVAL_OPTIONS,
+  pickedOptionCandidates,
   PI_APPROVAL_OPTIONS,
+  requestProviderOptions,
   type ProviderOption,
 } from "./providerOptionChooser";
-import type { AgentChatApprovalDecision } from "./types/chat";
+import type { AgentChatApprovalDecision, PendingInputRequest } from "./types/chat";
 
 /**
  * The one decision → option table every provider's approval answer goes
@@ -95,7 +98,17 @@ const SHAPES: Array<{
   {
     name: "Droid without proceed_once",
     options: droidProviderOptions(["proceed_auto_run", "proceed_always", "cancel"]),
-    accept: "proceed_always", acceptForSession: "proceed_always", decline: "cancel", fullAccess: "proceed_always",
+    accept: null, acceptForSession: "proceed_always", decline: "cancel", fullAccess: "proceed_always",
+  },
+  {
+    name: "ACP offering only a remembered allow",
+    options: acp([{ optionId: "remember", name: "Always allow", kind: "allow_always" }]),
+    accept: null, acceptForSession: "remember", decline: null, fullAccess: "remember",
+  },
+  {
+    name: "Muse offering only a project rule",
+    options: museProviderOptions([{ choiceId: "rule", decision: "approvedForSession", scope: "localPersistent" }]),
+    accept: null, acceptForSession: "rule", decline: null, fullAccess: "rule",
   },
   {
     name: "Droid's spec review (its choices are only ever picked)",
@@ -136,6 +149,76 @@ const SHAPES: Array<{
 const pick = (options: ProviderOption[], decision: AgentChatApprovalDecision, picked?: string[]): string | null =>
   chooseProviderOption(options, decision, picked)?.id ?? null;
 
+describe("chat respond --option on provider approvals", () => {
+  it.each<[PendingInputRequest["source"], PendingInputRequest["kind"], boolean, string, string]>([
+    ["droid", "permissions", false, "proceed_always_project", "cancel"],
+    ["cursor", "permissions", false, "allow_always", "reject_once"],
+    ["acp", "approval", true, "remember", "never"],
+    ["muse", "permissions", false, "project-rule", "abort"],
+    ["acp", "permissions", true, "remember", "never"],
+    ["muse", "approval", false, "project-rule", "abort"],
+  ])(
+    "%s %s sends the listed pick by id, including a refusal", (source, kind, nested, remember, refuse) => {
+      const options = [
+        { value: "switch_bypass", label: "Switch to bypass mode" },
+        { value: refuse, label: "Refuse" },
+        { value: remember, label: "Remember rule" },
+      ];
+      const request: PendingInputRequest = {
+        source, kind, requestId: "rpc", itemId: "call", allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false,
+        questions: nested ? [{ id: "decision", question: "Run?", options }] : [],
+        options: nested ? undefined : options,
+        providerMetadata: { optionKinds: [
+          { optionId: remember, kind: "allow_always" },
+          { optionId: refuse, kind: "reject_always", explicitOnly: source === "muse" },
+        ] },
+      };
+      const sessionId = "chat-1";
+      const listing = describePendingInputForAgent(sessionId, request);
+      expect(listing).not.toMatch(/--approve|bypass/);
+      const provider = requestProviderOptions(request).options;
+      const respond = (card: PendingInputRequest, ...picks: string[]) =>
+        resolvePendingInputResponse([card], true, { sessionId, options: picks });
+      for (const { value, label } of options.slice(1)) {
+        const number = listing.split("\n").find((line) => line.endsWith(") " + label))?.trim().split(")")[0];
+        for (const option of [number ?? "", label, value]) {
+          const reply = respond(request, option);
+          expect(reply).toMatchObject({ itemId: "call", decision: "accept", answers: { [nested ? "decision" : "selection"]: value } });
+          expect(pick(provider, reply.decision, pickedOptionCandidates(reply, provider))).toBe(value);
+        }
+      }
+      const both = respond(request, refuse, remember);
+      expect(pick(provider, both.decision, pickedOptionCandidates(both, provider))).toBe(refuse);
+      expect(() => resolvePendingInputResponse([request], true, {
+        sessionId, options: [refuse], answersJson: { [nested ? "decision" : "selection"]: remember },
+      })).toThrow();
+      expect(() => respond(request, "switch_bypass")).toThrow();
+      expect(() => respond({ ...request, kind: "plan_approval" }, "1")).toThrow();
+      expect(() => respond({ ...request, providerMetadata: { windowsDesktopSharedConsent: true } }, "1")).toThrow();
+      if (!nested || kind === "permissions") {
+        expect(() => resolvePendingInputResponse([request], true, { sessionId, answersJson: {} })).toThrow();
+      }
+    },
+  );
+
+  it("keeps a one-use Cursor pick narrow beside a note and preserves explicit decisions", () => {
+    const request: PendingInputRequest = {
+      source: "cursor", kind: "permissions", requestId: "call", questions: [],
+      allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false,
+      options: ["allow_once", "allow_always", "reject_once"].map((value) => ({ value, label: value })),
+    };
+    const sessionId = "chat-1";
+    const provider = requestProviderOptions(request).options;
+    const once = resolvePendingInputResponse([request], true, { sessionId, options: ["1"], text: "allow_always" });
+    expect(pick(provider, once.decision, pickedOptionCandidates(once, provider))).toBe("allow_once");
+    for (const decision of ["accept", "accept_for_session", "decline", "cancel"] as const) {
+      expect(resolvePendingInputResponse([request], true, { sessionId, decision })).toEqual({
+        itemId: "call", kind: "permissions", decision,
+      });
+    }
+  });
+});
+
 describe("chooseProviderOption", () => {
   it.each(SHAPES)("$name: each button sends its own option, never an allow for a decline", (shape) => {
     expect(pick(shape.options, "accept")).toBe(shape.accept);
@@ -158,6 +241,22 @@ describe("chooseProviderOption", () => {
     expect(chosen?.kind.startsWith("allow") ?? false).toBe(false);
   });
 
+  it.each(SHAPES)("$name: a note cannot choose a broader allow or override a button", ({ options, accept, acceptForSession }) => {
+    for (const { id } of options.filter((option) => option.kind === "allow_always")) {
+      const note = pickedOptionCandidates({ responseText: id }, options);
+      expect(pick(options, "accept", note)).toBe(accept);
+      expect(pick(options, "accept_for_session", note)).toBe(acceptForSession);
+      const explicit = pickedOptionCandidates({ answers: { decision: [id] }, responseText: accept }, options);
+      expect(pick(options, "accept", explicit)).toBe(id);
+      expect(pick(options, "cancel", explicit)).toBeNull();
+      if (!accept) continue;
+      const once = pickedOptionCandidates({ answers: { decision: accept }, responseText: id }, options);
+      expect(pick(options, "accept", once)).toBe(accept);
+      expect(pick(options, "accept", [id, accept])).toBe(accept);
+      expect(pick(options, "accept_for_session", [accept, id])).toBe(accept);
+    }
+  });
+
   it.each(SHAPES)("$name: an accept carrying a reject pick refuses", (shape) => {
     for (const reject of shape.options.filter((option) => option.kind.startsWith("reject"))) {
       expect(pick(shape.options, "accept", [reject.id])).toBe(reject.id);
@@ -168,6 +267,7 @@ describe("chooseProviderOption", () => {
   it("sends a picked option the generic buttons never fall back to", () => {
     const copilot = copilotProviderOptions(["approve-once", "approve-for-session", "approve-parent-domain", "reject"]);
     expect(pick(copilot, "accept_for_session", ["approve-parent-domain"])).toBe("approve-parent-domain");
+    expect(pick(copilot, "accept", ["approve-parent-domain", "approve-for-session"])).toBeNull();
     const acpOptions = SHAPES[0]!.options;
     expect(pick(acpOptions, "decline", ["never"])).toBe("never");
     const droid = droidProviderOptions(["proceed_edit", "proceed_new_session_high", "cancel"]);

@@ -1,3 +1,4 @@
+import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import {
   CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE,
   CLOUD_BACKUP_FAILURE_PHASES,
@@ -20,7 +21,7 @@ import {
   type CloudLaneBackupFacts,
   type CloudLaneMovedRequest,
 } from "./contract";
-import { captureCloudWork, type BackupSaveFailure } from "./analytics";
+import { captureCloudWork, workPlatform, type BackupSaveFailure } from "./analytics";
 import { runWithConcurrency } from "./concurrency";
 import { dropOldestDeletedLane, deleteLaneWithoutComputerStatements, keepDeletedLaneStatements, type DeletedLaneFrom } from "./deletedLanes";
 import { laneArchiveStatement } from "./lanesWithoutComputer";
@@ -106,7 +107,10 @@ type BackupRow = {
 };
 
 const notFound = () => fail("not_found", "DAEX Cloud has no saved work for that lane.", 404);
-const unavailable = () => fail("unavailable", "Saved lane work isn't available right now. Try again soon.", 503);
+const unavailable = () => {
+  storageAccessFailed("backup", "unavailable");
+  return fail("unavailable", "Saved lane work isn't available right now. Try again soon.", 503);
+};
 const tooLarge = () => fail("backup_too_large", CLOUD_BACKUP_TOO_LARGE_SENTENCE, 413);
 const accountFull = () => fail("backup_account_full", CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE, 413);
 const noComputer = () => fail("not_found", "DAEX Cloud has no such computer.", 404);
@@ -432,6 +436,11 @@ async function handleReadPart(request: Request, env: CloudEnv, userId: string, m
   const opened = object ? await openBytes(keys.aes, backupPartAad(userId, machineKey, laneId, row.upload_id, kind, part), new Uint8Array(await object.arrayBuffer())) : null;
   if (!opened) {
     logCloud("cloud.backup_part_unreadable", { userId, partKind: kind, part });
+    if (object) storageAccessFailed("backup", "unreadable");
+    else await checkMissingObject("backup", async () => {
+      const live = await readLiveRow(env, userId, machineKey, laneId);
+      return live?.upload_id === row.upload_id && live.r2_prefix === row.r2_prefix;
+    });
     return fail("backup_unreadable", "This lane's saved work can't be read right now.", 503);
   }
   return new Response(opened as Uint8Array<ArrayBuffer>, { status: 200, headers: { "content-type": "application/octet-stream", "cache-control": "no-store" } });
@@ -739,9 +748,12 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
   const reason = !body.complete ? "read_failed" : lanes.some(lane => lane.state === "too_large") ? "too_large"
     : state !== "current" ? "save_failed" : body.ignoredSaved === undefined ? "older_version"
     : !body.ignoredSaved ? "ignored_not_saved" : null;
-  captureCloudWork(env, computer, "save", state !== "current" ? "failed" : reason ? "partial" : allSaved ? "completed" : "current",
-    reason, now, reportId, failures);
+  const outcome = state !== "current" ? "failed" : reason ? "partial" : allSaved ? "completed" : "current";
+  captureCloudWork(env, computer, "save", outcome, reason, now, reportId, failures);
   logCloud("cloud.backup_report", { userId, instanceId: computer.instance_id, state, lanes: lanes.length, problems: problems.length,
+    platform: workPlatform(computer), outcome, ...(reason ? { reason } : {}),
+    stage: body.ignoredSaved === undefined ? "ignored_unspecified" : body.ignoredSaved === false ? "ignored_unconfirmed"
+      : body.ignoredSaved === true ? "ignored_confirmed" : "unknown",
     ...(!body.complete && body.interrupted === true ? { interrupted: true } : {}) });
   return json({ state } satisfies CloudBackupReportAnswer);
 }

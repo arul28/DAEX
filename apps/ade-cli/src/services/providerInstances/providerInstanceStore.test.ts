@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -50,6 +51,18 @@ afterEach(async () => {
 });
 
 describe("providerInstanceStore", () => {
+  it("keeps the defaults and reports only a malformed registry, once across repeated reads", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { store } = makeStore();
+      const defaults = store.list();
+      expect(issues).toEqual([]);
+      fs.writeFileSync(store.registryPath, "{private-fixture");
+      expect(store.list()).toEqual(defaults);
+      expect(store.list()).toEqual(defaults);
+      expect(issues).toEqual([["brain", "provider_registry", "malformed"]]);
+    });
+  });
+
   it("synthesizes one default account per provider with no file on disk", () => {
     const { store, homeDir } = makeStore();
 

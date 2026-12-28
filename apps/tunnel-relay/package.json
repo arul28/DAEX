@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --var SENTRY_ENVIRONMENT:development",
-    "deploy": "wrangler deploy",
+    "deploy": "node ../../scripts/ci/worker-upload.mjs",
     "test": "npm run test:unit && npm run test:workerd",
     "test:unit": "vitest run --config vitest.unit.config.ts",
     "test:workerd": "vitest run --config vitest.workerd.config.ts",

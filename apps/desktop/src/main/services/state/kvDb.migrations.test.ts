@@ -6,13 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import type * as SQLite from "node:sqlite";
+import { describe, expect, it, vi } from "vitest";
+import { constrainSqliteMaxPages } from "../../../test/faultInjection";
 import { createLaneWorktreeLockService, LaneWorktreeLockedError } from "../lanes/laneWorktreeLockService";
 import { processStartId } from "../shared/lockFile";
 import { pathKey } from "../shared/pathCompare";
-import { openKvDb, packSchemaFastPathUserVersion } from "./kvDb";
+import { classifySqliteOpenError, makeCrrAwareDb, openKvDb, packSchemaFastPathUserVersion } from "./kvDb";
 import { getKvDbSchemaFingerprint } from "./kvDbSchemaFingerprint";
-import { isCrsqliteAvailable } from "./crsqliteExtension";
+import { isCrsqliteAvailable, resolveCrsqliteExtensionPath } from "./crsqliteExtension";
 import { computeKvDbSchemaFingerprintFromRepo } from "../../../../../../scripts/build/kvDbSchemaFingerprint";
 import { listDrafts } from "../chat/draftService";
 import { createSessionService } from "../sessions/sessionService";
@@ -477,6 +479,160 @@ describe("kvDb migrations - legacy upgrade paths", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe.skipIf(!isCrsqliteAvailable())("kvDb migrations - CRR alteration failures", () => {
+  const alter = "alter table notes add column detail text";
+
+  function withNotes(
+    run: (db: SQLite.DatabaseSync) => void,
+    beforePrepare?: (sql: string, db: SQLite.DatabaseSync) => void,
+  ) {
+    const { DatabaseSync } = require("node:sqlite") as typeof SQLite;
+    const db = new DatabaseSync(":memory:", { allowExtension: true });
+    try {
+      db.loadExtension(resolveCrsqliteExtensionPath()!);
+      try {
+        db.exec(`
+          create table notes (id text primary key not null, body text);
+          select crsql_as_crr('notes');
+          insert into notes values ('kept', 'first'), ('gone', 'obsolete');
+          update notes set body = 'edited' where id = 'kept';
+          delete from notes where id = 'gone';
+        `);
+        const prepare = db.prepare.bind(db);
+        const spy = beforePrepare && vi.spyOn(db, "prepare").mockImplementation((sql) => {
+          beforePrepare(sql, db);
+          return prepare(sql);
+        });
+        try {
+          run(db);
+        } finally {
+          spy?.mockRestore();
+        }
+      } finally {
+        db.exec("select crsql_finalize()");
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  function migration(db: SQLite.DatabaseSync, freeBytes: number | null) {
+    const warnings: string[] = [];
+    const readFreeBytes = vi.fn(() => freeBytes);
+    const store = makeCrrAwareDb({
+      dbPath: ":memory:", getDb: () => db, isCrsqliteLoaded: () => true, readFreeBytes,
+      logger: { ...createLogger(), warn: (event: string) => warnings.push(event) },
+    });
+    return { store, warnings, readFreeBytes };
+  }
+
+  function history(db: SQLite.DatabaseSync) {
+    return {
+      clocks: db.prepare("select * from notes__crsql_clock order by key, col_name").all(),
+      keys: db.prepare("select * from notes__crsql_pks order by __crsql_key").all(),
+    };
+  }
+
+  function capAtCurrentPages(db: SQLite.DatabaseSync) {
+    constrainSqliteMaxPages(db, Number(db.prepare("pragma page_count").get()?.page_count));
+  }
+
+  it("preserves edits and tombstones when cr-sqlite masks a full database during commit", () => {
+    let capped = false;
+    withNotes((db) => {
+      const { store, warnings, readFreeBytes } = migration(db, 512 * 1024);
+      const before = history(db);
+      expect(before.clocks.some((row) => Number(row.col_version) > 1)).toBe(true);
+      expect(before.clocks.some((row) => String(row.col_name) === "-1")).toBe(true);
+      expect(() => store.run(alter)).toThrow(/failed compacting tables post alteration/i);
+      expect(warnings).toContain("db.crr_alter_reset_skipped_low_disk");
+      expect(warnings).not.toContain("db.crr_alter_metadata_reset");
+      expect(db.isTransaction).toBe(false);
+      expect(history(db)).toEqual(before);
+      expect(db.prepare("select * from notes").all()).toEqual([{ id: "kept", body: "edited" }]);
+      constrainSqliteMaxPages(db, 1024);
+      store.run(alter);
+      expect(readFreeBytes).toHaveBeenCalledTimes(1);
+      expect(db.prepare("select body, detail from notes").get()).toEqual({ body: "edited", detail: null });
+    }, (sql, db) => {
+      if (capped || !sql.includes("crsql_commit_alter")) return;
+      capped = true;
+      // While the ALTER has the replication triggers off, add enough rows
+      // that the real commit needs new pages to backfill their clocks.
+      db.exec(`with recursive ids(n) as (select 1 union all select n+1 from ids where n < 512)
+        insert into notes select 'new-' || n, 'body', 'detail' from ids`);
+      capAtCurrentPages(db);
+    });
+  });
+
+  it.each([16 * 1024 * 1024, null])("still repairs broken metadata with %s free bytes", (freeBytes) => {
+    withNotes((db) => {
+      // The companion exists at preflight but cannot serve compaction.
+      db.exec("drop table notes__crsql_pks; create table notes__crsql_pks (broken text)");
+      const { store, warnings } = migration(db, freeBytes);
+      store.run(alter);
+      expect(warnings).toContain("db.crr_alter_metadata_reset");
+      db.exec("update notes set detail = 'repaired'");
+      expect(db.prepare("select body from notes").get()?.body).toBe("edited");
+      expect(db.prepare("select count(*) as n from notes__crsql_clock where col_name = 'detail'").get()?.n).toBe(1);
+    });
+  });
+
+  it("keeps the original SQLITE_FULL when the ALTER and its cleanup both fail", () => {
+    let cleanupFailed = false;
+    withNotes((db) => {
+      const { store, readFreeBytes } = migration(db, null);
+      const before = history(db);
+      capAtCurrentPages(db);
+      let failure: unknown;
+      try {
+        // Growing the schema record cannot fit in the capped in-memory DB.
+        store.run(`${alter} default '${"x".repeat(64 * 1024)}'`);
+      } catch (error) {
+        failure = error;
+      }
+      expect(cleanupFailed).toBe(true);
+      expect(failure).toMatchObject({ errcode: 13 });
+      expect(classifySqliteOpenError(failure, { path: null })).toBe("disk_full");
+      expect(readFreeBytes).not.toHaveBeenCalled();
+      expect(db.isTransaction).toBe(false);
+      expect(history(db)).toEqual(before);
+    }, (sql) => {
+      if (!sql.includes("crsql_commit_alter")) return;
+      cleanupFailed = true;
+      throw new Error("cleanup failure");
+    });
+  });
+
+  it("keeps the clock on a direct space error even without a specific SQLite result code", () => {
+    withNotes((db) => {
+      const { store, readFreeBytes, warnings } = migration(db, null);
+      const before = history(db);
+      expect(() => store.run(alter)).toThrow(/no space left/i);
+      expect(readFreeBytes).not.toHaveBeenCalled();
+      expect(warnings).not.toContain("db.crr_alter_metadata_reset");
+      expect(history(db)).toEqual(before);
+    }, (sql, db) => {
+      if (!sql.includes("crsql_commit_alter")) return;
+      db.exec("rollback");
+      throw Object.assign(new Error("no space left on device"), { errcode: 1 });
+    });
+  });
+
+  it("surfaces a storage failure during reconversion after a proven missing-key repair", () => {
+    withNotes((db) => {
+      db.exec("drop table notes__crsql_pks");
+      const { store, readFreeBytes, warnings } = migration(db, 0);
+      expect(() => store.run(alter)).toThrow(/disk I\/O error/i);
+      expect(readFreeBytes).not.toHaveBeenCalled();
+      expect(warnings).toContain("db.crr_alter_reconvert_failed");
+      expect(db.prepare("select body, detail from notes").get()).toEqual({ body: "edited", detail: null });
+    }, (sql) => {
+      if (sql.includes("crsql_as_crr")) throw Object.assign(new Error("disk I/O error"), { errcode: 10 });
+    });
   });
 });
 

@@ -430,6 +430,16 @@ struct WorkPendingQuestion: Identifiable, Hashable {
   var placeholder: String? = nil
 
   var id: String { questionId }
+  var acceptsText: Bool { allowsFreeform || options.isEmpty }
+
+  func validSelections(_ selected: Set<String>) -> Set<String> {
+    guard !selected.isEmpty else { return [] }
+    let valid = selected.intersection(options.map(\.value)).filter {
+      !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    // A multi-select draft may reopen as single-select. Never pick a winner.
+    return multiSelect || valid.count <= 1 ? valid : []
+  }
 }
 
 /// One secondary always-allow option on a DAEX Cloud lane-start approval card.
@@ -539,12 +549,12 @@ enum WorkQuestionAnswerBuilder {
     var answers: [String: AgentChatInputAnswerValue] = [:]
     var answeredIds: [String] = []
     for question in questions {
-      let selected = selections[question.questionId] ?? []
+      let selected = question.validSelections(selections[question.questionId] ?? [])
       let ordered = question.options.map(\.value).filter { selected.contains($0) }
       var values = ordered
       let note = (freeformByQuestion[question.questionId] ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      if !note.isEmpty { values.append(note) }
+      if question.acceptsText, !note.isEmpty { values.append(note) }
       guard !values.isEmpty else { continue }
       answers[question.questionId] = values.count == 1 ? .string(values[0]) : .strings(values)
       answeredIds.append(question.questionId)
@@ -552,14 +562,15 @@ enum WorkQuestionAnswerBuilder {
 
     let shared = sharedFreeform.trimmingCharacters(in: .whitespacesAndNewlines)
     if isPaged {
-      if !shared.isEmpty, let targetId = answeredIds.last ?? questions.first?.questionId {
+      if !shared.isEmpty, let targetId = answeredIds.last ?? questions.first?.questionId,
+         questions.first(where: { $0.questionId == targetId })?.acceptsText == true {
         appendSharedNote(shared, to: targetId, in: &answers)
       }
       return WorkQuestionAnswerPayload(answers: answers, sharedFreeform: nil)
     }
     return WorkQuestionAnswerPayload(
       answers: answers,
-      sharedFreeform: shared.isEmpty ? nil : shared
+      sharedFreeform: !shared.isEmpty && questions.first?.acceptsText == true ? shared : nil
     )
   }
 

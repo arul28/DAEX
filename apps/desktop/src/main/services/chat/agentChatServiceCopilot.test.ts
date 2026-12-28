@@ -14,6 +14,8 @@ import {
 } from "./agentChatService.testHarness";
 import { describe, expect, it, vi } from "vitest";
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { QUESTION_SKIPPED_FOR_REPLY_ANSWER } from "../../../shared/pendingInputAnswers";
+import type { AgentChatApprovalDecision } from "../../../shared/types/chat";
 import { connectSentry } from "../../../shared/sentry/capture";
 import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors, replaceDynamicCopilotModelDescriptors } from "../../../shared/modelRegistry";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
@@ -63,6 +65,83 @@ async function openCopilotChat(
 }
 
 describe("copilot chat runtime", () => {
+  async function openAutoSwitch() {
+    const { harness: { service }, session: { id: sessionId }, events } = await openCopilotChat("ask");
+    const { bridge } = mockState.copilotPooled;
+    const start = (message: string) => {
+      bridge.onEvent(sessionId, { type: "user.message", data: { content: "Continue" } });
+      bridge.onEvent(sessionId, { type: "session.error", data: { eligibleForAutoSwitch: true, message } });
+    };
+    const idle = async () => {
+      const done = () => events.filter(({ event }) => event.type === "done").length;
+      const before = done();
+      bridge.onEvent(sessionId, { type: "session.idle", data: {} });
+      await waitFor(() => done() > before);
+    };
+    const errors = () => events.flatMap(({ event }) => event.type === "error" ? [event.message] : []);
+    start("First limit");
+    const result = bridge.onAutoModeSwitchRequest(sessionId, "auto", { retryAfterSeconds: 30 });
+    const pending = () => service.listPendingInputs({ sessionId }).requests[0];
+    await waitFor(() => Boolean(pending()));
+    expect(pending()).toMatchObject({
+      allowsFreeform: false,
+      questions: [{ id: "copilot-auto-switch", allowsFreeform: false, options: [{ value: "yes" }, { value: "no" }] }],
+    });
+    const itemId = pending()!.requestId;
+    expect(errors()).toEqual([]);
+    return { service, sessionId, itemId, result, errors, start, idle };
+  }
+
+  it.each<[AgentChatApprovalDecision, string | string[] | null, string | null, "yes" | "no"]>([
+    ["accept", "yes", null, "yes"],
+    ["accept", ["yes"], null, "yes"],
+    ["accept_for_session", "yes", null, "yes"],
+    ["accept", ["yes", "no"], null, "no"],
+    ["accept", ["yes", "yes"], null, "no"],
+    ["accept", ["yes", "only later"], null, "no"],
+    ["accept", "yes", "no", "no"],
+    ["accept", "yes", "later", "no"],
+    ["accept", " yes ", null, "no"],
+    ["accept", "no", null, "no"],
+    ["accept", "no", "yes", "no"],
+    ["decline", "yes", null, "no"],
+    ["cancel", ["yes"], null, "no"],
+    ["accept", null, "yes", "no"],
+    ["accept", QUESTION_SKIPPED_FOR_REPLY_ANSWER, null, "no"],
+  ])("answers Auto on %s with pick %s and note %s", async (decision, pick, responseText, expected) => {
+    const { service, sessionId, itemId, result, errors, idle } = await openAutoSwitch();
+    await service.respondToInput({
+      sessionId, itemId, decision, responseText,
+      ...(pick === null ? {} : { answers: { "copilot-auto-switch": pick } }),
+    });
+    await expect(result).resolves.toBe(expected);
+    expect(errors()).toEqual(expected === "yes" ? [] : ["First limit"]);
+    await idle();
+    expect(errors()).toEqual(expected === "yes" ? [] : ["First limit"]);
+  });
+
+  it("refuses an open Auto prompt and any new one on an interrupted turn", async () => {
+    const { service, sessionId, result, errors, idle } = await openAutoSwitch();
+    await service.interrupt({ sessionId });
+    await expect(result).resolves.toBe("no");
+    const late = mockState.copilotPooled.bridge.onAutoModeSwitchRequest(sessionId, "late", {});
+    expect(service.listPendingInputs({ sessionId }).requests).toEqual([]);
+    await expect(late).resolves.toBe("no");
+    await idle();
+    expect(errors()).toEqual([]);
+  });
+
+  it("keeps a late Auto yes from consuming the next turn's rate limit", async () => {
+    const { service, sessionId, itemId, result, errors, start, idle } = await openAutoSwitch();
+    await idle();
+    start("Second limit");
+    await service.respondToInput({ sessionId, itemId, decision: "accept", answers: { "copilot-auto-switch": "yes" } });
+    await expect(result).resolves.toBe("no");
+    expect(errors()).toEqual(["First limit"]);
+    await idle();
+    expect(errors()).toEqual(["First limit", "Second limit"]);
+  });
+
   it.each(["keep", "agent", "convert", "timeout"])("only spends a Copilot history conversion request with personal consent (%s)", async (answer) => {
     replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{ id: "other", name: "Other" }]));
     const { harness: { service }, session } = await openCopilotChat("full-auto");
@@ -400,7 +479,11 @@ describe("copilot chat runtime", () => {
     ["a plain ade shell", "respond_unattributed", "accept", undefined, false, { kind: "approve-once", approvedInteractively: true }],
     ["the person picking the whole site", "respond", "accept_for_session", "approve-parent-domain", true, { kind: "approve-for-session", domain: "https://*.example.com" }],
     ["the person allowing the exact site", "respond", "accept_for_session", undefined, true, { kind: "approve-for-session", domain: "api.example.com" }],
-  ] as const)("a URL prompt answered by %s", async (_label, via, decision, option, byPerson, expected) => {
+    ["Allow once and a note", "respond", "accept", undefined, true, { kind: "approve-once", approvedInteractively: true }, "approve-parent-domain"],
+    ["a one-use pick and a note", "respond", "accept", "approve-once", true, { kind: "approve-once", approvedInteractively: true }, "approve-for-session"],
+    ["a session pick and a note", "respond", "accept", "approve-for-session", true, { kind: "approve-for-session", domain: "api.example.com" }, "approve-parent-domain"],
+    ["a typed refusal", "respond", "accept", "approve-once", true, { kind: "reject", feedback: "reject" }, "reject"],
+  ] as const)("a URL prompt answered by %s", async (_label, via, decision, option, byPerson, expected, responseText?) => {
     const chat = await openCopilotChat("ask");
     const url = "https://api.example.com/v1";
     const answer = chat.ask({ kind: "url", url, promptRequest: { kind: "url", url, parentDomainPattern: "https://*.example.com" } });
@@ -410,11 +493,15 @@ describe("copilot chat runtime", () => {
     if (via === "approve_tool_use") await chat.harness.service.approveToolUse(args as never);
     else await chat.harness.service.respondToInput({
       ...args,
+      responseText,
       ...(via === "respond_as_agent" ? { runtimeActor: { kind: "agent", chatSessionId: null } } : {}),
       ...(via === "respond_unattributed" ? { unattributed: true } : {}),
     } as never);
     const result = await answer;
     expect(result).toEqual(byPerson ? { copilotPersonAnswer: true, answer: expected } : expected);
+    const receipts = chat.events.flatMap(({ event }) =>
+      event.type === "pending_input_resolved" && event.itemId === itemId ? [event.resolution] : []);
+    expect(receipts).toEqual([expected.kind === "reject" ? "declined" : "accepted"]);
   });
 
   // A message sent while the first message's Copilot worker starts: that turn

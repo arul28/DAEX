@@ -176,6 +176,7 @@ struct ADEApp: App {
           .task {
             guard !didBootstrapSync else { return }
             didBootstrapSync = true
+            ADEHangContext.shared.noteStage(.bootstrap)
             CrashReporting.breadcrumb("launch", message: "sync bootstrap started")
             // The first keychain read can take seconds; start it now, off the
             // main thread, so the first connection finds the key ready.
@@ -209,9 +210,11 @@ struct ADEApp: App {
           // .background: stamp leaving it, so a socket iOS suspended meanwhile
           // reads as suspended, not as a live drop.
           if oldPhase == .background, newPhase != .background {
+            ADEHangContext.shared.noteStage(.foreground)
             SyncLiveDropReport.noteAppBackgrounded()
           }
           if newPhase == .background {
+            ADEHangContext.shared.noteStage(.background)
             didEnterBackground = true
             // A voice call runs on with the app in the background, and talks to
             // its chat's computer all along: the connections stay up for it.

@@ -672,7 +672,9 @@ export function approveChoicesFor(
   const covered = new Set(
     [
       accept,
-      offersAllowForChat ? chooseProviderOption(options, "accept_for_session") : null,
+      // Without a one-use button the card drops both generic allows. Keep
+      // the remembered choice under its own label and explicit option id.
+      offersAllowForChat && accept ? chooseProviderOption(options, "accept_for_session") : null,
       chooseProviderOption(options, "decline"),
     ].flatMap((option) => (option ? [option.id] : [])),
   );
@@ -735,7 +737,8 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
       // only when it can remember the answer (its `approve-for-session`
       // option); OpenCode and MCP only when the provider honours a scope; an
       // ACP agent only when it or DAEX remembers the answer; Muse only when one
-      // of its choices is remembered; the rest always.
+      // of its choices is remembered. Droid and Cursor need a remembered
+      // option the generic button can select. Named rules stay separate.
       const copilotSessionOption = request.source === "copilot"
         ? request.questions[0]?.options?.find((option) => option.value === "approve-for-session") ?? null
         : null;
@@ -746,9 +749,11 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
           : request.source === "acp"
             ? readAcpSessionGrantScope(meta) !== null
               || offersRememberedAllow(request)
-            : request.source === "muse"
-              ? offersRememberedAllow(request)
-              : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
+            : request.source === "droid" || request.source === "cursor"
+              ? chooseProviderOption(requestProviderOptions(request).options, "accept_for_session")?.kind === "allow_always"
+              : request.source === "muse"
+                ? offersRememberedAllow(request)
+                : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
       return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null, askerName: approvalAgentName(cardAskerFamily(request.source, chatProvider)) });
     }
     default:

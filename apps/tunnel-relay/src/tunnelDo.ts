@@ -1,3 +1,5 @@
+import { cloudflareTransientKind } from "../../worker-common/src/cloudflareTransient";
+import { tunnelFailure } from "./sentry";
 import {
   buildHostSignatureBase,
   buildPipeSignatureBase,
@@ -209,6 +211,8 @@ type SocketAttachment = {
   mcpAccountWant?: string | null;
   /** Control sockets only: a join or leave failed and is retried by the alarm. */
   mcpAccountRetry?: true;
+  /** Consecutive unsuccessful reconciliations of the same desired membership, across hibernation. */
+  mcpAccountFailures?: number;
   /** Ready-v2 client waiting hibernated for a waking host to register its control socket. */
   waitingHostUntil?: number;
   /** Non-sync pipe kind requested by a waiting client, forwarded on host connect. */
@@ -425,6 +429,7 @@ export class TunnelDurableObject implements DurableObject {
   private queueMcpAccount(step: () => Promise<void>): Promise<void> {
     const next = this.mcpAccountSync.then(step).catch((error: unknown) => {
       logTunnel("mcp_account_sync_failed", { error: error instanceof Error ? error.name : "unknown" });
+      if (!cloudflareTransientKind(error)) tunnelFailure("queue_failed");
     });
     this.mcpAccountSync = next;
     return next;
@@ -439,6 +444,7 @@ export class TunnelDurableObject implements DurableObject {
   private async syncMcpAccount(ws: WebSocket, desired: string | null, stale?: string): Promise<void> {
     const att = this.normalizedAttachment(ws);
     if (!att?.machineKey || !this.isOpen(ws)) return;
+    let failures = att.mcpAccountWant === desired ? (att.mcpAccountFailures ?? 0) + 1 : 1;
     let result: Awaited<ReturnType<typeof reconcileMcpAccount>>;
     try {
       result = await reconcileMcpAccount(this.state.storage, this.env, {
@@ -455,16 +461,20 @@ export class TunnelDurableObject implements DurableObject {
       // again, so a wake never falls back to the account it was leaving.
       logTunnel("mcp_account_sync_failed", { error: error instanceof Error ? error.name : "unknown" });
       const current = this.normalizedAttachment(ws) ?? att;
-      this.writeAttachment(ws, { ...current, mcpAccountWant: desired, mcpAccountRetry: true });
+      if (cloudflareTransientKind(error)) failures = 0;
+      if (failures === 3) tunnelFailure("storage_failed");
+      this.writeAttachment(ws, { ...current, mcpAccountWant: desired, mcpAccountRetry: true, mcpAccountFailures: failures });
       if (this.isOpen(ws)) await this.scheduleAlarmBy(Date.now() + MCP_ACCOUNT_RETRY_MS);
       return;
     }
-    const { mcpAccountKey: _joined, mcpAccountRetry: _retry, ...rest } = this.normalizedAttachment(ws) ?? att;
+    if (result.failure === "transient") failures = 0;
+    else if (result.failure && failures === 3) tunnelFailure(result.failure, desired && !result.joined ? "join" : "leave");
+    const { mcpAccountKey: _joined, mcpAccountRetry: _retry, mcpAccountFailures: _failures, ...rest } = this.normalizedAttachment(ws) ?? att;
     this.writeAttachment(ws, {
       ...rest,
       mcpAccountWant: desired,
       ...(result.joined ? { mcpAccountKey: result.joined } : {}),
-      ...(result.settled ? {} : { mcpAccountRetry: true as const }),
+      ...(result.settled ? {} : { mcpAccountRetry: true as const, mcpAccountFailures: failures }),
     });
     if (!result.settled && this.isOpen(ws)) await this.scheduleAlarmBy(Date.now() + MCP_ACCOUNT_RETRY_MS);
   }

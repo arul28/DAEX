@@ -100,6 +100,7 @@ import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { detectConflictKind } from "../git/gitConflictState";
 import { invalidateProjectPathInspectionCache } from "../projects/projectPathInspector";
 import { branchNameFromLaneRef, localBranchNamesOfLaneRef } from "../../../shared/laneBaseResolution";
+import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { readLaneCompareBase } from "./laneCompareBase";
 import { PRIMARY_LANE_COLOR, allocateLaneColor, laneColorFromId } from "../../../shared/laneColorPalette";
 import { linearIssueBranchName } from "../../../shared/linearIssueBranch";
@@ -124,7 +125,7 @@ import type { IssueRef } from "../../../shared/issueRefs";
 import type { LaneJiraIssue } from "../../../shared/types/jira";
 import type { createOperationService } from "../history/operationService";
 import type { Logger } from "../logging/logger";
-import { createWorktreeResidualCleanup } from "./worktreeResidualCleanup";
+import { createWorktreeResidualCleanup, laneMaintenanceFailureKind } from "./worktreeResidualCleanup";
 import { assertLaneIdArg, describeArgType } from "./laneIdArg";
 import { laneWorktreeFolderName, legacyLaneWorktreeFolderName } from "./laneWorktreeNaming";
 import { createLaneWorktreeLockService } from "./laneWorktreeLockService";
@@ -3242,6 +3243,8 @@ export function createLaneService({
     return !(await gitAdminDirStillExists(target));
   };
 
+  let failedReconciles = 0;
+  let failedSnapshotPrunes = 0;
   const residualWorktreeCleanup = createWorktreeResidualCleanup({
     db,
     projectId,
@@ -4223,9 +4226,13 @@ export function createLaneService({
     // needs it: a leftover folder is not a git worktree, and the sweep runs
     // one at a time.
     void residualWorktreeCleanup.retry().catch((err: unknown) => {
-      logger.warn("laneService.residualWorktreeCleanup_failed", { error: err instanceof Error ? err.message : String(err) });
+      logger.warn("laneService.residualWorktreeCleanup_failed", {
+        failureKind: laneMaintenanceFailureKind(err),
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
     if (!noRepository) {
+      let stage = "list_worktrees";
       try {
         // One `git worktree list` feeds both directions of the reconcile: adopt
         // worktrees that have no lane, drop lanes whose worktree is gone. If git
@@ -4234,13 +4241,22 @@ export function createLaneService({
         const gitWorktrees = await listGitWorktrees();
         canonicalPathPass = new Map();
         try {
+          stage = "recover_rows";
           await recoverManagedWorktreeRows(gitWorktrees);
+          stage = "reconcile_missing";
           removeVanishedWorktreeLanes(gitWorktrees, await resolveWorktreeOwnershipScope());
+          failedReconciles = 0;
         } finally {
           canonicalPathPass = null;
         }
       } catch (err) {
-        logger.warn("laneService.reconcileWorktreeLanes_failed", { error: err instanceof Error ? err.message : String(err) });
+        failedReconciles = Math.min(3, failedReconciles + 1);
+        logger.warn("laneService.reconcileWorktreeLanes_failed", {
+          stage,
+          failureKind: laneMaintenanceFailureKind(err),
+          streak: failedReconciles === 3 ? "3+" : String(failedReconciles),
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
     try {
@@ -6284,14 +6300,27 @@ export function createLaneService({
     }
     // A checkout outside DAEX can move before the lane row catches up.
     // Detached HEAD has no substitute branch. Its work is saved as usual.
-    const checkCheckout = async () => {
+    const checkCheckout = async (stage: "pre_delete" | "git_status" | "post_save") => {
       const head = (await readHeadSymbolicRef(row.worktree_path))?.trim();
       if (head !== "HEAD" && head !== "refs/heads/" + branchNameForDelete(row.branch_ref, remoteName)) {
+        try {
+          // Classify the refusal from this read alone. A literal local branch can start with the remote's name.
+          const expected = branchNameForDelete(row.branch_ref, remoteName);
+          const literal = row.branch_ref.trim().replace(/^refs\/heads\//, "");
+          const reason = head == null ? "head_unread"
+            : !head ? "head_empty"
+            : !head.startsWith("refs/heads/") ? "non_branch_ref"
+            : !expected ? "expected_empty"
+            : head === "refs/heads/" + literal && literal.startsWith((remoteName.trim() || "origin") + "/") ? "literal_remote_prefix"
+            : head.toLowerCase() === "refs/heads/" + expected.toLowerCase() ? "case_mismatch"
+            : "other_branch";
+          forwardSignalToSentry("lane.delete.checkout_mismatch", { stage, reason }, `${stage}:${reason}`);
+        } catch { /* Diagnostics must never replace the refusal. */ }
         throw new LaneKeptError("The checked-out branch doesn't match the lane. Check it before deleting.");
       }
     };
     if (args.expectedBranchRef !== undefined && row.worktree_path && fs.existsSync(row.worktree_path)) {
-      if (await isExpectedGitWorktreeRoot(row.worktree_path)) await checkCheckout();
+      if (await isExpectedGitWorktreeRoot(row.worktree_path)) await checkCheckout("pre_delete");
       refuseIfKept();
     }
     const deleteOperation = (() => {
@@ -6482,7 +6511,7 @@ export function createLaneService({
             // An answer for the user, not a defect: keep it out of Sentry issues.
             throw new AdeExpectedError(`${unsavedWork} Enable force delete after confirming warnings.`, "user");
           }
-          if (args.expectedBranchRef !== undefined) await checkCheckout();
+          if (args.expectedBranchRef !== undefined) await checkCheckout("git_status");
           return { detail: unsavedWork ? "dirty (force enabled)" : "clean" };
         });
       }
@@ -6701,7 +6730,7 @@ export function createLaneService({
             });
             await laneServiceApi.pruneDeletedLanes();
           }
-          if (args.expectedBranchRef !== undefined && worktreeIsCheckout) await checkCheckout();
+          if (args.expectedBranchRef !== undefined && worktreeIsCheckout) await checkCheckout("post_save");
         })();
         return savedWorkPromise;
       };
@@ -10148,8 +10177,14 @@ export function createLaneService({
     async pruneDeletedLanes(): Promise<void> {
       try {
         await pruneDeletedLaneSnapshots(projectRoot);
+        failedSnapshotPrunes = 0;
       } catch (error) {
-        logger.warn("lane.deleted_snapshot.prune_failed", { error: error instanceof Error ? error.message : String(error) });
+        failedSnapshotPrunes = Math.min(3, failedSnapshotPrunes + 1);
+        logger.warn("lane.deleted_snapshot.prune_failed", {
+          failureKind: laneMaintenanceFailureKind(error),
+          streak: failedSnapshotPrunes === 3 ? "3+" : String(failedSnapshotPrunes),
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
       try {
         const removed = pruneKeptDeletedChatFiles(db, resolveAdeLayout(projectRoot), logger);

@@ -68,6 +68,7 @@ enum LaunchGateState {
   fileprivate(set) static var isOpen = false {
     didSet {
       if isOpen && !oldValue {
+        ADEHangContext.shared.noteStage(.firstRender)
         CrashReporting.breadcrumb("launch", message: "first screen build started")
       }
     }

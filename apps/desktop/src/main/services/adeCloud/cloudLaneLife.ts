@@ -1,4 +1,5 @@
 import { sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { markCloudLanePhase } from "../../sentry/ipcCallScope";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -988,6 +989,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     if (!instance) throw new Error(`${BRAND.CLOUD_NAME} has no such computer.`);
     const refusal = cloudResizeRefusal(instance);
     if (refusal) throw new Error(refusal);
+    markCloudLanePhase("read_catalog");
     const catalog = cloudCatalogOf(await deps.machines.account().catch((error: unknown) => {
       logger.warn?.("cloud.lane_job_account_read_failed", { instanceId, error: getErrorMessage(error) });
       return null;
@@ -1126,6 +1128,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     if (!cancelSettles.has(jobId)) {
       const answered = new Promise<boolean>((resolve) => cancelSettles.set(jobId, resolve));
       moveCancels.get(jobId)?.abort();
+      markCloudLanePhase("cancel_move_wait");
       const cancelled = await Promise.race([answered, sleep(MOVE_CANCEL_WAIT_MS).then(() => null)]);
       if (cancelled === false) throw new Error(record.job.undoing ? MOVE_STOPPED_MESSAGE : `The copy already started, so the move can't be cancelled now. ${BRAND.NAME} finishes it.`);
     }

@@ -1,3 +1,4 @@
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
 import { readDeleteLaneTarget } from "../../../../desktop/src/shared/laneDeleteFollow";
 import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
@@ -697,6 +698,7 @@ export function commandErrorResult(commandId: string, error: unknown): SyncComma
   if (error instanceof SyncRemoteCommandResultTooLargeError) {
     return { commandId, ok: false, error: error.details };
   }
+  reportBrainFailure("command", error);
   const rawCode = error instanceof Error ? (error as { code?: unknown }).code : null;
   const directCode = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : null;
   return {

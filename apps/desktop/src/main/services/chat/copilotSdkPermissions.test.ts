@@ -43,4 +43,32 @@ describe("copilotUserInputReply", () => {
     expect(reply("accept", "SQLite")).toEqual({ answer: "SQLite", wasFreeform: false, answeredByPerson: true });
     expect(reply("accept", "MySQL")).toEqual({ answer: "MySQL", wasFreeform: true, answeredByPerson: true });
   });
+
+  it.each<[string[], string | null, string]>([
+    [["SQLite", "Postgres"], null, "SQLite\nNote: Postgres"],
+    [["SQLite", "SQLite"], null, "SQLite\nNote: SQLite"],
+    [["SQLite"], "Postgres", "SQLite\nNote: Postgres"],
+    [["SQLite"], "only locally", "SQLite\nNote: only locally"],
+    [["SQLite", "only locally"], "only locally", "SQLite\nNote: only locally"],
+    [[], "only locally", "only locally"],
+  ])("keeps one Copilot pick and its note for %j with text %s", (values, responseText, answer) => {
+    expect(copilotUserInputReply(
+      { decision: "accept", answers: { q: values }, responseText },
+      "q", ["Postgres", "SQLite"],
+    )).toEqual({ answer, wasFreeform: true, answeredByPerson: true });
+  });
+
+  it("ignores inherited answers on a Copilot card", () => {
+    const answers = Object.create({ q: ["SQLite"] });
+    expect(copilotUserInputReply({ decision: "accept", answers, responseText: "local" }, "q", ["SQLite"]))
+      .toEqual({ answer: "local", wasFreeform: true, answeredByPerson: true });
+  });
+
+  it("retains a separate Copilot note identical to the raw pick", () => {
+    expect(copilotUserInputReply({
+      decision: "accept", rawAnswers: { q: "SQLite" }, answers: { q: ["SQLite"] }, responseText: "SQLite",
+    }, "q", ["Postgres", "SQLite"])).toEqual({
+      answer: "SQLite\nNote: SQLite", wasFreeform: true, answeredByPerson: true,
+    });
+  });
 });

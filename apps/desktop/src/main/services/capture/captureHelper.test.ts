@@ -1,3 +1,4 @@
+import * as capture from "../../../shared/sentry/capture";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
@@ -438,6 +439,34 @@ describe("CaptureHelper", () => {
     expect(helper.captureNow()).toBe(false);
     expect(onFailure).toHaveBeenCalledTimes(1);
     expect(onFailure.mock.calls[0][0].source).toBe("command");
+  });
+
+  it("reports one crash loop only after the final restart fails", () => {
+    vi.useFakeTimers();
+    const active = vi.spyOn(capture, "isSentryActive").mockReturnValue(true);
+    const report = vi.spyOn(capture, "captureProblem").mockImplementation(() => { throw new Error("offline"); });
+    const { helper } = createHelper();
+    const children = Array.from({ length: 4 }, () => fakeChild());
+    for (const child of children) spawnMock.mockReturnValueOnce(child);
+    try {
+      helper.updateSettings({ enabled: true });
+      for (const child of children) {
+        child.emit("spawn");
+        expect(report).not.toHaveBeenCalled();
+        child.emit("close", null, "SIGSEGV");
+        vi.advanceTimersByTime(3_000);
+      }
+      expect(spawnMock).toHaveBeenCalledTimes(4);
+      expect(report.mock.calls).toEqual([["DAEX child process exited unexpectedly", {
+        tags: { daex_isolated: "child_failure", area: "brain", stage: "child_exit", failure_kind: "capture_crash_loop" },
+        fingerprint: ["brain", "child_exit", "capture_crash_loop"],
+      }]]);
+    } finally {
+      helper.dispose();
+      report.mockRestore();
+      active.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("shuts down in band, because Windows has no deliverable SIGTERM", () => {

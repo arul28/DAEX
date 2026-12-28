@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -64,6 +65,33 @@ describe("account settings store", () => {
       getDeviceId: () => "this-machine",
       ...override,
     });
+
+  it("counts stalled settings pulls once per pass and forgets failures after recovery or an owner change", async () => {
+    vi.useFakeTimers();
+    try {
+      await withBrainIssueRecorder(async (issues) => {
+        const store = makeStore();
+        const fail = async (status: number) => {
+          vi.setSystemTime(Date.now() + 180_000);
+          relay.getAccountSettings.mockRejectedValueOnce(new PushRelayRequestError("getAccountSettings", status, "private-detail"));
+          expect(await Promise.all([store.sync(), store.sync()])).toEqual(["failed", "failed"]);
+        };
+        for (const status of [429, 429, 429, 503, 503]) await fail(status);
+        expect(await store.sync()).toBe("ready");
+        await fail(503);
+        await fail(503);
+        accountUserId = "new-owner";
+        await fail(503);
+        await fail(503);
+        expect(issues).toEqual([]);
+        await fail(503);
+        await fail(503);
+        expect(issues).toEqual([["brain", "settings_sync", "pull_stalled_http_503"]]);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("refuses a stale registry or project selection without overwriting a newer edit", () => {
     const store = makeStore();

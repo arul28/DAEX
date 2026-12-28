@@ -5,6 +5,7 @@
  */
 
 import { ADE_CLOUD_NAME } from "../../shared/adeCloudMachine";
+import { reportPersistenceFailure } from "../lib/reportPersistenceFailure";
 import { findMachineProject, remoteProjectBindingKey } from "../../shared/projectIdentity";
 import type { CloudSavedChatRow, CloudSavedChatsListArgs } from "../../shared/cloudSavedChats";
 import type { CloudLaneOverview, CloudProjectOverview } from "../../../../account-directory/src/cloud/contract";
@@ -894,11 +895,14 @@ export function dropWaitingCloudSavedChatsRead(): void {
  * window: a few tries follow by themselves. After them the wait counts again,
  * so a part that always fails is not read at every focus.
  */
-function readFailed(context: SavedChatsContext): void {
+function readFailed(context: SavedChatsContext, applyingRows = false): void {
   if (!stillWanted(context)) return;
   failedReads += 1;
   cancelRetry();
-  if (failedReads > MAX_FAILED_READ_RETRIES) return;
+  if (failedReads > MAX_FAILED_READ_RETRIES) {
+    if (applyingRows && !queuedContext) reportPersistenceFailure("saved_chats_sync", "apply_failed");
+    return;
+  }
   lastReadAtMs = Date.now() - (MIN_REFRESH_INTERVAL_MS - FAILED_READ_PAUSE_MS);
   retryTimer = setTimeout(() => {
     retryTimer = null;
@@ -925,6 +929,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
   lastReadProjectKey = scopeKey;
   // Deletes confirmed after this tick are newer than this read's answer.
   const startTick = deleteTick;
+  let applyingRows = false;
   try {
     // Read the project's DAEX Cloud overview first when keyed by repository: it
     // already includes the first page of saved chats alongside lanes, sessions,
@@ -960,6 +965,8 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // is read on the scout's own page, so it lists nowhere here.
     const scoutChats = list.chats.length || hydratedSavedChatRows.size ? await scoutsByChatId() : new Map<string, string>();
     if (!stillWanted(context)) return;
+    // All bridge reads have settled. Only the renderer applies the rows.
+    applyingRows = true;
     const store = rootAppStoreApi.getState();
     // Live here: connected, not named asleep by the account, and its rows not
     // dimmed. A connection can stay up after its computer stopped answering
@@ -1799,7 +1806,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
   } catch (error) {
     // Keep what the list last showed.
     console.warn("[cloud] saved chats list failed", error instanceof Error ? error.message : String(error));
-    readFailed(context);
+    readFailed(context, applyingRows);
   } finally {
     inFlight = false;
     const next = queuedContext;

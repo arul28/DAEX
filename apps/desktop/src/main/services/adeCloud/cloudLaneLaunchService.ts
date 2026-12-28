@@ -1,4 +1,5 @@
 import { currentRepositoryAddressHere, sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { markCloudLanePhase } from "../../sentry/ipcCallScope";
 import { randomUUID } from "node:crypto";
 import {
   CHAT_LAUNCH_CLOUD_STAGE_IDS,
@@ -582,6 +583,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const now = Date.now();
     if (now - (serverAskedAt.get(launchId) ?? 0) < LAUNCH_ANSWER_CHECK_MS) return;
     serverAskedAt.set(launchId, now);
+    markCloudLanePhase("server_read");
     let server: CloudLaunchRecord | null | undefined;
     try {
       server = await readOnServer(record);
@@ -1150,6 +1152,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     // No answer from GitHub goes on, and the card says what may happen.
     let gitWarning: string | null = null;
     if (rawProject && deps.gitPreflight && project.cloneUrl) {
+      markCloudLanePhase("git_preflight");
       const git = await deps.gitPreflight(project.cloneUrl);
       if (!git.ok) {
         logger.info("cloud_lane_launch.git_refused", { launchId, reason: git.reason });
@@ -1239,7 +1242,10 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const record = recordFor(args);
     if (!record) return null;
     // Followed launches only: a finished one still naming its lane is read too, so the final name lands.
-    if (isHandedOff(record) && followed(record)) await refreshFromBrain(record);
+    if (isHandedOff(record) && followed(record)) {
+      markCloudLanePhase("brain");
+      await refreshFromBrain(record);
+    }
     const current = records.get(record.snapshot.launchId);
     return current ? served(current) : null;
   };
@@ -1265,6 +1271,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const attempt = attemptOf(record);
     let brain: ChatLaunchSnapshot | null = null;
     try {
+      markCloudLanePhase("brain");
       brain = await deps.callChatAction(record.snapshot.cloud.binding!, "cancelLaunch", { args: { launchId } }) as ChatLaunchSnapshot | null;
     } catch (error) {
       if (!serverDecides && isCurrent(record, attempt)) throw error;
@@ -1287,7 +1294,10 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const launchId = record.snapshot.launchId;
     if (record.snapshot.phase === "cancelled") {
       // "Delete it now": a cancel whose computer isn't deleted yet tries the delete again at once.
-      if (!record.cleanupDone && record.snapshot.cloud.computerLeft === true) await cleanUp(record);
+      if (!record.cleanupDone && record.snapshot.cloud.computerLeft === true) {
+        markCloudLanePhase("cleanup");
+        await cleanUp(record);
+      }
       return served(record);
     }
     if (record.snapshot.agentStarted || record.snapshot.phase === "completed") throw new Error(chatLaunchAlreadyStartedMessage(record.snapshot.kind));
@@ -1302,13 +1312,17 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     let serverAnswered = false;
     // The server closed the launch, but the provider refused its computer's delete: the server keeps trying.
     let computerOwed = false;
+    const cancelServerLaunch = () => {
+      markCloudLanePhase("server_cancel");
+      return cancelOnServer(record, { deleteComputer: deleteYes() });
+    };
     if (computerGone) {
       // No brain to ask: the server's launch row is closed too, as far as it answers.
-      computerOwed = await cancelOnServer(record, { deleteComputer: deleteYes() }) === "owed";
+      computerOwed = await cancelServerLaunch() === "owed";
     } else if (isHandedOff(record) && await endOnBrain(record)) {
       // Then the server's word, as every other cancel: it reads the computer's use at this moment (someone may have
       // used it since this app's last read), deletes it or keeps it, and this app deletes only what it allows.
-      const answer = record.via === "server" ? await cancelOnServer(record, { deleteComputer: deleteYes() }) : "unreached";
+      const answer = record.via === "server" ? await cancelServerLaunch() : "unreached";
       serverAnswered = answer === "cancelled" || answer === "kept" || answer === "owed";
       computerOwed = answer === "owed";
       // No answer: the use this app read last decides, and the server still refuses to delete a computer it kept.
@@ -1316,7 +1330,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     } else if (record.via === "server") {
       // The server's word first: the computer can start its agent before this
       // app has paired and read it, and then its work is never deleted here.
-      const answer = await cancelOnServer(record, { deleteComputer: deleteYes() });
+      const answer = await cancelServerLaunch();
       if (answer === "started") throw new Error(chatLaunchAlreadyStartedMessage(record.snapshot.kind));
       if (answer === "unreached") throw new Error(`${BRAND.NAME} can't reach ${BRAND.CLOUD_NAME} to cancel this launch. Try again in a moment.`);
       serverAnswered = true;
@@ -1330,8 +1344,10 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     publish(record);
     logger.info("cloud_lane_launch.cancelled", { launchId, handedOff: isHandedOff(record), instanceId: record.snapshot.cloud.instanceId });
     if (pipeline) {
+      markCloudLanePhase("pipeline_wait");
       await Promise.race([pipeline, sleep(CANCEL_PIPELINE_WAIT_MS)]);
     }
+    markCloudLanePhase("cleanup");
     await cleanUp(record, { serverCancelled: computerGone || serverAnswered, computerKept, computerOwed });
     return served(record);
   };
@@ -1391,6 +1407,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     if (record.snapshot.phase === "failed" && (cloud.instanceId || record.onServer) && record.via === "server") {
       const attempt = attemptOf(record);
       // Every app asks the server before a Retry: only it knows if the prompt went out, and if another device was first.
+      markCloudLanePhase("server_read");
       const server = await readOnServer(record).catch((error: unknown) => {
         logger.info("cloud_lane_launch.server_answer_failed", { launchId, error: getErrorMessage(error) });
         throw new Error(`${BRAND.NAME} can't reach ${BRAND.CLOUD_NAME} to retry this launch. Try again in a moment.`);
@@ -1410,6 +1427,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     if (onComputer) {
       beginAttempt(record);
       const attempt = attemptOf(record);
+      markCloudLanePhase("brain");
       const brain = await deps.callChatAction(record.snapshot.cloud.binding!, "retryLaunch", { args: { launchId } }) as ChatLaunchSnapshot | null;
       if (!isCurrent(record, attempt)) return served(record);
       if (brain) {
@@ -1434,6 +1452,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     // Before the hand-off there is no environment to skip yet.
     if (!isHandedOff(record) || record.snapshot.cloud.computerGone) return served(record);
     const attempt = attemptOf(record);
+    markCloudLanePhase("brain");
     const brain = await deps.callChatAction(record.snapshot.cloud.binding!, "startLaunchNow", { args: { launchId: record.snapshot.launchId } }) as ChatLaunchSnapshot | null;
     if (!isCurrent(record, attempt)) return served(record);
     if (brain) {
@@ -1467,7 +1486,9 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     if (isHandedOff(record) && !waitingHere) {
       const attempt = attemptOf(record);
       try {
+        markCloudLanePhase("copy_files");
         const attachments = await carryAttachments(record, args.attachments, copies ?? record.localCopies);
+        markCloudLanePhase("brain");
         const brain = isCurrent(record, attempt) ? await sendToComputer(record, messageId, { ...args, text }, attachments) : null;
         if (isCurrent(record, attempt)) {
           if (brain?.launchId === record.snapshot.launchId) {
@@ -1519,6 +1540,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     if (!record) return null;
     if (record.snapshot.kind !== "cli" || !isHandedOff(record)) return served(record);
     const attempt = attemptOf(record);
+    markCloudLanePhase("brain");
     const brain = await deps.callChatAction(record.snapshot.cloud.binding!, "completeLaunchClient", {
       args: {
         launchId: record.snapshot.launchId,

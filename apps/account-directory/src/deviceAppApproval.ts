@@ -7,6 +7,7 @@
 // `deviceAuthorization.ts`; this route only starts one from an app.
 
 import type { CallerAuthenticationResult } from "./callerToken";
+import { reportOperationalFailure } from "./operationalFailures";
 import { refuseSignedOutMachine } from "./machineGrants";
 import {
   DEVICE_RATE_LIMIT_WINDOW_MS,
@@ -176,6 +177,7 @@ async function approveFromApp(
     );
   }
   const refusal = await refuseOtherAccount(env, userCode, callerUserId);
+  if (refusal?.status === 503) reportOperationalFailure("device.approval_check_failed");
   if (refusal) return refusal;
   const link = await mintDeviceApprovalLink(env, {
     userId: callerUserId,
@@ -246,8 +248,11 @@ async function mintSignInTicketUrl(
     const body: unknown = await response.json().catch(() => ({}));
     const rawUrl = response.ok && isRecord(body) ? nonEmptyString(body.url) : null;
     const url = rawUrl ? new URL(rawUrl) : null;
+    // Shared by the app and cloud joins. A refused or expired account is not a service failure.
+    if (response.status >= 500 || (response.ok && url?.protocol !== "https:")) reportOperationalFailure("device.ticket_failed");
     return url?.protocol === "https:" ? url : null;
   } catch {
+    reportOperationalFailure("device.ticket_failed");
     return null;
   }
 }

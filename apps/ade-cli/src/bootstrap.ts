@@ -42,6 +42,7 @@ import {
 } from "./lib/legacyBundledSkillsCleanup";
 export { cleanupLegacyBundledAdeSkillsForCli, inferAgentSkillsRootForCliEntry };
 import { isSourceCheckoutRuntimeModule } from "./runtimePackaging";
+import { noteLoggedBrainFailure, reportBrainFailure } from "./sentry/brainFailures";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { machineTelemetryIdReader } from "../../desktop/src/main/services/analytics/machineTelemetryId";
 import { spawnTakeoverMark } from "../../desktop/src/shared/sessionSpawnNesting";
@@ -1475,6 +1476,7 @@ export async function createAdeRuntime(args: {
       codedError(failure.message, code),
       { dbPath: paths.dbPath, projectRoot, detail, ...(sqliteClass ? { sqliteClass } : {}) },
     );
+    noteLoggedBrainFailure(coded);
     throw environmentFailure ? markExpected(coded, "environment") : coded;
   }
   clearLastFailure({ kind: "project", projectRoot });
@@ -6486,6 +6488,7 @@ export async function createAdeRuntime(args: {
         try {
           await currentSyncService.initialize();
         } catch (error) {
+          reportBrainFailure("sync_initialize", error);
           logger.warn("sync.runtime_initialize_failed", {
             error: error instanceof Error ? error.message : String(error),
           });

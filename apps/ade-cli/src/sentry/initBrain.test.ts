@@ -1,4 +1,7 @@
 import dc from "node:diagnostics_channel";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createRequire } from "node:module";
 import * as Sentry from "@sentry/node";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -192,6 +195,81 @@ describe("brain Sentry privacy contract", () => {
       fingerprint: ["auto_update", "brain_quiet_auto_update_threw", cause],
     }]);
     expect(JSON.stringify(events)).not.toContain(tokenCanary);
+  });
+
+  it("keeps rejected transcripts pending and isolates each distinct issue from ordinary event context", async () => {
+    const { createCloudChatUploader } = await import("../services/cloudChats/cloudChatUploader");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-report-"));
+    const sessionId = "private-chat-id";
+    const line = { sessionId, timestamp: "2026-12-03T00:00:00.000Z", event: { type: "user_message", text: "private-transcript" } };
+    fs.writeFileSync(path.join(root, sessionId + ".jsonl"), JSON.stringify(line) + "\n");
+    let status = 503;
+    let code = "unavailable";
+    const uploader = createCloudChatUploader({
+      env: { ADE_CLOUD_INSTANCE_ID: "private-instance" },
+      adeDir: root, chatTranscriptsDir: root,
+      directoryBaseUrl: () => "https://account.invalid",
+      getAccessToken: async () => tokenCanary,
+      getMachineKey: () => "private-machine",
+      readChatRow: async () => ({
+        title: "private-title", laneId: "lane", laneName: "lane", status: "idle",
+        toolType: null, provider: null, model: null, projectKey: null, projectId: null, projectRoot: root, lastActivityAt: null,
+      }),
+      flushTranscript: async () => {},
+      redactSecrets: (text) => text,
+      fetch: async () => Response.json({ error: { code, message: "private-response" } }, { status }),
+    });
+    try {
+      uploader.noteTurnStarted(sessionId);
+      status = 413;
+      code = "part_too_large";
+      expect((await uploader.uploadPending()).remaining).toBe(1);
+      connectSentry(Sentry);
+      for ([status, code] of [[503, "unavailable"], [401, "unauthorized"], [413, "account_full"]] as const) {
+        expect((await uploader.uploadPending()).remaining).toBe(1);
+      }
+      await Sentry.flush(2000);
+      expect(capturedEvents()).toHaveLength(0);
+      await Sentry.withScope(async (scope) => {
+        scope.setUser({ id: "private-user" });
+        scope.setExtra("detail", "private-extra");
+        scope.addBreadcrumb({ category: "fixture", message: "private-crumb" });
+        scope.addAttachment({ filename: "private-attachment", data: "private-body" });
+        status = 400;
+        code = "bad_request";
+        expect((await uploader.uploadPending()).remaining).toBe(1);
+        expect((await uploader.uploadPending()).remaining).toBe(1);
+        status = 413;
+        code = "part_too_large";
+        expect((await uploader.uploadPending()).remaining).toBe(1);
+        Sentry.captureException(new Error("Ordinary failure"));
+        await Sentry.flush(2000);
+      });
+      status = 200;
+      expect((await uploader.uploadPending()).remaining).toBe(0);
+    } finally {
+      uploader.dispose();
+      connectSentry(null as unknown as SentryApi);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+
+    expect(capturedEvents()).toHaveLength(3);
+    const isolated = capturedEvents().filter((event) => Array.isArray(event.fingerprint) && event.fingerprint[0] === "brain");
+    expect(isolated.map((event) => event.fingerprint)).toEqual(expect.arrayContaining([
+      ["brain", "cloud_save", "chat_bad_request"],
+      ["brain", "cloud_save", "chat_part_too_large"],
+    ]));
+    for (const issue of isolated) {
+      const envelope = capturedEnvelopes.find(([, items]) => items.some(([, event]) => event === issue));
+      expect(envelope?.[1].map(([header]) => header.type)).toEqual(["event"]);
+      expect(JSON.stringify(envelope)).not.toMatch(/private-|CONTRACTBRAINSECRET|ade-cloud-report-/);
+    }
+    const ordinary = capturedEvents().find((event) => !isolated.includes(event));
+    expect(ordinary).toMatchObject({
+      extra: { detail: "private-extra" },
+      breadcrumbs: expect.arrayContaining([expect.objectContaining({ message: "private-crumb" })]),
+    });
+    expect(capturedEnvelopes.some(([, items]) => items.some(([header]) => header.filename === "private-attachment"))).toBe(true);
   });
 
   it("still captures ordinary scrubbed brain errors without server_name or leaked secrets", async () => {

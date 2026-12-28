@@ -18,8 +18,12 @@ import { parseCodedErrorMessage } from "../../shared/codedError";
 import { isExpectedFailure, isExpectedOutcome } from "../../shared/sentry/expectedFailure";
 import { runtimeActionFingerprint } from "../../shared/sentry/grouping";
 import { IPC } from "../../shared/ipc";
+import type { CloudLaneLifeMethod } from "../../shared/cloudLaneLife";
+import type { CloudLaneLaunchMethod } from "../../shared/cloudLaneLaunch";
+import { isRecord } from "../../shared/guards";
 import { forwardLogToSentry } from "../../shared/sentry/logBridge";
-import { runInCapturedIpcCall } from "./ipcCallScope";
+import { runInCapturedIpcCall, type CloudLaneProgress } from "./ipcCallScope";
+import { failureReason } from "./desktopFailure";
 import { readBrainFrames } from "../../shared/runtimeActionReplyError";
 import { IpcHandlerTimeoutError, ipcTimerFiredWhilePaused } from "./ipcHandlerTimeout";
 
@@ -300,6 +304,25 @@ function joinStall(now: number): { id: string; first: boolean; calls: number } {
 /** The channels that carry every brain action; `labelFor` names the action. */
 const RUNTIME_ACTION_CHANNELS: ReadonlySet<string> = new Set([IPC.localRuntimeCallAction, IPC.remoteRuntimeCallAction]);
 
+// Keep the channel as the grouping and repeat key. Only known method names
+// may leave these two multiplexed channels, never the call's arguments.
+const LANE_LIFE_METHODS: ReadonlySet<string> = new Set<CloudLaneLifeMethod>([
+  "workState", "deleteLane", "freeLane", "lanesWithoutComputer", "forgetLaneWithoutComputer",
+  "archiveLane", "deletedLanes", "restoreDeletedLane", "removeDeletedLane", "changeTier",
+  "listJobs", "retryJob", "promoteJobNow", "cancelJob", "dismissJob",
+]);
+const LANE_LAUNCH_METHODS: ReadonlySet<string> = new Set<CloudLaneLaunchMethod>([
+  "start", "get", "list", "cancel", "retry", "startNow", "queueMessage", "completeClient",
+]);
+
+function cloudLaneTags(channel: string, args: readonly unknown[]): Record<string, string> {
+  const allowed = channel === IPC.cloudLaneLifeCall ? LANE_LIFE_METHODS
+    : channel === IPC.cloudLaneLaunchCall ? LANE_LAUNCH_METHODS : null;
+  if (!allowed || !isRecord(args[0])) return {};
+  const method = args[0].method;
+  return typeof method === "string" && allowed.has(method) ? { "ipc.method": method } : {};
+}
+
 /**
  * `labelFor` names a call more precisely than its channel when it can (the
  * brain's action channels carry every action); it returns the channel
@@ -317,8 +340,10 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
       const startedMono = performance.now();
       const startedCpu = process.cpuUsage();
       watchPowerEvents();
+      const progress: CloudLaneProgress | undefined = channel === IPC.cloudLaneLifeCall || channel === IPC.cloudLaneLaunchCall
+        ? { phase: "dispatch" } : undefined;
       try {
-        const result = await runInCapturedIpcCall(() => listener(event, ...args));
+        const result = await runInCapturedIpcCall(() => listener(event, ...args), progress);
         const durationMs = Date.now() - startedAt;
         if (durationMs >= SLOW_CALL_BREADCRUMB_MS) {
           addSentryBreadcrumb("ipc", labelFor(channel, args), { durationMs, ok: true });
@@ -326,9 +351,14 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
         return result;
       } catch (error) {
         const label = labelFor(channel, args);
+        const laneTags = cloudLaneTags(channel, args);
         const durationMs = Date.now() - startedAt;
         const timeout = readIpcTimeout(error, startedAt, startedCpu);
         const expectedOutcome = isExpectedOutcome(error);
+        if (progress) {
+          laneTags["ipc.phase"] = progress.phase;
+          laneTags["ipc.outcome"] = timeout ? "timeout" : expectedOutcome ? "expected" : "error";
+        }
         if (expectedOutcome || sleptThroughTimeout(timeout, startedAt, startedMono)) {
           // An answer ("Lane not found", "Can't reach …"), or a timer that ran
           // out while ADE was not running: a Sentry Log, not an issue.
@@ -336,6 +366,7 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
           const personAction = expectedOutcome && isPersonInitiatedAction(channel, label);
           if (!isExpectedRepeat(label, message, Date.now())) {
             forwardLogToSentry("warn", `ipc.expected.${label}`, {
+              ...laneTags,
               message,
               durationMs,
               // Logs search `initiated:person` lists what people were refused.
@@ -346,14 +377,15 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
           if (personAction) reportRepeatedPersonFailure(channel, label, error);
           throw error;
         }
-        addSentryBreadcrumb("ipc", label, { durationMs, ok: false }, "error");
+        addSentryBreadcrumb("ipc", label, { durationMs, ok: false, ...laneTags }, "error");
         if (timeout && isTimeoutBurstRepeat(label, Date.now())) {
-          forwardLogToSentry("warn", `ipc.timeout_repeat.${label}`, { durationMs });
+          forwardLogToSentry("warn", `ipc.timeout_repeat.${label}`, { durationMs, ...laneTags });
           throw error;
         }
         const stall = timeout ? joinStall(Date.now()) : null;
         if (stall && !stall.first) {
           forwardLogToSentry("warn", `ipc.timeout_in_stall.${label}`, {
+            ...laneTags,
             durationMs,
             stallId: stall.id,
             stallCalls: stall.calls,
@@ -371,6 +403,10 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
           captureError(error, {
             tags: {
               "ipc.channel": channel,
+              ...laneTags,
+              ...(channel === IPC.cloudLaneLifeCall && laneTags["ipc.method"]
+                ? { operation: laneTags["ipc.method"], reason: failureReason(error) }
+                : {}),
               ...(runtimeAction ? { "runtime.action": label } : {}),
               ...(code ? { "error.code": code } : {}),
               ...(typeof rpcCode === "number" ? { "rpc.code": String(rpcCode) } : {}),

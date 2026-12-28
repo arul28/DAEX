@@ -330,6 +330,24 @@ function terminalPayloadRange(
 /** The shortest gap between two of this client's requests to host its own project again. */
 const OWN_PROJECT_REASSERT_MIN_MS = 15_000;
 
+type ReassertProgress = { stage: "switch_request" | "persist_environment" | "reconnect" };
+
+function reassertFailureReason(error: unknown) {
+  if (error instanceof WebRelayAuthRequiredError) return "auth";
+  if (error instanceof SyncConnectionError) return "connection_failed";
+  if (!(error instanceof AdeSyncError)) return "error";
+  switch (error.code) {
+    case "project_switch_failed": return "refused";
+    case "project_changed": return "project_changed";
+    case "timeout": return "timeout";
+    case "restoration_missing": return "restoration_missing";
+    case "not_connected":
+    case "disconnected":
+    case "connection_lost_outcome_unknown": return "disconnected";
+    default: return "error";
+  }
+}
+
 function openProjectFromCatalog(projects: SyncMobileProjectSummary[] | undefined): string | null {
   return projects?.find((project) => project.isOpen)?.id ?? projects?.[0]?.id ?? null;
 }
@@ -1318,6 +1336,7 @@ export class AdeSyncClient {
   private async sendProjectSwitch(
     projectId: string,
     rootPath: string | null = null,
+    progress?: ReassertProgress,
   ): Promise<SyncProjectSwitchResultPayload> {
     const generation = this.requireReadyGeneration();
     const requestId = uuid();
@@ -1363,6 +1382,7 @@ export class AdeSyncClient {
           { preserveTerminalInputs: sameProject && envId != null },
         );
         if (!sameProject) this.retireActiveProjectStreams();
+        if (progress) progress.stage = "persist_environment";
         await this.persistCurrentEnvironment((environment) => ({
           ...environment,
           port: result.connection?.port ?? environment.port,
@@ -1371,6 +1391,7 @@ export class AdeSyncClient {
           activeProjectId: this.activeProjectId,
         }));
         if (envId) {
+          if (progress) progress.stage = "reconnect";
           await this.connect(envId, this.relayAccess, liveEndpoint, { preserveTerminalInputs: sameProject });
         }
       } finally {
@@ -2312,12 +2333,27 @@ export class AdeSyncClient {
       }
       return;
     }
+    const env = this.selectedEnvId;
+    const progress: ReassertProgress = { stage: "switch_request" };
+    const report = (reason: ReturnType<typeof reassertFailureReason>) => {
+      // A successful switch itself replaces the connection generation.
+      // Only a change of target makes the answer stale.
+      const stale = own !== this.activeProjectId || env !== this.selectedEnvId || reason === "project_changed";
+      const retry = stale ? "none"
+        : this.ownProjectReassertTimer != null ? "scheduled"
+        : !this.connection.isConnected() && this.connection.willReconnect() ? "reconnecting" : "none";
+      const outcome = stale ? "stale" : retry !== "none" ? "retrying"
+        : this.hostGoingAway || reason === "disconnected" ? "interrupted" : "failed";
+      forwardSignalToSentry("web.sync_own_project_reassert_failed", {
+        stage: progress.stage, operation: "reassert_project", reason, outcome, retry,
+      }, reason === "refused" ? "own_project_reassert_failed:refused" : "own_project_reassert_failed:error", "warn");
+    };
     this.ownProjectReassertedAtMs = now;
-    const reassert: Promise<void> = this.sendProjectSwitch(own).then(
+    const reassert: Promise<void> = this.sendProjectSwitch(own, null, progress).then(
       (result) => {
-        if (!result.ok) forwardSignalToSentry("web.sync_own_project_reassert_failed", { reason: "refused" }, "own_project_reassert_failed:refused", "warn");
+        if (!result.ok) report("refused");
       },
-      () => forwardSignalToSentry("web.sync_own_project_reassert_failed", { reason: "error" }, "own_project_reassert_failed:error", "warn"),
+      (error: unknown) => report(reassertFailureReason(error)),
     ).finally(() => {
       if (this.ownProjectReassert === reassert) this.ownProjectReassert = null;
     });

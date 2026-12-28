@@ -1,19 +1,29 @@
 import {
   type AgentChatEventEnvelope,
   SCHEDULE_TEST_START,
+  SCHEDULED_WORK_STATE_KEY,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createScheduledWorkDb,
   createService,
+  dedicatedTranscriptPath,
   flushAllQueuedTranscriptWrites,
   fs,
   installRealTranscriptParser,
   mockState,
   path,
   readPersistedChatState,
+  storedWakeup,
   tmpRoot,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
+import { gzipSync } from "node:zlib";
+import * as transcript from "./chatTranscriptFileRead";
+import {
+  BACKGROUND_WORK_LOST_RESUME_REASON,
+  MAX_CONSECUTIVE_RESTART_RESUMES,
+  updateResumeScheduleId,
+} from "../../../shared/chatAutoResume";
 import { createDefaultLeadConfig } from "../../../shared/lead";
 import { readExternalParentWake, rememberExternalChat, rememberMovedParentWakeToken, setExternalParentRouter, type ExternalParentWake } from "./externalChats";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -344,19 +354,23 @@ describe("a restart that cuts off a managed subagent", () => {
     expect(run.reports(events)).toEqual([`${run.children.indexOf(waiting)}:stopped`]);
   });
 
-  it("leaves a child that waits on an approval waiting, with no report", async () => {
-    const run = await cutOff();
-    await run.stop(run.before);
-    const file = path.join(tmpRoot, ".ade", "transcripts", "chat", `${run.childId}.jsonl`);
+  function appendApproval(file: string, sequence?: number) {
     const last = fs.readFileSync(file, "utf8").trim().split("\n").map((line: string) => JSON.parse(line)).filter((entry: any) => entry.event?.turnId).at(-1);
     fs.appendFileSync(file, `${JSON.stringify({
       ...last,
-      sequence: last.sequence + 1,
+      sequence: sequence ?? last.sequence + 1,
       event: {
         type: "approval_request", itemId: "ask-1", kind: "command", description: "Run it?", turnId: last.event.turnId,
         detail: { request: { requestId: "ask-1", itemId: "ask-1", source: "claude", kind: "approval", title: "Run it?", questions: [], allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false } },
       },
     })}\n`);
+  }
+
+  it("leaves a child that waits on an approval waiting, with no report", async () => {
+    const run = await cutOff();
+    await run.stop(run.before);
+    const file = path.join(tmpRoot, ".ade", "transcripts", "chat", `${run.childId}.jsonl`);
+    appendApproval(file);
     writePersistedChatState(run.childId, { ...readPersistedChatState(run.childId), awaitingInput: true });
     const { events } = await run.start();
     await settle(120_000);
@@ -382,6 +396,203 @@ describe("a restart that cuts off a managed subagent", () => {
     const childTurns = (run: Awaited<ReturnType<typeof cutOff>>, events: AgentChatEventEnvelope[]) => events.filter(({ sessionId, event }) =>
       run.children.includes(sessionId) && event.type === "status" && event.turnStatus === "started").length;
     const HOUR = 3_600_000;
+
+    // Exercise the real chunk reader, holding its first result while the chat changes.
+    async function suspendSweep(run: Awaited<ReturnType<typeof cutOff>>) {
+      const real = await vi.importActual<typeof transcript>("./chatTranscriptFileRead");
+      let release!: (error?: Error) => void;
+      const gate = new Promise<void>((resolve, reject) => {
+        release = (error) => error ? reject(error) : resolve();
+      });
+      let ready!: (signal: AbortSignal | undefined) => void;
+      const started = new Promise<AbortSignal | undefined>((resolve) => { ready = resolve; });
+      const sync = vi.spyOn(transcript, "readTranscriptFileSync");
+      let sweepSignal: AbortSignal | undefined;
+      let retried!: () => void;
+      const retryRead = new Promise<void>((resolve) => { retried = resolve; });
+      const read = vi.spyOn(transcript, "readTranscriptFile").mockImplementation(async (file, id, options) => {
+        const result = await real.readTranscriptFile(file, id, options);
+        // Only the same sweep can satisfy the retry or inherit the error.
+        // A foreground read must be free to finish while the first result waits.
+        if (id === run.childId && options?.signal) {
+          if (!sweepSignal) {
+            sweepSignal = options.signal;
+            ready(sweepSignal);
+            await gate;
+          } else if (options.signal === sweepSignal) {
+            retried();
+            await gate;
+          }
+        }
+        return result;
+      });
+      ends.push(() => { release(); read.mockRestore(); sync.mockRestore(); });
+      const blockingReads = () => sync.mock.calls.filter(([, id]) => id === run.childId).length;
+      await settle(3_100);
+      expect(blockingReads()).toBe(0);
+      return { release, blockingReads, retryRead, signal: await started };
+    }
+
+    it.each(["unloaded", "already loaded", "foreground", "disposed", "archived"])(
+      "recovers the detached turn once unless superseded (%s)", async (mode) => {
+        const run = await cutOff();
+        run.host.paused = true;
+        await run.stop(run.before);
+        const row = mockState.sessions.get(run.childId)!;
+        const loaded = mode === "already loaded";
+        if (loaded) row.status = "running"; // Opened before the dead owner's rescan.
+        const { service, events } = await run.start(loaded, true);
+        row.status = "detached";
+        if (loaded) {
+          // A private turn in the shared file must not become the parent's interrupted turn.
+          fs.appendFileSync(dedicatedTranscriptPath(run.childId), JSON.stringify({
+            sessionId: run.childId, timestamp: new Date().toISOString(), provenance: { targetKind: "codex_subagent" },
+            event: { type: "status", turnStatus: "started", turnId: "private" },
+          }) + "\n");
+        }
+        const pending = await suspendSweep(run);
+        expect(run.continueRow()).toBeUndefined();
+        if (mode === "foreground") {
+          await service.getChatTranscript({ sessionId: run.childId });
+          expect(row.status).toBe("running");
+        }
+        if (mode === "archived") row.archivedAt = new Date().toISOString();
+        if (mode === "disposed") {
+          service.forceDisposeAll();
+          expect(pending.signal?.aborted).toBe(true);
+        }
+        pending.release();
+        await settle(1_000);
+        if (mode === "archived" || mode === "disposed") {
+          expect(run.continueRow()).toBeUndefined();
+          expect(events.filter((entry) => entry.sessionId === run.childId)).toEqual([]);
+        } else {
+          expect(run.continueRow()?.status).toBe("paused");
+          const closed = events.filter(({ sessionId, event }) => sessionId === run.childId && event.type === "done");
+          expect(closed).toHaveLength(1);
+          expect(closed[0]?.event).not.toMatchObject({ turnId: "private" });
+          if (mode !== "foreground") expect(run.reports(events)).toEqual(["0:stopped"]);
+        }
+        if (mode !== "foreground") expect(pending.blockingReads()).toBe(0);
+      },
+    );
+
+    it("reports the capped turn immediately, counting only visible human messages without rereading", async () => {
+      const run = await cutOff();
+      await run.stop(run.before);
+      const id = run.childId;
+      run.store.db.setJson(SCHEDULED_WORK_STATE_KEY, {
+        version: 1, pausedSessionIds: [],
+        schedules: [storedWakeup(id, {
+          id: updateResumeScheduleId(id), source: "update_restart", status: "done", durable: true,
+          lastFiredAt: Date.now(), terminalAt: Date.now(), restartResumeStreak: MAX_CONSECUTIVE_RESTART_RESUMES,
+        })],
+      });
+      const file = dedicatedTranscriptPath(id);
+      const turn = {
+        sessionId: id, timestamp: new Date().toISOString(),
+        event: { type: "user_message", text: "Follow up", turnId: "cut" },
+      };
+      const privateTurn = { ...turn, event: { ...turn.event, text: "Private" }, provenance: { targetKind: "subagent" } };
+      fs.appendFileSync(file, `${JSON.stringify(turn)}\n${JSON.stringify(privateTurn)}\n`);
+      const routed: ExternalParentWake[] = [];
+      ends.push(setExternalParentRouter({ route: () => false, queueLocal: (wake) => { routed.push(wake); return true; } }));
+      await run.start(false, true);
+      const pending = await suspendSweep(run);
+      pending.release();
+      await settle(1_000);
+      expect(pending.blockingReads()).toBe(0);
+      expect(routed).toMatchObject([{
+        parentSessionId: run.parentId,
+        spawnCompletion: { childTurnId: "cut", status: "stopped", restartCut: true, humanMessageCount: 1 },
+      }]);
+    });
+
+    it.each(["chat_history_changed_during_read", "compressed_history_changed"])(
+      "defers a moving file after the retry instead of committing an empty recovery (%s)", async (reason) => {
+        const run = await cutOff();
+        await run.stop(run.before);
+        const id = run.childId;
+        const saved = readPersistedChatState(id);
+        const { events } = await run.start(false, true);
+        const pending = await suspendSweep(run);
+        pending.release(new Error(reason));
+        await pending.retryRead;
+        await settle(1_000);
+        expect(pending.blockingReads()).toBe(0);
+        expect(mockState.sessions.get(id)?.status).toBe("detached");
+        expect(readPersistedChatState(id).eventSequence).toBe(saved.eventSequence);
+        expect(events.filter((entry) => entry.sessionId === id)).toEqual([]);
+        expect(run.continueRow()).toBeUndefined();
+      },
+    );
+
+    it.each(["missing", "locked"])("recovers a loaded chat's saved wake only on verified absence (%s)", async (mode) => {
+      const run = await cutOff();
+      await run.stop(run.before);
+      run.host.paused = true;
+      const id = run.childId;
+      writePersistedChatState(id, { ...readPersistedChatState(id), backgroundLossWakePending: true });
+      const row = mockState.sessions.get(id)!;
+      row.status = "running";
+      await run.start(true, true);
+      row.status = "detached";
+      if (mode === "missing") {
+        await flushAllQueuedTranscriptWrites();
+        const file = dedicatedTranscriptPath(id);
+        fs.renameSync(file, file + ".moved");
+        await settle(4_100);
+        expect(row.status).toBe("running");
+        expect(run.continueRow()).toMatchObject({ reason: BACKGROUND_WORK_LOST_RESUME_REASON, status: "paused" });
+      } else {
+        const pending = await suspendSweep(run);
+        pending.release(Object.assign(new Error("locked"), { code: "EBUSY" }));
+        await settle(1_000);
+        expect(pending.blockingReads()).toBe(0);
+        expect(row.status).toBe("detached");
+        expect(run.continueRow()).toBeUndefined();
+        expect(readPersistedChatState(id).backgroundLossWakePending).toBe(true);
+      }
+    });
+
+    it.each(["append", "dedicated appears", "custom moves", "plain replaces gzip", "locked"])(
+      "keeps a saved approval on restart when the transcript changes (%s)", async (mode) => {
+        const run = await cutOff();
+        await run.stop(run.before);
+        const id = run.childId;
+        const row = mockState.sessions.get(id)!;
+        const file = dedicatedTranscriptPath(id);
+        const original = fs.readFileSync(file);
+        if (mode === "dedicated appears" || mode === "custom moves") {
+          row.transcriptPath = file + ".legacy";
+          fs.renameSync(file, row.transcriptPath);
+        } else if (mode === "plain replaces gzip" || mode === "locked") {
+          fs.writeFileSync(file + ".gz", gzipSync(original));
+          fs.unlinkSync(file);
+        }
+        writePersistedChatState(id, { ...readPersistedChatState(id), awaitingInput: true });
+        const { events } = await run.start(false, true);
+        const pending = await suspendSweep(run);
+        if (mode === "locked") {
+          pending.release(Object.assign(new Error("locked"), { code: "EBUSY" }));
+        } else {
+          const next = mode === "custom moves" ? file + ".moved" : file;
+          if (mode === "custom moves") row.transcriptPath = next;
+          if (mode !== "append") fs.writeFileSync(next, original);
+          appendApproval(next, 1_000_000);
+          pending.release();
+          await pending.retryRead;
+        }
+        await settle(1_000);
+        expect(pending.blockingReads()).toBe(0);
+        expect(row.status).toBe("running");
+        expect(readPersistedChatState(id).awaitingInput).toBe(true);
+        expect(run.continueRow()).toBeUndefined();
+        if (mode !== "locked") {
+          expect(events.find((entry) => entry.sessionId === id && entry.event.type === "done")?.sequence).toBeGreaterThan(1_000_000);
+        }
+      },
+    );
 
     it.each([
       ["continuing is off", 40, (host: { continues: boolean }) => { host.continues = false; }, 0],

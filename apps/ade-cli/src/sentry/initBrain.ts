@@ -89,7 +89,7 @@ export function initBrainSentry(args: { mode: "serve" | "service" }): boolean {
   const version = typeof __ADE_VERSION__ === "string" ? __ADE_VERSION__ : null;
   const releaseChannel = resolveReleaseChannel({ env: process.env, packaged, version });
   Sentry.init(buildBrainSentryInitOptions({ env: process.env, packaged, version }));
-  connectSentry(Sentry);
+  connectSentry(Sentry, { packaged });
   // `machine_id` (`machineTelemetryId.ts`), once the start-up probe answers.
   const adeDir = resolveMachineAdeDir(process.env);
   setSentryMachineIdResolver(() => peekMachineTelemetryId(adeDir));

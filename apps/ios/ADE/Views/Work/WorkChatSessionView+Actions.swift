@@ -277,8 +277,8 @@ extension WorkChatSessionView {
   /// Optimistically hide a pending input the moment its decision is dispatched
   /// (so the consolidated strip advances to the next request without waiting for
   /// the host), run the action, then reconcile: if the command errored, roll the
-  /// hide back so the card re-shows. Successful resolutions are cleared later by
-  /// `reconcileOptimisticallyAnsweredInputs` once the item leaves the derived
+  /// hide back so the card re-shows. Successful hides are cleared later by
+  /// `reconcileOptimisticallyAnsweredInputs` once the occurrence leaves the derived
   /// queue.
   ///
   /// Returns whether THIS answer succeeded so callers (the accept-all sweep) can
@@ -290,7 +290,11 @@ extension WorkChatSessionView {
     itemId: String,
     _ op: @escaping @MainActor () async -> Void
   ) async -> Bool {
-    thread.updateOverlays { _ = $0.optimisticallyAnsweredInputIds.insert(itemId) }
+    let drafts = pendingDrafts
+    let occurrence = timelineSnapshot.pendingInputQueue.occurrenceByItemId[itemId]
+    if let occurrence {
+      thread.updateOverlays { $0.answeredOccurrenceByItemId[itemId] = occurrence }
+    }
     // Capture this action's outcome the instant its handler returns. Every
     // answer handler (`approveRequest`, `respondToPermission`,
     // `submitQuestionAnswers`, `respondToQuestion`, `declineQuestion`) writes
@@ -303,21 +307,25 @@ extension WorkChatSessionView {
       await op()
       return errorMessage == nil
     }
-    if !succeeded {
-      thread.updateOverlays { _ = $0.optimisticallyAnsweredInputIds.remove(itemId) }
+    if succeeded, let occurrence { drafts.remove(occurrence) }
+    if !succeeded, let occurrence {
+      thread.updateOverlays {
+        if $0.answeredOccurrenceByItemId[itemId] == occurrence {
+          $0.answeredOccurrenceByItemId[itemId] = nil
+        }
+      }
     }
     return succeeded
   }
 
-  /// Drop optimistically-answered ids that are no longer in the canonical queue
-  /// (confirmed resolved by the host). Keeps the set from masking a future
-  /// request that reuses an id and bounds its growth. Invoked whenever the
-  /// canonical pending queue changes.
+  /// Prune the old occurrence even if its successor already occupies the same slot.
   @MainActor
   func reconcileOptimisticallyAnsweredInputs() {
-    guard !thread.overlays.optimisticallyAnsweredInputIds.isEmpty else { return }
-    let canonical = Set(canonicalPendingInputs.map(\.itemId))
-    thread.updateOverlays { $0.optimisticallyAnsweredInputIds.formIntersection(canonical) }
+    guard !thread.overlays.answeredOccurrenceByItemId.isEmpty else { return }
+    let canonical = Set(canonicalPendingInputSignature)
+    thread.updateOverlays {
+      $0.answeredOccurrenceByItemId = $0.answeredOccurrenceByItemId.filter { canonical.contains($0.value) }
+    }
   }
 
   /// "Accept all": flip session auto-approve for the current approval/permission

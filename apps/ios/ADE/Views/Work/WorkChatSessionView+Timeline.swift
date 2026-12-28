@@ -644,6 +644,7 @@ extension WorkChatSessionView {
       // respond" banner here would be redundant noise.
       WorkStructuredQuestionCard(
         question: question,
+        occurrenceKey: timelineSnapshot.pendingInputQueue.occurrenceByItemId[question.id],
         busy: actionInFlight || !pendingInputAnswerable,
         onSelectOption: { option, freeform in
           await runSessionAction { () async -> Bool in
@@ -687,7 +688,7 @@ extension WorkChatSessionView {
         onCloseApplePlan: cardCloseHandler(question.id),
         linearSignInChatId: session.id
       )
-      .id("pending-question-\(question.id)")
+      .id("pending-question-\(pendingInputIdentity(.question(question)))")
     case .pendingPermission(let permission):
       WorkPermissionCard(
         permission: permission,
@@ -1193,54 +1194,232 @@ struct WorkAssistantMonospacedRow: View, Equatable {
 
 // MARK: - Consolidated pending-input strip
 
-extension WorkChatSessionView {
-  /// Single consolidated pending-input strip pinned above the composer, matching
-  /// the desktop approval card. Replaces the previous split of plan/approval
-  /// composer strips plus inline question/permission/model-selection transcript
-  /// cards: it renders the current (primary) request, shows a "Request 1 of N"
-  /// header and an "Accept all" affordance once more than one request is queued,
-  /// and advances to the next request as each is answered (via the optimistic
-  /// removal path). Plan-approval keeps its existing compact strip body inside
-  /// the switch; only its placement changes.
-  /// Composer-anchored section wrapper. Type-erasing the optional pending strip
-  /// at a property boundary keeps `composerInset` / `body` under the Swift
-  /// type-inference budget (the inline `if let` version tipped `body` over).
-  /// The optimistic-answer reconcile also lives here rather than on the giant
-  /// `body` VStack — this section is always mounted (it renders empty content
-  /// when no request is pending), so the `onChange` stays active while keeping
-  /// `body`'s modifier chain small enough to type-check.
-  var consolidatedPendingStripSection: some View {
+private struct WorkPendingSectionHeader: View {
+  struct Choice: Identifiable {
+    let id: String
+    let asker: String
+    let provider: String
+    let summary: String
+  }
+
+  let section: WorkPendingSection
+  let choices: [Choice]
+  let index: Int
+  let expanded: Bool
+  let select: (String) -> Void
+  let minimize: () -> Void
+  let approvalCount: Int
+  let disabled: Bool
+  let acceptAll: () -> Void
+
+  private var current: Choice { choices[index] }
+  private var position: String { "\(index + 1) of \(choices.count)" }
+  private var tint: Color { section == .blocking ? ADEColor.accent : ADEColor.textSecondary }
+
+  var body: some View {
     Group {
-      if let primaryPendingInput {
-        consolidatedPendingInputStrip(primaryPendingInput)
-          .id("pending-strip-\(primaryPendingInput.id)")
-      } else if let timedOutPendingInput {
-        timedOutPendingInputStrip(timedOutPendingInput)
-          .id("timed-out-strip-\(timedOutPendingInput.itemId)")
+      if expanded {
+        HStack(spacing: 0) {
+          Text(section.title)
+            .foregroundStyle(tint)
+            .minimumScaleFactor(0.6)
+            .layoutPriority(1)
+          if choices.count > 1 {
+            step(-1)
+            picker
+            step(1)
+          } else {
+            Text(current.asker)
+              .foregroundStyle(ADEColor.textSecondary)
+              .padding(.leading, 8)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          if approvalCount > 0 {
+            Button(action: acceptAll) {
+              Text("Accept all")
+                .foregroundStyle(ADEColor.accent)
+                .minimumScaleFactor(0.6)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .layoutPriority(1)
+            .disabled(disabled)
+            .accessibilityLabel("Accept all \(approvalCount) pending approvals")
+          }
+          Button(action: minimize) {
+            chevron("chevron.down")
+          }
+          .accessibilityLabel("Minimize \(section.title)")
+        }
+        .padding(.leading, 6)
+      } else {
+        collapsed
       }
     }
-    .onChange(of: canonicalPendingInputSignature) { _, _ in
-      reconcileOptimisticallyAnsweredInputs()
+    .buttonStyle(.plain)
+    .font(.caption.weight(.semibold))
+    .lineLimit(1)
+    .truncationMode(.tail)
+  }
+
+  private var collapsed: some View {
+    Button { select(current.id) } label: {
+      HStack(spacing: 6) {
+        WorkProviderBareLogo(
+          provider: current.provider, fallbackSymbol: providerIcon(current.provider),
+          tint: ADEColor.providerChatAccent(for: current.provider), size: 15
+        )
+        Text(section.title).foregroundStyle(tint).layoutPriority(1)
+        Text("\(choices.count)")
+          .monospacedDigit()
+          .foregroundStyle(tint)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(tint.opacity(0.14), in: Capsule())
+          .layoutPriority(1)
+        Text(current.summary)
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        chevron("chevron.up")
+      }
+      .padding(.leading, 12)
+      .background(ADEColor.surfaceBackground.opacity(0.7), in: Capsule())
+      .workChatGlass(in: Capsule())
+      .overlay(Capsule().stroke(tint.opacity(0.35), lineWidth: 1))
+      .contentShape(Rectangle())
+    }
+    .accessibilityLabel("\(section.title), \(position), \(current.asker). \(current.summary)")
+    .accessibilityHint("Expand to answer.")
+  }
+
+  private func chevron(_ symbol: String) -> some View {
+    Image(systemName: symbol)
+      .font(.caption2.weight(.bold))
+      .foregroundStyle(ADEColor.textSecondary)
+      .frame(width: 32, height: 36)
+      .contentShape(Rectangle())
+  }
+
+  private func step(_ delta: Int) -> some View {
+    Button {
+      select(choices[(index + delta + choices.count) % choices.count].id)
+    } label: {
+      chevron(delta < 0 ? "chevron.backward" : "chevron.forward")
+    }
+    .accessibilityLabel(delta < 0 ? "Previous request" : "Next request")
+  }
+
+  private var picker: some View {
+    Menu {
+      ForEach(choices) { choice in
+        Button { select(choice.id) } label: {
+          let title = "\(choice.asker) — \(choice.summary)"
+          if choice.id == current.id {
+            Label(title, systemImage: "checkmark")
+          } else {
+            Text(title)
+          }
+        }
+      }
+    } label: {
+      HStack(spacing: 3) {
+        ViewThatFits(in: .horizontal) {
+          Text("\(position) · \(current.asker)").fixedSize()
+          Text(position).fixedSize()
+          Text("\(index + 1)/\(choices.count)").minimumScaleFactor(0.75)
+        }
+        Image(systemName: "chevron.up.chevron.down").font(.caption2)
+      }
+      .monospacedDigit()
+      .foregroundStyle(ADEColor.textPrimary)
+      .frame(minWidth: 32, maxWidth: .infinity, minHeight: 36)
+      .contentShape(Rectangle())
+    }
+    .accessibilityLabel("Choose request, \(position), \(current.asker)")
+  }
+}
+
+extension WorkChatSessionView {
+  /// Keep the optional card at a stable position when a blocker arrives
+  /// while the user is typing. Only the card body changes identity on switch.
+  var consolidatedPendingStripSection: some View {
+    let queue = pendingSections
+    let state = pendingStrip.resolved(for: queue)
+    return Group {
+      if !pendingInputs.isEmpty {
+        VStack(spacing: 8) {
+          pendingSection(.optional, queue: queue, state: state)
+          pendingSection(.blocking, queue: queue, state: state)
+        }
+        .id(ObjectIdentifier(pendingDrafts))
+      } else if let timedOutPendingInput {
+        timedOutPendingInputStrip(timedOutPendingInput)
+          .id("timed-out-strip-\(timedOutPendingInput.occurrence)")
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func pendingSection(
+    _ section: WorkPendingSection, queue: WorkPendingSections, state: WorkPendingStripState
+  ) -> some View {
+    if let id = state.selected[section], let index = queue[section].firstIndex(of: id) {
+      let items = pendingInputs.filter { $0.blocksComposer == (section == .blocking) }
+      let expanded = state.expanded == section
+      let canSweep = expanded && state.showsAcceptAll(head: queue.head, eligible: canAcceptAllPendingInputs)
+      let choices = items.map { item in
+        WorkPendingSectionHeader.Choice(
+          id: pendingInputIdentity(item),
+          asker: timelineSnapshot.pendingInputQueue.subagentByItemId[item.itemId]?.name ?? "Main agent",
+          provider: workPendingInputProvider(item) ?? chatSummaryContext.provider,
+          summary: workPendingInputCollapsedSummary(item)
+        )
+      }
+      VStack(spacing: 4) {
+        WorkPendingSectionHeader(
+          section: section, choices: choices, index: index, expanded: expanded,
+          select: { requested in
+            let current = pendingSections
+            guard current[section].contains(requested) else { return }
+            var next = pendingStrip.resolved(for: current)
+            next.show(section, id: requested)
+            pendingStrip = next
+          },
+          minimize: { pendingStrip.minimize() },
+          approvalCount: canSweep ? acceptAllSweepableInputs.count : 0,
+          disabled: actionInFlight || !pendingInputAnswerable,
+          acceptAll: { Task { await acceptAllPendingInputs() } }
+        )
+        if expanded {
+          consolidatedPendingInputBody(items[index])
+            .id("pending-strip-\(id)")
+        }
+      }
     }
   }
 
   private struct TimedOutPendingInput {
+    let occurrence: String
     let itemId: String
     let card: WorkAgentCardModel
     let prose: String?
   }
 
   /// The newest card whose agent stopped waiting, until the person closes it
-  /// here or it leaves by itself (`WorkTimedOutCardFold`).
+  /// here or the host's next turn or question supersedes it.
   private var timedOutPendingInput: TimedOutPendingInput? {
-    for item in timelineSnapshot.pendingInputQueue.timedOut.reversed()
-    where !WorkTimedOutCards.shared.isClosed(sessionId: session.id, itemId: item.itemId) {
+    let queue = timelineSnapshot.pendingInputQueue
+    for item in queue.timedOut.reversed() {
+      guard let occurrence = queue.occurrenceByItemId[item.itemId],
+            !WorkTimedOutCards.shared.isClosed(occurrence) else { continue }
       switch item {
       case .approval(let model):
-        if let card = model.agentCard { return TimedOutPendingInput(itemId: model.id, card: card, prose: model.description) }
+        if let card = model.agentCard {
+          return TimedOutPendingInput(occurrence: occurrence, itemId: model.id, card: card, prose: model.description)
+        }
       case .permission(let model):
         if let card = model.agentCard {
-          return TimedOutPendingInput(itemId: model.id, card: card, prose: model.detail ?? model.description)
+          return TimedOutPendingInput(occurrence: occurrence, itemId: model.id, card: card, prose: model.detail ?? model.description)
         }
       case .question, .planApproval, .modelSelection:
         continue
@@ -1262,7 +1441,7 @@ extension WorkChatSessionView {
         fallbackProvider: chatSummaryContext.provider,
         timedOut: WorkAgentCardStrip.TimedOutActions(
           retry: { askToRetry(item, subagentName: subagentName) },
-          dismiss: { WorkTimedOutCards.shared.close(sessionId: session.id, itemId: item.itemId) }
+          dismiss: { WorkTimedOutCards.shared.close(item.occurrence) }
         )
       ) { _ in }
     }
@@ -1271,151 +1450,19 @@ extension WorkChatSessionView {
   /// "Ask to retry": the person's own short message, into the running turn when
   /// the agent takes one. A message that did not go out brings the card back.
   private func askToRetry(_ item: TimedOutPendingInput, subagentName: String?) {
-    let sessionId = session.id
     let text = workAskToRetryMessage(card: item.card, subagentName: subagentName)
     let mode: WorkActiveSendMode = stagedSteerCapability.modes.contains(.inline) ? .inline : .queue
     let gate = crossMachineSendGate
-    WorkTimedOutCards.shared.close(sessionId: sessionId, itemId: item.itemId)
+    WorkTimedOutCards.shared.close(item.occurrence)
     Task { @MainActor in
       if let gate, !(await gate(text)) {
-        WorkTimedOutCards.shared.reopen(sessionId: sessionId, itemId: item.itemId)
+        WorkTimedOutCards.shared.reopen(item.occurrence)
         return
       }
       if !(await onSend(text, [], mode)) {
-        WorkTimedOutCards.shared.reopen(sessionId: sessionId, itemId: item.itemId)
+        WorkTimedOutCards.shared.reopen(item.occurrence)
       }
     }
-  }
-
-  @ViewBuilder
-  func consolidatedPendingInputStrip(_ item: WorkPendingInputItem) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if pendingInputCollapsed {
-        pendingInputCollapsedPill(item)
-      } else {
-        pendingInputQueueHeader
-        pendingInputAskers(primary: item)
-        consolidatedPendingInputBody(item)
-      }
-    }
-    .animation(.smooth(duration: 0.22), value: pendingInputCollapsed)
-  }
-
-  /// "Request 1 of N" + optional "Accept all" + the minimize control. Previously
-  /// this row only rendered for queued requests; it is now always present
-  /// because it carries the minimize affordance, which every gate needs.
-  @ViewBuilder
-  private var pendingInputQueueHeader: some View {
-    HStack(spacing: 8) {
-      if pendingInputCount > 1 {
-        Text("Request 1 of \(pendingInputCount)")
-          .font(.caption2.weight(.semibold))
-          .foregroundStyle(ADEColor.textMuted)
-          .accessibilityLabel("Request 1 of \(pendingInputCount) pending.")
-      }
-      Spacer(minLength: 0)
-      if canAcceptAllPendingInputs {
-        Button {
-          Task { await acceptAllPendingInputs() }
-        } label: {
-          Text("Accept all")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(ADEColor.accent)
-        }
-        .buttonStyle(.plain)
-        .disabled(actionInFlight || !pendingInputAnswerable)
-        .accessibilityLabel("Accept all \(acceptAllSweepableInputs.count) pending approvals")
-      }
-      Button {
-        pendingInputCollapsed = true
-      } label: {
-        Image(systemName: "chevron.down")
-          .font(.caption2.weight(.bold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 26, height: 22)
-          .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Minimize request")
-      .accessibilityHint("Keeps the request open so you can scroll the conversation.")
-    }
-    .padding(.horizontal, 4)
-    .frame(minHeight: 22)
-  }
-
-  /// Who asks: the open card's subagent ("Reviewer asks"), and with several
-  /// cards waiting, everyone waiting — three names, then "+N more". Desktop
-  /// parity: `PendingInputStack`.
-  @ViewBuilder
-  private func pendingInputAskers(primary item: WorkPendingInputItem) -> some View {
-    let subagents = timelineSnapshot.pendingInputQueue.subagentByItemId
-    let names = pendingInputs.map { subagents[$0.itemId]?.name ?? "Main agent" }
-    if let primaryName = subagents[item.itemId]?.name {
-      Text("\(primaryName) asks")
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .padding(.horizontal, 4)
-        .accessibilityLabel("Subagent \(primaryName) asks")
-    }
-    if names.count > 1 {
-      let shown = names.prefix(3).joined(separator: " · ")
-      let more = names.count > 3 ? " +\(names.count - 3) more" : ""
-      Text("Waiting: \(shown)\(more)")
-        .font(.caption2)
-        .foregroundStyle(ADEColor.textMuted)
-        .lineLimit(1)
-        .padding(.horizontal, 4)
-    }
-  }
-
-  /// Minimized state: a single tappable line that keeps the gate visible (and
-  /// says what it is) while giving the transcript the screen back.
-  @ViewBuilder
-  private func pendingInputCollapsedPill(_ item: WorkPendingInputItem) -> some View {
-    let provider = workPendingInputProvider(item) ?? chatSummaryContext.provider
-    let accent = ADEColor.providerChatAccent(for: provider)
-    let summary = workPendingInputCollapsedSummary(item)
-    Button {
-      pendingInputCollapsed = false
-    } label: {
-      HStack(spacing: 8) {
-        WorkProviderBareLogo(
-          provider: provider,
-          fallbackSymbol: providerIcon(provider),
-          tint: accent,
-          size: 15
-        )
-        Text(summary)
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-          .truncationMode(.tail)
-        Spacer(minLength: 4)
-        if pendingInputCount > 1 {
-          Text("\(pendingInputCount)")
-            .font(.caption2.weight(.bold))
-            .foregroundStyle(accent)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(accent.opacity(0.16), in: Capsule())
-        }
-        Image(systemName: "chevron.up")
-          .font(.caption2.weight(.bold))
-          .foregroundStyle(ADEColor.textSecondary)
-      }
-      .padding(.horizontal, 12)
-      .padding(.vertical, 9)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(ADEColor.surfaceBackground.opacity(0.7), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .workChatGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .overlay(
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-          .stroke(accent.opacity(0.35), lineWidth: 1)
-      )
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel("\(summary). Minimized.")
-    .accessibilityHint("Expand to answer.")
   }
 
   /// The Dismiss handler for a question card in the timeline, or nil when the
@@ -1502,10 +1549,13 @@ extension WorkChatSessionView {
 
   @ViewBuilder
   private func pendingInputCard(_ item: WorkPendingInputItem) -> some View {
+    let identity = pendingInputIdentity(item)
+    let occurrence = timelineSnapshot.pendingInputQueue.occurrenceByItemId[item.itemId]
+    let draft = occurrence.map { pendingDrafts.entry(for: $0) }
     switch item {
     case .planApproval(let model):
       WorkPlanComposerStrip(
-        plan: model,
+        plan: model, draft: draft,
         busy: actionInFlight || !pendingInputAnswerable,
         fallbackProvider: chatSummaryContext.provider,
         onDecision: { decision, feedback in
@@ -1520,7 +1570,7 @@ extension WorkChatSessionView {
     case .approval(let model):
       if let card = model.agentCard {
         WorkAgentCardStrip(
-          itemId: model.id,
+          itemId: model.id, draft: draft,
           sessionId: session.id,
           card: card,
           prose: model.description,
@@ -1552,7 +1602,7 @@ extension WorkChatSessionView {
         // A provider permission on the agent card frame; an older host keeps
         // the permission card below.
         WorkAgentCardStrip(
-          itemId: model.id,
+          itemId: model.id, draft: draft,
           sessionId: session.id,
           card: card,
           prose: model.detail ?? model.description,
@@ -1580,6 +1630,7 @@ extension WorkChatSessionView {
     case .question(let model):
       WorkStructuredQuestionCard(
         question: model,
+        occurrenceKey: occurrence, draft: draft,
         busy: actionInFlight || !pendingInputAnswerable,
         onSelectOption: { option, freeform in
           await dispatchPendingInputAnswer(itemId: model.id) {
@@ -1602,6 +1653,9 @@ extension WorkChatSessionView {
           }
         },
         onDismiss: pendingQuestionDismissHandler(model.id, dismissible: model.dismissible),
+        onFreeformFocusChange: { focused in
+          pendingStrip.focusChanged(focused, id: identity)
+        },
         fallbackProvider: chatSummaryContext.provider,
         applePlanMacName: SyncService.shared?.chatMachineName(sessionId: session.id),
         maxCardHeight: model.applePlanCard == nil ? pendingInputMaxHeight : applePlanMaxHeight,
@@ -1612,7 +1666,7 @@ extension WorkChatSessionView {
       )
     case .modelSelection(let model):
       WorkModelSelectionPendingCard(
-        request: model,
+        request: model, draft: draft,
         busy: actionInFlight || !pendingInputAnswerable,
         fastModeAllowed: chatSummaryContext.fastModeAllowed,
         commandScope: (isPersonalChat || modelPickerUsesPersonalScope) ? .personal : .project,

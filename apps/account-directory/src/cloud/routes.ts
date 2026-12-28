@@ -174,6 +174,7 @@ import {
   type CloudSize,
   type V3Rate,
 } from "./plans";
+import { reportProviderFailure } from "../operationalFailures";
 import { CloudProviderError, TRY_AGAIN_CODE, cloudErrorMessage, isNoRoomError, type CloudProvider } from "./provider";
 import { createComputerProvider } from "./computerProvider";
 import { templateDriveFor } from "./macDrives";
@@ -664,6 +665,14 @@ function providerFor(env: CloudEnv, waitUntil?: CloudWaitUntil): CloudProvider |
   return createComputerProvider(env, fetch, { waitUntil });
 }
 
+// These contract errors retain the upstream success status for callers and retry policy.
+function reportUnreadableProviderResponse(error: CloudProviderError, step: "provider_call" | "wake_url_check"): void {
+  if (error.code !== "bad_response" || error.status < 200 || error.status >= 300) return;
+  reportProviderFailure("cloud.provider_bad_response", {
+    provider: "agent37", step: error.operation, surface: step, code: "bad_response",
+  }, "cloud", { status: error.status, outcome: "returned_502", retryable: false });
+}
+
 /** Runs a provider call; its failure becomes the plain sentence the client shows. */
 async function providerCall(run: () => Promise<Response>): Promise<Response> {
   try {
@@ -672,7 +681,8 @@ async function providerCall(run: () => Promise<Response>): Promise<Response> {
     if (error instanceof CloudProviderError) {
       // The provider refusing ADE's own key is ours to fix, not the person's sign-in.
       const providerAuth = error.status === 401 || error.status === 403;
-      if (providerAuth || error.status >= 500 || error.status === 0) reportCloudFailure("cloud.provider_call_failed", { code: error.code, status: error.status });
+      if (providerAuth || error.status >= 500 || error.status === 0) reportCloudFailure("cloud.provider_call_failed", { code: error.code, status: error.status, step: error.operation });
+      else reportUnreadableProviderResponse(error, "provider_call");
       const status = !providerAuth && error.status >= 400 && error.status < 600 ? error.status : 502;
       return fail(error.code, error.message, status);
     }
@@ -3415,7 +3425,10 @@ async function refuseForeignWake(body: Record<string, unknown> | null, env: Clou
   try {
     wakeUrl = (await provider.getInstance(instanceId)).publicPorts.find((port) => port.port === WAKE_PORT)?.url ?? null;
   } catch (error) {
-    if (error instanceof CloudProviderError) return fail(error.code, error.message, 502);
+    if (error instanceof CloudProviderError) {
+      reportUnreadableProviderResponse(error, "wake_url_check");
+      return fail(error.code, error.message, 502);
+    }
     throw error;
   }
   return wakeUrl && normalized(wakeUrl) === normalized(body.url) ? null : badRequest("That isn't this computer's wake address.");
@@ -3765,7 +3778,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       if (refused) return refused;
       return { state: awake && !wakeUpdating && computer.idle_claimed_at == null ? "awake" : "waking" };
     },
-    wakeAndDrain: async (computer) => {
+    wakeAndDrain: async (computer, at) => {
       if (!provider) {
         reportCloudFailure("cloud.no_provider_key");
         return;
@@ -3777,6 +3790,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       // only. A failed read stops no message: nothing asks for this wake again.
       if (await isSignedOut(env, computer.instance_id).catch(() => false)) {
         if (!isRestingStatus(computer.status) && (await provider.getInstance(computer.instance_id).catch(() => null))?.status === "running") {
+          at("drain");
           await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
         }
         return;
@@ -3789,6 +3803,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         if (computer.status === "sleeping" || computer.status === "stopped") {
           const seen = await provider.getInstance(computer.instance_id).catch(() => null);
           if (!seen || !AWAKE_OR_WAKING_STATUSES.has(seen.status)) {
+            at("wake");
             await finishRestingUpdateWake(env, provider, computer, now, "chat_message");
           }
         } else if (computer.status === "running" && !isMacRow(computer)) {
@@ -3801,11 +3816,13 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       // not later than the row's read, or than the start of a wake under way: a new Sleep may have come since.
       let sleptAt = isMeteredStatus(computer.status) || isMacRow(computer) ? null : isRestingStatus(computer.status) ? now : computer.status_changed_at;
       if (sleptAt != null && isRestingStatus(computer.status) && now - computer.status_changed_at < JUST_RESTED_MS) {
+        at("check_status");
         const seen = await settledStatus(provider, computer.instance_id);
         if (seen) sleptAt = seen === "running" ? null : Date.now();
       }
       let updated = false;
       if (!wasAwake) {
+        at("wake");
         ({ updated } = await wakeOrUpdateComputer(env, provider, computer, now, "chat_message"));
       }
       // A Mac that just started (`starting`/`waking`) or a Linux computer that just
@@ -3814,6 +3831,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       // (including one that was idle-claimed and kept its brain across `startInstance`)
       // and a Linux computer resumed without an image update gets exec.
       if (!updated && (!isMacRow(computer) || isMeteredStatus(computer.status))) {
+        at("drain");
         if (sleptAt != null) await drainAfterWake(provider, computer.instance_id, sleptAt);
         else await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
       }

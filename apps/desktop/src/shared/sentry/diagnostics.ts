@@ -235,9 +235,6 @@ export function applySentryDiagnostics(
   limiter: AttachmentLimiter = processAttachmentLimiter,
 ): void {
   if (!enabled) return;
-  // The pressure warning carries only buckets. Avoid collecting and compressing
-  // diagnostic files or building extra contexts while memory is scarce.
-  if (event.fingerprint?.[0] === "machine" && event.fingerprint[1] === "resource_pressure") return;
   for (const [name, provider] of contextProviders) {
     try {
       const value = provider(event);

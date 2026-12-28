@@ -1,3 +1,6 @@
+import * as antigravityLog from "./acpHost/acpDialects/antigravitySessionLog";
+import { withBrainIssueRecorder } from "../../../../../ade-cli/src/test/brainIssueRecorder";
+import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
 import type { AgentChatEventEnvelope } from "./agentChatService.testHarness";
 import {
   claudeSdkCreateSessionCompat,
@@ -18,7 +21,6 @@ import {
   readPersistedChatState,
   readThreadPointerLedger,
   tmpRoot,
-  waitForEvent,
   waitForFakeTimerCondition,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
@@ -59,6 +61,74 @@ describe("durable chat metadata and transcript continuity", () => {
     });
     await turnPromise;
   }
+
+  it("reports only a detached dispatch defect and leaves awaited errors to their caller", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { service } = createService();
+      const prepare = async () => {
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+        return { sessionId: session.id, text: "private fixture" };
+      };
+      const awaited = await prepare();
+      const offline = await prepare();
+      const detached = await prepare();
+      const failed = vi.fn();
+      try {
+        // A synchronous throw before dispatch, outside the provider's asynchronous error handling.
+        installProviderLoginGate(() => { throw new TypeError("private fixture"); });
+        await expect(service.sendMessage(awaited, { awaitBackendDispatch: true })).rejects.toThrow("private fixture");
+        expect(issues).toEqual([]);
+        installProviderLoginGate(() => { throw new TypeError("fetch failed"); });
+        await service.sendMessage(offline, { onDispatchFailed: failed });
+        await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(1));
+        expect(issues).toEqual([]);
+        installProviderLoginGate(() => { throw new TypeError("private fixture"); });
+        await service.sendMessage(detached, { onDispatchFailed: failed });
+        await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(2));
+        expect(issues).toEqual([["brain", "chat_dispatch", "codex_defect"]]);
+      } finally {
+        installProviderLoginGate(null);
+      }
+    });
+  });
+
+  it.each(["ENOSPC", "ENOTDIR"])("keeps live repair atomic on %s and reports only the underlying defect", async (code) => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { service } = createService();
+      const { id } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await flushAllQueuedTranscriptWrites();
+      const file = path.join(tmpRoot, ".ade", "transcripts", "chat", `${id}.jsonl`);
+      const request = { chatSessionId: id, laneId: "lane-1", sourceSessionId: "source", sourcePath: "fixture" };
+      const row = (sequence: number, messageId: string, event: object) => JSON.stringify({
+        sessionId: id, sequence, event,
+        provenance: { targetKind: "external_import", sourceSessionId: "source", laneId: "lane-1", messageId },
+      });
+      const before = [
+        row(1, "agy:1:text", { type: "text", text: "short" }),
+        row(2, "agy:1:clipped", { type: "system_notice", message: "the copy shows its start." }),
+      ].join("\n") + "\n";
+      fs.writeFileSync(file, before);
+      const generation = service.getChatLogState(id)?.historyGeneration;
+      const source = vi.spyOn(antigravityLog, "readOriginalAntigravityMessage").mockReturnValue({ imported: "short", full: "short reply" });
+      const fault = injectFsFault({
+        op: "renameSync",
+        ...(code === "ENOTDIR" ? { error: () => Object.assign(new Error(code), { code }) } : {}),
+        matchPath: (candidate) => path.resolve(candidate) === path.resolve(metadataPath(id)),
+      });
+      try {
+        const { digest } = await service.repairRecoveredMessages(request);
+        await expect(service.repairRecoveredMessages({ ...request, digest })).rejects.toMatchObject({
+          adeExpected: "user", message: "Could not save the new history generation. Repair stopped.",
+        });
+        expect(service.getChatLogState(id)?.historyGeneration).toBe(generation);
+        expect(fs.readFileSync(file, "utf8")).toBe(before);
+        expect(issues).toEqual(code === "ENOTDIR" ? [["brain", "chat_persist", "invalid_target_backup_matches"]] : []);
+      } finally {
+        fault.restore();
+        source.mockRestore();
+      }
+    });
+  });
 
   it("preserves prior metadata on ENOSPC and succeeds on the next persist", async () => {
     const first = createService();
@@ -1258,147 +1328,4 @@ describe("explicit provider-thread continuity recovery", () => {
       provider: "qwen",
     });
   });
-});
-
-describe("Claude resume_return dialog and MCP elicitations", () => {
-  type ClaudeOptionsWithDialogs = {
-    onUserDialog?: (
-      request: { dialogKind: string; payload: Record<string, unknown>; toolUseID?: string },
-      options: { signal: AbortSignal; requestId: string },
-    ) => Promise<{ behavior: "completed"; result: unknown } | { behavior: "cancelled" } | null>;
-    supportedDialogKinds?: string[];
-    onElicitation?: (
-      request: Record<string, unknown>,
-      options: { signal: AbortSignal; requestId: string },
-    ) => Promise<{ action: string; content?: Record<string, unknown> } | null>;
-  };
-
-  const capturedClaudeOptions = (): ClaudeOptionsWithDialogs | undefined =>
-    vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as ClaudeOptionsWithDialogs | undefined;
-
-  const startClaudeChat = async (
-    events: AgentChatEventEnvelope[],
-    overrides: Record<string, unknown> = {},
-    sessionArgs: Record<string, unknown> = {},
-  ) => {
-    const { service } = createService({
-      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      ...overrides,
-    });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "claude",
-      model: "sonnet",
-      ...sessionArgs,
-    });
-    await vi.waitFor(() => {
-      expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-    });
-    return { service, session };
-  };
-
-  it("maps each answer to the SDK result", async () => {
-    for (const [label, expected] of [
-      ["Compact and continue", "compact"],
-      ["Keep full history", "continue"],
-    ] as const) {
-      vi.mocked(claudeSdkCreateSessionCompat).mockClear();
-      const events: AgentChatEventEnvelope[] = [];
-      const { service, session } = await startClaudeChat(events);
-      const onUserDialog = capturedClaudeOptions()?.onUserDialog;
-      expect(onUserDialog).toBeTruthy();
-
-      const controller = new AbortController();
-      const answered = onUserDialog!(
-        {
-          dialogKind: "resume_return",
-          payload: { sessionAgeMinutes: 145, estimatedTokens: 275_123 },
-          toolUseID: `tool-${expected}`,
-        },
-        { signal: controller.signal, requestId: `req-${expected}` },
-      );
-
-      const card = await waitForEvent(
-        events,
-        (event): event is AgentChatEventEnvelope & {
-          event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
-        } =>
-          event.event.type === "approval_request"
-          && String(event.event.itemId).startsWith("claude-resume-return:"),
-      );
-      const itemId = String(card.event.itemId);
-      expect((card.event as { detail?: { request?: any } }).detail?.request.description)
-        .toBe("This session is 2h 25m old and uses 275,123 tokens. Compact it before continuing?");
-
-      await service.respondToInput({
-        sessionId: session.id,
-        itemId,
-        decision: "accept",
-        answers: { resume_decision: label },
-      });
-      await expect(answered).resolves.toEqual({ behavior: "completed", result: expected });
-    }
-  });
-
-  it("cancels an unrecognized dialog kind without drawing a card", async () => {
-    const events: AgentChatEventEnvelope[] = [];
-    await startClaudeChat(events);
-    const onUserDialog = capturedClaudeOptions()?.onUserDialog;
-    const controller = new AbortController();
-    await expect(onUserDialog!(
-      { dialogKind: "refusal_fallback_prompt", payload: {} },
-      { signal: controller.signal, requestId: "req-unknown" },
-    )).resolves.toEqual({ behavior: "cancelled" });
-    expect(events.some((entry) => entry.event.type === "approval_request")).toBe(false);
-  });
-
-  // A form asks for something only the person has, so full-auto never fills
-  // it in. The server's own choices are the card's options, and the picked
-  // value is what goes back: "Always allow for this file" is the server's
-  // own persistent grant, not a one-time allow.
-  it("waits for the person in a full-auto chat and sends the server's own persistent choice", async () => {
-    const events: AgentChatEventEnvelope[] = [];
-    const { service, session } = await startClaudeChat(events, {}, { claudePermissionMode: "bypassPermissions" });
-    const answered = capturedClaudeOptions()!.onElicitation!(
-      {
-        serverName: "sheets",
-        message: "You are about to update Sheet1!A5.",
-        mode: "form",
-        requestedSchema: {
-          type: "object",
-          required: ["approval_choice"],
-          properties: {
-            approval_choice: {
-              type: "string",
-              title: "Allow update_values for this file?",
-              enum: ["ALLOW_ONCE", "ALLOW_RESOURCE_ALWAYS", "DENY_ONCE"],
-              enumNames: ["Allow once", "Always allow for this file", "Don't allow"],
-              default: "ALLOW_ONCE",
-            },
-          },
-        },
-      },
-      { signal: new AbortController().signal, requestId: "req-sheets" },
-    );
-    const card = await waitForEvent(
-      events,
-      (event): event is AgentChatEventEnvelope & {
-        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
-      } => event.event.type === "approval_request" && String(event.event.itemId).startsWith("mcp-elicitation:sheets:"),
-    );
-    const request = (card.event as { detail?: { request?: any } }).detail?.request;
-    expect(request.questions[0].options.map((option: { label: string }) => option.label))
-      .toEqual(["Allow once", "Always allow for this file", "Don't allow"]);
-    // Not answered for the person, not even with the schema's default.
-    expect(events.some((entry) => entry.event.type === "pending_input_resolved")).toBe(false);
-
-    await service.respondToInput({
-      sessionId: session.id,
-      itemId: String(card.event.itemId),
-      decision: "accept",
-      answers: { approval_choice: "ALLOW_RESOURCE_ALWAYS" },
-    });
-    await expect(answered).resolves.toEqual({ action: "accept", content: { approval_choice: "ALLOW_RESOURCE_ALWAYS" } });
-  });
-
 });

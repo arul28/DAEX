@@ -1,4 +1,5 @@
 import { recordAccountErasure } from "./accountErasure";
+import { reportOperationalFailure } from "./operationalFailures";
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { fail, json } from "./cloud/http";
 import { reportCloudFailure } from "./cloud/store";
@@ -83,7 +84,10 @@ export async function handleAccountSelfDeleteRequest(
   }
 
   const secretKey = env.CLERK_SECRET_KEY?.trim();
-  if (!secretKey) return withCors(fail("unavailable", "DAEX can't delete accounts right now. Try again soon.", 503));
+  if (!secretKey) {
+    reportOperationalFailure("account.self_delete_unconfigured");
+    return withCors(fail("unavailable", "DAEX can't delete accounts right now. Try again soon.", 503));
+  }
 
   let status = 0;
   try {
@@ -98,6 +102,7 @@ export async function handleAccountSelfDeleteRequest(
   }
   if (status !== 200 && status !== 404) {
     console.warn("account.self_delete_failed", JSON.stringify({ status }));
+    if (status === 0 || status >= 500) reportOperationalFailure("account.self_delete_failed");
     return withCors(fail("unavailable", "DAEX couldn't delete your account. Try again in a minute.", 502));
   }
   try {

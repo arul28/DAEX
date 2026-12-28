@@ -44,6 +44,7 @@
  * after a restart the kept lane still shows and a new start goes on.
  */
 
+import { isLocalServiceDefect, reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { randomUUID } from "node:crypto";
 import type {
@@ -373,6 +374,13 @@ async function asleepSource(api: CloudApiClient, laneId: string, from: CloudKept
   };
 }
 
+function reportKeptFailure(step: "kept_lane" | "kept_chat" | "kept_cleanup", error: unknown): void {
+  if (isLocalServiceDefect(error)) reportBrainServiceProblem("cloud_restore", `${step}_defect`);
+  else if (error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+    reportBrainServiceProblem("cloud_restore", `${step}_bad_request`);
+  }
+}
+
 /** A release the server refused, with nothing deleted: the person wakes the computer and moves the lane live. */
 class ReleaseRefusedError extends Error {}
 
@@ -442,6 +450,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
       const kept = (await api.lanesWithoutComputer()).find((lane) => lane.laneId === source.laneId);
       if (kept) return kept;
       if (Date.now() >= deadline) {
+        reportBrainServiceProblem("cloud_restore", "released_lane_missing");
         throw new Error(`${BRAND.CLOUD_NAME} deleted the computer but doesn't list the lane yet. Open the lane again to move it from its saved copy.`);
       }
       await new Promise((resolve) => setTimeout(resolve, RELEASE_LIST_POLL_MS));
@@ -515,6 +524,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         } catch (error) {
           entry.state = "failed";
           entry.error = errorText(error);
+          reportKeptFailure("kept_chat", error);
           logger.warn("cloud.kept_lane_chat_restore_failed", { restoreId: record.restoreId, kind: row.kind, error: errorText(error) });
         }
         touch();
@@ -550,6 +560,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
           logger.warn("cloud.kept_lane_subagent_move_failed", { restoreId: record.restoreId, error: errorText(error) });
           // Refused: it is gone, saved here already, or on a computer that still has it. A retry would hear the same.
           if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) return;
+          reportKeptFailure("kept_chat", error);
           throw new Error(`${BRAND.NAME} couldn't move a subagent's saved transcript to this computer. The lane stays on ${BRAND.CLOUD_NAME} too: try again to go on.`);
         }
       });
@@ -574,6 +585,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         record.wakeInstead = true;
         logger.info("cloud.kept_lane_release_refused", { restoreId: record.restoreId });
       } else {
+        reportKeptFailure(record.step === "cleanup" ? "kept_cleanup" : record.step === "chats" ? "kept_chat" : "kept_lane", error);
         logger.warn("cloud.kept_lane_restore_failed", { restoreId: record.restoreId, step: record.step, error: errorText(error) });
       }
     } finally {

@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { IPty, IWindowsPtyForkOptions } from "node-pty";
 import type * as ptyNs from "node-pty";
+import { crashExit, reportChildExit } from "../../sentry/childExit";
 import type { Logger } from "../logging/logger";
 import { isEmbeddedAdeRuntime, killWindowsProcessTreeAsync } from "../shared/processExecution";
 import { resolveVerifiedWorkerForkTarget } from "../shared/layers/workerFork";
@@ -71,6 +72,8 @@ type HostChildState = {
    * keeps serving the PTYs it has but is never given a new one.
    */
   unresponsive?: boolean;
+  stopping?: boolean;
+  fatalReported?: boolean;
   stdoutTail: string;
   stderrTail: string;
 };
@@ -308,6 +311,12 @@ class RemotePty implements HostedPty {
     });
   }
 
+  // A host also owns pending spawns: those reject their ready promise
+  // and the spawn caller already reports them.
+  isLive(): boolean {
+    return this.spawned && !this.exited;
+  }
+
   markHostExited(exitCode: number | null): void {
     this.pendingRequests.length = 0;
     if (!this.readySettled) {
@@ -521,6 +530,8 @@ class SupervisedPtyHost {
   }
 
   disposeAll(): void {
+    // Windows disconnects the IPC channel before it ever calls stopChild.
+    for (const state of this.childrenByPty.values()) state.stopping = true;
     for (const [requestId, pending] of [...this.pendingSpawns.entries()]) {
       const settled = this.takePendingSpawn(requestId);
       settled?.reject(new Error("PTY host disposed before terminal spawn completed."));
@@ -729,6 +740,7 @@ class SupervisedPtyHost {
       return;
     }
     if (message.type === "fatal") {
+      childState.fatalReported = true;
       this.logger.error("pty.host_fatal", {
         error: message.error?.message ?? "Unknown error",
         code: message.error?.code ?? null,
@@ -737,6 +749,13 @@ class SupervisedPtyHost {
   }
 
   private handleExit(childState: HostChildState, code: number | null, signal: NodeJS.Signals | null): void {
+    // A requested PTY kill stays in the host until acknowledged or timed
+    // out. Report only if at least one other live terminal was lost.
+    if (!childState.stopping && !childState.fatalReported && !childState.child.killed
+      && [...childState.ptyIds].some((id) => !this.killTimers.has(id) && this.ptys.get(id)?.isLive())) {
+      const reason = code === 0 && !signal ? "clean_exit" : crashExit(code, signal);
+      if (reason) reportChildExit(`pty_${reason}`);
+    }
     this.logger.warn("pty.host_exited", {
       code,
       signal,
@@ -777,6 +796,7 @@ class SupervisedPtyHost {
   }
 
   private stopChild(childState: HostChildState, signal: NodeJS.Signals): void {
+    childState.stopping = true;
     try {
       if (!childState.child.killed) {
         childState.child.kill(signal);
