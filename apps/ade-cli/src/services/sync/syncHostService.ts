@@ -10920,7 +10920,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       }
       case "roster_chats_request": {
         if (!rosterFanout.enabled) break;
-        send(peer.ws, "roster_chats", await rosterFanout.chatPage(envelope.payload), envelope.requestId);
+        const page = await rosterFanout.chatPage(envelope.payload);
+        // A shared socket can outlive this host. A late empty page would end paging on the phone.
+        if (!isPeerLifecycleCurrent(peer, lifecycleGeneration) || !peer.authenticated) break;
+        send(peer.ws, "roster_chats", page, envelope.requestId);
         break;
       }
       case "macDesktop.streamAck": {
