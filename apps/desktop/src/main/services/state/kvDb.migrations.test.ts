@@ -571,9 +571,10 @@ describe.skipIf(!isCrsqliteAvailable())("kvDb migrations - CRR alteration failur
   it.each([16 * 1024 * 1024, null])("still repairs broken metadata with %s free bytes", (freeBytes) => {
     withNotes((db) => {
       // The companion exists at preflight but cannot serve compaction.
-      db.exec("drop table notes__crsql_pks; create table notes__crsql_pks (broken text)");
-      const { store, warnings } = migration(db, freeBytes);
+      db.exec("alter table notes__crsql_pks rename column __crsql_key to broken_key");
+      const { store, warnings, readFreeBytes } = migration(db, freeBytes);
       store.run(alter);
+      expect(readFreeBytes).toHaveBeenCalledTimes(1);
       expect(warnings).toContain("db.crr_alter_metadata_reset");
       db.exec("update notes set detail = 'repaired'");
       expect(db.prepare("select body from notes").get()?.body).toBe("edited");
