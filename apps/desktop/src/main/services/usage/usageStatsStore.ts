@@ -13,6 +13,8 @@ import type {
   AdeUsageModelSummary,
   AdeUsageProviderSummary,
 } from "../../../shared/types";
+import { assertStorageAnswering } from "../state/unansweringRoots";
+import { runUsageStatsReads, type DailyUsageRead, type UsageStatsRead } from "./usageStatsDbWorker";
 import type { AdeDb, SqlValue } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 import { calculateStreaks, localDayKey, localDayOffset } from "./localDay";
@@ -462,6 +464,58 @@ export function collectAdeDatabaseUsageStats(
 ): AdeDatabaseUsageStats | null {
   if (!db) return null;
 
+  const plan = usageStatsPlan(db, range, logger);
+  let next = plan.next();
+  while (!next.done) {
+    const read = next.value;
+    if (read.mode === "close") {
+      // The synchronous caller owns its existing connection.
+      next = plan.next();
+    } else {
+      next = plan.next(read.mode === "get"
+        ? safeGet(db, read.sql, read.params)
+        : safeAll(db, read.sql, read.params));
+    }
+  }
+  return next.value;
+}
+
+export async function collectAdeDatabaseUsageStatsAsync(
+  db: AdeDb,
+  range: AdeUsageStatsRange,
+  options: DailyUsageRead & { logger?: Pick<Logger, "debug"> },
+): Promise<AdeDatabaseUsageStats | null> {
+  const { dbPath, signal, logger } = options;
+  signal.throwIfAborted();
+  if (!dbPath || dbPath === ":memory:" || dbPath.startsWith("file::memory:")) {
+    return collectAdeDatabaseUsageStats(db, range, logger);
+  }
+  assertStorageAnswering(dbPath);
+  // Exercise the live handle's file identity guard without reading any tables.
+  // A project folder can move while the worker opens its own connection.
+  db.get("select 1");
+  // Daily snapshots must neither reuse nor overwrite the interactive streak cache.
+  const stats = await runUsageStatsReads(options, usageStatsPlan(null, range, logger));
+  signal.throwIfAborted();
+  db.get("select 1");
+  return stats;
+}
+
+function* readRows<T>(sql: string, params: SqlValue[] = []): Generator<UsageStatsRead, T[], unknown> {
+  return (yield { mode: "all", sql, params }) as T[];
+}
+
+function* readCount(sql: string, params: SqlValue[] = []): Generator<UsageStatsRead, { count: number } | null, unknown> {
+  return (yield { mode: "get", sql, params }) as { count: number } | null;
+}
+
+// Both callers use the same SQL, conditional scans and accounting rules.
+// Only the daily reader sends the yielded statements to another thread.
+function* usageStatsPlan(
+  cacheKey: AdeDb | null,
+  range: AdeUsageStatsRange,
+  logger?: Pick<Logger, "debug">,
+): Generator<UsageStatsRead, AdeDatabaseUsageStats, unknown> {
   const aiRange = rangeClause("timestamp", range);
   const sessionRange = rangeClause("started_at", range);
   const eventRange = rangeClause("occurred_at", range);
@@ -478,7 +532,7 @@ export function collectAdeDatabaseUsageStats(
    * integers plus a day bitmap; nothing here can name the lane or say what it
    * was doing.
    */
-  const tombstones = safeAll<LaneUsageTombstoneRow>(db, "select * from lane_usage_tombstones");
+  const tombstones = yield* readRows<LaneUsageTombstoneRow>("select * from lane_usage_tombstones");
   const untilDay = localDayKey(range.until);
   const sinceDay = range.since ? localDayKey(range.since) : null;
   /**
@@ -521,7 +575,7 @@ export function collectAdeDatabaseUsageStats(
   const tombstoneActiveDays = tombstones.flatMap((tombstone) =>
     decodeActiveDayKeys(tombstone.first_active_day, tombstone.active_day_bits));
 
-  const aiRows = safeAll<{
+  const aiRows = yield* readRows<{
     feature: string;
     provider: string;
     model: string | null;
@@ -530,7 +584,7 @@ export function collectAdeDatabaseUsageStats(
     output_tokens: number;
     duration_ms: number;
     successes: number;
-  }>(db, `
+  }>(`
     select feature, provider, model, count(*) calls,
            sum(coalesce(input_tokens, 0)) input_tokens,
            sum(coalesce(output_tokens, 0)) output_tokens,
@@ -541,7 +595,7 @@ export function collectAdeDatabaseUsageStats(
      group by feature, provider, model
   `, aiRange.params);
 
-  const sessionRows = safeAll<{
+  const sessionRows = yield* readRows<{
     id: string;
     lane_id: string;
     tool_type: string | null;
@@ -550,14 +604,14 @@ export function collectAdeDatabaseUsageStats(
     started_at: string;
     ended_at: string | null;
     active_date: string | null;
-  }>(db, `
+  }>(`
     select id, lane_id, tool_type, resume_metadata_json, chat_session_id, started_at, ended_at,
            date(started_at, 'localtime') active_date
       from terminal_sessions
      where ${sessionRange.sql} and ${RAN_IN_DAEX_SQL}
   `, sessionRange.params);
 
-  const deltaRows = safeAll<{
+  const deltaRows = yield* readRows<{
     lane_id: string;
     lane_name: string | null;
     started_at: string;
@@ -565,7 +619,7 @@ export function collectAdeDatabaseUsageStats(
     files_changed: number;
     insertions: number;
     deletions: number;
-  }>(db, `
+  }>(`
     select d.lane_id, l.name lane_name, d.started_at,
            date(d.started_at, 'localtime') active_date,
            d.files_changed, d.insertions, d.deletions
@@ -574,11 +628,11 @@ export function collectAdeDatabaseUsageStats(
      where ${deltaRange.sql}
   `, deltaRange.params);
 
-  const clientDailyRows = safeAll<{
+  const clientDailyRows = yield* readRows<{
     active_date: string | null;
     client_surface: AdeUsageClientSurface;
     interactions: number;
-  }>(db, `
+  }>(`
     select date(occurred_at, 'localtime') active_date,
            client_surface,
            count(*) interactions
@@ -603,13 +657,13 @@ export function collectAdeDatabaseUsageStats(
   // temp-B-tree `count(distinct ...)` pass across `usage_events`.
   const clientRows = clientDailyScanCount === 0
     ? []
-    : safeAll<{
+    : yield* readRows<{
         client_surface: AdeUsageClientSurface;
         interactions: number;
         active_days?: number;
         sessions: number;
         last_active_at: string | null;
-      }>(db, `
+      }>(`
         select client_surface, count(*) interactions,
                ${clientDailyCapped ? "count(distinct date(occurred_at, 'localtime')) active_days," : ""}
                count(distinct session_id) sessions,
@@ -634,14 +688,14 @@ export function collectAdeDatabaseUsageStats(
 
   const interactionRows = clientDailyScanCount === 0
     ? []
-    : safeAll<{ action: string; count: number }>(db, `
+    : yield* readRows<{ action: string; count: number }>(`
         select action, count(*) count
           from usage_events
          where ${eventRange.sql}
          group by action
       `, eventRange.params);
 
-  const operationRows = safeAll<{ kind: string; count: number }>(db, `
+  const operationRows = yield* readRows<{ kind: string; count: number }>(`
     select kind, count(*) count
       from operations
      where ${operationRange.sql}
@@ -650,11 +704,11 @@ export function collectAdeDatabaseUsageStats(
      group by kind
   `, operationRange.params);
   const operationCounts = new Map(operationRows.map((row) => [row.kind, int(row.count)]));
-  const operationDailyRows = safeAll<{
+  const operationDailyRows = yield* readRows<{
     active_date: string | null;
     kind: string;
     operations: number;
-  }>(db, `
+  }>(`
     select date(started_at, 'localtime') active_date,
            kind,
            count(*) operations
@@ -679,7 +733,7 @@ export function collectAdeDatabaseUsageStats(
   // provider, and these rows are what fills a day the provider ledgers could
   // not see; without the provider column that fill would raise the day's total
   // while contributing to no series, so the bars would not add up to the line.
-  const aiDailyRows = safeAll<{
+  const aiDailyRows = yield* readRows<{
     active_date: string | null;
     provider: string | null;
     input_tokens: number;
@@ -687,7 +741,7 @@ export function collectAdeDatabaseUsageStats(
     duration_ms: number;
     calls: number;
     has_tokens?: number;
-  }>(db, `
+  }>(`
     select date(timestamp, 'localtime') active_date,
            provider,
            sum(max(0, cast(coalesce(input_tokens, 0) as integer))) input_tokens,
@@ -742,7 +796,7 @@ export function collectAdeDatabaseUsageStats(
     }
     activeDateRows = [...activeSet].sort().map((active_date) => ({ active_date }));
   } else {
-    activeDateRows = safeAll<{ active_date: string }>(db, `
+    activeDateRows = yield* readRows<{ active_date: string }>(`
       select active_date
         from (
           select date(timestamp, 'localtime') active_date
@@ -789,12 +843,12 @@ export function collectAdeDatabaseUsageStats(
   // most one row per calendar day.
   const streakCacheKey = localDayKey(range.until) || "unknown";
   const nowMs = Date.now();
-  const streakCache = streakCaches.get(db);
+  const streakCache = cacheKey ? streakCaches.get(cacheKey) : undefined;
   let streakDates: string[];
   if (streakCache && streakCache.key === streakCacheKey && streakCache.expiresAtMs > nowMs) {
     streakDates = streakCache.dates;
   } else {
-    streakDates = safeAll<{ active_date: string }>(db, `
+    streakDates = (yield* readRows<{ active_date: string }>(`
       select active_date
         from (
           select date(timestamp, 'localtime') active_date
@@ -819,12 +873,12 @@ export function collectAdeDatabaseUsageStats(
         )
        where active_date is not null
        order by active_date
-    `).map((row) => row.active_date);
+    `)).map((row) => row.active_date);
     // Unfiltered, and inside the value that gets memoized: streaks are a
     // lifetime property, and a day added after the cache was written would be
     // dropped on the very next read.
     streakDates = [...streakDates, ...tombstoneActiveDays];
-    streakCaches.set(db, { key: streakCacheKey, expiresAtMs: nowMs + STREAK_CACHE_TTL_MS, dates: streakDates });
+    if (cacheKey) streakCaches.set(cacheKey, { key: streakCacheKey, expiresAtMs: nowMs + STREAK_CACHE_TTL_MS, dates: streakDates });
   }
 
   const activityCounts = new Map(interactionRows.map((row) => [row.action, int(row.count)]));
@@ -874,12 +928,14 @@ export function collectAdeDatabaseUsageStats(
     activityCounts.set(kind, Math.max(activityCounts.get(kind) ?? 0, count));
   }
 
-  const activeLaneRow = safeGet<{ count: number }>(db, "select count(*) count from lanes where archived_at is null");
-  const laneCreatedRow = safeGet<{ count: number }>(db, `select count(*) count from lanes where ${rangeClause("created_at", range).sql}`, rangeClause("created_at", range).params);
-  const laneArchivedRow = safeGet<{ count: number }>(db, `select count(*) count from lanes where archived_at is not null and ${rangeClause("archived_at", range).sql}`, rangeClause("archived_at", range).params);
-  const artifactRow = safeGet<{ count: number }>(db, `select count(*) count from computer_use_artifacts where ${artifactRange.sql}`, artifactRange.params);
-  const automationRow = safeGet<{ count: number }>(db, `select count(*) count from automation_runs where ${rangeClause("started_at", range).sql}`, rangeClause("started_at", range).params);
-  const workerRow = safeGet<{ count: number }>(db, `select count(*) count from worker_agent_runs where ${rangeClause("created_at", range).sql}`, rangeClause("created_at", range).params);
+  const activeLaneRow = yield* readCount("select count(*) count from lanes where archived_at is null");
+  const laneCreatedRow = yield* readCount(`select count(*) count from lanes where ${rangeClause("created_at", range).sql}`, rangeClause("created_at", range).params);
+  const laneArchivedRow = yield* readCount(`select count(*) count from lanes where archived_at is not null and ${rangeClause("archived_at", range).sql}`, rangeClause("archived_at", range).params);
+  const artifactRow = yield* readCount(`select count(*) count from computer_use_artifacts where ${artifactRange.sql}`, artifactRange.params);
+  const automationRow = yield* readCount(`select count(*) count from automation_runs where ${rangeClause("started_at", range).sql}`, rangeClause("started_at", range).params);
+  const workerRow = yield* readCount(`select count(*) count from worker_agent_runs where ${rangeClause("created_at", range).sql}`, rangeClause("created_at", range).params);
+
+  yield { mode: "close" };
 
   const providersByName = new Map<string, AdeUsageProviderSummary>();
   const modelsByKey = new Map<string, AdeUsageModelSummary>();
