@@ -5494,6 +5494,36 @@ type LocalPendingInputDeliver = (response: {
   responseText?: string | null;
 }) => Promise<void>;
 
+/** Provider messages can echo field keys and answers. Only describe the local inputs to the serializer. */
+function openCodeFormFailureDetails(
+  error: unknown,
+  fields: readonly OpenCodeFormField[],
+  answer: Parameters<LocalPendingInputDeliver>[0],
+) {
+  try {
+    const message = error instanceof Error ? error.message : "";
+    const key = typeof message === "string" && /^missing required form field: (.+)$/i.exec(message)?.[1];
+    if (key) {
+      const field = fields.find((candidate) => candidate.key === key);
+      if (!field || field.type === "external") return { reason: "missing_required", fieldKind: "unmapped" };
+      return {
+        reason: "missing_required",
+        fieldKind: field.hidden ? "hidden" : field.when?.length ? "conditional" : "visible",
+        inputState: ownQuestionValue(answer.normalizedAnswers, key)?.length ? "normalized"
+          : answer.responseText?.trim() ? "freeform_fallback" : "absent",
+      };
+    }
+    switch (asRecord(error)?._tag) {
+      case "FormInvalidAnswerError": return { reason: "invalid_answer" };
+      case "FormAlreadySettledError": return { reason: "already_settled" };
+      case "FormNotFoundError": return { reason: "not_found" };
+    }
+  } catch {
+    // Diagnostics must never replace a delivery error.
+  }
+  return { reason: "other" };
+}
+
 type CursorPermissionWaiter =
   {
     toolName: string;
@@ -54089,9 +54119,8 @@ export function createAgentChatService(args: {
           return;
         }
         logger.warn("agent_chat.opencode_question_reply_failed", {
-          sessionId: managed.session.id,
-          formId: form.id,
-          error: error instanceof Error ? error.message : String(error),
+          operation: answer.decision === "decline" || answer.decision === "cancel" ? "cancel" : "reply",
+          ...openCodeFormFailureDetails(error, form.fields, answer),
         });
         throw new Error(`OpenCode didn't take this answer: ${error instanceof Error ? error.message : String(error)}`);
       } finally {
@@ -105167,7 +105196,12 @@ export function createAgentChatService(args: {
           // Settled meanwhile (the provider decided it elsewhere, or a Stop):
           // that close wrote the receipt, so there is nothing to reopen.
           if (managed.localPendingInputs.get(itemId) !== localPending) return;
-          logger.warn("agent_chat.pending_input_delivery_failed", {
+          const openCodeForm = localPending.request.source === "opencode" && localPending.request.providerMetadata?.openCodeForm === true;
+          logger.warn("agent_chat.pending_input_delivery_failed", openCodeForm ? {
+            source: "opencode",
+            stage: "form",
+            outcome: "retryable",
+          } : {
             sessionId,
             itemId,
             source: localPending.request.source,
