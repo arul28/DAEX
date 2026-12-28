@@ -59,13 +59,13 @@ export function useSponsoredViewer(instanceId: string | null, enabled: boolean):
 /**
  * ADE Free Models run only while someone has the chat open in ADE: the
  * account server serves a chat's requests while its viewer record (this
- * report, `/cloud/free-models/seen`) is at most 10 minutes old. Sent at once
+ * report, `/cloud/free-models/seen`) is at most 15 minutes old. Sent at once
  * when the chat opens, then every 4 minutes, only while the window and the
  * pane are visible and the account said yes to the sheet. Account level, by
  * chat id: no pin, so it is the same for a chat on any machine.
  */
 const FREE_MODEL_SEEN_EVERY_MS = 4 * 60_000;
-/** A send first reports a look this old, so its first request is not refused as unwatched (well inside the server's 10-minute freshness window). */
+/** A send first reports a look this old, so its first request is not refused as unwatched (well inside the server's 15-minute freshness window). */
 const FREE_MODEL_SEEN_BEFORE_SEND_MS = 4 * 60_000;
 /** How long a send waits for that report before it goes anyway (the server then decides). */
 const FREE_MODEL_SEEN_SEND_WAIT_MS = 3_000;
