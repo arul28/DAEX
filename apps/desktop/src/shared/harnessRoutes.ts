@@ -22,6 +22,7 @@
 import { encodeOpenCodeRegistryId, getModelById } from "./modelRegistry";
 import { isOpenCodeHouseProvider } from "./opencodeProviders";
 import {
+  CLAUDE_NATIVE_ONLY,
   HARNESS_PRESET_BODIES,
   type HarnessPresetBody,
   type HarnessPresetSource,
@@ -328,7 +329,6 @@ export const NON_ROUTABLE_KEY_PROVIDERS: ReadonlySet<string> = new Set([
 /** The protocol the proxy speaks upstream for a lent login
  (every other provider: OpenAI chat). */
 const LENT_UPSTREAM_PROTOCOL: Partial<Record<string, RouteProtocol>> = {
-  claude: "anthropic",
   codex: "openai-responses",
 };
 
@@ -367,6 +367,7 @@ export function resolveHarnessRoute(args: {
     if (reason) return { kind: "impossible", reason };
   }
   if (source.kind === "subscription" || source.kind === "account") {
+    if (!isHarnessPresetSubscriptionProvider(source.provider)) return { kind: "impossible", reason: CLAUDE_NATIVE_ONLY };
     // A subscription in another harness runs through the proxy on the login the
     // provider's own CLI already has, lent to it. The harness talks to the
     // proxy in its own protocol.

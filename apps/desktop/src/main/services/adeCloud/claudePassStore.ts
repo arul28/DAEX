@@ -1,25 +1,4 @@
-/**
- * Claude passes for ADE Cloud, as the account vault keeps them.
- *
- * A pass is one `claude setup-token` token: one approve by the person, for
- * cloud computers only, for about a year (cloudClaudeSignIn.ts makes it).
- * The person keeps one pass for each Claude account.
- *
- * - One vault item per pass: scope `all`, kind `provider_login`, key
- *   `claude-pass/<12 random hex>`. The key is plain text on the relay, so it
- *   holds no email and no hash of one; the email is inside the sealed value.
- * - A Renew, or a new approve for an email that has a pass, overwrites that
- *   pass's key. So keys grow with accounts, never with time.
- * - The single item of older versions (`integration/cloud-claude-token`)
- *   becomes the pass `claude-pass/legacy`. The fixed key means two computers
- *   that adopt it at once write one item.
- *
- * No function here returns, logs or throws with a token in it. Status
- * summaries carry dates, labels and keys only.
- */
-
-import { createHash, randomBytes } from "node:crypto";
-import os from "node:os";
+/** Read-only summaries and removal of the account's retired Claude passes. */
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import type {
   ClaudePassCheck,
@@ -39,7 +18,7 @@ import {
   claudePassPayload,
   parseCloudSignIn,
 } from "../../../shared/cloudSignIns";
-import { CLAUDE_PASS_KEY_PREFIX, CLAUDE_PASS_LEGACY_KEY, isClaudePassKey } from "../../../shared/types/providerLogins";
+import { CLAUDE_PASS_KEY_PREFIX, CLAUDE_PASS_LEGACY_KEY } from "../../../shared/types/providerLogins";
 
 // The pass's stored form is shared with the account server (shared/cloudSignIns.ts).
 export { CLAUDE_PASS_LIFETIME_MS, CLAUDE_PASS_VAULT_KIND, type ClaudePassPayload };
@@ -50,25 +29,11 @@ export const CLAUDE_PASS_ENDING_SOON_MS = 14 * DAY_MS;
 
 type Logger = { warn?(event: string, meta?: Record<string, unknown>): void } | null | undefined;
 
-/** The computer an approve ran on, as a pass records it. */
-export type ClaudePassMachineStamp = { machineKey12: string; label: string };
-
-/**
- * The account vault reduced to Claude passes. Null-safe callers build it only when signed in.
- *
- * The vault writes on this computer first and sends the write to the account
- * after (accountCacheStore.ts). So a `set` that answers true is not yet in
- * the account: `upload` sends it now, and `uploadState` says where it is.
- */
 export type ClaudePassVault = {
   /** Every pass key the vault knows, with tombstones (a removed pass). */
   list(): Array<{ key: string; deleted: boolean; readable?: boolean; revision?: string }>;
   get(key: string): string | null;
-  /** With `expectedRevision`: only while the item is still that revision, here and in the account. */
-  set(key: string, value: string, options?: { expectedAccountUserId?: string; expectedRevision?: string }): boolean;
   remove(key: string, options?: { expectedAccountUserId?: string }): boolean;
-  /** Sends what waits, and pulls; false when the account could not be reached. */
-  upload?(): Promise<boolean>;
   /** Where a pass's last write is. Without it, every pass counts as in the account. */
   uploadState?(key: string): ClaudePassUpload;
 };
@@ -77,24 +42,15 @@ export type ClaudePassVault = {
 export type ClaudePassVaultStoreLike = {
   list(scope?: string): Array<{ kind: string; key: string; deleted?: boolean; readable?: boolean; revision?: string }>;
   get(scope: string, kind: typeof CLAUDE_PASS_VAULT_KIND, key: string): string | null;
-  set(
-    scope: string,
-    kind: typeof CLAUDE_PASS_VAULT_KIND,
-    key: string,
-    value: string,
-    options?: { expectedAccountUserId?: string; expectedRevision?: string },
-  ): boolean;
   remove(scope: string, kind: typeof CLAUDE_PASS_VAULT_KIND, key: string, options?: { expectedAccountUserId?: string }): boolean;
-  sync?(): Promise<string>;
   pendingKeys?(scope: string, kind: typeof CLAUDE_PASS_VAULT_KIND): string[];
-  /** Writes the account service refused for themselves (kept here, retried hourly). */
   parkedKeys?(scope: string, kind: typeof CLAUDE_PASS_VAULT_KIND): string[];
 };
 
 export function claudePassVaultFromStore(store: ClaudePassVaultStoreLike): ClaudePassVault {
   return {
     list: () => store.list(ACCOUNT_SCOPE_ALL)
-      .filter((row) => row.kind === CLAUDE_PASS_VAULT_KIND && isClaudePassKey(row.key))
+      .filter((row) => row.kind === CLAUDE_PASS_VAULT_KIND && row.key.startsWith(CLAUDE_PASS_KEY_PREFIX))
       .map((row) => ({
         key: row.key,
         deleted: row.deleted === true,
@@ -102,59 +58,13 @@ export function claudePassVaultFromStore(store: ClaudePassVaultStoreLike): Claud
         ...(row.revision !== undefined ? { revision: row.revision } : {}),
       })),
     get: (key) => store.get(ACCOUNT_SCOPE_ALL, CLAUDE_PASS_VAULT_KIND, key),
-    set: (key, value, options) => store.set(ACCOUNT_SCOPE_ALL, CLAUDE_PASS_VAULT_KIND, key, value, options),
     remove: (key, options) => store.remove(ACCOUNT_SCOPE_ALL, CLAUDE_PASS_VAULT_KIND, key, options),
-    upload: async () => (store.sync ? (await store.sync()) === "ready" : true),
     uploadState: (key) => {
       if (store.parkedKeys?.(ACCOUNT_SCOPE_ALL, CLAUDE_PASS_VAULT_KIND).includes(key)) return "refused";
       if (store.pendingKeys?.(ACCOUNT_SCOPE_ALL, CLAUDE_PASS_VAULT_KIND).includes(key)) return "pending";
       return "account";
     },
   };
-}
-
-/** How long a save waits for the account before it reports "only on this computer". */
-export const CLAUDE_PASS_UPLOAD_WAIT_MS = 15_000;
-
-/**
- * Sends a just-saved pass to the account, waiting at most `waitMs`, and says
- * where it is. Never throws. A pass that did not arrive stays in this
- * computer's vault queue: "pending" is retried on every sync, "refused" every
- * hour (accountCacheStore.ts), so it is not lost.
- */
-export async function uploadClaudePass(
-  vault: ClaudePassVault,
-  key: string,
-  options: { waitMs?: number; logger?: Logger } = {},
-): Promise<ClaudePassUpload> {
-  if (vault.upload) {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      await Promise.race([
-        vault.upload(),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, options.waitMs ?? CLAUDE_PASS_UPLOAD_WAIT_MS);
-          timer.unref?.();
-        }),
-      ]);
-    } catch (error) {
-      options.logger?.warn?.("claude_pass.upload_threw", { reason: error instanceof Error ? error.name : "unknown" });
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-  let state: ClaudePassUpload = "account";
-  try {
-    state = vault.uploadState?.(key) ?? "account";
-  } catch {
-    state = "pending";
-  }
-  if (state !== "account") options.logger?.warn?.("claude_pass.not_in_account", { key, state });
-  return state;
-}
-
-function newClaudePassKey(random: () => string = () => randomBytes(6).toString("hex")): string {
-  return `${CLAUDE_PASS_KEY_PREFIX}${random()}`;
 }
 
 function finite(value: unknown): number | null {
@@ -226,89 +136,6 @@ export function listClaudePasses(vault: ClaudePassVault): StoredPass[] {
   return passes.sort((a, b) => (b.pass.renewedAt ?? b.pass.createdAt) - (a.pass.renewedAt ?? a.pass.createdAt));
 }
 
-/**
- * The key a new pass is saved under: the renewed pass, else the pass of the
- * same email (one pass per account), else a new random key.
- */
-function chooseClaudePassKey(
-  passes: readonly StoredPass[],
-  args: { email: string | null; renewKey?: string | null },
-  newKey: () => string = newClaudePassKey,
-): string {
-  if (args.renewKey && passes.some((entry) => entry.key === args.renewKey)) return args.renewKey;
-  const sameAccount = args.email ? passes.find((entry) => sameClaudeEmail(entry.pass.account.email, args.email)) : null;
-  return sameAccount?.key ?? newKey();
-}
-
-/** The payload a save writes; a pass it replaces keeps its creation date. */
-function buildClaudePass(
-  previous: ClaudePassPayload | null,
-  args: {
-    token: string;
-    email: string | null;
-    check: ClaudePassCheck;
-    labelSource: ClaudePassLabelSource;
-    madeOn: ClaudePassMachineStamp | null;
-    now: number;
-  },
-): ClaudePassPayload {
-  return claudePassPayload({
-    token: args.token,
-    account: { email: trimmedEmail(args.email), check: args.check, labelSource: args.labelSource },
-    createdAt: previous?.createdAt ?? args.now,
-    renewedAt: previous ? args.now : null,
-    madeOn: args.madeOn,
-  });
-}
-
-/**
- * Keeps one pass. Returns its key, or null when the account refused the
- * write. Other passes of the same email are removed, so two computers that
- * saved one account at once end with one pass.
- */
-export function saveClaudePass(
-  vault: ClaudePassVault,
-  args: {
-    token: string;
-    email: string | null;
-    check: ClaudePassCheck;
-    labelSource: ClaudePassLabelSource;
-    renewKey?: string | null;
-    madeOn: ClaudePassMachineStamp | null;
-    now?: number;
-    expectedAccountUserId?: string;
-    newKey?: () => string;
-  },
-  logger?: Logger,
-): string | null {
-  const now = args.now ?? Date.now();
-  const passes = listClaudePasses(vault);
-  const key = chooseClaudePassKey(passes, { email: args.email, renewKey: args.renewKey }, args.newKey);
-  const previous = passes.find((entry) => entry.key === key)?.pass ?? null;
-  const payload = buildClaudePass(previous, { ...args, now });
-  const writeOptions = args.expectedAccountUserId ? { expectedAccountUserId: args.expectedAccountUserId } : undefined;
-  let ok = false;
-  try {
-    ok = vault.set(key, JSON.stringify(payload), writeOptions);
-  } catch (error) {
-    logger?.warn?.("claude_pass.save_threw", { reason: error instanceof Error ? error.name : "unknown" });
-    return null;
-  }
-  if (!ok) {
-    logger?.warn?.("claude_pass.save_refused", { key });
-    return null;
-  }
-  for (const entry of passes) {
-    if (entry.key === key || !payload.account.email || !sameClaudeEmail(entry.pass.account.email, payload.account.email)) continue;
-    try {
-      vault.remove(entry.key, writeOptions);
-    } catch (error) {
-      logger?.warn?.("claude_pass.duplicate_remove_threw", { reason: error instanceof Error ? error.name : "unknown" });
-    }
-  }
-  return key;
-}
-
 /** Removes every pass (the old Settings card's Remove). False when the account refused one. */
 export function removeAllClaudePasses(vault: ClaudePassVault, logger?: Logger): boolean {
   let ok = true;
@@ -348,36 +175,6 @@ function planLegacyClaudePass(args: {
   if (args.passes.some((entry) => entry.pass.token === legacy.token)) return null;
   const savedAt = legacy.savedAt > 0 ? legacy.savedAt : args.now;
   return claudePassPayload({ token: legacy.token, createdAt: savedAt });
-}
-
-/**
- * Writes the legacy pass when `planLegacyClaudePass` says so. Not called yet:
- * the vault tick calls it once P5's service pass has a hook (P6 step 2).
- * True when it wrote the pass.
- */
-export function adoptLegacyClaudePass(
-  vault: ClaudePassVault,
-  legacyRaw: string | null | undefined,
-  options: { now?: number; expectedAccountUserId?: string } = {},
-  logger?: Logger,
-): boolean {
-  const payload = planLegacyClaudePass({
-    legacyRaw,
-    passKeys: vault.list(),
-    passes: listClaudePasses(vault),
-    now: options.now ?? Date.now(),
-  });
-  if (!payload) return false;
-  try {
-    return vault.set(
-      CLAUDE_PASS_LEGACY_KEY,
-      JSON.stringify(payload),
-      options.expectedAccountUserId ? { expectedAccountUserId: options.expectedAccountUserId } : undefined,
-    );
-  } catch (error) {
-    logger?.warn?.("claude_pass.legacy_adopt_threw", { reason: error instanceof Error ? error.name : "unknown" });
-    return false;
-  }
 }
 
 function dateLabel(ms: number): string {
@@ -422,10 +219,7 @@ export function summarizeClaudePass(
   };
 }
 
-/**
- * Every pass for the status, newest first. Until the vault tick adopts the
- * single item of older versions, it shows as the legacy pass it will become.
- */
+/** Show the single item from older releases without writing a replacement. */
 export function readClaudePassSummaries(
   vault: ClaudePassVault,
   legacyRaw: string | null | undefined,
@@ -452,26 +246,4 @@ export function readClaudePassSummaries(
     if (!row.deleted && !readKeys.has(row.key)) summaries.push({ key: row.key, unreadable: true });
   }
   return summaries;
-}
-
-/**
- * This computer as a pass records it: the first 12 hex of the machine key's
- * hash (P5's `origin12`) and the name the machine directory shows. Null when
- * the identity can't be read; a pass is still saved without it.
- */
-export async function localClaudePassMachine(): Promise<ClaudePassMachineStamp | null> {
-  try {
-    const { getOrCreateLocalAccountMachineIdentity } = await import("../account/localMachineIdentity");
-    const identity = getOrCreateLocalAccountMachineIdentity();
-    let label = os.hostname();
-    try {
-      const { resolveDeviceDisplayName } = await import("../../../../../ade-cli/src/services/sync/deviceRegistryService");
-      label = resolveDeviceDisplayName().trim() || label;
-    } catch {
-      // The hostname stands in.
-    }
-    return { machineKey12: createHash("sha256").update(identity.machineKey).digest("hex").slice(0, 12), label };
-  } catch {
-    return null;
-  }
 }

@@ -10,7 +10,7 @@ import { Banner } from "../../ui/notice";
 import { availableProviderDescriptors } from "../providers/descriptors";
 import type { ProviderDescriptor } from "../providers/types";
 import { providerListMark } from "../providers/ProviderTileView";
-import { accountPassUse, accountUnreadable, adeCloudTile, cloudSignInsOn } from "../providers/cloud/adeCloudSignInModel";
+import { accountUnreadable, adeCloudTile, cloudSignInsOn } from "../providers/cloud/adeCloudSignInModel";
 import { useAdeCloudSignIns } from "../providers/cloud/useAdeCloudSignIns";
 import { SettingsToggle } from "../primitives/SettingsControls";
 import { adeCloudSettingsSearch } from "../SettingsMachineScope";
@@ -107,14 +107,6 @@ export function describeCloudGithubSignIn(args: {
   };
 }
 
-/** Claude's row: how Claude gets on ADE Cloud, then what its pass needs (none yet, ended, off). */
-function claudePassLine(tile: { row: string; facts: readonly { text: string }[] }): string {
-  const lead = `Uses a Claude pass on ${BRAND.CLOUD_NAME}, not a sign-in.`;
-  // C1: no pass yet. The tile's own words ("Approve a Claude pass…") would say "Claude pass" twice.
-  const next = tile.row === "C1" ? "Approve one to use Claude there." : tile.facts[0]?.text ? `${tile.facts[0].text}.` : "";
-  return next ? `${lead} ${next}` : lead;
-}
-
 /**
  * The accounts cloud computers sign in with, one row per provider, in plain
  * words: which account, where the sign-in came from, and whether it's ready.
@@ -127,11 +119,10 @@ function claudePassLine(tile: { row: string; facts: readonly { text: string }[] 
  */
 export function CloudSignIns() {
   const signIns = useAdeCloudSignIns();
-  const { account, cloud, saved, signInStatus, keyringIsThisComputer, accountPin } = signIns;
+  const { account, cloud, saved, keyringIsThisComputer, accountPin } = signIns;
   const accountApp = useGithubAccountApp();
   const navigate = useNavigate();
   const location = useLocation();
-  const passUse = useMemo(() => accountPassUse(signInStatus?.passes), [signInStatus?.passes]);
   const descriptors = useMemo(
     () => availableProviderDescriptors().filter((descriptor): descriptor is ProviderDescriptor & { id: ProviderLoginProvider } => isProviderLoginProvider(descriptor.id)),
     [],
@@ -140,12 +131,10 @@ export function CloudSignIns() {
     const now = Date.now();
     return descriptors.map((descriptor) => ({
       descriptor,
-      tile: adeCloudTile({ provider: descriptor.id, account, cloud, saved, keyringIsThisComputer, passUse, now }),
+      tile: adeCloudTile({ provider: descriptor.id, account, cloud, saved, keyringIsThisComputer, now }),
     }));
-  }, [account, cloud, descriptors, keyringIsThisComputer, passUse, saved]);
+  }, [account, cloud, descriptors, keyringIsThisComputer, saved]);
   const ready = rows.filter((row) => row.tile.state === "connected");
-  // Claude reaches ADE Cloud through a Claude pass, not a shared sign-in. Until
-  // one is on it gets its own row saying so, not a chip under "Not signed in".
   const pass = rows.find((row) => row.descriptor.id === "claude" && (row.tile.state === "sign-in" || row.tile.state === "unknown")) ?? null;
   const rest = rows.filter((row) => row.tile.state !== "connected" && row !== pass);
   const on = cloudSignInsOn(account);
@@ -272,7 +261,7 @@ export function CloudSignIns() {
                     <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(pass.descriptor, 22)}</span>
                     <span className="adecd-signin-text">
                       <b>{pass.descriptor.label}</b>
-                      <span className="adecd-signin-wrap">{claudePassLine(pass.tile)}</span>
+                      <span className="adecd-signin-wrap">Sign in to Claude Code separately on each computer.</span>
                     </span>
                     <span
                       className="kit-dot"

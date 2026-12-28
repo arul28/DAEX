@@ -37,7 +37,6 @@ import {
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 import { openExternalUrl } from "../../lib/externalLinks";
-import { isHarnessPresetAccountProvider, type HarnessPresetAccountProvider } from "../../../../desktop/src/shared/harnessPresets";
 import { getMachineProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import {
   captureFeatureUsedAnalytics,
@@ -48,9 +47,7 @@ export const PROXY_AUTH_TIMEOUT_MS = 5 * 60_000;
 export const PROXY_AUTH_POLL_INTERVAL_MS = 1_000;
 /**
  * The longest a running proxy waits between passes that re-lend this machine's
- * logins. Each pass reads a file per Codex account and one Keychain item per
- * Claude account. The next pass is aimed earlier when a lent token enters its
- * renew window first (Claude Code renews only in its last ~2 minutes).
+ * logins. The next pass runs sooner when a token enters its renewal window.
  */
 export const PROXY_BORROW_KEEPER_INTERVAL_MS = 10 * 60_000;
 const PROXY_BORROW_KEEPER_MIN_DELAY_MS = 5_000;
@@ -59,7 +56,6 @@ const PROXY_BORROW_KEEPER_MIN_DELAY_MS = 5_000;
  * pinned CLI still downloading), the next pass waits this long, doubling up to
  * the regular interval: retrying at the floor would spawn the provider's CLI
  * every few seconds for as long as the failure lasts (Codex's window is a day).
- * 30 s still lands two tries inside Claude Code's ~110 s renew window.
  */
 const PROXY_BORROW_KEEPER_RETRY_MS = 30_000;
 
@@ -100,7 +96,7 @@ export type ProxyServiceOptions = {
    * scope at wiring time. Omitted in isolated CLI tests.
    */
   getAnalytics?: () => FeatureAnalytics | null | undefined;
-  /** The Claude and Codex accounts whose logins the proxy may borrow. */
+  /** The Codex accounts whose logins the proxy may borrow. */
   listBorrowableAccounts?: () => BorrowableAccount[];
   /** Replaces the login sync in tests. */
   syncLogins?: typeof syncBorrowedLogins;
@@ -135,8 +131,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function requireProvider(value: unknown): SubscriptionProxyProvider {
-  if (value !== "claude" && value !== "codex") {
-    throw new Error('Proxy provider must be "claude" or "codex".');
+  if (value !== "codex") {
+    throw new Error('Proxy provider must be "codex".');
   }
   return value;
 }
@@ -198,7 +194,7 @@ function defaultBorrowableAccounts(): BorrowableAccount[] {
 }
 
 /**
- * The Claude and Codex accounts, or nothing when the registry cannot be read:
+ * The Codex accounts, or nothing when the registry cannot be read:
  * the lend pass then keeps those providers' lent files as they are rather than
  * sweeping them as gone (`syncBorrowedLogins` only sweeps providers it was given).
  */
@@ -206,8 +202,8 @@ function providerInstanceAccounts(): BorrowableAccount[] {
   try {
     return getMachineProviderInstanceStore()
       .list()
-      .filter((instance): instance is typeof instance & { provider: HarnessPresetAccountProvider } =>
-        isHarnessPresetAccountProvider(instance.provider) && Boolean(instance.configHome?.trim()))
+      .filter((instance): instance is typeof instance & { provider: "codex" } =>
+        instance.provider === "codex" && Boolean(instance.configHome?.trim()))
       .map((instance) => ({
         id: instance.id,
         provider: instance.provider,
@@ -349,7 +345,7 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
     const at = now();
     // A token still past its renew time after a pass (its renewal failed) is
     // retried on a backoff; every other token keeps its own renew time, so one
-    // stuck login never delays another's short window (Claude's is ~50 s).
+    // stuck login never delays another's short window.
     const soonestDue = nextBorrowRenewalAt(authDir);
     const overdue = soonestDue !== null && soonestDue <= at;
     const nextDue = overdue ? nextBorrowRenewalAt(authDir, { after: at }) : soonestDue;
@@ -400,6 +396,15 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
     const before = supervisor.getStatus();
     const after = await supervisor.ensureRunning();
     if (!before.running && after.running) captureProxy("start", "completed");
+    if (after.running) {
+      // Older builds also supported separate Claude logins in the proxy.
+      // Disable those, retaining the person's ability to list and sign out.
+      for (const file of await clientFor(after).listAuthFiles()) {
+        if (file.provider === "claude" && !file.disabled) {
+          await clientFor(after).setAuthFileStatus({ name: file.id, disabled: true });
+        }
+      }
+    }
     return after;
   };
 
@@ -525,6 +530,7 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
       requireOwnLogin(loginId);
       const status = await ensureRunningStatus();
       const { client, file } = await findLogin(status, loginId);
+      if (!disabled && file.provider === "claude") throw new Error("Sign in to Claude Code on this computer instead.");
       await client.setAuthFileStatus({ name: loginId, disabled });
       return { ok: true, login: summarizeLogin({ ...file, disabled }) };
     },

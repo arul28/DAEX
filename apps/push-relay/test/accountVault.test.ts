@@ -242,6 +242,20 @@ describe("account vault", () => {
   // item no longer holds back the rest, and it learns which one and why. A
   // write older than the stored row (an eight-day-old queued Linear token
   // after another machine rotated it) comes back with that row to adopt.
+  it("permanently rejects uploads of retired Claude sign-ins from older clients", async () => {
+    const items = [
+      sealed({ kind: "provider_login", key: "claude-pass/0123456789ab" }),
+      sealed({ kind: "integration", key: "cloud-claude-token" }),
+      sealed({ kind: "integration", key: "claude" }),
+    ];
+    expect((await put(items)).status).toBe(400);
+    const response = await call("PUT", "/attention/account/vault", { items, itemResults: true, sentAt: new Date().toISOString() });
+    expect(response.body).toMatchObject({
+      written: 0, results: items.map(() => ({ status: "rejected", reason: expect.stringContaining("retired") })),
+    });
+    expect((await call("GET", "/attention/account/vault")).body.items).toEqual([]);
+  });
+
   it("answers each item on its own when asked, writing the good ones", async () => {
     await put([sealed({ kind: "linear_refresh_token", key: "default", value: "rotated", refreshOwner: "device-1" })]);
     const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString();

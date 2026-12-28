@@ -113,7 +113,9 @@ import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
-import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
+import { unattendedClaudeRefusal } from "../bots/unattendedClaude";
+import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
 import { cursorPermissionFromMisfiledOpenCode } from "../../../shared/cursorModes";
@@ -579,11 +581,7 @@ type WatchedFileRoot = {
   branchRef?: string;
 };
 
-/** Read on use: the app-wide default can move with model-manifest.json. */
-export const defaultAutomationChatModelId = (): string =>
-  getAppDefaultModelDescriptor()?.id
-  ?? getDefaultModelDescriptor("opencode")?.id
-  ?? "anthropic/claude-sonnet-5";
+export const defaultAutomationChatModelId = defaultUnattendedModelId;
 
 type AutomationRunRow = {
   id: string;
@@ -4484,6 +4482,8 @@ export function createAutomationService({
       );
       const { modelId, modelDescriptor, providerGroup } = resolveAutomationModelDescriptor(rule, action);
       const resolvedChat = resolveChatProviderForDescriptor(modelDescriptor);
+      const refusal = unattendedClaudeRefusal(resolvedChat.provider, process.env);
+      if (refusal) throw new AdeExpectedError(refusal, "user");
       const fastMode = action.fastMode === true
         && modelSupportsFastMode(modelDescriptor);
       const permissionConfig = buildPermissionConfig(rule, { publishPhase: false }, action);
@@ -5183,7 +5183,11 @@ export function createAutomationService({
         ? (decision.message ?? "The spend cap stopped this automation run.")
         : null;
     };
-    const capRefusal = await spendCapRefusal();
+    // A bound chat uses its own route. Cloud checks its own credentials at
+    // turn start, since this computer's API key may not exist there.
+    const cloudTarget = args.trigger.linearAgent ? null : automationCloudTarget(args.rule.execution);
+    const routeRefusal = boundChatId || cloudTarget ? null : unattendedClaudeRefusal(resolvedChat.provider, process.env);
+    const capRefusal = routeRefusal ?? await spendCapRefusal();
     reportRunId?.(run.id);
     if (capRefusal) {
       updateRun(run.id, { ended_at: nowIso(), status: "failed", error_message: capRefusal });
@@ -5194,7 +5198,6 @@ export function createAutomationService({
 
     // On ADE Cloud the lane is made with the chat, on its own computer (below).
     // A Linear agent run answers in its own lane here.
-    const cloudTarget = args.trigger.linearAgent ? null : automationCloudTarget(args.rule.execution);
     let laneId: string | null;
     try {
       await hooks?.beforeRun?.({ rule: args.rule, trigger: args.trigger, runId: run.id });
@@ -5249,6 +5252,8 @@ export function createAutomationService({
         ...(args.rule.execution?.session?.title?.trim() ? { title: args.rule.execution.session.title.trim() } : {}),
         // The chat lives on the computer with its lane; the Work list there is where the person finds it.
         surface: "work",
+        automationId: args.rule.id,
+        automationRunId: run.id,
       } as unknown as NonNullable<ChatLaunchArgs["chat"]>["create"];
       try {
         updateRun(run.id, {

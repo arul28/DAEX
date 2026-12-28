@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { CaretDown, Timer } from "@phosphor-icons/react";
-import { getAppDefaultModelDescriptor, getDefaultModelDescriptor } from "../../../../shared/modelRegistry";
+import { defaultUnattendedModelId as defaultModelId, UNATTENDED_CLAUDE_NOTICE, usesClaudeCode } from "../../../../shared/unattendedModel";
 import type { ModelConfig, ThinkingLevel } from "../../../../shared/types";
 import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../../shared/ModelPicker/ReasoningEffortPicker";
@@ -12,12 +12,6 @@ import { AUTOMATION_AGENT_LIMIT_MAX_MIN } from "../../../../shared/automationLim
 import type { WorkflowStep } from "./draftBridge";
 import { MinutesInput } from "./MinutesInput";
 import { VariableInput, VariableTextarea } from "./VariableMenu";
-
-/** Read on use: the app-wide default can move with model-manifest.json. */
-const defaultModelId = (): string =>
-  getAppDefaultModelDescriptor()?.id
-  ?? getDefaultModelDescriptor("opencode")?.id
-  ?? "anthropic/claude-sonnet-5";
 
 function PermissionPicker({
   step,
@@ -175,6 +169,7 @@ export function AgentStepEditor({
         <PermissionPicker step={step} onChange={onChange} />
       </div>
 
+      {usesClaudeCode(modelId) && <p className="text-xs text-muted-fg">{UNATTENDED_CLAUDE_NOTICE}</p>}
       <AgentLimits step={step} onChange={onChange} />
     </div>
   );

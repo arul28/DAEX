@@ -1,201 +1,21 @@
 /**
  * The sign-in cards above the prompt box that know about ADE Cloud.
  *
- * - `ChatSignInCard`: the provider sign-in card. A Claude chat on an ADE
- *   Cloud computer gets the Claude pass approve in its place: one approve
- *   gives every cloud chat the person's Claude plan. "Sign in on <computer>
- *   instead" keeps the normal sign-in there.
+ * - Claude Code signs in on the computer running the chat.
  * - `AccountSwitchRecoveryCard`: the first turn after the chat's account
  *   changed failed. The provider may refuse to continue a conversation that
  *   another account started, so the card offers a new thread with the
  *   history, or the old account again.
  */
 import { plainErrorText } from "../../lib/plainError";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowSquareOut, SpinnerGap, X } from "@phosphor-icons/react";
-import type { OpenProjectBinding } from "../../../shared/types";
-import type { CloudSignInStatus } from "../../../shared/cloudSignIns";
-import { useCloudComputer } from "../remoteTargets/useCloudComputer";
-import { ClaudePassSignInSheet, type ClaudePassRequest } from "../settings/providers/cloud/ClaudePassSignInSheet";
+import { useCallback, useState } from "react";
+import { SpinnerGap, X } from "@phosphor-icons/react";
 import { CardError, cardEscapeHandler } from "./composerCardParts";
 import { ProviderCardFrame } from "./providerCardFrame";
-import { ProviderSignInComposer, providerSignInSpec, type ProviderSignInNeed } from "./ProviderSignInCard";
+import { ProviderSignInComposer, providerSignInSpec } from "./ProviderSignInCard";
 import { BRAND } from "../../../shared/brand";
 
-/** How long the card shows a saved pass before it hands the prompt box back. */
-const PASS_SAVED_HOLD_MS = 900;
-const NEW_PASS: ClaudePassRequest = { renewKey: null, forEmail: null };
-
-type ChatSignInCardProps = Parameters<typeof ProviderSignInComposer>[0];
-
-export function ChatSignInCard(props: ChatSignInCardProps) {
-  const { need, pin } = props;
-  // A null pin is the tab's own machine, which can itself be a cloud computer:
-  // `useCloudComputer` reads the effective machine and asks only for a remote one.
-  const maybeCloud = need.provider === "claude";
-  const { box } = useCloudComputer(pin, maybeCloud);
-  const [signInHere, setSignInHere] = useState(false);
-  if (maybeCloud && box && !signInHere) {
-    return (
-      <CloudClaudePassCard
-        need={need}
-        pin={pin}
-        machineName={props.machineName}
-        onPassSaved={props.onSignedIn}
-        onSignInHere={() => setSignInHere(true)}
-        onDismiss={props.onDismiss}
-        onOpenSettings={props.onOpenSettings}
-      />
-    );
-  }
-  return <ProviderSignInComposer {...props} />;
-}
-
-function CloudClaudePassCard({
-  need,
-  pin,
-  machineName,
-  onPassSaved,
-  onSignInHere,
-  onDismiss,
-  onOpenSettings,
-}: {
-  need: ProviderSignInNeed;
-  pin: OpenProjectBinding | null;
-  machineName: string;
-  onPassSaved: () => void;
-  onSignInHere: () => void;
-  onDismiss: () => void;
-  onOpenSettings: () => void;
-}) {
-  const [sheetOpen, setSheetOpen] = useState(false);
-  const [saved, setSaved] = useState(false);
-  const [status, setStatus] = useState<CloudSignInStatus | null>(null);
-  const mountedRef = useRef(true);
-
-  // The account's passes and the approve: read only while the sheet is open.
-  const reload = useCallback(async () => {
-    try {
-      const next = await window.ade?.cloud?.cloudSignInStatus?.();
-      if (mountedRef.current && next) setStatus(next);
-    } catch (error) {
-      console.warn("[chat] reading the Claude passes failed", error);
-    }
-  }, []);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-  useEffect(() => {
-    if (!sheetOpen) return undefined;
-    void reload();
-    const off = window.ade?.cloud?.onCloudSignInChanged?.(() => void reload());
-    return () => off?.();
-  }, [reload, sheetOpen]);
-  const applyStatus = useCallback((next: CloudSignInStatus | null | undefined) => {
-    if (next) setStatus(next);
-  }, []);
-
-  // Saved: the cloud computer takes the pass on its next sign-in pass; ask it
-  // for one now, so the message that waits can go at once.
-  const pinRef = useRef(pin);
-  pinRef.current = pin;
-  const onPassSavedRef = useRef(onPassSaved);
-  onPassSavedRef.current = onPassSaved;
-  useEffect(() => {
-    if (!saved) return undefined;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        try {
-          await window.ade?.providerLogins?.captureNow?.({}, pinRef.current);
-        } catch (error) {
-          // The cloud computer takes the pass on its own next pass.
-          console.warn("[chat] asking the cloud computer to take the pass failed", error);
-        }
-        if (!cancelled) onPassSavedRef.current();
-      })();
-    }, PASS_SAVED_HOLD_MS);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [saved]);
-
-  const heading = need.reason === "failed-turn" ? "Approve a Claude pass again" : "Approve a Claude pass";
-  const reason = need.reason === "failed-turn"
-    ? `${machineName} has no Claude pass that works. Approve one, and your message sends again.`
-    : `This chat runs on ${BRAND.CLOUD_NAME}. One approve lets your cloud chats use your Claude plan for about a year.`;
-
-  return (
-    <ProviderCardFrame
-      brandId="claude"
-      provider="claude"
-      heading={heading}
-      turn={saved}
-      testId="cloud-claude-pass-card"
-      signInCard
-      // The sheet's own keys bubble here through React; while it is open, Esc is the sheet's.
-      onKeyDown={cardEscapeHandler({ responding: sheetOpen, onDecline: onDismiss })}
-      tools={(
-        <>
-          <span className="ade-psc-place" title={`This chat runs on ${machineName}`}><span>on {machineName}</span></span>
-          <button
-            type="button"
-            className="ade-icc-close"
-            aria-label="Not now"
-            title="Not now (Esc)"
-            data-testid="cloud-claude-pass-decline"
-            onClick={onDismiss}
-          >
-            <X size={12} weight="bold" />
-          </button>
-        </>
-      )}
-    >
-      <div className="ade-sis" data-compact="true" data-card="true">
-        {saved ? (
-          <p className="ade-icc-reason" role="status">
-            <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> Pass saved. Sending to {machineName}…
-          </p>
-        ) : (
-          <>
-            <p className="ade-icc-reason">{reason}</p>
-            <div className="ade-psc-footer">
-              <button type="button" className="ade-psc-ghost" data-edge="start" onClick={onOpenSettings}>
-                Open settings <ArrowSquareOut size={11} aria-hidden />
-              </button>
-              <button type="button" className="ade-psc-ghost" onClick={onSignInHere}>
-                Sign in on {machineName} instead
-              </button>
-              <button
-                type="button"
-                className="ade-icc-primary ade-icc-primary-brand ade-psc-primary"
-                autoFocus
-                data-testid="cloud-claude-pass-start"
-                onClick={() => setSheetOpen(true)}
-              >
-                <span className="ade-psc-primary-label">Approve a pass</span>
-              </button>
-            </div>
-          </>
-        )}
-      </div>
-      {sheetOpen ? (
-        <ClaudePassSignInSheet
-          request={NEW_PASS}
-          status={status}
-          applyStatus={applyStatus}
-          reload={reload}
-          onSaved={() => setSaved(true)}
-          onClose={() => setSheetOpen(false)}
-        />
-      ) : null}
-    </ProviderCardFrame>
-  );
-}
+export { ProviderSignInComposer as ChatSignInCard };
 
 export function AccountSwitchRecoveryCard({
   provider,

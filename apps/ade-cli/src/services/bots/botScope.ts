@@ -20,6 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AdeRuntime } from "../../bootstrap";
 import type { BufferedEvent } from "../../eventBuffer";
+import { defaultUnattendedModelId } from "../../../../desktop/src/shared/unattendedModel";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { reportScoutHosted, reportScoutRecovery } from "../../../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
 import {
@@ -622,11 +623,12 @@ export class BotsScope implements BotsScopeHandle {
     const laneId = await this.laneId(runtime);
     this.assertNotDisposed();
     const needsAdopt = Boolean(set.accountCopy && (adopt?.fromHome || !set.accountCopy.isTakenForCurrentHome()));
+    const modelId = bot.brain?.modelId ?? (set.state.getIdentity().modelPreferences ? undefined : defaultUnattendedModelId());
     const ensureArgs = {
       identityKey: "cto" as const,
       botId,
       laneId,
-      ...(bot.brain?.modelId ? { modelId: bot.brain.modelId } : {}),
+      ...(modelId ? { modelId } : {}),
       ...(bot.brain?.reasoningEffort ? { reasoningEffort: bot.brain.reasoningEffort } : {}),
       permissionMode: "full-auto" as const,
     };

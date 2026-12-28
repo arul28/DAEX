@@ -342,6 +342,30 @@ describe("account vault store", () => {
     expect(fs.statSync(store.cachePathForTests()).mode & 0o777).toBe(0o600);
   });
 
+  it("discards offline and parked Claude uploads on restart but sends their deletes", async () => {
+    const key = "claude-pass/0123456789ab";
+    const kind = "provider_login";
+    const at = "2026-09-16T00:00:00.000Z";
+    const row = { value: "retired", updatedAt: at, writerDeviceId: null, refreshOwner: null };
+    fs.writeFileSync(path.join(adeDir, "account-vault.json"), JSON.stringify({
+      version: 1, seqCounter: 2, accountUserId: USER, cursor: null,
+      items: { ["all\u0000provider_login\u0000" + key]: row, "all\u0000integration\u0000cloud-claude-token": row },
+      pending: [
+        { scope: "all", kind, key, value: row.value, deleted: false, refreshOwner: null, seq: 1, parked: { reason: "refused", at } },
+        { scope: "all", kind: "integration", key: "cloud-claude-token", value: row.value, deleted: false, refreshOwner: null, seq: 2 },
+      ],
+    }));
+    const store = makeStore();
+    expect(store.get("all", kind, key)).toBe(row.value);
+    expect(store.parkedKeys("all", kind)).toEqual([]);
+    expect(store.pendingKeys("all", "integration")).toEqual([]);
+    expect(store.set("all", kind, key, "new")).toBe(false);
+    expect(store.remove("all", kind, key)).toBe(true);
+    await store.sync();
+    expect(relay.putAccountVault).not.toHaveBeenCalled();
+    expect(relay.deleteAccountVaultItem).toHaveBeenCalledTimes(1);
+  });
+
   it("ignores corrupt persisted rows and pending entries with one warning", () => {
     const logger = { info: vi.fn(), warn: vi.fn() };
     fs.writeFileSync(path.join(adeDir, "account-vault.json"), JSON.stringify({

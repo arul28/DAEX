@@ -22,8 +22,7 @@ import { antigravityKeyringItemExists, peekAntigravityKeyringPresent } from "../
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { setProviderOffHere } from "../ai/providerOffHere";
 import { isRecord } from "../shared/utils";
-import { parseClaudePass } from "../adeCloud/claudePassStore";
-import { claudePassVerifiedEmail } from "../claudePass/claudePassUse";
+import { CLAUDE_PASS_RETIRED } from "../../../shared/cloudSignIns";
 import { carryRow } from "./providerLoginCarry";
 import { isCodexAccountKey } from "./providerLoginCodexAccounts";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
@@ -520,12 +519,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     return { result: "done", message: `Signed out of ${name} on this computer.` };
   }
 
-  /**
-   * A Claude pass on one of the person's own computers: the account setting
-   * names the computers that use it (`claudePassMachines`). This computer's
-   * pass reconcile (claudePassSync.ts) makes or removes its account at once;
-   * another computer does it at its next reconcile. No login file moves.
-   */
+  /** Old clients can still remove an obsolete per-computer selection. */
   async function claudePassOnComputer(key: string, on: boolean, elsewhere: string | null, evenIfInUse: boolean): Promise<ProviderLoginChange> {
     const vault = deps.staticOff ? null : deps.vault();
     const settings = deps.staticOff ? null : deps.settings();
@@ -537,15 +531,8 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       return failed(`${BRAND.CLOUD_NAME} has its own switch for this Claude pass. Nothing changed.`);
     }
     if (!targetMachine) return failed(`${BRAND.NAME} couldn't tell which computer this is. Nothing changed.`);
-    if (on) {
-      const pass = parseClaudePass(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key));
-      if (!pass || pass.endedAt != null) {
-        return { result: "sign_in_there", message: "That Claude pass is no longer active. Sign in on this computer instead." };
-      }
-      if (!claudePassVerifiedEmail(pass.account)) {
-        return { result: "sign_in_there", message: "That Claude pass isn't verified for this account yet. Sign in on this computer instead." };
-      }
-    } else if (!elsewhere && !evenIfInUse) {
+    if (on) return { result: "sign_in_there", message: CLAUDE_PASS_RETIRED };
+    if (!elsewhere && !evenIfInUse) {
       const chats = countProviderLoginInUse("claude", [claudePassAccountId(key)]);
       if (chats > 0) return inUse("claude", chats);
     }
@@ -554,20 +541,10 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       return failed(WHERE_FAILED.unavailable);
     }
     if (elsewhere) {
-      return { result: "later_offline", message: `That computer ${on ? "starts using" : "stops using"} this Claude pass at its next check, or when it is back on.` };
+      return { result: "later_offline", message: `That computer stops using this Claude pass at its next check, or when it is back on.` };
     }
-    // The pass reconcile hears this and makes (or removes) the account here before the answer.
     notifyProviderLoginPass({ accountUserId, cloudComputer: deps.cloudComputer, providers: ["claude"], captureOff: null });
-    if (on && vault.health?.().syncReady === false) {
-      return {
-        result: "finishing",
-        message: "This computer will start using this Claude pass as soon as your account finishes syncing.",
-      };
-    }
-    return {
-      result: "done",
-      message: on ? "This computer uses this Claude pass now." : "This computer no longer uses this Claude pass.",
-    };
+    return { result: "done", message: "This computer no longer uses this Claude pass." };
   }
 
   async function copilot(on: boolean, elsewhere: boolean, evenIfInUse: boolean): Promise<ProviderLoginChange> {
