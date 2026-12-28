@@ -181,6 +181,7 @@ export type ProvidersActions = {
     force?: boolean;
     silent?: boolean;
     refreshOpenCodeInventory?: boolean;
+    refreshProvider?: SettingsProviderId;
   }) => Promise<AiSettingsStatus | null>;
   loadAuthMethods: () => Promise<void>;
   setError: (message: string | null) => void;

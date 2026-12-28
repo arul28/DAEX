@@ -164,6 +164,7 @@ export function buildProviderInstancesDomainService(
       }
       const requestedSettings = isRecord(input.settings) ? input.settings : {};
       const settings = store.setProviderSettings(input.provider, {
+        ...(typeof requestedSettings.nickname === "string" || requestedSettings.nickname === null ? { nickname: requestedSettings.nickname } : {}),
         ...(Object.hasOwn(requestedSettings, "compaction") ? { compaction: requestedSettings.compaction === null ? null : normalizeCompactionSettings(requestedSettings.compaction) } : {}),
         ...(Object.hasOwn(requestedSettings, "subagentPromptCacheTtl") ? { subagentPromptCacheTtl: requestedSettings.subagentPromptCacheTtl === "1h" ? "1h" as const : null } : {}),
         ...(Object.hasOwn(requestedSettings, "mainPromptCacheTtl") ? { mainPromptCacheTtl: isClaudePromptCacheTtl(requestedSettings.mainPromptCacheTtl) ? requestedSettings.mainPromptCacheTtl : null } : {}),

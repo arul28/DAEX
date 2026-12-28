@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ADE_CLOUD_MACHINE_ID } from "../../../../shared/adeCloudMachine";
+import { machineScopePin } from "../../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import type { BrowserAccountClient, BrowserAccountSnapshot } from "../../account/client";
 import type { AdeSyncClient } from "../../sync";
@@ -8,7 +9,7 @@ import { CommandCaller } from "../infra/commandCaller";
 import { EventBus } from "../infra/eventBus";
 import { TerminalRegistry } from "../infra/registries";
 import type { AdapterEvents, AdapterInfra } from "../types";
-import { assertWebRuntimePinRoutable } from "../runtimePinGuard";
+import { assertWebRuntimePinRoutable, WebRuntimePinUnroutableError } from "../runtimePinGuard";
 import { createGitNamespaces } from "../git";
 import { createJiraNamespace } from "../jira";
 import { createLanesNamespace } from "../lanes";
@@ -17,6 +18,8 @@ import { createMacDesktopNamespace } from "../macDesktop";
 import { createSessionsPtyNamespaces } from "../sessionsPty";
 import { createComputerUseNamespace } from "../computerUse";
 import { createMachineStatsNamespace } from "../machineStats";
+import { createMiscNamespaces } from "../misc";
+import { createWebProviderLoginsNamespace } from "../providerLogins";
 
 const OWN_ENV = "env-1";
 const OWN_PROJECT = "project-1";
@@ -43,6 +46,8 @@ function namespaceFixture(envId: string | null = OWN_ENV, projectId: string | nu
   const infra = {
     client: {
       getStatus: () => ({ selectedEnvId: envId, state: "connected" }),
+      subscribe: () => () => {},
+      onBrainStatus: () => () => {},
       subscribeTerminal: () => () => {},
       subscribeChat: () => () => {},
       onChatEvent: () => () => {},
@@ -127,6 +132,56 @@ describe("machineStats namespace pin guard", () => {
     await expect(machineStats.listMemoryHogs({ limit: 6 }, remotePin("env-2", "project-2")))
       .rejects.toThrow(/machineStats\.listMemoryHogs.*remote:env-2:project-2/s);
     expect(call).not.toHaveBeenCalled();
+  });
+});
+
+describe("provider settings pin routing", () => {
+  const machine = machineScopePin({ kind: "remote", targetId: OWN_ENV, name: "Studio" });
+  const update = { patch: { claudeKeepChatHistory: true } };
+  const claude = { provider: "claude" } as const;
+
+  it.each([OWN_PROJECT, null])("reads and updates the selected computer with project %s bound", async (projectId) => {
+    const { infra, call } = namespaceFixture(OWN_ENV, projectId);
+    const { ai } = createMiscNamespaces(infra);
+    await createWebProviderLoginsNamespace(infra).status({}, machine);
+    await ai.getStatus!({ force: true }, machine);
+    await ai.getProviderMachineSettings!(machine);
+    await ai.setProviderMachineSettings!(update, machine);
+    await ai.listClaudeApiKeys!(machine);
+    await ai.verifyProviderSignIn!(claude, machine);
+    await ai.pinnedToolStatus!(claude, machine);
+    await ai.pinnedToolDownload!(claude, machine);
+    await expect(ai.getProviderContextInventory!(claude, machine)).resolves.toBeNull();
+    expect(call.mock.calls.map(([action, args]) => [action, args])).toEqual([
+      ["providerLogins.status", {}],
+      ["ai.getMachineStatus", { force: true }],
+      ["ai.getProviderMachineSettings", {}],
+      ["ai.setProviderMachineSettings", update],
+      ["ai.listClaudeApiKeys", {}],
+      ["ai.verifyProviderSignIn", claude],
+      ["ai.pinnedToolStatus", claude],
+      ["ai.pinnedToolDownload", claude],
+    ]);
+  });
+
+  it("rejects unreachable computers and mismatched project reads before dispatch", async () => {
+    const { infra, call } = namespaceFixture();
+    const { ai } = createMiscNamespaces(infra);
+    for (const pin of [machineScopePin({ kind: "this", name: "Local" }), machineScopePin({ kind: "remote", targetId: "env-2", name: "Other" })]) {
+      await expect(ai.getStatus!({}, pin)).rejects.toThrow(WebRuntimePinUnroutableError);
+      await expect(ai.getProviderMachineSettings!(pin)).rejects.toThrow(WebRuntimePinUnroutableError);
+      await expect(ai.setProviderMachineSettings!(update, pin)).rejects.toThrow(WebRuntimePinUnroutableError);
+      await expect(ai.getProviderContextInventory!(claude, pin)).rejects.toThrow(WebRuntimePinUnroutableError);
+    }
+    const other = remotePin(OWN_ENV, "other");
+    await expect(ai.getStatus!({}, other)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(ai.getProviderContextInventory!(claude, other)).rejects.toThrow(WebRuntimePinUnroutableError);
+    expect(call).not.toHaveBeenCalled();
+
+    const project = remotePin(OWN_ENV, OWN_PROJECT);
+    await ai.getStatus!({}, project);
+    await ai.getProviderContextInventory!(claude, project);
+    expect(call.mock.calls.map(([action]) => action)).toEqual(["ai.getStatus", "ai.getProviderContextInventory"]);
   });
 });
 

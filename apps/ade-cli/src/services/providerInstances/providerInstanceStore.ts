@@ -80,6 +80,8 @@ const MAX_LABEL_LENGTH = 60;
 const DEFAULT_INSTANCE_CREATED_AT = new Date(0).toISOString();
 
 type StoredInstance = {
+  nickname?: string;
+  previouslySignedIn?: true;
   compaction?: ProviderCompactionSettings;
   subagentPromptCacheTtl?: "1h";
   mainPromptCacheTtl?: ClaudePromptCacheTtl;
@@ -328,6 +330,7 @@ function decodeStoredInstance(value: unknown): StoredInstance | null {
   const replaced = isRecord(value.replacedAccount) ? value.replacedAccount : null;
   const replacedEmail = trimmedString(replaced?.email);
   const replacedPlan = trimmedString(replaced?.plan);
+  const nickname = provider === "claude" ? trimmedString(value.nickname) : undefined;
   const claudeLoginEndsAt = provider === "claude" ? trimmedString(value.claudeLoginEndsAt) : undefined;
   const cloudPass = provider === "claude" && isClaudePassAccountId(id) ? decodeCloudPass(value.cloudPass) : undefined;
   const replacedAccount: ProviderInstanceReplacedAccount | undefined = replaced && replacedEmail
@@ -343,6 +346,8 @@ function decodeStoredInstance(value: unknown): StoredInstance | null {
     label,
     ...(accentColor ? { accentColor } : {}),
     ...(isRecord(value.compaction) ? { compaction: normalizeCompactionSettings(value.compaction) } : {}),
+    ...(nickname ? { nickname } : {}),
+    ...(provider === "claude" && id !== provider && !account && value.previouslySignedIn === true ? { previouslySignedIn: true } : {}),
     ...(provider === "claude" && value.subagentPromptCacheTtl === "1h" ? { subagentPromptCacheTtl: "1h" as const } : {}),
     ...(provider === "claude" && isClaudePromptCacheTtl(value.mainPromptCacheTtl) ? { mainPromptCacheTtl: value.mainPromptCacheTtl } : {}),
     ...(provider === "claude" && value.onExtraUsage === "stop" ? { onExtraUsage: "stop" as const } : {}),
@@ -692,6 +697,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       : undefined;
     return {
       id: stored.id,
+      ...(stored.nickname ? { nickname: stored.nickname } : {}),
+      ...(stored.previouslySignedIn ? { previouslySignedIn: true } : {}),
       ...(stored.compaction ? { compaction: stored.compaction } : {}),
       ...(stored.subagentPromptCacheTtl ? { subagentPromptCacheTtl: stored.subagentPromptCacheTtl } : {}),
       ...(stored.mainPromptCacheTtl ? { mainPromptCacheTtl: stored.mainPromptCacheTtl } : {}),
@@ -1133,6 +1140,9 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   ): ProviderInstanceSettings {
     const resolved = requireProvider(provider);
     const patchesProvider = typeof settings?.smartBalance === "boolean" || typeof settings?.autoStartWindows === "boolean";
+    if (Object.hasOwn(settings, "nickname") && (resolved !== "claude" || !instanceId)) {
+      throw new Error("Choose a Claude account to rename.");
+    }
     let accountCompaction: { compaction?: ProviderCompactionSettings } | null = null;
     if (instanceId) {
       // Resolved within the provider, so an email that Claude and Codex both
@@ -1143,6 +1153,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       const updated = mutateRecord(found.id, "setSettings", (record) => {
         const next = { ...record };
         // A patch that names one account setting must not clear the other.
+        if (Object.hasOwn(settings, "nickname")) {
+          if (settings.nickname == null) delete next.nickname;
+          else next.nickname = normalizeLabel(settings.nickname);
+        }
         if (Object.hasOwn(settings, "compaction")) {
           if (settings.compaction == null) delete next.compaction;
           else next.compaction = normalizeCompactionSettings(settings.compaction);
@@ -1286,7 +1300,14 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         ...(hasAccount ? { account: next } : {}),
       };
       delete updated.ownLoginRemoved;
-      if (!hasAccount) delete updated.account;
+      if (!hasAccount || (previous?.email && !sameEmail(previous.email, next.email))) delete updated.nickname;
+      if (!hasAccount) {
+        delete updated.account;
+        // Keep a cleared secondary card manageable without retaining the old identity.
+        if (record.provider === "claude" && record.id !== record.provider && previous) updated.previouslySignedIn = true;
+      } else {
+        delete updated.previouslySignedIn;
+      }
       // Another login, or none: the old login's end date no longer applies.
       delete updated.claudeLoginEndsAt;
       // A different email in the same config home means a sign-in elsewhere
@@ -1327,6 +1348,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   function hideOwnLogin(file: RegistryFile, base: StoredInstance): void {
     const hidden: StoredInstance = { ...base, ownLoginRemoved: true };
     delete hidden.account;
+    delete hidden.nickname;
     delete hidden.replacedAccount;
     delete hidden.claudeLoginEndsAt;
     const index = file.instances.findIndex((entry) => entry.id === base.id);
