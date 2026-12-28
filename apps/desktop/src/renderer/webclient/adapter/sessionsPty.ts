@@ -5,6 +5,7 @@ import type {
   ListSessionsOptions,
   PtyCreateResult,
   PtyDisposeResult,
+  PtyReleaseSignInHoldResult,
   PtySendToSessionResult,
   SessionWakeReason,
   TerminalSessionDetail,
@@ -710,6 +711,11 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         reason: "created",
       });
       return { ptyId, sessionId, pid: null };
+    },
+    releaseSignInHold: async (args: unknown, pin?: RuntimePinArg): Promise<PtyReleaseSignInHoldResult> => {
+      assertWebRuntimePinRoutable("pty.releaseSignInHold", pin, infra);
+      assertLifecycleAvailable("work.releaseSignInHold");
+      return commands.call<PtyReleaseSignInHoldResult>("work.releaseSignInHold", asRecord(args), mutation);
     },
     resumeSession: async (args: unknown, pin?: RuntimePinArg): Promise<PtySendToSessionResult> => {
       assertWebRuntimePinRoutable("pty.resumeSession", pin, infra);

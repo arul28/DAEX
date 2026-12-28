@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { loadHeadlessXterm, serializeCloudTerminal, type HeadlessTerminalCtor, type SerializeAddonCtor } from "./cloudTerminalSnapshot";
 import { applyDaexEnvAliases, withDaexEnvAliases } from "../../../shared/envAliases";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { cloudMacCliGuidance, laneForNewWork } from "../adeCloud/cloudComputerRules";
@@ -14,13 +15,9 @@ import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { createGunzip, gunzip } from "node:zlib";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import type { IPty, IWindowsPtyForkOptions } from "node-pty";
 import type * as ptyNs from "node-pty";
-import type * as HeadlessXterm from "@xterm/headless";
 import type { IBufferCell } from "@xterm/headless";
-import type * as XtermSerialize from "@xterm/addon-serialize";
 import type { Logger } from "../logging/logger";
 import type { JevService } from "../jev/jevService";
 import type { createLaneService } from "../lanes/laneService";
@@ -50,8 +47,7 @@ import {
 import { runGit } from "../git/git";
 import { signalProcessGroup } from "../shared/utils";
 import { attachOpenCodeTerminal, listAdeOpenCodeSessions } from "../opencode/openCodeTerminal";
-import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
+import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
 import type { OpenCodeServerLease } from "../opencode/openCodeServer";
 import { SESSION_ACTIVITY_SESSION_ID_ENV } from "../../../shared/sessionActivity";
 import {
@@ -352,26 +348,6 @@ import { BRAND } from "../../../shared/brand";
 import { qwenExecutionSandboxRefusal } from "../../../shared/chatErrorPresentation";
 import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 
-type HeadlessXtermModule = typeof HeadlessXterm;
-type XtermSerializeModule = typeof XtermSerialize;
-type HeadlessTerminalCtor = HeadlessXtermModule["Terminal"];
-type SerializeAddonCtor = XtermSerializeModule["SerializeAddon"];
-
-let cachedHeadlessXterm: { HeadlessTerminal: HeadlessTerminalCtor; SerializeAddon: SerializeAddonCtor } | null = null;
-function loadHeadlessXterm(): { HeadlessTerminal: HeadlessTerminalCtor; SerializeAddon: SerializeAddonCtor } {
-  if (!cachedHeadlessXterm) {
-    const req = createRequire(typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url));
-    const rawHeadless = req("@xterm/headless") as HeadlessXtermModule & { default?: HeadlessXtermModule };
-    const rawSerialize = req("@xterm/addon-serialize") as XtermSerializeModule & { default?: XtermSerializeModule };
-    const headlessMod = rawHeadless.default ?? rawHeadless;
-    const serializeMod = rawSerialize.default ?? rawSerialize;
-    cachedHeadlessXterm = {
-      HeadlessTerminal: headlessMod.Terminal,
-      SerializeAddon: serializeMod.SerializeAddon,
-    };
-  }
-  return cachedHeadlessXterm;
-}
 
 /** Delay before auto-generating a title from CLI output; keep in sync with tests. */
 export const PTY_AI_TITLE_DEBOUNCE_MS = 6000;
@@ -416,6 +392,7 @@ export function materializeRuntimeCliLaunch(
     presetId: runtimeCliLaunch.presetId ?? null,
     credentialId: runtimeCliLaunch.credentialId ?? null,
   });
+  assertCliModelAllowed(runtimeCliLaunch.model, trackedPreset?.model);
   return buildTrackedCliLaunchCommand({
     ...runtimeCliLaunch,
     provider,
@@ -1070,6 +1047,8 @@ type PtySignInHold = {
 };
 
 type PtyEntry = {
+  /** Set only by the private login path, never caller-supplied PtyCreateArgs. */
+  authOnly?: boolean;
   pty: IPty;
   laneId: string;
   laneWorktreePath: string;
@@ -8486,11 +8465,16 @@ export function createPtyService({
   // Bound on the first Copilot terminal that gets the hooks; idle otherwise.
   const cliHookHttp = createCliHookHttpServer(applyCopilotHookReport);
 
+  const publicTerminals = (rows: TerminalSessionSummary[]) => {
+    const privateIds = new Set(Array.from(ptys.values()).filter((entry) => entry.authOnly).map((entry) => entry.sessionId));
+    return rows.filter((row) => !row.authOnly && !privateIds.has(row.id));
+  };
+
   const isChatCliRoutingEntry = (entry: PtyEntry): boolean =>
-    isPersistedChatToolType(entry.toolTypeHint);
+    !entry.authOnly && isPersistedChatToolType(entry.toolTypeHint);
 
   const isAuxiliaryRoutingEntry = (entry: PtyEntry): boolean =>
-    !isChatCliRoutingEntry(entry);
+    !entry.authOnly && !isChatCliRoutingEntry(entry);
 
   const liveChatCliEntriesFor = (chatSessionId: string): PtyEntry[] =>
     Array.from(ptys.values())
@@ -10257,7 +10241,7 @@ export function createPtyService({
       const { laneWorktreePath: worktreePath, cwd } = launchContext;
       const { cols, rows } = clampDims(args.cols, args.rows);
       // ADE Free Models are paid for by sponsored cards a terminal can't show.
-      if (isAdeFreeModelId(args.runtimeCliLaunch?.model)) throw new Error(ADE_FREE_MODELS_CHAT_ONLY_MESSAGE);
+      assertCliModelAllowed(args.runtimeCliLaunch?.model, args.resumeMetadata?.launch?.model);
       let runtimeCliLaunch = withNewCliSessionAccount(args);
       // Claude Code exits at once when told to skip permissions as root. A
       // launch nobody could be asked about (an agent's, a batch's) starts in
@@ -10497,6 +10481,15 @@ export function createPtyService({
       // Passive lineage rides on whichever record the launch resolved, so the
       // command-parsed launch fields (Codex sandbox, Claude permission mode)
       // are kept rather than replaced by a launcher-only record.
+      // Keep the parent on the terminal row as well as in the process
+      // environment. Merge after parsing so provider resume flags survive.
+      if (!existingSession && args.spawnLineage && initialResumeMetadata) {
+        initialResumeMetadata = {
+          ...initialResumeMetadata,
+          orchestrationParentSessionId: args.spawnLineage.parentChatSessionId,
+          ...(args.spawnLineage.spawnKind ? { spawnKind: args.spawnLineage.spawnKind } : {}),
+        };
+      }
       const launchedBySessionId = args.launchedBySessionId?.trim();
       if (launchedBySessionId && initialResumeMetadata && !existingSession && !initialResumeMetadata.launchedBySessionId) {
         initialResumeMetadata = { ...initialResumeMetadata, launchedBySessionId };
@@ -10517,6 +10510,7 @@ export function createPtyService({
         || parseTrackedCliLaunchConfig(requestedStartupCommand, toolTypeHint)?.model?.trim()
         || parseTrackedCliLaunchConfig(launchArgvLine, toolTypeHint)?.model?.trim()
         || "";
+      assertCliModelAllowed(runtimeLaunchModel, initialResumeMetadata?.launch?.model);
       if (runtimeLaunchModel && initialResumeMetadata && !String(initialResumeMetadata.launch?.model ?? "").trim()) {
         initialResumeMetadata = {
           ...initialResumeMetadata,
@@ -10705,6 +10699,7 @@ export function createPtyService({
           ownerPid,
           ownerProcessStartedAt,
         });
+        if (args.workGroup) sessionService.setWorkGroup(sessionId, args.workGroup);
         // Listed as starting, not ended, until its terminal is registered below.
         launchingSessions.set(sessionId, Date.now());
         setRuntimeState(sessionId, "running");
@@ -12910,7 +12905,10 @@ export function createPtyService({
       const normalizedSessionId = sessionId.trim();
       const live = normalizedSessionId ? liveEntryBySessionId(normalizedSessionId) : undefined;
       const turn = live?.[1].cliTurn;
-      if (turn && isExactCliTurnSource(turn.source) && turn.phase === "needs-input") return false;
+      // The old prompt can remain visible through a submit and while a
+      // provider is thinking. A quiet grid cannot override its turn signal.
+      if (turn && isExactCliTurnSource(turn.source) && (turn.phase !== "idle"
+        || (turn.awaitingHookSince != null && !cliTurnHooksOverdue(turn, Date.now())))) return false;
       // Never into a launch dialog (folder trust, Antigravity's first-run
       // consent): the Enter after the text would answer it for the person.
       const dialogProvider = live ? providerFromTool(live[1].toolTypeHint) : null;
@@ -13633,7 +13631,7 @@ export function createPtyService({
       const ownRows = chatSessionId
         ? sessionService.list({ ...windowArgs, chatSessionId }).filter((row) => !inWindow.has(row.id))
         : [];
-      const summaries = service.enrichSessions([...windowRows, ...ownRows]);
+      const summaries = service.enrichSessions(publicTerminals([...windowRows, ...ownRows]));
       return summaries
         .filter((summary) => !isPersistedChatToolType(summary.toolType))
         .filter((summary) => includeArchived || !summary.archivedAt)
@@ -13662,7 +13660,7 @@ export function createPtyService({
       const chatCli = activeChatCliEntryFor(chatSessionId);
       if (chatCli) {
         const session = sessionService.get(chatCli.sessionId);
-        if (session) {
+        if (session && !session.authOnly) {
           promoteActiveChatCliTerminal(chatSessionId, chatCli.sessionId, session.toolType);
           return terminalSessionFromSummary(session);
         }
@@ -13670,7 +13668,7 @@ export function createPtyService({
       const auxiliary = activeAuxiliaryEntryFor(chatSessionId);
       if (!auxiliary) return null;
       const session = sessionService.get(auxiliary.sessionId);
-      return session ? terminalSessionFromSummary(session) : null;
+      return session && !session.authOnly ? terminalSessionFromSummary(session) : null;
     },
 
     async reattachChatCli(args: ChatTerminalReattachArgs): Promise<ChatTerminalReattachResult> {
@@ -14250,7 +14248,7 @@ export function createPtyService({
     listBusyFacts(): CloudBusyTerminalFacts[] {
       const facts: CloudBusyTerminalFacts[] = [];
       for (const entry of ptys.values()) {
-        if (entry.disposed || !entry.tracked || isChatToolType(entry.toolTypeHint)) continue;
+        if (entry.disposed || entry.authOnly || !entry.tracked || isChatToolType(entry.toolTypeHint)) continue;
         const runtime = runtimeStates.get(entry.sessionId);
         const foreground = readPtyForeground(entry.pty.pid, readSharedProcChildren);
         facts.push({
@@ -14376,8 +14374,14 @@ export function createPtyService({
       return isOwnedByLivePeerRuntime(session);
     },
 
+    isAuthOnlyTerminal(id: string): boolean {
+      const live = ptys.get(id);
+      return live?.authOnly === true || liveEntryBySessionId(id)?.[1].authOnly === true
+        || (live != null && sessionService.get(live.sessionId)?.authOnly === true);
+    },
+
     list(args: Parameters<typeof sessionService.list>[0] = {}): TerminalSessionSummary[] {
-      return service.enrichSessions(sessionService.list(args));
+      return service.enrichSessions(publicTerminals(sessionService.list(args)));
     },
 
     /**
@@ -14421,6 +14425,19 @@ export function createPtyService({
       const live = liveEntry ? readRecentOutputTail(liveEntry) : "";
       const merged = mergeTranscriptTailWithLiveOutput(diskTail, live, maxBytes);
       return args.raw ? merged : stripAnsi(merged);
+    },
+
+    /** Fence the parser, not just the disk debounce. Do not change the live reconnect snapshot. */
+    async readCloudTerminalSnapshot(sessionId: string, maxBytes: number): Promise<string | null> {
+      const entry = liveEntryBySessionId(sessionId)?.[1];
+      const mirror = entry?.terminalSnapshot;
+      if (!entry?.tracked || !mirror || entry.authOnly || sessionService.get(sessionId)?.authOnly) return null;
+      drainTerminalSnapshotFeed(entry);
+      if (mirror.pendingWrites > 0) {
+        await new Promise<void>((resolve) => mirror.terminal.write("", resolve));
+      }
+      if (entry.disposed || entry.terminalSnapshot !== mirror || entry.authOnly) return null;
+      return serializeCloudTerminal(mirror.serializeAddon, maxBytes);
     },
 
     /** The file that holds a session's last screen (its terminal snapshot); it may not exist. */

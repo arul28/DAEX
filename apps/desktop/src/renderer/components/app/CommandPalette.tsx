@@ -1030,6 +1030,19 @@ function CommandPaletteBody({
         },
       },
       {
+        id: "action-new-cli",
+        title: "New CLI session",
+        hint: selectedLane ? `Start a CLI in ${laneDisplayName(selectedLane)}` : "Open a CLI draft in Work",
+        keywords: ["terminal", "agent", "command line"],
+        group: "Actions",
+        run: () => {
+          const key = projectStateKeyForBinding(projectBinding, project?.rootPath);
+          if (!key) return;
+          openStartChatDraft(setWorkViewState, key, selectedLane?.id ?? "", null, null, "cli");
+          navigate("/work");
+        },
+      },
+      {
         id: "action-edit-new-chat-page",
         title: "Edit the new chat page",
         hint: "Widgets, layout and look for this project's new chat page",

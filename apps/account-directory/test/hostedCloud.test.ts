@@ -85,6 +85,36 @@ async function setup(mac = false) {
   return { DB, env, exec, rows, project, starts, provider, githubReads, send, launch, token };
 }
 
+it.each(["cli", "lane"])("keeps a %s CLI's messages and session across a sign-in model switch", async (kind) => {
+  const { send, project } = await setup();
+  const chat = { provider: "codex", modelId: "gpt-5", prompt: "Fix the login page." };
+  const launchId = crypto.randomUUID();
+  const base = { launchId, project: { origin: project.origin }, lane: { name: "Work" } };
+  const path = `/cloud/launches/${launchId}`;
+  const stages = (update: object) => send("PUT", path + "/stages", update);
+  const signIn = { provider: "codex", label: "Codex", kind: "device", expiresAt: Date.now() + 30 * 60_000 };
+  const start = (modelId: string) => {
+    const cli = { ...chat, modelId, messageId: "opening" };
+    return send("POST", "/cloud/launches", {
+      ...base, kind, ...(kind === "cli" ? { cli } : { launch: { kind: "cli", ...cli } }),
+    });
+  };
+  const free = "opencode/ade-free/deepseek-v4.1-flash";
+  expect((await start(free)).status).toBe(400);
+  expect((await start(chat.modelId)).status).toBe(201);
+  expect((await stages({ state: "waiting_for_sign_in", signIn })).status).toBe(200);
+  expect((await send("POST", path + "/messages", { messageId: "second", text: "Also test." })).status).toBe(201);
+  const switchTo = (provider: string, modelId: string) => send("POST", path + "/model", { provider, modelId });
+  expect((await switchTo("opencode", free)).status).toBe(400);
+  expect(await (await switchTo("claude", "sonnet")).json()).toMatchObject({
+    request: { cli: { provider: "claude", modelId: "sonnet", prompt: chat.prompt } },
+  });
+  expect((await stages({ state: "done", sessionId: "cli-1" })).status).toBe(200);
+  expect(await (await send("GET", path + "/messages")).json()).toMatchObject({
+    messages: [{ messageId: "opening", state: "delivered" }, { messageId: "second", state: "queued" }],
+  });
+});
+
 it("keeps an in-flight primary checkout exclusive across hosted publication and a subsequent GitHub rename", async () => {
   const { DB, project, launch, send, starts } = await setup();
   const first = await launch(project.remote, "primary");

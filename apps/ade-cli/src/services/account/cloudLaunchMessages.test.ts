@@ -185,7 +185,7 @@ describe("deliverQueuedMessages", () => {
     };
 
     expect(await deliverQueuedMessages(deps, "project-1", { sessionId: "cli-1", kind: "cli" })).toBe(true);
-    expect(typed).toEqual([["cli-1", "Run the tests."], ["cli-1", "Then lint."]]);
+    expect(typed).toEqual([["cli-1", "Run the tests.\n\nThen lint."]]);
     expect([chatSends, idleWaits]).toEqual([[], []]);
     expect(reports).toEqual([["m2", "delivered"], ["m3", "delivered"]]);
 
@@ -196,5 +196,30 @@ describe("deliverQueuedMessages", () => {
     api.launchMessages = async () => ({ messages: [{ messageId: "m4", seq: 4, state: "queued", text: "One more." }] });
     expect(await deliverQueuedMessages(deps, "project-1", { sessionId: "cli-1", kind: "cli" })).toBe(true);
     expect(reports).toEqual([["m4", "failed"]]);
+  });
+
+  it.each(["deferred", "freeze"])("keeps a CLI launch batch intact across %s, restart and a later arrival", async (refusal) => {
+    const messages = [3, 2].map((seq) => ({ seq, state: "queued", messageId: String(seq), text: String(seq) }));
+    const calls: { text: string; clientMessageId: string }[] = [];
+    const api = {
+      launchMessages: async () => ({ messages }),
+      claimLaunchMessage: async () => {},
+      reportLaunchMessage: async () => {},
+    };
+    const drain = () => deliverQueuedMessages({
+      launchId: "restart", logger, stateFile: path.join(dir, "batch.json"), api: () => api as never,
+      typeIntoCli: async (_, __, message) => {
+        calls.push(message);
+        if (calls.length === 1 && refusal === "freeze") throw new Error(CLOUD_COMPUTER_SLEEPING_SENTENCE);
+        return calls.length === 1 ? "deferred" : "held";
+      },
+    }, "project", { sessionId: "cli", kind: "cli" });
+    expect(await drain()).toBe(false);
+    for (const row of messages) row.state = "sending";
+    messages.push({ seq: 4, state: "queued", messageId: "4", text: "4" });
+    expect(await drain()).toBe(true);
+    expect(calls.map((row) => row.text)).toEqual(["2\n\n3", "2\n\n3", "4"]);
+    expect(calls[0]).toEqual(calls[1]);
+    expect(calls[2]!.clientMessageId).not.toBe(calls[1]!.clientMessageId);
   });
 });

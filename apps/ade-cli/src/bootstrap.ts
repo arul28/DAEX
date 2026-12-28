@@ -5262,6 +5262,7 @@ export async function createAdeRuntime(args: {
     const chatLaunchService = agentChatService
       ? createChatLaunchService({
         launchesDir: path.join(paths.cacheDir, "chat-launches"),
+        ptyService,
         logger,
         laneService,
         projectRoot,

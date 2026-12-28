@@ -6,7 +6,7 @@ import { unsettledPhoneMilli } from "./credits";
 import { cachedHmacSha256Key } from "./seal";
 import { findByUserCode, normalizeUserCode, resolveDeviceRequestOptions } from "../deviceAuthorization";
 import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
-import { adeFreeModelByAlias, adeFreeModelById, callerKnowsAdeFreeModel, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
+import { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, adeFreeModelByAlias, adeFreeModelById, callerKnowsAdeFreeModel, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
 import { isFreeModelId } from "../../../desktop/src/shared/freeModels";
 import { FREE_MODEL_FALLBACK_DEFAULT_ID, getModelById } from "../../../desktop/src/shared/modelRegistry";
 import { noteFreeModelLaunch } from "./freeModels";
@@ -391,9 +391,10 @@ function laneNameFromPrompt(chat: unknown): string {
  * for chat launches, or `launch.cloudUploadedFiles` for CLI-mode launches
  * (which travel with `kind: "lane"` and no `chat`).
  */
-export function launchAttachmentsOf(request: Pick<CloudServerLaunchRequest, "chat" | "launch"> | null | undefined): CloudLaunchAttachment[] {
+export function launchAttachmentsOf(request: Pick<CloudServerLaunchRequest, "chat" | "cli" | "launch"> | null | undefined): CloudLaunchAttachment[] {
   if (!request) return [];
   if (request.chat?.attachments?.length) return request.chat.attachments;
+  if (request.cli?.attachments?.length) return request.cli.attachments;
   const raw = request.launch && typeof request.launch === "object"
     ? (request.launch as Record<string, unknown>).cloudUploadedFiles
     : undefined;
@@ -421,7 +422,7 @@ export function parseAttachments(value: unknown): CloudLaunchAttachment[] | stri
 }
 
 /** A parsed start: a chat always names its first message (the launch id when the client left it out). */
-export type ParsedLaunchRequest = CloudServerLaunchRequest & { chat?: NonNullable<CloudServerLaunchRequest["chat"]> & { messageId: string } };
+export type ParsedLaunchRequest = CloudServerLaunchRequest & { [K in "chat" | "cli"]?: NonNullable<CloudServerLaunchRequest[K]> & { messageId: string } };
 
 /** The Linux size a new computer with no lane is made at: Small when its request names none, null for one DAEX Cloud doesn't have or no longer makes. */
 function newComputerSizeOf(body: Record<string, unknown>): CloudSize | null {
@@ -433,8 +434,8 @@ function newComputerSizeOf(body: Record<string, unknown>): CloudSize | null {
 export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchRequest | string {
   const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
   if (!UUID.test(launchId)) return "A launch needs a launch id (a UUID).";
-  const kind = body.kind === "chat" || body.kind === "lane" ? body.kind : null;
-  if (!kind) return "A launch is a chat or a lane.";
+  const kind = body.kind === "cli" ? "lane" : body.kind === "chat" || body.kind === "lane" ? body.kind : null;
+  if (!kind) return "A launch is a chat, a CLI session or a lane.";
   // Left out (the web, the phone): Small, ADE's default, which may move up (`CLOUD_AUTO_SIZE_STEPS`).
   const asked = askedSize(body);
   const sizeOmitted = asked === undefined;
@@ -455,7 +456,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     : typeof lane.id === "string" && UUID.test(lane.id.trim().toLowerCase()) ? lane.id.trim().toLowerCase() : null;
   // Left out: a name from the first message, which the computer renames with the AI name.
   const laneNameOmitted = lane?.name == null;
-  const laneName = laneNameOmitted ? laneNameFromPrompt(body.chat) : shortString(lane?.name, 200);
+  const laneName = laneNameOmitted ? laneNameFromPrompt(body.chat ?? body.cli ?? body.launch) : shortString(lane?.name, 200);
   if (!laneId || !laneName) return "A launch needs its lane's id (a UUID) and name.";
   const from = lane?.from == null ? null : typeof lane.from === "string" && BRANCH.test(lane.from.trim()) ? lane.from.trim() : undefined;
   const existingBranch = lane?.existingBranch == null ? null
@@ -492,7 +493,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     };
   }
   const madeByRaw = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
-  const agent = madeByRaw?.agent === "chat" || madeByRaw?.agent === "automation" || madeByRaw?.agent === "mcp" ? madeByRaw.agent : null;
+  const agent = madeByRaw?.agent === "chat" || madeByRaw?.agent === "cli" || madeByRaw?.agent === "automation" || madeByRaw?.agent === "mcp" ? madeByRaw.agent : null;
   const madeBy: CloudServerLaunchRequest["madeBy"] = madeByRaw?.kind === "automation"
     ? { kind: "automation", ruleId: shortString(madeByRaw.ruleId, 120) }
     : madeByRaw?.kind === "agent" && agent
@@ -524,9 +525,29 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     if (jsonBytes(body.launch) > CLOUD_LAUNCH_MAX_ARGS_BYTES) return "The launch's settings are too big.";
     launch = body.launch as Record<string, unknown>;
   }
+  let cli: ParsedLaunchRequest["cli"];
+  if (kind === "lane" && (body.kind === "cli" || body.cli != null || launch?.kind === "cli")) {
+    const raw = body.cli == null ? launch ?? body : typeof body.cli === "object" ? body.cli as Record<string, unknown> : null;
+    const provider = shortString(raw?.provider, 40);
+    const controls = launch?.cli as { model?: unknown } | undefined;
+    const modelId = raw?.modelId ?? controls?.model ?? "";
+    const prompt = raw?.prompt ?? "";
+    const messageId = raw?.messageId ?? launchId;
+    if (!provider || provider === "shell" || !/^[a-z][a-z0-9_-]{0,39}$/.test(provider) || typeof modelId !== "string" || (modelId && !MODEL_ID.test(modelId))) return "Choose a valid CLI provider and model.";
+    if (isAdeFreeModelId(modelId) || (typeof controls?.model === "string" && isAdeFreeModelId(controls.model))
+      || (typeof launch?.modelId === "string" && isAdeFreeModelId(launch.modelId))) return ADE_FREE_MODELS_CHAT_ONLY_MESSAGE;
+    if (typeof prompt !== "string" || prompt.length > CLOUD_LAUNCH_MAX_PROMPT_CHARS) return "The first message is invalid or too long.";
+    if (typeof messageId !== "string" || !LAUNCH_MESSAGE_ID.test(messageId)) return "The first message's id can't be used.";
+    const attachments = parseAttachments((body.cli != null || raw === body ? raw?.attachments : undefined) ?? launch?.cloudUploadedFiles);
+    if (typeof attachments === "string") return attachments;
+    cli = { provider, modelId, prompt, messageId, ...(attachments.length ? { attachments } : {}) };
+    launch = { ...launch, kind: "cli", provider, modelId, prompt };
+  }
+  if (continueChat?.kind === "cli" && isAdeFreeModelId(chat?.modelId)) return ADE_FREE_MODELS_CHAT_ONLY_MESSAGE;
   return {
     launchId,
     kind,
+    ...(cli ? { cli } : {}),
     ...(os ? { os } : {}),
     ...launchSizeFields(size),
     // A Mac has one size: nothing may move it.
@@ -863,8 +884,8 @@ function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
     ...(record.computerDeleted ? { computerDeleted: true } : {}),
     ...(record.snapshot ? { snapshot: record.snapshot } : {}),
     ...(record.bot ? { bot: record.bot } : {}),
-    provider: record.request?.chat?.provider ?? null,
-    modelId: record.request?.chat?.modelId ?? null,
+    provider: record.request?.chat?.provider ?? record.request?.cli?.provider ?? null,
+    modelId: record.request?.chat?.modelId ?? record.request?.cli?.modelId ?? null,
   };
 }
 
@@ -1306,7 +1327,8 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   // Retry's create uses one more of the account's (`releaseFirstProof`). The id is
   // the stored first start's (as `startServerLaunch` counted it), never one the Retry's body names.
   const stored = row.instance_id ? parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId, column: "request_json" }) : null;
-  const firstMessageId = stored?.chat ? stored.chat.messageId ?? launchId : null;
+  const opening = stored?.chat ?? stored?.cli;
+  const firstMessageId = opening ? opening.messageId ?? launchId : null;
   if (row.instance_id && firstMessageId) {
     await releaseFirstProof(env as GravityEnv, userId, row.instance_id, firstMessageId, deps.now);
   }
@@ -1335,6 +1357,10 @@ export async function startServerLaunch(
 ): Promise<Response> {
   const { now } = deps;
   const launchId = parsed.launchId;
+  // Saved CLI wake messages can enter here directly, without the HTTP launch parser.
+  if (parsed.continueChat?.kind === "cli" && isAdeFreeModelId(parsed.chat?.modelId)) {
+    return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
+  }
 
   const existing = await readLaunch(env, launchId);
   // A Retry of a chat the person moved to a free model: the request the record holds is what runs.
@@ -1507,8 +1533,9 @@ export async function startServerLaunch(
   // draft into the launch replaces it with its prompt, and so does a Retry (its prompt or
   // model may have changed, and the failed attempt's row 1 can't be delivered); any other
   // start keeps what is there.
-  if (parsed.chat) {
-    const first = firstMessageStatement(env, launchId, userId, parsed.chat, now);
+  const opening = parsed.chat ?? parsed.cli;
+  if (opening) {
+    const first = firstMessageStatement(env, launchId, userId, opening, now);
     if (claimedDraft) await env.DB.batch([dropFirstMessageStatement(env, launchId), first]);
     else if (options.restarted) await env.DB.batch([dropFirstMessageStatement(env, launchId, "retry"), first]);
     else await first.run();
@@ -1533,11 +1560,11 @@ export async function startServerLaunch(
   const joinExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS + (parsed.os === "mac" ? MAC_QUEUE_JOIN_GRACE_MS : 0);
   const joinHash = await sha256Hex(joinCode);
   // Pricing v3: a person's first message (never an automation's or an agent's) is the new computer's proof
-  // (`adProof.ts`), under the launch id, or the chat's own for a resting chat the queue continues; never a
-  // resting CLI's (full-price work). The app's later `/sent` of the same message is a repeat.
-  const person = (!parsed.madeBy || parsed.madeBy.kind === "person") && parsed.continueChat?.kind !== "cli";
-  const adProof = parsed.chat && person && options.request
-    ? { request: options.request, chatId: parsed.continueChat?.chatId ?? launchId, messageId: parsed.chat.messageId }
+  // (`adProof.ts`), under the launch id or the saved chat or CLI's own id on continuation.
+  // The app's later `/sent` of the same message is a repeat.
+  const person = !parsed.madeBy || parsed.madeBy.kind === "person";
+  const adProof = opening && person && options.request && (opening.prompt.trim() || opening.attachments?.length)
+    ? { request: options.request, chatId: parsed.continueChat?.chatId ?? launchId, messageId: opening.messageId }
     : undefined;
   const createStartedAt = Date.now();
   const isMac = parsed.os === "mac";
@@ -3002,8 +3029,9 @@ async function keepCancelledComputer(env: CloudEnv, row: LaunchRow, instanceId: 
   row.instance_id = instanceId;
   // Pricing v3: as a Retry's keep, the chat that never started holds no ad price on it (`releaseFirstProof`).
   const stored = parseJsonColumn<(CloudServerLaunchRequest & { adProof?: { chatId?: string; messageId?: string } }) | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
-  const firstMessageId = stored?.chat
-    ? stored.chat.messageId ?? row.launch_id
+  const opening = stored?.chat ?? stored?.cli;
+  const firstMessageId = opening
+    ? opening.messageId ?? row.launch_id
     : typeof stored?.adProof?.messageId === "string" ? stored.adProof.messageId : null;
   if (firstMessageId) await releaseFirstProof(env as GravityEnv, row.user_id, instanceId, firstMessageId, now);
   logCloud("cloud.launch_computer_kept", { launchId: row.launch_id, instanceId, why: "cancel" });
@@ -3115,6 +3143,11 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
  */
 function keepFreeModelMove(existing: LaunchRow, parsed: ParsedLaunchRequest): ParsedLaunchRequest {
   const stored = parseJsonColumn<CloudServerLaunchRequest | null>(existing.request_json, null, { launchId: existing.launch_id, column: "request_json" });
+  const prior = stored?.cli;
+  if (prior?.switchedFrom && parsed.cli && (prior.messageId ?? existing.launch_id) === parsed.cli.messageId
+    && parsed.cli.provider === prior.switchedFrom.provider && parsed.cli.modelId === prior.switchedFrom.modelId) {
+    return { ...parsed, cli: { ...parsed.cli, provider: prior.provider, modelId: prior.modelId, switchedFrom: prior.switchedFrom } };
+  }
   const moved = stored?.chat?.switchedFrom;
   if (!moved || !stored?.chat || !parsed.chat) return parsed;
   if ((stored.chat.messageId ?? existing.launch_id) !== parsed.chat.messageId) return parsed;
@@ -3187,10 +3220,10 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
 }
 
 /**
- * `POST /cloud/launches/:launch/model`: switch a chat launch waiting in its
+ * `POST /cloud/launches/:launch/model`: switch a chat or CLI launch waiting in its
  * sign-in step to ANY available provider/model on the same already-booted cloud
  * computer (keeping the prompt, attachments, and VM intact). The cloud computer
- * reads the updated `request.chat` on its next poll and either starts immediately
+ * reads the updated `request.chat` or `request.cli` on its next poll and either starts immediately
  * (if ready / free) or begins sign-in for the new provider.
  */
 async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps): Promise<Response> {
@@ -3206,10 +3239,11 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     return fail("invalid_model", "Free models must use the OpenCode provider.", 400);
   }
   const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
-  if (row.kind !== "chat" || row.state !== "waiting_for_sign_in" || !stored?.chat || stored.continueChat != null) {
-    return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
+  const chat = stored?.chat ?? stored?.cli;
+  if (!stored || !chat || row.state !== "waiting_for_sign_in" || stored.continueChat != null) {
+    return fail("launch_not_waiting", "This launch isn't waiting for a sign-in any more.", 409);
   }
-  const chat = stored!.chat!;
+  if (stored.cli && isAdeFreeModelId(nextModelId)) return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
   if (chat.provider === nextProvider && chat.modelId === nextModelId) {
     const record = recordOf(row, deps.now);
     await withSignInFacts(env, [{ row, answer: record }], deps);
@@ -3221,10 +3255,14 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     if (gate.kind === "consent" || gate.kind === "declined") return fail("free_models_consent", "Turn on DAEX Free Models first.", 409);
     if (gate.kind === "unavailable") return fail("free_models_unavailable", gate.message, 409);
   }
-  const next: CloudServerLaunchRequest = {
-    ...stored!,
+  const next: CloudServerLaunchRequest = stored.cli ? {
+    ...stored,
+    cli: { ...stored.cli, provider: nextProvider, modelId: nextModelId,
+      switchedFrom: stored.cli.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
+  } : {
+    ...stored,
     chat: {
-      ...chat,
+      ...stored.chat!,
       provider: nextProvider,
       modelId: nextModelId,
       effort: null,
@@ -3238,7 +3276,8 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   const latest = (await readLaunch(env, row.launch_id))!;
   if ((written.meta?.changes ?? 0) !== 1) {
     const latestRequest = parseJsonColumn<CloudServerLaunchRequest | null>(latest.request_json, null, { launchId: latest.launch_id, column: "request_json" });
-    if (latestRequest?.chat?.provider === nextProvider && latestRequest?.chat?.modelId === nextModelId) {
+    const current = latestRequest?.chat ?? latestRequest?.cli;
+    if (current?.provider === nextProvider && current.modelId === nextModelId) {
       return json(recordOf(latest, deps.now));
     }
     return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);

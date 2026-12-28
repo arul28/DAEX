@@ -479,7 +479,9 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   // This shell's lane (a lane on THIS machine), for the source-lane check below.
   const ownLaneId = process.env.ADE_LANE_ID?.trim() || null;
   // Known before the flags are read: `--no-wait` belongs to a cloud launch only, and other verbs keep their own.
-  const startsCloudLane = CLOUD_LANE_PRIMARIES.has(primary) && command.some((token, index) =>
+  const laneCommand = CLOUD_LANE_PRIMARIES.has(primary)
+    || ((primary === "shell" || primary === "pty") && ["start-cli", "cli", "agent-cli"].includes(subcommand));
+  const startsCloudLane = laneCommand && command.some((token, index) =>
     isCloudLaneMachineSelector(token.startsWith("--machine=") ? token.slice("--machine=".length) : token === "--machine" ? command[index + 1] : null));
   let cloudNoWait = false;
   let codeChosen: string | null = null;
@@ -521,7 +523,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     // A one-off command that needs no code: no copy of it, no repository there.
     if (flag === "--no-code" && inline == null && workCopyVerb && primary === "shell") { scratch = true; continue; }
     // The size of a new ADE Cloud computer (`--machine cloud`); no chat or lane verb has a --size, --shape or --memory of its own.
-    if (CLOUD_LANE_PRIMARIES.has(primary)) {
+    if (laneCommand) {
       if (flag === "--size") { cloudSize.size = takeValue(); continue; }
       if (flag === "--shape") { cloudSize.shape = takeValue(); continue; }
       if (flag === "--memory") { cloudSize.memoryGb = takeValue(); continue; }
@@ -529,7 +531,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       if (flag === "--type" && startsCloudLane && isCloudSizeKindWord(inline ?? command[index + 1])) { cloudSize.type = takeValue(); continue; }
     }
     // Linux or a DAEX Cloud Mac for the new computer; without it, Linux (a saved Mac default is the app's, for a person's own picks).
-    if (flag === "--os" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudOs = takeValue().toLowerCase(); continue; }
+    if (flag === "--os" && laneCommand) { cloudOs = takeValue().toLowerCase(); continue; }
     // The launch is the brain's: answer once it started, for several at once.
     if ((flag === "--no-wait" || flag === "--async") && inline == null && startsCloudLane) { cloudNoWait = true; continue; }
     if (flag === "--code" && workCopyVerb) {
@@ -2882,8 +2884,8 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
   const prompt = draft.prompt?.trim() ? draft.prompt : null;
   // Going on with a launch this computer's ADE already holds: it kept the
   // prompt and every choice, so the id alone is enough.
-  if (!prompt && draft.launchId) return { kind: "chat", mode: "background", launchId: draft.launchId };
-  if (!prompt) throw new CliUsageError(`A chat on ${BRAND.CLOUD_NAME} starts with its first message: pass --prompt or --prompt-file.`);
+  if (!draft.cli && !prompt && draft.launchId) return { kind: "chat", mode: "background", launchId: draft.launchId };
+  if (!draft.cli && !prompt) throw new CliUsageError(`A chat on ${BRAND.CLOUD_NAME} starts with its first message: pass --prompt or --prompt-file.`);
   // The lane is the launch's. The parent goes along: this machine's brain makes
   // the new chat report back to it, as `--machine <name>` does.
   const { laneId: _laneId, sessionId: _sessionId, ...create } = draft.create;
@@ -2896,6 +2898,22 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
   // A name given here is the lane's one name: the lane, its computer and the
   // ADE Cloud page all use it, and nothing renames it from the prompt.
   const laneName = draft.laneName?.trim() || null;
+  if (draft.cli) {
+    if (provider === "shell" || create.tracked === false || create.cwd || create.chatSessionId) {
+      throw new CliUsageError("A Cloud CLI launch needs a tracked provider in its new lane.");
+    }
+    const { permissionMode, droidPermissionMode, devinPermissionMode, musePermissionMode, reasoningEffort, fastMode,
+      fastTier, presetId, credentialId } = create;
+    return {
+      kind: "cli", mode: "background", launchId: draft.launchId ?? randomUUID(),
+      provider, modelId, prompt: prompt ?? "", title: asString(create.title),
+      ...(laneName ? { laneName, laneConfig: { mode: "new" } } : {}),
+      cli: { permissionMode, droidPermissionMode, devinPermissionMode, musePermissionMode, reasoningEffort, fastMode,
+        fastTier, presetId, credentialId, model: modelId, workGroup: create.workGroup,
+        ...(create.noParent === true ? { noParent: true } : parent ? { orchestrationParentSessionId: parent, spawnKind: create.spawnKind } : {}),
+      },
+    };
+  }
   return {
     kind: "chat",
     mode: "background",
@@ -2924,7 +2942,7 @@ function cloudLaneResult(status: JsonObject): JsonObject {
     laneId: asString(launch.laneId),
     laneName: asString(launch.laneName),
     // A lane launch starts no chat; a chat launch's chat id is its launch id.
-    sessionId: launch.kind === "lane" ? null : asString(launch.sessionId) ?? asString(launch.launchId),
+    sessionId: asString(launch.sessionId) ?? (launch.kind === "chat" ? asString(launch.launchId) : null),
     machine: {
       name: asString(machine.name),
       instanceId: asString(machine.instanceId),
@@ -3182,7 +3200,7 @@ async function executePlanOnCloudLane(plan: CliPlan & { kind: "execute" }, optio
     return options.text ? formatChatLaunch(result) : result;
   }
   throw new CliUsageError(
-    `--machine cloud starts a new lane on ${BRAND.CLOUD_NAME}: use it with daex new chat, daex chat create, daex chat launch, or daex lanes create (the lane alone). `
+    `--machine cloud starts a new lane on ${BRAND.CLOUD_NAME}: use it with daex new chat, daex new cli, daex shell start-cli, daex chat create, daex chat launch, or daex lanes create (the lane alone). `
     + "To reach a lane already there, use --machine with its computer's name.",
   );
 }

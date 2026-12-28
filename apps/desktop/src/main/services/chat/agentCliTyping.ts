@@ -105,8 +105,14 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     return { outcome: typed ? "delivered" : "ended" };
   };
 
-  const typeOrQueue = async (sessionId: string, text: string, holdUntilFree: boolean): Promise<AgentCliTypeResult> => {
-    if (processEnded(sessionId)) return { outcome: "ended" };
+  const typeOrQueue = async (
+    sessionId: string, text: string, holdUntilFree: boolean, resumeIfEnded: boolean,
+  ): Promise<AgentCliTypeResult> => {
+    // Cloud queue delivery is an explicit send to the saved session. Let the
+    // serialized wake path call sendToSession: it resolves the saved target,
+    // resumes with the prompt or waits for input readiness, and notifies the
+    // parent. A separate resume here would race other wakes and prompt writes.
+    if (!resumeIfEnded && processEnded(sessionId)) return { outcome: "ended" };
     // The chat's own expansion step logs a failed lookup, sends the text as
     // typed, and records the same usage event.
     const typedText = (await deps.expandMentions({ sessionId, text })).text;
@@ -123,12 +129,18 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     // a CLI that is free now still takes them.
     if (!(await hasQueuedSends(sessionId))) {
       if (await deliver()) return delivered;
+      // Cloud sends already have durable queue semantics. A second prompt
+      // during submit belongs to the next free turn, even before hooks fire.
+      if (resumeIfEnded && holdUntilFree && !processEnded(sessionId)) {
+        await armQueuedSend({ sessionId, text: typedText });
+        return { outcome: "held" };
+      }
       const settleBy = Date.now() + SETTLE_WAIT_MS;
       while (Date.now() < settleBy && !deps.isDisposed() && !reportedMidTurn(sessionId)) {
         await new Promise<void>((resolve) => {
           setTimeout(resolve, SETTLE_POLL_MS).unref?.();
         });
-        if (processEnded(sessionId)) return { outcome: "ended" };
+        if (processEnded(sessionId)) return { outcome: resumeIfEnded ? "deferred" : "ended" };
         if (deps.agentCliTypingDeferred(sessionId)) continue;
         if (await hasQueuedSends(sessionId)) break;
         if (await deliver()) return delivered;
@@ -146,21 +158,25 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
   // settle, nor be queued ahead of it.
   const flights = new Map<string, Promise<AgentCliTypeResult>>();
 
-  const typeNow = async (args: AgentCliTypeArgs): Promise<AgentCliTypeResult> => {
+  const typeNow = async (args: AgentCliTypeArgs, resumeIfEnded: boolean): Promise<AgentCliTypeResult> => {
     const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
     const text = typeof args?.text === "string" ? args.text : "";
     if (!sessionId) throw new AdeExpectedError("A session id is required.", "user");
     if (!text.trim()) throw new AdeExpectedError("There is no text to send.", "user");
+    const row = sessionService.get(sessionId);
+    if (row?.authOnly) {
+      throw new AdeExpectedError("This terminal is reserved for sign-in.", "user");
+    }
     if (args.when === "now") return await typeLineNow(sessionId, text, args.inputOrigin);
     if (!deps.isTrackedAgentCliSession(sessionId)) {
       throw new AdeExpectedError(`Session '${sessionId}' is not an agent CLI session.`, "user");
     }
-    if (sessionService.get(sessionId)?.archivedAt) {
+    if (row?.archivedAt) {
       throw new AdeExpectedError("This CLI session is archived.", "user");
     }
     const flight = (flights.get(sessionId) ?? Promise.resolve())
       .catch(() => undefined)
-      .then(() => typeOrQueue(sessionId, text, args.holdUntilFree === true));
+      .then(() => typeOrQueue(sessionId, text, args.holdUntilFree === true, resumeIfEnded));
     flights.set(sessionId, flight);
     try {
       return await flight;
@@ -176,9 +192,13 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
    */
   const answers = new Map<string, { at: number; answer: Promise<AgentCliTypeResult> }>();
 
-  const typeIntoAgentCliWhenFree = async (args: AgentCliTypeArgs): Promise<AgentCliTypeResult> => {
+  const typeIntoAgentCliWhenFree = async (
+    args: AgentCliTypeArgs,
+    // Internal Cloud delivery only. Ordinary terminal input targets the live process.
+    { resumeIfEnded = false }: { resumeIfEnded?: boolean } = {},
+  ): Promise<AgentCliTypeResult> => {
     const clientMessageId = typeof args?.clientMessageId === "string" ? args.clientMessageId.trim() : "";
-    if (!clientMessageId) return await typeNow(args);
+    if (!clientMessageId) return await typeNow(args, resumeIfEnded);
     const key = `${typeof args?.sessionId === "string" ? args.sessionId.trim() : ""}:${clientMessageId}`;
     const now = Date.now();
     for (const [entryKey, entry] of answers) {
@@ -186,7 +206,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     }
     const known = answers.get(key);
     if (known) return await known.answer;
-    const answer = typeNow(args);
+    const answer = typeNow(args, resumeIfEnded);
     answers.set(key, { at: now, answer });
     try {
       const result = await answer;

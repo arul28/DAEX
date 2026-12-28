@@ -6,7 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudBootLaunchDeps } from "./cloudBootLaunch";
 import { BRAND } from "../../../../desktop/src/shared/brand";
@@ -21,7 +21,14 @@ type MessageTarget = { sessionId: string; kind?: "cli" };
  * twice. `launchId` names the journal's owner: a launch id, or
  * `CHAT_QUEUE_JOURNAL_KEY` for the queue of existing chats.
  */
-export type MessageJournal = { launchId: string; claims: Record<string, string>; attempted: string[]; sent: string[] };
+export type MessageJournal = {
+  launchId: string;
+  claims: Record<string, string>;
+  /** First member of a deferred batch, keyed by each member's message id. */
+  batches?: Record<string, string>;
+  attempted: string[];
+  sent: string[];
+};
 
 /** The journal key of the queue of existing chats (`cloudChatMessageQueue.ts`). */
 export const CHAT_QUEUE_JOURNAL_KEY = "chat-queue";
@@ -44,7 +51,7 @@ export function readMessageJournal(file: string, key: string, logger: MessageDep
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<MessageJournal>;
     if (parsed.launchId === key && parsed.claims && Array.isArray(parsed.sent)) {
-      return { launchId: key, claims: parsed.claims, attempted: Array.isArray(parsed.attempted) ? parsed.attempted : [], sent: parsed.sent };
+      return { launchId: key, claims: parsed.claims, batches: parsed.batches, attempted: Array.isArray(parsed.attempted) ? parsed.attempted : [], sent: parsed.sent };
     }
   } catch (error) {
     // None yet is nothing claimed. Unreadable is too, but say so.
@@ -79,6 +86,12 @@ function isRefusedByFreeze(error: unknown): boolean {
 /** One queued message, as both queues list it. Its `text` is the owner's: never in a log. */
 export type OrderedMessage = { messageId: string; seq: number; state: string; text: string };
 
+/** Preserve existing dedupe keys for individual sends across upgrades. */
+export function cliBatchId(batch: readonly OrderedMessage[], singleId: string): string {
+  if (batch.length === 1 && singleId.length <= 128) return singleId;
+  return "cloud-cli-batch:" + createHash("sha256").update(JSON.stringify(batch.map((row) => row.messageId))).digest("hex");
+}
+
 /** How one queue claims, reports and sends (a launch's messages, or an existing chat's). */
 export type MessageChannel<M extends OrderedMessage> = {
   journal: MessageJournal;
@@ -97,7 +110,8 @@ export type MessageChannel<M extends OrderedMessage> = {
    * `stop` ends this round and keeps the claim; `failed` reports the message failed.
    */
   beforeSend?: (message: M, claimId: string) => Promise<{ kind: "go" } | { kind: "stop" } | { kind: "failed"; error: string }>;
-  send: (message: M) => Promise<void>;
+  combineCli?: (first: M, next: M) => boolean;
+  send: (message: M, batch: readonly M[]) => Promise<void>;
   logger: MessageDeps["logger"];
   /** Names the queue in log lines; never chat text. */
   logMeta: Record<string, unknown>;
@@ -122,9 +136,21 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
       if (!final) done = false;
     });
   };
-  for (const message of [...messages].sort((a, b) => a.seq - b.seq)) {
+  // Persist before the request so a lost response can be retried under the same claim.
+  const claim = async (message: M, claimId: string) => {
+    journal.claims[message.messageId] = claimId;
+    channel.saveJournal();
+    return await channel.claim(message.messageId, claimId).then(() => "claimed" as const, (error: unknown) => {
+      const final = isFinalRefusal(error);
+      logger.warn("cloud_boot_launch.message_claim_failed", { ...logMeta, final, error: errorText(error) });
+      return final ? "refused" as const : "retry" as const;
+    });
+  };
+  const ordered = [...messages].sort((a, b) => a.seq - b.seq);
+  for (let index = 0; index < ordered.length; index++) {
+    const message = ordered[index]!;
     const mine = journal.claims[message.messageId];
-    if ((message.state === "sending" || message.state === "waiting_for_sign_in") && mine) {
+    if ((message.state === "queued" || message.state === "sending" || message.state === "waiting_for_sign_in") && mine) {
       // Claimed here before: sent (say so), maybe sent (never again), or a claim whose answer was lost (send it now).
       if (journal.sent.includes(message.messageId)) {
         await finish(message.messageId, mine, "delivered");
@@ -136,6 +162,8 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
         await finish(message.messageId, mine, "failed", `${BRAND.NAME} couldn't confirm this message reached the chat. Send it again if it isn't there.`);
         continue;
       }
+    } else if (message.state === "waiting_for_sign_in") {
+      return false;
     } else if (message.state !== "queued") {
       continue;
     }
@@ -147,15 +175,8 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
       done = false;
       break;
     }
-    // A claim is written here before it is asked for, so a claim whose answer was lost is asked again with the same id.
     const claimId = mine ?? randomBytes(18).toString("base64url");
-    journal.claims[message.messageId] = claimId;
-    channel.saveJournal();
-    const claimed = await channel.claim(message.messageId, claimId).then(() => "claimed" as const, (error: unknown) => {
-      const final = isFinalRefusal(error);
-      logger.warn("cloud_boot_launch.message_claim_failed", { ...logMeta, final, error: errorText(error) });
-      return final ? "refused" as const : "retry" as const;
-    });
+    const claimed = await claim(message, claimId);
     // The server's no (sent or claimed elsewhere): not this computer's to send.
     if (claimed === "refused") continue;
     // A claim that didn't get through: stop here, so no later message goes before this one.
@@ -182,24 +203,54 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
       done = false;
       break;
     }
-    if (!journal.attempted.includes(message.messageId)) journal.attempted.push(message.messageId);
+    // Only user prompts for one CLI share a submit. Keep a deferred batch
+    // intact even if new messages arrive before we get another free prompt.
+    const batch = [message];
+    let retry = false;
+    const priorBatch = journal.batches?.[message.messageId];
+    if (channel.combineCli && message.state !== "waiting_for_sign_in") {
+      while (index + 1 < ordered.length) {
+        const next = ordered[index + 1]!;
+        const id = next.messageId;
+        if (!channel.combineCli(message, next) || journal.batches?.[id] !== priorBatch
+          || journal.sent.includes(id) || journal.attempted.includes(id)
+          || !(next.state === "queued" || (next.state === "sending" && journal.claims[id]))) break;
+        if (cloudFreezeRefusal()) return false;
+        const status = await claim(next, journal.claims[id] ?? randomBytes(18).toString("base64url"));
+        if (status === "retry") {
+          if (priorBatch) return false;
+          retry = true;
+          break;
+        }
+        index++;
+        if (status === "claimed") batch.push(next);
+      }
+    }
+    if (cloudFreezeRefusal()) return false;
+    const ids = batch.map((row) => row.messageId);
+    journal.attempted.push(...ids.filter((id) => !journal.attempted.includes(id)));
     channel.saveJournal();
     try {
-      await channel.send(message);
+      await channel.send(message, batch);
     } catch (error) {
-      // Refused for a running turn (Codex) or by the computer's freeze: not sent, so not an attempt; a later round sends it.
       if (isTurnInFlight(error) || isRefusedByFreeze(error)) {
-        journal.attempted = journal.attempted.filter((id) => id !== message.messageId);
+        journal.attempted = journal.attempted.filter((id) => !ids.includes(id));
+        if (channel.combineCli?.(message, message)) {
+          journal.batches ??= {};
+          for (const id of ids) journal.batches[id] = message.messageId;
+        }
         channel.saveJournal();
-        done = false;
-        break;
+        return false;
       }
-      await finish(message.messageId, claimId, "failed", `${BRAND.NAME} couldn't send this message to the chat: ${errorText(error)}`.slice(0, 300));
+      const reason = (BRAND.NAME + " couldn't send this message to the chat: " + errorText(error)).slice(0, 300);
+      for (const id of ids) await finish(id, journal.claims[id]!, "failed", reason);
+      if (retry) return false;
       continue;
     }
-    journal.sent.push(message.messageId);
+    journal.sent.push(...ids);
     channel.saveJournal();
-    await finish(message.messageId, claimId, "delivered");
+    for (const id of ids) await finish(id, journal.claims[id]!, "delivered");
+    if (retry) return false;
   }
   return done;
 }
@@ -237,10 +288,14 @@ export async function deliverQueuedMessages(deps: MessageDeps, projectId: string
     },
     // A CLI holds a message for a running turn itself (`holdUntilFree`).
     ...(waitForChatIdle && !cli ? { waitIdle: () => waitForChatIdle(projectId, sessionId) } : {}),
-    send: async (message) => {
+    combineCli: cli ? () => true : undefined,
+    send: async (message, batch) => {
       const clientSendId = `launch-message-${launchId}-${message.messageId}`;
       if (cli && typeIntoCli) {
-        const outcome = await typeIntoCli(projectId, sessionId, { text: message.text, clientMessageId: clientSendId });
+        const outcome = await typeIntoCli(projectId, sessionId, {
+          text: batch.map((row) => row.text).join("\n\n"),
+          clientMessageId: cliBatchId(batch, clientSendId),
+        });
         if (outcome === "ended") throw new Error(`The CLI has ended, so ${BRAND.NAME} couldn't type this message.`);
         // Another runtime runs the CLI now: not typed, so a later round types it.
         if (outcome === "deferred") throw Object.assign(new Error("The CLI is busy."), { code: "turn_in_flight" });

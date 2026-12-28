@@ -255,11 +255,13 @@ export async function endSignInFreeAt(env: CloudEnv, computer: ComputerRow, at: 
 }
 
 /** Whether a brain's activity report names work a person started (anything but the launch's own wait). */
-export function reportNamesWork(report: { runningAgents?: unknown; fullPriceWork?: unknown; openTerminals?: unknown }): boolean {
+export function reportNamesWork(report: { runningAgents?: unknown; fullPriceWork?: unknown; openTerminals?: unknown; authOnlyTerminals?: unknown }): boolean {
   const agents = typeof report.runningAgents === "number" ? report.runningAgents : 0;
   const work = Array.isArray(report.fullPriceWork) ? report.fullPriceWork.length : 0;
   const terminals = typeof report.openTerminals === "number" ? report.openTerminals : 0;
-  return agents > 0 || work > 0 || terminals > 0;
+  const authOnly = typeof report.authOnlyTerminals === "number" && Number.isInteger(report.authOnlyTerminals)
+    && report.authOnlyTerminals > 0 && report.authOnlyTerminals <= terminals ? report.authOnlyTerminals : 0;
+  return agents > 0 || work > 0 || terminals > authOnly;
 }
 
 const IOS_APP_AGENT = /^(?:DAEX|ADE)-iOS\//;
