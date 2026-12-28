@@ -99,7 +99,13 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
   });
 
   it("CLI launches carry no chat", () => {
-    const parsed = parseChatLaunchArgs({ kind: "cli", launchId: LAUNCH_ID, mode: "background", prompt: "p", laneId: " abc " });
+    const parsed = parseChatLaunchArgs({
+      kind: "cli", provider: "codex", launchId: LAUNCH_ID, mode: "background", prompt: "p", laneId: " abc ",
+      cli: { orchestrationParentSessionId: "forged", spawnKind: "peer", childReportMode: "immediate" },
+    });
+    expect(parsed.cli).not.toHaveProperty("orchestrationParentSessionId");
+    expect(parsed.cli).not.toHaveProperty("spawnKind");
+    expect(parsed.cli).not.toHaveProperty("childReportMode");
     expect(parsed).toMatchObject({ kind: "cli", mode: "background", laneId: "abc" });
     expect(parsed.chat).toBeUndefined();
   });

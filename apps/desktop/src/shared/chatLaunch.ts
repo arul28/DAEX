@@ -215,7 +215,7 @@ function copyChatSetting<K extends keyof ChatLaunchChatSettings>(
  */
 function chatLaunchLineage(launch: ChatLaunchArgs): Pick<ChatLaunchSnapshot, "orchestrationParentSessionId" | "spawnKind"> {
   const grant = (launch as { parentGrant?: { parentSessionId?: unknown; spawnKind?: unknown } | null }).parentGrant;
-  const create = launch.chat?.create;
+  const create = launch.kind === "cli" ? launch.cli : launch.chat?.create;
   const own = create?.orchestrationParentSessionId?.trim();
   const parent = own || (typeof grant?.parentSessionId === "string" ? grant.parentSessionId.trim() : "");
   if (!parent) return {};
@@ -246,7 +246,7 @@ export function createChatLaunchSnapshot(args: {
   const kind = chatLaunchKindOf(launch.kind);
   const prompt = String(launch.prompt ?? "");
   const chat = kind === "chat" ? launch.chat : undefined;
-  const workGroup = chat ? normalizeSessionWorkGroup(chat.create.workGroup) : null;
+  const workGroup = normalizeSessionWorkGroup(kind === "cli" ? launch.cli?.workGroup : chat?.create.workGroup);
   const lead = chat ? normalizeSessionLeadConfig(chat.create.lead) : null;
   return {
     launchId: launch.launchId,
@@ -270,7 +270,7 @@ export function createChatLaunchSnapshot(args: {
     modelId: launch.modelId ?? chat?.create.modelId ?? null,
     ...(workGroup ? { workGroup } : {}),
     ...(lead ? { lead } : {}),
-    ...(kind === "chat" ? chatLaunchLineage(launch) : {}),
+    ...(kind !== "lane" ? chatLaunchLineage(launch) : {}),
     chatSettings: chat ? chatLaunchChatSettings(chat.create) : null,
     phase: "running",
     stages: [

@@ -1,6 +1,7 @@
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { DotsThreeVertical, Info, Square, Target } from "@phosphor-icons/react";
 import { useNavigate } from "react-router-dom";
+import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { openLaneInLanesTabPath } from "../../lib/laneNavigation";
 import { shouldShowClaudeCacheTtl } from "../../lib/claudeCacheTtl";
@@ -308,7 +309,11 @@ export function CliSessionWorkSurfaceHeader({
           />
           {leadingTrailingAction}
           <ClaudeLoginHeaderAction session={session} runtimePin={runtimePin} />
-          <SessionCloudLaneButton session={session} runtimePin={runtimePin} />
+          <SessionCloudLaneButton
+            session={session}
+            runtimePin={runtimePin}
+            pulseWhenWaking={session.tracked && isTrackedAgentCliToolType(session.toolType)}
+          />
           <CliSurfaceTrailingActions
             session={session}
             stopping={stopping}

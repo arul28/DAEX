@@ -188,7 +188,6 @@ async function handleAddMessage(request: Request, env: CloudEnv, launch: LaunchR
   if (!messageId || text == null) return badRequest("A message needs its id and its text.");
   if (!text.trim()) return badRequest("The message is empty.");
   if (text.length > CLOUD_LAUNCH_MAX_PROMPT_CHARS) return badRequest("The message is too long.");
-  if (launch.kind !== "chat") return badRequest("Only a chat launch takes messages.");
   const added = await addLaunchMessage(env, launch, messageId, text, now);
   return added instanceof Response ? added : json(added.message, added.created ? 201 : 200);
 }
@@ -201,17 +200,20 @@ async function handleAddMessage(request: Request, env: CloudEnv, launch: LaunchR
  */
 export async function addLaunchMessage(env: CloudEnv, launch: LaunchRow, messageId: string, text: string, now: number): Promise<{ message: CloudLaunchMessage; created: boolean } | Response> {
   const request_ = parseJsonColumn<CloudServerLaunchRequest | null>(launch.request_json, null, { launchId: launch.launch_id, column: "request_json" });
+  const opening = request_?.chat ?? request_?.cli;
+  const legacyCli = launch.kind === "lane" && request_?.launch?.kind === "cli";
+  if (launch.kind !== "chat" && !request_?.cli && !legacyCli) return badRequest("Only a chat or CLI launch takes messages.");
   // One statement: added only while the chat doesn't exist and the launch is open, under the cap.
   const insert = () => env.DB.prepare(`
     insert into cloud_launch_messages (launch_id, message_id, user_id, seq, text, provider, model_id, state, created_at, updated_at)
     select ?, ?, ?, coalesce((select max(seq) from cloud_launch_messages where launch_id = ?), 1) + 1, ?, ?, ?, 'queued', ?, ?
     where exists (
-      select 1 from cloud_launches where launch_id = ? and user_id = ? and kind = 'chat' and session_id is null
+      select 1 from cloud_launches where launch_id = ? and user_id = ? and kind in ('chat', 'lane') and session_id is null
         and state not in ('draft', 'done', 'failed', 'cancelled', 'retrying')
     ) and (select count(*) from cloud_launch_messages where launch_id = ?) < ?
     on conflict (launch_id, message_id) do nothing
   `).bind(
-    launch.launch_id, messageId, launch.user_id, launch.launch_id, text, request_?.chat?.provider ?? null, request_?.chat?.modelId ?? null, now, now,
+    launch.launch_id, messageId, launch.user_id, launch.launch_id, text, opening?.provider ?? null, opening?.modelId ?? null, now, now,
     launch.launch_id, launch.user_id, launch.launch_id, CLOUD_LAUNCH_MAX_MESSAGES,
   ).run();
   let changes = 0;

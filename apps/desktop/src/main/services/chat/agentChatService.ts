@@ -118527,8 +118527,8 @@ ${schedule.prompt}`
       return await deliverWakeToSession({ sessionId, text, kind: "auto" });
     },
     /** A person's text for a running agent CLI (Work input box, phone, web); see `AgentCliTypeArgs`. */
-    typeIntoAgentCliWhenFree: async (args: Parameters<typeof typeIntoAgentCliWhenFree>[0]) => {
-      const result = await typeIntoAgentCliWhenFree(args);
+    typeIntoAgentCliWhenFree: async (...[args, options]: Parameters<typeof typeIntoAgentCliWhenFree>) => {
+      const result = await typeIntoAgentCliWhenFree(args, options);
       if (result.outcome === "delivered" || result.outcome === "held") {
         // Held input counts when accepted, before the host submits it later.
         noteCliPersonInput(args.sessionId);

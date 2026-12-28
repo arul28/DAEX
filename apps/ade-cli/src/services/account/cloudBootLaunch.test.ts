@@ -348,7 +348,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     expect(started[0]!.chat.create).toMatchObject({ provider: "claude", permissionMode: "full-auto" });
   });
 
-  it("a chat another chat started has that parent, and the token its reports need, before it exists", async () => {
+  it.each(["chat", "cli"])("a granted %s knows its external parent and wake token before it starts", async (kind) => {
     const request = {
       launchId: LAUNCH,
       kind: "chat",
@@ -370,11 +370,16 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
         },
       },
     };
+    const { chat, ...base } = request;
+    const granted = kind === "cli" ? {
+      ...base, kind: "lane", cli: chat,
+      launch: { kind, cli: { orchestrationParentSessionId: "forged", spawnKind: "peer" }, parentGrant: request.launch.parentGrant },
+    } : request;
     configureExternalChatStore(path.join(dir, "external-chats.json"));
     const started: Array<Record<string, any>> = [];
     const known: unknown[] = [];
     const api = {
-      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      launchStatus: async () => ({ launchId: LAUNCH, kind: granted.kind, state: "joined", request: granted, stages: [] }),
       reportLaunchStages: async () => ({}),
     } as unknown as CloudApiClient;
 
@@ -407,7 +412,9 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     configureExternalChatStore(null);
 
     // The parent as the grant names it, never one the launch's own args claim.
-    expect(started[0]!.chat.create).toMatchObject({ orchestrationParentSessionId: "remote:device-a:lead-1", spawnKind: "subagent" });
+    expect(kind === "cli" ? started[0]!.cli : started[0]!.chat.create).toMatchObject({
+      orchestrationParentSessionId: "remote:device-a:lead-1", spawnKind: "subagent", childReportMode: "on_milestone",
+    });
     expect(known).toEqual(["token-token-token-token-1234", "key-a", "auto-edit", "on_milestone"]);
   });
 
@@ -1212,20 +1219,33 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
   });
 
   it.each([
-    { cancelled: true, sent: 0, phase: "cancelled" },
-    { cancelled: false, sent: 1, phase: "completed" },
-  ])("the first message, with a cancel in the middle of the lane's setup: $cancelled", async ({ cancelled, sent, phase }) => {
+    { cli: false, cancelled: true, sent: 0, phase: "cancelled" },
+    { cli: false, cancelled: false, sent: 1, phase: "completed" },
+    { cli: true, cancelled: false, sent: 1, phase: "completed" },
+  ])("sign-in overlaps clone and setup, then gates the first message (cli $cli, cancel $cancelled)", async ({ cli, cancelled, sent, phase }) => {
     let state = "joined";
     const network = () => new Promise((resolve) => setImmediate(resolve));
     let settingUp: boolean | null = null;
     const seen: Record<string, boolean | null> = {};
+    let signedIn = false;
+    let show!: () => void;
+    const shown = new Promise<void>((resolve) => { show = resolve; });
+    let finishSetup!: () => void;
+    const setupDone = new Promise<void>((resolve) => { finishSetup = resolve; });
     const sendMessage = vi.fn(async () => { seen.message = settingUp; });
+    const createPty = vi.fn(async ({ sessionId }: { sessionId?: string }) => {
+      seen.message = settingUp;
+      return { sessionId: sessionId!, ptyId: "new-pty", pid: 1 };
+    });
+    const typed = vi.fn(async () => "delivered" as const);
+    const reports: Array<{ state?: string; sessionId?: string }> = [];
     const removed = vi.fn(async () => {});
     // The real launch pipeline: only its lane, its setup and its chat are stand-ins.
     const service = createChatLaunchService({
       launchesDir: path.join(dir, "launches"),
       logger: { ...logger, debug: () => {}, error: () => {} } as never,
       laneService: { create: async () => ({ id: "lane-cloud-1", name: "Fix it", worktreePath: dir }), delete: removed } as never,
+      ptyService: { create: createPty, dispose: vi.fn() },
       agentChatService: { createSession: async () => ({}), sendMessage, deleteSession: removed, emitAdeCard: async () => {}, subscribeToEvents: () => () => {} } as never,
       fetchStartBranch: async () => ({ baseRef: "origin/main", baseSha: "a".repeat(40), fetch: "ok" }),
       planEnvironment: () => ({ hasEnvironment: true, templateId: null, templateName: null }),
@@ -1233,6 +1253,8 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       runEnvironment: async () => {
         await network();
         seen.setup = settingUp;
+        signedIn = true;
+        finishSetup();
         if (cancelled) state = "cancelled";
         return { laneId: "lane-cloud-1", steps: [], startedAt: "", completedAt: "", overallStatus: "completed" } as never;
       },
@@ -1248,13 +1270,35 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       api: () => ({
         launchStatus: async () => {
           await network();
-          return { launchId: LAUNCH, kind: "chat", state, request: { ...makeRequest(), lane: { id: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", name: "Fix it" } }, stages: [] };
+          const { chat, ...base } = makeRequest();
+          const request = {
+            ...base,
+            ...(cli ? {
+              kind: "lane",
+              cli: { ...chat, attachments: [
+                { fileId: "doc", name: "notes.txt", contentType: "text/plain", sizeBytes: 5 },
+                { fileId: "paste", name: "pasted-123.txt", contentType: "text/plain", sizeBytes: 11 },
+              ] },
+              launch: {
+                kind: "cli", cloudFileIntents: [null, "user_prompt"],
+                cli: { workGroup: { id: "grp_tests", name: "Tests" } },
+                parentGrant: { parentSessionId: "remote:device-a:lead-1", machineKey: "key-a", wakeToken: "token-token-token-token-1234", spawnKind: "subagent" },
+              },
+            } : { chat }),
+            lane: { id: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", name: "Fix it" },
+          };
+          return { launchId: LAUNCH, kind: request.kind, state, request, stages: [] };
         },
-        reportLaunchStages: async () => {
+        readLaunchFile: async (_id: string, fileId: string) => new TextEncoder().encode(fileId === "paste" ? "stack trace" : "notes").buffer,
+        reportLaunchStages: async (_id: string, update: { state?: string; sessionId?: string }) => {
+          reports.push(update);
+          if (update.state === "waiting_for_sign_in") show();
           await network();
           if (state === "cancelled") throw new CloudApiError("This launch isn't running.", "launch_closed", 409);
         },
-        launchMessages: async () => ({ messages: [] }),
+        launchMessages: async () => ({ messages: cli ? [{ seq: 2, state: "queued", messageId: "more", text: "Test it" }] : [] }),
+        claimLaunchMessage: async () => {},
+        reportLaunchMessage: async () => {},
       }) as unknown as CloudApiClient,
       account: {
         isSignedIn: () => true,
@@ -1262,7 +1306,12 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
         pollDeviceLogin: async () => { throw new Error("already signed in"); },
       },
       approveHeadless: null,
-      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      providerReady: async () => signedIn ? "ready" : "missing",
+      typeIntoCli: typed,
+      setUpProject: async () => {
+        await shown;
+        return { projectId: "project-1", rootPath: dir };
+      },
       launches: async () => ({
         start: service.start,
         get: async (launchId) => service.get({ launchId }),
@@ -1271,10 +1320,20 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
         subscribe: service.subscribe,
       }),
       onSettingUp: (now) => { settingUp = now; },
-      sleep: async () => {},
+      sleep: async () => { await setupDone; },
     } satisfies CloudBootLaunchDeps);
     expect(service.get({ launchId: LAUNCH })?.phase).toBe(phase);
-    expect(sendMessage).toHaveBeenCalledTimes(sent);
+    expect(sendMessage).toHaveBeenCalledTimes(cli ? 0 : sent);
+    expect(createPty).toHaveBeenCalledTimes(cli ? 1 : 0);
+    if (cli) {
+      expect(createPty).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: LAUNCH, chatSessionId: LAUNCH, allowNewSessionId: true, workGroup: { id: "grp_tests", name: "Tests" },
+        spawnLineage: { parentChatSessionId: "remote:device-a:lead-1", spawnKind: "subagent" },
+        runtimeCliLaunch: expect.objectContaining({ initialPrompt: expect.stringMatching(/notes\.txt\n\nPasted text:\nstack trace\n\nFix it$/) }),
+      }));
+      expect(reports).toContainEqual(expect.objectContaining({ state: "done", sessionId: LAUNCH }));
+      expect(typed).toHaveBeenCalledWith("project-1", LAUNCH, expect.objectContaining({ text: "Test it" }));
+    }
     expect(removed).not.toHaveBeenCalled();
     // Another chat of the lane waits while the setup runs, not for the first chat.
     expect([seen, settingUp]).toEqual([cancelled ? { setup: true } : { setup: true, message: false }, false]);

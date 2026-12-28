@@ -154,7 +154,7 @@ it("a chat started on a computer that did not exist yet reports to its parent, a
 
 it("links a Cloud CLI without chat arguments and shows its parent the child and a safe sign-in jump", async () => {
   const cli = { spawnKind: "subagent", model: "opus", reasoningEffort: "high" } as const;
-  const args = { ...launchArgs(), chat: undefined, kind: "cli" as const, provider: "claude", cli };
+  const args = { ...launchArgs(), chat: undefined, kind: "cli" as const, provider: "claude", cli: { ...cli, permissionMode: "default" as const } };
   const { here, parents, link } = await linkedPair(args);
   expect(link.grant).toMatchObject({ parentSessionId: FOREIGN_PARENT, spawnKind: cli.spawnKind, wakeToken: expect.any(String) });
   expect(here.chat.notifyRemoteChildSpawned).toHaveBeenCalledWith(expect.objectContaining({

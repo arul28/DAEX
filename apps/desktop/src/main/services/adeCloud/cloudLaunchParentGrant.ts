@@ -69,6 +69,10 @@ export type CloudLaneLaunchParents = {
 export function withCloudParentGrant(args: ChatLaunchArgs, link: CloudLaunchParentLink | null): ChatLaunchArgs {
   // Never the caller's own word for a grant.
   const { [FIELD]: _claimed, ...launch } = args as ChatLaunchArgs & { [FIELD]?: unknown };
+  if (launch.kind === "cli" && launch.cli) {
+    const { orchestrationParentSessionId: _parent, spawnKind: _kind, childReportMode: _mode, noParent: _noParent, ...cli } = launch.cli;
+    return { ...launch, cli, ...(link ? { [FIELD]: link.grant } : {}) };
+  }
   if (!launch.chat) return launch;
   const { orchestrationParentSessionId: _parent, spawnKind: _kind, ...restCreate } = launch.chat.create;
   // A chat spawned under a parent grant is agent-started: a Lead it asks for is an agent's.
