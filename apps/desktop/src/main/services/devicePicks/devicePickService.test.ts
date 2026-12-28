@@ -89,10 +89,13 @@ function setUp(options: {
   const told: string[] = [];
   const notes: string[] = [];
   const lines = new Map<string, AdeCardPayload>();
-  const state = { rate: 5 as number | null, reads: 0, studioOn: true, studioName: "Mac Studio", otherMac: "" };
+  const state = { rate: 5 as number | null, reads: 0, studioOn: true, studioName: "Mac Studio", otherMac: "", pauseNextRead: null as Promise<void> | null };
   const price = () => ({ kind: "credits" as const, label: state.rate === null ? "Uses credits" : `${state.rate} credits/min`, ratePerMin: state.rate, requiresSpendConsent: true });
   const places = async (): Promise<WherePlace[]> => {
     state.reads += 1;
+    const pause = state.pauseNextRead;
+    state.pauseNextRead = null;
+    if (pause) await pause;
     const base = { subtitle: "", recommended: false, requiresSpendConsent: false, costKind: "free" as const, costBadge: "Free" };
     return [
       {
@@ -350,6 +353,7 @@ describe("the person's device pick", () => {
     "Use “Mac Studio” for builds and use Cloud iPhone for tests",
     "Use MacBook for builds and Cloud iPhone for tests",
     "Use Cloud iPhone for tests, MacBook for builds",
+    `Use @mac:${STUDIO}: use Cloud iPhone for tests`,
   ])(
     "keeps the paid card unanswered for %s", async (message) => {
       const at = setUp();
@@ -405,6 +409,114 @@ describe("the person's device pick", () => {
     const retry = paid.use("main", "cloud-iphone");
     await (await paid.card()).answer(null);
     await expect(retry).resolves.toBe("device_pick_no");
+  });
+
+  it("an unrelated answer never lifts a refusal, and reopening never restores an earlier paid pick", async () => {
+    const at = setUp();
+    const first = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(pick("cloud-iphone", "lane", true));
+    await expect(first).resolves.toBe("runs");
+    const changeDevice = () => at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Choose again" });
+    const dismiss = changeDevice();
+    (await at.card()).close();
+    await expect(dismiss).resolves.toMatchObject({ state: "closed" });
+    await expect(at.service.host.askNow({ sessionId: "main", kind: "ios" })).resolves.toMatchObject({ state: "picked" });
+    await expect(at.use("helper", "cloud-iphone", { paid: false })).resolves.toBe("runs");
+    await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_closed");
+    await expect(at.use("helper", "here")).resolves.toBe("device_pick_closed");
+    at.service.host.onPersonMessage("main", "Change the device");
+    const change = changeDevice();
+    await (await at.card()).answer(null);
+    await expect(change).resolves.toMatchObject({ state: "no" });
+    await expect(at.use("helper", "cloud-iphone", { paid: false })).resolves.toBe("device_pick_no");
+    for (const reply of ["Go ahead.", "Proceed.", "Try again.", "Ask me again.", "Show the card.", "Use @mac:1111111111111111"]) {
+      at.service.host.onPersonMessage("main", reply, "Should I retry deleting the old tests?");
+      await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_no");
+    }
+    for (const message of ["I declined earlier, please open the picker again.", "Show the iPhone picker.", "Ask me again.", "Let's try again.", "Use Cloud iPhone"]) {
+      const declined = setUp({ restartOf: at });
+      declined.service.host.onPersonMessage("main", message);
+      await declined.service.getHoldState("main", "ios");
+      const fresh = setUp({ restartOf: declined });
+      const attempt = fresh.use("helper", "cloud-iphone", { alwaysAllowed: async () => true });
+      (await fresh.card()).close();
+      await expect(attempt).resolves.toBe("device_pick_closed");
+      const restarted = setUp({ restartOf: fresh, now: () => Date.now() + 180_000 });
+      restarted.service.host.onPersonMessage("main", "What's left?");
+      await expect(restarted.use("helper", "cloud-iphone")).resolves.toBe("device_pick_no");
+    }
+    at.service.host.personChose({ sessionId: "main", kind: "ios", source: { kind: "cloud" } });
+    const fromTools = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(null);
+    await expect(fromTools).resolves.toBe("device_pick_no");
+  });
+
+  it("reconciles newly available computers without mistaking quoted instructions or conflicting orders for consent", async () => {
+    const at = setUp();
+    at.state.studioOn = false;
+    const attempt = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(null);
+    await expect(attempt).resolves.toBe("device_pick_no");
+    for (const [message, key] of [
+      ['Use "Mac Studio" and fix the "header"', STUDIO],
+      ['Use Mac Mini for builds and fix the "header"', OTHER_STUDIO],
+      [`Use @mac:${OTHER_STUDIO} and fix the "header"`, OTHER_STUDIO],
+    ] as const) {
+      const resumed = setUp({ restartOf: at });
+      resumed.state.otherMac = "Mac Mini";
+      for (const text of ['"Use Mac Mini" and fix the "header"', `Use @mac:${OTHER_STUDIO} and Cloud iPhone for tests`, 'Use Cloud iPhone and fix the "header"']) {
+        resumed.service.host.onPersonMessage("main", text);
+        await expect(resumed.use("helper", "here")).resolves.toBe("device_pick_no");
+      }
+      resumed.service.host.onPersonMessage("main", message);
+      await expect(resumed.use("helper", `machine:${key}`)).resolves.toBe("runs");
+      expect(resumed.cards).toHaveLength(0);
+    }
+  });
+
+  it("checks custom computer names and conflicting orders against the current fleet after No", async () => {
+    const at = setUp();
+    const run = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(null);
+    await expect(run).resolves.toBe("device_pick_no");
+    at.state.otherMac = "Atlas";
+    for (const message of [
+      "Use Cloud iPhone for tests and use Atlas for builds",
+      "Use Atlas for builds and Cloud iPhone for tests",
+      "Use Atlas for builds if you're sure",
+      '"Use Atlas for builds"',
+    ]) {
+      at.service.host.onPersonMessage("main", message);
+      await expect(at.service.getHoldState("main", "ios")).resolves.toBe("no");
+      expect(at.chatHolds.get("main:ios")?.reopen).toBeFalsy();
+    }
+    for (const order of ["Use Atlas for builds", 'Use "Atlas" for builds']) {
+      const resumed = setUp({ restartOf: at });
+      resumed.state.otherMac = "Atlas";
+      resumed.service.host.onPersonMessage("main", order);
+      await expect(resumed.use("helper", `machine:${OTHER_STUDIO}`)).resolves.toBe("runs");
+      expect(resumed.cards).toHaveLength(0);
+    }
+  });
+
+  it("a later Tools choice for next time wins over a delayed order and preserves No", async () => {
+    const at = setUp();
+    const run = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(null);
+    await expect(run).resolves.toBe("device_pick_no");
+    at.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: "here", label: "This Mac", price: null }, "lane", "device-picker");
+    at.state.otherMac = "Mac Mini";
+    let release!: () => void;
+    at.state.pauseNextRead = new Promise<void>((resolve) => { release = resolve; });
+    at.service.host.onPersonMessage("main", "Use Mac Studio for this lane");
+    const pending = at.service.getHoldState("main", "ios");
+    await at.service.host.set({ sessionId: "main", kind: "ios", place: `machine:${OTHER_STUDIO}`, scope: "lane", when: "next" });
+    release();
+    await expect(pending).resolves.toBe("no");
+    const restarted = setUp({ restartOf: at });
+    await expect(restarted.use("main", "here")).resolves.toBe("device_pick_no");
+    expect(restarted.service.resolve({ chatSessionId: "main", kind: "ios", laneId: "L1" })).toMatchObject({ place: "here", scope: "chat" });
+    expect(restarted.service.resolve({ chatSessionId: "next", kind: "ios", laneId: "L1" })?.place).toBe(`machine:${OTHER_STUDIO}`);
   });
 
   it("a typed answer counts, credits too, and unclear words never do", async () => {
@@ -519,13 +631,19 @@ describe("the person's device pick", () => {
     const app = path.join(dir, `app-${at.projectId}`);
     fs.mkdirSync(app);
     fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+    const expo = path.join(app, "node_modules", "expo");
+    fs.mkdirSync(path.join(expo, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(expo, "package.json"), "{}");
+    fs.writeFileSync(path.join(expo, "bin", "cli"), "");
     const PRO = { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", name: "iPhone 18 Pro", family: "iphone" as const };
     const prefs = createApplePlanPrefsStore({ db });
     const resolver = createApplePlanResolver({
       projectId: at.projectId, projectRoot: app, resolveLaneRoot: async () => app, prefs, where: at.service,
       probeHost: async () => ({ platform: "darwin", readiness: "ready", machineName: "Studio", xcodeVersion: "27.0" }),
       probeFleet: async () => [],
-      checkExpoGo: async () => { throw new Error("offline"); },
+      checkExpoGo: async () => ({
+        appStoreSdk: 54, projectSdk: 54, compatible: true, fromCache: true, offline: false, options: [], reason: "",
+      }),
       readSimulatorModels: async () => ({ runtimes: [{ identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", name: "iOS 27.0", version: "27.0", platform: "iOS", deviceTypes: [PRO] }], lastDeviceType: null }),
     });
     const model = () => prefs.getPreferences({ projectId: at.projectId }).projectDefaults.sim_model?.value;
@@ -537,9 +655,47 @@ describe("the person's device pick", () => {
       await expect(plan).resolves.toMatchObject({ mode: "auto", targetPreference: "here", chosen: { optionId: "local-mac", source: "user-card" } });
       expect(model()).toBe(saved);
     }
-    // Picked: the next preview runs with no card.
-    await expect(resolver.plan({ intent: "preview", ask: true, laneId: "L1", chatSessionId: "next" })).resolves.toMatchObject({ mode: "auto" });
+    const preview = (change = false, ask = true) => resolver.plan({ intent: "preview", ask, change, laneId: "L1", chatSessionId: "next" });
+    await expect(preview()).resolves.toMatchObject({ mode: "auto" });
     expect(at.cards).toHaveLength(2);
+    const dismiss = preview(true);
+    (await at.card("next")).close();
+    await expect(dismiss).resolves.toMatchObject({ answerWait: { state: "closed" } });
+    await expect(preview()).resolves.toMatchObject({ mode: "auto", chosen: { optionId: "local-mac", source: "saved-pref" } });
+    await expect(preview(false, false)).resolves.toMatchObject({ mode: "auto", chosen: { optionId: "local-mac" } });
+    at.service.host.onPersonMessage("next", "Change the device");
+    // Only a refusal suspends the saved option. Reopening produces one fresh card.
+    const change = preview(true);
+    await (await at.card("next")).answer(null);
+    await expect(change).resolves.toMatchObject({ chosen: { declined: true } });
+    await expect(preview()).resolves.toMatchObject({ chosen: { declined: true } });
+    await expect(preview(false, false)).resolves.toMatchObject({ mode: "ask", chosen: null });
+    at.service.host.onPersonMessage("next", "Show the iPhone picker.");
+    const retry = preview();
+    await (await at.card("next")).answer(pick("local-mac", "chat"));
+    await expect(retry).resolves.toMatchObject({ mode: "auto", chosen: { optionId: "local-mac" } });
+    await expect(preview()).resolves.toMatchObject({ mode: "auto" });
+    expect(at.cards).toHaveLength(5);
+
+    // An offered Expo Go preview survives restart even though the generic
+    // computer inventory omits it. This choice cannot grant Mac access.
+    const offer = preview(true);
+    const expoCard = await at.card("next");
+    expect(readApplePlanCard(expoCard.request)?.options.find((entry) => entry.id === "expo-go-phone")?.place).toBe("expo-go-phone");
+    await expoCard.answer(null);
+    await expect(offer).resolves.toMatchObject({ chosen: { declined: true } });
+    at.chatHolds.set("next:android", { state: "no", until: null });
+    const resumed = setUp({ restartOf: at });
+    resumed.state.otherMac = "Atlas";
+    resumed.service.host.onPersonMessage("next", "Use Expo Go for tests and Atlas for builds");
+    await expect(resumed.service.getHoldState("next", "ios")).resolves.toBe("no");
+    resumed.service.host.onPersonMessage("next", "Use Expo Go for this chat");
+    await expect(resumed.service.getHoldState("next", "ios")).resolves.toBeNull();
+    await expect(resumed.service.host.askNow({ sessionId: "next", kind: "android" })).resolves.toMatchObject({ state: "no" });
+    expect(resumed.service.resolve({ kind: "ios", chatSessionId: "next", laneId: "L1" })).toMatchObject({ place: "expo-go-phone", scope: "chat" });
+    const run = resumed.use("next", `machine:${STUDIO}`);
+    await (await resumed.card("next")).answer(null);
+    await expect(run).resolves.toBe("device_pick_no");
 
     // After a restart: closing is not a No, empty answers throw, and answering saves the offered simulator model.
     const savedModels: string[] = [];
@@ -1007,6 +1163,7 @@ describe("the person's device pick", () => {
         }),
         where: {
           resolve: () => currentPick,
+          getHoldState: async () => null,
           ask: async () => ({ state: "no" as const, message: "declined" }),
           noteUse: () => undefined,
           isAutomationRun: async () => false,

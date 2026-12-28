@@ -649,8 +649,15 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     }
     const work = card.deviceWork ?? null;
     const picks = work && chatSessionId && approvals && !externalCaller && !automation ? await deps.devicePicks?.(chatSessionId) ?? null : null;
-    // A running computer on their pick needs no look at the account.
+    // Already running means no new price, but a saved pick may be
+    // suspended by a later refusal. Check it before reusing this runner.
     if (card.running && (!work || !picks || picks.resolve({ kind: work.kind, chatSessionId, laneId: null })?.place === work.place)) {
+      if (work && picks) {
+        stillWanted?.();
+        await pauseAdeToolDeadline(() => picks.authorize({
+          kind: work.kind, chatSessionId, laneId: null, target: work.place, why: work.why ?? null, paid: false,
+        }));
+      }
       return { maker, choice: "confirm" };
     }
     const laneStart = card.laneStart ?? null;

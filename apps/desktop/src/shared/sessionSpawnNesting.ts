@@ -302,6 +302,8 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   sessions: readonly T[],
   options?: {
     nowMs?: number;
+    /** The opened chat owns its own subtree even when Work also lists it under a Lead. */
+    openedChatId?: string;
     /**
      * Session ids that currently render as cards. A child whose (flattened)
      * parent is filtered out of this set stays top-level so it remains
@@ -352,13 +354,15 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
 
   const nestUnderImmediate = new Map<string, string>();
   for (const session of sessions) {
-    if (!staysWithSpawner(session)) continue;
+    if (session.id === options?.openedChatId || !staysWithSpawner(session)) continue;
     // Active Leads render on the top Leads shelf and own their own subtree, so
     // they must not tuck under their spawner.
     if (isActiveEffectiveLead(session)) continue;
     const holds = (parentId: string | null): parentId is string => {
       const parent = parentId ? lookupParent(parentId) : undefined;
-      return parent != null
+      // A filtered-out Lead can connect two visible rows, but cannot own
+      // the displayed subtree of a helper that is still visible.
+      return parent != null && isParentVisible(parent.id)
         // An archived row leaves the list: what it started must not leave with it.
         && !(parent.archivedAt && !session.archivedAt)
         && !(isQuietParent(parent, nowMs) && isNotDone(session, nowMs));
@@ -753,7 +757,7 @@ export function filedSubagentsOf<T extends SpawnNestingSession>(
 ): T[] {
   const id = parentId?.trim();
   if (!id || sessions.length === 0) return [];
-  return indexNestedSubagents(sessions, { nowMs }).childrenByRootParentId.get(id) ?? [];
+  return indexNestedSubagents(sessions, { nowMs, openedChatId: id }).childrenByRootParentId.get(id) ?? [];
 }
 
 /** The actions-pane status of a child chat with this canonical phase. */

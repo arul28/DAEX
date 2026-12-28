@@ -336,7 +336,8 @@ func workIndexNestedSubagents(
   archivedSessionIds: Set<String> = [],
   parentage: WorkSessionParents? = nil,
   now: Date,
-  visibleParentIds: Set<String>
+  visibleParentIds: Set<String>,
+  openedChatId: String? = nil
 ) -> WorkSpawnNestingIndex {
   guard !sessions.isEmpty else { return .empty }
   let parentage = parentage ?? WorkSessionParents(
@@ -356,19 +357,21 @@ func workIndexNestedSubagents(
   }
   var nestUnderImmediate: [String: String] = [:]
   for session in sessions {
-    guard parentage.staysWithSpawner(session),
+    // Chat Info must still list a helper's own subtree if Work filters out its Lead.
+    guard session.id != openedChatId, parentage.staysWithSpawner(session),
           // Active Leads render on the top Leads shelf and own their own subtree,
           // so they must not tuck under their spawner.
           !workIsActiveEffectiveLead(session, archivedSessionIds: archivedSessionIds)
     else { continue }
     func holds(_ parentId: String) -> Bool {
-      guard let parent = parentage.session(parentId) else { return false }
+      // A hidden Lead must not pull a visible helper's children out of its subtree.
+      guard visibleParentIds.contains(parentId), let parent = parentage.session(parentId) else { return false }
       // An archived row leaves the list: what it started must not leave with it.
       if workIsArchivedSession(parent, archivedSessionIds: archivedSessionIds),
          !workIsArchivedSession(session, archivedSessionIds: archivedSessionIds) { return false }
       return !pullsUp(session.id, from: parentId)
     }
-    if let spawnerId = parentage.filingParentId(of: session), visibleParentIds.contains(spawnerId), holds(spawnerId) {
+    if let spawnerId = parentage.filingParentId(of: session), holds(spawnerId) {
       nestUnderImmediate[session.id] = spawnerId
     } else if let leadId = parentage.crewLeadId(of: session), holds(leadId) {
       // Its own spawner does not file it (a peer, another lane, or a quiet
@@ -1082,7 +1085,7 @@ func workChatChildRoster(
     archivedSessionIds: archivedSessionIds,
     parentage: parentage,
     now: now,
-    visibleParentIds: Set(sessions.map(\.id))
+    visibleParentIds: Set(sessions.map(\.id)), openedChatId: parentId
   ).childrenByRootParentId[parentId] ?? []
   var childrenById = Dictionary(nested.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   var filed = nested.filter { !isInOtherLane($0) }
