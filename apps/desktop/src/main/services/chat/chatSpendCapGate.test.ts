@@ -4,6 +4,8 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentChatEvent, AgentChatSession } from "../../../shared/types";
 import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
+import * as nativeAccounts from "../usage/providerAccountIdentity";
+import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
 import { createChatSpendCapGate, type RefusedSend } from "./chatSpendCapGate";
 
 describe("unattended Claude and Codex turns without a spend cap", () => {
@@ -21,6 +23,8 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
         ? { env: launchEnv, ...(codexConfigToml !== undefined ? { codexConfigToml } : {}) }
         : null,
       lookupInstance: () => null,
+      lookupParent: (id) => id === "child" ? { launchedBySessionId: "scout" }
+        : id === "scout" ? { identityKey: "cto" } : { surface: "work" },
       emitEvent: (_, event) => events.push(event),
       emitRefusedUserMessage: vi.fn(),
       persist: vi.fn(),
@@ -42,11 +46,12 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
       { provider: "codex", surface: "automation" },
       { provider: "codex", surface: "work", automationRunId: "run" },
       { provider: "codex", identityKey: "cto" },
+      { provider: "codex", orchestrationParentSessionId: "child" },
     ] as const) {
       expect(await turn(fields)).toBe(UNATTENDED_CODEX_NOTICE);
       expect(events.at(-1)).toMatchObject({ type: "done", status: "failed" });
     }
-    expect(await turn({ surface: "work" })).toBeNull();
+    expect(await turn({ surface: "work", launchedBySessionId: "person" })).toBeNull();
     expect(await turn({ provider: "codex", surface: "work" })).toBeNull();
     expect(await turn({ identityKey: "cto", provider: "grok" })).toBeNull();
   });
@@ -111,7 +116,38 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
       }
       fs.writeFileSync(config, 'model_provider = "work" # active\n[model_providers."work"]\n' + custom);
       expect(await turn()).toBeNull();
+      for (const provider of ["ollama", "lmstudio", "amazon-bedrock", "amazon-bedrock-runtime", "gcp"]) {
+        fs.writeFileSync(config, `model_provider = "${provider}"`);
+        expect(await turn()).toBeNull();
+      }
+      const probe = vi.spyOn(nativeAccounts, "readNativeCodexAccount");
+      try {
+        fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test" }));
+        for (const store of ["auto", "keyring"]) {
+          fs.writeFileSync(config, `cli_auth_credentials_store = "${store}"`);
+          expect(unattendedSubscriptionRefusal("codex", { CODEX_HOME: codexHome })).toBe(UNATTENDED_CODEX_NOTICE);
+          const ambient = { OPENAI_API_KEY: "sk-inherited" };
+          expect(unattendedSubscriptionRefusal("codex", { CODEX_HOME: codexHome, ...ambient })).toBe(UNATTENDED_CODEX_NOTICE);
+          probe.mockResolvedValue({ type: "chatgpt" });
+          expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
+          expect(await turn(ambient)).toBe(UNATTENDED_CODEX_NOTICE);
+          probe.mockResolvedValue(null);
+          expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
+          expect(await turn(ambient)).toBeNull();
+          probe.mockRejectedValue(new Error("locked"));
+          expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
+          expect(await turn(ambient)).toBe(UNATTENDED_CODEX_NOTICE);
+          probe.mockResolvedValue({ type: "apiKey" });
+          expect(await turn()).toBeNull();
+        }
+      } finally {
+        probe.mockRestore();
+      }
       fs.unlinkSync(config);
+      for (const auth_mode of ["bedrockApiKey", "bedrockAccessKeys"]) {
+        fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ auth_mode }));
+        expect(await turn()).toBeNull();
+      }
       // Dry-resolved Codex proxy route: config.toml not written on disk yet, passed via codexConfigToml.
       const proxyToml = 'model_provider = "ade_proxy"\n[model_providers.ade_proxy]\nbase_url = "http://127.0.0.1:43123/v1"\nexperimental_bearer_token = "proxy-secret"\n';
       expect(await setup({}, { CODEX_HOME: path.join(root, "unwritten-proxy-home") }, undefined, proxyToml).turn({ provider: "codex", surface: "automation" })).toBeNull();

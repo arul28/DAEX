@@ -388,6 +388,12 @@ export function createAccountVaultStore(args: {
           || typeof entry.kind !== "string" || typeof entry.key !== "string"
           || (!isRetiredClaudeSignIn(entry.kind, entry.key) && !isRetiredCodexSignIn(entry.kind, entry.key)));
       }
+      if (isRecord(loaded) && isRecord(loaded.items)) {
+        for (const [composite, row] of Object.entries(loaded.items)) {
+          const parts = splitCacheKey(composite);
+          if (parts && isRetiredCodexSignIn(parts.kind, parts.key) && isRecord(row)) row.value = null;
+        }
+      }
       return loaded;
     },
     writeFile: writeCacheFile,
@@ -662,6 +668,12 @@ export function createAccountVaultStore(args: {
           refreshOwner: item.refreshOwner,
           deleted: true,
           ...where,
+        };
+      }
+      if (isRetiredCodexSignIn(item.kind, item.key)) {
+        return {
+          value: null, updatedAt: item.updatedAt, writerDeviceId: item.writerDeviceId,
+          refreshOwner: item.refreshOwner, ...(item.withheld ? { withheld: true as const } : {}), ...where,
         };
       }
       if (item.withheld) {

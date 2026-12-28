@@ -42,13 +42,14 @@ export const PROVIDER_INSTANCE_ENV_KEY: Record<ProviderInstanceProvider, string>
 /** One local account for one provider. */
 export type ProviderInstance = {
   compaction?: ProviderCompactionSettings;
+  /** A name for this account on this computer. Never used as its identity. */
+  nickname?: string;
   /** Stable machine-local id. The default instance's id IS the provider slug. */
   id: string;
   provider: ProviderInstanceProvider;
   /**
    * What every surface calls the account: its signed-in email (see
-   * `providerAccountName`), never its id. Set by the host; accounts have no
-   * names of their own.
+   * `providerAccountName`), never its id. Set by the host.
    */
   label: string;
   /** `#rrggbb`, chosen by the user to tell accounts apart at a glance. */
@@ -76,6 +77,8 @@ export type ProviderInstance = {
    * the usage poller has not found its saved login broken.
    */
   signedIn: boolean;
+  /** A secondary Claude account whose login was cleared. Keep its card distinct from an unused config home. */
+  previouslySignedIn?: true;
   /**
    * The config home names an account, but its saved login no longer works
    * (the provider CLI cleared it). `signedIn` is false; the account needs a
@@ -142,6 +145,14 @@ export function sameProviderEmail(a: string | null | undefined, b: string | null
   return Boolean(a?.trim() && b?.trim() && a.trim().toLowerCase() === b.trim().toLowerCase());
 }
 
+/** Codex subscriptions are scoped to a workspace. Other logins are identified by email. */
+export function providerLoginKey(provider: string, account?: { email?: string | null; id?: string | null } | null): string | undefined {
+  const workspace = provider === "codex" && account?.id?.trim();
+  if (workspace) return "workspace:" + workspace;
+  const email = account?.email?.trim().toLowerCase();
+  return email ? "email:" + email : undefined;
+}
+
 /** Shown where an account's name goes before it has signed in. */
 export const PROVIDER_ACCOUNT_NOT_SIGNED_IN = "Not signed in";
 
@@ -155,11 +166,11 @@ export const PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL = "Signed in, no email";
  * before the account signs in, `PROVIDER_ACCOUNT_NOT_SIGNED_IN`.
  */
 export function providerAccountName(
-  instance: { account?: { email?: string | null; plan?: string | null } | null } | null | undefined,
+  instance: { account?: { id?: string | null; email?: string | null; plan?: string | null } | null } | null | undefined,
 ): string {
   const email = instance?.account?.email?.trim();
   if (email) return email;
-  return instance?.account?.plan?.trim() ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL : PROVIDER_ACCOUNT_NOT_SIGNED_IN;
+  return instance?.account?.id?.trim() || instance?.account?.plan?.trim() ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL : PROVIDER_ACCOUNT_NOT_SIGNED_IN;
 }
 
 /**
@@ -168,7 +179,8 @@ export function providerAccountName(
 export function providerAccountDisplayName(
   instance: Pick<ProviderInstance, "label" | "account">,
 ): string {
-  return instance.label?.trim() || providerAccountName(instance);
+  const label = instance.label?.trim();
+  return label && label !== PROVIDER_ACCOUNT_NOT_SIGNED_IN ? label : providerAccountName(instance);
 }
 
 /**
@@ -315,6 +327,7 @@ export type ProviderInstanceSetSettingsArgs = {
  * alone, and null clears it.
  */
 export type ProviderInstanceSettingsPatch = Omit<Partial<ProviderInstanceSettings>, "compaction" | "ownLoginRemoved"> & {
+  nickname?: string | null;
   compaction?: ProviderCompactionSettings | null;
   subagentPromptCacheTtl?: "1h" | null;
   mainPromptCacheTtl?: ClaudePromptCacheTtl | null;

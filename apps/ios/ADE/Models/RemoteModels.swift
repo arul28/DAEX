@@ -10310,6 +10310,8 @@ struct TerminalSnapshot: Codable, Equatable {
   /// restart orphaned a "running" session — typing would go nowhere. Absent
   /// on older hosts.
   var live: Bool?
+  /// PTY backing a live snapshot at the subscription barrier. Older hosts omit it.
+  var ptyId: String?
   /// Current-screen CSI for replacing hydrates. Alt-screen TUIs cannot be
   /// reconstructed from a transcript tail. Absent on older hosts and on
   /// delta resumes.

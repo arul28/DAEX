@@ -9,6 +9,7 @@ import { createSentryEventHooks } from "../../../shared/sentry/eventFilter";
 import { createDaexAutoSaveService, reportTerminalAutoSave } from "./daexAutoSaveService";
 import * as transport from "./gitTransportAuth";
 import { runGit } from "./git";
+import { containsSecretContent, forEachGitObject } from "./gitHistorySafety";
 
 let root: string;
 let cwd: string;
@@ -17,6 +18,10 @@ const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "u
 const saveArgs = () => ({ worktreePath: cwd, laneId: "lane", machineKey: "computer" });
 const offline = { exitCode: 1, stdout: "", stderr: "offline" };
 const token = "ghp_" + "x".repeat(32);
+const writeBlob = (name: string, content: string | Buffer): string => {
+  fs.writeFileSync(path.join(cwd, name), content);
+  return git("hash-object", "-w", name);
+};
 
 beforeEach(() => {
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "host-safety-")));
@@ -132,4 +137,43 @@ it("checks every committed name even when a safe path shares the blob", async ()
     status: "saved_local", reason: "secret_in_history",
   });
   expect(remote.mock.calls.some(([args]) => args.includes("push"))).toBe(false);
+});
+
+it("lets other work run between full Git objects without skipping the next safety check", async () => {
+  const first = writeBlob("first.txt", "safe");
+  const second = writeBlob("second.txt", Buffer.from(token, "utf16le"));
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const order: string[] = [];
+  const refused = new Error("blocked");
+  await expect(forEachGitObject(cwd, [first, second], (oid, content) => {
+    order.push(oid);
+    if (oid === first) {
+      setImmediate(() => order.push("other work"));
+      now += 100;
+    }
+    if (content !== "too_large" && containsSecretContent(content.toString("utf8"))) throw refused;
+  })).rejects.toBe(refused);
+  expect(order).toEqual([first, "other work", second]);
+});
+
+it("preserves skipped content secrets and the saved tree when an autosave scan yields", async () => {
+  git("remote", "add", "origin", hosted);
+  fs.writeFileSync(path.join(cwd, "claims.txt"), token);
+  fs.writeFileSync(path.join(cwd, "utf16.txt"), Buffer.from(token, "utf16le"));
+  fs.writeFileSync(path.join(cwd, "clean.txt"), "safe\n");
+  const network = vi.spyOn(transport, "runGitWithGithubAuthFallback").mockResolvedValue(offline);
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => (now += 50));
+  const result = await createDaexAutoSaveService().saveLaneSnapshot(saveArgs());
+  if (result.status !== "saved_local") throw new Error(`expected saved_local, got ${result.status}`);
+  expect(result.reason).toBe("sync_failed");
+  expect([...result.skippedSecretFiles].sort()).toEqual(["claims.txt", "utf16.txt"]);
+  expect(git("show", "refs/daex/local-save/lane:clean.txt")).toBe("safe");
+  expect(git("ls-tree", "-r", "--name-only", "refs/daex/local-save/lane").split("\n").sort()).toEqual([
+    ".gitignore",
+    "clean.txt",
+    "config",
+  ]);
+  expect(network.mock.calls.some(([args]) => args.includes("push"))).toBe(false);
 });

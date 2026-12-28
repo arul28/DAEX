@@ -55,6 +55,7 @@ export function withTerminalScreen(
   sessionId: string,
   snapshot: SyncTerminalSnapshotPayload,
 ): SyncTerminalSnapshotPayload {
+  if (snapshot.live && backend.ptyService.getLivePtyId) snapshot.ptyId = backend.ptyService.getLivePtyId(sessionId);
   if (snapshot.delta === true) return snapshot;
   const screen = readTerminalScreenSnapshot(backend, sessionId);
   return screen ? { ...snapshot, screen } : snapshot;

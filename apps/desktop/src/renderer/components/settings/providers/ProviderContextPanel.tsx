@@ -148,6 +148,20 @@ function itemTokens(item: ProviderContextItem): number {
   return item.timing === "on-demand" ? 0 : item.tokens ?? 0;
 }
 
+function contextFileCount(inventory: ProviderContextInventory): number {
+  const paths = new Set<string>();
+  const visit = (item: ProviderContextItem) => {
+    // Instructions are files even when they import other files. Skill, rule
+    // and agent groups and Claude's plugin installs point to directories.
+    const directory = item.kind === "skills" || (inventory.provider === "claude" && item.kind === "plugin")
+      || (item.kind !== "instructions" && item.children?.length);
+    if (item.path && !directory) paths.add(item.path);
+    item.children?.forEach(visit);
+  };
+  inventory.items.forEach(visit);
+  return paths.size;
+}
+
 function ContextRow({ item, canReveal, child = false }: { item: ProviderContextItem; canReveal: boolean; child?: boolean }) {
   const [open, setOpen] = useState(false);
   const children = item.children ?? [];
@@ -199,7 +213,9 @@ export function ProviderContextPanel({
   providerLogo,
   pin,
   canReveal,
+  collapsible = false,
 }: {
+  collapsible?: boolean;
   providerId: string;
   providerLabel: string;
   /** The provider's small mark, for its own part of the breakdown. */
@@ -208,6 +224,7 @@ export function ProviderContextPanel({
   /** True when the page shows this computer, so its files can be opened here. */
   canReveal: boolean;
 }) {
+  const [expanded, setExpanded] = useState(false);
   // undefined while loading; null when this machine's ADE has no such list.
   const [inventory, setInventory] = useState<ProviderContextInventory | null | undefined>(undefined);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -258,6 +275,7 @@ export function ProviderContextPanel({
       .filter((group) => group.items.length > 0);
   }, [inventory]);
 
+  const fileCount = useMemo(() => collapsible && inventory ? contextFileCount(inventory) : 0, [collapsible, inventory]);
   if (inventory === null && !loadError) return null;
 
   const listed = inventory?.listedTokens ?? 0;
@@ -266,8 +284,14 @@ export function ProviderContextPanel({
   const whole = Math.max(total, listed);
   const itemCount = inventory?.items.length ?? 0;
 
-  return (
-    <section className="kit-card" aria-label="Initial context window breakdown">
+  const heading = collapsible ? (
+    <button className="kit-card-head ade-pv-context-heading" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <Stack size={14} /> Starting context
+      <span>{inventory ? `${fileCount} ${fileCount === 1 ? "file" : "files"} · ${inventory.measured ? "" : "≈"}${formatTokens(total)} tokens`
+        : loadError ? "Unavailable" : "Checking…"}</span>
+      <CaretDown size={14} weight="bold" />
+    </button>
+  ) : (
       <header className="kit-card-head">
         <Stack size={14} />
         Initial context window
@@ -284,8 +308,8 @@ export function ProviderContextPanel({
           <ArrowsClockwise size={13} />
         </button>
       </header>
-
-      {!inventory ? (
+  );
+  const body = !inventory ? (
         loadError ? (
           <div className="kit-card-body ade-pv-ctx-error" role="alert">
             <WarningCircle size={14} weight="fill" />
@@ -360,7 +384,18 @@ export function ProviderContextPanel({
             <span className="kit-num">{inventory.cwd}</span>
           </div>
         </>
-      )}
+      );
+  return (
+    <section className="kit-card" aria-label={collapsible ? "Starting context" : "Initial context window breakdown"}>
+      {heading}
+      {collapsible ? (
+        <div className="ade-pv-context-reveal" aria-hidden={!expanded} ref={(node) => { if (node) node.inert = !expanded; }}>
+          <div>
+            {body}
+            {inventory ? <button type="button" className="kit-btn" onClick={() => void load()} disabled={loading}>Check again</button> : null}
+          </div>
+        </div>
+      ) : body}
     </section>
   );
 }

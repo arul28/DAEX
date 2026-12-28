@@ -1372,7 +1372,8 @@ import {
 } from "./crossProviderReplayFork";
 import { acquireDroidSdkConnection } from "./droidSdkPool";
 import { clearCursorCliModelsCache, probeCursorSdkModelDiscovery } from "./cursorModelsDiscovery";
-import type { AdeTurnUsageRecord, AgentChatCreateArgs, AgentChatCreateScheduledWorkArgs, AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope, ComputerUseBackendStatus, LaneLinearIssue, PendingInputRequest } from "../../../shared/types";
+import type { AdeTurnUsageRecord, AgentChatCreateArgs, AgentChatCreateScheduledWorkArgs, AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope, ComputerUseBackendStatus, LaneLinearIssue, LaneGitHubIssue, PendingInputRequest } from "../../../shared/types";
+import type { LaneJiraIssue } from "../../../shared/types/jira";
 import { PTY_SEND_PRE_DELIVERY_ERROR_CODE } from "../../../shared/types";
 import { makeLinearIssueContextAttachment } from "../../../shared/chatContextAttachments";
 import { stableStringify } from "../shared/utils";
@@ -1723,6 +1724,20 @@ function createLogger() {
 }
 
 function createMockLaneService() {
+  const tracker = <T,>(saved = new Map<string, { issue: T; role: string }[]>()) => ({
+    list: vi.fn(({ chatSessionId }: { chatSessionId: string }) => saved.get(chatSessionId) ?? []),
+    attach: vi.fn(({ chatSessionId, issues, role = "worked", includeInPr = true, closeOnMerge = false }:
+      { chatSessionId: string; issues: T[]; role?: string; includeInPr?: boolean; closeOnMerge?: boolean }) => {
+      const links = issues.map((issue) => ({
+        issue, role, source: "chat_attach", includeInPr, closeOnMerge, evidence: { chatSessionId },
+      }));
+      saved.set(chatSessionId, [...(saved.get(chatSessionId) ?? []), ...links]);
+      return links;
+    }),
+  });
+  const linear = tracker<LaneLinearIssue>(mockState.sessionLinearLinks);
+  const github = tracker<LaneGitHubIssue>();
+  const jira = tracker<LaneJiraIssue>();
   const laneRoots: Record<string, string> = {
     "lane-1": tmpRoot,
     "lane-2": path.join(tmpRoot, "lane-2"),
@@ -1799,25 +1814,13 @@ function createMockLaneService() {
       return lane;
     }),
     getLane: vi.fn((laneId: string) => lanes.find((lane) => lane.id === laneId) ?? null),
-    // Session-scoped Linear link store so tests can assert that a launched chat
-    // actually persists its attached issue (FIX 1) and that the directive
-    // injection (FIX 4) sees the attached issues.
-    attachLinearIssueToSession: vi.fn((args: { chatSessionId: string; issues: LaneLinearIssue[]; role?: string }) => {
-      const existing = mockState.sessionLinearLinks.get(args.chatSessionId) ?? [];
-      const links = args.issues.map((issue) => ({
-        issue,
-        role: args.role ?? "worked",
-        source: "chat_attach" as const,
-        includeInPr: true,
-        closeOnMerge: false,
-        evidence: { chatSessionId: args.chatSessionId },
-      }));
-      mockState.sessionLinearLinks.set(args.chatSessionId, [...existing, ...links]);
-      return links;
-    }),
+    attachLinearIssueToSession: linear.attach,
+    listLinearIssuesForSession: linear.list,
+    attachGitHubIssueToSession: github.attach,
+    listGitHubIssuesForSession: github.list,
+    attachJiraIssueToSession: jira.attach,
+    listJiraIssuesForSession: jira.list,
     linkLinearIssues: vi.fn(() => {}),
-    listLinearIssuesForSession: vi.fn((args: { chatSessionId: string }) =>
-      mockState.sessionLinearLinks.get(args.chatSessionId) ?? []),
   } as any;
 }
 

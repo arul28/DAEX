@@ -1072,6 +1072,9 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         `${persisted.record.targetMachineName} needs a ${BRAND.NAME} update to take a CLI session. Update ${BRAND.NAME} there, then move it again.`,
       );
     }
+    if (prepared.capsule.issueLinks && preflight.issueLinkSupport !== 1) {
+      throw new Error(`Update ${BRAND.NAME} on ${persisted.record.targetMachineName} to move this session with its issue links.`);
+    }
     // An older destination would drop the person's queued messages.
     if (prepared.capsule.heldMessages?.length && preflight.heldMessageSupport !== 1) {
       throw new Error(

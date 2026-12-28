@@ -35,7 +35,7 @@ export function ownLoginCode(provider: string, identity: string): string {
 }
 
 export function ownLoginCodeOf(provider: string, account: { email?: string | null; id?: string | null } | null | undefined): string | null {
-  const identity = ownLoginIdentity(account);
+  const identity = (provider === "codex" && account?.id?.trim()) || ownLoginIdentity(account);
   return identity ? ownLoginCode(provider, identity) : null;
 }
 

@@ -10610,6 +10610,7 @@ describe("terminal byte-offset streaming, history paging, and resize ownership",
         resizeBySessionId,
         restoreDesktopSizeBySessionId,
         hasLivePty,
+        getLivePtyId: () => "pty-1",
         readScreenSnapshot,
         enrichSessions: (rows: unknown[]) => rows,
       },
@@ -10814,7 +10815,7 @@ describe("terminal byte-offset streaming, history paging, and resize ownership",
       resolveSnapshot({ data: `${TRANSCRIPT_CONTENT}!`, startOffset: 0, endOffset: 5_001 });
 
       const snapshot = await nextResponse(client.envelopes, "terminal_snapshot", "covered-subscribe");
-      expect(snapshot.payload).toMatchObject({ transcript: `${TRANSCRIPT_CONTENT}!`, endOffset: 5_001 });
+      expect(snapshot.payload).toMatchObject({ ptyId: "pty-1", transcript: `${TRANSCRIPT_CONTENT}!`, endOffset: 5_001 });
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(client.envelopes.filter((envelope) => envelope.type === "terminal_data")).toEqual([]);
     } finally {

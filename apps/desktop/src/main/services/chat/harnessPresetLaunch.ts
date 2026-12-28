@@ -32,6 +32,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  matchesPresetAccount,
   CLAUDE_NATIVE_ONLY,
   CODEX_NATIVE_ONLY,
   isHarnessPresetSubscriptionProvider,
@@ -215,7 +216,7 @@ export type HarnessPresetLaunchDeps = {
   resolveInstance?: (
     provider: string,
     instanceId: string | null | undefined,
-  ) => { id: string; provider: "claude" | "codex"; configHome: string } | null;
+  ) => { id: string; provider: "claude" | "codex"; configHome: string; account?: { email?: string; id?: string } } | null;
   /**
    * The proxy connection for one provider: port + shared api key + the login's
    * routing prefix. With an account id, only that account's lent login.
@@ -245,9 +246,10 @@ export { buildKeySourceLaunch, stripTrailingV1 };
 
 /** Before a session exists, an unqualified Codex launch uses the machine's
  * selected default. An explicit route (including the base account) wins. */
-export function harnessPreflightEnv(provider: string, routeEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (provider === "codex" && !routeEnv) {
-    const instance = getMachineProviderInstanceStore().getDefault("codex");
+export function harnessPreflightEnv(provider: string, routeEnv?: NodeJS.ProcessEnv, instanceId?: string): NodeJS.ProcessEnv {
+  if (!routeEnv && (provider === "codex" || (provider === "claude" && instanceId))) {
+    const store = getMachineProviderInstanceStore();
+    const instance = instanceId ? store.resolve(provider, instanceId).instance : store.getDefault(provider);
     return { ...process.env, ...providerInstanceEnvPatch(instance) };
   }
   return { ...process.env, ...routeEnv };
@@ -488,6 +490,8 @@ export function resolveHarnessPresetPlan(
     ? (deps.resolveInstance ?? resolveProviderInstanceForLaunch)(preset.source.provider, preset.source.instanceId)
     : null;
   if (preset.source.kind === "account" && (!accountInstance
+    || accountInstance.provider !== preset.source.provider
+    || !matchesPresetAccount(preset.source, accountInstance.account)
     || (preset.source.provider === "codex" && accountInstance.id !== preset.source.instanceId))) {
     return {
       status: "unsupported",

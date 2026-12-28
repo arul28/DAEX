@@ -173,6 +173,16 @@ function makePairingConnectInfo(
 }
 
 describe("createSyncRemoteCommandService", () => {
+  it("routes model and unpin edits to the tracked CLI before the chat updater", async () => {
+    const updateAgentCliSession = vi.fn(async () => ({ id: "cli" }));
+    const updateSession = vi.fn();
+    const { service } = createService({ agentChatService: { updateAgentCliSession, updateSession } });
+    const args = { sessionId: "cli", model: "openai/gpt-5.6-sol", pinned: false };
+    await service.execute(makePayload("chat.updateSession", args));
+    expect(updateAgentCliSession).toHaveBeenCalledWith(args);
+    expect(updateSession).not.toHaveBeenCalled();
+  });
+
   it("attributes CLI typing to the paired phone or browser and ignores origin claims on the wire", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-origin-"));
     const typeIntoAgentCliWhenFree = vi.fn(async () => ({ outcome: "delivered" }));
@@ -1411,6 +1421,8 @@ describe("web-reachable settings and lane-risk commands", () => {
       }
       for (const action of [
         "providerAccounts.setDefault", "providerAccounts.loginStart", "providerAccounts.loginStatus",
+        "ai.getMachineStatus", "ai.getProviderMachineSettings", "ai.setProviderMachineSettings",
+        "ai.listClaudeApiKeys", "ai.verifyProviderSignIn",
         // An agent CLI's or Antigravity's sign-in from the phone: its status
         // carries the link and device code too.
         "ai.cliLoginStart", "ai.cliLoginStatus", "ai.cliLoginSubmitCode", "ai.cliLoginCancel",
@@ -1422,6 +1434,15 @@ describe("web-reachable settings and lane-risk commands", () => {
         });
       }
       expect(descriptor("providerAccounts.setAccent")).toBeUndefined();
+      expect(descriptor("ai.getProviderContextInventory")).toMatchObject({
+        scope: "project", policy: { viewerAllowed: false, controllerAllowed: true },
+      });
+      await service.execute(makePayload("ai.setProviderMachineSettings", { patch: { claudeAllowOwnWorktrees: true } }));
+      await expect(service.execute(makePayload("ai.getProviderMachineSettings", {})))
+        .resolves.toMatchObject({ settings: { claudeAllowOwnWorktrees: true } });
+      await expect(service.execute(makePayload("ai.setProviderMachineSettings", {
+        patch: { claudeAllowOwnWorktrees: false, piCacheWarmBetweenMessages: true },
+      }))).rejects.toThrow("Claude history or worktree");
 
       const run = (action: string, args: Record<string, unknown>) =>
         service.execute(makePayload(`providerAccounts.${action}`, args)) as Promise<any>;

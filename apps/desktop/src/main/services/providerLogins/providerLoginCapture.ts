@@ -21,6 +21,8 @@ import fs from "node:fs";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
 import { isRecord } from "../shared/utils";
+import { readAppliedState, removeWholeLogin } from "./providerLoginApply";
+import { retireCodexRows } from "./providerLoginWhere";
 import { retireCodexCopies } from "./providerLoginCodexAccounts";
 import type { ProviderLoginLocalState, ProviderLoginProvider } from "../../../shared/types/providerLogins";
 import {
@@ -394,7 +396,24 @@ export function createCapture(s: SyncShared) {
   }
 
   async function runPass(providers: Set<ProviderLoginProvider> | null): Promise<void> {
+    retireCodexCopies(s);
     const off = await captureOffReason();
+    // Local migration needs neither a vault nor a machine identity. Leave saved API keys alone.
+    if (off) {
+      if (off === "no_ade_cloud" || off === "all_off") {
+        const vault = deps.vault();
+        if (vault && deps.accountUserId()) retireCodexRows(vault);
+      }
+      const state = s.appliedCache ?? readAppliedState(deps.adeDir);
+      const legacy = state?.applied.codex;
+      if (state && legacy && !isSavedKeySource(legacy.source)) {
+        const { unreadable } = await removeWholeLogin(legacy);
+        if (!unreadable) {
+          delete state.applied.codex;
+          s.saveApplied(state);
+        }
+      }
+    }
     s.lastPassAt = now();
     // Capture off for any reason: no renewal ahead, and no timer for one.
     if (off) jobs.cancelRenewalPlan();
@@ -407,11 +426,6 @@ export function createCapture(s: SyncShared) {
       const machine = deps.machine();
       const accountUserId = deps.accountUserId();
       if (vault && machine && accountUserId) {
-        retireCodexCopies(s, accountUserId);
-        // All off: leave other providers alone on an own computer.
-        if (!deps.cloudComputer && (await jobs.loadApplied(accountUserId)).applied.codex) {
-          await jobs.runApply(vault, accountUserId, originId(machine.machineKey), machine.deviceId, new Set(["codex"]), false);
-        }
         if (deps.cloudComputer) {
           await jobs.runApply(vault, accountUserId, originId(machine.machineKey), machine.deviceId, providers, false);
           jobs.checkArmed();
@@ -428,7 +442,6 @@ export function createCapture(s: SyncShared) {
     const origin12 = originId(machine.machineKey);
     // What apply wrote here (a cloud computer's apply, an own computer's sync down) is known before capture looks.
     await jobs.loadApplied(accountUserId);
-    retireCodexCopies(s, accountUserId);
     const state = loadState(accountUserId);
     const before = JSON.stringify(state);
     let accountChanged = false;

@@ -264,6 +264,7 @@ Plain shells get none.
 - Every send goes through a queue (`cliInputBoxState.ts`, in local storage) and `agentChat.typeIntoCli` on the CLI's machine (`runtimePin`). The host types only at a free prompt (`typeIntoAgentCliWhenFree`); a busy CLI answers `deferred`, and the queue asks again with backoff.
 - DAEX reads the free prompt only for Claude, Codex, Cursor, Droid, OpenCode, Pi and Muse (`agentCliReadsFreePrompt`). For Qwen, Kimi, Grok, Copilot, Antigravity and Devin the host types at once (`typedAtOnce`). The same rule applies to wakes, scheduled prompts and `daex chat send`.
 - A send whose connection dropped mid-way retries once with the same id; still unconfirmed, it waits for **Send again** or **Remove**. Waiting texts move to the continue box when the CLI ends.
+- When a live roster shows the CLI again, the original queue resumes with its send IDs, attachments and delivery states. Windows coordinate claims through Web Locks. Editing the continuation replaces those rows with an unsent draft.
 
 ### Typing into an agent CLI on a far link
 

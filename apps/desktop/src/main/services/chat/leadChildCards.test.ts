@@ -87,7 +87,9 @@ describe("cards of a Lead's crew", () => {
     const keychain = vi.spyOn(loginSources, "probeClaudeKeychainLogin").mockResolvedValue("absent");
     vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloud-computer");
     try {
+      const running = service.waitForCliTurn({ sessionId: "held-cli", timeoutMs: 1000 });
       announce("held-cli", { provider: "claude", since: "first" });
+      await expect(running).resolves.toMatchObject({ status: "needs_input" });
       expect(cards(top)).toMatchObject([{ providerMetadata: { claude_cloud_sign_in: { instanceId: "cloud-computer" } } }]);
       const itemId = cards(top)[0]!.itemId!;
       await expect(service.approveToolUse({ sessionId: top, itemId, decision: "accept" })).rejects.toThrow();

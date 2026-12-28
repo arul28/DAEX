@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudMachine } from "../../shared/adeCloud";
 import { ADE_CLOUD_MACHINE_ID } from "../../shared/adeCloudMachine";
+import type { ComputerRead, SignInComputer } from "../components/settings/providers/computers/computerSignInsModel";
 
 const LANES_KEY = "ade.cloudLaneComputers.v1";
 const COMPUTERS_KEY = "ade.cloudComputerIds.v1";
@@ -139,6 +140,58 @@ describe("the ADE Cloud lane index across accounts", () => {
 // before the account computer list loads, while keeping ADE_CLOUD_MACHINE_ID
 // selectable as a new-lane destination.
 describe("cross-machine DAEX Cloud fold predicates", () => {
+  it("routes Claude links for Cloud aliases, saved chats and live lane computers to one Cloud tab", async () => {
+    const page = await openWindow();
+    const { settingsRouteFor } = await import("../components/settings/settingsManifest");
+    const { settingsRouteFor: sharedRoute } = await import("../../shared/settingsManifest");
+    const { replaceCloudConnectionTargets } = await import("./cloudSavedChats");
+    const cloudRoute = "/settings?tab=agents&on=cloud#ai-provider-claude";
+    const provider = "agents.provider.claude";
+    for (const id of ["cloud", "ade-cloud", ADE_CLOUD_MACHINE_ID, "cloud-saved:mk-a", "cloud-saved:mk-a#checkout:two"]) {
+      expect(sharedRoute(provider, id)).toBe(cloudRoute);
+    }
+    page.note([laneMachine("a", "Cloud lane")]);
+    replaceCloudConnectionTargets([["relay", "mk-a"]]);
+    try {
+      for (const id of ["mk-a", "relay", "relay#checkout:two"]) {
+        expect(settingsRouteFor(provider, id)).toBe(cloudRoute);
+      }
+      expect(settingsRouteFor(provider, "studio")).toBe("/settings?tab=agents&on=studio#ai-provider-claude");
+      expect(settingsRouteFor("agents.provider.codex", "relay")).toBe("/settings?tab=agents&machine=relay#ai-provider-codex");
+    } finally {
+      replaceCloudConnectionTargets([]);
+    }
+  });
+
+  it.each(["relay", "mk-new"])("holds a plain Claude link to %s until the selected computer identifies itself", async (id) => {
+    const page = await openWindow();
+    const { settingsRouteFor } = await import("../components/settings/settingsManifest");
+    const { providerComputerRoute } = await import("../components/settings/providers/providerPageModel");
+    const link = new URL(settingsRouteFor("agents.provider.claude", id), "https://example.test");
+    const target: SignInComputer = {
+      id: "relay", machineKey: "mk-new", name: "New computer", kind: "own", online: true, lastSeenAt: null, platform: "unknown",
+    };
+    const listed = [target, { ...target, id: "other", machineKey: "mk-other" }];
+    const reads = new Map<string, ComputerRead>(listed.map(({ id }) => [id, { state: "loading" }]));
+    const route = () => providerComputerRoute(link.searchParams.get("on"), "other", listed, reads);
+    const identify = (cloudComputer: boolean) => reads.set(target.id, {
+      state: "ok", instances: [],
+      status: {
+        thisComputer: { capture: "on", reason: null, message: null, label: null, lastPassAt: null, cloudComputer },
+        cloud: { enabled: true, inUse: {} }, providers: [], signIns: [], applied: null,
+      },
+    });
+
+    expect(page.laneNames()).toEqual([]);
+    expect(route()).toMatchObject({ view: "checking", picked: target, fallback: null });
+    identify(true);
+    expect(route()).toMatchObject({ view: "cloud", picked: null, fallback: "cloud", computers: [listed[1]] });
+
+    // An own computer is ready as soon as it answers, even while another is pending.
+    identify(false);
+    expect(route()).toMatchObject({ view: "machine", picked: target });
+  });
+
   it.each([
     {
       label: "relay connection target registered via replaceCloudConnectionTargets before the index loads",

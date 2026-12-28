@@ -2554,6 +2554,8 @@ export type SyncTerminalScreenSnapshot = {
 };
 
 export type SyncTerminalSnapshotPayload = {
+  /** Live PTY at the barrier, even when no new output followed a relaunch. */
+  ptyId?: string | null;
   /** Authoritative at the snapshot barrier, including a finished turn or no turn. */
   cliAdTurn?: (NonNullable<TerminalSessionSummary["cliAdTurn"]> & { submit: false }) | null;
   sessionId: string;
@@ -3985,6 +3987,12 @@ export type SyncRemoteCommandAction =
   | "ai.jevStatus"
   | "ai.updateConfig"
   | "ai.deleteApiKey"
+  | "ai.getMachineStatus"
+  | "ai.getProviderMachineSettings"
+  | "ai.setProviderMachineSettings"
+  | "ai.verifyProviderSignIn"
+  | "ai.getProviderContextInventory"
+  | "ai.listClaudeApiKeys"
   | "ai.addProviderApiKey"
   | "ai.cliLoginStart"
   | "ai.cliLoginStatus"

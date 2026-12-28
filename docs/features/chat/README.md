@@ -1340,7 +1340,7 @@ it moved on.
 | Provider | Can fall from | Can fall to | Account rule |
 |---|---|---|---|
 | Claude | yes (`rate_limit_event`, result errors) | yes | account or most room |
-| Codex | yes (usage-limit error, `account/rateLimits`) | yes | account or most room |
+| Codex | yes (usage-limit error, `account/rateLimits`) | yes | same workspace, no automatic account switching |
 | Cursor | yes (SDK rate-limit / out-of-usage) | yes | no |
 | OpenCode | yes (`openCodeUsageLimit`, 429) | yes | no |
 | Copilot | yes (SDK `rate_limit`) | yes | no |
@@ -1521,6 +1521,10 @@ decides for every restart kind.
   when it was not idle (`cliRestartMessage`): a continue when its turn or its
   background agents ran, a "what happened" note when it waited on the person
   or only its output looked like a turn. An idle CLI reopens silently.
+  For a CLI waiting for sign-in, the owner-only reopen file keeps the
+  undelivered opening prompt with secrets redacted. The CLI can reopen
+  without a provider conversation ID. After sign-in it receives the held
+  prompt once, without an extra restart message.
 - The rows of the work a restart stopped close in the same step as the notice
   that says so. When only an agent's process ends (idle cleanup, a crash, a
   model switch), `createChatProcessRows` closes the rows that process had open,
@@ -2229,10 +2233,11 @@ on the host even when the box is hidden. Non-blocking cards leave typing live.
 | Command | On a tracked agent CLI |
 | --- | --- |
 | `send` | Typed at a free prompt (`deliverWakeToSession`); busy → a durable queued wait (`delivery: "queued"`, cancel with `daex chat wait --cancel`). |
-| `steer` | Typed now, even mid-turn. |
+| `steer` | Types mid-turn. A sign-in hold, terminal question or blocking DAEX card must be cleared first. |
+| `notify` | Arms a webhook on the machine that runs the session. A local miss triggers the same account lookup as `status`. |
 | `interrupt` | Presses the CLI's own stop key (`pty/agentCliKeys.ts`): Esc; Esc twice for OpenCode and Devin; Ctrl-C for Cursor, Copilot and Grok. Nothing at a free prompt. |
 | `restart` | Stops, waits up to 5 s, resumes in the same row. |
-| `update` | Title/pin are row settings; model, effort, fast and permission go on the resume launch and relaunch the CLI (refused mid-turn or when the CLI cannot carry the setting). |
+| `update` | Title and pin stay on the row. Model, effort, fast and permission changes require an idle CLI that can resume with those settings. DAEX rejects known models from another provider before stopping the process. Native IDs can be newer than the catalog, and custom routes choose their own models. |
 | `switch-account` | Claude and Codex: copies the conversation into the new account's config home and relaunches. |
 | `pending` / `respond` | One `cli-prompt` item while the CLI waits at its own prompt; `--approve` / `--approve-session` / `--deny` press the provider's keys (Claude Code, Codex, Cursor only). |
 

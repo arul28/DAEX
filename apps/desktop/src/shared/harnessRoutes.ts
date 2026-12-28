@@ -471,7 +471,11 @@ function base64UrlDecode(value: string): string | null {
 
 /** Only the reference fields of a source, so nothing else can ride along. */
 function sourceReference(source: HarnessPresetSource): HarnessPresetSource {
-  if (source.kind === "account") return { kind: "account", provider: source.provider, instanceId: source.instanceId };
+  if (source.kind === "account") return {
+    kind: "account", provider: source.provider, instanceId: source.instanceId,
+    ...(source.accountEmail ? { accountEmail: source.accountEmail } : {}),
+    ...(source.accountId ? { accountId: source.accountId } : {}),
+  };
   if (source.kind === "key") {
     return { kind: "key", provider: source.provider, credentialId: source.credentialId, label: source.label };
   }
@@ -523,7 +527,11 @@ function parseSourceReference(value: unknown): HarnessPresetSource | null {
   const raw = value as Record<string, unknown>;
   const str = (field: unknown) => (typeof field === "string" && field.trim() ? field.trim() : null);
   if (raw.kind === "account" && (raw.provider === "claude" || raw.provider === "codex") && str(raw.instanceId)) {
-    return { kind: "account", provider: raw.provider, instanceId: str(raw.instanceId)! };
+    return {
+      kind: "account", provider: raw.provider, instanceId: str(raw.instanceId)!,
+      ...(str(raw.accountEmail) ? { accountEmail: str(raw.accountEmail)! } : {}),
+      ...(raw.provider === "codex" && str(raw.accountId) ? { accountId: str(raw.accountId)! } : {}),
+    };
   }
   if (raw.kind === "key" && str(raw.provider) && str(raw.credentialId)) {
     return {

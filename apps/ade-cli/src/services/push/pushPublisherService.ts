@@ -2673,7 +2673,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
   }
 
   /**
-   * Only a confirmed cli_prompt hand can recover an alert here. A plain
+   * Only a confirmed CLI prompt or sign-in hand can recover an alert here. A plain
    * prompt marker also reads waiting-input and must stay quiet.
    */
   const onCliRuntimeSignal = (scopeKey: string, signal: PushCliRuntimeSignal): void => {
@@ -2729,7 +2729,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     // must not erase a real request.
     if (existing?.phase === "waiting_for_input" || existing?.phase === "waiting_for_approval") return;
     if (signal.runtimeState === "waiting-input" && session?.status === "running"
-      && session.attentionSource === "cli_prompt" && session.attentionRequestedAt
+      && (session.attentionSource === "cli_prompt" || session.attentionSource === "sign_in") && session.attentionRequestedAt
       && !session.chatSessionId && existing?.kind !== "chat" && isTrackedAgentCliToolType(session.toolType as TerminalToolType)) {
       handleSessionAttentionRequested(scopeKey, {
         sessionId: signal.sessionId, kind: "cli", laneId: signal.laneId,

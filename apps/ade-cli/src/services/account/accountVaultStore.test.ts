@@ -355,7 +355,7 @@ describe("account vault store", () => {
         ["all\u0000provider_login\u0000" + claudeKey]: row,
         "all\u0000integration\u0000cloud-claude-token": row,
         ["all\u0000provider_login\u0000" + codexKey]: row,
-        ["all\u0000provider_login\u0000" + codexExtraKey]: row,
+        ["all\u0000provider_login\u0000" + codexExtraKey]: { ...row, withheld: true },
       },
       pending: [
         { scope: "all", kind, key: claudeKey, value: row.value, deleted: false, refreshOwner: null, seq: 1, parked: { reason: "refused", at } },
@@ -366,7 +366,8 @@ describe("account vault store", () => {
     }));
     const store = makeStore();
     expect(store.get("all", kind, claudeKey)).toBe(row.value);
-    expect(store.get("all", kind, codexKey)).toBe(row.value);
+    expect(store.get("all", kind, codexKey)).toBeNull();
+    expect(store.get("all", kind, codexExtraKey)).toBeNull();
     expect(store.parkedKeys("all", kind)).toEqual([]);
     expect(store.pendingKeys("all", "integration")).toEqual([]);
     expect(store.set("all", kind, claudeKey, "new")).toBe(false);
