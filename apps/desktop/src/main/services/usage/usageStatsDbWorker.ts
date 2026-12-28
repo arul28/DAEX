@@ -1,6 +1,9 @@
 import { Worker } from "node:worker_threads";
 import type { SqlValue } from "../state/kvDb";
 
+export type DailyUsageDatabase = { dbPath: string; projectId: string };
+export type DailyUsageRead = DailyUsageDatabase & { signal: AbortSignal };
+
 export type UsageStatsRead =
   | { mode: "all" | "get"; sql: string; params: SqlValue[] }
   | { mode: "close" };
@@ -22,8 +25,13 @@ function close() {
   try { handle.close(); } catch { process.exitCode = 1; }
 }
 try {
-  db = new DatabaseSync(workerData, { readOnly: true });
+  db = new DatabaseSync(workerData.dbPath, { readOnly: true });
   db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 1000; BEGIN");
+  // Pin the snapshot to the project that owns the report. The path can
+  // temporarily point elsewhere between the live handle's two checks.
+  if (!db.prepare("SELECT 1 FROM projects WHERE id = ?").get(workerData.projectId)) {
+    throw new Error("Unexpected project database");
+  }
   parentPort.on("message", ({ mode, sql, params }) => {
     if (mode === "close") return close();
     try {
@@ -41,9 +49,16 @@ try {
 }
 `;
 
+// Count by path so a project reopened during a slow shutdown also sees
+// the outstanding reader. Only the worker's real exit releases its slot.
+const activeReaders = new Map<string, number>();
+
+export function hasActiveUsageStatsWorker(dbPath: string): boolean {
+  return activeReaders.has(dbPath);
+}
+
 export function runUsageStatsReads<T>(
-  dbPath: string,
-  signal: AbortSignal,
+  { dbPath, projectId, signal }: DailyUsageRead,
   plan: Generator<UsageStatsRead, T, unknown>,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -52,11 +67,18 @@ export function runUsageStatsReads<T>(
     const readFailed = new Error("Usage statistics could not be read.");
     let worker: Worker;
     try {
-      worker = new Worker(source, { eval: true, workerData: dbPath });
+      worker = new Worker(source, { eval: true, workerData: { dbPath, projectId } });
     } catch {
       reject(readFailed);
       return;
     }
+
+    activeReaders.set(dbPath, (activeReaders.get(dbPath) ?? 0) + 1);
+    worker.once("exit", () => {
+      const count = activeReaders.get(dbPath);
+      if (count && count > 1) activeReaders.set(dbPath, count - 1);
+      else activeReaders.delete(dbPath);
+    });
 
     let closing = false;
     let settled = false;

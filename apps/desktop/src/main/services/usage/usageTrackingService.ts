@@ -196,6 +196,7 @@ import {
   readActivityDatabaseId,
   type AdeDatabaseUsageStats,
 } from "./usageStatsStore";
+import type { DailyUsageDatabase, DailyUsageRead } from "./usageStatsDbWorker";
 import {
   scanUsageLedgersInWorker,
   type UsageLedgerScanResult,
@@ -3372,8 +3373,8 @@ export type UsageTrackingProjectScopeInput = {
   key: string;
   projectRoot?: string | null;
   db?: AdeDb | null;
-  /** Host-owned path for the daily read. Never accepted from usage requests. */
-  dbPath?: string;
+  /** Host-owned location and identity. Never accepted from usage requests. */
+  dailyDatabase?: DailyUsageDatabase;
   logger?: Logger;
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
   /** Receives every snapshot the shared tracker publishes. */
@@ -6412,7 +6413,7 @@ export function createUsageTrackingService({
   async function getAdeUsageStats(
     args: GetAdeUsageStatsArgs = {},
     forScope: AttachedScope = defaultScope,
-    dailyRead?: { dbPath: string; signal: AbortSignal },
+    dailyRead?: DailyUsageRead,
   ): Promise<AdeUsageStats> {
     const nowMs = Date.now();
     const scope = normalizeScope(args.scope);
@@ -6737,7 +6738,7 @@ export function createUsageTrackingService({
     attachedScopes.get(scope.key)?.dailyReads.abort();
     attachedScopes.set(scope.key, scope);
     const dailySignal = AbortSignal.any([serviceAbortController.signal, scope.dailyReads.signal]);
-    const dbPath = input.dbPath;
+    const dailyDatabase = input.dailyDatabase;
     let detached = false;
 
     const scopeStop = (): void => {
@@ -6763,7 +6764,7 @@ export function createUsageTrackingService({
         const stats = await getAdeUsageStats(
           { preset: "today", until, scope: "project" },
           scope,
-          dbPath && dbPath !== ":memory:" ? { dbPath, signal: dailySignal } : undefined,
+          dailyDatabase ? { ...dailyDatabase, signal: dailySignal } : undefined,
         );
         dailySignal.throwIfAborted();
         return stats;

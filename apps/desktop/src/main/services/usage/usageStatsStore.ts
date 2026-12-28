@@ -14,7 +14,7 @@ import type {
   AdeUsageProviderSummary,
 } from "../../../shared/types";
 import { assertStorageAnswering } from "../state/unansweringRoots";
-import { runUsageStatsReads, type UsageStatsRead } from "./usageStatsDbWorker";
+import { runUsageStatsReads, type DailyUsageRead, type UsageStatsRead } from "./usageStatsDbWorker";
 import type { AdeDb, SqlValue } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 import { calculateStreaks, localDayKey, localDayOffset } from "./localDay";
@@ -483,7 +483,7 @@ export function collectAdeDatabaseUsageStats(
 export async function collectAdeDatabaseUsageStatsAsync(
   db: AdeDb,
   range: AdeUsageStatsRange,
-  options: { dbPath: string; signal: AbortSignal; logger?: Pick<Logger, "debug"> },
+  options: DailyUsageRead & { logger?: Pick<Logger, "debug"> },
 ): Promise<AdeDatabaseUsageStats | null> {
   const { dbPath, signal, logger } = options;
   signal.throwIfAborted();
@@ -495,7 +495,7 @@ export async function collectAdeDatabaseUsageStatsAsync(
   // A project folder can move while the worker opens its own connection.
   db.get("select 1");
   // Daily snapshots must neither reuse nor overwrite the interactive streak cache.
-  const stats = await runUsageStatsReads(dbPath, signal, usageStatsPlan(null, range, logger));
+  const stats = await runUsageStatsReads(options, usageStatsPlan(null, range, logger));
   signal.throwIfAborted();
   db.get("select 1");
   return stats;

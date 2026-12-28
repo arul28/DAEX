@@ -5,12 +5,18 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { encodeActiveDayBits } from "../lanes/laneUsageTombstone";
 import type { AdeDb } from "../state/kvDb";
+import { hasActiveUsageStatsWorker } from "./usageStatsDbWorker";
 import { collectAdeDatabaseUsageStats, collectAdeDatabaseUsageStatsAsync } from "./usageStatsStore";
 import { createUsageTrackingService } from "./usageTrackingService";
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 const at = (day: number, hour = 12) => new Date(2026, 6, day, hour).toISOString();
 const range = { since: at(8, 0), until: new Date(2026, 6, 8, 23, 59, 59, 999).toISOString() };
+
+function seedProject(db: AdeDb, id: string, root: string) {
+  db.run(`insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at)
+          values (?, ?, 'Synthetic', 'main', ?, ?)`, [id, root, at(1), at(8)]);
+}
 
 describe("daily project usage on disk", () => {
   let root: string;
@@ -21,6 +27,7 @@ describe("daily project usage on disk", () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-usage-worker-"));
     dbPath = path.join(root, "ade.db");
     db = await openFreshKvDb(dbPath, logger);
+    seedProject(db, "p", root);
   });
 
   afterEach(() => {
@@ -30,8 +37,6 @@ describe("daily project usage on disk", () => {
   });
 
   it("reads committed WAL rows with the same day totals and lifetime streak as a cold local reader", async () => {
-    db.run(`insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at)
-            values ('p', ?, 'Synthetic', 'main', ?, ?)`, [root, at(1), at(8)]);
     db.run(`insert into lanes(id, project_id, name, base_ref, branch_ref, worktree_path, status, created_at)
             values ('lane', 'p', 'Active', 'main', 'work', ?, 'active', ?)`, [root, at(8)]);
     db.run(`insert into terminal_sessions(id, lane_id, title, status, started_at, ended_at, tool_type, transcript_path)
@@ -59,7 +64,7 @@ describe("daily project usage on disk", () => {
                    ('p', 'absorbed', '2026-07-08', '2026-07-08', 0, 2)`);
     expect(fs.statSync(dbPath + "-wal").size).toBeGreaterThan(0);
 
-    const stats = await collectAdeDatabaseUsageStatsAsync(db, range, { dbPath, signal: new AbortController().signal });
+    const stats = await collectAdeDatabaseUsageStatsAsync(db, range, { dbPath, projectId: "p", signal: new AbortController().signal });
     const reader = await openFreshKvDb(dbPath, logger);
     try {
       expect(stats).toEqual(collectAdeDatabaseUsageStats(reader, range));
@@ -74,11 +79,30 @@ describe("daily project usage on disk", () => {
 
   it("cancels reads before startup and during worker startup", async () => {
     const controller = new AbortController();
-    const read = () => collectAdeDatabaseUsageStatsAsync(db, range, { dbPath, signal: controller.signal });
+    const read = () => collectAdeDatabaseUsageStatsAsync(db, range, { dbPath, projectId: "p", signal: controller.signal });
     const pending = read();
+    expect(hasActiveUsageStatsWorker(dbPath)).toBe(true);
     controller.abort();
+    expect(hasActiveUsageStatsWorker(dbPath)).toBe(true);
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(hasActiveUsageStatsWorker(dbPath)).toBe(false);
     await expect(read()).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("rejects another project's snapshot even when the live database path never changes", async () => {
+    const otherPath = path.join(root, "other.db");
+    const other = await openFreshKvDb(otherPath, logger);
+    try {
+      seedProject(other, "other", root);
+      const read = (live: AdeDb, projectId: string) => collectAdeDatabaseUsageStatsAsync(live, range, {
+        dbPath: otherPath, projectId, signal: new AbortController().signal,
+      });
+      await expect(read(db, "p")).rejects.toThrow();
+      expect(hasActiveUsageStatsWorker(otherPath)).toBe(false);
+      await expect(read(other, "other")).resolves.not.toBeNull();
+    } finally {
+      other.close();
+    }
   });
 
   it("refuses a replacement database until the original project directory is restored", async () => {
@@ -93,8 +117,9 @@ describe("daily project usage on disk", () => {
     other.close();
     fs.symlinkSync(original, current, linkType);
     const live = await openFreshKvDb(file, logger);
+    seedProject(live, "p", original);
     const read = () => collectAdeDatabaseUsageStatsAsync(live, range, {
-      dbPath: file, signal: new AbortController().signal,
+      dbPath: file, projectId: "p", signal: new AbortController().signal,
     });
     try {
       try {
@@ -115,7 +140,7 @@ describe("daily project usage on disk", () => {
     const missing = path.join(root, "missing.db");
     expect(collectAdeDatabaseUsageStats(db, range)).not.toBeNull();
     await expect(collectAdeDatabaseUsageStatsAsync(db, range, {
-      dbPath: missing, signal: new AbortController().signal,
+      dbPath: missing, projectId: "p", signal: new AbortController().signal,
     })).rejects.toThrow();
     expect(fs.existsSync(missing)).toBe(false);
   });
@@ -125,7 +150,7 @@ describe("daily project usage on disk", () => {
     const bytes = Buffer.alloc(512, 0x41);
     fs.writeFileSync(corrupt, bytes);
     const pending = collectAdeDatabaseUsageStatsAsync(db, range, {
-      dbPath: corrupt, signal: new AbortController().signal,
+      dbPath: corrupt, projectId: "p", signal: new AbortController().signal,
     });
     await expect(pending).rejects.toThrow();
     await expect(pending).rejects.not.toThrow(corrupt);
@@ -144,10 +169,13 @@ describe("daily project usage on disk", () => {
     const siblingPath = path.join(root, "sibling.db");
     const sibling = await openFreshKvDb(siblingPath, logger);
     try {
+      seedProject(sibling, "sibling", root);
       sibling.run(`insert into ai_usage_log(id, timestamp, feature, provider, input_tokens, duration_ms, success)
                    values ('other', ?, 'chat', 'claude', 42, 200, 1)`, [at(8)]);
-      const a = service.attachProjectScope({ key: "a", db, dbPath });
-      const b = service.attachProjectScope({ key: "b", db: sibling, dbPath: siblingPath });
+      const a = service.attachProjectScope({ key: "a", db, dailyDatabase: { dbPath, projectId: "p" } });
+      const b = service.attachProjectScope({
+        key: "b", db: sibling, dailyDatabase: { dbPath: siblingPath, projectId: "sibling" },
+      });
       const cancelled = a.getDailyProjectUsageStats(range.until);
       const other = b.getDailyProjectUsageStats(range.until);
       a.dispose();

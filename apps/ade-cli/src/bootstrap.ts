@@ -255,6 +255,7 @@ import {
   createUsageTrackingService,
   type UsageTrackingHost,
 } from "../../desktop/src/main/services/usage/usageTrackingService";
+import { hasActiveUsageStatsWorker } from "../../desktop/src/main/services/usage/usageStatsDbWorker";
 import { linkAccountPriceOverrides, syncAccountPriceOverrides } from "../../desktop/src/main/services/usage/usagePriceOverrides";
 import { createBudgetCapService } from "../../desktop/src/main/services/usage/budgetCapService";
 import { isProviderInstanceProvider } from "../../desktop/src/shared/types/providerInstances";
@@ -1504,7 +1505,9 @@ export async function createAdeRuntime(args: {
   // Pushed first so it pops last: writers must stop before the store closes.
   teardown.push(() => {
     try {
-      db.flushNow();
+      // A cancelled worker can outlive the teardown budget. Don't block the
+      // event loop waiting to truncate its WAL. Committed frames remain durable.
+      if (!hasActiveUsageStatsWorker(paths.dbPath)) db.flushNow();
     } catch {
       // Close the handle even when the final flush fails.
     }
@@ -6083,7 +6086,15 @@ export async function createAdeRuntime(args: {
     teardown.push(() => unregisterCloudExternalApprovalHooks());
 
     let dailyAnalyticsStopped = false;
-    let lastDailyAnalyticsDay: string | null = null;
+    let lastDailyUsageDay: string | null = null;
+    let lastDailyJevDay: string | null = null;
+    const dailyReportingEnabled = () => !dailyAnalyticsStopped && productAnalyticsService.getStatus().effective;
+    const logDailyFailure = (error: unknown) => {
+      if (dailyAnalyticsStopped && error instanceof Error && error.name === "AbortError") return;
+      logger.debug("product_analytics.daily_summary_failed", {
+        errorKind: error instanceof Error ? error.name : "unknown",
+      });
+    };
     let dailyAnalyticsInFlight: Promise<void> | null = null;
     let usageTrackingService: ReturnType<typeof attachSharedUsageTrackingScope>;
     // Provider quota belongs to the machine, so this daemon polls it once and
@@ -6130,7 +6141,7 @@ export async function createAdeRuntime(args: {
       {
         key: `${projectId}:${projectRoot}`,
         db,
-        dbPath: paths.dbPath,
+        dailyDatabase: { dbPath: paths.dbPath, projectId },
         projectRoot,
         logger,
         disabledProviders: () => disabledProviderSet(projectConfigService.getEffective().ai),
@@ -6139,40 +6150,35 @@ export async function createAdeRuntime(args: {
           // A chat waiting out a usage limit may resume early on this reading.
           agentChatService?.noteUsageSnapshot?.(snapshot);
           // A shared poller can publish before boot finishes. Failed boot drains synchronously.
-          if (!runtimeCreated || dailyAnalyticsStopped || dailyAnalyticsInFlight || !productAnalyticsService.getStatus().effective) return;
+          if (!runtimeCreated || dailyAnalyticsInFlight || !dailyReportingEnabled()) return;
           const target = completedDailyUsageAnalyticsTarget();
-          if (!target || lastDailyAnalyticsDay === target.day) return;
+          if (!target || (lastDailyUsageDay === target.day && lastDailyJevDay === target.day)) return;
           const current = Promise.resolve()
             .then(async () => {
-              // Report the last completed local day. Capturing the in-progress
-              // "today" bucket on the first poll systematically missed providers,
-              // models, and actions used later in the day.
-              if (dailyAnalyticsStopped || !productAnalyticsService.getStatus().effective) return;
+              if (!dailyReportingEnabled()) return;
+              const report = {
+                analytics: productAnalyticsService,
+                projectId,
+                reportDay: target.day,
+                occurredAt: target.occurredAt,
+              };
+              // Jev keeps its own tally. Retry only the report that failed.
+              if (lastDailyJevDay !== target.day) {
+                try {
+                  captureDailyJevAnalytics({ ...report, tally: jevService.tallyForDay(target.day) });
+                  lastDailyJevDay = target.day;
+                } catch (error) {
+                  logDailyFailure(error);
+                }
+              }
+              if (lastDailyUsageDay === target.day || !dailyReportingEnabled()) return;
               const stats = await usageTrackingService.getDailyProjectUsageStats(target.occurredAt);
               // The project can close or consent can change during the database read.
-              if (dailyAnalyticsStopped || !productAnalyticsService.getStatus().effective) return;
-              captureDailyUsageAnalytics({
-                analytics: productAnalyticsService,
-                stats,
-                projectId,
-                reportDay: target.day,
-                occurredAt: target.occurredAt,
-              });
-              captureDailyJevAnalytics({
-                analytics: productAnalyticsService,
-                tally: jevService.tallyForDay(target.day),
-                projectId,
-                reportDay: target.day,
-                occurredAt: target.occurredAt,
-              });
-              lastDailyAnalyticsDay = target.day;
+              if (!dailyReportingEnabled()) return;
+              captureDailyUsageAnalytics({ ...report, stats });
+              lastDailyUsageDay = target.day;
             })
-            .catch((error) => {
-              if (dailyAnalyticsStopped && error instanceof Error && error.name === "AbortError") return;
-              logger.debug("product_analytics.daily_summary_failed", {
-                errorKind: error instanceof Error ? error.name : "unknown",
-              });
-            })
+            .catch(logDailyFailure)
             .finally(() => {
               if (dailyAnalyticsInFlight === current) dailyAnalyticsInFlight = null;
             });
