@@ -7,6 +7,9 @@ const MAX_BATCH_CONTENT_BYTES = 64 * 1024 * 1024;
 
 export const MAX_ARTIFACT_FILE_BYTES = 31 * 1024 * 1024;
 
+/** Yield between complete objects after this much scan time, so a large batch cannot starve the main thread. */
+const OBJECT_SCAN_YIELD_BUDGET_MS = 16;
+
 const SECRET_FILE_NAME_PATTERN =
   /^(?:.*\/)?(?:\.env(?:\.[^/]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|.*\.(?:pem|key|p12|pfx|p8|jks|keystore)|credentials\.json|service[-_]account[^/]*\.json|\.npmrc|\.pypirc|\.netrc|\.envrc|\.git-credentials|\.aws\/credentials|[^/]*\.tfvars(?:\.json)?|\.kube\/config|(?:[^/]*\.)?kubeconfig(?:\.ya?ml)?)$/i;
 
@@ -82,7 +85,14 @@ export async function forEachGitObject(
     const output = result.stdoutBuffer;
     if (result.exitCode !== 0 || result.stdoutTruncated || !output) throw failed();
     let at = 0;
-    for (const oid of batch.oids) {
+    let scanStartedAt = performance.now();
+    for (let index = 0; index < batch.oids.length; index += 1) {
+      if (index > 0 && performance.now() - scanStartedAt >= OBJECT_SCAN_YIELD_BUDGET_MS) {
+        // Between complete objects only: one object's content stays checked in one turn.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        scanStartedAt = performance.now();
+      }
+      const oid = batch.oids[index]!;
       const lineEnd = output.indexOf(10, at);
       const size = Number(output.toString("latin1", at, lineEnd).split(" ")[2]);
       if (lineEnd < 0 || !Number.isFinite(size) || lineEnd + 1 + size > output.length) throw failed();

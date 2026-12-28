@@ -260,6 +260,31 @@ export function createSyncPairingStore(args: SyncPairingStoreArgs) {
     }
   };
 
+  /**
+   * Drops paired devices in one synchronous read-modify-write. Heartbeats can
+   * report up to 150 dropped ids, so unpaired ids cost one read and no write.
+   */
+  const revokeMany = (deviceIds: Iterable<string>): string[] => {
+    const normalized = new Set<string>();
+    for (const deviceId of deviceIds) {
+      const id = deviceId.trim();
+      if (id) normalized.add(id);
+    }
+    if (normalized.size === 0) return [];
+    const records = readRecords();
+    if (!records || typeof records !== "object" || Array.isArray(records)) return [];
+    const removed: string[] = [];
+    for (const deviceId of normalized) {
+      if (!Object.prototype.hasOwnProperty.call(records, deviceId) || records[deviceId] == null) continue;
+      delete records[deviceId];
+      removed.push(deviceId);
+    }
+    if (removed.length === 0) return [];
+    writeRecords(records);
+    announcePairingsRevoked([...removed]);
+    return removed;
+  };
+
   const readRuntimeHostGrants = (): RuntimeHostGrantFile => {
     if (!fs.existsSync(runtimeHostGrantPath)) return {};
     return safeJsonParse<RuntimeHostGrantFile>(
@@ -849,14 +874,10 @@ export function createSyncPairingStore(args: SyncPairingStoreArgs) {
       }
     },
 
+    revokeMany,
+
     revoke(deviceId: string): void {
-      const normalized = deviceId.trim();
-      if (!normalized) return;
-      const records = readRecords();
-      if (!(normalized in records)) return;
-      delete records[normalized];
-      writeRecords(records);
-      announcePairingsRevoked([normalized]);
+      revokeMany([deviceId]);
     },
 
     revokeAccountOwnedExcept(currentOwnerUserId: string | null): string[] {
