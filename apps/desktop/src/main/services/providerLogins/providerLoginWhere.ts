@@ -62,6 +62,15 @@ function withMachine(where: WhereScope, machineKey: string): WhereScope {
     : { mode: "except", machines: where.machines.filter((key) => key !== machineKey) };
 }
 
+export function retireCodexRows(vault: ProviderLoginVault): void {
+  // Retired sign-ins are excluded from loginRows, including withheld rows.
+  for (const row of vault.list(ACCOUNT_SCOPE_ALL)) {
+    if (row.kind !== PROVIDER_LOGIN_VAULT_KIND || !row.key.startsWith("codex/") || row.deleted) continue;
+    if (row.withheld) vault.forgetWithheld?.(ACCOUNT_SCOPE_ALL, row.kind, row.key);
+    vault.remove(ACCOUNT_SCOPE_ALL, row.kind, row.key);
+  }
+}
+
 /** The sign-ins of the account, by vault key. */
 export function loginRows(vault: ProviderLoginVault): Map<string, VaultRow> {
   return new Map(vault.list(ACCOUNT_SCOPE_ALL).filter((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.key.startsWith("codex/")).map((row) => [row.key, row]));
@@ -358,6 +367,7 @@ export function createWhere(s: SyncShared) {
   async function settleWhere(vault: ProviderLoginVault, accountUserId: string, machine: ProviderLoginMachine): Promise<void> {
     const state = loadState(accountUserId);
     const before = JSON.stringify(state);
+    retireCodexRows(vault);
     const rows = loginRows(vault);
     const pending = new Set(vault.pendingKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);
     const applied = await jobs.loadApplied(accountUserId);

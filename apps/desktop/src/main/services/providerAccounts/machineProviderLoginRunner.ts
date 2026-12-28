@@ -1,5 +1,5 @@
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { recheckSignedOutLogins, reportProviderAccountAuthRestored } from "../usage/usageTrackingService";
+import { clearAfterLoginRead, recheckSignedOutLogins, reportProviderAccountAuthRestored } from "../usage/usageTrackingService";
 import { probeClaudeKeychainLogin, readClaudeFileLogin } from "../ai/providerCredentialSources";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { createProviderLoginRunner, type ProviderLoginRunner } from "./providerLoginRunner";
@@ -43,12 +43,13 @@ export function getMachineProviderLoginRunner(): ProviderLoginRunner {
   runner = createProviderLoginRunner({
     getInstance: (id) => getMachineProviderInstanceStore().get(id),
     loginCommand: (id) => getMachineProviderInstanceStore().loginCommand(id),
+    onVerificationFailed: clearAfterLoginRead,
     verify: async (instance, exitCode) => {
       const store = getMachineProviderInstanceStore();
       // Read the saved login now (it may carry a stale signed-out mark), then
       // the config home's identity, which is what `signedIn` is built from.
       await recheckSignedOutLogins({ provider: instance.provider, instanceId: instance.id, afterLogin: true }).catch(() => []);
-      await store.refreshAccounts(instance.provider);
+      await store.refreshAccounts(instance.provider, instance.provider === "codex" ? instance.id : undefined);
       // A refused Codex login still has an email on disk. Only a successful
       // sign-in may clear its mark before the next model or quota read.
       if (instance.provider === "codex" && exitCode === 0 && store.get(instance.id)?.loginBroken) {

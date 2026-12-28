@@ -1778,6 +1778,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
                   ...(droidPermissionMode !== undefined ? { droidPermissionMode } : {}),
                   ...(title?.trim() ? { title: title.trim() } : {}),
                   surface: "work",
+                  inheritedUnattended: true,
                   sessionProfile: "workflow",
                 },
                 message: { text: prompt },

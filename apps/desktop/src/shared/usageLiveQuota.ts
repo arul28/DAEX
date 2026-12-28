@@ -15,17 +15,21 @@ import type { UsageAccount, UsageProvider, UsageWindow } from "./types";
 import type { AdeUsageLiveEnvironment, UsageAccountMachine } from "./types/usage";
 import { windowLabel } from "./usageWindowPresentation";
 
-/**
- * The identity two machines' readings of one login pool under.
- *
- * Provider + email is the rule: the same
- * login on two machines may have different local instance ids, so keying by id
- * would count it twice. A login with no email cannot be matched across machines
- * and stays keyed by its own id — a deliberate under-pool rather than a guess.
- */
+/** A Codex workspace can share its email with another login. Keep its provider id separate from machine-local ids. */
 export function liveAccountPoolKey(account: UsageAccount): string {
+  const workspace = account.provider === "codex" && account.accountId?.trim();
+  if (workspace) return "codex:workspace:" + workspace;
   const email = account.email?.trim().toLowerCase();
   return email ? `${account.provider}:${email}` : account.id;
+}
+
+/** Older peers only have email. Never guess which of several workspaces it means. */
+function canPool(account: UsageAccount, accounts: readonly UsageAccount[]): boolean {
+  if (account.provider === "codex" && account.accountId?.trim()) return true;
+  const email = account.email?.trim().toLowerCase();
+  if (!email) return false;
+  return account.provider !== "codex" || !accounts.some((other) =>
+    other !== account && other.provider === "codex" && other.email?.trim().toLowerCase() === email);
 }
 
 export type PooledLiveQuota = {
@@ -50,6 +54,7 @@ export function poolLiveQuota(
 ): PooledLiveQuota {
   const selected = selectedMachineKeys ?? null;
   const accountsByKey = new Map<string, UsageAccount>();
+  const pooledIds = new Set<string>();
   const windowsByKey = new Map<string, UsageWindow>();
   /** The named and legacy windows of each account + provider + window type. */
   const typeGroups = new Map<string, { labelled: UsageWindow[]; plain: UsageWindow[] }>();
@@ -61,11 +66,16 @@ export function poolLiveQuota(
     // name the login differently.
     const poolKeyByAccountId = new Map<string, string>();
     for (const account of environment.accounts) {
-      const key = liveAccountPoolKey(account);
+      const key = account.provider === "codex" && !canPool(account, environment.accounts)
+        ? JSON.stringify([environment.machineKey, account.id]) : liveAccountPoolKey(account);
       poolKeyByAccountId.set(account.id, key);
       const existing = accountsByKey.get(key);
       if (!existing) {
-        accountsByKey.set(key, { ...account, machines: [...account.machines] });
+        // The same instance id (especially "codex:codex") may name different workspaces on two machines.
+        let id = account.id;
+        while (pooledIds.has(id)) id += ":peer";
+        pooledIds.add(id);
+        accountsByKey.set(key, { ...account, id, machines: [...account.machines] });
         continue;
       }
       for (const machine of account.machines) {
@@ -77,9 +87,12 @@ export function poolLiveQuota(
       // Credits belong to the login, not the machine that noticed them.
       if (!existing.resetCredits && account.resetCredits) existing.resetCredits = account.resetCredits;
     }
-    for (const window of environment.windows) {
-      const accountKey = window.accountId
-        ? poolKeyByAccountId.get(window.accountId) ?? window.accountId
+    for (const raw of environment.windows) {
+      const pooledKey = raw.accountId && poolKeyByAccountId.get(raw.accountId);
+      const pooledId = pooledKey && accountsByKey.get(pooledKey)?.id;
+      const window = pooledId && pooledId !== raw.accountId ? { ...raw, accountId: pooledId } : raw;
+      const accountKey = raw.accountId
+        ? pooledKey ?? raw.accountId
         : `${window.provider}:local`;
       // First environment wins: the caller's order is freshest-first.
       const dedupeKey = `${accountKey}\x00${window.provider}\x00${windowLabel(window)}`;
@@ -165,7 +178,7 @@ function freshestPeerReadings(peers: readonly PeerLiveQuota[], nowMs: number): M
   };
   for (const peer of peers) {
     for (const account of peer.accounts) {
-      if (!account.email?.trim()) continue;
+      if (!canPool(account, peer.accounts)) continue;
       const windows = liveWindowsFor(peer.windows, account.id, nowMs);
       if (windows.length === 0) continue;
       const candidate: PeerReading = { peer, account, windows, atMs: readingAtMs(account) };
@@ -194,7 +207,7 @@ function peerCreditHolders(peers: readonly PeerLiveQuota[]): Map<string, PeerCre
   const best = new Map<string, PeerCreditHolder>();
   for (const peer of peers) {
     for (const account of peer.accounts) {
-      if (!account.email?.trim() || !loginUsable(account)) continue;
+      if (!canPool(account, peer.accounts) || !loginUsable(account)) continue;
       const credits = account.resetCredits;
       if (!credits) continue;
       const key = liveAccountPoolKey(account);
@@ -291,7 +304,7 @@ function overlayPeerReadings<T extends { windows: UsageWindow[]; accounts?: Usag
   let windows = local.windows;
   let changed = false;
   const nextAccounts = accounts.map((account) => {
-    if (!account.email?.trim()) return account;
+    if (!canPool(account, accounts)) return account;
     // Credits do not depend on whose windows win: a login with none here can
     // still spend a peer's, whether or not that peer's windows are shown.
     const withCredits = (): UsageAccount => {
@@ -332,20 +345,21 @@ function appendElsewhereLogins<T extends { windows: UsageWindow[]; accounts?: Us
   nowMs: number,
 ): T {
   const accounts = view.accounts ?? [];
-  const localKeys = new Set(accounts.filter((account) => account.email?.trim()).map(liveAccountPoolKey));
+  const localKeys = new Set(accounts.map(liveAccountPoolKey));
   const extraAccounts: UsageAccount[] = [];
   const extraWindows: UsageWindow[] = [];
   for (const [poolKey, reading] of readings) {
     if (localKeys.has(poolKey)) continue;
-    const email = reading.account.email!.trim();
+    const email = reading.account.email?.trim();
     // Its own id: the peer's instance id names a different login here, or none.
-    const id = `${reading.account.provider}:elsewhere:${email.toLowerCase()}`;
+    const id = poolKey.replace(":", ":elsewhere:");
     const machine = readingMachine(reading);
     extraWindows.push(...reading.windows.map((window) => rebased(window, id, nowMs)));
     extraAccounts.push(withPeerCredits({
       id,
       provider: reading.account.provider,
-      email,
+      ...(reading.account.accountId ? { accountId: reading.account.accountId } : {}),
+      ...(email ? { email } : {}),
       ...(reading.account.plan ? { plan: reading.account.plan } : {}),
       ...(reading.account.url ? { url: reading.account.url } : {}),
       machines: [machine],

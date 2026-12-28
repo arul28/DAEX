@@ -197,6 +197,7 @@ export type AgentChatFallbackChain = {
  * `most_room`) for most room left, else an account id or its email.
  */
 export type AgentChatFallbackStepInput = {
+  accountId?: string;
   modelId: string;
   reasoningEffort?: string | null;
   account?: AgentChatFallbackAccountRule | string | null;
@@ -934,7 +935,7 @@ export type FallbackChainInputContext = {
    * and the name people read for it, or null when there is none. May throw a
    * plain sentence (an email two accounts share).
    */
-  resolveAccount: (provider: AgentChatProvider, value: string) => { instanceId: string; label: string } | null;
+  resolveAccount: (provider: AgentChatProvider, value: string, accountId?: string) => { instanceId: string; label: string } | null;
   /** Refuses a step this caller could not switch the chat to itself (an agent's permission ceiling). Throws a plain sentence. */
   assertStepAllowed?: (modelId: string) => void;
   /** Why a step's provider cannot run this chat (`fallbackStepProviderRefusal`), or null. */
@@ -1024,7 +1025,8 @@ export function normalizeFallbackChainInput(
         throw new AdeExpectedError(`${position}: ${errorMessage(error)}`, "user");
       }
     }
-    const rule = readFallbackAccountRule(input.account ?? null);
+    const accountId = provider === "codex" ? readString(input.accountId) : null;
+    const rule = readFallbackAccountRule(input.account ?? accountId);
     let account: AgentChatFallbackStep["account"] = null;
     let accountLabel: string | null = null;
     if (rule && !isProviderInstanceProvider(provider)) {
@@ -1037,7 +1039,7 @@ export function normalizeFallbackChainInput(
     else if (rule?.kind === "named") {
       let resolved: { instanceId: string; label: string } | null = null;
       try {
-        resolved = ctx.resolveAccount(provider, rule.value);
+        resolved = ctx.resolveAccount(provider, rule.value, accountId ?? undefined);
       } catch (error) {
         if (ctx.onUnknownAccount !== "default") throw new AdeExpectedError(`${position}: ${errorMessage(error)}`, "user");
       }
@@ -1045,7 +1047,7 @@ export function normalizeFallbackChainInput(
         account = { kind: "account", instanceId: resolved.instanceId };
         // What people read for it (never the raw id), so clients need no lookup.
         accountLabel = resolved.label;
-      } else if (ctx.onUnknownAccount === "default") {
+      } else if (ctx.onUnknownAccount === "default" && provider !== "codex") {
         ctx.onAccountDropped?.(index);
       } else {
         throw new AdeExpectedError(`${position}: no ${providerLabel} account '${rule.value}' on this machine. \`daex providers accounts list\` lists them.`, "user");
@@ -1075,6 +1077,7 @@ export function normalizeFallbackChainInput(
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(account ? { account } : {}),
       ...(accountLabel ? { accountLabel } : {}),
+      ...(accountId ? { accountId } : {}),
     });
   };
   chain.steps.forEach((input, index) => {
@@ -1115,7 +1118,8 @@ export function parseFallbackChainInput(value: unknown): AgentChatFallbackChainI
     if (!modelId) return [];
     const reasoningEffort = readString(raw.reasoningEffort);
     const account = readString(raw.account);
-    return [{ modelId, ...(reasoningEffort ? { reasoningEffort } : {}), ...(account ? { account } : {}) }];
+    const accountId = readString(raw.accountId);
+    return [{ modelId, ...(accountId ? { accountId } : {}), ...(reasoningEffort ? { reasoningEffort } : {}), ...(account ? { account } : {}) }];
   });
   return {
     steps,

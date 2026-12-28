@@ -25,7 +25,28 @@ import { getModelDescriptorForPermissionMode } from "../../../shared/modelRegist
 import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import type { SpendCapDecision } from "../usage/budgetCapService";
 
-type GateSession = Pick<AgentChatSession, "id" | "provider" | "model" | "modelId" | "instanceId" | "presetId" | "credentialId" | "surface" | "identityKey" | "automationRunId" | "automationId">;
+type GateSession = Pick<AgentChatSession, "id" | "provider" | "model" | "modelId" | "instanceId" | "presetId" | "credentialId" | "surface" | "identityKey" | "automationRunId" | "automationId" | "inheritedUnattended" | "orchestrationParentSessionId" | "launchedBySessionId">;
+
+type Lineage = Partial<GateSession>;
+
+/** Older chats can predate the inherited flag. A parent alone does not imply unattended work. */
+export function isUnattendedSession(session: Lineage, lookup?: (id: string) => Lineage | null | undefined): boolean {
+  const seen = new Set<string>();
+  const pending = [session];
+  while (pending.length) {
+    const current = pending.pop()!;
+    if (current.inheritedUnattended || current.identityKey === "cto" || current.surface === "automation"
+      || current.automationId || current.automationRunId) return true;
+    if (!lookup) continue;
+    for (const id of [current.orchestrationParentSessionId?.trim(), current.launchedBySessionId?.trim()]) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const parent = lookup(id);
+      if (parent) pending.push(parent);
+    }
+  }
+  return false;
+}
 
 /** The chat service's spend cap hook (`budgetCapService.checkSpendCap`). */
 export type ChatSpendCapCheck = (args: {
@@ -35,6 +56,7 @@ export type ChatSpendCapCheck = (args: {
 }) => Promise<SpendCapDecision>;
 
 export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
+  lookupParent?: (id: string) => Lineage | null | undefined;
   check: ChatSpendCapCheck | null | undefined;
   logger: { info: (event: string, meta?: Record<string, unknown>) => void; warn: (event: string, meta?: Record<string, unknown>) => void };
   /** The chat's harness preset launch plan, or null with none. */
@@ -152,9 +174,7 @@ export function createChatSpendCapGate<M extends { session: GateSession; laneWor
         : session.provider === "codex"
           ? "codex"
           : null;
-      if (unattendedProvider
-        && (session.identityKey === "cto" || session.surface === "automation"
-          || session.automationRunId || session.automationId)) {
+      if (unattendedProvider && isUnattendedSession(session, deps.lookupParent)) {
         const plan = deps.resolveLaunchPlan(managed);
         const instance = deps.lookupInstance(unattendedProvider, plan?.instanceId ?? session.instanceId ?? null);
         const refusal = await unattendedSubscriptionTurnRefusal(unattendedProvider, {

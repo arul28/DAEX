@@ -46,7 +46,7 @@ import {
   settleSteppingTimeouts,
 } from "./agentChatService.testHarness";
 import { botAskChildSessionId } from "./botAskRelay";
-import { describe, expect, it, test, vi } from "vitest";
+import { afterEach, describe, expect, it, test, vi } from "vitest";
 import { resolveAdeHomeForOwnership } from "./chatRuntimeOwnership";
 
 /**
@@ -752,7 +752,10 @@ describe("createAgentChatService", () => {
       });
     });
 
+    afterEach(() => { vi.unstubAllEnvs(); });
+
     it("reports a child completion into the CTO thread as one line, never a transcript dump", async () => {
+      vi.stubEnv("ANTHROPIC_API_KEY", "test-cto-child");
       const events: AgentChatEventEnvelope[] = [];
       const stream = vi.fn(() => (async function* () {
         yield { type: "system", subtype: "init", session_id: "sdk-cto-spawn", slash_commands: [] };

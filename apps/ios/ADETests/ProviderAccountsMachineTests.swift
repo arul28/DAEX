@@ -406,4 +406,14 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertTrue(fleet.isDisconnectedByUser("machine:laptop-id"))
     XCTAssertFalse(fleet.isPinned("machine:laptop-id"))
   }
+
+  func testBotUnattendedSubscriptionNoticeDoesNotDefaultUnknownModelsToClaude() {
+    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "kimi-k2.5"))
+    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "kimi-k2.5", provider: "factory"))
+    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "gpt-5.3-codex", provider: "droid"))
+    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "opencode/anthropic/claude-opus-5-5"))
+    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "unlisted-model-id"))
+    XCTAssertTrue(botUnattendedSubscriptionNotice(modelId: "anthropic/claude-sonnet-4-6")?.contains("Claude subscription") == true)
+    XCTAssertTrue(botUnattendedSubscriptionNotice(modelId: "openai/gpt-5.3-codex")?.contains("ChatGPT or Codex subscription") == true)
+  }
 }

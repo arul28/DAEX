@@ -118,6 +118,8 @@ export function codexAuthModeFromAccountRead(response: unknown): { authMode: str
   switch (record.type) {
     case "apiKey":
       return { authMode: "apikey", planType: null };
+    case "chatgptAuthTokens":
+      return { authMode: "chatgptAuthTokens", planType };
     case "chatgpt":
       return { authMode: "chatgpt", planType };
     case "amazonBedrock":

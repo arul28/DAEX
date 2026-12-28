@@ -727,7 +727,7 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
       });
       let saved: AutomationSaveDraftResult;
       try {
-        saved = plannerService.saveDraft({ draft, confirmations: args.confirmations ?? [], ...(args.savedBy ? { savedBy: args.savedBy } : {}) });
+        saved = await plannerService.saveDraft({ draft, confirmations: args.confirmations ?? [], ...(args.savedBy ? { savedBy: args.savedBy } : {}) });
       } catch (error) {
         // Nothing saved: the URL must not linger as an orphan.
         await webhooks.retireEndpoint(endpoint.hookId).catch(() => false);

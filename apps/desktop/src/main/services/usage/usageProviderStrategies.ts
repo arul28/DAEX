@@ -68,12 +68,14 @@ export type FreshUsageProviderPollResult = {
 export type NativeUsageReading = FreshUsageProviderPollResult & {
   login?: "ok" | "signed_out";
   noPlan?: boolean;
+  workspaceId?: string;
   resetCredits?: UsageResetCredits;
 };
 
 type PreserveUsageProviderPollResult = {
   /** The non-interactive caller could not authoritatively check this provider. */
   disposition: "preserve_previous";
+  accountRetryAtMs?: number;
   windows: [];
   errors: [];
   source?: UsageProviderSource;

@@ -81,6 +81,10 @@ provider logins. **BREAKING from SDK 0.6:** pass
 login, or sign the user in through `daex.accounts.signIn()` (see
 [Accounts](https://daex.dev/docs/sdk/accounts)).
 
+Codex threads wait for their workspace’s quota to reset even with
+`onUsageLimit: "failover"`. The SDK ignores alternate Codex accounts
+reported by older runtimes.
+
 `daex.providers.status()` reports, per provider, whether a binary was found, at
 which path and version, and whether credentials are present. Read `source`
 first: `"probed"` means the runtime looked at the filesystem, `"derived"` means
