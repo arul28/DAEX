@@ -6,7 +6,7 @@ import { checkKimiWindowsPrerequisites, type CopilotSdkRuntimeResolution } from 
 import {
   isCodexTokenStale,
   probeClaudeKeychainLogin,
-  readClaudeCredentials,
+  readClaudeFileLogin,
   readCodexCredentials,
 } from "./providerCredentialSources";
 import {
@@ -208,7 +208,7 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
  */
 export async function savedSignInPresent(provider: "claude" | "codex", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
   if (provider === "codex") return Boolean(await readCodexCredentials(codexConfigHome({ env }))) || await codexAuthFilePresent(env);
-  if (CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(env[key]?.trim())) || await readClaudeCredentials()) return true;
+  if (CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(env[key]?.trim())) || await readClaudeFileLogin()) return true;
   return process.platform === "darwin" && (await probeClaudeKeychainLogin()) === "present";
 }
 
@@ -250,7 +250,7 @@ export async function buildProviderConnections(
   const claudeCli = cliStatuses.find((entry) => entry.cli === "claude") ?? null;
   const codexCli = cliStatuses.find((entry) => entry.cli === "codex") ?? null;
   const [claudeLocalCreds, codexLocalCreds, accountIdentities, codexAuthFile, claudeApiKeyHelper] = await Promise.all([
-    readClaudeCredentials(),
+    readClaudeFileLogin(),
     readCodexCredentials(),
     // The same reader the usage poller uses, so Settings > Providers and the
     // Limits cards can never name two different accounts for one provider. It
@@ -266,9 +266,7 @@ export async function buildProviderConnections(
     : options?.brokenDefaultProviders ?? null;
   const claudeDefaultCreds = brokenDefaultProviders?.has("claude") ? null : claudeLocalCreds;
   const codexDefaultCreds = brokenDefaultProviders?.has("codex") ? null : codexLocalCreds;
-  // A login item the secret read could not parse, or could not read now
-  // (a locked keychain): its attributes still say whether one is there — except
-  // when the default account's login is already known broken on this machine.
+  // A Keychain-only login needs just an attribute check. Ignore a known broken default.
   const claudeKeychain = !claudeDefaultCreds && !brokenDefaultProviders?.has("claude") && process.platform === "darwin"
     ? await probeClaudeKeychainLogin()
     : null;
@@ -292,7 +290,7 @@ export async function buildProviderConnections(
   const deriveProviderFlags = (
     provider: "claude" | "codex",
     cli: CliAuthStatus | null,
-    localCreds: Awaited<ReturnType<typeof readClaudeCredentials>> | Awaited<ReturnType<typeof readCodexCredentials>>,
+    localCreds: Awaited<ReturnType<typeof readClaudeFileLogin>> | Awaited<ReturnType<typeof readCodexCredentials>>,
     otherEvidence: boolean,
   ) => {
     // `installed` is ADE's own pinned copy, the only one chats run on.
@@ -375,7 +373,7 @@ export async function buildProviderConnections(
     flags: ReturnType<typeof deriveProviderFlags>;
     usageAvailable: boolean;
     cli: CliAuthStatus | null;
-    localCreds: Awaited<ReturnType<typeof readClaudeCredentials>> | Awaited<ReturnType<typeof readCodexCredentials>>;
+    localCreds: Awaited<ReturnType<typeof readClaudeFileLogin>> | Awaited<ReturnType<typeof readCodexCredentials>>;
     credentialExtras?: Record<string, unknown>;
     label: string;
     loginHint: string;
@@ -430,7 +428,7 @@ export async function buildProviderConnections(
   const claude = buildStatus({
     provider: "claude",
     flags: claudeFlags,
-    usageAvailable: Boolean(claudeDefaultCreds),
+    usageAvailable: Boolean(claudeDefaultCreds) || claudeKeychain === "present",
     cli: claudeCli,
     localCreds: claudeDefaultCreds,
     label: "Claude",

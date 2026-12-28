@@ -85,9 +85,9 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
   extracts to `XDG_CACHE_HOME/opencode/bin/opencode-pty/<version>/`. The pid
   OpenCode reports is the shell's, so DAEX's tree kill still works, and the
   helper exits with the server.
-- **`claude-agent`** (2.2.3, Claude Code's login and models through OpenCode)
-  is offered as a cloud login: its `external` method `claude-login` uses the
-  machine's own `claude auth login`, and `openCodeCloudReadiness.ts` checks
+- **`claude-agent`** (2.2.3) starts Claude Code on the same computer.
+  OpenCode's `external` method `claude-login` uses that computer's
+  `claude auth login`. `openCodeCloudReadiness.ts` checks
   that login on each machine (a key or token in the env, `.credentials.json`,
   or the `oauthAccount` Claude records on macOS). The server env points
   `OPENCODE_CLAUDE_PATH` at DAEX's pinned Claude Code unless one is set. Its

@@ -11,8 +11,7 @@
  * where this computer has no sign-in of its own for that provider. It never
  * replaces a local sign-in (a collision is logged once), never writes a
  * saved ADE Cloud key or an env variable, and never takes this computer's
- * own copy back. Claude never comes down (Claude's normal sign-in stays on
- * each computer; ADE Cloud uses a Claude pass), and neither does any GitHub
+ * own copy back. Claude signs in on each computer. DAEX also never copies a GitHub
  * credential (Copilot's GitHub CLI login).
  *
  * On any computer, a copy that has already expired and that nothing here can
@@ -108,8 +107,7 @@ type ApplyPolicy = {
 
 const CLOUD_COMPUTER_POLICY: ApplyPolicy = { down: false, takes: () => true, savedKeysAndEnv: true, ownCopy: true, renewal: true, copilot: true };
 /**
- * Never down: Claude (its normal sign-in stays on each computer; ADE Cloud
- * uses a pass), Copilot (a GitHub credential) and the proxy's logins (each
+ * Never down: Claude (it signs in on each computer), Copilot (a GitHub credential) and the proxy's logins (each
  * computer's proxy has its own; only ADE Cloud computers get copies).
  */
 const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "copilot", "proxy"]);

@@ -13,7 +13,7 @@ import {
   type ProviderInstanceLoginCommand,
   type ProviderInstanceRemoveResult,
 } from "../../../shared/types/providerInstances";
-import { invalidateCachedClaudeCredentials } from "../ai/providerCredentialSources";
+import { clearKeptKeychainAnswers } from "../ai/providerCredentialSources";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { killWindowsProcessTreeAsync, resolveCliSpawnInvocation } from "../shared/processExecution";
@@ -70,7 +70,7 @@ export async function runLogoutCommand(command: ProviderInstanceLoginCommand): P
 
 function forgetCachedLogin(instance: ProviderInstance | null): void {
   if (instance?.provider !== "claude") return;
-  invalidateCachedClaudeCredentials(isBaseProviderInstance(instance) ? undefined : instance.configHome);
+  clearKeptKeychainAnswers();
 }
 
 /**

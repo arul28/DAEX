@@ -97,7 +97,7 @@ You can skip the account. DAEX still works on that one machine, but you can't re
 
 Go to **Settings → AI Providers**.
 
-- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it.
+- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it. Sign in to Claude Code separately on each computer. On DAEX Cloud, use a CLI session for a Claude subscription or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
 - **Or paste an API key.** Anthropic, OpenAI, Google, DeepSeek, xAI, Mistral, Groq, OpenRouter, and others. OpenCode reaches 160+ more.
 - **Click Verify, then pick a default model.** You can switch models in any chat.
 - **Mix them.** Under **Advanced**, add any OpenAI- or Anthropic-compatible provider, so you can run, say, DeepSeek inside Claude Code.

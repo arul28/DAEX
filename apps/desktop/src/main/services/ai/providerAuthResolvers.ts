@@ -20,7 +20,7 @@ import { shouldIsolateEmbeddedProviderLogins } from "../../../shared/providerLog
 import { getCachedCliAuthStatuses, parseJsonAuthStatus } from "./authDetector";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
-import { readClaudeCredentials, readCodexCredentials } from "./providerCredentialSources";
+import { readClaudeFileLogin, readCodexCredentials } from "./providerCredentialSources";
 import {
   PROVIDER_AUTH_STATUS_TIMEOUT_MS,
   PROVIDER_STATUS_DETAILS,
@@ -119,35 +119,11 @@ async function askCliForAuthStatus(
 }
 
 export const DEFAULT_AUTH: Record<ShippedProvider, ProviderAuthResolver> = {
-  /**
-   * Four rungs, cheapest first, because the expensive one is a spawn and the
-   * wrong answer is worse than the cost. `allowKeychain: false` is load-bearing:
-   * a Keychain read can put a macOS unlock dialog in front of the user, and a
-   * status poll is the last thing that should do that. The credentials file is
-   * the fallback the reader already falls back to.
-   *
-   * The plain credentials file alone is not enough: on macOS the CLI keeps its
-   * live OAuth token in the Keychain, and a machine where Claude works every
-   * day can have no readable credentials file at all. Reporting
-   * `authenticated: false` there tells a working user to log in, which is the
-   * exact support ticket this RPC exists to prevent. So the ladder falls
-   * through to the config file, then to whatever the auth detector already
-   * probed, and only then spends a process.
-   */
+  // Check local sign-in evidence before spawning Claude Code. Never request a Keychain secret.
   claude: async (context, install) => {
     const isolated = shouldIsolateEmbeddedProviderLogins(context.env.ADE_RUNTIME_PROFILE, context.env);
-    try {
-      const credentials = await readClaudeCredentials({
-        allowKeychain: false,
-        ...(context.env.CLAUDE_CONFIG_DIR ? { configHome: context.env.CLAUDE_CONFIG_DIR } : {}),
-      });
-      if (credentials) {
-        // Both the Keychain item and ~/.claude/.credentials.json hold the token
-        // a Pro/Max sign-in minted, not a key the user pasted.
-        return { authenticated: true, authMethod: "subscription" };
-      }
-    } catch {
-      // Fall through to the next rung.
+    if (await readClaudeFileLogin(context.env.CLAUDE_CONFIG_DIR)) {
+      return { authenticated: true, authMethod: "subscription" };
     }
     if (envKeyPresent(context.env, "ANTHROPIC_API_KEY")) {
       return { authenticated: true, authMethod: "api-key" };

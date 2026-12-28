@@ -48,7 +48,7 @@ function parseSaved(value: unknown): AdeCloudAccess | null {
 }
 
 let access: AdeCloudAccess = { state: "unknown", reason: null };
-/** The end warning's pass, from the same read (desktop main fills it only while ADE Cloud is on). */
+/** The end warning's key, from the same read (desktop main fills it only while ADE Cloud is on). */
 let signInEnd: CloudSignInEnd | null = null;
 let reading = false;
 let readAgain = false;
@@ -128,7 +128,7 @@ function read(): void {
       access = next.access;
       save(access);
     }
-    // The same pass state keeps its object, so the warning does not render again for nothing.
+    // The same key state keeps its object, so the warning does not render again for nothing.
     if (endChanged) signInEnd = next.end;
     if (accessChanged || endChanged) emit();
     if (readAgain) {
@@ -143,7 +143,7 @@ function startWatch(): void {
   const onFocus = () => read();
   window.addEventListener("focus", onFocus);
   const offChanged = window.ade?.cloudAccess?.onChanged(read) ?? null;
-  // A pass approved, renewed or removed in any window: the end warning reads again.
+  // A key saved or removed in any window: the end warning reads again.
   const offSignIns = window.ade?.cloud?.onCloudSignInChanged?.(read) ?? null;
   stopWatch = () => {
     window.removeEventListener("focus", onFocus);
@@ -176,7 +176,7 @@ function signInEndSnapshot(): CloudSignInEnd | null {
   return signInEnd;
 }
 
-/** The sign-in the end warning names (a Claude pass or a key), or null (always null while ADE Cloud is off). */
+/** The sign-in the end warning names, or null (always null while ADE Cloud is off). */
 export function useCloudSignInEnd(): CloudSignInEnd | null {
   return useSyncExternalStore(subscribe, signInEndSnapshot, signInEndSnapshot);
 }

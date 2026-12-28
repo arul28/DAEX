@@ -567,8 +567,8 @@ export type HarnessRouteSource = {
    */
   key: string;
   /**
-   * An `account` or `subscription` source runs in another harness through ADE's
-   * proxy on a login lent from the provider's own CLI; it has no endpoints.
+   * Only eligible sign-ins can run in another harness through the proxy.
+   * A Claude account always stays in Claude Code.
    */
   source: HarnessPresetSource;
   label: string;

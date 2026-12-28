@@ -753,7 +753,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
 
     /* ---- The account's ADE Cloud sign-ins (status only, never a value) ---- */
     accountSignIns: () => request<CloudAccountSignInsWithCarried>("GET", CLOUD_PATHS.signIns),
-    /** A key, or for `claude` a Claude pass, saved to the account vault. */
+    /** An API key saved to the account vault. */
     saveAccountSignIn: (signInId: string, key: string) =>
       request<CloudAccountSignIns>("PUT", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`, { body: { key } }),
     removeAccountSignIn: (signInId: string) =>

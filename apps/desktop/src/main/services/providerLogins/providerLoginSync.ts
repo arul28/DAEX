@@ -33,7 +33,6 @@
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import {
-  isClaudePassAccountId,
   type ProviderLoginGateOptions,
   type ProviderLoginGateOutcome,
   type ProviderLoginProvider,
@@ -123,12 +122,7 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     }
   }
 
-  /**
-   * The gate on a person's own computer: nothing runs unless a copy the turn
-   * uses is about to end and can be renewed here, or the turn runs on a
-   * Claude pass account (the pass check registered by installClaudePassSync
-   * gives its token to this computer before the first turn after a start).
-   */
+  /** Only wait on an own computer when a carried sign-in needs renewal. */
   function ownComputerGate() {
     const baseEnds = (provider: string): boolean => {
       const copy = takeover.expiringCopy(provider) ?? takeover.takeoverCopy(provider);
@@ -137,15 +131,12 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     const extraEnds = (provider: string, instanceId?: string | null): boolean =>
       provider === "codex" && instanceId !== "codex" && Boolean(codexAccounts?.expiring(instanceId).length);
     const onBase = (provider: string, instanceId?: string | null): boolean => !instanceId || instanceId === provider;
-    // The sync's own part is "ok" for it; the registered Claude checks run after.
-    const onClaudePass = (provider: string, instanceId?: string | null): boolean => provider === "claude" && isClaudePassAccountId(instanceId);
     return Object.assign(async (provider: string, options?: ProviderLoginGateOptions): Promise<ProviderLoginGateOutcome> => {
       if (extraEnds(provider, options?.instanceId)) await withTimeout(codexAccounts!.ensureFresh(options?.instanceId), SHORT_WAIT_GATE_LIMIT_MS);
       return onBase(provider, options?.instanceId) && baseEnds(provider) ? await gate(provider, options) : { result: "ok" };
     }, {
-      applies: (provider: string, options?: ProviderLoginGateOptions) => onClaudePass(provider, options?.instanceId)
-        || (Boolean(ticks.length)
-          && (extraEnds(provider, options?.instanceId) || (onBase(provider, options?.instanceId) && baseEnds(provider)))),
+      applies: (provider: string, options?: ProviderLoginGateOptions) => Boolean(ticks.length)
+        && (extraEnds(provider, options?.instanceId) || (onBase(provider, options?.instanceId) && baseEnds(provider))),
     });
   }
 

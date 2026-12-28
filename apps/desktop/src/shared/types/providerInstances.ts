@@ -163,8 +163,7 @@ export function providerAccountName(
 }
 
 /**
- * What a pickable account is called: its stored label (the pass title for an
- * email-less Claude pass) first, then the canonical email/no-email name.
+ * What a pickable account is called: its stored label first, then the canonical email/no-email name.
  */
 export function providerAccountDisplayName(
   instance: Pick<ProviderInstance, "label" | "account">,

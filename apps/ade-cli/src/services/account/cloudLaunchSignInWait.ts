@@ -138,8 +138,8 @@ async function defaultCodexHome(): Promise<string | null> {
 
 /**
  * Whether a chat's provider can run on this computer, read with no CLI
- * started: the key the account vault put in the environment, Claude's and
- * Codex's saved sign-in on disk, the OpenRouter key for OpenCode and Pi,
+ * started. Checks include Claude's local sign-in, Codex's saved sign-in
+ * on disk, keys from the vault, the OpenRouter key for OpenCode and Pi,
  * Cursor's key. For the other CLIs, a status read only guesses "signed in"
  * (it never runs the CLI), so that reads as `unknown`, never `ready`.
  * OpenCode on a free model is ready with no key: Zen's free models need none,
@@ -266,12 +266,10 @@ export type SignInWaitHooks = {
 };
 
 /**
- * Holds the launch until the chat's provider can run here: reports
- * `waiting_for_sign_in` with what the person does, follows the sign-in (a
- * failed one, like a code that expired, starts again), pulls the vault for
- * a key or a pass saved on another screen, and ends once the provider is no
- * longer `missing`, on a cancel, or at `SIGN_IN_WAIT_MS`. A provider that is
- * ready (or unknown) doesn't wait.
+ * Reports `waiting_for_sign_in` until the provider is ready, the person
+ * cancels or the computer's sign-in deadline passes. Claude needs a confirmed
+ * local login. Other providers can accept an unknown status or a key saved
+ * on another screen.
  */
 export async function waitForProviderSignIn(
   deps: CloudBootLaunchDeps,
