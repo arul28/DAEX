@@ -118,11 +118,17 @@ Choose the source before preparing the release notes.
 - **Immediate or forced stable cut requested by the owner.** Pin
   `RELEASE_SHA=$(git rev-parse origin/main)`. Confirm the requested fixes are
   included. Proceed directly without waiting for a beta build or publication.
-- **Normal release.** Select the newest published, non-draft beta for that
-  patch version from `gh release list --exclude-drafts`. Honor an explicit
-  owner selection. Resolve its tag with
-  `RELEASE_SHA=$(git rev-parse "$BETA_TAG^{commit}")`. If none is available,
-  report the missing beta and continue with other tiers.
+- **Normal release.** Fetch all pages with
+  `gh api "repos/arul28/DAEX/releases?per_page=100" --paginate`. Keep only
+  non-draft releases with a `published_at` timestamp whose entire `tag_name`
+  matches `^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$` and starts with the
+  exact next tag from `scope.sh` followed by `-beta.`. This excludes previews
+  such as `v1.2.156-beta.0.preview.1` and all other suffixes.
+  Choose the newest match by `published_at` across all pages. If the owner
+  selected a tag, require it to be in that same filtered set. If no match
+  exists or the selected tag is ineligible, report the problem and continue
+  only with the other tiers. Pin the chosen tag with
+  `RELEASE_SHA=$(git rev-parse --verify "refs/tags/$BETA_TAG^{commit}")`.
 
 For either source, verify `git merge-base --is-ancestor "$RELEASE_SHA" origin/main`
 and check the latest main CI run on that exact SHA for a completed, successful
