@@ -369,13 +369,16 @@ describe("providerInstanceStore", () => {
     const work = store.create({ provider: "claude", label: "Work" }).instance;
     const codex = store.getDefault("codex");
 
-    store.setProviderSettings("claude", { compaction: { atTokens: 300_000 } }, work.id);
+    store.setProviderSettings("claude", { compaction: { atTokens: 300_000 }, nickname: "  Studio  " }, work.id);
     store.setProviderSettings("claude", { subagentPromptCacheTtl: "1h" }, work.id);
     // A patch that names one account setting leaves the other alone.
     expect(store.get(work.id)).toMatchObject({ subagentPromptCacheTtl: "1h", compaction: { atTokens: 300_000 } });
     expect(store.getDefault("claude").subagentPromptCacheTtl).toBeUndefined();
     // The choice survives a new store over the same file.
-    expect(createProviderInstanceStore({ adeDir, env: {} }).get(work.id)?.subagentPromptCacheTtl).toBe("1h");
+    expect(createProviderInstanceStore({ adeDir, env: {} }).get(work.id)).toMatchObject({ subagentPromptCacheTtl: "1h", nickname: "Studio" });
+    expect(store.getDefault("claude").nickname).toBeUndefined();
+    store.setProviderSettings("claude", { nickname: null }, work.id);
+    expect(store.get(work.id)?.nickname).toBeUndefined();
 
     store.setProviderSettings("claude", { compaction: null }, work.id);
     expect(store.get(work.id)?.compaction).toBeUndefined();
@@ -435,6 +438,30 @@ describe("providerInstanceStore", () => {
     expect(refreshed.find((instance) => instance.id === "claude")?.signedIn).toBe(false);
     // With no email and no login, it is named for that, never by its id.
     expect(refreshed.find((instance) => instance.id === "claude")?.label).toBe("Not signed in");
+  });
+
+  it("distinguishes a signed-out secondary Claude account from a cancelled add across restarts", async () => {
+    let signedIn = true;
+    const readAccount = async () => signedIn ? { email: "work@example.com" } : {};
+    const { store, adeDir, homeDir } = makeStore({ readAccount });
+    const work = store.create({ provider: "claude" }).instance;
+    await store.refreshAccounts("claude");
+    store.setProviderSettings("claude", { nickname: "Work" }, work.id);
+    const unused = store.create({ provider: "claude" }).instance;
+    signedIn = false;
+    await store.refreshAccounts("claude");
+
+    const reopened = createProviderInstanceStore({ adeDir, homeDir, env: {}, readAccount });
+    const cleared = reopened.get(work.id);
+    expect(cleared).toMatchObject({ signedIn: false, previouslySignedIn: true });
+    expect(cleared?.account).toBeUndefined();
+    expect(cleared?.nickname).toBeUndefined();
+    expect(reopened.get(unused.id)?.previouslySignedIn).toBeUndefined();
+    expect(reopened.get("claude")?.previouslySignedIn).toBeUndefined();
+    signedIn = true;
+    await reopened.refreshAccounts("claude");
+    expect(reopened.get(work.id)?.previouslySignedIn).toBeUndefined();
+    expect(reopened.get(work.id)?.signedIn).toBe(true);
   });
 
   it("preserves a known account when its config is malformed", async () => {

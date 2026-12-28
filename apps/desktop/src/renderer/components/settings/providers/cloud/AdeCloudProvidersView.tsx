@@ -302,7 +302,7 @@ export function AdeCloudProvidersView({
                 action={tileAction(descriptor, tile)}
                 row={tile.row}
                 wrapFacts
-                onOpen={!claudeOnly && onProviderChange ? () => onProviderChange(descriptor.id) : undefined}
+                onOpen={onProviderChange ? () => onProviderChange(descriptor.id) : undefined}
               />
             );
           })}

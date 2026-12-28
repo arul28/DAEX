@@ -18,7 +18,14 @@
  * Claude, Codex, Copilot, Cursor, Pi, Grok and Antigravity are signed in here,
  * with a few sample models.
  */
-import type { ProviderInstance } from "../shared/types/providerInstances";
+import type { AuthTerminalCreateArgs, AuthTerminalRequest } from "../shared/types";
+import {
+  PROVIDER_ACCOUNT_NOT_SIGNED_IN,
+  type ProviderInstance,
+  type ProviderInstanceCreateArgs,
+  type ProviderInstanceRefreshArgs,
+  type ProviderLoginStatus as AccountLogin,
+} from "../shared/types/providerInstances";
 import type { WhereScope } from "../shared/whereScope";
 import { type ProviderLoginChange, type ProviderLoginLocalState, type ProviderLoginProvider, type ProviderLoginProviderStatus, type ProviderLoginSignIn, type ProviderLoginStatus } from "../shared/types/providerLogins";
 import type { PasswordItemSummary, PasswordsStatus } from "../shared/types/passwords";
@@ -48,7 +55,12 @@ const COMPUTERS: readonly MockComputer[] = [
   { id: "mock-build-box", name: "Build box", machineKey: "mk_build_box", deviceId: "dev_build_box", arch: "linux-x64", platform: "linux", online: false, lastSeenAt: Date.now() - 40 * DAY },
 ];
 
-const OTHERS = ONE ? [] : COMPUTERS;
+// mockWhere=claude&mockCloud=plus previews independent accounts on each computer.
+const CLAUDE = flagValue("mockWhere") === "claude";
+const OTHERS = ONE ? [] : CLAUDE ? [
+  { ...COMPUTERS[0]!, name: "Mac Studio", id: "mock-mac-studio" },
+  { ...COMPUTERS[1]!, name: "windows" },
+] : COMPUTERS;
 
 /** Not in the account's list any more; only the host name they saved under is left. */
 const GONE = [
@@ -161,7 +173,7 @@ function rowsFor(base: ProviderLoginProviderStatus[], machineKey: string): Provi
 function targetOf(pin: unknown): MockComputer | null {
   if (!pin || typeof pin !== "object") return null;
   const targetId = (pin as { kind?: string; targetId?: string }).kind === "remote" ? (pin as { targetId?: string }).targetId : null;
-  return COMPUTERS.find((computer) => computer.id === targetId) ?? null;
+  return OTHERS.find((computer) => computer.id === targetId) ?? null;
 }
 
 function target(computer: MockComputer) {
@@ -280,16 +292,18 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
         ...status,
         availableProviders: {
           ...status.availableProviders,
-          claude: { ...status.availableProviders?.claude, auth: { ready: true, mode: "subscription", detail: "Claude Max" } },
+          claude: { ...status.availableProviders?.claude,
+            ...(CLAUDE ? { binary: { present: true, version: "2.1.174", path: "~/.ade/tools/claude/2.1.174/claude" } } : {}),
+            auth: { ready: true, mode: "subscription", detail: "Claude Max" } },
           codex: true,
           copilot: true,
           ...(ONE ? {} : { cursor: true, pi: true, grok: true, antigravity: true }),
         },
         providerConnections: {
           ...status.providerConnections,
-          codex: { ...status.providerConnections?.codex, ...signedIn, blocker: null },
-          claude: { ...status.providerConnections?.claude, ...signedIn, blocker: null },
-          copilot: { ...status.providerConnections?.copilot, ...signedIn, blocker: null },
+          codex: { ...status.providerConnections?.codex, provider: "codex", ...signedIn, blocker: null },
+          claude: { ...status.providerConnections?.claude, provider: "claude", ...signedIn, blocker: null },
+          copilot: { ...status.providerConnections?.copilot, provider: "copilot", ...signedIn, blocker: null },
           ...Object.fromEntries((ONE ? [] : ["cursor", "pi", "grok", "antigravity"]).map((id) =>
             [id, { ...status.providerConnections?.[id], provider: id, sources: [], ...signedIn, blocker: null }])),
         },
@@ -320,6 +334,158 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
         ...snapshot,
         accounts: [...(snapshot?.accounts ?? []), ...elsewhere.map((entry) => entry.account)],
         windows: [...(snapshot?.windows ?? []), ...elsewhere.flatMap((entry) => entry.windows)],
+      };
+    };
+  }
+
+  if (CLAUDE) {
+    const connect = ade.machines.connect;
+    ade.machines.connect = async (machineKey: string, options?: { background?: boolean }) =>
+      machineKey === "mock-k3j9x0a1" && options?.background
+        ? { ok: true, address: { kind: "remote", targetId: "mock-cloud-checkout", machineKey, name: "checkout-redesign" } }
+        : connect(machineKey, options);
+
+    const computer = (email: string, second?: string, expired = false) => ({
+      logins: new Map<string, AccountLogin>(),
+      terminals: new Map<string, string>(),
+      accounts: [
+        accountOf("claude", email, "max"),
+        ...(second ? [{ ...accountOf("claude", second, "pro"), id: "claude-work", isDefault: false, signedIn: !expired, loginBroken: expired }] : []),
+      ],
+      settings: { smartBalance: false, autoStartWindows: false },
+    });
+    const computers: Record<string, ReturnType<typeof computer>> = {
+      local: computer("ada@example.com", "ada@studio.example"),
+      "mock-mac-studio": computer("jo.martin@example.com", "jo@studio.example", true),
+      "mock-work-server": computer("work@company.example"),
+      "mock-cloud-checkout": computer("build@studio.example", "dev@company.example"),
+    };
+    const at = (pin?: { targetId?: string } | null) => computers[pin?.targetId ?? "local"]!;
+    const original = { ...instances };
+    type Pin = Parameters<typeof at>[0];
+    for (const method of ["list", "refresh"]) {
+      instances[method] = async (args?: ProviderInstanceRefreshArgs, pin?: Pin) => {
+        if (args?.provider === "claude") return at(pin).accounts;
+        const base: ProviderInstance[] = await original[method](args, pin);
+        return args?.provider ? base : [...base.filter((row) => row.provider !== "claude"), ...at(pin).accounts];
+      };
+    }
+    let sequence = 0;
+    const loginCommand = (row: ProviderInstance) => ({
+      command: "claude", args: ["auth", "login"], env: { CLAUDE_CONFIG_DIR: row.configHome },
+    });
+    instances.create = async (args: ProviderInstanceCreateArgs, pin?: Pin) => {
+      if (args.provider !== "claude") return original.create(args, pin);
+      const state = at(pin);
+      const id = `claude-new-${++sequence}`;
+      const instance: ProviderInstance = {
+        id, provider: "claude", label: PROVIDER_ACCOUNT_NOT_SIGNED_IN, configHome: `~/.ade/provider-homes/claude/${id}`,
+        signedIn: false, isDefault: false, createdAt: iso(Date.now()),
+      };
+      state.accounts = [...state.accounts, instance];
+      return { instance, loginCommand: loginCommand(instance) };
+    };
+    instances.loginCommand = async (args: { id: string }, pin?: Pin) => {
+      const row = at(pin).accounts.find((entry) => entry.id === args.id);
+      return row ? loginCommand(row) : original.loginCommand(args, pin);
+    };
+    // The browser sheet and the remote terminal both finish on the initiating computer.
+    const finishLogin = (state: ReturnType<typeof computer>, id: string) => {
+      const row = state.accounts.find((entry) => entry.id === id);
+      if (!row) return null;
+      const email = row.account?.email ?? `${id}@example.com`;
+      const updated = { ...row, signedIn: true, label: email, account: { email, plan: row.account?.plan ?? "pro" } };
+      delete updated.loginBroken;
+      delete updated.previouslySignedIn;
+      state.accounts = state.accounts.map((entry) => entry === row ? updated : entry);
+      return email;
+    };
+    instances.loginStart = async (args: { id: string }, pin?: Pin) => {
+      const state = at(pin);
+      if (!state.accounts.some((entry) => entry.id === args.id)) return original.loginStart(args, pin);
+      const login: AccountLogin = {
+        loginId: `mock-claude-${++sequence}`, instanceId: args.id, provider: "claude", state: "running",
+        url: "https://claude.ai/oauth/authorize?code=true&client_id=mock&response_type=code",
+        awaitingCode: true, output: "Paste code here if prompted > ", startedAt: iso(Date.now()),
+      };
+      state.logins.set(login.loginId, login);
+      return login;
+    };
+    for (const method of ["loginStatus", "loginSubmitCode", "loginCancel"]) {
+      instances[method] = async (args: { loginId: string }, pin?: Pin) => {
+        const state = at(pin);
+        const login = state.logins.get(args.loginId);
+        if (!login) return original[method](args, pin);
+        if (method === "loginStatus" || login.state !== "running") return login;
+        const email = method === "loginSubmitCode" ? finishLogin(state, login.instanceId) : null;
+        const result: AccountLogin = {
+          ...login, awaitingCode: false, endedAt: iso(Date.now()),
+          state: email ? "succeeded" : method === "loginCancel" ? "cancelled" : "failed", email: email ?? undefined,
+        };
+        state.logins.set(login.loginId, result);
+        return result;
+      };
+    }
+    const { createAuthTerminal, authTerminal } = ade.pty;
+    ade.pty.createAuthTerminal = async (args: AuthTerminalCreateArgs, pin?: Pin) => {
+      const terminal = await createAuthTerminal(args, pin);
+      if (args.instanceId) at(pin).terminals.set(terminal.ptyId, args.instanceId);
+      return terminal;
+    };
+    ade.pty.authTerminal = async (args: AuthTerminalRequest, pin?: Pin) => {
+      const frame = await authTerminal(args, pin);
+      const state = at(pin);
+      const id = state?.terminals.get(args.ptyId);
+      if (!id) return frame;
+      if (args.dispose || frame.verified) state.terminals.delete(args.ptyId);
+      return frame.verified ? { ...frame, email: finishLogin(state, id) } : frame;
+    };
+    instances.getSettings = async (args: { provider: string }, pin?: Pin) =>
+      args.provider === "claude" ? at(pin).settings : original.getSettings(args, pin);
+    instances.setSettings = async (args: { provider: string; instanceId?: string; settings: object }, pin?: Pin) => {
+      if (args.provider !== "claude") return original.setSettings(args, pin);
+      const state = at(pin);
+      if (args.instanceId) state.accounts = state.accounts.map((row) => row.id === args.instanceId ? { ...row, ...args.settings } : row);
+      else state.settings = { ...state.settings, ...args.settings };
+      return state.settings;
+    };
+    instances.setDefault = async (args: { id: string }, pin?: Pin) => {
+      const state = at(pin);
+      if (!state.accounts.some((row) => row.id === args.id)) return original.setDefault(args, pin);
+      state.accounts = state.accounts.map((row) => ({ ...row, isDefault: row.id === args.id }));
+      return state.accounts.find((row) => row.isDefault);
+    };
+    for (const action of ["remove", "signOut"]) {
+      instances[action] = async (args: { id: string }, pin?: Pin) => {
+        const state = at(pin);
+        const account = state.accounts.find((row) => row.id === args.id);
+        if (!account) return original[action](args, pin);
+        if (action === "remove") {
+          state.accounts = state.accounts.filter((row) => row !== account);
+          return { removed: true, configHome: account.configHome };
+        }
+        const cleared: ProviderInstance = { ...account, label: PROVIDER_ACCOUNT_NOT_SIGNED_IN, signedIn: false, previouslySignedIn: true };
+        delete cleared.account;
+        delete cleared.nickname;
+        delete cleared.loginBroken;
+        state.accounts = state.accounts.map((row) => row === account ? cleared : row);
+        return cleared;
+      };
+    }
+    const snapshot = usage.getSnapshot;
+    usage.getSnapshot = async (pin?: Pin) => {
+      const base = await snapshot(pin);
+      const others = (row: { provider: string }) => row.provider !== "claude";
+      const accounts = at(pin).accounts.filter((row) => row.signedIn);
+      return {
+        ...base,
+        accounts: [...base.accounts.filter(others), ...accounts.map((row) => ({ ...row.account, provider: "claude", id: row.id, instanceId: row.id, machines: [] }))],
+        windows: [...base.windows.filter(others), ...accounts.flatMap((row, index) =>
+          ["five_hour", "weekly"].map((windowType, i) => {
+            const resetsInMs = (i ? 3 : 0.1) * DAY;
+            return { provider: "claude", windowType, percentUsed: Math.max(0, (i ? 64 : 32) - index * 16),
+              accountId: row.id, resetsAt: iso(Date.now() + resetsInMs), resetsInMs };
+          }))],
       };
     };
   }
@@ -391,7 +557,7 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
   const remote = ade.remoteRuntime;
   if (remote) {
     const repo = { rootPath: "/home/ade/ADE", displayName: "ADE", gitOriginUrl: "git@github.com:acme-labs/acme-shop.git" };
-    const isCloud = (id: unknown) => typeof id === "string" && id.startsWith("mock-cloud");
+    const isCloud = (id: unknown) => !CLAUDE && typeof id === "string" && id.startsWith("mock-cloud");
     const baseTargets = remote.listTargets;
     remote.listTargets = async () => [
       ...OTHERS.map(target),

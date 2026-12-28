@@ -205,8 +205,8 @@ export function createProviderReady(
         return "ready";
       }
     }
-    if (provider === "claude" || provider === "codex") return "missing";
     if (spec && env[spec.env]?.trim()) return "ready";
+    if (provider === "claude" || provider === "codex") return "missing";
     // An agent CLI not downloaded yet: its sign-in on disk (a shared one, a saved key) still reads.
     // Signed in, a guess is `unknown` (the chat goes on); nothing at all is `missing` (the step shows).
     if (readCliSignIns && CLI_SIGN_IN_PROVIDERS.has(provider)) {

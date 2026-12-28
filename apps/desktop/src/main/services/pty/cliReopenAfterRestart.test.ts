@@ -266,6 +266,10 @@ describe("a Claude or Codex terminal after /clear", () => {
 
   it("does not park an automation prompt for later delivery when a Codex resume needs sign-in", async () => {
     const { sessionService, makeService, spawn } = await terminal("codex");
+    // A custom endpoint permits unattended use but still needs a login.
+    vi.stubEnv("OPENAI_BASE_URL", "https://gateway.example.invalid/v1");
+    vi.stubEnv("OPENAI_API_KEY", "");
+    vi.stubEnv("CODEX_API_KEY", "");
     const service = makeService();
     try {
       const { sessionId, ptyId } = await service.create({

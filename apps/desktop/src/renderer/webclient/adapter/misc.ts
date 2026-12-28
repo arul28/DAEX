@@ -81,7 +81,7 @@ import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
 import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
-import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
+import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, resolveWebPinScope, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
 import type { ExportHistoryArgs, ExportHistoryResult, ListOperationsArgs, OperationRecord } from "../../../shared/types/git";
 import { buildHistoryExport } from "../../../shared/historyExport";
 import { triggerBrowserDownload } from "../../lib/transcriptExport";
@@ -666,7 +666,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // answered it, so a pin naming another machine cannot be served from this
     // adapter's single connection.
     getStatus: async (args?: unknown, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.getStatus", pin, infra);
+      const scope = resolveWebPinScope("ai.getStatus", pin, infra);
       // The host reads only these two flags. `undefined`, `{}` and the
       // all-false form are one request, so the readers that start together
       // (the AI cache, Cloud agents, the model options) share one answer of
@@ -676,7 +676,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       const force = record.force === true;
       const refreshOpenCodeInventory = record.refreshOpenCodeInventory === true;
       return await commands.call(
-        "ai.getStatus",
+        scope === "machine" ? "ai.getMachineStatus" : "ai.getStatus",
         {
           ...(force ? { force: true } : {}),
           ...(refreshOpenCodeInventory ? { refreshOpenCodeInventory: true } : {}),
@@ -724,18 +724,19 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // pinned tool status and its Download/Retry go there. Offline there is
     // nothing to report, so the card shows no download line.
     pinnedToolStatus: async (args: { provider: string; open?: boolean }, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.pinnedToolStatus", pin, infra);
+      resolveWebPinScope("ai.pinnedToolStatus", pin, infra);
       return await call<PinnedProviderToolStatus | null>("ai.pinnedToolStatus", args, null);
     },
     // A provider page's Initial context window, built by the connected brain
     // on its own machine. There is no "Show in Finder" here: the files are on
     // that machine, not in this browser.
     getProviderContextInventory: async (args: GetProviderContextInventoryArgs, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.getProviderContextInventory", pin, infra);
+      // A machine-only binding has no project folder to inventory.
+      if (resolveWebPinScope("ai.getProviderContextInventory", pin, infra) === "machine") return null;
       return await call<ProviderContextInventory | null>("ai.getProviderContextInventory", args, null);
     },
     pinnedToolDownload: async (args: { provider: string }, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.pinnedToolDownload", pin, infra);
+      resolveWebPinScope("ai.pinnedToolDownload", pin, infra);
       return await call<PinnedProviderToolStatus | null>("ai.pinnedToolDownload", args, null, false);
     },
     // Antigravity sign-in runs on the connected brain's machine; the web
@@ -802,6 +803,18 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     getToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     ensureToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     onToolsCacheEvent: () => () => {},
+    getProviderMachineSettings: async (pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.getProviderMachineSettings", pin, client);
+      return commands.call("ai.getProviderMachineSettings", {}, { fallback: () => { throw new Error("Machine settings unavailable."); } });
+    },
+    setProviderMachineSettings: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.setProviderMachineSettings", pin, client);
+      return commands.call("ai.setProviderMachineSettings", asRecord(args), mutation);
+    },
+    listClaudeApiKeys: async (pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.listClaudeApiKeys", pin, client);
+      return commands.call("ai.listClaudeApiKeys", {}, { fallback: () => { throw new Error("Key summaries unavailable."); } });
+    },
     addProviderApiKey: async (args: ApiCredentialStoreArgs, pin?: RuntimePinArg) => {
       assertWebMachinePinRoutable("ai.addProviderApiKey", pin, client);
       const result = await commands.call<{ saved: boolean }>("ai.addProviderApiKey", asRecord(args), mutation);
@@ -816,15 +829,19 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     },
     listApiKeys: async () => [],
     verifyApiKey: async () => ({ ok: false, error: "unsupported" }),
-    // The host does not serve this check to the web client; the tile keeps
-    // what the status read said.
-    verifyProviderSignIn: async (args: { provider: string }) => ({
-      provider: args.provider,
-      state: "unknown" as const,
-      reason: `Checking a sign-in needs the ${BRAND.NAME} desktop app.`,
-      account: null,
-      checkedAt: new Date().toISOString(),
-    }),
+    verifyProviderSignIn: async (args: { provider: string }, pin?: RuntimePinArg) => {
+      if (args.provider === "claude") {
+        assertWebMachinePinRoutable("ai.verifyProviderSignIn", pin, client);
+        return commands.call("ai.verifyProviderSignIn", args, mutation);
+      }
+      return {
+        provider: args.provider,
+        state: "unknown" as const,
+        reason: `Checking a sign-in needs the ${BRAND.NAME} desktop app.`,
+        account: null,
+        checkedAt: new Date().toISOString(),
+      };
+    },
     updateConfig: async (config: Partial<AiConfig>) => {
       await call("ai.updateConfig", config, undefined, false);
     },

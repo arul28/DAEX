@@ -28,7 +28,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ArrowsClockwise, EyeSlash } from "@phosphor-icons/react";
 import { COLORS, SANS_FONT } from "../../../lanes/laneDesignTokens";
 import { ProviderPanel } from "../../providerSectionPrimitives";
-import { confirmDialog } from "../../../ui/dialog";
+import { confirmDialog, promptDialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import { useUsageSnapshot } from "../../../usage/useUsageSnapshot";
 import { usePrefersReducedMotion } from "../../../../hooks/usePrefersReducedMotion";
@@ -41,6 +41,7 @@ import {
   type ProviderInstanceProvider,
 } from "../../../../../shared/types/providerInstances";
 import { accountLimitRow, accountSignedOut } from "./accountPresentation";
+import { AccountRouting } from "./ComputerAccountSettings";
 import { AccountCard, type CardState, type ClaudeAccountSettingPatch, type RowMenuAction } from "./AccountCard";
 import { useAccountSignInSheet } from "../AccountSignInSheet";
 import { announceProviderAccounts, pinnedProviderInstances, useProviderInstances } from "./useProviderInstances";
@@ -69,6 +70,11 @@ function accountPhrase(instance: ProviderInstance, startsSentence = false): stri
 
 const CARD_MIN_WIDTH = 290;
 const CARD_GAP = 10;
+
+/** Only an unused slot (for example, a cancelled add) can be reused for Add account. */
+function hasAccountCard(instance: ProviderInstance): boolean {
+  return providerInstanceHasAccount(instance) || instance.previouslySignedIn === true || Boolean(instance.nickname);
+}
 
 /**
  * How many card columns the grid uses. As many as fit, then evened out over
@@ -100,17 +106,18 @@ function useElementWidth(ref: React.RefObject<HTMLElement | null>): number {
   return width;
 }
 
-export function ProviderAccountsPanel({
-  provider,
-  providerLabel,
-  signIn = null,
-  signInAnchorRef = null,
-  where = null,
-  onAddOpened = null,
-  focusInstanceId = null,
-  onFocusHandled = null,
-  routing = true,
-}: {
+/** One read for the cards, the account chooser and the selected computer's status. */
+export function useMachineAccounts(provider: ProviderInstanceProvider, readSnapshot = true) {
+  const { pin } = useSettingsMachineScope();
+  const accounts = useProviderInstances(provider);
+  const { snapshot } = useUsageSnapshot({ pin, readSnapshot });
+  const instances = useMemo(() => provider === "claude"
+    ? accounts.instances.filter((entry) => !isClaudePassAccountId(entry.id))
+    : accounts.instances, [accounts.instances, provider]);
+  return { ...accounts, instances, snapshot };
+}
+
+type AccountsPanelProps = {
   provider: ProviderInstanceProvider;
   providerLabel: string;
   /** The provider's own sign-in on the page's machine. Never folded: it can hold an open sheet. */
@@ -127,22 +134,33 @@ export function ProviderAccountsPanel({
   onFocusHandled?: (() => void) | null;
   /** False: the routing switches are elsewhere (each computer's Details). */
   routing?: boolean;
-}) {
+};
+
+export function ProviderAccountsPanel(props: AccountsPanelProps) {
+  const accounts = useMachineAccounts(props.provider);
+  return <ProviderAccountsView {...props} accounts={accounts} />;
+}
+
+export function ProviderAccountsView({
+  accounts,
+  machineFirst = false,
+  onSignInChanged,
+  provider,
+  providerLabel,
+  signIn = null,
+  signInAnchorRef = null,
+  where = null,
+  onAddOpened = null,
+  focusInstanceId = null,
+  onFocusHandled = null,
+  routing = true,
+}: AccountsPanelProps & { accounts: ReturnType<typeof useMachineAccounts>; machineFirst?: boolean; onSignInChanged?: () => void }) {
+  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce, snapshot } = accounts;
   // Accounts belong to the machine the Settings page is showing.
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
-  // Callbacks read the pin through a ref: one rebuilt with the same key changes nothing.
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const place = useProvidersPlace();
-  const { instances: reported, settings, loading, bridgeMissing, error, reload, saveSettings, announce } =
-    useProviderInstances(provider);
-  // Older computers can still report retired pass accounts.
-  const instances = useMemo(
-    () => provider === "claude" ? reported.filter((entry) => !isClaudePassAccountId(entry.id)) : reported,
-    [provider, reported],
-  );
-  // The usage numbers come from the same machine as the accounts.
-  const { snapshot } = useUsageSnapshot({ pin });
   /** The computers an account can be put on, when there is more than one. */
   const choosing = choosesComputers(place, where);
   const signInSheet = useAccountSignInSheet({
@@ -153,6 +171,7 @@ export function ProviderAccountsPanel({
     useOn: choosing && isThisMachine && !signsInOnEach(provider) ? ownComputersOf(where.computers) : null,
     onChanged: (signedIn, at) => {
       void reload();
+      onSignInChanged?.();
       // Every other view of these accounts (this computer's Details) reads them again too.
       announce();
       where?.refresh();
@@ -183,7 +202,8 @@ export function ProviderAccountsPanel({
 
   // A copy of another account's login is a card, not an account: it adds no
   // quota, so it does not count in the header.
-  const loginCount = countProviderLogins(instances);
+  const cards = machineFirst ? instances.filter(hasAccountCard) : instances;
+  const loginCount = countProviderLogins(machineFirst ? cards.filter(providerInstanceHasAccount) : cards);
   const shown = routingSwitchesShown(provider, instances, settings, snapshot);
   const nextPickId = snapshot?.balanceNext?.find((entry) => entry.provider === provider)?.instanceId ?? null;
   /** A checked computer signs in right here when the login can't be copied to it. */
@@ -203,7 +223,7 @@ export function ProviderAccountsPanel({
   const addOn = (computerId: string | null) => {
     const computer = computerId && computerId !== where?.computerId ? where?.computers.find((entry) => entry.id === computerId) : null;
     if (computer) signInOn(null)([computer]);
-    else openSheet({ existing: null });
+    else openSheet({ existing: machineFirst ? instances.find((entry) => !hasAccountCard(entry)) ?? null : null });
   };
   const addOnRef = useRef(addOn);
   addOnRef.current = addOn;
@@ -212,10 +232,9 @@ export function ProviderAccountsPanel({
     // The link names the computer to add on (`on`, the Details'): another one's sign-in runs there.
     const linked = page && page.pickable.size > 0 ? page.pickedId : null;
     if (linked && !where) return;
-    if (linked && where && linked !== where.computerId) addOnRef.current(linked);
-    else openSheet({ existing: null });
+    addOnRef.current(linked && where && linked !== where.computerId ? linked : null);
     onAddOpened();
-  }, [bridgeMissing, loading, onAddOpened, openSheet, page, where]);
+  }, [bridgeMissing, loading, onAddOpened, page, where]);
 
   useEffect(() => {
     if (!focusInstanceId || loading || bridgeMissing) return;
@@ -333,6 +352,20 @@ export function ProviderAccountsPanel({
     [provider, run],
   );
 
+  const rename = async (instance: ProviderInstance) => {
+    const value = await promptDialog({
+      title: "Rename account",
+      message: `Choose a name for ${accountPhrase(instance)} on ${isThisMachine ? "this computer" : machineName}. Leave it blank to use the email.`,
+      defaultValue: instance.nickname ?? "",
+      placeholder: instance.account?.email,
+      confirmLabel: "Save",
+      allowEmpty: true,
+      validate: (text) => text.trim().length > 60 ? "Use up to 60 characters." : null,
+    });
+    if (value == null) return;
+    const nickname = value.trim().replace(/\s+/g, " ") || null;
+    if (nickname !== (instance.nickname ?? null)) setClaudeSetting(instance, { nickname });
+  };
 
   const signedOutById = useMemo(() => {
     const out = new Map<string, boolean>();
@@ -447,7 +480,7 @@ export function ProviderAccountsPanel({
   // A card shows an account's usage; a saved key, a copy in the account alone and a sign-in that names nobody are slim rows.
   const elsewhereCards = elsewhere.filter((account) => account.kind === "account" && account.named && account.places.length > 0);
   const elsewhereRows = elsewhere.filter((account) => !elsewhereCards.includes(account));
-  const columns = balancedColumns(instances.length + elsewhereCards.length, gridWidth);
+  const columns = balancedColumns(cards.length + elsewhereCards.length, gridWidth);
   const titles = where?.accounts.map((account) => account.title) ?? [];
   /** Usage is kept per email, so two accounts with one email have none to show apart. */
   const usageEmail = (title: string) => (title.includes("@") && titles.filter((entry) => entry === title).length === 1 ? title : null);
@@ -525,7 +558,7 @@ export function ProviderAccountsPanel({
           </div>
         ) : null}
 
-        {routing && (shown.smartBalance || shown.autoStart) ? (
+        {machineFirst ? <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} inline /> : routing && (shown.smartBalance || shown.autoStart) ? (
           <div
             style={{
               display: "flex",
@@ -567,7 +600,10 @@ export function ProviderAccountsPanel({
             alignItems: "stretch",
           }}
         >
-          {instances.map((instance) => {
+          {machineFirst && !cards.length && !loading && !shownError && !settings.ownLoginRemoved ? (
+            <span className="text-xs text-muted-fg">No accounts added on this computer.</span>
+          ) : null}
+          {cards.map((instance) => {
             const signedOut = signedOutById.get(instance.id) === true;
             const state: CardState = signedOut
               ? { kind: "signedOut" }
@@ -608,7 +644,14 @@ export function ProviderAccountsPanel({
                   else if (!node && previous && signInAnchorRef.current === previous) signInAnchorRef.current = null;
                 }}
                 highlighted={highlighted?.kind === "instance" && highlighted.id === instance.id}
-                compactionControl={instances.length > 1 ? <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => { await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin); await reload(); }} /> : null}
+                machineFirst={machineFirst}
+                compactionControl={cards.length > 1 || Boolean(instance.compaction) ? (
+                  <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => {
+                    await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin);
+                    await reload();
+                  }} />
+                ) : null}
+                onRename={machineFirst && provider === "claude" ? () => void rename(instance) : undefined}
                 onSetClaudeSetting={provider === "claude" ? setClaudeSetting : undefined}
                 limitRow={accountLimitRow(snapshot, provider, instance, nowMs)}
                 pin={pin}

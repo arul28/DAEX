@@ -106,7 +106,7 @@ function ClaudeMachineSettings() {
           title="Keep Claude chat history"
           hint={failed
             ? "Unavailable right now."
-            : `Claude deletes a session's history after 30 days idle. On: Claude runs ${BRAND.NAME} starts here never delete theirs. Your own claude outside ${BRAND.NAME} keeps its own setting.`}
+            : `Keep ${BRAND.NAME} sessions after 30 days of inactivity.`}
           control={(
             <SettingsToggle
               label="Keep Claude chat history"
@@ -120,7 +120,7 @@ function ClaudeMachineSettings() {
           title="Let Claude make its own worktrees"
           hint={failed
             ? "Unavailable right now."
-            : `Off: Claude works in the ${BRAND.NAME} lane. Its worktree tools are off and a subagent can't ask for a worktree of its own. Applies to chats and Claude terminals started here.`}
+            : `When off, Claude and its subagents work in the ${BRAND.NAME} lane.`}
           control={(
             <SettingsToggle
               label="Let Claude make its own worktrees"

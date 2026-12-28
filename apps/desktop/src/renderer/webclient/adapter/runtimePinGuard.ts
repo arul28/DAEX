@@ -1,4 +1,5 @@
 import { markExpected } from "../../../shared/expectedError";
+import { isMachineScopePin } from "../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { AdeSyncClient } from "../sync";
 import type { AdapterProjectState } from "./infra/projectState";
@@ -123,6 +124,17 @@ export function assertWebMachinePinRoutable(operation: string, pin: RuntimePinAr
     `${BRAND.NAME} Web sent ${operation} for ${pin.key || "an unknown binding"} to another machine's connection;`
     + " it was not run.",
   );
+}
+
+/** Only for operations that support both project and machine pins. A machine
+ * pin names a target but its synthetic project id has no project to match. */
+export function resolveWebPinScope(operation: string, pin: RuntimePinArg, scope: RuntimePinScope): "machine" | "project" {
+  if (isMachineScopePin(pin)) {
+    assertWebMachinePinRoutable(operation, pin, scope.client);
+    return "machine";
+  }
+  assertWebRuntimePinRoutable(operation, pin, scope);
+  return "project";
 }
 
 /**

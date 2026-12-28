@@ -221,6 +221,14 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
+  it.each(["codex", "claude"])("recognizes the %s environment key without a saved login", async provider => {
+    const key = provider === "codex" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
+    const ready = createProviderReady(async () => [], {
+      HOME: dir, ADE_HOME: path.join(dir, ".ade"), CODEX_HOME: path.join(dir, ".codex"), [key]: "test-key",
+    });
+    expect(await ready(provider, { instanceId: provider })).toBe("ready");
+  });
+
   it.each([
     { name: "Claude full access", provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "full-auto", create: { interactionMode: "default", claudePermissionMode: "bypassPermissions" } },
     { name: "Codex full access", provider: "codex", modelId: "openai/gpt-5.5", permissions: "full-auto", create: { codexConfigSource: "flags", codexSandbox: "danger-full-access", codexApprovalPolicy: "never" } },
