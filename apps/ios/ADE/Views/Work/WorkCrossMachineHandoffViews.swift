@@ -533,6 +533,7 @@ struct WorkCrossMachineHandoffTarget: Identifiable, Equatable {
   var fastMode: Bool = false
   /// The account's Fast permission; false keeps the move at Standard.
   var fastModeAllowed: Bool = true
+  var isAgentCli = false
 }
 
 struct WorkCrossMachineHandoffSheet: View {
@@ -578,7 +579,9 @@ struct WorkCrossMachineHandoffSheet: View {
     machines.first { $0.machineKey == selectedMachineKey }
   }
 
-  private var forkSupported: Bool { workProviderSupportsCrossMachineHandoffFork(target.provider) }
+  private var forkSupported: Bool {
+    target.isAgentCli ? ["claude", "codex"].contains(target.provider) : workProviderSupportsCrossMachineHandoffFork(target.provider)
+  }
 
   /// The chat is busy now. A busy chat is not a blocker: the move waits for
   /// the turn to end ("Move when this turn ends").
@@ -596,6 +599,7 @@ struct WorkCrossMachineHandoffSheet: View {
 
   private var canStart: Bool {
     guard let machine = selectedMachine, machine.unavailableReason == nil else { return false }
+    if let current = options?.current, current.isActive || current.state == .unknown { return false }
     guard !modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
     guard openBlockers.isEmpty else { return false }
     if needsClone && !cloneConfirmed { return false }
@@ -614,7 +618,7 @@ struct WorkCrossMachineHandoffSheet: View {
           machineCard
           if options != nil {
             carryCard
-            destinationCard
+            if !target.isAgentCli { destinationCard }
             noteCard
             ForEach(options?.blockers ?? []) { blocker in
               blockerCard(blocker)
@@ -682,6 +686,20 @@ struct WorkCrossMachineHandoffSheet: View {
   private var machineCard: some View {
     ADEKitCard(title: "Machine") {
       VStack(alignment: .leading, spacing: 8) {
+        // Older phone hosts include CLI moves in options.current only.
+        if target.isAgentCli, let move = options?.current {
+          if move.isActive && move.state != .sending,
+             syncService.crossMachineHandoffActionAvailable("chat.cancelCrossMachineHandoff", sessionId: target.sessionId) {
+            blockerButton("Keep it here", key: "cancel") {
+              try await syncService.cancelCrossMachineHandoff(sourceSessionId: target.sessionId)
+            }
+          } else if move.state == .unknown || move.state == .failed,
+                    syncService.crossMachineHandoffActionAvailable("chat.retryCrossMachineHandoff", sessionId: target.sessionId) {
+            blockerButton("Retry move to \(move.machineLabel)", key: "retry") {
+              try await syncService.retryCrossMachineHandoff(sourceSessionId: target.sessionId)
+            }
+          }
+        }
         if options == nil && loadError == nil {
           HStack(spacing: 10) {
             ProgressView().tint(ADEColor.accent)
@@ -1057,28 +1075,27 @@ struct WorkCrossMachineHandoffSheet: View {
     guard canStart, let machine = selectedMachine else { return }
     busyAction = "start"
     errorMessage = nil
-    var args: [String: Any] = [
-      "machine": machine.machineKey,
-      "mode": mode,
-      "targetModelId": modelId,
-    ]
-    if !reasoningEffort.isEmpty { args["reasoningEffort"] = reasoningEffort }
-    // Always sent: an omitted field would inherit the source chat's value
-    // and ignore a person who turned fast mode off here.
-    args["fastMode"] = fastMode && target.fastModeAllowed
-    let wire = workRuntimeWireFields(provider: provider, mode: runtimeMode)
-    if let v = wire.permissionMode { args["permissionMode"] = v }
-    if let v = wire.claudePermissionMode { args["claudePermissionMode"] = v }
-    if let v = wire.codexApprovalPolicy { args["codexApprovalPolicy"] = v }
-    if let v = wire.codexSandbox { args["codexSandbox"] = v }
-    if let v = wire.codexConfigSource { args["codexConfigSource"] = v }
-    if let v = wire.opencodePermissionMode { args["opencodePermissionMode"] = v }
-    if let v = wire.droidPermissionMode { args["droidPermissionMode"] = v }
-    if let v = wire.musePermissionMode { args["musePermissionMode"] = v }
-    if let v = wire.copilotPermissionMode { args["copilotPermissionMode"] = v }
-    if let v = wire.copilotContextTier { args["copilotContextTier"] = v }
-    if let v = wire.copilotAutoTier { args["copilotAutoTier"] = v }
-    if let v = wire.cursorModeId { args["cursorModeId"] = v }
+    var args: [String: Any] = ["machine": machine.machineKey, "mode": mode, "targetModelId": modelId]
+    // A CLI carries its own launch settings, including access, to the destination.
+    if !target.isAgentCli {
+      if !reasoningEffort.isEmpty { args["reasoningEffort"] = reasoningEffort }
+      // Always sent: an omitted field would inherit the source chat's value
+      // and ignore a person who turned fast mode off here.
+      args["fastMode"] = fastMode && target.fastModeAllowed
+      let wire = workRuntimeWireFields(provider: provider, mode: runtimeMode)
+      if let v = wire.permissionMode { args["permissionMode"] = v }
+      if let v = wire.claudePermissionMode { args["claudePermissionMode"] = v }
+      if let v = wire.codexApprovalPolicy { args["codexApprovalPolicy"] = v }
+      if let v = wire.codexSandbox { args["codexSandbox"] = v }
+      if let v = wire.codexConfigSource { args["codexConfigSource"] = v }
+      if let v = wire.opencodePermissionMode { args["opencodePermissionMode"] = v }
+      if let v = wire.droidPermissionMode { args["droidPermissionMode"] = v }
+      if let v = wire.musePermissionMode { args["musePermissionMode"] = v }
+      if let v = wire.copilotPermissionMode { args["copilotPermissionMode"] = v }
+      if let v = wire.copilotContextTier { args["copilotContextTier"] = v }
+      if let v = wire.copilotAutoTier { args["copilotAutoTier"] = v }
+      if let v = wire.cursorModeId { args["cursorModeId"] = v }
+    }
     let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmedNote.isEmpty { args["continuationPrompt"] = trimmedNote }
     if includeChanges { args["includeChanges"] = true }

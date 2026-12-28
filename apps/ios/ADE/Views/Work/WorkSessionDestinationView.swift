@@ -1465,6 +1465,7 @@ struct WorkSessionDestinationContent: View {
   @State var subagentSnapshotsRenderSignature = 0
   @State var remoteSubagentSnapshots: [WorkSubagentSnapshot] = []
   @State var scheduledWorkSnapshots: [WorkScheduledWorkSnapshot] = []
+  @State private var cliScheduleRevision = 0
   @State var scheduledWorkSnapshotsRenderSignature = 0
   @State var chatInfoPresented = false
   @State var makeScoutPresented = false
@@ -2726,6 +2727,7 @@ struct WorkSessionDestinationContent: View {
       setGoalLockedReason: chatInfoSetGoalLockedReason,
       teamEntry: chatInfoTeamEntry(sections: sections)
     )
+    .task(id: sessionId) { await refreshCliScheduledWork() }
   }
 
   /// The chat's team (an Antigravity swarm or a Claude agent team), above its
@@ -3458,6 +3460,15 @@ struct WorkSessionDestinationContent: View {
     return { item in
       do {
         let result = try await syncService.cancelScheduledWork(sessionId: sessionId, scheduleId: item.id)
+        if (session ?? initialSession).map(terminalIsAgentCli) == true {
+          // The provider can still be cancelling. Show its answer until the list catches up.
+          if let index = scheduledWorkSnapshots.firstIndex(where: { $0.id == result.schedule.id }),
+             let updated = mergeManagedWorkScheduledWorkSnapshots(local: [], managedWork: [result.schedule]).first {
+            scheduledWorkSnapshots[index] = updated
+          }
+          await refreshCliScheduledWork()
+          return
+        }
         applyScheduledWorkCancellationResult(result)
         await refreshChatSummaryFromHost()
         refreshScheduledWorkSnapshots()
@@ -3468,7 +3479,8 @@ struct WorkSessionDestinationContent: View {
   }
 
   private var scheduledWorkPauseAction: (@MainActor (Bool) async -> Void)? {
-    guard syncService.canInvokeChatRemoteAction("chat.setScheduledWorkPaused", sessionId: sessionId) else {
+    guard !isTerminalSession,
+          syncService.canInvokeChatRemoteAction("chat.setScheduledWorkPaused", sessionId: sessionId) else {
       return nil
     }
     return { paused in
@@ -4266,6 +4278,7 @@ struct WorkSessionDestinationContent: View {
           session: session,
           header: terminalHeader,
           remoteTerminal: remoteTerminalContext(session),
+          refreshScheduledWork: { await refreshCliScheduledWork() },
           openChildSession: openWaitingSession,
           actionError: $errorMessage
         )
@@ -6229,8 +6242,29 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
+  /// Tracked terminals have no chat summary or transcript. Read the owning host on
+  /// entry and when Chat Info opens, without polling or adding a terminal control.
+  @MainActor
+  private func refreshCliScheduledWork() async {
+    guard (session ?? initialSession).map(terminalIsAgentCli) == true, hostReachable,
+          syncService.canInvokeChatRemoteAction("chat.listScheduledWork", sessionId: sessionId) else { return }
+    cliScheduleRevision += 1
+    let revision = cliScheduleRevision
+    do {
+      let items = try await syncService.listScheduledWork(sessionId: sessionId)
+      guard !Task.isCancelled, revision == cliScheduleRevision else { return }
+      let next = mergeManagedWorkScheduledWorkSnapshots(local: [], managedWork: items)
+      if next != scheduledWorkSnapshots { scheduledWorkSnapshots = next }
+    } catch {
+      if !Task.isCancelled, revision == cliScheduleRevision, chatInfoPresented || duoPaneOpen {
+        errorMessage = error.localizedDescription
+      }
+    }
+  }
+
   @MainActor
   func refreshScheduledWorkSnapshots() {
+    guard !isTerminalSession else { return }
     let managedWork = chatSummary?.scheduledWork
       ?? lastKnownChatSummary?.scheduledWork
       ?? initialChatSummary?.scheduledWork

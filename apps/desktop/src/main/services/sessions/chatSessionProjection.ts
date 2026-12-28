@@ -802,7 +802,8 @@ async function projectSessionList(
     }
   }
   const projected = projectChatSummariesOntoSessions(sessions, allChats, args.openOnly);
-  if (!args.openOnly) return withSessionToolUse(services, withCliCrossMachineMoves(services, projected));
+  const finish = (rows: TerminalSessionSummary[]) => withSessionToolUse(services, withCliCrossMachineMoves(services, rows));
+  if (!args.openOnly) return finish(projected);
   const matches = (row: TerminalSessionSummary) =>
     (!args.status || row.status === args.status)
     && (!args.toolTypes?.length || (row.toolType != null && args.toolTypes.includes(row.toolType)))
@@ -811,16 +812,13 @@ async function projectSessionList(
     ...(services.ptyService?.listAdditionalLiveSessionsForLane?.(laneId) ?? []),
     ...(services.agentChatService?.listArchivedWorkingChats?.(laneId) ?? []),
   ] : [];
-  if (!live.length && !filterLiveStatus) return withSessionToolUse(services, projected);
+  if (!live.length && !filterLiveStatus) return finish(projected);
   // A chat may be archived or a PTY detached while the roster is being projected.
   const liveIds = new Set(live.map((session) => session.id));
   const combined = [...projected.filter((session) => !liveIds.has(session.id)), ...live].filter(matches);
   const limit = args.limit === null ? -1 : args.limit ?? 200;
-  if (limit < 0) return withSessionToolUse(services, combined);
-  return withSessionToolUse(
-    services,
-    combined.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt)).slice(0, limit),
-  );
+  if (limit < 0) return finish(combined);
+  return finish(combined.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt)).slice(0, limit));
 }
 
 /**
@@ -828,7 +826,7 @@ async function projectSessionList(
  * a chat's row does (`crossMachineHandoff`): the Work menu, the row's chip
  * and its moved-away state read it.
  */
-function withCliCrossMachineMoves(
+export function withCliCrossMachineMoves(
   services: ChatProjectionServices,
   sessions: TerminalSessionSummary[],
 ): TerminalSessionSummary[] {

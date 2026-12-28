@@ -876,18 +876,17 @@ extension WorkRootListScreen {
   }
 
   func toggleArchive(_ session: TerminalSessionSummary, at place: SyncPlace) {
+    guard isWorkAgentSession(session) else { return }
     Task {
       do {
         let archives = !archivedSessionIds.contains(session.id)
-        if isChatSession(session) {
-          if archives {
-            try await syncService.archiveChatSession(sessionId: session.id, at: place)
-          } else {
-            try await syncService.unarchiveChatSession(sessionId: session.id, at: place)
-          }
+        if archives {
+          try await syncService.archiveChatSession(sessionId: session.id, at: place)
+        } else {
+          try await syncService.unarchiveChatSession(sessionId: session.id, at: place)
         }
         applyArchivedSessionOverride([WorkSessionTarget(session: session, place: place)], archived: archives)
-        if isChatSession(session) { await reload(refreshRemote: true) }
+        await reload(refreshRemote: true)
       } catch {
         ADEHaptics.error()
         errorMessage = error.localizedDescription
@@ -1735,6 +1734,8 @@ extension WorkRootListScreen {
         if let reason = try await syncService.regenerateChatSessionMetadata(sessionId: session.id, fields: fields) {
           ADEHaptics.error()
           actionErrorMessage = "Generate name failed: \(reason)"
+        } else if terminalIsAgentCli(session) {
+          await reload(refreshRemote: true)
         }
       } catch {
         ADEHaptics.error()
@@ -1972,18 +1973,25 @@ extension WorkRootListScreen {
 
   func handoffSubject(for session: TerminalSessionSummary) -> WorkSessionHandoffSubject {
     let summary = chatSummaries[session.id]
-    let provider = summary?.provider
+    let cli = terminalIsAgentCli(session)
+    let provider = (cli ? session.resumeMetadata?.provider : summary?.provider)
       ?? workChatProviderFamilyFromToolType(session.toolType)
       ?? "claude"
+    // Phone move requests require a nonempty model label. The CLI's own launch
+    // settings travel separately, as in the host's cliMoveModelId.
+    let modelId = cli
+      ? (nonEmptyTrimmed(session.resumeMetadata?.launch.model) ?? workDefaultCatalogModelId(provider: provider) ?? "\(provider)/cli")
+      : (summary?.modelId ?? summary?.model ?? "")
     return WorkSessionHandoffSubject(
       sessionId: session.id,
       laneId: session.laneId,
       title: (summary?.title ?? session.title).trimmingCharacters(in: .whitespacesAndNewlines),
       provider: provider,
-      modelId: summary?.modelId ?? summary?.model ?? "",
+      modelId: modelId,
       reasoningEffort: summary?.reasoningEffort ?? "",
       fastMode: summary?.fastMode == true,
-      fastModeAllowed: summary?.effectiveFastModeAllowed ?? true
+      fastModeAllowed: summary?.effectiveFastModeAllowed ?? true,
+      isAgentCli: cli
     )
   }
 
@@ -2029,7 +2037,8 @@ extension WorkRootListScreen {
         runtimeMode: summary.map(workInitialRuntimeMode) ?? "",
         busy: canonical == .running || canonical == .starting,
         fastMode: summary?.fastMode == true,
-        fastModeAllowed: summary?.effectiveFastModeAllowed ?? true
+        fastModeAllowed: summary?.effectiveFastModeAllowed ?? true,
+        isAgentCli: subject.isAgentCli
       )
     case .removeAuto:
       let ids = autoHandoffRuleIdsBySession[session.id] ?? []
@@ -2083,6 +2092,11 @@ extension WorkRootListScreen {
       do {
         let record = try await operation()
         ADEHaptics.success()
+        // A CLI's move lives on the Work row, with no chat summary to fetch.
+        if terminalIsAgentCli(session) {
+          await reload(refreshRemote: true)
+          return
+        }
         if let record, !record.handoffId.isEmpty, var summary = chatSummaries[session.id] {
           summary.crossMachineHandoff = AgentChatCrossMachineHandoffRecord.pickNewer(
             current: summary.crossMachineHandoff,

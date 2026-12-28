@@ -13,6 +13,7 @@ struct WorkSessionHandoffSubject: Identifiable, Equatable {
   /// The account's Fast permission for the destination; false keeps the handoff
   /// at Standard even when the source chat was Fast.
   var fastModeAllowed: Bool = true
+  var isAgentCli = false
 }
 
 /// Providers whose chat can fork in place. Mirrors `HANDOFF_FORK_PROVIDERS`
@@ -48,7 +49,6 @@ enum WorkSessionHandoffIntent: Equatable {
 struct WorkSessionHandoffMenu: View {
   let session: TerminalSessionSummary
   let record: AgentChatCrossMachineHandoffRecord?
-  let isChat: Bool
   let localHandoffAvailable: Bool
   let crossMachineHandoffAvailable: Bool
   let crossMachineCancelAvailable: Bool
@@ -73,7 +73,7 @@ struct WorkSessionHandoffMenu: View {
 
   var body: some View {
     // A T3 Code copy has no agent to hand off.
-    if isChat && session.toolType != "t3-chat" && (localHandoffAvailable || crossMachineHandoffAvailable || autoHandoffAvailable || move != nil) {
+    if isWorkAgentSession(session) && session.toolType != "t3-chat" && (localHandoffAvailable || crossMachineHandoffAvailable || autoHandoffAvailable || move != nil) {
       Section {
         ADEMenu {
           moveItems
@@ -191,12 +191,12 @@ struct WorkLocalHandoffSheet: View {
     self.subject = subject
     _modelId = State(initialValue: subject.modelId)
     _provider = State(initialValue: subject.provider)
-    _mode = State(initialValue: workProviderSupportsHandoffFork(subject.provider) ? "fork" : "brief")
+    _mode = State(initialValue: subject.isAgentCli || workProviderSupportsHandoffFork(subject.provider) ? "fork" : "brief")
     _reasoningEffort = State(initialValue: subject.reasoningEffort)
     _fastMode = State(initialValue: subject.fastMode && subject.fastModeAllowed)
   }
 
-  private var forkSupported: Bool { workProviderSupportsHandoffFork(subject.provider) }
+  private var forkSupported: Bool { subject.isAgentCli || workProviderSupportsHandoffFork(subject.provider) }
 
   var body: some View {
     NavigationStack {
@@ -216,8 +216,10 @@ struct WorkLocalHandoffSheet: View {
                 .foregroundStyle(ADEColor.textSecondary)
             }
           }
-          ADEKitCard(title: "Model") {
-            workHandoffModelRow(modelId: modelId, provider: provider) { modelPickerPresented = true }
+          if !subject.isAgentCli {
+            ADEKitCard(title: "Model") {
+              workHandoffModelRow(modelId: modelId, provider: provider) { modelPickerPresented = true }
+            }
           }
           ADEKitCard(title: "Note for the next agent") {
             TextField("Where to pick up (optional)", text: $note, axis: .vertical)
@@ -243,7 +245,7 @@ struct WorkLocalHandoffSheet: View {
         }
         ToolbarItem(placement: .confirmationAction) {
           Button(busy ? "Handing off…" : "Hand off") { Task { await submit() } }
-            .disabled(busy || modelId.isEmpty)
+            .disabled(busy || (!subject.isAgentCli && modelId.isEmpty))
         }
       }
       .onChange(of: mode) { _, newMode in
@@ -289,7 +291,8 @@ struct WorkLocalHandoffSheet: View {
       let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
       try await syncService.handoffChatSession(
         sourceSessionId: subject.sessionId,
-        targetModelId: modelId,
+        // As on desktop, the host resolves the CLI's own model or its default.
+        targetModelId: subject.isAgentCli ? "" : modelId,
         mode: mode,
         handoffNote: trimmed.isEmpty ? nil : trimmed,
         reasoningEffort: settingsPicked && !reasoningEffort.isEmpty ? reasoningEffort : nil,

@@ -1218,6 +1218,7 @@ struct WorkRootListScreen: View, Equatable {
   @State var bulkDeleteConfirmPresented: Bool = false
   /// What the bulk delete question is about, taken when it opens.
   @State var bulkDeleteTargets: [WorkSessionTarget] = []
+  @State var bulkPermanentDeleteIds: Set<String> = []
   @State var navigationMutationPending = false
   /// Coalesces expensive per-lane `listChatSessions` refreshes when the work projection bumps during CRDT sync.
   @State var lastCoalescedChatSummaryRefresh = Date.distantPast
@@ -3638,8 +3639,7 @@ struct WorkRootListScreen: View, Equatable {
             onArchive: { Task { await performBulkArchive() } },
             onRestore: { Task { await performBulkRestore() } },
             onDelete: {
-              bulkDeleteTargets = bulkTargets()
-              bulkDeleteConfirmPresented = true
+              confirmBulkDelete()
             },
             onExport: performBulkExport
           )
@@ -3768,7 +3768,7 @@ struct WorkRootListScreen: View, Equatable {
       .sheet(item: $bulkExportShare, onDismiss: { SyncService.removeSessionExports() }) { share in
         WorkActivityViewController(items: share.items)
       }
-      .alert("Delete \(bulkDeleteTargets.count) chat\(bulkDeleteTargets.count == 1 ? "" : "s")?",
+      .alert("Delete \(bulkDeleteTargets.count) session\(bulkDeleteTargets.count == 1 ? "" : "s")?",
              isPresented: $bulkDeleteConfirmPresented) {
         Button("Cancel", role: .cancel) {}
         Button("Delete", role: .destructive) {
@@ -4862,7 +4862,6 @@ struct WorkRootListScreen: View, Equatable {
         onPromote: { promoteSessionToLead($0, at: place) },
         onCustomize: { customizeLeadTarget = WorkSessionTarget(session: $0, place: place) },
         onDemote: { demoteSessionFromLead($0, at: place) },
-        onToggleArchive: { toggleArchive($0, at: place) },
         onSaveAsScout: session.isLead && syncService.canSaveLeadAsScout(sessionId: session.id)
           ? { scoutLeadTarget = WorkSessionTarget(session: $0, place: place) }
           : nil
@@ -4873,6 +4872,9 @@ struct WorkRootListScreen: View, Equatable {
     let summary = effectiveChatSummaries[session.id]
     let parentReference = workOrchestrationParentId(session, summary: summary)
     var rowMoreMenu = WorkSessionMoreMenuActions(onOpenInWeb: openSessionInWeb)
+    if live, isWorkAgentSession(session) {
+      rowMoreMenu.onToggleArchive = { toggleArchive($0, at: place) }
+    }
     // A side chat stays on its main chat's model.
     if offers.fallbackChain, isChatSession(session), summary?.sideChatParentSessionId == nil {
       rowMoreMenu.onFallbackChain = { menuQuestion = .fallbackChain(WorkSessionTarget(session: $0, place: place)) }

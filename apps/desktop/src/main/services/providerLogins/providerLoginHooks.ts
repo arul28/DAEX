@@ -170,7 +170,26 @@ export function registerProviderLoginRuntime(hooks: ProviderLoginRuntimeHooks): 
   };
 }
 
+// Invalidate a running chat's meter immediately, even if its restart has to
+// wait for the turn. A model catalog refresh alone does not change the login.
+let codexGeneration = 0;
+let allCodexLogins = 0;
+const codexLoginChanges = new Map<string, number>();
+
+export function codexLoginGeneration(instanceId: string): number {
+  return codexLoginChanges.get(instanceId) ?? allCodexLogins;
+}
+
 export function restartProviderRuntimesWhenIdle(provider: string, options?: ProviderLoginRestartOptions): void {
+  if (provider === "codex") {
+    codexGeneration += 1;
+    if (options?.instanceIds) {
+      for (const id of options.instanceIds) codexLoginChanges.set(id, codexGeneration);
+    } else {
+      codexLoginChanges.clear();
+      allCodexLogins = codexGeneration;
+    }
+  }
   for (const hooks of [...runtimes]) {
     try {
       hooks.restartProviderRuntimesWhenIdle(provider, options);

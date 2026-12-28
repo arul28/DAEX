@@ -569,6 +569,32 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
   }
 
   @MainActor
+  func testWorkCliMoveSurvivesReplicaReadAndClearsOnRefresh() async throws {
+    try await withService { service, database in
+      var cli = makeSession(id: "cli", laneId: "lane-1")
+      cli.toolType = "codex"
+      cli.crossMachineHandoff = try JSONDecoder().decode(AgentChatCrossMachineHandoffRecord.self, from: Data(
+        #"{"handoffId":"move","state":"pending","targetMachineKey":"mac","targetMachineName":"Mac"}"#.utf8
+      ))
+      service.ingestSessionParentIdentityKeys(from: [cli])
+      try database.replaceTerminalSessions([cli])
+      let rows = try await service.fetchSessions()
+      var row = try XCTUnwrap(rows.first { $0.id == cli.id })
+      XCTAssertTrue(isWorkAgentSession(row))
+      XCTAssertTrue(row.crossMachineHandoff?.isActive == true)
+      row.tracked = false
+      XCTAssertFalse(isWorkAgentSession(row))
+      row.tracked = true
+      row.toolType = "shell"
+      XCTAssertFalse(isWorkAgentSession(row))
+
+      cli.crossMachineHandoff = nil
+      service.ingestSessionParentIdentityKeys(from: [cli])
+      XCTAssertNil(service.localSession(id: cli.id)?.crossMachineHandoff)
+    }
+  }
+
+  @MainActor
   func testFetchSessionsAppliesTheOverlayWhileTheDatabaseStaysUntouched() async throws {
     try await withService { service, database in
       service.beginPendingSessionSettleForTesting(
