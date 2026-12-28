@@ -1,9 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import { codedError, ACTION_NOT_CALLABLE_CODE, MACHINE_NEEDS_UPDATE_CODE } from "../../../../shared/codedError";
 import { REMOTE_CONNECT_STOPPED_NOTICE } from "../../../../shared/runtimeErrors";
-import { isPreDispatchSignInError, isTransientSignInError, retryTransientSignInCall } from "./signInTransport";
+import { claudeLoginUrl, isPreDispatchSignInError, isTransientSignInError, retryTransientSignInCall } from "./signInTransport";
 
 describe("signInTransport", () => {
+  it("waits for the end of a wrapped OAuth parameter before offering the link", () => {
+    const start = "https://claude.ai/oauth/authorize?client_id=test&state=first";
+    expect(claudeLoginUrl(start + "\r\n")).toBeNull();
+    expect(claudeLoginUrl(start + "\r\nsecond\n")).toBeNull();
+    expect(claudeLoginUrl(start + "\r\nsecond\nPaste code here: ")).toBe(start + "second");
+    expect(claudeLoginUrl(start + "\n\n")).toBe(start);
+    expect(claudeLoginUrl(start + "\nPaste code here: ")).toBe(start);
+  });
+
   it("classifies transport/reconnect errors as transient and host refusals as permanent", () => {
     expect(isTransientSignInError(codedError("Host restarting", "host_unavailable"))).toBe(true);
     expect(isTransientSignInError(codedError("Offline", "not_connected"))).toBe(true);

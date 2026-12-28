@@ -1087,7 +1087,7 @@ func workRestingCloudCatalog(
   let curatedModels = workCuratedModelLookup(from: workCuratedModelCatalogGroups())
 
   /// A model with the saved name and efforts, else what DAEX Cloud or this phone knows about it.
-  func row(id: String, displayName: String? = nil, reasoningTiers: [String]? = nil) -> CloudCatalogModel {
+  func row(id: String, displayName: String? = nil, reasoningTiers: [String]? = nil, credentialId: String? = nil) -> CloudCatalogModel {
     let listed = cloudModels[id]
     let curated = workModelLookupKeys(id).compactMap { curatedModels[$0] }.first
     let tiers = reasoningTiers ?? listed?.reasoningTiers ?? curated?.reasoningEfforts.map(\.effort) ?? []
@@ -1099,7 +1099,8 @@ func workRestingCloudCatalog(
       reasoningTiers: tiers,
       defaultReasoningEffort: defaultEffort.flatMap { tiers.contains($0) ? $0 : nil },
       fast: listed?.fast ?? curated?.serviceTiers.contains("fast") ?? false,
-      free: listed?.free
+      free: listed?.free,
+      credentialId: credentialId ?? listed?.credentialId ?? curated?.credentialId
     )
   }
 
@@ -1110,6 +1111,7 @@ func workRestingCloudCatalog(
     }
   }
 
+  let current = currentModelId.trimmingCharacters(in: .whitespacesAndNewlines)
   let savedByProvider = Dictionary(grouping: saved?.models ?? [], by: \.provider)
   let listedKeys = cloudProviders.map(\.provider)
   let providerKeys = listedKeys + savedByProvider.keys.filter { !listedKeys.contains($0) }.sorted()
@@ -1122,18 +1124,18 @@ func workRestingCloudCatalog(
       let source = key == "opencode" ? openCodeRegistryParts(model.id)?.source : nil
       return takesBoth || !ownSources.contains(source)
     }
-    let rows = own.map { row(id: $0.id, displayName: $0.displayName, reasoningTiers: $0.reasoningTiers) } + added
+    let rows = own.map { row(id: $0.id, displayName: $0.displayName, reasoningTiers: $0.reasoningTiers, credentialId: $0.credentialId) } + added
     var seen = Set<String>()
     return CloudCatalogProvider(
       provider: key,
       label: listed?.label ?? providerLabel(key),
       remoteSignIn: listed?.remoteSignIn ?? "device",
       defaultModelId: listed?.defaultModelId,
-      models: rows.filter { seen.insert($0.id).inserted }
+      // A resting chat can change model IDs only. Keep its key-backed row for display.
+      models: rows.filter { seen.insert($0.id).inserted && ($0.credentialId == nil || $0.id == current) }
     )
   }
 
-  let current = currentModelId.trimmingCharacters(in: .whitespacesAndNewlines)
   if !current.isEmpty, !providers.contains(where: { $0.models.contains { $0.id == current } }) {
     let key = workModelCatalogGroupKey(for: current, currentProvider: currentProvider)
     let index = providers.firstIndex { $0.provider == key }

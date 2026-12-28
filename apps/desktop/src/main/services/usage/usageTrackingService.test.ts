@@ -527,13 +527,19 @@ describe("Claude CLI /usage probe", () => {
     fs.rmSync(tempHome, { recursive: true, force: true });
   });
 
-  it("takes Yes on a trust menu that defaults to 'No, exit' and reads a cursor-placed panel", async () => {
+  it.each(["legacy", "claude"])("reads the %s account's cursor-placed panel after accepting the trust menu", async id => {
     // Claude Code 2.1 as ConPTY draws it: words placed with cursor moves, no
     // spaces, the pointer on "No, exit". Enter there quits the CLI.
     mockState.probeClaude.mockResolvedValueOnce(null); // This binary lacks get_usage.
-    const configHome = path.join(tempHome, "claude-home");
+    const configHome = id === "claude" ? path.join(tempHome, "provider-homes", "claude", "default") : path.join(tempHome, "claude-home");
+    if (id === "claude") {
+      vi.stubEnv("ADE_HOME", tempHome);
+      vi.stubEnv("ADE_RUNTIME_PROFILE", "embedded");
+      vi.stubEnv("ADE_EMBEDDED_PROVIDER_LOGINS", "isolated");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(tempHome, "host"));
+    }
     const poll = _testing.pollClaudeUsage(createLogger(), { reason: "automatic" }, [
-      { id: "legacy", label: "Older CLI", configHome, isDefault: true },
+      { id, label: "Older CLI", configHome, isDefault: true },
     ]);
     await vi.waitFor(() => expect(terminals).toHaveLength(1));
     const tui = terminals[0]!;
@@ -565,6 +571,7 @@ describe("Claude CLI /usage probe", () => {
 
     await vi.advanceTimersByTimeAsync(5_000);
     const result = await poll;
+    expect(mockState.probeClaude).toHaveBeenCalledWith(configHome);
     expect(mockState.ptySpawn.mock.calls[0]![2].env.CLAUDE_CONFIG_DIR).toBe(configHome);
     expect(tui.writes.filter((chunk) => chunk === "/usage\r")).toHaveLength(1);
     expect(result.errors).toEqual([]);
@@ -2752,6 +2759,17 @@ describe("per-account quota attribution", () => {
     }
   });
 
+  it("merges a model-only turn during a full read without reviving its old weekly total", async () => {
+    const accounts = [workInstance()];
+    mockState.probeClaude.mockResolvedValueOnce(reading(21, 13)).mockResolvedValueOnce(reading(24, 17));
+    await _testing.pollClaudeUsage(logger, { reason: "user" }, accounts);
+    const refresh = _testing.pollClaudeUsage(logger, { reason: "user" }, accounts);
+    noteLiveClaudeRateLimit("work", { rateLimitType: "seven_day_sonnet", utilization: 0.74 });
+    expect((await refresh).windows.find(w => w.windowType === "weekly")).toMatchObject({
+      percentUsed: 17, modelBreakdown: { sonnet: 74 },
+    });
+  });
+
   it("keeps an overlapping quota probe when a healthy turn confirms the existing login", async () => {
     const instances = [workInstance()];
     mockState.probeClaude.mockResolvedValueOnce(reading(25)).mockResolvedValueOnce(reading(83));
@@ -2784,6 +2802,31 @@ describe("per-account quota attribution", () => {
       list.mockRestore();
       setBroken.mockRestore();
     }
+  });
+
+  it("uses the current disk login for live overage before the first native reading", async () => {
+    const primary = defaultInstance();
+    writeClaudeAccount(primary.configHome, "a@example.com");
+    const extraUsage = { provider: "claude", isEnabled: true, usedCreditsUsd: 4, monthlyLimitUsd: 10, utilization: 40, currency: "usd" };
+    mockState.probeClaude.mockResolvedValueOnce({ ...reading(35), extraUsage, accountEmail: "a@example.com" });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: provider => provider === "claude" ? [primary] : [] },
+    });
+    try {
+      expect((await service.poll()).extraUsage).toEqual([extraUsage]);
+      // Keep the snapshot but lose the in-memory readings, as on restart.
+      _testing.resetAccountRateLimitsForTest();
+      const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+      noteLiveClaudeRateLimit("claude", { rateLimitType: "five_hour", utilization: 0.3, resetsAt });
+      noteLiveClaudeRateLimit("claude", { rateLimitType: "seven_day", utilization: 0.5, resetsAt });
+      noteLiveClaudeRateLimit("claude", { rateLimitType: "overage", utilization: 0.6, resetsAt });
+      const updated = [{ ...extraUsage, utilization: 60 }];
+      await vi.waitFor(() => expect(service.getUsageSnapshot().extraUsage).toEqual(updated));
+      expect((await service.poll()).extraUsage).toEqual(updated);
+      writeClaudeAccount(primary.configHome, "b@example.com");
+      noteLiveClaudeRateLimit("claude", { rateLimitType: "overage", utilization: 0.7, resetsAt });
+      await vi.waitFor(() => expect(service.getUsageSnapshot().extraUsage).toEqual([]));
+    } finally { service.dispose(); }
   });
 
   it("keeps the spending card through a transient failure and drops it on a switch to an unmetered login", async () => {

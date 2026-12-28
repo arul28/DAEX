@@ -121,6 +121,7 @@ const KEYCHAIN_ITEM_NOT_FOUND_EXIT = 44;
  */
 const KEYCHAIN_ANSWER_MAX_AGE_MS = 10 * 60_000;
 type KeychainAnswer = { stamp: string; exitCode: number; atMs: number };
+let keychainGeneration = 0;
 const keychainAnswers = new Map<string, KeychainAnswer>();
 const inFlightKeychainProbes = new Map<string, Promise<"present" | "absent" | "unreadable">>();
 let inFlightUnlockCheck: Promise<"unlocked" | "locked" | "unreadable"> | null = null;
@@ -209,6 +210,9 @@ function keepKeychainAnswer(key: string, stampBefore: string | null, exitCode: n
 
 /** Drops every kept keychain answer (tests, and a sign-in ADE itself started). */
 export function clearKeptKeychainAnswers(): void {
+  keychainGeneration++;
+  inFlightKeychainProbes.clear();
+  inFlightUnlockCheck = null;
   keychainAnswers.clear();
 }
 
@@ -241,11 +245,17 @@ export async function probeClaudeKeychainLogin(
   if (kept !== null) {
     itemStatus = kept === 0 ? "present" : "absent";
   } else {
+    if (bypassCache) {
+      keychainGeneration++;
+      inFlightKeychainProbes.delete(answerKey);
+      keychainAnswers.delete(answerKey);
+    }
+    const generation = keychainGeneration;
     itemStatus = await coalesceInFlight(inFlightKeychainProbes, answerKey, async () => {
       const stampBefore = loginKeychainStamp();
       const result = await runReapedCommand("/usr/bin/security", args, { timeoutMs: 3_000, maxBuffer: 64 * 1024 });
       if (result.exitCode === 0 || result.exitCode === KEYCHAIN_ITEM_NOT_FOUND_EXIT) {
-        keepKeychainAnswer(answerKey, stampBefore, result.exitCode);
+        if (generation === keychainGeneration) keepKeychainAnswer(answerKey, stampBefore, result.exitCode);
       }
       if (result.exitCode === 0) return "present";
       if (result.exitCode === KEYCHAIN_ITEM_NOT_FOUND_EXIT) return "absent";

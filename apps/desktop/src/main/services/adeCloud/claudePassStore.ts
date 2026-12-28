@@ -1,7 +1,6 @@
 /** Legacy removal only. No pass value is read, even for an unreadable row. */
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { CLAUDE_PASS_VAULT_KIND } from "../../../shared/cloudSignIns";
-import { CLAUDE_PASS_KEY_PREFIX } from "../../../shared/types/providerLogins";
+import { CLAUDE_PASS_VAULT_KIND, isRetiredClaudeSignIn } from "../../../shared/cloudSignIns";
 
 type Logger = { warn?(event: string, meta?: Record<string, unknown>): void } | null | undefined;
 
@@ -19,7 +18,7 @@ export type ClaudePassVaultStoreLike = {
 export function claudePassVaultFromStore(store: ClaudePassVaultStoreLike): ClaudePassVault {
   return {
     list: () => store.list(ACCOUNT_SCOPE_ALL)
-      .filter((row) => row.kind === CLAUDE_PASS_VAULT_KIND && row.key.startsWith(CLAUDE_PASS_KEY_PREFIX))
+      .filter((row) => row.kind === CLAUDE_PASS_VAULT_KIND && isRetiredClaudeSignIn(row.kind, row.key))
       .map((row) => ({ key: row.key, deleted: row.deleted === true })),
     remove: (key) => store.remove(ACCOUNT_SCOPE_ALL, CLAUDE_PASS_VAULT_KIND, key),
   };

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  parseAgentChatCreateFields,
   parseAgentChatFileRefs,
   parseAgentChatSendArgs,
   parseChatLaunchArgs,
@@ -21,6 +22,11 @@ function rawLaunch(chat: Record<string, unknown>) {
 }
 
 describe("chatLaunchArgs (desktop action + sync host share this parser)", () => {
+  it("keeps the selected saved key on remote chat creation", () => {
+    expect(parseAgentChatCreateFields({ provider: "claude", credentialId: "  second " }).credentialId).toBe("second");
+    expect(parseAgentChatCreateFields({ credentialId: " " }).credentialId).toBeUndefined();
+  });
+
   it("requires the chat's provider and a string opening message", () => {
     expect(() => parseChatLaunchArgs(rawLaunch({ create: { model: "" }, message: { text: "x" } }))).toThrow(/provider/);
     expect(() => parseChatLaunchArgs(rawLaunch({ create: { provider: "codex" }, message: {} }))).toThrow(/message\.text/);

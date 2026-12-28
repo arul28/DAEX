@@ -585,6 +585,7 @@ export function ProviderSignInComposer({
     machineName: where,
     instanceId,
   });
+  const [keySaved, setKeySaved] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [region, setRegion] = useState<KimiLoginRegion>("global");
   const [code, setCode] = useState("");
@@ -708,13 +709,14 @@ export function ProviderSignInComposer({
       <ProviderCardFrame brandId="claude" heading="Sign in to Claude" provider="claude" signInCard
         testId="claude-terminal-recovery" onKeyDown={cardEscapeHandler({ responding: terminalOpen, onDecline: onDismiss })}
         tools={<button type="button" className="ade-icc-close" aria-label="Not now" onClick={onDismiss}><X size={13} /></button>}>
-        <p className="ade-icc-reason">Sign in on {where} to continue.</p>
+        <p className="ade-icc-reason">{keySaved ? "API key saved. Select it in the model picker to use it, or sign in to continue with this subscription." : `Sign in on ${where} to continue.`}</p>
         <div className="ade-psc-footer">
           <button type="button" autoFocus className="ade-icc-primary ade-icc-primary-brand" onClick={() => setTerminalOpen(true)}>Sign in to Claude</button>
         </div>
         {terminalOpen && <ClaudeTerminalSignInSheet pin={pin} machineName={machineName} instanceId={instanceId}
-          expectedEmail={accountEmail} onClose={ok => {
+          expectedEmail={accountEmail} onClose={(ok, savedKey) => {
             setTerminalOpen(false);
+            if (savedKey) setKeySaved(true);
             if (ok) onSignedIn();
           }} />}
       </ProviderCardFrame>

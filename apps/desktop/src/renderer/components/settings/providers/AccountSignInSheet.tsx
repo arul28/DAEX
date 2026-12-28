@@ -69,7 +69,8 @@ function AccountSignInSheet({
   const resuming = Boolean(existingInstance && (provider !== "claude" || providerInstanceHasAccount(existingInstance)));
   const [terminalId, setTerminalId] = useState<string | null>(null);
   /** One of several computers: the person already said where, so nothing is asked first. */
-  const queued = useContext(SignInQueueContext) != null;
+  const queue = useContext(SignInQueueContext);
+  const queued = queue != null;
   const { isCloudComputer } = useSettingsMachineScope();
   const terminal = provider === "claude" && (isCloudComputer || !isThisMachine || isWebClientMode());
   const [phase, setPhase] = useState<AccountPhase>(resuming || queued || terminal ? "signing" : "form");
@@ -87,6 +88,11 @@ function AccountSignInSheet({
   /** Orders overlapping starts: only the newest one may apply its reply. */
   const startSeqRef = useRef(0);
   const changedRef = useRef(false);
+  const apiKeySaved = () => {
+    changedRef.current = true;
+    // Continue on the next computer without claiming a subscription sign-in.
+    queue?.skip();
+  };
   const signedInRef = useRef(false);
   const closedRef = useRef(false);
   const aliveRef = useRef(true);
@@ -386,7 +392,11 @@ function AccountSignInSheet({
 
   if (terminalId) return (
     <ClaudeTerminalSignInSheet pin={pin} machineName={machineName} instanceId={terminalId}
-      expectedEmail={expectedAccount} onClose={ok => onClose(changedRef.current || ok, ok)} />
+      expectedEmail={expectedAccount} onClose={(ok, savedKey) => {
+        if (savedKey) apiKeySaved();
+        if (ok) changedRef.current = true;
+        onClose(changedRef.current, ok);
+      }} />
   );
   return (
     <SignInSheetFrame
@@ -395,6 +405,7 @@ function AccountSignInSheet({
       title={title}
       machine={{ pin, isThisMachine, machineName }}
       view={view}
+      onApiKeySaved={apiKeySaved}
       onClose={close}
       onTryAgain={tryAgain}
       onKeep={close}

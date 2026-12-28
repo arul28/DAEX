@@ -81,7 +81,9 @@ import {
   resolveProviderAccounts,
   type ProviderAccountIdentity,
 } from "./providerAccountIdentity";
+import { shouldIsolateEmbeddedProviderLogins } from "../../../shared/providerLoginIsolation";
 import {
+  baseClaudeLoginHome,
   claudeConfigHome,
   codexConfigHome,
   factoryConfigHome,
@@ -112,7 +114,7 @@ import { normalizeResetsAtMs } from "../../../shared/claudeSessionQuota";
 import { probeClaudeSdkUsage } from "./claudeSdkUsageProbe";
 import { listLinkedLaneWorktreeRoots } from "../projects/worktreeParent";
 import { isClaudeRuntimeAuthError } from "../ai/claudeRuntimeProbe";
-import { captureClaudeCliUsage, parseClaudeCliUsage, resetClaudeCliUsageProbesForTest } from "./claudeCliUsageProbe";
+import { resetClaudeCliProbeBackoff, captureClaudeCliUsage, parseClaudeCliUsage, resetClaudeCliUsageProbesForTest } from "./claudeCliUsageProbe";
 import {
   dynamicTokenPricingUpdatedAt,
   isZeroTokenPrice,
@@ -485,9 +487,10 @@ async function measureUsagePhase<T>(
 async function pollClaudeViaCli(
   logger: Logger,
   configHome?: string,
+  bypassBackoff = false,
 ): Promise<FreshUsageProviderPollResult> {
   try {
-    const output = await captureClaudeCliUsage(logger, configHome);
+    const output = await captureClaudeCliUsage(logger, configHome, bypassBackoff);
     const windows = parseClaudeCliUsage(output);
     if (windows.length === 0) {
       return {
@@ -591,7 +594,11 @@ function scopedConfigHome(
   provider: QuotaInstanceProvider,
   instance: QuotaInstance,
 ): string | undefined {
-  return isBaseProviderInstance({ id: instance.id, provider }) ? undefined : instance.configHome;
+  if (!isBaseProviderInstance({ id: instance.id, provider })) return instance.configHome;
+  // The ordinary base probe inherits the host's environment. Only isolation
+  // needs an override to keep the SDK and CLI out of the host's login.
+  return provider === "claude" && shouldIsolateEmbeddedProviderLogins(process.env.ADE_RUNTIME_PROFILE)
+    ? baseClaudeLoginHome(process.env) : undefined;
 }
 
 /**
@@ -747,14 +754,19 @@ export async function recheckSignedOutLogins(
   await Promise.all(targets.map(async (instance) => {
     const { provider } = instance;
     const id = usageAccountId({ provider, instanceId: instance.id });
-    if (args.afterLogin) {
+    if (args.afterLogin || provider === "claude") {
+      if (!wanted && !args.afterLogin && (accountRateLimitNextAttemptAtMs(id) || (quotaBackoff.get(id)?.nextAttemptAtMs ?? 0) > Date.now())) return;
       // The process already running may still be signed in as the previous user.
       advanceAuthRevision(id);
       quotaReads.delete(id);
       liveQuotaWindows.delete(id);
       accountRateLimits.delete(id);
       quotaBackoff.delete(id);
-      await quotaInFlight.get(id);
+      const revision = accountAuthRevision.get(id);
+      const pending = quotaInFlight.get(id);
+      if (pending) await pending;
+      if (accountAuthRevision.get(id) !== revision) return;
+      if (provider === "claude") resetClaudeCliProbeBackoff(scopedConfigHome(provider, instance));
     }
     if (accountRateLimitNextAttemptAtMs(id)) return;
     if (!wanted && !args.afterLogin && (quotaBackoff.get(id)?.nextAttemptAtMs ?? 0) > Date.now()) return;
@@ -846,6 +858,20 @@ function noteAccountPollOutcome(
   accountRateLimits.set(accountId, { nextAttemptAtMs: nowMs + cooldownMs, failureCount });
 }
 
+// A registry row can outlive a replacement login in the very same config home.
+async function currentClaudeEmail(instance?: QuotaInstance): Promise<string | undefined> {
+  if (!instance) return undefined;
+  return (await readClaudeAccount(os.homedir(), scopedConfigHome("claude", instance)).catch(() => null))?.email ?? undefined;
+}
+
+function sameClaudeDefault(previous: UsageSnapshot | undefined, instance?: QuotaInstance, currentEmail?: string | null): boolean {
+  if (!previous || !instance?.isDefault) return false;
+  const id = usageAccountId({ provider: "claude", instanceId: instance.id });
+  if (previous.claudeDefaultAccountId && previous.claudeDefaultAccountId !== id) return false;
+  const email = previous.providerStatus?.claude?.accountEmail ?? previous.accounts?.find(account => account.id === id)?.email;
+  return (email ?? "").trim().toLowerCase() === (currentEmail ?? "").trim().toLowerCase();
+}
+
 /**
  * Fold one provider's per-account results into the single result the scheduler
  * consumes.
@@ -867,6 +893,7 @@ function mergeInstancePollResults(
   provider: QuotaInstanceProvider,
   entries: ReadonlyArray<{ instance: QuotaInstance; result: UsageProviderPollResult | null }>,
   previousSnapshot?: UsageSnapshot,
+  diskEmail?: string,
 ): UsageProviderPollResult {
   const fresh: Array<{ instance: QuotaInstance; result: FreshUsageProviderPollResult }> = [];
   const unreadableAccounts: QuotaInstance[] = [];
@@ -977,9 +1004,9 @@ function mergeInstancePollResults(
       ));
     }
   }
-  const previousExtraUsage = preservedDefault || (provider === "claude" && (
-    unreadableAccounts.some((instance) => instance.isDefault) || defaultResult?.errorKind
-  ))
+  const previousExtraUsage = provider === "claude" && !defaultResult?.extraUsage
+    && sameClaudeDefault(previousSnapshot, entries.find(entry => entry.instance.isDefault)?.instance, defaultResult?.accountEmail ?? diskEmail)
+    && (preservedDefault || unreadableAccounts.some((instance) => instance.isDefault) || defaultResult?.errorKind)
     ? previousSnapshot?.extraUsage.find((extra) => extra.provider === provider)
     : undefined;
   const previousDailyUsage7d = preservedDefault
@@ -1076,7 +1103,10 @@ async function pollQuotaInstances(
     return { disposition: "preserve_previous", windows: [], errors: [], source: "cli",
       ...(explicitRefresh && Number.isFinite(retryAt) ? { accountRetryAtMs: retryAt } : {}) };
   }
-  return mergeInstancePollResults(provider, entries, context.previousSnapshot);
+  const primary = entries.find(entry => entry.instance.isDefault);
+  const diskEmail = provider === "claude" && context.previousSnapshot?.extraUsage.some(extra => extra.provider === "claude")
+    && !primary?.result?.accountEmail ? await currentClaudeEmail(primary?.instance) : undefined;
+  return mergeInstancePollResults(provider, entries, context.previousSnapshot, diskEmail);
 }
 
 function withoutEmail(account: UsageAccount): UsageAccount {
@@ -1106,7 +1136,11 @@ type QuotaBackoffEntry = AccountRateLimitEntry & { rateLimited?: boolean };
 const quotaInFlight = new Map<string, Promise<NativeUsageReading | null>>();
 const quotaReads = new Map<string, { at: number; reading: NativeUsageReading }>();
 const quotaBackoff = new Map<string, QuotaBackoffEntry>();
-const liveQuotaWindows = new Map<string, UsageWindow[]>();
+// A model update has a delivery time of its own. It does not refresh the weekly total.
+const received = Symbol("receivedAt");
+type LiveWindow = UsageWindow & { [received]?: number };
+const liveQuotaWindows = new Map<string, LiveWindow[]>();
+const receivedAt = (window: LiveWindow) => window[received] ?? Date.parse(window.readAt ?? "");
 const liveQuotaListeners = new Set<(accountId: string) => void>();
 
 /** A turn can name just one window. Keep the sibling's real read time. */
@@ -1147,7 +1181,7 @@ export function noteLiveClaudeRateLimit(instanceId: string | null | undefined, i
   const previous = liveQuotaWindows.get(accountId) ?? [];
   const baseline = quotaReads.get(accountId)?.reading.windows ?? [];
   const current = mergeQuotaWindows(baseline, previous).find((window) => window.windowType === windowType);
-  let update: UsageWindow;
+  let update: LiveWindow;
   if (type === "five_hour" || type === "seven_day" || type === "overage") {
     update = {
       provider: "claude", accountId, windowType, percentUsed, readAt: new Date(now).toISOString(),
@@ -1163,7 +1197,7 @@ export function noteLiveClaudeRateLimit(instanceId: string | null | undefined, i
     const names = Object.keys(current?.modelBreakdown ?? {}).filter((name) => !/^(sonnet|opus)$/i.test(name));
     const model = type === "seven_day_overage_included" ? (names.length === 1 ? names[0] : null) : type.slice("seven_day_".length);
     if (!current || !model) return false;
-    update = { ...current, modelBreakdown: { ...current.modelBreakdown, [model]: percentUsed } };
+    update = { ...current, [received]: now, modelBreakdown: { ...current.modelBreakdown, [model]: percentUsed } };
   }
   return recordLiveQuota(accountId, id, [update]);
 }
@@ -1263,6 +1297,7 @@ function readNativeQuota(
   logger: Logger = NOOP_LOGGER,
   knownLogin = hadLogin(instance),
   signal?: AbortSignal,
+  bypassBackoff = false,
 ): Promise<NativeUsageReading | null> {
   if (signal?.aborted) return Promise.resolve(null);
   const id = usageAccountId({ provider, instanceId: instance.id });
@@ -1274,14 +1309,14 @@ function readNativeQuota(
   const controller = provider === "codex" ? new AbortController() : undefined;
   if (controller) codexProbes.set(id, { controller, callers: 0 });
   const metadataBefore = codexMetadata.get(id);
-  const task = (async () => {
+  const task: Promise<NativeUsageReading | null> = (async () => {
     let result: NativeUsageReading | null = controller
       ? await pollCodexViaCliRpc(logger, configHome, controller.signal)
       : await probeClaudeSdkUsage(configHome);
     if (result === null) {
       if (provider !== "claude") return null;
       if (accountAuthRevision.get(id) !== revision || liveQuotaWindows.get(id) !== liveBefore) return null;
-      const fallback = await pollClaudeViaCli(logger, configHome);
+      const fallback = await pollClaudeViaCli(logger, configHome, bypassBackoff);
       result = {
         ...fallback,
         login: fallback.windows.length ? "ok" : fallback.errorKind === "auth" ? "signed_out" : undefined,
@@ -1328,12 +1363,31 @@ function readNativeQuota(
       if (live) {
         // Reconcile each bucket independently. An in-flight five-hour update
         // must not bring an older weekly reading back over a fresh probe.
-        const remaining = live.filter((update) => {
-          const prior = liveBefore?.find((old) => old.windowType === update.windowType);
+        const remaining: LiveWindow[] = [];
+        for (const update of live) {
+          const prior = liveBefore?.find(old => old.windowType === update.windowType);
+          const full = result.windows.find(window => window.windowType === update.windowType);
+          if (!full) {
+            if (provider === "claude" || (liveDuring && prior?.readAt !== update.readAt)) remaining.push(update);
+            continue;
+          }
+          if (update[received] != null) {
+            if (full.resetsAt && update.resetsAt && Date.parse(full.resetsAt) !== Date.parse(update.resetsAt)) continue;
+            // A model-only push copies an older weekly total. Preserve only
+            // the new model readings when the full probe supplies a new total.
+            const changed = Object.entries(update.modelBreakdown ?? {}).filter(([key, value]) =>
+              liveDuring && prior?.modelBreakdown?.[key] !== value);
+            full.modelBreakdown = { ...update.modelBreakdown, ...full.modelBreakdown, ...Object.fromEntries(changed) };
+            if (!liveDuring || !changed.length) continue;
+            const baseline = prior ?? quotaReads.get(id)?.reading.windows.find(window => window.windowType === update.windowType);
+            if (baseline && baseline.readAt === update.readAt && baseline.percentUsed === update.percentUsed) {
+              remaining.push({ ...full, accountId: id, readAt: new Date(at).toISOString(), [received]: update[received] });
+              continue;
+            }
+          }
           if (liveDuring && (prior?.readAt !== update.readAt || prior?.percentUsed !== update.percentUsed
-            || prior?.resetsAt !== update.resetsAt || prior?.modelBreakdown !== update.modelBreakdown)) return true;
-          return provider === "claude" && !result.windows.some((window) => window.windowType === update.windowType);
-        });
+            || prior?.resetsAt !== update.resetsAt)) remaining.push(update);
+        }
         if (!result.noPlan && remaining.length) liveQuotaWindows.set(id, remaining);
         else liveQuotaWindows.delete(id);
       }
@@ -1353,8 +1407,10 @@ function readNativeQuota(
     }
     return result;
   })().finally(() => {
-    quotaInFlight.delete(id);
-    codexProbes.delete(id);
+    if (quotaInFlight.get(id) === task) {
+      quotaInFlight.delete(id);
+      codexProbes.delete(id);
+    }
   });
   quotaInFlight.set(id, task);
   return joinQuotaProbe(id, task, signal);
@@ -1384,8 +1440,14 @@ async function pollNativeInstance(
   const since = now - (context.pollIntervalMs ?? ACTIVE_POLL_INTERVAL_MS);
   const isFresh = (window: UsageWindow) =>
     Date.parse(window.readAt ?? "") > since && !(Date.parse(window.resetsAt) <= Date.now());
-  const freshLive = () => (liveQuotaWindows.get(id) ?? []).filter(isFresh);
-  const liveResult = (updates: UsageWindow[]): FreshUsageProviderPollResult => {
+  const freshLive = () => (liveQuotaWindows.get(id) ?? []).filter(window => receivedAt(window) > since && !(Date.parse(window.resetsAt) <= Date.now()));
+  const prior = provider === "claude" && instance.isDefault
+    ? context.previousSnapshot?.extraUsage.find(extra => extra.provider === "claude") : undefined;
+  const revision = accountAuthRevision.get(id);
+  // A native probe can replace a cached reading with an email-less CLI
+  // fallback. Check the reading being merged on each side of that probe.
+  const needsDiskEmail = () => prior && !quotaReads.get(id)?.reading.accountEmail?.trim();
+  const liveResult = (updates: UsageWindow[], diskEmail?: string): FreshUsageProviderPollResult => {
     const reading = quotaReads.get(id)?.reading;
     const windows = mergeQuotaWindows(reading?.windows ?? previous, liveQuotaWindows.get(id) ?? updates);
     if (provider === "codex") {
@@ -1395,11 +1457,12 @@ async function pollNativeInstance(
         spendControlReached: codexMetadata.get(id)?.spendControlReached,
       };
     }
-    const extraUsage = reading?.extraUsage ?? (instance.isDefault
-      ? context.previousSnapshot?.extraUsage.find((extra) => extra.provider === "claude") : undefined);
+    const accountEmail = reading?.accountEmail?.trim() || diskEmail;
+    const extraUsage = reading?.extraUsage ?? (sameClaudeDefault(context.previousSnapshot, instance, accountEmail) ? prior : undefined);
     const overage = windows.find((window) => window.windowType === "monthly");
     return {
       source: "cli", errors: [], windows, freshWindowCount: updates.length,
+      accountEmail,
       extraUsage: overage && extraUsage ? { ...extraUsage, utilization: overage.percentUsed } : extraUsage,
     };
   };
@@ -1407,7 +1470,9 @@ async function pollNativeInstance(
     // A busy chat may report only one limit forever. Both Smart Balance
     // windows must have been measured within this account's poll interval.
     const live = freshLive();
-    const candidate = live.length ? liveResult(live) : cached?.reading;
+    const diskEmail = live.length && needsDiskEmail() ? await currentClaudeEmail(instance) : undefined;
+    if (revision !== accountAuthRevision.get(id)) return null;
+    const candidate = live.length ? liveResult(live, diskEmail) : cached?.reading;
     // A full Codex read may advertise just one window. A sparse push by
     // itself cannot establish that the other window is unavailable.
     if (candidate?.windows.length) {
@@ -1430,9 +1495,12 @@ async function pollNativeInstance(
   }
   const result = await measureUsagePhase(logger, {
     provider, phase: provider === "codex" ? "account/rateLimits/read" : "get_usage", reason: context.reason,
-  }, () => readNativeQuota(provider, instance, logger, knownLogin, context.signal));
+  }, () => readNativeQuota(provider, instance, logger, knownLogin, context.signal, explicitRefresh));
   const newer = freshLive();
-  if (newer.length && (!result || result.login === "ok")) return liveResult(newer);
+  if (newer.length && (!result || result.login === "ok")) {
+    const diskEmail = needsDiskEmail() ? await currentClaudeEmail(instance) : undefined;
+    return revision === accountAuthRevision.get(id) ? liveResult(newer, diskEmail) : null;
+  }
   if (!result) return { disposition: "preserve_previous", windows: [], errors: [], source: "cli" };
   if (result.noPlan || (result.login === "signed_out" && !knownLogin)) {
     return { disposition: "not_signed_in", windows: [], errors: [] };
@@ -4788,14 +4856,14 @@ export function createUsageTrackingService({
 
   // A turn may arrive while another provider or the ledger is still polling.
   // Apply it again just before publication so a delayed snapshot cannot undo it.
-  function withLiveTurn(snapshot: UsageSnapshot, id: string, since: number): UsageSnapshot {
+  function withLiveTurn(snapshot: UsageSnapshot, id: string, since: number, diskEmail?: string | null): UsageSnapshot {
     const provider = id.startsWith("codex:") ? "codex" : "claude";
     const instance = readQuotaInstances(provider).find((candidate) => usageAccountId({ provider, instanceId: candidate.id }) === id);
     if (!instance) return snapshot;
     const metadata = codexMetadata.get(id);
     const spend = instance.isDefault && metadata?.spendControlReached !== undefined
       ? { spendControlReached: metadata.spendControlReached } : {};
-    const updates = liveQuotaWindows.get(id)?.filter((window) => Date.parse(window.readAt ?? "") >= since);
+    const updates = liveQuotaWindows.get(id)?.filter((window) => receivedAt(window) >= since);
     let accounts = snapshot.accounts ?? [];
     if (!updates?.length) {
       if (!metadata || !accounts.some((entry) => entry.id === id)) return snapshot;
@@ -4832,10 +4900,13 @@ export function createUsageTrackingService({
     // A turn reports utilization, but only get_usage supplies monetary amounts.
     // Keep the provider-wide card tied to the default account.
     const overage = updates.find((window) => window.windowType === "monthly");
-    const extraUsage = provider === "claude" && overage && instance.isDefault
-      ? snapshot.extraUsage.map((extra) => extra.provider === "claude"
-        ? { ...extra, utilization: overage.percentUsed } : extra)
-      : snapshot.extraUsage;
+    let extraUsage = snapshot.extraUsage;
+    if (provider === "claude" && instance.isDefault && overage) {
+      const email = quotaReads.get(id)?.reading.accountEmail?.trim() || diskEmail;
+      extraUsage = sameClaudeDefault(snapshot, instance, email)
+        ? extraUsage.map(extra => extra.provider === "claude" ? { ...extra, utilization: overage.percentUsed } : extra)
+        : extraUsage.filter(extra => extra.provider !== "claude");
+    }
     const previous = snapshot.providerStatus?.[provider];
     const updatedAt = nowIso();
     providerLastSuccess[provider] = updatedAt;
@@ -4862,8 +4933,25 @@ export function createUsageTrackingService({
       providerFailureCount[provider] = 0;
       providerNextRetryAtMs[provider] = 0;
     }
-    const updated = withLiveTurn(lastSnapshot, id, Date.now() - nextPollDelayMs());
-    if (updated !== lastSnapshot) publishSnapshot(updated);
+    const apply = (email?: string) => {
+      const updated = withLiveTurn(lastSnapshot, id, Date.now() - nextPollDelayMs(), email);
+      if (updated !== lastSnapshot) publishSnapshot(updated);
+    };
+    // A live turn can beat the first native read after restart. Only the
+    // default account's monetary card needs an identity check on disk.
+    const live = liveQuotaWindows.get(id);
+    if (provider === "claude" && !quotaReads.get(id)?.reading.accountEmail?.trim()
+      && live?.some(window => window.windowType === "monthly")
+      && lastSnapshot.extraUsage.some(extra => extra.provider === "claude")) {
+      const primary = readQuotaInstances("claude").find(instance => instance.isDefault);
+      if (primary && usageAccountId({ provider, instanceId: primary.id }) === id) {
+        void currentClaudeEmail(primary).then(email => {
+          if (!disposed && liveQuotaWindows.get(id) === live && !providersOff().has(provider)) apply(email);
+        });
+        return;
+      }
+    }
+    apply();
   };
   liveQuotaListeners.add(onLiveQuota);
 
@@ -5548,13 +5636,18 @@ export function createUsageTrackingService({
         const pacingByProvider = calculatePacingByProvider(allWindows);
         const extraUsage: ExtraUsage[] = [];
         const claudePoll: UsageProviderPollResult | undefined = claudePollEntry?.result;
+        let claudeEmail = claudeResult.accountEmail?.trim();
         if (claudeResult.extraUsage) extraUsage.push(claudeResult.extraUsage);
         else if (
           !claudePollEntry?.absent && !claudePoll?.absentAccounts?.some((account) => account.isDefault)
           && (claudePollEntry?.skipped || providerStatus.claude?.state === "stale" || providerStatus.claude?.state === "unauthed")
         ) {
           const previousClaudeExtra = lastSnapshot.extraUsage.find((extra) => extra.provider === "claude");
-          if (previousClaudeExtra) extraUsage.push(previousClaudeExtra);
+          if (previousClaudeExtra) {
+            const primary = readQuotaInstances("claude").find(instance => instance.isDefault);
+            claudeEmail ||= await currentClaudeEmail(primary);
+            if (sameClaudeDefault(lastSnapshot, primary, claudeEmail)) extraUsage.push(previousClaudeExtra);
+          }
         }
         const costsLastPolledAt = lastSnapshot.costsLastPolledAt;
         const dailyUsage7d: Partial<Record<UsageProvider, number[]>> = { ...cachedDaily7d };
@@ -5616,6 +5709,7 @@ export function createUsageTrackingService({
         attachAccountLogins(accounts, readQuotaInstances);
 
         const snapshot: UsageSnapshot = {
+          claudeDefaultAccountId: defaultAccountIdByProvider.get("claude"),
           windows: allWindows,
           ...(accounts.length ? { accounts } : {}),
           ...(typeof spendControlReached === "boolean" ? { spendControlReached } : {}),
@@ -5632,9 +5726,14 @@ export function createUsageTrackingService({
           errors,
         };
 
+        const defaultId = snapshot.claudeDefaultAccountId;
+        if (!claudeEmail && defaultId && extraUsage.some(extra => extra.provider === "claude")
+          && liveQuotaWindows.get(defaultId)?.some(window => window.windowType === "monthly" && receivedAt(window) >= refreshStartedAt)) {
+          claudeEmail = await currentClaudeEmail(readQuotaInstances("claude").find(instance => instance.isDefault));
+        }
         let latest = snapshot;
         for (const id of liveQuotaWindows.keys()) {
-          if (!off.has(id.startsWith("codex:") ? "codex" : "claude")) latest = withLiveTurn(latest, id, refreshStartedAt);
+          if (!off.has(id.startsWith("codex:") ? "codex" : "claude")) latest = withLiveTurn(latest, id, refreshStartedAt, claudeEmail);
         }
         if (disposed) return lastSnapshot;
         const published = publishSnapshot(latest);
@@ -5706,19 +5805,27 @@ export function createUsageTrackingService({
       if (provider === "claude" || provider === "codex") {
         providerFailureCount[provider] = 0;
         providerNextRetryAtMs[provider] = 0;
-        const changed = provider === "codex" && instanceIds
+        const changed = instanceIds
           ? new Set(instanceIds.map((instanceId) => usageAccountId({ provider, instanceId }))) : null;
         for (const map of [quotaBackoff, accountRateLimits]) {
           for (const id of map.keys()) if (changed ? changed.has(id) : id.startsWith(`${provider}:`)) map.delete(id);
         }
-        for (const instance of readQuotaInstances(provider)) {
-          const id = usageAccountId({ provider, instanceId: instance.id });
-          if (changed && !changed.has(id)) continue;
+        const instances = new Map(readQuotaInstances(provider).map(instance =>
+          [usageAccountId({ provider, instanceId: instance.id }), instance]));
+        // The store can already have removed an account before its last probe resolves.
+        const targets = changed ?? new Set([...instances.keys(), ...quotaReads.keys(), ...quotaInFlight.keys(), ...liveQuotaWindows.keys()]);
+        for (const id of targets) {
+          if (!id.startsWith(provider + ":")) continue;
+          const instance = instances.get(id);
           const reading = quotaReads.get(id)?.reading;
           const recent = recentAfterLoginReads.get(id);
           const justRechecked = recent && recent.until > Date.now() && recent.reading === reading;
           recentAfterLoginReads.delete(id);
-          if (justRechecked || (provider === "claude" && !reading?.noPlan && reading?.accountEmail && reading.accountEmail === instance.account?.email)) continue;
+          if (provider === "codex" && justRechecked) continue;
+          if (provider === "claude") {
+            if (instance) resetClaudeCliProbeBackoff(scopedConfigHome(provider, instance));
+            quotaInFlight.delete(id);
+          }
           quotaReads.delete(id);
           liveQuotaWindows.delete(id);
           advanceAuthRevision(id);
