@@ -6078,6 +6078,7 @@ export async function createAdeRuntime(args: {
     });
     teardown.push(() => unregisterCloudExternalApprovalHooks());
 
+    let dailyAnalyticsStopped = false;
     let lastDailyAnalyticsDay: string | null = null;
     let dailyAnalyticsInFlight: Promise<void> | null = null;
     let usageTrackingService: ReturnType<typeof attachSharedUsageTrackingScope>;
@@ -6125,6 +6126,7 @@ export async function createAdeRuntime(args: {
       {
         key: `${projectId}:${projectRoot}`,
         db,
+        dbPath: paths.dbPath,
         projectRoot,
         logger,
         disabledProviders: () => disabledProviderSet(projectConfigService.getEffective().ai),
@@ -6132,7 +6134,7 @@ export async function createAdeRuntime(args: {
           pushEvent("runtime", { type: "usage", snapshot });
           // A chat waiting out a usage limit may resume early on this reading.
           agentChatService?.noteUsageSnapshot?.(snapshot);
-          if (!productAnalyticsService.getStatus().effective || dailyAnalyticsInFlight) return;
+          if (dailyAnalyticsStopped || dailyAnalyticsInFlight || !productAnalyticsService.getStatus().effective) return;
           const target = completedDailyUsageAnalyticsTarget();
           if (!target || lastDailyAnalyticsDay === target.day) return;
           const current = Promise.resolve()
@@ -6140,11 +6142,10 @@ export async function createAdeRuntime(args: {
               // Report the last completed local day. Capturing the in-progress
               // "today" bucket on the first poll systematically missed providers,
               // models, and actions used later in the day.
-              const stats = await usageTrackingService.getAdeUsageStats({
-                preset: "today",
-                until: target.occurredAt,
-                scope: "project",
-              });
+              if (dailyAnalyticsStopped || !productAnalyticsService.getStatus().effective) return;
+              const stats = await usageTrackingService.getDailyProjectUsageStats(target.occurredAt);
+              // The project can close or consent can change during the database read.
+              if (dailyAnalyticsStopped || !productAnalyticsService.getStatus().effective) return;
               captureDailyUsageAnalytics({
                 analytics: productAnalyticsService,
                 stats,
@@ -6162,6 +6163,7 @@ export async function createAdeRuntime(args: {
               lastDailyAnalyticsDay = target.day;
             })
             .catch((error) => {
+              if (dailyAnalyticsStopped && error instanceof Error && error.name === "AbortError") return;
               logger.debug("product_analytics.daily_summary_failed", {
                 errorKind: error instanceof Error ? error.name : "unknown",
               });
@@ -6206,7 +6208,12 @@ export async function createAdeRuntime(args: {
     }
     // Detaches this project. The shared poller keeps running for the scopes
     // that are still open and shuts down only with the last one.
-    teardown.push(() => usageTrackingService.dispose());
+    teardown.push(() => {
+      dailyAnalyticsStopped = true;
+      usageTrackingService.dispose();
+      // Let the reader release its WAL snapshot before the final database checkpoint.
+      return dailyAnalyticsInFlight;
+    });
     const storageInsightsService = createStorageInsightsService({
       projectRoot,
       adeHome: resolveMachineAdeLayout().adeDir,

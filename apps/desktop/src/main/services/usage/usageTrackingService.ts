@@ -189,6 +189,7 @@ import {
 } from "./accountUsageRollupStore";
 import {
   collectAdeDatabaseUsageStats,
+  collectAdeDatabaseUsageStatsAsync,
   collectDatabaseActivityDays,
   readActivityDatabaseId,
   type AdeDatabaseUsageStats,
@@ -3303,6 +3304,8 @@ export type UsageTrackingProjectScopeInput = {
   key: string;
   projectRoot?: string | null;
   db?: AdeDb | null;
+  /** Host-owned path for the daily read. Never accepted from usage requests. */
+  dbPath?: string;
   logger?: Logger;
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
   /** Receives every snapshot the shared tracker publishes. */
@@ -3858,6 +3861,7 @@ export function createUsageTrackingService({
     onUpdate?: (snapshot: UsageSnapshot) => void;
     disabledProviders?: () => ReadonlySet<string>;
     rollupStore: AccountUsageRollupStore;
+    dailyReads: AbortController;
   };
 
   const makeScope = (input: UsageTrackingProjectScopeInput): AttachedScope => {
@@ -3865,6 +3869,7 @@ export function createUsageTrackingService({
     const scopeDb = input.db ?? null;
     return {
       key: input.key,
+      dailyReads: new AbortController(),
       projectRoot: input.projectRoot ?? null,
       db: scopeDb,
       logger: scopeLogger,
@@ -6300,6 +6305,7 @@ export function createUsageTrackingService({
   async function getAdeUsageStats(
     args: GetAdeUsageStatsArgs = {},
     forScope: AttachedScope = defaultScope,
+    dailyRead?: { dbPath: string; signal: AbortSignal },
   ): Promise<AdeUsageStats> {
     const nowMs = Date.now();
     const scope = normalizeScope(args.scope);
@@ -6333,7 +6339,9 @@ export function createUsageTrackingService({
     const stats = collectAdeUsageStats({
       snapshot,
       githubStats: githubCached,
-      databaseStats: collectDatabaseStatsForRange(range, forScope.db),
+      databaseStats: dailyRead && forScope.db
+        ? await collectAdeDatabaseUsageStatsAsync(forScope.db, range, { ...dailyRead, logger: forScope.logger })
+        : collectDatabaseStatsForRange(range, forScope.db),
       args,
       nowMs,
     });
@@ -6619,7 +6627,10 @@ export function createUsageTrackingService({
 
   function attachProjectScope(input: UsageTrackingProjectScopeInput) {
     const scope = makeScope(input);
+    attachedScopes.get(scope.key)?.dailyReads.abort();
     attachedScopes.set(scope.key, scope);
+    const dailySignal = AbortSignal.any([serviceAbortController.signal, scope.dailyReads.signal]);
+    const dbPath = input.dbPath;
     let detached = false;
 
     const scopeStop = (): void => {
@@ -6639,6 +6650,17 @@ export function createUsageTrackingService({
       consumeResetCredit,
       consumeOwnResetCredit,
       getAdeUsageStats: (args: GetAdeUsageStatsArgs = {}) => getAdeUsageStats(args, scope),
+      // Only the completed-day report pays for a separate SQLite reader.
+      getDailyProjectUsageStats: async (until: string) => {
+        dailySignal.throwIfAborted();
+        const stats = await getAdeUsageStats(
+          { preset: "today", until, scope: "project" },
+          scope,
+          dbPath && dbPath !== ":memory:" ? { dbPath, signal: dailySignal } : undefined,
+        );
+        dailySignal.throwIfAborted();
+        return stats;
+      },
       getTurnUsageSummary: (args: GetTurnUsageSummaryArgs = {}) => getTurnUsageSummary(args, scope),
       getCostBreakdown: (args: GetAdeUsageCostBreakdownArgs) => getCostBreakdown(args, scope),
       getModelDetail: (args: GetAdeUsageModelDetailArgs) => getModelDetail(args, scope),
@@ -6665,6 +6687,7 @@ export function createUsageTrackingService({
       dispose: (): void => {
         if (detached) return;
         detached = true;
+        scope.dailyReads.abort();
         scopeStop();
         if (attachedScopes.get(scope.key) === scope) attachedScopes.delete(scope.key);
         const rootKey = scopeRootKey(scope.projectRoot);
@@ -6683,7 +6706,7 @@ export function createUsageTrackingService({
     noteQuotaDemand,
     consumeResetCredit,
     consumeOwnResetCredit,
-    getAdeUsageStats,
+    getAdeUsageStats: (args: GetAdeUsageStatsArgs = {}) => getAdeUsageStats(args),
     getTurnUsageSummary: (args: GetTurnUsageSummaryArgs = {}) => getTurnUsageSummary(args),
     getCostBreakdown: (args: GetAdeUsageCostBreakdownArgs) => getCostBreakdown(args),
     getModelDetail: (args: GetAdeUsageModelDetailArgs) => getModelDetail(args),
