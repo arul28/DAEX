@@ -1679,7 +1679,12 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
         runtime.beforeAgent = undefined;
         record.provider = ready.provider ?? record.provider;
         record.snapshot.modelId = ready.modelId ?? record.snapshot.modelId;
-        if (ready.chat && (ready.chat.create.provider !== record.chat?.create.provider || ready.chat.create.modelId !== record.chat?.create.modelId)) {
+        // A key saved during sign-in can change the route without changing the model.
+        if (ready.chat && (ready.chat.create.provider !== record.chat?.create.provider
+          || ready.chat.create.modelId !== record.chat?.create.modelId
+          || ready.chat.create.credentialId !== record.chat?.create.credentialId
+          || ready.chat.create.presetId !== record.chat?.create.presetId
+          || ready.chat.create.instanceId !== record.chat?.create.instanceId)) {
           record.chat = ready.chat;
         }
         if (ready.cli) record.cli = ready.cli;

@@ -382,7 +382,10 @@ function AccountSignInSheet({
 
   if (terminalId) return (
     <ClaudeTerminalSignInSheet pin={pin} machineName={machineName} instanceId={terminalId}
-      expectedEmail={expectedAccount} onClose={ok => onClose(changedRef.current || ok, ok)} />
+      expectedEmail={expectedAccount} onClose={(ok, savedKey) => {
+        if (ok || savedKey) changedRef.current = true;
+        onClose(changedRef.current, ok);
+      }} />
   );
   return (
     <SignInSheetFrame

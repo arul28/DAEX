@@ -79,6 +79,11 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   /// The server's line about what the wait costs. Nil, or a nil sentence, shows nothing.
   let charge: Charge?
 
+  // Charge and explanatory copy can change during the same sign-in.
+  var attemptIdentity: [String?] {
+    [provider, kind, signInId, jobId, url, userCode, expiresAt.map { String($0) }]
+  }
+
   struct FreeModel: Decodable, Equatable {
     let modelId: String
     let label: String
@@ -380,13 +385,14 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
 
   private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free, credentialId }
 
-  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?) {
+  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?, credentialId: String? = nil) {
     self.id = id
     self.displayName = displayName
     self.reasoningTiers = reasoningTiers
     self.defaultReasoningEffort = defaultReasoningEffort
     self.fast = fast
     self.free = free
+    self.credentialId = credentialId
   }
 
   init(from decoder: Decoder) throws {

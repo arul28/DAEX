@@ -60,6 +60,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   setPlatform(originalPlatform);
   clearKeptKeychainAnswers();
@@ -132,17 +133,24 @@ describe("per-account credential reads", () => {
     expect(mockState.spawn).not.toHaveBeenCalled();
   });
 
-  it("reports a Keychain-only Claude login from item attributes without requesting the secret", async () => {
+  it.each(["", "custom", "isolated"])("checks Claude Keychain attributes in the active login home (%s)", async mode => {
     setPlatform("darwin");
     fileReader({});
     mockState.spawn.mockImplementation(() => fakeSecurityChild(""));
 
+    const home = path.join(os.tmpdir(), "claude-host");
+    vi.stubEnv("ADE_HOME", home);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", mode ? path.join(home, "custom") : "");
+    vi.stubEnv("ADE_RUNTIME_PROFILE", "embedded");
+    vi.stubEnv("ADE_EMBEDDED_PROVIDER_LOGINS", mode === "isolated" ? "isolated" : "shared");
     const { claude } = await buildProviderConnections([]);
 
     expect(claude.sources[0]).toEqual({ kind: "local-credentials", detected: true, source: "macos-keychain" });
     expect(mockState.spawn).toHaveBeenCalledTimes(1);
     expect(mockState.spawn.mock.calls[0]?.[1]).toEqual([
-      "find-generic-password", "-a", expect.any(String), "-s", "Claude Code-credentials",
+      "find-generic-password", "-a", expect.any(String), "-s",
+      claudeKeychainServiceName(mode === "isolated" ? path.join(home, "provider-homes", "claude", "default")
+        : mode ? path.join(home, "custom") : undefined),
     ]);
   });
 

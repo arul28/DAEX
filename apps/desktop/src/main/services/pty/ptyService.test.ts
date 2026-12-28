@@ -1146,22 +1146,12 @@ describe("ptyService", () => {
       expect(opts?.env?.CLAUDE_CONFIG_DIR).toBe(WORK_HOME);
     });
 
-    it.each(["claude", "codex"] as const)("keeps a private %s login out of agent work and ad proofs", async (provider) => {
-      const { service, mockPty, sessionService } = createHarness();
-      const activity = vi.fn();
-      service.onCliTurnActivity(activity);
-      const { sessionId, ptyId } = await service.create({
+    it.each(["claude", "codex"] as const)("rejects private %s logins on the Work terminal path", async (provider) => {
+      const { service } = createHarness();
+      await expect(service.create({
         laneId: "lane-1", title: "Sign in", cols: 80, rows: 24, toolType: provider,
-        command: provider, args: provider === "claude" ? ["auth", "login"] : ["login"],
-      }, { authOnly: true });
-      service.write({ ptyId, data: "code\r", inputOrigin: { clientId: "desktop" } });
-      mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07ctrl+c to stop");
-      expect(service.reportCliTurnHookEvent({ sessionId, provider, payload: { hook_event_name: "UserPromptSubmit" } })).toBe(false);
-      expect(sessionService.get(sessionId)).toMatchObject({ tracked: false, transcriptPath: "" });
-      expect(service.listBusyFacts()).toMatchObject([{ authOnly: true, foregroundArgs: null }]);
-      expect(service.getTrackedCliTurn(sessionId)).toBeNull();
-      expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
-      expect(activity).not.toHaveBeenCalled();
+      }, { authOnly: true })).rejects.toThrow("cannot be attached to Work");
+      expect(service.listBusyFacts()).toEqual([]);
     });
 
     it.each(["person", "agent"] as const)("attributes an argv prompt only on a confirmed %s launch", async (actor) => {

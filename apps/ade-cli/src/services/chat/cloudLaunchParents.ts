@@ -403,10 +403,10 @@ export function createCloudLaunchParents(deps: {
         laneName: launch.laneName ?? null,
         signIn: waiting,
       } : null;
-      const signature = JSON.stringify(cloudLaunchSignIn ?? [terminal, launch.cloud?.machineKey]);
+      const signature = JSON.stringify(cloudLaunchSignIn ?? [terminal, launch.cloud?.machineKey, login?.provider, login?.kind, login?.expiresAt]);
       const previous = waitingForLogin.get(childId);
       const changed = previous?.parentSessionId !== parentSessionId || previous.signature !== signature;
-      if (previous && (!waiting || previous.parentSessionId !== parentSessionId || (privateLogin && changed))) {
+      if (previous && (!waiting || changed)) {
         waitingForLogin.delete(childId);
         chats.router?.mirrorChildPendingInput?.({ kind: "resolved", parentSessionId: previous.parentSessionId, childSessionId: childId, childItemId, resolution: "cancelled" });
       }

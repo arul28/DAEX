@@ -13,10 +13,7 @@ import {
   type CloudLaunchParentLinkResult,
 } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
 import { CloudDeclined } from "../../../../desktop/src/main/services/adeCloud/cloudAgentActions";
-import {
-  chatLaunchAlreadyStartedMessage,
-  isChatLaunchAlreadyStartedMessage,
-} from "../../../../desktop/src/shared/chatLaunch";
+import { chatLaunchAlreadyStartedMessage, isChatLaunchAlreadyStartedMessage } from "../../../../desktop/src/shared/chatLaunch";
 import { APPLE_PLAN_CARD_METADATA_KEY } from "../../../../desktop/src/shared/applePlan";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
@@ -159,8 +156,8 @@ it.each(["claude", "codex"])("links a %s Cloud CLI and updates the parent's sign
     parentSessionId: PARENT, childSessionId: LAUNCH, provider, ...cli,
   }));
   const launch = { launchId: LAUNCH, kind: "cli", phase: "running", laneName: "Fix", agentStarted: false };
-  const update = (userCode: string | null, machineKey?: string) => parents.launchChanged({
-    ...launch, cloud: { instanceId: "vm", machineKey, signIn: userCode ? { provider, userCode } : null },
+  const update = (userCode: string | null, machineKey?: string, next = provider) => parents.launchChanged({
+    ...launch, cloud: { instanceId: "vm", machineKey, signIn: userCode ? { provider: next, userCode } : null },
   } as never, false);
   const waiting = () => here.service.router.collectExternalChildPendingInputs!(PARENT);
   const received = (count: number) => vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenCalledTimes(count));
@@ -177,10 +174,15 @@ it.each(["claude", "codex"])("links a %s Cloud CLI and updates the parent's sign
     : { cloudLaunchSignIn: { signIn: { userCode: "PRIVATE-LOGIN-CODE" } } };
   expect(waiting()).toMatchObject([{ request: { providerMetadata } }]);
   if (terminal) expect(JSON.stringify(waiting())).not.toContain("PRIVATE-LOGIN-CODE");
-  await received(terminal ? 3 : 2);
+  await received(3);
+  update("next", undefined, terminal ? "codex" : "claude");
+  await received(5);
+  expect(waiting()).toMatchObject([{ request: { providerMetadata: terminal
+    ? { cloudLaunchSignIn: { signIn: { provider: "codex", userCode: "next" } } }
+    : { claude_cloud_sign_in: { instanceId: "vm" } } } }]);
   update(null);
   expect(waiting()).toEqual([]);
-  await received(terminal ? 4 : 3);
+  await received(6);
 });
 
 const openCard = (childItemId: string, childTurnId: string, plainQuestion?: string): ExternalChildPendingInputEvent => ({

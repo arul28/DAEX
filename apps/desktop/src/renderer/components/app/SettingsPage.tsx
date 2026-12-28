@@ -120,7 +120,7 @@ export function SettingsPage({
   // keeps the single bound-machine view it always had.
   const requestedMachine = searchParams.get("machine");
   const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
-  const legacyCloudClaude = requestedMachine === ADE_CLOUD_PLACE_ID && openProvider === "claude";
+  const legacyCloudClaude = (requestedMachine === ADE_CLOUD_PLACE_ID || tabParam === "cloud") && openProvider === "claude";
   const machineParam = legacyCloudClaude ? null : requestedMachine;
   const linksLaneRow = searchParams.has("lane");
   const machinesEnabled = !isWebClientMode();

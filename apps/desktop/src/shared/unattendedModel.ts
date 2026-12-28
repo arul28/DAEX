@@ -1,10 +1,10 @@
-import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "./modelRegistry";
+import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, resolveModelAlias, resolveChatProviderForDescriptor } from "./modelRegistry";
 
 export const UNATTENDED_CLAUDE_NOTICE =
   "Standalone automations and always-on Scouts can’t use a Claude subscription. Use an Anthropic API key, Bedrock, Vertex AI, a custom endpoint or another provider.";
 
 export function usesClaudeCode(modelId: string): boolean {
-  const descriptor = getModelById(modelId);
+  const descriptor = getModelById(modelId) ?? resolveModelAlias(modelId);
   return !!descriptor && resolveChatProviderForDescriptor(descriptor).provider === "claude";
 }
 

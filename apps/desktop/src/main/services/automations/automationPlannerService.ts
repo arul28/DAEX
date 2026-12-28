@@ -41,7 +41,7 @@ import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../
 import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { usesClaudeCode } from "../../../shared/unattendedModel";
 import { unattendedClaudeRefusal } from "../bots/unattendedClaude";
-import { resolveAutomationModelRoute } from "./automationModelRoute";
+import { automationLaunchProblem, resolveAutomationModelRoute } from "./automationModelRoute";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeAutomationAgentLimits,
@@ -943,6 +943,13 @@ function normalizeDraft(args: {
       if (!domain || !actionName) {
         issues.push({ level: "error", path: `actions[${idx}].adeAction`, message: "ade-action requires domain and action." });
         continue;
+      }
+      try {
+        const problem = automationLaunchProblem(domain, actionName, adeAction?.args,
+          (laneId) => resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId));
+        if (problem) issues.push({ level: "error", path: `actions[${idx}].adeAction.args`, message: problem });
+      } catch (error) {
+        issues.push({ level: "error", path: `actions[${idx}].adeAction.args`, message: getErrorMessage(error) });
       }
       const missing = args.adeActionStepProblem?.(domain, actionName) ?? null;
       if (missing) issues.push({ level: "error", path: `actions[${idx}].adeAction`, message: missing });

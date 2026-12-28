@@ -3851,8 +3851,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (existing) {
       existing.childMachineKey = child.machineKey;
       existing.lastSeenAt = now();
-      const wasPeer = existing.fromPeer;
-      existing.fromPeer = card.fromPeer;
+      const changed = existing.fromPeer !== card.fromPeer || existing.description !== card.description
+        || existing.eventKind !== card.eventKind || existing.requestKind !== card.requestKind
+        || JSON.stringify(existing.request) !== JSON.stringify(card.request);
+      Object.assign(existing, card, { parentSessionId, childProjectRoot: "" });
+      if (changed) delete existing.shownRuntime;
       // Only suppress repeat pushes when the live coordinator runtime already
       // accepted this card; if the parent was promoted/warmed since the first
       // push or its runtime booted/restarted, re-emit cleanly now.
@@ -3862,7 +3865,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         delete existing.shownRuntime;
         return "delivered";
       }
-      if (existing.shownRuntime?.deref() === located.runtime && wasPeer === card.fromPeer) return "delivered";
+      if (existing.shownRuntime?.deref() === located.runtime && !changed) return "delivered";
       await showMirroredCard(toMirrorOpenEvent(existing), child.parentScope);
       return "delivered";
     }

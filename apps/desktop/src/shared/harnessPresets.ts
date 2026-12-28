@@ -122,6 +122,10 @@ export type HarnessPresetSource =
   | { kind: "subscription"; provider: HarnessPresetSubscriptionProvider }
   | { kind: "opencode"; providerId: string };
 
+export function isClaudeSubscriptionSource(source: HarnessPresetSource | null | undefined): boolean {
+  return (source?.kind === "account" || source?.kind === "subscription") && source.provider === "claude";
+}
+
 export type HarnessPresetSourceKind = HarnessPresetSource["kind"];
 
 /**

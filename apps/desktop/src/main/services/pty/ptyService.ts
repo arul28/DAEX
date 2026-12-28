@@ -94,7 +94,7 @@ import { noteLiveTurn, plannedStopRecordedFor, registerPlannedStopCliSource } fr
 import { trackedCliReopensAfterRestart } from "../../../shared/cliChildSession";
 import { CLI_NOT_REOPENED_NOTICE, isCliRestartMessage } from "../../../shared/chatAutoResume";
 import { createCliTurnRecorder, recordCliSessionsToReopen, resetCliCrashReopenCount, type CliReopenEntry } from "./cliReopenAfterRestart";
-import { createAuthTerminals, denyAuthTerminal, newAuthTerminalId } from "./authTerminals";
+import { createAuthTerminals, denyAuthTerminal } from "./authTerminals";
 import { ensureNodePtySpawnHelperExecutable } from "./nodePtySpawnHelper";
 import { CODEX_LARGE_PASTE_CHARS, codexComposerPasteState } from "./codexPasteSubmit";
 import { remoteWorkLaneIdFor } from "../remoteWork/remoteWorkCopyService";
@@ -10406,17 +10406,9 @@ export function createPtyService({
         authOnly?: boolean;
       } = {},
     ): Promise<PtyCreateResult> {
-      // createAuthTerminal always builds a lane-free request. Its pinned Claude
-      // process uses the private exchange, never Work's stream or session map.
-      // An internal Work login for a specific lane retains the untracked PTY
-      // lifecycle, but gets the same RPC protection and no caller-supplied argv.
       if (internal.authOnly) {
-        if (!args.laneId) return authTerminals.create(args);
-        const { laneId, title, cols, rows, toolType } = args;
-        if (toolType !== "claude" && toolType !== "codex") throw new Error("Unsupported sign-in provider.");
-        if (args.sessionId) throw new Error("A private sign-in needs its own terminal.");
-        args = { laneId, title, cols, rows, toolType, tracked: false,
-          command: toolType, args: toolType === "claude" ? ["auth", "login"] : ["login"] };
+        if (args.laneId || args.sessionId) throw new Error("A private sign-in cannot be attached to Work.");
+        return authTerminals.create(args);
       }
       denyAuthTerminal(args);
       const signInRelaunch = internal.signInRelaunch ?? null;
@@ -10461,6 +10453,12 @@ export function createPtyService({
           presetId: runtimeCliLaunch.presetId ?? null,
           credentialId: runtimeCliLaunch.credentialId ?? null,
         });
+      }
+      if (runtimeCliLaunch?.automationId && runtimeCliLaunch.provider === "claude") {
+        const { unattendedClaudeTurnRefusal } = await import("../bots/unattendedClaude");
+        const plan = resolveTrackedCliPreset("claude", runtimeCliLaunch)?.preset;
+        const refusal = await unattendedClaudeTurnRefusal("claude", { ...process.env, ...plan?.env }, worktreePath);
+        if (refusal) throw new Error(refusal);
       }
       const runtimeUserMcp = runtimeCliLaunch
         ? await resolveTrackedCliUserMcp({
@@ -10584,11 +10582,11 @@ export function createPtyService({
         };
       }
 
-      const ptyId = internal.authOnly ? newAuthTerminalId() : randomUUID();
-      const sessionId = internal.authOnly ? newAuthTerminalId() : existingSession?.id ?? (requestedSessionId || randomUUID());
+      const ptyId = randomUUID();
+      const sessionId = existingSession?.id ?? (requestedSessionId || randomUUID());
       const startedAt = new Date().toISOString();
       // Sign-in terminals never create tracked transcripts or uploadable CLI copies.
-      const tracked = !internal.authOnly && (existingSession?.tracked ?? args.tracked !== false);
+      const tracked = existingSession?.tracked ?? args.tracked !== false;
       const toolTypeHint = normalizeToolType(args.toolType ?? existingSession?.toolType ?? null);
       // Reaching here always spawns a NEW PTY/process — the live-attach case
       // returned above — so resuming a tracked CLI session whose PTY is gone
@@ -11987,7 +11985,6 @@ export function createPtyService({
       // sent now (DAEX's own reopen message, a later prompt) never names it.
       const cliTitleLockedAtLaunch = Boolean(existingSession && !freshRun && cliSessionHasFirstPromptTitle(existingSession));
       const entry: PtyEntry = {
-        authOnly: internal.authOnly,
         pty,
         laneId,
         laneWorktreePath: worktreePath,

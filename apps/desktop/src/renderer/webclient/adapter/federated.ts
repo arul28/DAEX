@@ -1422,7 +1422,11 @@ export function createFederatedWebAdapter({
     async connect(machineKey: string, options?: MachineConnectOptions): Promise<MachineConnectResult> {
       const key = typeof machineKey === "string" ? machineKey.trim() : "";
       if (!key) return { ok: false, reason: "invalid", machineKey: "", message: `${BRAND.NAME} needs to know which computer to reach.` };
-      const listed = accountMachineFor(key);
+      let listed = accountMachineFor(key);
+      if (!listed) {
+        await accountClient.loadMachines().catch(() => undefined);
+        listed = accountMachineFor(key);
+      }
       if (!listed) {
         return { ok: false, reason: "not_in_account", machineKey: key, message: `That computer is no longer on your ${BRAND.NAME} account.` };
       }

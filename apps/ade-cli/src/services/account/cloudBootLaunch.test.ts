@@ -1209,6 +1209,8 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     const shown = new Promise<void>((resolve) => { show = resolve; });
     let finishSetup!: () => void;
     const setupDone = new Promise<void>((resolve) => { finishSetup = resolve; });
+    const routes: unknown[] = [];
+    const createSession = vi.fn(async () => ({}));
     const sendMessage = vi.fn(async () => { seen.message = settingUp; });
     const createPty = vi.fn(async ({ sessionId }: { sessionId?: string }) => {
       seen.message = settingUp;
@@ -1223,7 +1225,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       logger: { ...logger, debug: () => {}, error: () => {} } as never,
       laneService: { create: async () => ({ id: "lane-cloud-1", name: "Fix it", worktreePath: dir }), delete: removed } as never,
       ptyService: { create: createPty, dispose: vi.fn() },
-      agentChatService: { createSession: async () => ({}), sendMessage, deleteSession: removed, emitAdeCard: async () => {}, subscribeToEvents: () => () => {} } as never,
+      agentChatService: { createSession, sendMessage, deleteSession: removed, emitAdeCard: async () => {}, subscribeToEvents: () => () => {} } as never,
       fetchStartBranch: async () => ({ baseRef: "origin/main", baseSha: "a".repeat(40), fetch: "ok" }),
       planEnvironment: () => ({ hasEnvironment: true, templateId: null, templateName: null }),
       // The server hears the cancel inside the stage, which reports nothing until it ends.
@@ -1258,7 +1260,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
               ] },
               launch: {
                 kind: "cli", cloudFileIntents: [null, "user_prompt"],
-                cli: { workGroup: { id: "grp_tests", name: "Tests" } },
+                cli: { workGroup: { id: "grp_tests", name: "Tests" }, instanceId: "claude", presetId: "custom" },
                 parentGrant: { parentSessionId: "remote:device-a:lead-1", machineKey: "key-a", wakeToken: "token-token-token-token-1234", spawnKind: "subagent" },
               },
             // Claude subscriptions launch through the CLI. Use a provider with
@@ -1281,7 +1283,12 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       }) as unknown as CloudApiClient,
       account: signedInAccount,
       approveHeadless: null,
-      providerReady: async () => signedIn ? "ready" : "missing",
+      providerReady: async (_provider, route) => {
+        routes.push(route);
+        if (!signedIn) return "missing";
+        if (!cli) route?.useStoredKey?.("default");
+        return "ready";
+      },
       typeIntoCli: typed,
       setUpProject: async () => {
         await shown;
@@ -1300,7 +1307,9 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(service.get({ launchId: LAUNCH })?.phase).toBe(phase);
     expect(sendMessage).toHaveBeenCalledTimes(cli ? 0 : sent);
     expect(createPty).toHaveBeenCalledTimes(cli ? 1 : 0);
+    if (!cli && sent) expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ credentialId: "default" }));
     if (cli) {
+      expect(routes[0]).toMatchObject({ cli: true, instanceId: "claude", presetId: "custom" });
       expect(createPty).toHaveBeenCalledWith(expect.objectContaining({
         sessionId: LAUNCH, chatSessionId: LAUNCH, allowNewSessionId: true, workGroup: { id: "grp_tests", name: "Tests" },
         spawnLineage: { parentChatSessionId: "remote:device-a:lead-1", spawnKind: "subagent" },

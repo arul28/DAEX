@@ -1,3 +1,4 @@
+import { parseJsonAuthStatus } from "../ai/authDetector";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -9,7 +10,7 @@ import { refreshClaudeTerminalLogin } from "../providerAccounts/machineProviderL
 import { requirePinnedProviderCli } from "./pinnedProviderCli";
 
 const prefix = "auth-pty-";
-export const newAuthTerminalId = () => prefix + randomUUID();
+const newAuthTerminalId = () => prefix + randomUUID();
 const maxTerminals = 6;
 const bufferLimit = 128 * 1024;
 
@@ -36,13 +37,18 @@ type PrivateTerminal = {
  */
 export function createAuthTerminals(clamp: (cols: number, rows: number) => { cols: number; rows: number }) {
   const terminals = new Map<string, PrivateTerminal>();
-  const dispose = (id: string) => {
+  const onExit = () => disposeAll({ sync: true });
+  const dispose = (id: string, options?: { sync?: boolean }) => {
     const entry = terminals.get(id);
     if (!entry) return;
     terminals.delete(id);
     clearTimeout(entry.expiry);
     entry.output = "";
-    if (entry.exitCode === null) stopLoginPty(entry.pty);
+    if (!terminals.size) process.off("exit", onExit);
+    if (entry.exitCode === null) stopLoginPty(entry.pty, options);
+  };
+  const disposeAll = (options?: { sync?: boolean }) => {
+    for (const id of terminals.keys()) dispose(id, options);
   };
 
   async function create(args: PtyCreateArgs): Promise<PtyCreateResult> {
@@ -57,31 +63,32 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
     delete env.ANTHROPIC_API_KEY;
     delete env.ANTHROPIC_AUTH_TOKEN;
     delete env.CLAUDE_CODE_OAUTH_TOKEN;
+    delete env.CLAUDE_CODE_USE_BEDROCK;
+    delete env.CLAUDE_CODE_USE_VERTEX;
     const ptyId = newAuthTerminalId();
     const pty = spawnLoginPty(cli.command, ["auth", "login"], env, clamp(args.cols, args.rows));
     let observedSignedOut = false;
+    let verifying: ReturnType<PrivateTerminal["verify"]> | undefined;
     const entry: PrivateTerminal = {
       pty, startedAt: Date.now(), output: "", offset: 0, exitCode: null,
       expiry: setTimeout(() => dispose(ptyId), 15 * 60_000),
-      async verify() {
-        const { stdout } = await promisify(execFile)(cli.command, ["auth", "status", "--json"], {
-          cwd: os.homedir(), env, timeout: 8_000, windowsHide: true,
-        }).catch((error: { stdout?: string }) => ({ stdout: error.stdout ?? "" }));
-        let status: { loggedIn?: unknown; email?: unknown } | null;
-        try {
-          status = JSON.parse(stdout);
-        } catch {
-          // A partial status write must not drop the terminal frame or end the login.
-          return { verified: false, email: null };
-        }
-        if (status?.loggedIn === false) observedSignedOut = true;
-        const verified = status?.loggedIn === true && (entry.exitCode === 0 || (entry.exitCode === null && observedSignedOut));
-        if (verified && terminals.has(ptyId)) {
-          await refreshClaudeTerminalLogin(args.env?.CLAUDE_CONFIG_DIR).catch(() => {});
-        }
-        return { verified, email: verified && typeof status?.email === "string" ? status.email : null };
+      verify() {
+        return verifying ??= verify().finally(() => { verifying = undefined; });
       },
     };
+    async function verify() {
+      const { stdout } = await promisify(execFile)(cli.command, ["auth", "status", "--json"], {
+        cwd: os.homedir(), env, timeout: 8_000, windowsHide: true,
+      }).catch((error: { stdout?: string }) => ({ stdout: error.stdout ?? "" }));
+      const status = parseJsonAuthStatus(stdout);
+      if (status?.authenticated === false) observedSignedOut = true;
+      const verified = status?.authenticated === true && terminals.has(ptyId)
+        && (entry.exitCode === 0 || (entry.exitCode === null && observedSignedOut));
+      if (verified) await refreshClaudeTerminalLogin(env.CLAUDE_CONFIG_DIR).catch(() => {});
+      const email = status?.json.email;
+      return { verified, email: verified && typeof email === "string" ? email : null };
+    }
+    if (!terminals.size) process.once("exit", onExit);
     entry.expiry.unref();
     terminals.set(ptyId, entry);
     pty.onData(data => {
@@ -123,6 +130,6 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
     // Exit frames stay readable until disposal. Only live login processes
     // keep the machine awake, and only their start times leave this map.
     activeStarts: () => [...terminals.values()].filter(entry => entry.exitCode === null).map(entry => entry.startedAt),
-    disposeAll: () => { for (const id of terminals.keys()) dispose(id); },
+    disposeAll,
   };
 }

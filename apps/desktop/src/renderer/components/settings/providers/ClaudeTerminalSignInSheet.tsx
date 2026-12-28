@@ -8,6 +8,7 @@ import { plainErrorText } from "../../../lib/plainError";
 import { useMachineSlotHold } from "../../../lib/machineSlotHolds";
 import { SignInMismatch, SignInSheetDialog, SignInSuccess, signInAccountMismatch } from "./signInSheetParts";
 import { useSuccessHold } from "./signInSheetFrame";
+import { checkProviderSignIn } from "../../../lib/providerSignInCheck";
 import { useSignInApiKey } from "./keys/SignInApiKey";
 import "./signInSheet.css";
 
@@ -26,7 +27,7 @@ export function claudeLoginUrl(output: string): string | null {
     while (next < lines.length && /^[\w%&+./=?#~:-]+$/.test(lines[next]!.trim())) {
       link += lines[next++]!.trim();
     }
-    if (next >= lines.length || (next === lines.length - 1 && !lines[next]) || /%(?:[\da-f]?)$/i.test(link)) continue;
+    if (next >= lines.length || /%(?:[\da-f]?)$/i.test(link)) continue;
     try {
       const url = new URL(link);
       if (!url.username && !url.password && !url.port && /(^|\.)(claude\.ai|anthropic\.com)$/i.test(url.hostname)
@@ -41,11 +42,14 @@ type Props = {
   machineName: string;
   instanceId?: string | null;
   expectedEmail?: string | null;
-  onClose: (verified: boolean) => void;
+  onClose: (verified: boolean, savedKey?: boolean) => void;
 };
 
 export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expectedEmail, onClose }: Props) {
-  const key = useSignInApiKey("claude", "Claude", pin, () => onClose(false));
+  const key = useSignInApiKey("claude", "Claude", pin, () => {
+    void checkProviderSignIn("claude", pin);
+    onClose(false, true);
+  });
   const addingKey = !!key.sheet;
   const [attempt, setAttempt] = useState(0);
   const [ready, setReady] = useState(false);

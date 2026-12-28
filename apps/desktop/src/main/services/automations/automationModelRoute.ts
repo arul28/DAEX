@@ -1,6 +1,10 @@
+import { readRecord } from "../../../shared/guards";
+import { usesClaudeCode } from "../../../shared/unattendedModel";
+import { AUTOMATION_AGENT_LAUNCHES } from "../adeActions/actionPolicy";
+import { unattendedClaudeRefusal } from "../bots/unattendedClaude";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isHarnessPresetBody } from "../../../shared/harnessPresets";
-import { getModelById, resolveProviderGroupForModel, type ModelDescriptor } from "../../../shared/modelRegistry";
+import { getModelById, resolveModelAlias, resolveProviderGroupForModel, type ModelDescriptor } from "../../../shared/modelRegistry";
 import type { ModelConfig } from "../../../shared/types";
 import { createCredentialModelDescriptorBase } from "../chat/harnessPresetCredentialCatalog";
 import { resolveLaunchBrain } from "../chat/harnessPresetLaunch";
@@ -21,7 +25,7 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
   if (!presetId && !credentialId) return null;
   if (presetId && credentialId) throw new AdeExpectedError("Choose either a custom provider or an API key.", "user");
 
-  const base = getModelById(modelId);
+  const base = getModelById(modelId) ?? resolveModelAlias(modelId);
   const harness = modelId.split(":", 1)[0];
   const prefix = harness + ":" + credentialId + ":";
   const catalogRow = credentialId && isHarnessPresetBody(harness) && modelId.startsWith(prefix);
@@ -36,4 +40,36 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
     ? base
     : { ...createCredentialModelDescriptorBase(model, plan.provider), id: model };
   return { selection, descriptor, env: plan.env };
+}
+
+/** Read the same launch shape before save and again after resolving trigger placeholders. */
+export function automationLaunchProblem(
+  domain: string, action: string, args: unknown,
+  root: (laneId?: string) => string,
+  stamp?: { automationId: string; automationRunId: string },
+): string | null {
+  if (!AUTOMATION_AGENT_LAUNCHES.has(`${domain}.${action}`)) return null;
+  const input = readRecord(Array.isArray(args) ? args[0] : args);
+  if (!input) return null;
+  const nested = action === "startLaunch";
+  if (nested && input.kind === "lane") return null;
+  const cli = action === "launchCli" || (nested && input.kind === "cli");
+  const route = nested ? cli ? readRecord(input.cli) ?? {} : readRecord(readRecord(input.chat)?.create) : input;
+  if (!route) return null;
+  if (stamp) {
+    if (nested && cli) input.cli = route;
+    Object.assign(route, stamp, { surface: "automation" });
+    if (nested) Object.assign(input, stamp, { surface: "automation" });
+  }
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const model = text(action === "handoffSession" ? input.targetModelId : route.modelId ?? route.model ?? input.modelId);
+  const provider = text(nested && cli ? input.provider : route.provider ?? input.provider);
+  if (provider !== "claude" && !usesClaudeCode(model)) return null;
+  const lane = text(action === "handoffSession" ? input.targetLaneId : input.laneId);
+  const cwd = root(nested || lane.includes("{{") ? undefined : lane);
+  const plan = action === "handoffSession" ? null : resolveLaunchBrain({
+    provider: "claude", presetId: text(route.presetId), credentialId: text(route.credentialId),
+  }, { writeConfig: false });
+  if (plan?.status === "unsupported") return plan.unsupported;
+  return unattendedClaudeRefusal("claude", { ...process.env, ...(plan?.provider === "claude" ? plan.env : {}) }, cwd);
 }

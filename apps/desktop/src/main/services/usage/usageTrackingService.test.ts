@@ -2742,6 +2742,17 @@ describe("per-account quota attribution", () => {
     }
   });
 
+  it("merges a model-only turn during a full read without reviving its old weekly total", async () => {
+    const accounts = [workInstance()];
+    mockState.probeClaude.mockResolvedValueOnce(reading(21, 13)).mockResolvedValueOnce(reading(24, 17));
+    await _testing.pollClaudeUsage(logger, { reason: "user" }, accounts);
+    const refresh = _testing.pollClaudeUsage(logger, { reason: "user" }, accounts);
+    noteLiveClaudeRateLimit("work", { rateLimitType: "seven_day_sonnet", utilization: 0.74 });
+    expect((await refresh).windows.find(w => w.windowType === "weekly")).toMatchObject({
+      percentUsed: 17, modelBreakdown: { sonnet: 74 },
+    });
+  });
+
   it("keeps an overlapping quota probe when a healthy turn confirms the existing login", async () => {
     const instances = [workInstance()];
     mockState.probeClaude.mockResolvedValueOnce(reading(25)).mockResolvedValueOnce(reading(83));

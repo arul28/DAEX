@@ -114,8 +114,8 @@ import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
-import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
-import { resolveAutomationModelRoute } from "./automationModelRoute";
+import { defaultUnattendedModelId, usesClaudeCode } from "../../../shared/unattendedModel";
+import { automationLaunchProblem, resolveAutomationModelRoute } from "./automationModelRoute";
 import { unattendedClaudeModelRefusal, unattendedClaudeTurnRefusal } from "../bots/unattendedClaude";
 import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
@@ -4155,6 +4155,10 @@ export function createAutomationService({
     try {
       const personSaved = findRule(ruleId)?.savedBy !== "agent";
       scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved);
+      const problem = automationLaunchProblem(domain, actionName, resolvedArgs,
+        (laneId) => laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
+        { automationId: ruleId, automationRunId: runId });
+      if (problem) return { status: "failed", output: problem, retryable: false };
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
         // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
         const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
@@ -4353,12 +4357,6 @@ export function createAutomationService({
       }
       const rendered = resolvePlaceholders(action.promptTemplate ?? "", trigger);
       const handoffNote = typeof rendered === "string" ? rendered.trim() : "";
-      // A brief or a prompted fork sends a turn in a new Work chat. Check
-      // before creating the lane, including rules saved by older clients.
-      if (mode === "brief" || handoffNote) {
-        const refusal = unattendedClaudeModelRefusal(targetModelId, projectRoot);
-        if (refusal) throw new AdeExpectedError(refusal, "user");
-      }
       let targetLaneId: string | null = null;
       let createdLaneName: string | null = null;
       // Only set when THIS branch created the lane, so the compensating delete
@@ -4410,7 +4408,13 @@ export function createAutomationService({
         targetLaneId = trimToNull(trigger.laneId);
       }
       try {
+        if ((mode === "brief" || handoffNote) && usesClaudeCode(targetModelId)) {
+          const laneId = targetLaneId || (await agentChatServiceRef.getSessionSummary(sourceSessionId))?.laneId;
+          const refusal = unattendedClaudeModelRefusal(targetModelId, laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot);
+          if (refusal) throw new AdeExpectedError(refusal, "user");
+        }
         const result = await agentChatServiceRef.handoffSession({
+          automationId: rule.id, automationRunId: runId, surface: "automation",
           sourceSessionId,
           targetModelId: targetModelId as ModelId,
           mode,

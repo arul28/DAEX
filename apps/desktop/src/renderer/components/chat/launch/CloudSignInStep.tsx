@@ -6,7 +6,8 @@ import { ClaudeTerminalSignInSheet } from "../../settings/providers/ClaudeTermin
 import { machineScopePin } from "../../../../shared/machineScope";
 import { sameMachineKey } from "../../../../shared/machineAddress";
 import { remoteTargetMachineKeyNow, useProjectMachines } from "../../../state/projectMachines";
-import { adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
+import { refreshCloudMachines } from "../../remoteTargets/useCloudMachines";
+import { adeCloudCloudComputersNow, adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { BRAND } from "../../../../shared/brand";
 import { CheckCircle, CircleNotch, Clock } from "@phosphor-icons/react";
 import { connectMachine } from "../../../lib/machineConnect";
@@ -110,7 +111,7 @@ function beginSwitch(launchId: string, pending: PendingSwitch): void {
  * time holds for one try of the launch, so a Retry has another.
  */
 function isStillOldSignIn(from: CloudSignInStepFacts, now: CloudSignInStepFacts): boolean {
-  if (from.provider !== now.provider || from.expiresAt !== now.expiresAt) return false;
+  if (from.kind !== now.kind || from.provider !== now.provider || from.expiresAt !== now.expiresAt) return false;
   // A job, link or code can arrive late in the old sign-in, so one that was missing says nothing.
   const replaced = (["url", "userCode", "jobId"] as const).some((key) => from[key] && now[key] && from[key] !== now[key]);
   return isCloudSignInRestart(now.reason ?? null) || !replaced;
@@ -127,7 +128,7 @@ function isStillOldSignIn(from: CloudSignInStepFacts, now: CloudSignInStepFacts)
  * instance id, model switching by the launch id. No pin.
  */
 export function CloudSignInStep(props: CloudSignInStepProps) {
-  const { launchId, signIn, currentModelId = null, onChanged } = props;
+  const { launchId, instanceId, signIn, currentModelId = null, onChanged } = props;
   const last = useSyncExternalStore(subscribeSwitches, () => (launchId ? switches.get(launchId) : undefined));
   const pending = last?.pending ?? null;
   const waiting = pending !== null && isStillOldSignIn(pending.from, signIn);
@@ -140,7 +141,7 @@ export function CloudSignInStep(props: CloudSignInStepProps) {
 
   // One sign-in on one launch. Not the model: the launch shows a switch seconds
   // after the click, long before the computer reads it.
-  const stepKey = `${launchId ?? ""}:${signIn.provider}:${signIn.jobId ?? ""}`;
+  const stepKey = `${launchId ?? ""}:${instanceId}:${signIn.expiresAt}:${signIn.kind}:${signIn.provider}:${signIn.jobId ?? ""}`;
   return (
     <CloudSignInStepBody
       key={stepKey}
@@ -223,6 +224,9 @@ function CloudSignInStepBody({
       <CloudClaudeSignIn
         instanceId={instanceId}
         machineKey={machineKey}
+        testId={testId}
+        className={className}
+        metaClassName={metaClassName}
         description={[words.timeLeft, words.charge].filter(Boolean).join(" · ")}
         onSignedIn={() => { setSignedIn(true); onChanged?.(); }}
       >
@@ -435,7 +439,10 @@ export function claudeCloudSignInTarget(request?: PendingInputRequest | null) {
   };
 }
 
-export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId, launchId, expectedEmail, description, children, onSignedIn }: {
+export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId, launchId, expectedEmail, description, children, onSignedIn, testId, className, metaClassName }: {
+  testId?: string;
+  className?: string;
+  metaClassName?: string;
   children?: ReactNode;
   description?: string;
   instanceId: string | null;
@@ -461,15 +468,21 @@ export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId
   const [open, setOpen] = useState<ReturnType<typeof machineScopePin> | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState(false);
-  const waitingForComputer = connecting || (!target?.online && !machineKey);
+  const waitingForComputer = connecting;
+  useEffect(() => {
+    if (!target && !machineKey && instanceId) void refreshCloudMachines();
+  }, [target, machineKey, instanceId]);
   const connect = async () => {
     if (target?.online) {
       setOpen(machineScopePin({ kind: "remote", targetId: target.machineId, name: target.machineName, hostname: target.hostname }));
-    } else if (machineKey) {
+    } else if (machineKey || instanceId) {
       setConnecting(true);
       setError(false);
       try {
-        const address = await connectMachine(machineKey);
+        if (!machineKey) await refreshCloudMachines();
+        const key = machineKey || adeCloudCloudComputersNow().find(c => c.instanceId === instanceId)?.machineKey;
+        if (!key) throw new Error();
+        const address = await connectMachine(key);
         if (address.kind !== "remote") throw new Error();
         setOpen(machineScopePin(address));
       } catch { setError(true); }
@@ -480,30 +493,32 @@ export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId
     return <ClaudeSignInReceipt />;
   }
   return (
-    <ProviderCardFrame brandId="claude" heading="Sign in to Claude" provider="claude" signInCard
-      testId="claude-cloud-sign-in" tools={<span className="ade-psc-place"><span>on {BRAND.CLOUD_NAME}</span></span>}>
-      <p className="ade-icc-reason">{description || "Claude signs in once on each cloud computer."}</p>
-      <div className="flex flex-wrap items-center gap-2">
-        <button className="ade-icc-primary ade-icc-primary-brand" type="button" disabled={waitingForComputer}
-          onClick={() => void connect()}>
-          Sign in to Claude
-        </button>
-        {children}
-        {error ? <span role="alert">Couldn’t connect. Try again.</span>
-          : waitingForComputer ? (
-            <span role="status" className="inline-flex items-center gap-1.5 text-xs text-muted-fg">
-              <CircleNotch size={13} className="animate-spin motion-reduce:animate-none" />
-              Connecting to the cloud computer…
-            </span>
-          ) : null}
-      </div>
-      {open && <ClaudeTerminalSignInSheet pin={open} instanceId={accountId} expectedEmail={expectedEmail} machineName={open.displayName} onClose={ok => {
-        setOpen(null);
-        if (ok) {
-          if (launchId) setVerifiedLaunch(launchId);
-          onSignedIn();
-        }
-      }} />}
-    </ProviderCardFrame>
+    <div className={className}>
+      <ProviderCardFrame brandId="claude" heading="Sign in to Claude" provider="claude" signInCard
+        testId={testId ?? "claude-cloud-sign-in"} tools={<span className="ade-psc-place"><span>on {BRAND.CLOUD_NAME}</span></span>}>
+        <p className={cn("ade-icc-reason", metaClassName)}>{description || "Claude signs in once on each cloud computer."}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button className="ade-icc-primary ade-icc-primary-brand" type="button" disabled={waitingForComputer || (!machineKey && !target && !instanceId)}
+            onClick={() => void connect()}>
+            Sign in to Claude
+          </button>
+          {children}
+          {error ? <span role="alert">Couldn’t connect. Try again.</span>
+            : waitingForComputer ? (
+              <span role="status" className="inline-flex items-center gap-1.5 text-xs text-muted-fg">
+                <CircleNotch size={13} className="animate-spin motion-reduce:animate-none" />
+                Connecting to the cloud computer…
+              </span>
+            ) : null}
+        </div>
+        {open && <ClaudeTerminalSignInSheet pin={open} instanceId={accountId} expectedEmail={expectedEmail} machineName={open.displayName} onClose={(ok, savedKey) => {
+          setOpen(null);
+          if (ok || savedKey) {
+            if (launchId) setVerifiedLaunch(launchId);
+            onSignedIn();
+          }
+        }} />}
+      </ProviderCardFrame>
+    </div>
   );
 }

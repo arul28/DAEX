@@ -1860,7 +1860,7 @@ struct SettingsProviderDetailPage: View {
         computerRow(place.computer, line: line, showsChevron: true) { EmptyView() }
       }
       .buttonStyle(ADEKitRowButtonStyle())
-    } else if accountHosts.contains(where: { $0.computer.id == place.computer.id }) {
+    } else if accountHosts.count > 1, accountHosts.contains(where: { $0.computer.id == place.computer.id }) {
       let picked = pickedAccountHost?.computer.id == place.computer.id
       Button {
         accountsComputerId = place.computer.id
@@ -2503,27 +2503,32 @@ struct SettingsProviderHeroUsagePanel: View {
 
 // MARK: - Presentation
 
-@MainActor
+@MainActor @ViewBuilder
 private func makeProviderSignInSheet(
   provider: SettingsEverywhereProvider,
   machineName: String,
   syncService: SyncService,
   onDone: @escaping () -> Void
 ) -> some View {
-  ProviderSignInSheet(
-    provider: provider.id,
-    machineName: machineName,
-    host: syncService,
-    expected: provider.signsInAgain ? provider.liveProblem?.account : nil,
-    readAccount: { [syncService, id = provider.id] in
-      let status = try? await syncService.fetchAiSettingsStatus()
-      let email = status?.providerConnections?[id]?.accountEmail?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      return email?.isEmpty == false ? email : nil
-    },
-    onDone: onDone
-  )
-  .presentationDetents([.large])
+  if provider.id == "claude" {
+    ClaudeTerminalSignInSheet(host: syncService, machineName: machineName,
+      expectedEmail: provider.signsInAgain ? provider.liveProblem?.account : nil) { _ in onDone() }
+  } else {
+    ProviderSignInSheet(
+      provider: provider.id,
+      machineName: machineName,
+      host: syncService,
+      expected: provider.signsInAgain ? provider.liveProblem?.account : nil,
+      readAccount: { [syncService, id = provider.id] in
+        let status = try? await syncService.fetchAiSettingsStatus()
+        let email = status?.providerConnections?[id]?.accountEmail?
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        return email?.isEmpty == false ? email : nil
+      },
+      onDone: onDone
+    )
+    .presentationDetents([.large])
+  }
 }
 
 /// A provider's state on one computer (minus "Checking…", which the row shows

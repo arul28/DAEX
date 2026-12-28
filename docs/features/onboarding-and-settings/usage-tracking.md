@@ -387,10 +387,8 @@ the existing live quota read, which does not start sleeping computers.
   `noteLiveClaudeRateLimit(instanceId, info)` with the session's resolved
   account and `rate_limit_info`. The event uses a fraction. `get_usage`
   reports percentages.
-- A CLI integration can call `ingestClaudeStatusLineUsage(instanceId, json)`
-  with [Claude Code status line data](https://code.claude.com/docs/en/statusline).
-  It reads the five-hour and seven-day percentages and Unix reset times only.
-  The usage service never installs a hook or changes user settings.
+- DAEX does not install or read a Claude Code status line hook. The status
+  line parser is currently exercised only by tests.
 - Model-specific limits appear in the weekly breakdown. When a monthly
   extra-usage percentage is available, its account window travels to peers.
   The SDK supplies no monthly reset instant, so DAEX estimates it as the next

@@ -369,6 +369,9 @@ export function createCloudLaneComputerStages(
   const serverFailure = (server: CloudLaunchRecord, onSignIn: boolean): LaunchStepError =>
     new LaunchStepError(cloudLaunchFailureSentence(server), null, onSignIn);
 
+  // An early key opens the private terminal before the normal join/rename pass.
+  const pendingJoin = new WeakSet<CloudLaneLaunchRecord>();
+
   /** Pairs and connects, retrying while the computer's account row and relay route come up. */
   const pairAndConnect = (record: CloudLaneLaunchRecord, machineKey: string, signal: AbortSignal): Promise<string> =>
     pairAndConnectWithRetry({
@@ -509,6 +512,12 @@ export function createCloudLaneComputerStages(
         // Read before the record is shown: a launch the server ended clears its sign-in.
         const endedOnSignIn = cloudLaunchOnSignIn(record.snapshot, server);
         desktopApproval.sync(server, ownerAccountId);
+        if (server.state === "waiting_for_sign_in" && server.machineKey && server.instanceId === record.snapshot.cloud.instanceId
+          && !record.snapshot.cloud.machineKey) {
+          record.snapshot.cloud.machineKey = server.machineKey;
+          pendingJoin.add(record);
+          persist(record);
+        }
         showServerRecord(record, server, desktopApproval);
         if (cloudLaunchComputerGone(server)) throw new LaunchEndedOnServer(server);
         if (server.state === "failed" && record.snapshot.cloud.instanceId && cloudLaunchAgentBegan(server)) {
@@ -591,10 +600,11 @@ export function createCloudLaneComputerStages(
   const bindToComputer = async (record: CloudLaneLaunchRecord, current: () => CloudLaunchRecord, signal: AbortSignal): Promise<ChatLaunchSnapshot | null> => {
     const launchId = record.snapshot.launchId;
     const instanceId = record.snapshot.cloud.instanceId!;
-    if (!record.snapshot.cloud.machineKey) {
+    if (!record.snapshot.cloud.machineKey || pendingJoin.has(record)) {
       const row = await waitForCloudAccountRow(deps.creator, { client: await providerClient(), instanceId, name: record.computerName, requestId: launchId, signal });
       assertActive(record, signal);
       if (!row.machineKey) return null;
+      pendingJoin.delete(record);
       record.snapshot.cloud.machineKey = row.machineKey;
       persist(record);
     }

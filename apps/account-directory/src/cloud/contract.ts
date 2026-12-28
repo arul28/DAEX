@@ -4436,6 +4436,8 @@ export type CloudLaunchRecord = {
   laneId: string | null;
   laneName: string | null;
   instanceId: string | null;
+  /** Already joined, while waiting for provider sign-in. */
+  machineKey?: string | null;
   /** The launch's facts, for the caller and the computer (null on a draft). */
   request: CloudServerLaunchRequest | null;
   /** While `needs_approval`: the page to open, and the code a signed-in ADE app approves with `/device/approve`. */

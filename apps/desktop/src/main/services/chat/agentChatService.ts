@@ -827,6 +827,7 @@ import {
   adeFreeOpenCodeProviderBlock,
 } from "../freeModels/adeFreeModelsLaunch";
 import { isDatabaseClosedError } from "../ai/aiSettingsStatus";
+import { isClaudeSubscriptionSource } from "../../../shared/harnessPresets";
 import { crossMachineRouteFor, crossMachineRouteNotice, launchRouteTransition, readCrossMachineRoute, readPresetLaunchTarget } from "./chatLaunchRoute";
 import {
   DAEX_APPS_MCP_SERVER_NAME,
@@ -15444,7 +15445,8 @@ export function createAgentChatService(args: {
    * (`bootstrap.ts`). Never throws for a missing sign-in: the turn then
    * refuses visibly, as before. Absent: nothing to wait for.
    */
-  ensureTurnSignIn?: ((provider: AgentChatProvider, modelId?: string | null) => Promise<void>) | null;
+  ensureTurnSignIn?: ((provider: AgentChatProvider, modelId?: string | null,
+    route?: Pick<AgentChatSession, "presetId" | "credentialId" | "instanceId"> | null) => Promise<void>) | null;
   /**
    * This process's ADE Free Models relay (`freeModelsRelay.ts`). Absent
    * (tests, embedders): a chat on an ADE Free Model is refused with the
@@ -17397,12 +17399,15 @@ export function createAgentChatService(args: {
     // credential id alone is not evidence that an API key will be used.
     if (presetId || credentialId) {
       const source = presetId ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
-      if (!presetId || (source && source.kind !== "account" && source.kind !== "subscription")) {
+      if (!presetId || (source && !isClaudeSubscriptionSource(source))) {
         const plan = resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false });
         if (plan?.status === "ready" && plan.provider === provider && !plan.instanceId) return null;
       }
-    } else if (!instanceId?.trim() && (process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim())) {
-      return null;
+    } else if (!instanceId?.trim() || instanceId.trim() === defaultProviderInstanceId("claude")) {
+      const enabled = (value?: string) => /^(1|true|yes|on)$/i.test(value?.trim() ?? "");
+      if (enabled(process.env.CLAUDE_CODE_USE_BEDROCK) || enabled(process.env.CLAUDE_CODE_USE_VERTEX)) return null;
+      const key = process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim();
+      if (key && !key.startsWith("sk-ant-oat") && !process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return null;
     }
     return `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
   };
@@ -70726,7 +70731,8 @@ export function createAgentChatService(args: {
       const known = externalMirroredChildCards.get(mirroredId);
       // Only that changed: the same card stays, without a second open.
       const staysOpen = known !== undefined && externalCardShownIn(known) === route.toId
-        && Boolean(known.fromPeer) !== Boolean(event.fromPeer);
+        && Boolean(known.fromPeer) !== Boolean(event.fromPeer)
+        && JSON.stringify(known.request) === JSON.stringify(event.request);
       rememberExternalCard(mirroredId, {
         parentSessionId,
         childSessionId: event.childSessionId,
@@ -74339,6 +74345,11 @@ export function createAgentChatService(args: {
       resolvedTargetLaneId = requestedTargetLaneId;
     }
     const targetLaneId = resolvedTargetLaneId;
+    if (args.automationId && targetProvider === "claude" && (handoffMode === "brief" || args.handoffNote?.trim())) {
+      const { unattendedClaudeTurnRefusal } = await import("../bots/unattendedClaude");
+      const refusal = await unattendedClaudeTurnRefusal(targetProvider, process.env, laneService.getLaneWorktreePath(targetLaneId));
+      if (refusal) throw new Error(refusal);
+    }
     const targetLaneChanged = targetLaneId !== sourceLaneId;
     const forkIntoDifferentLane = handoffMode === "fork" && targetLaneChanged;
     if (ended && targetLaneId === sourceLaneId && (await laneService.getSummary(targetLaneId))?.archivedAt) {
@@ -74586,7 +74597,9 @@ export function createAgentChatService(args: {
       cursorConfigValues: args.cursorConfigValues !== undefined
         ? args.cursorConfigValues ?? null
         : managed.session.cursorConfigValues,
-      surface: managed.session.surface,
+      surface: args.automationId ? "automation" : managed.session.surface,
+      automationId: args.automationId,
+      automationRunId: args.automationRunId,
     });
 
     const createdManaged = ensureManagedSession(created.id);
@@ -100255,7 +100268,7 @@ export function createAgentChatService(args: {
       const session = managedSessions.get(sessionId)?.session ?? readPersistedState(sessionId);
       // As with scheduled work, a failed credential refresh can leave a usable
       // local login. The normal send path still enforces sign-in and limits.
-      await ensureTurnSignIn(session?.provider ?? providerFromToolType(row.toolType), session?.modelId ?? null)
+      await ensureTurnSignIn(session?.provider ?? providerFromToolType(row.toolType), session?.modelId ?? null, session)
         .catch((error: unknown) => logger.warn("agent_chat.wait_sign_in_check_failed", { sessionId, error: getErrorMessage(error) }));
       const current = sessionService.get(sessionId);
       if (!current || current.archivedAt) return "cancelled";
@@ -117144,7 +117157,7 @@ export function createAgentChatService(args: {
           ?? providerFromToolType(row?.toolType);
         // A free model needs no sign-in of its own (Zen); the model says so.
         const modelId = liveSession?.modelId ?? persistedState?.modelId ?? null;
-        await ensureTurnSignIn(provider, modelId).catch((error: unknown) => {
+        await ensureTurnSignIn(provider, modelId, liveSession ?? persistedState).catch((error: unknown) => {
           logger.warn("agent_chat.scheduled_work_sign_in_check_failed", {
             sessionId: schedule.sessionId,
             scheduleId: schedule.id,

@@ -713,9 +713,9 @@ export function ProviderSignInComposer({
           <button type="button" autoFocus className="ade-icc-primary ade-icc-primary-brand" onClick={() => setTerminalOpen(true)}>Sign in to Claude</button>
         </div>
         {terminalOpen && <ClaudeTerminalSignInSheet pin={pin} machineName={machineName} instanceId={instanceId}
-          expectedEmail={accountEmail} onClose={ok => {
+          expectedEmail={accountEmail} onClose={(ok, savedKey) => {
             setTerminalOpen(false);
-            if (ok) onSignedIn();
+            if (ok || savedKey) onSignedIn();
           }} />}
       </ProviderCardFrame>
     );

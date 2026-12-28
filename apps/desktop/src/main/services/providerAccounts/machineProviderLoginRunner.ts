@@ -1,3 +1,4 @@
+import { baseClaudeLoginHome } from "../shared/providerConfigHomes";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { recheckSignedOutLogins, reportProviderAccountAuthRestored } from "../usage/usageTrackingService";
 import { probeClaudeKeychainLogin, readClaudeFileLogin } from "../ai/providerCredentialSources";
@@ -7,7 +8,7 @@ import { createProviderLoginRunner, type ProviderLoginRunner } from "./providerL
 let runner: ProviderLoginRunner | null = null;
 
 export function claudeTerminalConfigHome(id?: string | null): string | undefined {
-  if (id == null || id === "claude") return undefined;
+  if (id == null || id === "claude") return baseClaudeLoginHome();
   const instance = getMachineProviderInstanceStore().get(id);
   if (!instance || instance.provider !== "claude" || instance.id !== id) {
     throw new Error("This Claude account is no longer available.");
@@ -26,7 +27,7 @@ export async function requireSavedClaudeLogin(id?: string | null): Promise<void>
 
 export async function refreshClaudeTerminalLogin(configHome?: string): Promise<void> {
   const store = getMachineProviderInstanceStore();
-  const instanceId = configHome ? store.list("claude").find(item => item.configHome === configHome)?.id : "claude";
+  const instanceId = configHome && configHome !== baseClaudeLoginHome() ? store.list("claude").find(item => item.configHome === configHome)?.id : "claude";
   if (!instanceId) return;
   await recheckSignedOutLogins({ provider: "claude", instanceId, afterLogin: true }).catch(() => []);
   await store.refreshAccounts("claude");

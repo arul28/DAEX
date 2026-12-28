@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AiProviderConnectionStatus, AiProviderConnections, AiProviderSignInState } from "../../../shared/types";
+import { baseClaudeLoginHome } from "../shared/providerConfigHomes";
 import { droidSavedLoginVerdict, type CliAuthStatus } from "./authDetector";
 import { checkKimiWindowsPrerequisites, type CopilotSdkRuntimeResolution } from "./acpExecutables";
 import {
@@ -185,6 +186,12 @@ export const CLAUDE_AUTH_ENV_KEYS = [
   "CLAUDE_CODE_USE_VERTEX",
 ] as const;
 
+export function claudeAuthEnvPresent(env: NodeJS.ProcessEnv): boolean {
+  return CLAUDE_AUTH_ENV_KEYS.some(key => key.startsWith("CLAUDE_CODE_USE_")
+    ? /^(1|true|yes|on)$/i.test(env[key]?.trim() ?? "")
+    : Boolean(env[key]?.trim()));
+}
+
 /**
  * Codex keeps every kind of login (a ChatGPT sign-in or an API key) in
  * `auth.json`. `readCodexCredentials` parses only the ChatGPT kind, so a
@@ -208,8 +215,9 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
  */
 export async function savedSignInPresent(provider: "claude" | "codex", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
   if (provider === "codex") return Boolean(await readCodexCredentials(codexConfigHome({ env }))) || await codexAuthFilePresent(env);
-  if (CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(env[key]?.trim())) || await readClaudeFileLogin()) return true;
-  return process.platform === "darwin" && (await probeClaudeKeychainLogin()) === "present";
+  const home = baseClaudeLoginHome(env);
+  if (claudeAuthEnvPresent(env) || await readClaudeFileLogin(home)) return true;
+  return process.platform === "darwin" && (await probeClaudeKeychainLogin(home)) === "present";
 }
 
 /** The sign-in word a tile shows, from what this read saw. Runtime health is applied after. */
@@ -250,7 +258,7 @@ export async function buildProviderConnections(
   const claudeCli = cliStatuses.find((entry) => entry.cli === "claude") ?? null;
   const codexCli = cliStatuses.find((entry) => entry.cli === "codex") ?? null;
   const [claudeLocalCreds, codexLocalCreds, accountIdentities, codexAuthFile, claudeApiKeyHelper] = await Promise.all([
-    readClaudeFileLogin(),
+    readClaudeFileLogin(baseClaudeLoginHome()),
     readCodexCredentials(),
     // The same reader the usage poller uses, so Settings > Providers and the
     // Limits cards can never name two different accounts for one provider. It
@@ -268,10 +276,10 @@ export async function buildProviderConnections(
   const codexDefaultCreds = brokenDefaultProviders?.has("codex") ? null : codexLocalCreds;
   // A Keychain-only login needs just an attribute check. Ignore a known broken default.
   const claudeKeychain = !claudeDefaultCreds && !brokenDefaultProviders?.has("claude") && process.platform === "darwin"
-    ? await probeClaudeKeychainLogin()
+    ? await probeClaudeKeychainLogin(baseClaudeLoginHome())
     : null;
   const claudeLocalSource = claudeDefaultCreds ?? (claudeKeychain === "present" ? { source: "macos-keychain" as const } : null);
-  const claudeEnvAuth = CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(process.env[key]?.trim()));
+  const claudeEnvAuth = claudeAuthEnvPresent(process.env);
   const claudeSavedLogin = Boolean(claudeLocalSource) || claudeEnvAuth || signedInAccounts?.has("claude") === true;
   // A helper alone keeps Claude usable, but the read cannot say whether its
   // key works, so the tile reads "Unknown" until a chat or a Re-check runs it.

@@ -1087,7 +1087,7 @@ func workRestingCloudCatalog(
   let curatedModels = workCuratedModelLookup(from: workCuratedModelCatalogGroups())
 
   /// A model with the saved name and efforts, else what DAEX Cloud or this phone knows about it.
-  func row(id: String, displayName: String? = nil, reasoningTiers: [String]? = nil) -> CloudCatalogModel {
+  func row(id: String, displayName: String? = nil, reasoningTiers: [String]? = nil, credentialId: String? = nil) -> CloudCatalogModel {
     let listed = cloudModels[id]
     let curated = workModelLookupKeys(id).compactMap { curatedModels[$0] }.first
     let tiers = reasoningTiers ?? listed?.reasoningTiers ?? curated?.reasoningEfforts.map(\.effort) ?? []
@@ -1099,7 +1099,8 @@ func workRestingCloudCatalog(
       reasoningTiers: tiers,
       defaultReasoningEffort: defaultEffort.flatMap { tiers.contains($0) ? $0 : nil },
       fast: listed?.fast ?? curated?.serviceTiers.contains("fast") ?? false,
-      free: listed?.free
+      free: listed?.free,
+      credentialId: credentialId ?? listed?.credentialId ?? curated?.credentialId
     )
   }
 
@@ -1122,7 +1123,7 @@ func workRestingCloudCatalog(
       let source = key == "opencode" ? openCodeRegistryParts(model.id)?.source : nil
       return takesBoth || !ownSources.contains(source)
     }
-    let rows = own.map { row(id: $0.id, displayName: $0.displayName, reasoningTiers: $0.reasoningTiers) } + added
+    let rows = own.map { row(id: $0.id, displayName: $0.displayName, reasoningTiers: $0.reasoningTiers, credentialId: $0.credentialId) } + added
     var seen = Set<String>()
     return CloudCatalogProvider(
       provider: key,

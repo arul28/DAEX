@@ -1105,10 +1105,13 @@ struct WorkNewChatScreen: View {
 
   /// Whether the chat starts on ADE Cloud (through the account server).
   var isCloudSelected: Bool { selectedMachineKey == ADECloudMachine.id }
+  var cloudCredentialId: String? {
+    workLaunchCredential(modelId, option: selectedModelOption, catalog: isCloudSelected ? cloudProviderEntry : nil)
+  }
+
   var cloudClaude: Bool {
-    isCloudSelected && provider == "claude" && selectedPreset == nil
-      && (selectedModelOption?.id != modelId || selectedModelOption?.credentialId == nil)
-      && cloudProviderEntry?.models.first(where: { $0.id == modelId })?.credentialId == nil
+    workCloudClaudeRequiresCli(onCloud: isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.focusedMachineKey),
+      provider: provider, credentialId: cloudCredentialId, presetId: selectedPreset?.id)
   }
 
   private var cloudClaudeControls: some View {
@@ -1191,7 +1194,7 @@ struct WorkNewChatScreen: View {
     if cloudStore.account?.macOffer != nil {
       targets.append(WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac"))
     }
-    for machine in machineOptions where machine.isLive && !machine.isCloud {
+    for machine in machineOptions where machine.isLive && !machine.isCloud && !machine.isPrimary && machine.machineKey != syncService.focusedMachineKey {
       guard let key = machine.machineKey ?? syncService.focusedMachineKey, !syncService.isCloudFleetKey(key) else { continue }
       let accountKey = AccountService.shared.accountMachineKey(forFleetKey: key) ?? key
       let device = AccountService.shared.machines.first { $0.machineKey == accountKey }?.deviceId
@@ -1203,7 +1206,7 @@ struct WorkNewChatScreen: View {
 
   private func offload(_ target: WorkOffloadTarget, runLocally: Bool = false) {
     if runLocally {
-      guard let own = machineOptions.first(where: { $0.isPrimary && !focusedIsCloudComputer })
+      guard let own = machineOptions.first(where: { $0.isPrimary && $0.isLive && !focusedIsCloudComputer })
         ?? machineOptions.first(where: { $0.isLive && !$0.isCloud && !$0.isPrimary }) else {
         errorMessage = "Connect a computer to keep your chat there."
         return
@@ -1621,8 +1624,8 @@ struct WorkNewChatScreen: View {
     }
     // A machine with nothing signed in starts the chat on a free model.
     .task(id: freeDefaultTaskKey) { await applyFreeDefaultIfNeeded() }
-    .onChange(of: cloudClaude ? modelId : nil, initial: true) { _, pick in
-      if pick != nil { sessionMode = .cli }
+    .onChange(of: cloudClaude, initial: true) { _, required in
+      if required { sessionMode = .cli }
     }
     .onChange(of: sessionMode) { _, mode in
       guard mode == .cli else { return }

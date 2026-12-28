@@ -9,12 +9,13 @@ vi.mock("./pinnedProviderCli", async (original) => ({
   requirePinnedProviderCli: async () => ({ command: "/ade-test/tools/claude/claude", env: {} }),
 }));
 
+const statusProbe = vi.hoisted(() => vi.fn(async () => ({ stdout: '{"loggedIn":tru' })));
 vi.mock("node:child_process", async (original) => {
   const actual = await original<typeof import("node:child_process")>();
   return {
     ...actual,
     execFile: Object.assign(vi.fn(), {
-      [Symbol.for("nodejs.util.promisify.custom")]: async () => ({ stdout: '{"loggedIn":tru' }),
+      [Symbol.for("nodejs.util.promisify.custom")]: statusProbe,
     }),
   };
 });
@@ -50,7 +51,12 @@ it("keeps the output frame when Claude returns truncated status JSON", async () 
     events.emit("data", "Waiting for sign-in");
     events.emit("exit", { exitCode: 0 });
     expect(service.listBusyFacts()).toEqual([]);
-    expect(await service.authTerminal({ ptyId, offset: 0, verify: true })).toMatchObject({
+    statusProbe.mockClear();
+    const verify = () => service.authTerminal({ ptyId, offset: 0, verify: true });
+    const [first, second] = await Promise.all([verify(), verify()]);
+    expect(statusProbe).toHaveBeenCalledTimes(1);
+    expect(second).toEqual(first);
+    expect(first).toMatchObject({
       output: "Waiting for sign-in", verified: false, email: null, exitCode: 0,
     });
     await service.authTerminal({ ptyId, dispose: true });

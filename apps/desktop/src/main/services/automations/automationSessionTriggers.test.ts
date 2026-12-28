@@ -476,6 +476,16 @@ describe("unattended session approval", () => {
     vi.stubEnv("CLAUDE_CODE_USE_VERTEX", "");
     vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription");
     try {
+      for (const [action, args] of [
+        ["launchHeadless", { modelId: "fable-5-2" }],
+        ["launchCli", { provider: "claude" }],
+        ["startLaunch", { kind: "cli", provider: "claude", cli: {} }],
+        ["startLaunch", { kind: "chat", chat: { create: { model: "fable-5-2" } } }],
+      ] as const) {
+        expect(() => planner.saveDraft({ draft: {
+          ...chain, actions: [{ type: "ade-action", adeAction: { domain: "chat", action, args } }],
+        } })).toThrow(UNATTENDED_CLAUDE_NOTICE);
+      }
       const handoff = { type: "handoff", targetModelId: draft.modelConfig!.modelId } as const;
       for (const rule of [draft, { ...draft, home: "ade-cloud" as const }, chain, { ...chain, actions: [handoff] }]) {
         expect(() => planner.saveDraft({ draft: rule })).toThrow(UNATTENDED_CLAUDE_NOTICE);
@@ -569,6 +579,9 @@ describe("handoff action", () => {
       expect(agentChatService.handoffSession).toHaveBeenCalledTimes(1);
     });
     expect(agentChatService.handoffSession).toHaveBeenCalledWith({
+      automationId: "handoff-on-limit",
+      automationRunId: expect.any(String),
+      surface: "automation",
       sourceSessionId: "chat-123",
       targetModelId: "openai/gpt-5.6-sol",
       mode: "brief",

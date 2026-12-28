@@ -1,3 +1,4 @@
+import { isClaudeSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
@@ -10132,7 +10133,7 @@ function AgentChatPaneContent({
     return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors));
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget]);
   const claudeSubscriptionDraft = sessionProvider === "claude" && !draftCredentialId && (
-    !activeHarnessPresetId || draftLaunchTarget?.source.kind === "account" || draftLaunchTarget?.source.kind === "subscription"
+    !activeHarnessPresetId || isClaudeSubscriptionSource(draftLaunchTarget?.source)
   );
   // The provider the transcript reads. `selectedSession` trails a prop-driven
   // switch by one render, so for that render the list was handed the outgoing
@@ -25181,15 +25182,14 @@ function AgentChatPaneContent({
   const cloudClaudeCli = adeCloudMode && showDraftLaunchControls && !selectedSessionId
     && !parallelChatMode && claudeSubscriptionDraft;
   // Switch once on a new pick. Explicitly returning to Chat keeps the draft paused.
-  const lastCloudClaudePick = useRef<string | null>(null);
+  const wasCloudClaude = useRef(false);
   const cloudClaudePaused = cloudClaudeCli && workDraftKind !== "cli";
   const cloudClaudeBlock = cloudClaudePaused ? "Claude can only run as CLI on DAEX Cloud. Switch to CLI or pick another model to use Chat." : null;
   useEffect(() => {
     if (!isTileVisible) return;
-    const pick = cloudClaudeCli ? modelId || "claude" : null;
-    if (pick && lastCloudClaudePick.current !== pick && cloudClaudePaused) onShowCliDraft?.();
-    lastCloudClaudePick.current = pick;
-  }, [cloudClaudeCli, cloudClaudePaused, isTileVisible, modelId, onShowCliDraft]);
+    if (!wasCloudClaude.current && cloudClaudePaused) onShowCliDraft?.();
+    wasCloudClaude.current = cloudClaudeCli;
+  }, [cloudClaudeCli, cloudClaudePaused, isTileVisible, onShowCliDraft]);
   adeCloudAccountRef.current = adeCloud.account;
   // A new chat on ADE Cloud lists the account server's catalog (`GET /cloud/models`;
   // see `resolveAdeCloudDraftModelIds`).

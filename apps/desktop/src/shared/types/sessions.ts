@@ -913,6 +913,9 @@ export type PtyCreateArgs = {
    * path-list delimiters native to a pinned remote host.
    */
   runtimeCliLaunch?: {
+    automationId?: string;
+    automationRunId?: string;
+    surface?: "automation";
     provider: AgentChatCliLaunchProvider;
     permissionMode: AgentChatPermissionMode;
     droidPermissionMode?: AgentChatDroidPermissionMode | null;

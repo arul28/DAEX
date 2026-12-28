@@ -37,7 +37,7 @@ private final class ClaudeLoginTerminal: ObservableObject {
         raw += part
         j += 1
       }
-      guard j < lines.count - 1 || (j < lines.count && !lines[j].isEmpty),
+      guard j < lines.count,
             raw.range(of: #"%[\da-f]?$"#, options: [.regularExpression, .caseInsensitive]) == nil,
             let url = URL(string: raw), let host = url.host?.lowercased(), url.query != nil,
             url.user == nil, url.password == nil, url.port == nil,
@@ -77,7 +77,8 @@ private final class ClaudeLoginTerminal: ObservableObject {
     while !Task.isCancelled {
       var request: [String: Any] = ["offset": offset]
       if let (cols, rows) = size { request["cols"] = cols; request["rows"] = rows; size = nil }
-      if !pending.isEmpty { request["data"] = pending; pending = "" }
+      let input = pending
+      if !input.isEmpty { request["data"] = input; pending = "" }
       if Date() >= verifyAt {
         request["verify"] = true
         verifyAt = Date().addingTimeInterval(2)
@@ -105,7 +106,8 @@ private final class ClaudeLoginTerminal: ObservableObject {
         }
       } catch {
         guard !Task.isCancelled else { return }
-        status = "Reconnecting…"
+        pending = input + pending
+        status = pending.isEmpty ? "Reconnecting…" : "Connection lost. Retrying your input…"
       }
       try? await Task.sleep(for: .milliseconds(180))
     }
@@ -122,14 +124,22 @@ struct ClaudeTerminalSignInSheet: View {
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var login = ClaudeLoginTerminal()
   @State private var attempt = 0
+  @State private var finished = false
   @State private var addingKey = false
   @State private var hasStrings = UIPasteboard.general.hasStrings
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   private let accent = Color(red: 217 / 255, green: 119 / 255, blue: 87 / 255)
 
-  private func finish() {
-    dismiss()
-    onSignedIn(login.email)
+  private var matchesAccount: Bool {
+    guard let expectedEmail, let email = login.email else { return true }
+    return expectedEmail.caseInsensitiveCompare(email) == .orderedSame
+  }
+
+  private func finish(keep: Bool = false, savedKey: Bool = false, close: Bool = true) {
+    guard !finished else { return }
+    finished = true
+    if savedKey || (login.signedIn && (keep || matchesAccount)) { onSignedIn(savedKey ? nil : login.email) }
+    if close { dismiss() }
   }
 
   var body: some View {
@@ -139,7 +149,7 @@ struct ClaudeTerminalSignInSheet: View {
         Text("Sign in to Claude").font(.subheadline.weight(.semibold)).fixedSize()
         Text("on \(machineName)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
         Spacer(minLength: 0)
-        Button { dismiss() } label: {
+        Button { finish() } label: {
           Image(systemName: "xmark").font(.caption.weight(.bold)).frame(width: 30, height: 30)
             .background(.quaternary, in: Circle())
         }
@@ -151,7 +161,7 @@ struct ClaudeTerminalSignInSheet: View {
           Text(streamerMode ? "A different account signed in." : "Signed in as \(email) instead of \(expectedEmail).")
           HStack {
             Button("Try again") { attempt += 1 }
-            Button("Keep", action: finish).buttonStyle(.borderedProminent)
+            Button("Keep") { finish(keep: true) }.buttonStyle(.borderedProminent)
           }
         } else {
           Label("Signed in to Claude", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
@@ -206,8 +216,9 @@ struct ClaudeTerminalSignInSheet: View {
       hasStrings = UIPasteboard.general.hasStrings
     }
     .sheet(isPresented: $addingKey) {
-      ProviderSignInKeySheet(provider: "claude", host: host, onSaved: { dismiss() })
+      ProviderSignInKeySheet(provider: "claude", host: host, onSaved: { finish(savedKey: true) })
     }
+    .onDisappear { if login.signedIn { finish(close: false) } }
     .task(id: addingKey ? nil : attempt) {
       if !addingKey { await login.run(host: host, instanceId: instanceId) }
     }

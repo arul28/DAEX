@@ -600,6 +600,9 @@ struct HubInlineComposer: View {
     .onChange(of: canStartNewProject) { _, _ in reconcileDestination() }
     .onChange(of: modelPickedByPerson) { _, _ in rememberLiveSelection() }
     .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
+    .onChange(of: cloudClaude, initial: true) { _, required in
+      if required { sessionMode = .cli }
+    }
     .onChange(of: sessionMode) { _, mode in
       // A CLI start records Linear links only (Work's rule).
       guard mode == .cli else { return }
@@ -1441,6 +1444,15 @@ struct HubInlineComposer: View {
 
   /// An ADE Cloud lane computer exists for its one lane: its main checkout is
   /// left out and no new lane is made there.
+  var cloudCredentialId: String? {
+    let entry = pickedAccountCloud ? cloudLaunches.catalog?.providers.first { $0.provider == provider } : nil
+    return workLaunchCredential(modelId, option: selectedModelOption, catalog: entry)
+  }
+
+  var cloudClaude: Bool {
+    workCloudClaudeRequiresCli(onCloud: pickedMachineIsCloud, provider: provider, credentialId: cloudCredentialId)
+  }
+
   private var pickedMachineIsCloud: Bool {
     pickedAccountCloud || syncService.isCloudFleetKey(pickedMachineKey ?? syncService.focusedMachineKey)
   }

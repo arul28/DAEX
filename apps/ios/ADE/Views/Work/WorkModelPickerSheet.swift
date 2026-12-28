@@ -332,8 +332,7 @@ struct WorkModelPickerSheet: View {
   @State private var selectedCopilotContextTier: String
   @State private var selectedCopilotAutoTier: String?
   @State private var fallbackLoginLanes: [LaneSummary] = []
-  @State private var claudeLoginBusy = false
-  @State private var claudeLoginError: String?
+  @State private var showClaudeLogin = false
   @State private var piLoginBusy = false
   @State private var piLoginError: String?
   /// The chat machine's free-models answer; nil = someone is signed in there.
@@ -666,7 +665,7 @@ struct WorkModelPickerSheet: View {
     return cursorCatalogSourceValue
   }
 
-  private var claudeLoginLane: LaneSummary? {
+  private var piLoginLane: LaneSummary? {
     let candidateLanes = lanes.isEmpty ? fallbackLoginLanes : lanes
     let activeLanes = candidateLanes.filter { $0.archivedAt == nil }
     return activeLanes.first { $0.laneType == "primary" }
@@ -674,9 +673,6 @@ struct WorkModelPickerSheet: View {
       ?? candidateLanes.first
   }
 
-  private var piLoginLane: LaneSummary? {
-    claudeLoginLane
-  }
 
   var body: some View {
     NavigationStack {
@@ -742,9 +738,9 @@ struct WorkModelPickerSheet: View {
                   picker.toggleFavorite(modelId, syncService: syncService)
                 },
                 // The login terminal opens on the primary machine, so not for another machine's models.
-                onClaudeLogin: commandScope == .project && !catalogOffPrimary ? { Task { await openClaudeLoginTerminal() } } : nil,
-                isClaudeLoginBusy: claudeLoginBusy,
-                claudeLoginError: claudeLoginError,
+                onClaudeLogin: commandScope == .project && claudeLoginHost != nil ? { showClaudeLogin = true } : nil,
+                isClaudeLoginBusy: showClaudeLogin,
+                claudeLoginError: nil,
                 onPiLogin: commandScope == .project && !catalogOffPrimary ? { Task { await openPiLoginTerminal() } } : nil,
                 isPiLoginBusy: piLoginBusy,
                 piLoginError: piLoginError,
@@ -828,6 +824,13 @@ struct WorkModelPickerSheet: View {
       Button("OK", role: .cancel) {}
     } message: {
       Text(workAdeFreeModelsReportingChatMessage)
+    }
+    .sheet(isPresented: $showClaudeLogin) {
+      if let host = claudeLoginHost {
+        ClaudeTerminalSignInSheet(host: host, machineName: (host as? MachineConnection)?.hostName ?? syncService.machineDisplayName) { _ in
+          Task { _ = await refreshCatalog(for: "claude") }
+        }
+      }
     }
     .sheet(isPresented: $showsCloudPlans) {
       CloudPaneSheet(syncService: syncService)
@@ -1655,28 +1658,10 @@ struct WorkModelPickerSheet: View {
     )
   }
 
-  @MainActor
-  private func openClaudeLoginTerminal() async {
-    guard !claudeLoginBusy else { return }
-    claudeLoginBusy = true
-    claudeLoginError = nil
-    defer { claudeLoginBusy = false }
-
-    do {
-      if claudeLoginLane == nil {
-        fallbackLoginLanes = try await syncService.fetchLanes(includeArchived: false)
-      }
-      guard let lane = claudeLoginLane else {
-        claudeLoginError = "No active lane is available."
-        return
-      }
-      let result = try await syncService.startClaudeLoginTerminal(laneId: lane.id)
-      let sessionId = result.session?.id ?? result.sessionId
-      syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(sessionId: sessionId)
-      dismiss()
-    } catch {
-      claudeLoginError = error.localizedDescription
-    }
+  private var claudeLoginHost: ProviderAccountsHost? {
+    guard cloudCatalog == nil else { return nil }
+    if case .host(let host) = catalogMachine { return host }
+    return catalogOffPrimary ? nil : syncService
   }
 
   @MainActor

@@ -64,13 +64,14 @@ export async function readCliLaunchSignIn(
     switch (provider) {
       case "claude": {
         const status = await import("../ai/providerConnectionStatus");
-        if (envSet(env, ...status.CLAUDE_AUTH_ENV_KEYS)) return "signed-in";
+        if (status.claudeAuthEnvPresent(env)) return "signed-in";
         // A routed Claude Code (ADE's proxy, a gateway) brings its own sign-in.
         if (envSet(env, "ANTHROPIC_BASE_URL")) return "unknown";
         // A key only a helper command can make: whether it works is not on disk.
         if (await status.claudeApiKeyHelperConfigured(env, options.projectRoot ?? null)) return "unknown";
         const sources = await import("../ai/providerCredentialSources");
-        const configHome = env.CLAUDE_CONFIG_DIR?.trim() || undefined;
+        const { baseClaudeLoginHome } = await import("../shared/providerConfigHomes");
+        const configHome = baseClaudeLoginHome(env);
         const creds = await sources.readClaudeFileLogin(configHome);
         if (creds) return "signed-in";
         if (process.platform === "darwin") {

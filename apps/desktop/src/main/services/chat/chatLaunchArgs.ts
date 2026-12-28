@@ -288,7 +288,7 @@ function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
     ...parseAgentChatCreateFields(rawCreate),
     // Cloud runs open on the Work surface. The receiving brain needs their
     // run identity to enforce unattended sign-in rules on every turn.
-    ...(automationId ? { automationId } : {}),
+    ...(automationId ? { automationId, ...(rawCreate.surface === "automation" ? { surface: "automation" as const } : {}) } : {}),
     ...(automationRunId ? { automationRunId } : {}),
     ...(asTrimmedString(rawCreate.credentialId) ? { credentialId: asTrimmedString(rawCreate.credentialId)! } : {}),
     // A title the caller chose for the chat (`daex chat launch --title`); the
@@ -405,6 +405,11 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
     // Only the boot host may restore a parent, spawn kind or report mode from its grant.
     const workGroup = readRequestedWorkGroup(raw.workGroup);
     cli = {
+      ...(asTrimmedString(raw.automationId) ? {
+        automationId: asTrimmedString(raw.automationId)!,
+        automationRunId: asTrimmedString(raw.automationRunId) ?? undefined,
+        surface: "automation" as const,
+      } : {}),
       ...(workGroup !== undefined ? { workGroup } : {}),
       permissionMode,
       ...trackedCliNativeModes(provider, raw),
