@@ -4957,21 +4957,29 @@ export class LocalRuntimeConnectionPool {
     });
     const clearCurrentChildState = (): void => {
       if (this.ownedRuntimeChild !== child) return;
-      const client = this.activeClient;
+      // The fallback can exit during repair, after disconnect already freed its client.
+      // The pending connection then belongs to the repair and must keep its waiters.
+      const ownsActiveConnection = this.activeConnection !== null
+        ? this.activeConnection.child === child
+        : this.activeClient !== null
+          && (this.activeRuntimePid == null || this.activeRuntimePid === child.pid);
+      const client = ownsActiveConnection ? (this.activeConnection?.client ?? this.activeClient) : null;
       this.ownedRuntimeChild = null;
       this.ownedRuntimeSocketPath = null;
       this.clearAppFallback("stopped");
-      this.connection = null;
-      this.activeConnection = null;
-      this.setActiveClient(null);
-      this.activeRuntimePid = null;
-      this.activeRuntimeSyncPort = null;
-      this.activeRuntimePublishHealth = null;
-      this.activeRuntimeLastWedge = null;
-      this.activeRuntimeLastUnplannedRestart = null;
-      this.projectsByRoot.clear();
-      this.staleProjectReregisteredAtByRoot.clear();
-      if (client) closeRuntimeClient(client);
+      if (ownsActiveConnection) {
+        this.connection = null;
+        this.activeConnection = null;
+        this.setActiveClient(null);
+        this.activeRuntimePid = null;
+        this.activeRuntimeSyncPort = null;
+        this.activeRuntimePublishHealth = null;
+        this.activeRuntimeLastWedge = null;
+        this.activeRuntimeLastUnplannedRestart = null;
+        this.projectsByRoot.clear();
+        this.staleProjectReregisteredAtByRoot.clear();
+        if (client) closeRuntimeClient(client);
+      }
       this.emitRuntimeStatusChange();
     };
     child.once("exit", (code, signal) => {
