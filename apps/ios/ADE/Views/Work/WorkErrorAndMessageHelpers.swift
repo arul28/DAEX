@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 import UIKit
 import AVKit
 import OSLog
@@ -2316,6 +2317,175 @@ enum WorkPendingInputItem: Identifiable, Equatable {
     case .approval, .permission, .planApproval, .modelSelection:
       return true
     }
+  }
+}
+
+/// A plain Allow must exist without selecting a named alternative. Match the
+/// host's first nonempty question and the offered option IDs, never labels.
+private func workOffersSingleUse(_ request: [String: Any], metadata: [String: Any]) -> Bool {
+  guard let questions = (request["questions"] ?? []) as? [[String: Any]] else { return false }
+  let question = questions.first { ($0["options"] as? [Any])?.isEmpty == false }
+  let options = question?["options"] ?? request["options"]
+  guard let offered = (options ?? []) as? [[String: Any]] else { return false }
+  let values = offered.compactMap { $0["value"] as? String }
+  guard values.count == offered.count, Set(values).count == values.count else { return false }
+  let source = request["source"] as? String
+  if let kinds = metadata["optionKinds"] {
+    // The host chooses the first generic allow. ACP can also stamp an
+    // unrecognized choice allow_once with kindFromWire=false for manual use.
+    guard source == "acp" || source == "muse",
+          let entries = kinds as? [[String: Any]],
+          let once = entries.first(where: {
+            $0["kind"] as? String == "allow_once" && workBoolValue($0["explicitOnly"]) != true
+          }),
+          let id = once["optionId"] as? String, !id.isEmpty,
+          let index = values.firstIndex(of: id),
+          entries.filter({ $0["optionId"] as? String == id }).count == 1,
+          workBoolValue(once["kindFromWire"]) != false,
+          !workIsModeSwitchOption(value: id, label: offered[index]["label"] as? String ?? "")
+    else { return false }
+    return true
+  }
+  // A legacy approval with no offered choices has only its ordinary Allow.
+  guard !offered.isEmpty else {
+    switch source {
+    case nil, "codex", "opencode", "pi", "claude": return true
+    default: return false
+    }
+  }
+  switch source {
+  case "claude", "pi": return values.contains("allow")
+  case "cursor": return values.contains("allow_once")
+  case "copilot": return values.contains("approve-once")
+  case "droid": return values.contains("proceed_once")
+  case "opencode": return values.contains("once")
+  default: return false
+  }
+}
+
+/// Computed during the fold, before a permission loses its raw request.
+/// Only a comparison digest and the host deadline accompany the display model.
+func workSingleUseApproval(
+  itemId: String, description: String, detail: String?, turnId: String?, card: WorkAgentCardModel?
+) -> WorkSingleUseApproval? {
+  guard !itemId.hasPrefix("child_card:") else { return nil }
+  let parsed = workJSONObject(from: detail)
+  if parsed == nil, detail?.trimmingCharacters(in: .whitespacesAndNewlines).first == "{" { return nil }
+  let object = parsed ?? [:]
+  if object["request"] != nil && !(object["request"] is [String: Any]) { return nil }
+  let request = object["request"] as? [String: Any] ?? object
+  guard let metadata = (request["providerMetadata"] ?? [:]) as? [String: Any] else { return nil }
+  if let kind = request["kind"], !["approval", "permissions", "permission"].contains(kind as? String ?? "") {
+    return nil
+  }
+  guard metadata["mirroredChildCard"] == nil,
+        workBoolValue(metadata["autoModeUnchecked"]) != true,
+        workBoolValue((metadata["metadata"] as? [String: Any])?["required"]) != true
+  else { return nil }
+  if workBoolValue(metadata["mcpElicitation"]) == true,
+     metadata["mode"] as? String == "url" || optionalString(metadata["url"]) != nil { return nil }
+  if let card {
+    guard card.kind == .approve, card.allow else { return nil }
+  } else {
+    // An unrecognized descriptor is not evidence of a legacy plain approval.
+    guard metadata["agentCard"] == nil else { return nil }
+  }
+  let timeLimit = workReadAgentCardTimeLimit(metadata)
+  guard metadata["timeLimit"] == nil || timeLimit != nil,
+        workOffersSingleUse(request, metadata: metadata),
+        let bytes = try? JSONEncoder().encode([description, detail, turnId] as [String?])
+  else { return nil }
+  return WorkSingleUseApproval(
+    fingerprint: Data(SHA256.hash(data: bytes)), timeLimit: timeLimit
+  )
+}
+
+struct WorkBulkAcceptTarget: Equatable {
+  enum Kind: Equatable { case approval, permission }
+  let kind: Kind
+  let itemId: String
+  let occurrence: String
+  let fingerprint: Data
+}
+
+/// The visible set is already reconciled with the host. Also check immediate
+/// optimistic hides, which can precede the corresponding engine frame.
+@MainActor
+struct WorkBulkAcceptPlan {
+  let eligible: [WorkBulkAcceptTarget]
+  let displayed: [WorkBulkAcceptTarget]
+
+  init(
+    sessionId: String, canonicalHead: WorkPendingInputItem?, visible: [WorkPendingInputItem],
+    occurrences: [String: String], answered: [String: String]
+  ) {
+    let targets = visible.compactMap { item -> WorkBulkAcceptTarget? in
+      let kind: WorkBulkAcceptTarget.Kind
+      let approval: WorkSingleUseApproval?
+      switch item {
+      case .approval(let model):
+        kind = .approval
+        approval = model.singleUseApproval
+      case .permission(let model):
+        kind = .permission
+        approval = model.singleUseApproval
+      default: return nil
+      }
+      guard let approval, let occurrence = occurrences[item.itemId], answered[item.itemId] != occurrence,
+            (approval.timeLimit?.remaining(sessionId: sessionId) ?? 1) > 0 else { return nil }
+      return WorkBulkAcceptTarget(
+        kind: kind, itemId: item.itemId, occurrence: occurrence, fingerprint: approval.fingerprint
+      )
+    }
+    eligible = targets
+    let offersHead = canonicalHead == visible.first && targets.first?.itemId == canonicalHead?.itemId
+    displayed = offersHead && targets.count >= 2 ? targets : []
+  }
+}
+
+/// A mounted thread owns one sweep. SwiftUI view values captured by a Task
+/// are snapshots, so invalidate the task when its answerable lifetime ends.
+@MainActor @Observable
+final class WorkBulkAccept {
+  struct Scope: Equatable {
+    let sessionId: String
+    let thread: ObjectIdentifier
+  }
+
+  private var scope: Scope?
+  private var task: Task<Void, Never>?
+  var running: Bool { task != nil }
+
+  func bind(_ next: Scope?) {
+    guard next != scope else { return }
+    task?.cancel()
+    scope = next
+  }
+
+  @discardableResult
+  func start(
+    _ displayed: [WorkBulkAcceptTarget], in owner: Scope,
+    current: @escaping @MainActor () -> WorkBulkAcceptPlan?,
+    send: @escaping @MainActor (WorkBulkAcceptTarget, AgentChatApprovalDecision) async -> Bool
+  ) -> Task<Void, Never>? {
+    guard scope == owner, !running, displayed.count >= 2,
+          let live = current()?.displayed, live.first == displayed.first else { return nil }
+    let frozen = displayed.filter { live.contains($0) }
+    guard frozen.count >= 2 else { return nil }
+    let sweep = Task<Void, Never> { @MainActor in
+      defer { self.task = nil }
+      guard !Task.isCancelled, self.scope == owner, let ready = current()?.displayed,
+            ready.first == frozen.first else { return }
+      let batch = frozen.filter { ready.contains($0) }
+      guard batch.count >= 2, await send(batch[0], .accept) else { return }
+      for target in batch.dropFirst() {
+        guard !Task.isCancelled, self.scope == owner, let plan = current() else { return }
+        guard plan.eligible.contains(target) else { continue }
+        guard await send(target, .accept) else { return }
+      }
+    }
+    task = sweep
+    return sweep
   }
 }
 

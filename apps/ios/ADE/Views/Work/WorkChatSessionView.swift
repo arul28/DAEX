@@ -1426,7 +1426,9 @@ struct WorkChatSessionView: View, Equatable {
   let artifactRefreshError: String?
   @Binding var sending: Bool
   @Binding var errorMessage: String?
-  @State var actionInFlight = false
+  @State var sessionActionCount = 0
+  @State var bulkAccept = WorkBulkAccept()
+  var actionInFlight: Bool { sessionActionCount > 0 || bulkAccept.running }
   @State var isNearBottom = true
   @State var unreadBelowCount = 0
   @State var lastTimelineTailId: String?
@@ -2531,10 +2533,6 @@ struct WorkChatSessionView: View, Equatable {
     frame?.pendingInputs ?? []
   }
 
-  var pendingInputCount: Int {
-    pendingInputs.count
-  }
-
   /// A receipt or sweep and a new request with the same ID can arrive in one frame.
   var canonicalPendingInputSignature: [String] {
     canonicalPendingInputs.compactMap { timelineSnapshot.pendingInputQueue.occurrenceByItemId[$0.itemId] }
@@ -2564,10 +2562,6 @@ struct WorkChatSessionView: View, Equatable {
       hostSupportsOpenCodeSteer: syncServiceReference.service?.supportsOpenCodeInboxSteer ?? false,
       hostHasProviderProfiles: hostHasProviderProfiles
     )
-  }
-
-  var primaryPendingInput: WorkPendingInputItem? {
-    pendingInputs.first
   }
 
   var pendingSections: WorkPendingSections {
@@ -2613,29 +2607,18 @@ struct WorkChatSessionView: View, Equatable {
   var pendingInputMaxHeight: CGFloat { pendingCardBudget.cardMaxHeight }
   var applePlanMaxHeight: CGFloat { pendingCardBudget.cardMaxHeight }
 
-  /// Open approval / permission gates that "Accept all" can sweep. Question,
-  /// plan-approval, and model-selection kinds are never auto-answered.
-  var acceptAllSweepableInputs: [WorkPendingInputItem] {
-    pendingInputs.filter { item in
-      switch item {
-      case .approval, .permission: return true
-      case .question, .planApproval, .modelSelection: return false
-      }
-    }
+  var bulkAcceptScope: WorkBulkAccept.Scope? {
+    guard pendingInputAnswerable, thread.key.sessionId == session.id else { return nil }
+    return .init(sessionId: session.id, thread: ObjectIdentifier(thread))
   }
 
-  /// "Accept all" is only offered when more than one request is queued and the
-  /// current (primary) request is itself an approval/permission gate — matching
-  /// desktop, where accepting-all flips session auto-approve for the current
-  /// item then accepts the remaining approval/permission requests.
-  var canAcceptAllPendingInputs: Bool {
-    guard pendingInputCount > 1, let primary = primaryPendingInput else { return false }
-    switch primary {
-    case .approval, .permission:
-      return acceptAllSweepableInputs.count > 1
-    case .question, .planApproval, .modelSelection:
-      return false
-    }
+  var bulkAcceptPlan: WorkBulkAcceptPlan? {
+    guard let frame = thread.frame, !frame.sessionDeleted else { return nil }
+    return WorkBulkAcceptPlan(
+      sessionId: thread.key.sessionId, canonicalHead: frame.canonicalPendingInputs.first,
+      visible: frame.pendingInputs, occurrences: frame.snapshot.pendingInputQueue.occurrenceByItemId,
+      answered: thread.overlays.answeredOccurrenceByItemId
+    )
   }
 
   var hasPendingInputGate: Bool {
@@ -5154,12 +5137,15 @@ struct WorkChatSessionView: View, Equatable {
   fileprivate var workChatLifecycleHandlers: some View {
     WorkChatSessionScrollHandlersPart(view: { self })
         .onAppear {
+          bulkAccept.bind(bulkAcceptScope)
           prepareScrollStateForCurrentSessionIfNeeded(reason: "appear")
           // Seed the blocking-input tracker so an already-open gate on first
           // render doesn't re-fire the haptic, but a gate that arrives later does.
           lastBlockingPendingInputId = blockingPendingInputId
         }
+        .onChange(of: bulkAcceptScope) { _, scope in bulkAccept.bind(scope) }
         .onDisappear {
+          bulkAccept.bind(nil)
           pendingDrafts.retain([])
           pendingDrafts = WorkPendingDrafts()
           pendingStrip = WorkPendingStripState()

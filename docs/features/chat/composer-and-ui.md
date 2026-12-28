@@ -1271,7 +1271,14 @@ chat, with the parent's pin. DAEX child chats keep their own cards.
   Droid and ACP carry no matchable id, so their cards stay unnamed.
 - `PendingInputStack` lists several open cards; Chat Info marks the subagent
   **needs you**.
-- **Accept all covers the chat.** For Codex and OpenCode DAEX remembers exact
+- In iPhone Work, **Accept all** approves each eligible pending request once.
+  It appears on the first request when that request and at least one other
+  offer a plain one-time Allow. Links, person-only requests, mirrored child
+  cards and requests with only special or lasting choices stay separate.
+  New arrivals stay out of the batch. DAEX skips changed, answered or expired
+  requests and stops on an answer error.
+- **Lasting permission is a separate choice on an individual card.**
+  For Codex and OpenCode DAEX remembers exact
   grants per chat (`sessionApprovalGrants.ts`) and answers matches itself.
   Claude, Cursor and Pi remember a shell call by its exact command and any
   other tool by name (`toolSessionApprovalKey`); their button says so ("Allow

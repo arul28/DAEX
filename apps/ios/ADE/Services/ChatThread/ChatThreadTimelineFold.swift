@@ -139,15 +139,22 @@ struct ChatThreadTimelineFold {
             wrappedTexts = workPendingQuestionTexts(question)
           }
           item = .question(question)
-        } else if let permission = pendingWorkPermissionFromApproval(description: description, detail: detail, itemId: itemId) {
+        } else if var permission = pendingWorkPermissionFromApproval(description: description, detail: detail, itemId: itemId) {
+          permission.singleUseApproval = workSingleUseApproval(
+            itemId: itemId, description: description, detail: detail, turnId: turnId, card: permission.agentCard
+          )
           item = .permission(permission)
         } else {
+          let card = workReadApproveAgentCard(detail: detail)
           item = .approval(WorkPendingApprovalModel(
             id: itemId,
             description: description,
             detail: detail,
             title: workPendingApprovalTitle(detail: detail),
-            agentCard: workReadApproveAgentCard(detail: detail)
+            agentCard: card,
+            singleUseApproval: workSingleUseApproval(
+              itemId: itemId, description: description, detail: detail, turnId: turnId, card: card
+            )
           ))
         }
         let metadata = subagent.flatMap { _ in

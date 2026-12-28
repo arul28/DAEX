@@ -272,6 +272,11 @@ struct WorkLocalEchoMessage: Identifiable, Equatable {
   var attachments: [AgentChatFileRef]? = nil
 }
 
+struct WorkSingleUseApproval: Hashable {
+  let fingerprint: Data
+  let timeLimit: WorkAgentCardTimeLimit?
+}
+
 struct WorkPendingApprovalModel: Identifiable, Equatable {
   let id: String
   let description: String
@@ -284,6 +289,7 @@ struct WorkPendingApprovalModel: Identifiable, Equatable {
   /// tool, command or file approval, or an MCP sign-in link, drawn on the
   /// agent card frame. Nil on an older host: the strip above.
   var agentCard: WorkAgentCardModel? = nil
+  var singleUseApproval: WorkSingleUseApproval? = nil
 }
 
 /// The agent card descriptor (`providerMetadata.agentCard`, v1), the shape
@@ -725,6 +731,7 @@ struct WorkPendingPermissionModel: Identifiable, Hashable {
   /// sent one: the permission draws on the agent card frame. Nil on an older
   /// host, which keeps `WorkPermissionCard`.
   var agentCard: WorkAgentCardModel? = nil
+  var singleUseApproval: WorkSingleUseApproval? = nil
 }
 
 /// Plan-approval pending input. The agent has emitted an `approval_request`

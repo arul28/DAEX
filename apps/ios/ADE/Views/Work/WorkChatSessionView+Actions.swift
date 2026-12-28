@@ -267,8 +267,8 @@ extension WorkChatSessionView {
   @MainActor
   @discardableResult
   func runSessionAction<T>(_ action: @escaping @MainActor () async -> T) async -> T {
-    actionInFlight = true
-    defer { actionInFlight = false }
+    sessionActionCount += 1
+    defer { sessionActionCount -= 1 }
     return await action()
   }
 
@@ -288,10 +288,12 @@ extension WorkChatSessionView {
   @discardableResult
   func dispatchPendingInputAnswer(
     itemId: String,
+    expectedOccurrence: String? = nil,
     _ op: @escaping @MainActor () async -> Void
   ) async -> Bool {
     let drafts = pendingDrafts
     let occurrence = timelineSnapshot.pendingInputQueue.occurrenceByItemId[itemId]
+    if let expectedOccurrence, occurrence != expectedOccurrence { return false }
     if let occurrence {
       thread.updateOverlays { $0.answeredOccurrenceByItemId[itemId] = occurrence }
     }
@@ -328,51 +330,29 @@ extension WorkChatSessionView {
     }
   }
 
-  /// "Accept all": flip session auto-approve for the current approval/permission
-  /// gate (`acceptForSession`), then accept every remaining approval/permission
-  /// request SEQUENTIALLY (never parallel). Question / plan-approval /
-  /// model-selection kinds are never swept. Stale itemIds no-op on the host, so
-  /// re-sends after `acceptForSession` auto-resolves the rest are safe.
+  /// Freeze the offered requests on tap, before scheduling the first answer.
   @MainActor
-  func acceptAllPendingInputs() async {
-    guard let primary = primaryPendingInput else { return }
-    // Snapshot the sweep set before mutating optimistic-hide state.
-    let sweepable = acceptAllSweepableInputs
-    guard sweepable.contains(where: { $0.itemId == primary.itemId }) else { return }
-
-    // 1. Current item first with acceptForSession. If the session-scoped grant
-    //    fails, stop: do NOT fire `.accept` for the rest. The remaining items
-    //    stay pending and the primary's optimistic mark was already rolled back
-    //    by `dispatchPendingInputAnswer`.
-    guard await sendPendingInputDecision(primary, decision: .acceptForSession) else { return }
-
-    // 2. Remaining approval/permission items, one await at a time.
-    for item in sweepable where item.itemId != primary.itemId {
-      guard !thread.overlays.optimisticallyAnsweredInputIds.contains(item.itemId) else { continue }
-      await sendPendingInputDecision(item, decision: .accept)
-    }
-  }
-
-  /// Route a single approval/permission decision through the optimistic path,
-  /// returning whether the decision was dispatched successfully. No-ops (and
-  /// reports failure) for kinds that must not be auto-answered.
-  @MainActor
-  @discardableResult
-  private func sendPendingInputDecision(
-    _ item: WorkPendingInputItem,
-    decision: AgentChatApprovalDecision
-  ) async -> Bool {
-    switch item {
-    case .approval(let model):
-      return await dispatchPendingInputAnswer(itemId: model.id) {
-        await onApproveRequest(model.id, decision, nil)
+  func startAcceptAllPendingInputs(_ displayed: [WorkBulkAcceptTarget]) {
+    let sections = pendingSections
+    guard !actionInFlight, let owner = bulkAcceptScope,
+          pendingStrip.resolved(for: sections).showsAcceptAll(head: sections.head, eligible: displayed.count >= 2)
+    else { return }
+    // The shared action container is rewired by the parent on render.
+    // Bind the two handlers to this session for the lifetime of the batch.
+    let approve = onApproveRequest
+    let permit = onRespondToPermission
+    bulkAccept.start(displayed, in: owner, current: { bulkAcceptPlan }) { target, decision in
+      let id = target.itemId
+      switch target.kind {
+      case .approval:
+        return await dispatchPendingInputAnswer(itemId: id, expectedOccurrence: target.occurrence) {
+          await approve(id, decision, nil)
+        }
+      case .permission:
+        return await dispatchPendingInputAnswer(itemId: id, expectedOccurrence: target.occurrence) {
+          await permit(id, decision)
+        }
       }
-    case .permission(let model):
-      return await dispatchPendingInputAnswer(itemId: model.id) {
-        await onRespondToPermission(model.id, decision)
-      }
-    case .question, .planApproval, .modelSelection:
-      return false
     }
   }
 }

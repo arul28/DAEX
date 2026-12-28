@@ -1244,7 +1244,8 @@ private struct WorkPendingSectionHeader: View {
             }
             .layoutPriority(1)
             .disabled(disabled)
-            .accessibilityLabel("Accept all \(approvalCount) pending approvals")
+            .accessibilityLabel("Accept all \(approvalCount) eligible requests once")
+            .accessibilityHint("Lasting permission is a separate choice.")
           }
           Button(action: minimize) {
             chevron("chevron.down")
@@ -1366,7 +1367,10 @@ extension WorkChatSessionView {
     if let id = state.selected[section], let index = queue[section].firstIndex(of: id) {
       let items = pendingInputs.filter { $0.blocksComposer == (section == .blocking) }
       let expanded = state.expanded == section
-      let canSweep = expanded && state.showsAcceptAll(head: queue.head, eligible: canAcceptAllPendingInputs)
+      // Capture what this button actually offered. A later arrival must
+      // never join the batch between rendering, tapping and dispatch.
+      let targets = expanded && state.showsAcceptAll(head: queue.head, eligible: true)
+        ? bulkAcceptPlan?.displayed ?? [] : []
       let choices = items.map { item in
         WorkPendingSectionHeader.Choice(
           id: pendingInputIdentity(item),
@@ -1386,9 +1390,9 @@ extension WorkChatSessionView {
             pendingStrip = next
           },
           minimize: { pendingStrip.minimize() },
-          approvalCount: canSweep ? acceptAllSweepableInputs.count : 0,
+          approvalCount: targets.count,
           disabled: actionInFlight || !pendingInputAnswerable,
-          acceptAll: { Task { await acceptAllPendingInputs() } }
+          acceptAll: { startAcceptAllPendingInputs(targets) }
         )
         if expanded {
           consolidatedPendingInputBody(items[index])

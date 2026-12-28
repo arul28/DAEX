@@ -77,6 +77,131 @@ final class WorkPendingInputRescueTests: XCTestCase {
     )
   }
 
+  @MainActor
+  private func bulkPlan(_ events: [WorkChatEnvelope], answered: [String: String] = [:]) -> WorkBulkAcceptPlan {
+    let queue = deriveWorkPendingInputQueue(from: events)
+    return WorkBulkAcceptPlan(
+      sessionId: "chat-1", canonicalHead: queue.liveItems.first, visible: queue.liveItems,
+      occurrences: queue.occurrenceByItemId, answered: answered
+    )
+  }
+
+  @MainActor
+  func testBulkOnlyOffersPlainSingleUseApprovalsFromTranscript() {
+    let requests = [
+      ("plain", #"{"kind":"approval","source":"codex","subagent":{"key":"worker","name":"Worker"}}"#),
+      ("muse", #"{"kind":"permissions","source":"muse","questions":[],"options":[{"label":"Once","value":"a"},{"label":"Save rule","value":"b"}],"providerMetadata":{"optionKinds":[{"optionId":"a","kind":"allow_once"},{"optionId":"b","kind":"allow_always"}],"agentCard":{"v":1,"headline":"Run","body":{"kind":"approve","choices":[],"allowForChat":{"label":"Save rule","scope":"command","savesRule":true}}}}}"#),
+      ("droid", #"{"kind":"permissions","source":"droid","options":[{"label":"Proceed","value":"proceed_once"}]}"#),
+      ("legacy", #"{"kind":"approval","source":"acp","options":[{"label":"Allow","value":"read"}],"providerMetadata":{"optionKinds":[{"optionId":"read","kind":"allow_once","kindFromWire":true}]}}"#),
+      ("link", #"{"kind":"approval","providerMetadata":{"agentCard":{"v":1,"headline":"Sign in","body":{"kind":"link","url":"https://example.invalid"}}}}"#),
+      ("old-link", #"{"kind":"approval","providerMetadata":{"mcpElicitation":true,"mode":"url"}}"#),
+      ("special", #"{"kind":"permissions","providerMetadata":{"agentCard":{"v":1,"headline":"Choose","body":{"kind":"approve","allow":false,"choices":[{"label":"Edit","value":"proceed_edit","decision":"accept"}]}}}}"#),
+      ("unchecked", #"{"source":"claude","kind":"approval","providerMetadata":{"autoModeUnchecked":true}}"#),
+      ("required", #"{"source":"opencode","kind":"permissions","providerMetadata":{"metadata":{"required":true}}}"#),
+      ("child_card:chat%3A1:call:2", #"{"kind":"approval"}"#),
+      ("always", #"{"kind":"approval","source":"acp","options":[{"label":"Save","value":"allow_once"}],"providerMetadata":{"optionKinds":[{"optionId":"allow_once","kind":"allow_always","kindFromWire":true}]}}"#),
+      ("only", #"{"kind":"permissions","source":"muse","options":[{"label":"Choose","value":"x"}],"providerMetadata":{"optionKinds":[{"optionId":"x","kind":"allow_once","explicitOnly":true}]}}"#),
+      ("ambiguous", #"{"kind":"approval","source":"acp","options":[{"label":"Yes","value":"yes"}],"providerMetadata":{"optionKinds":[{"optionId":"yes","kind":"allow_once","kindFromWire":false}]}}"#),
+      ("precedence", #"{"kind":"permissions","source":"droid","questions":[{"id":"empty","question":"First","options":[]},{"id":"decision","question":"Proceed?","options":[{"label":"Edit","value":"proceed_edit"}]}],"options":[{"label":"Once","value":"proceed_once"}]}"#),
+      ("acp", #"{"kind":"approval","source":"acp","questions":[{"id":"decision","question":"Read?","options":[{"label":"Once","value":"read-1"}]}],"providerMetadata":{"optionKinds":[{"optionId":"read-1","kind":"allow_once","kindFromWire":true}],"agentCard":{"v":1,"headline":"Read","body":{"kind":"approve","choices":[]}}}}"#),
+      ("copilot", #"""
+        {"kind":"approval","source":"copilot","questions":[{"id":"copilot-permission","question":"Open site?",
+          "options":[{"label":"Allow once","value":"approve-once"},{"label":"Whole site","value":"approve-parent-domain"},{"label":"Deny","value":"reject"}]}],
+          "providerMetadata":{"agentCard":{"v":1,"headline":"Open site","body":{"kind":"approve","choiceQuestionId":"copilot-permission",
+          "choices":[{"label":"Whole site","value":"approve-parent-domain","decision":"accept_for_session"}]}}}}
+        """#),
+      ("refuse", #"{"kind":"permissions","source":"cursor","options":[{"label":"Deny","value":"reject_once"}]}"#),
+      ("absent", #"{"kind":"approval","source":"acp","options":[{"label":"Save","value":"save"}],"providerMetadata":{"optionKinds":[{"optionId":"other","kind":"allow_once","kindFromWire":true}]}}"#),
+      ("unknown", #"{"kind":"permissions","options":[{"label":"Yes","value":"yes"}]}"#),
+      ("expired", #"{"kind":"approval","providerMetadata":{"timeLimit":{"askedAtMs":1000,"waitsMs":60000}}}"#),
+      ("plan", #"{"kind":"plan_approval","description":"Plan"}"#),
+      ("model", #"{"kind":"model_selection"}"#),
+      ("steer", #"{"kind":"question","blocking":false,"questions":[{"id":"q","question":"Where?"}]}"#),
+    ]
+    let events = requests.enumerated().map { index, request in
+      approvalRequest(itemId: request.0, detail: #"{"request":\#(request.1)}"#, turnId: "t", sequence: index + 1)
+    }
+    XCTAssertEqual(bulkPlan(events).displayed.map(\.itemId), ["plain", "muse", "droid", "legacy", "acp", "copilot"])
+    XCTAssertTrue(bulkPlan([events[0], events[4]]).displayed.isEmpty)
+    for (id, detail) in [requests[4], requests.last!] {
+      let first = approvalRequest(itemId: id, detail: #"{"request":\#(detail)}"#, turnId: "t", sequence: 0)
+      XCTAssertTrue(bulkPlan([first, events[0], events[1]]).displayed.isEmpty)
+    }
+  }
+
+  @MainActor
+  func testBulkFreezesContentAndOccurrenceAcrossAnswers() async throws {
+    let read = #"{"request":{"kind":"permissions","source":"cursor","options":[{"label":"Allow","value":"allow_once"}],"providerMetadata":{"toolInput":{"op":"read"}}}}"#
+    let write = read.replacingOccurrences(of: "read", with: "write")
+    let initial = ["first", "again", "edited", "hidden", "closed", "last"].enumerated().map { index, id in
+      approvalRequest(itemId: id, detail: id == "edited" || id == "last" ? read : nil,
+                      turnId: "t", sequence: index + 1)
+    }
+    let displayed = bulkPlan(initial).displayed
+    XCTAssertEqual(displayed.count, 6)
+    let hidden = try XCTUnwrap(displayed.first { $0.itemId == "hidden" })
+    let revised = initial + [
+      resolved(itemId: "again", resolution: "accepted", turnId: "t", sequence: 7),
+      resolved(itemId: "closed", resolution: "timed_out", turnId: "t", sequence: 8),
+      approvalRequest(itemId: "again", turnId: "t", sequence: 9),
+      approvalRequest(itemId: "edited", detail: write, turnId: "t", sequence: 10),
+    ]
+    let arrival = approvalRequest(itemId: "new", turnId: "t", sequence: 11)
+    let owner = WorkBulkAccept.Scope(sessionId: "chat-1", thread: ObjectIdentifier(self))
+    let runner = WorkBulkAccept()
+    runner.bind(owner)
+    var current = bulkPlan(initial + [arrival])
+    var sent: [String] = []
+    let task = try XCTUnwrap(runner.start(displayed, in: owner, current: { current }) { target, decision in
+      XCTAssertEqual(decision, .accept)
+      XCTAssertEqual(target.kind, sent.isEmpty ? .approval : .permission)
+      sent.append(target.itemId)
+      await Task.yield()
+      current = self.bulkPlan(revised + [arrival], answered: ["hidden": hidden.occurrence])
+      return true
+    })
+    XCTAssertNil(runner.start(displayed, in: owner, current: { current }) { _, _ in XCTFail(); return true })
+    await task.value
+    XCTAssertEqual(sent, ["first", "last"])
+    XCTAssertFalse(runner.running)
+  }
+
+  @MainActor
+  func testBulkStopsOnFailureOrLossOfAnswerableSession() async throws {
+    let events = (1...3).map { approvalRequest(itemId: String($0), turnId: "t", sequence: $0) }
+    let plan = bulkPlan(events)
+    let runner = WorkBulkAccept()
+    let owner = WorkBulkAccept.Scope(sessionId: "chat-1", thread: ObjectIdentifier(self))
+    runner.bind(owner)
+    let changed = bulkPlan(events + [approvalRequest(itemId: "1", detail: "changed", turnId: "t", sequence: 4)])
+    XCTAssertNil(runner.start(plan.displayed, in: owner, current: { changed }) { _, _ in XCTFail(); return true })
+    var live = plan
+    let stale = try XCTUnwrap(runner.start(plan.displayed, in: owner, current: { live }) { _, _ in
+      XCTFail("A replacement head cannot inherit a tap")
+      return true
+    })
+    live = changed
+    await stale.value
+    for stop in ["first", "second", "disappear", "switch"] {
+      runner.bind(owner)
+      var sent: [String] = []
+      let task = try XCTUnwrap(runner.start(plan.displayed, in: owner, current: { plan }) { target, decision in
+        XCTAssertEqual(decision, .accept)
+        sent.append(target.itemId)
+        await Task.yield()
+        switch stop {
+        case "first": return false
+        case "second": return sent.count < 2
+        case "disappear": runner.bind(nil)
+        default: runner.bind(.init(sessionId: "chat-2", thread: owner.thread))
+        }
+        return true
+      })
+      await task.value
+      XCTAssertEqual(sent, stop == "second" ? ["1", "2"] : ["1"])
+    }
+  }
+
   // MARK: - A card whose agent stopped waiting
 
   /// It says so until the person writes, and it is never answerable: an answer
