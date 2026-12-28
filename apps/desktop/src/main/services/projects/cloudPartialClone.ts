@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CLOUD_SNAPSHOT_ENV, SNAPSHOT_LOCKFILE_NAMES } from "../../../../../account-directory/src/cloud/contract";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { supportsPartialClone } from "../../../shared/codeHost";
 import type { LaneEnvInitConfig } from "../../../shared/types/config";
 import { resolveSetupScriptConfig } from "../lanes/setupScriptConfig";
@@ -1096,10 +1097,13 @@ export async function cloneWorktreeNodeModulesFromSnapshot(
     return "clone-unsupported";
   }
   const staging = path.join(worktreePath, `.ade-node_modules-${crypto.randomUUID()}`);
+  const removeStaging = (): void => {
+    if (isAtOwnPlace(worktreePath, staging)) fs.rmSync(staging, { recursive: true, force: true });
+  };
   try {
     await cloneEntryPreservingSymlinks(source, staging, { concurrency: 8 });
     if (fs.existsSync(dest)) {
-      fs.rmSync(staging, { recursive: true, force: true });
+      removeStaging();
       return "exists";
     }
     fs.renameSync(staging, dest);
@@ -1107,7 +1111,7 @@ export async function cloneWorktreeNodeModulesFromSnapshot(
     options.logger?.info("lane_env_init.snapshot_node_modules_cloned", { primaryRoot, worktreePath });
     return "seeded";
   } catch (error) {
-    fs.rmSync(staging, { recursive: true, force: true });
+    removeStaging();
     options.logger?.warn("lane_env_init.snapshot_node_modules_clone_failed", {
       primaryRoot,
       worktreePath,

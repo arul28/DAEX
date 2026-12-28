@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import {
   WORKSPACE_CHUNK_BYTES, type WorkspaceChange, type WorkspaceDelta, type WorkspaceEntry,
   type WorkspacePeer, type WorkspaceRead, type WorkspaceScanOptions,
@@ -22,7 +23,7 @@ const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$
 const NOFOLLOW = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
 type StageProvider = { kind: "inline"; bytes: Buffer } | { kind: "stage"; file: string; size: number };
 type ScanRecord = { dir: string; cursor: string; reset: boolean; pages: number; expiresAt: number };
-type Page = { entries: WorkspaceEntry[]; deleted: string[]; offset: number; done: boolean };
+type Page = { entries: WorkspaceEntry[]; deleted: string[]; excluded?: string[]; offset: number; done: boolean };
 const rec = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const obj = (v: unknown, message: string): Record<string, unknown> => { if (!rec(v)) throw new Error(message); return v; };
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -58,18 +59,29 @@ function readPage(dir: string, index: number, pages: number): Page {
   if (index < 0 || index >= pages) throw new Error("Invalid workspace scan page offset.");
   const raw = obj(JSON.parse(fs.readFileSync(path.join(dir, `${index}.json`), "utf8")), "Unreadable workspace scan page.");
   if (!Array.isArray(raw.entries) || !Array.isArray(raw.deleted)) throw new Error("Unreadable workspace scan page.");
-  return { entries: raw.entries as WorkspaceEntry[], deleted: raw.deleted as string[], offset: index + 1, done: index + 1 >= pages };
+  const excluded = Array.isArray(raw.excluded) ? (raw.excluded as string[]) : [];
+  return {
+    entries: raw.entries as WorkspaceEntry[],
+    deleted: raw.deleted as string[],
+    ...(excluded.length > 0 ? { excluded } : {}),
+    offset: index + 1,
+    done: index + 1 >= pages,
+  };
 }
-export function createWorkspaceRelayHost(peer: WorkspacePeer, stateDir: string): {
+export function createWorkspaceRelayHost(peer: WorkspacePeer, stateDir: string, trustedRoot?: string): {
   handle(request: Record<string, unknown>): Promise<unknown>;
   close(): void;
 } {
   if (!peer || typeof peer.scan !== "function" || typeof peer.read !== "function" || typeof peer.apply !== "function") throw new Error("A workspace peer is required.");
   if (typeof stateDir !== "string" || !stateDir) throw new Error("A workspace state directory is required.");
+  const ownerRoot = path.resolve(trustedRoot ?? stateDir);
   const relayDir = path.join(path.resolve(stateDir), "workspace-relay");
   const scanDir = path.join(relayDir, "scans");
   const stageDir = path.join(relayDir, "stage");
-  fs.rmSync(scanDir, { recursive: true, force: true });
+  const safeRmDir = (target: string): void => {
+    if (isAtOwnPlace(ownerRoot, target)) fs.rmSync(target, { recursive: true, force: true });
+  };
+  safeRmDir(scanDir);
   fs.mkdirSync(scanDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
   const scans = new Map<string, ScanRecord>();
@@ -88,12 +100,13 @@ export function createWorkspaceRelayHost(peer: WorkspacePeer, stateDir: string):
     const record = scans.get(token);
     if (!record) return;
     scans.delete(token);
-    fs.rmSync(record.dir, { recursive: true, force: true });
+    safeRmDir(record.dir);
   };
   function prune(now: number): void {
     for (const [token, record] of scans) if (record.expiresAt <= now) dropScan(token);
     if (now - lastPrune < STAGE_PRUNE_MS) return;
     lastPrune = now;
+    if (!isAtOwnPlace(ownerRoot, stageDir)) return;
     let names: fs.Dirent[];
     try { names = fs.readdirSync(stageDir, { withFileTypes: true }); } catch { return; }
     for (const dirent of names) {
@@ -105,21 +118,30 @@ export function createWorkspaceRelayHost(peer: WorkspacePeer, stateDir: string):
   function writePages(token: string, delta: WorkspaceDelta): ScanRecord {
     const dir = path.join(scanDir, token);
     fs.mkdirSync(dir, { mode: 0o700 });
-    let entries: WorkspaceEntry[] = [], deleted: string[] = [], bytes = 0, pages = 0;
+    let entries: WorkspaceEntry[] = [], deleted: string[] = [], excluded: string[] = [], bytes = 0, pages = 0;
     const flush = (): void => {
-      if (entries.length === 0 && deleted.length === 0) return;
-      fs.writeFileSync(path.join(dir, `${pages}.json`), JSON.stringify({ entries, deleted }), { mode: 0o600 });
-      pages += 1; entries = []; deleted = []; bytes = 0;
+      if (entries.length === 0 && deleted.length === 0 && excluded.length === 0) return;
+      fs.writeFileSync(
+        path.join(dir, `${pages}.json`),
+        JSON.stringify({ entries, deleted, ...(excluded.length > 0 ? { excluded } : {}) }),
+        { mode: 0o600 },
+      );
+      pages += 1; entries = []; deleted = []; excluded = []; bytes = 0;
     };
     for (const entry of delta.entries) {
       const size = Buffer.byteLength(JSON.stringify(entry), "utf8");
-      if ((entries.length || deleted.length) && bytes + size > SCAN_PAGE_BYTES) flush();
+      if ((entries.length || deleted.length || excluded.length) && bytes + size > SCAN_PAGE_BYTES) flush();
       entries.push(entry); bytes += size + 1;
     }
     for (const name of delta.deleted) {
       const size = Buffer.byteLength(JSON.stringify(name), "utf8");
-      if ((entries.length || deleted.length) && bytes + size > SCAN_PAGE_BYTES) flush();
+      if ((entries.length || deleted.length || excluded.length) && bytes + size > SCAN_PAGE_BYTES) flush();
       deleted.push(name); bytes += size + 1;
+    }
+    for (const name of delta.excluded ?? []) {
+      const size = Buffer.byteLength(JSON.stringify(name), "utf8");
+      if ((entries.length || deleted.length || excluded.length) && bytes + size > SCAN_PAGE_BYTES) flush();
+      excluded.push(name); bytes += size + 1;
     }
     flush();
     return { dir, cursor: delta.cursor, reset: delta.reset, pages, expiresAt: Date.now() + SCAN_TTL_MS };
@@ -134,7 +156,7 @@ export function createWorkspaceRelayHost(peer: WorkspacePeer, stateDir: string):
     // A one-page scan never needs a continuation. In particular, background
     // polls must not write to disk or evict an in-flight checkout's pages.
     const token = randomBytes(16).toString("hex");
-    const count = delta.entries.length + delta.deleted.length;
+    const count = delta.entries.length + delta.deleted.length + (delta.excluded?.length ?? 0);
     if (count === 0 || (count <= 1024 && Buffer.byteLength(JSON.stringify(delta)) < SCAN_PAGE_BYTES - 128)) {
       return { ...delta, readBatch: true, token, offset: 1, done: true };
     }
@@ -145,7 +167,7 @@ export function createWorkspaceRelayHost(peer: WorkspacePeer, stateDir: string):
     }
     let record: ScanRecord;
     try { record = writePages(token, delta); } catch (error) {
-      fs.rmSync(path.join(scanDir, token), { recursive: true, force: true });
+      safeRmDir(path.join(scanDir, token));
       throw error;
     }
     scans.set(token, record);
@@ -339,7 +361,7 @@ export function createWorkspaceRelayHost(peer: WorkspacePeer, stateDir: string):
     if (closed) return;
     closed = true;
     for (const token of [...scans.keys()]) dropScan(token);
-    try { fs.rmSync(relayDir, { recursive: true, force: true }); } catch { /* expiry cleans up */ }
+    try { safeRmDir(relayDir); } catch { /* expiry cleans up */ }
     peer.close();
   }
   prune(Date.now());
@@ -389,7 +411,7 @@ export function createRemoteWorkspacePeer(call: (request: Record<string, unknown
     let last: unknown;
     for (let pass = 0; pass < 2; pass += 1) {
       try {
-        const entries: WorkspaceEntry[] = [], deleted: string[] = [];
+        const entries: WorkspaceEntry[] = [], deleted: string[] = [], excluded: string[] = [];
         let cursor = "", token: string | null = null, offset = 0, reset = false;
         for (;;) {
           const reply = await invoke(
@@ -398,9 +420,10 @@ export function createRemoteWorkspacePeer(call: (request: Record<string, unknown
               : { type: "scanPage", token, offset },
             (value) => {
               const page = obj(value, "Invalid workspace scan reply.");
-              if (!Array.isArray(page.entries) || !Array.isArray(page.deleted)
+              const pageExcluded = page.excluded === undefined ? [] : Array.isArray(page.excluded) ? (page.excluded as string[]) : null;
+              if (!Array.isArray(page.entries) || !Array.isArray(page.deleted) || pageExcluded === null
                 || page.offset !== offset + 1 || typeof page.done !== "boolean"
-                || (!page.done && !page.entries.length && !page.deleted.length)) {
+                || (!page.done && !page.entries.length && !page.deleted.length && !pageExcluded.length)) {
                 throw new Error("Invalid workspace scan page.");
               }
               if (token === null) {
@@ -409,13 +432,14 @@ export function createRemoteWorkspacePeer(call: (request: Record<string, unknown
                 supportsReadBatch = page.readBatch === true;
                 token = page.token; cursor = page.cursor; reset = page.reset;
               }
-              return { entries: page.entries as WorkspaceEntry[], deleted: page.deleted as string[], done: page.done };
+              return { entries: page.entries as WorkspaceEntry[], deleted: page.deleted as string[], excluded: pageExcluded, done: page.done };
             },
           );
           for (const entry of reply.entries) entries.push(entry);
           for (const name of reply.deleted) deleted.push(name);
+          for (const name of reply.excluded) excluded.push(name);
           offset += 1;
-          if (reply.done) return { cursor, reset, entries, deleted };
+          if (reply.done) return { cursor, reset, entries, deleted, ...(excluded.length > 0 ? { excluded } : {}) };
         }
       } catch (error) {
         if (!(error instanceof Error) || !error.message.includes("workspace scan has expired")) throw error;

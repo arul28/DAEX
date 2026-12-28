@@ -7,6 +7,7 @@ import {
   type WorkspaceEntry,
   type WorkspacePolicy,
 } from "../../../shared/types/workspaceSync";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { isPathInside } from "../shared/pathCompare";
 import {
   readWorkspaceHostIntents,
@@ -182,7 +183,12 @@ function lookupName(names: readonly string[], requested: string): NameLookup {
   }
   const key = foldedNameKey(requested);
   const matches = names.filter((name) => foldedNameKey(name) === key);
-  if (matches.length === 1) return { actualName: matches[0]!, exactName: false, aliases: matches };
+  if (matches.length === 1) {
+    // On normalization-insensitive filesystems (macOS), a unique NFC/NFD
+    // equivalent with identical case is the same filename, not a case rename.
+    const unicodeEquivalent = process.platform === "darwin" && matches[0]!.normalize("NFC") === requested.normalize("NFC");
+    return { actualName: matches[0]!, exactName: unicodeEquivalent, aliases: unicodeEquivalent ? [] : matches };
+  }
   return { actualName: null, exactName: false, aliases: matches };
 }
 
@@ -774,6 +780,7 @@ function ensureDiskSpace(dir: string, neededBytes: number): void {
 async function pruneEmptyParents(rootReal: string, startDir: string): Promise<void> {
   let current = startDir;
   while (current !== rootReal && isPathInside(current, rootReal)) {
+    if (!isAtOwnPlace(rootReal, current)) break;
     const parent = path.dirname(current);
     if (parent === current) break;
     try {
@@ -786,10 +793,12 @@ async function pruneEmptyParents(rootReal: string, startDir: string): Promise<vo
   }
 }
 
-async function pruneCreatedDirs(createdDirs: readonly string[]): Promise<void> {
+async function pruneCreatedDirs(rootReal: string, createdDirs: readonly string[]): Promise<void> {
   for (let index = createdDirs.length - 1; index >= 0; index -= 1) {
+    const dir = createdDirs[index]!;
+    if (!isAtOwnPlace(rootReal, dir)) continue;
     try {
-      await fs.promises.rmdir(createdDirs[index]!);
+      await fs.promises.rmdir(dir);
     } catch {
       // A folder that gained an entry is not ours to remove.
     }
@@ -1050,11 +1059,11 @@ async function applyWrite(
   const createdDirs: string[] = [];
   const parents = await resolveParents(rootReal, change.segments, true, createdDirs);
   if (!parents.ok) {
-    await pruneCreatedDirs(createdDirs);
+    await pruneCreatedDirs(rootReal, createdDirs);
     return "stale";
   }
   if (initialIdentities && !dirIdentitiesEqual(initialIdentities, parents.identities)) {
-    await pruneCreatedDirs(createdDirs);
+    await pruneCreatedDirs(rootReal, createdDirs);
     return "stale";
   }
 
@@ -1070,14 +1079,14 @@ async function applyWrite(
       lineEnding,
     );
   } catch (error) {
-    await pruneCreatedDirs(createdDirs);
+    await pruneCreatedDirs(rootReal, createdDirs);
     throw error;
   }
 
   const fresh = await inspectDestination(rootReal, change.segments, hostIntents.get(change.path));
   if (fresh.status !== "ok" || !dirIdentitiesEqual(parents.identities, fresh.identities)) {
     await discardStaged(journal, staged);
-    await pruneCreatedDirs(createdDirs);
+    await pruneCreatedDirs(rootReal, createdDirs);
     return "stale";
   }
   if (fresh.lookup.actualName !== null && fresh.lookup.exactName && matchesEntry(next, fresh.probe)) {
@@ -1089,22 +1098,22 @@ async function applyWrite(
   if (fresh.lookup.actualName === null) {
     if (change.expected !== null) {
       await discardStaged(journal, staged);
-      await pruneCreatedDirs(createdDirs);
+      await pruneCreatedDirs(rootReal, createdDirs);
       return "stale";
     }
   } else if (!fresh.probe.exists) {
     await discardStaged(journal, staged);
-    await pruneCreatedDirs(createdDirs);
+    await pruneCreatedDirs(rootReal, createdDirs);
     return "stale";
   } else {
     if (change.expected === null) {
       await discardStaged(journal, staged);
-      await pruneCreatedDirs(createdDirs);
+      await pruneCreatedDirs(rootReal, createdDirs);
       return "stale";
     }
     if (!matchesEntry(change.expected, fresh.probe)) {
       await discardStaged(journal, staged);
-      await pruneCreatedDirs(createdDirs);
+      await pruneCreatedDirs(rootReal, createdDirs);
       return "stale";
     }
     if (
@@ -1114,7 +1123,7 @@ async function applyWrite(
       || !fileIdentityEqual(initialProbe.identity, fresh.probe.identity)
     ) {
       await discardStaged(journal, staged);
-      await pruneCreatedDirs(createdDirs);
+      await pruneCreatedDirs(rootReal, createdDirs);
       return "stale";
     }
   }
@@ -1139,7 +1148,7 @@ async function applyWrite(
   // spelling aside first, then rename the staged entry into the new spelling.
   if (!hostFoldsCase() || fresh.lookup.actualName === null) {
     await discardStaged(journal, staged);
-    await pruneCreatedDirs(createdDirs);
+    await pruneCreatedDirs(rootReal, createdDirs);
     return "stale";
   }
   const oldPath = path.join(fresh.parentPath, fresh.lookup.actualName);

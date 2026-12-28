@@ -29,6 +29,8 @@ export type WorkspaceDelta = {
   reset: boolean;
   entries: WorkspaceEntry[];
   deleted: string[];
+  /** Paths omitted from this inventory because they became ignored/excluded rather than deleted on disk. */
+  excluded?: string[];
 };
 
 export const WORKSPACE_SYNC_VERSION = 1;

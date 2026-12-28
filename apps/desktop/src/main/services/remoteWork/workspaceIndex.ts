@@ -115,7 +115,7 @@ type CacheRecord = {
   mode: string;
   ambiguous: boolean;
 };
-type JournalRecord = { revision: number; entries: WorkspaceEntry[]; deleted: string[] };
+type JournalRecord = { revision: number; entries: WorkspaceEntry[]; deleted: string[]; excluded?: string[] };
 type PersistedState = {
   version: number;
   rootFingerprint: string;
@@ -248,7 +248,7 @@ function grantUnder(relative: string, grants: readonly string[]): boolean {
 
 function isAllowedParsed(parsed: ParsedRelative, policy: NormalizedPolicy): boolean {
   const lowerSegments = parsed.segments.map((segment) => segment.toLowerCase());
-  if (lowerSegments.some((segment) => PROTECTED_SEGMENTS.has(segment))) return false;
+  if (lowerSegments.some((segment) => PROTECTED_SEGMENTS.has(segment) || segment.startsWith(".ade-workspace-sync-"))) return false;
   const privateGranted = grantMatches(parsed.normalized, policy.privateFiles);
   if (lowerSegments.some((segment) => SENSITIVE_DIRS.has(segment) || isSensitiveFileName(segment))) {
     return privateGranted;
@@ -379,7 +379,7 @@ function directoryTraversable(relative: string, policy: NormalizedPolicy): boole
   if (!parsed) return false;
   if (isAllowedParsed(parsed, policy)) return true;
   const lowerSegments = parsed.segments.map((segment) => segment.toLowerCase());
-  if (lowerSegments.some((segment) => PROTECTED_SEGMENTS.has(segment))) return false;
+  if (lowerSegments.some((segment) => PROTECTED_SEGMENTS.has(segment) || segment.startsWith(".ade-workspace-sync-"))) return false;
   return grantUnder(parsed.normalized, policy.privateFiles) || grantUnder(parsed.normalized, policy.artifacts);
 }
 
@@ -1035,7 +1035,7 @@ async function inspectPath(
 ): Promise<PathInspection> {
   const stat = await lstatBigint(absPath);
   if (!stat) return { status: "absent" };
-  if (stat.isSymbolicLink() || options.gitMode === "120000") {
+  if (stat.isSymbolicLink() || (process.platform === "win32" && options.gitMode === "120000")) {
     let rawTarget: string;
     if (stat.isSymbolicLink()) {
       try {
@@ -1161,7 +1161,10 @@ async function listNonGit(
       dirents = await fs.promises.readdir(absDir, { withFileTypes: true });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") return;
+      if (relDir !== "" && (code === "ENOENT" || code === "ENOTDIR")) return;
+      if (relDir === "" && (code === "ENOENT" || code === "ENOTDIR")) {
+        throw new Error(`Workspace root is unavailable: ${absDir}`);
+      }
       throw error;
     }
     let rules = inheritedRules;
@@ -1235,7 +1238,10 @@ async function collectGrantedPaths(
       dirents = await fs.promises.readdir(absDir, { withFileTypes: true });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") return;
+      if (relDir !== "" && (code === "ENOENT" || code === "ENOTDIR")) return;
+      if (relDir === "" && (code === "ENOENT" || code === "ENOTDIR")) {
+        throw new Error(`Workspace root is unavailable: ${absDir}`);
+      }
       throw error;
     }
     for (const dirent of dirents) {
@@ -1581,8 +1587,11 @@ export function createWorkspaceIndex(options: Options): {
     if (!parsed) throw new Error("workspace index stateDir is not a valid relative workspace path");
     stateRelative = parsed.normalized;
   }
-  const isExcludedPath = (relative: string): boolean => stateRelative !== null
-    && (relative === stateRelative || relative.startsWith(`${stateRelative}/`));
+  const isExcludedPath = (relative: string): boolean => {
+    const base = path.posix.basename(relative).toLowerCase();
+    if (base.startsWith(".ade-workspace-sync-")) return true;
+    return stateRelative !== null && (relative === stateRelative || relative.startsWith(`${stateRelative}/`));
+  };
   const policy = normalizePolicy(options.policy);
   const rootFingerprint = hashText(pathKey(rootAbs));
   const policyKey = hashText(JSON.stringify(policy));
@@ -1911,19 +1920,22 @@ export function createWorkspaceIndex(options: Options): {
     nowNs: bigint,
   ): Promise<{ entries: Map<string, WorkspaceEntry>; cache: Map<string, CacheRecord>; gitRepoUsed: boolean }> => {
     clearWatchIgnoreCache();
-    let gitRepo = await isGitRepo(rootAbs);
+    const rootStat = await lstatBigint(rootAbs);
+    if (!rootStat || !rootStat.isDirectory()) {
+      throw new Error(`Workspace root is unavailable: ${rootAbs}`);
+    }
+    const gitRepo = await isGitRepo(rootAbs);
     let paths: string[] = [];
     let modes = new Map<string, string>();
     if (gitRepo) {
       const listing = await gitListAll(rootAbs);
-      if (listing.ok) {
-        paths = listing.paths;
-        modes = listing.modes;
-      } else {
-        warnOnce("git-list", "git could not list the workspace; falling back to a filesystem walk");
-        gitRepo = false;
-        paths = await listNonGit(rootAbs, policy, isExcludedPath);
+      if (!listing.ok) {
+        // Fail closed inside a Git repository: a plain walk lacks `.git/info/exclude`
+        // and global excludes, which could expose ignored local files.
+        throw new Error("Git could not enumerate the workspace; refusing to scan without Git ignore rules.");
       }
+      paths = listing.paths;
+      modes = listing.modes;
     } else {
       paths = await listNonGit(rootAbs, policy, isExcludedPath);
     }
@@ -2090,41 +2102,68 @@ export function createWorkspaceIndex(options: Options): {
     return { full: false, entries: nextEntries, cache: nextCache, touched, gitRepoUsed: gitRepo };
   };
 
-  const applyScanResult = (
+  const excludedOnDisk = new Set<string>();
+
+  const applyScanResult = async (
     nextEntries: Map<string, WorkspaceEntry>,
     nextCache: Map<string, CacheRecord>,
     touched: Set<string> | null,
     usedGit: boolean,
-  ): void => {
+  ): Promise<void> => {
     const previousEntries = entries;
     const changedEntries: WorkspaceEntry[] = [];
-    const deleted: string[] = [];
+    const removedCandidates: string[] = [];
     if (touched === null) {
       for (const [file, entry] of nextEntries) {
+        excludedOnDisk.delete(file);
         const before = previousEntries.get(file);
         if (!before || !entriesEqual(before, entry)) changedEntries.push(entry);
       }
       for (const file of previousEntries.keys()) {
-        if (!nextEntries.has(file)) deleted.push(file);
+        if (!nextEntries.has(file)) removedCandidates.push(file);
       }
     } else {
       for (const file of touched) {
         const before = previousEntries.get(file);
         const after = nextEntries.get(file);
+        if (after) excludedOnDisk.delete(file);
         if (entriesEqual(before, after)) continue;
         if (after) changedEntries.push(after);
-        else deleted.push(file);
+        else removedCandidates.push(file);
+      }
+    }
+    const deleted: string[] = [];
+    const excluded: string[] = [];
+    if (removedCandidates.length > 0) {
+      const checks = await mapConcurrent(removedCandidates, LSTAT_CONCURRENCY, async (file) => ({
+        file,
+        stillOnDisk: (await lstatBigint(absoluteFromRelative(rootAbs, file))) !== null,
+      }));
+      for (const { file, stillOnDisk } of checks) {
+        if (stillOnDisk) {
+          excluded.push(file);
+          excludedOnDisk.add(file);
+        } else {
+          deleted.push(file);
+          excludedOnDisk.delete(file);
+        }
       }
     }
     changedEntries.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
     deleted.sort();
+    excluded.sort();
     entries = nextEntries;
     cache = nextCache;
     gitRepoListing = usedGit;
-    if (changedEntries.length > 0 || deleted.length > 0) {
+    if (changedEntries.length > 0 || deleted.length > 0 || excluded.length > 0) {
       revision += 1;
-      const record: JournalRecord = { revision, entries: changedEntries, deleted };
-      if (changedEntries.length + deleted.length > MAX_JOURNAL_ITEMS) {
+      const record: JournalRecord = {
+        revision,
+        entries: changedEntries,
+        deleted,
+        ...(excluded.length > 0 ? { excluded } : {}),
+      };
+      if (changedEntries.length + deleted.length + excluded.length > MAX_JOURNAL_ITEMS) {
         // A huge change cannot be replayed cheaply; older cursors reset from the full snapshot instead.
         journal = [];
       } else {
@@ -2137,7 +2176,8 @@ export function createWorkspaceIndex(options: Options): {
 
   const snapshotDelta = (): WorkspaceDelta => {
     const sorted = [...entries.values()].sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
-    return { cursor: currentCursor(), reset: true, entries: sorted, deleted: [] };
+    const excluded = excludedOnDisk.size > 0 ? [...excludedOnDisk].sort() : [];
+    return { cursor: currentCursor(), reset: true, entries: sorted, deleted: [], ...(excluded.length > 0 ? { excluded } : {}) };
   };
 
   const deltaSince = (sinceRaw: string): WorkspaceDelta => {
@@ -2149,21 +2189,31 @@ export function createWorkspaceIndex(options: Options): {
     if (parsed.revision === revision) return { cursor, reset: false, entries: [], deleted: [] };
     const oldestReplayable = journal.length > 0 ? journal[0]!.revision - 1 : revision;
     if (parsed.revision < oldestReplayable) return snapshotDelta();
-    const changes = new Map<string, WorkspaceEntry | null>();
+    const changes = new Map<string, { kind: "entry"; entry: WorkspaceEntry } | { kind: "deleted" } | { kind: "excluded" }>();
     for (const record of journal) {
       if (record.revision <= parsed.revision) continue;
-      for (const entry of record.entries) changes.set(entry.path, entry);
-      for (const file of record.deleted) changes.set(file, null);
+      for (const entry of record.entries) changes.set(entry.path, { kind: "entry", entry });
+      for (const file of record.deleted) changes.set(file, { kind: "deleted" });
+      for (const file of record.excluded ?? []) changes.set(file, { kind: "excluded" });
     }
     const changedEntries: WorkspaceEntry[] = [];
     const deleted: string[] = [];
-    for (const [file, entry] of changes) {
-      if (entry) changedEntries.push(entry);
-      else deleted.push(file);
+    const excluded: string[] = [];
+    for (const [file, state] of changes) {
+      if (state.kind === "entry") changedEntries.push(state.entry);
+      else if (state.kind === "deleted") deleted.push(file);
+      else excluded.push(file);
     }
     changedEntries.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
     deleted.sort();
-    return { cursor, reset: false, entries: changedEntries, deleted };
+    excluded.sort();
+    return {
+      cursor,
+      reset: false,
+      entries: changedEntries,
+      deleted,
+      ...(excluded.length > 0 ? { excluded } : {}),
+    };
   };
 
   const scanInner = async (sinceRaw?: string, scanOptions?: WorkspaceScanOptions): Promise<WorkspaceDelta> => {
@@ -2233,7 +2283,7 @@ export function createWorkspaceIndex(options: Options): {
       }
       throw error;
     }
-    applyScanResult(result.entries, result.cache, result.touched, result.gitRepoUsed);
+    await applyScanResult(result.entries, result.cache, result.touched, result.gitRepoUsed);
     initialized = true;
     if (stateDirty) persistState();
     if (!watcherWasReady) {

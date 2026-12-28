@@ -71,7 +71,13 @@ function checkedEntry(entry: WorkspaceEntry, policy?: WorkspacePolicy): Workspac
   return checked;
 }
 
-function mergeDelta(files: Files, delta: WorkspaceDelta, touched: Set<string>, policy?: WorkspacePolicy): void {
+function mergeDelta(
+  files: Files,
+  delta: WorkspaceDelta,
+  touched: Set<string>,
+  excluded: Set<string>,
+  policy?: WorkspacePolicy,
+): void {
   if (delta.reset) {
     for (const name of files.keys()) touched.add(name);
     files.clear();
@@ -79,6 +85,12 @@ function mergeDelta(files: Files, delta: WorkspaceDelta, touched: Set<string>, p
   for (const name of delta.deleted) {
     parseWorkspacePath(name);
     files.delete(name);
+    touched.add(name);
+  }
+  for (const name of delta.excluded ?? []) {
+    parseWorkspacePath(name);
+    files.delete(name);
+    excluded.add(name);
     touched.add(name);
   }
   for (const raw of delta.entries) {
@@ -196,8 +208,9 @@ export function createWorkspaceSession(options: {
         remote.scan(targetCursor, scanOptions),
       ]);
       if ((!sourceCursor && !source.reset) || (!targetCursor && !target.reset)) throw new Error("Incomplete initial workspace inventory.");
-      mergeDelta(here, source, pending, policy);
-      mergeDelta(there, target, pending, policy);
+      const excluded = new Set<string>();
+      mergeDelta(here, source, pending, excluded, policy);
+      mergeDelta(there, target, pending, excluded, policy);
       if (seedRequired) {
         for (const [name, entry] of there) base.set(name, entry);
         // Save the seed before mutating either end, including for an empty folder.
@@ -211,6 +224,10 @@ export function createWorkspaceSession(options: {
       let changed = first && !saved;
       for (const name of conflicts.keys()) pending.add(name);
       for (const name of pending) {
+        if (excluded.has(name)) {
+          if (base.delete(name) || conflicts.delete(name)) changed = true;
+          continue;
+        }
         const a = here.get(name) ?? null;
         const b = there.get(name) ?? null;
         const previous = base.get(name) ?? null;

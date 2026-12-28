@@ -357,7 +357,7 @@ function ensurePool(copy: RemoteFolderCopy, key: string, token: string, idleMs: 
   });
   let host: ReturnType<typeof createWorkspaceRelayHost>;
   try {
-    host = createWorkspaceRelayHost(peer, path.join(workspaceDir, "relay"));
+    host = createWorkspaceRelayHost(peer, path.join(workspaceDir, "relay"), path.dirname(path.dirname(workspaceDir)));
   } catch (error) {
     try { peer.close(); } catch { /* ignore */ }
     throw error;

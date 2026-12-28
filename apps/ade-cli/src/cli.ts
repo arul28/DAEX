@@ -3486,7 +3486,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   changes applied):
     $ daex shell start --machine <name> --wait -- npm test  Stream the output, exit with its code
     $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
-    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first
+    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first (legacy work copies; shared workspaces resolve conflicts instead)
     $ daex shell clean --machine <name>              Delete your code there and everything it held
     $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
                                                     Unpushed work stays (exit 1) unless --force. The id

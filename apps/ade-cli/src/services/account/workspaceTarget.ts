@@ -770,7 +770,7 @@ export function createWorkspaceTarget(runtime: WorkspaceTargetRuntime, options: 
       stateDir,
       policy,
     });
-    const host = createWorkspaceRelayHost(peer, stateDir);
+    const host = createWorkspaceRelayHost(peer, stateDir, adeHome);
     const entry: PoolEntry = {
       key: record.key,
       root: record.root,
