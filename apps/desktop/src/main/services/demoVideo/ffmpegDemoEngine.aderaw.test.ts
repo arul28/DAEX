@@ -15,7 +15,7 @@ import { createDemoEngineSet } from "./demoEngines";
 import { createDemoRawWriter } from "./demoRawFormat";
 import { findDemoRawRecordIndexAtTime, inspectDemoRaw } from "./demoRawReader";
 import { connectSentry, type SentryApi } from "../../../shared/sentry/capture";
-import { produceDemoVideo } from "./demoRenderService";
+import { DemoRawOversizeError, DemoRecordingUnusableError, produceDemoVideo } from "./demoRenderService";
 import { createFfmpegDemoEngine, resolveFfmpegTools, type FfmpegTools } from "./ffmpegDemoEngine";
 
 const silentLogger = {
@@ -183,6 +183,29 @@ describe("demoEngines priority for .aderaw", () => {
       ]);
       expect(JSON.stringify({ capturedTags, capturedExtras })).not.toContain("acme-layoffs");
       expect(JSON.stringify({ capturedTags, capturedExtras })).not.toContain("/Users/alice");
+
+      // A fragmented movie has no duration our index reader can supply.
+      const movie = path.join(dir, "capture.raw.mp4");
+      fs.writeFileSync(movie, "\x00\x00\x00\x08moov\x00\x00\x00\x08moof\x00\x00\x00\x00mdat");
+      fs.truncateSync(movie, DEMO_MAX_BYTES + 1);
+      const produce = () => produceDemoVideo({
+        rawPath: movie, outputPath, track: null, plain: false, engines: [failingSwift], logger: silentLogger,
+      });
+      const failure = await produce().catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(DemoRawOversizeError);
+      expect(failure).toMatchObject({
+        bytes: DEMO_MAX_BYTES + 1, durationSeconds: null,
+        fallbackReason: expect.stringMatching(/could not be read/),
+      });
+      expect((failure as DemoRawOversizeError).fallbackReason).not.toMatch(/alice|acme|AVFoundationErrorDomain/);
+      expect(fs.statSync(movie).size).toBe(DEMO_MAX_BYTES + 1);
+      expect(capturedCalls).toBe(1); // Same engine set, still deduplicated.
+
+      fs.truncateSync(movie, DEMO_MAX_BYTES);
+      await expect(produce()).resolves.toMatchObject({ path: outputPath, bytes: DEMO_MAX_BYTES, engine: null });
+      fs.writeFileSync(movie, "\x00\x00\x00\x00mdat");
+      fs.truncateSync(movie, DEMO_MAX_BYTES + 1);
+      await expect(produce()).rejects.toBeInstanceOf(DemoRecordingUnusableError);
     } finally {
       connectSentry(null as unknown as SentryApi);
     }

@@ -46,6 +46,26 @@ import { isStuckMediaProcessError } from "./demoChildStop";
 /** The recording holds nothing to show. The caller must not file it as proof. */
 export class DemoRecordingUnusableError extends Error {}
 
+type DemoFailureStage = "missing_engine" | "analyze" | "render";
+
+/** The caller can retain the original locally. Only the sanitized reason belongs in proof. */
+export class DemoRawOversizeError extends Error {
+  readonly fallbackReason: string;
+  readonly bytes: number;
+  readonly durationSeconds: number | null;
+
+  constructor(reason: string, stage: DemoFailureStage, bytes: number, durationSeconds: number | null) {
+    const limitMb = Math.round(DEMO_MAX_BYTES / (1024 * 1024));
+    super(`The demo video could not be made (${reason}), and the recording is over ${limitMb} MB as it was recorded.`);
+    this.bytes = bytes;
+    this.durationSeconds = durationSeconds;
+    const failure = stage === "missing_engine" ? "no demo engine was available"
+      : stage === "analyze" ? "the recording could not be read for demo editing"
+        : "the demo video could not be rendered";
+    this.fallbackReason = `${failure} and the raw recording exceeds ${limitMb} MB`;
+  }
+}
+
 /** A recording's three lengths: the video, the real time it covers, and what was cut. */
 export type DemoRecordingLengths = { durationMs: number; wallDurationMs: number; idleCutMs: number };
 
@@ -195,7 +215,9 @@ export async function produceDemoVideo(args: {
   const engines = args.engines.filter((candidate): candidate is DemoEngine => Boolean(candidate?.canRead(rawPath)));
   const rawIsPlayable = PLAYABLE_RAW.has(path.extname(rawPath).toLowerCase());
   const startedAt = Date.now();
-  const fileRawAsIs = async (reason: string, analysis: DemoAnalysis | null): Promise<ProducedDemoVideo> => {
+  const fileRawAsIs = async (
+    reason: string, analysis: DemoAnalysis | null, stage: DemoFailureStage,
+  ): Promise<ProducedDemoVideo> => {
     if (!rawIsPlayable) throw new Error(`The demo video could not be made: ${reason}`);
     // The movie's own index: an empty or unfinished one is never proof, and
     // one with no analysis still reports its real length, not zero.
@@ -206,12 +228,14 @@ export async function produceDemoVideo(args: {
     }
     // The raw file answers to the same 10 MB limit as a demo. One over it is
     // left for the caller, which keeps it and reports why.
-    if (fs.statSync(rawPath).size > DEMO_MAX_BYTES) {
-      throw new Error(`The demo video could not be made (${reason}), and the recording is over ${Math.round(DEMO_MAX_BYTES / (1024 * 1024))} MB as it was recorded.`);
+    const bytes = fs.statSync(rawPath).size;
+    const duration = analysis?.durationSeconds ?? (inspection.status === "ok" ? inspection.durationSeconds : null);
+    if (bytes > DEMO_MAX_BYTES) {
+      throw new DemoRawOversizeError(reason, stage, bytes, duration);
     }
     removeQuietly(outputPath);
     if (path.resolve(rawPath) !== path.resolve(outputPath)) fs.renameSync(rawPath, outputPath);
-    const seconds = analysis?.durationSeconds ?? (inspection.status === "ok" ? inspection.durationSeconds : 0);
+    const seconds = duration ?? 0;
     logger.warn("demo_video.fallback_raw", { reason, rawPath });
     return {
       path: outputPath,
@@ -236,6 +260,7 @@ export async function produceDemoVideo(args: {
       missing
         || (rawIsPlayable ? "this machine has no demo engine, so the recording is filed as it was recorded" : "no engine on this machine can read the recording"),
       null,
+      "missing_engine",
     );
   }
 
@@ -351,5 +376,5 @@ export async function produceDemoVideo(args: {
       fingerprint: ["demo_video", "all_engines_failed", process.platform, engineIds, failedStage],
     });
   }
-  return await fileRawAsIs(lastReason, lastAnalysis);
+  return await fileRawAsIs(lastReason, lastAnalysis, failedStage);
 }
