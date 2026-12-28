@@ -243,6 +243,19 @@ describe("Gravity advertiser conversions", () => {
     expect((await runAt(optedOutUser, day2))?.status).toBe(204);
     expect(sent.filter((body) => (body.data as Array<Record<string, unknown>>)[0]?.event_name === "ReturnedSecondDay")).toHaveLength(1);
     expect(d1.rows("select event_key from ad_conversion_outbox where user_id = ? and event_key like 'ReturnedSecondDay:%'", optedOutUser)).toEqual([]);
+
+    // Delayed sign-up webhook arriving after both day-1 and day-2 runs replays both conversions with their original run times.
+    const delayedUser = "user_gravity_delayed";
+    const delayedDay2 = NOW + SECOND_DAY_RETURN_MIN_GAP_MS + 3_600_000;
+    expect((await runAt(delayedUser, NOW))?.status).toBe(204);
+    expect((await runAt(delayedUser, delayedDay2))?.status).toBe(204);
+    const delayedSignup = signup(kept());
+    await handleSignupAnalyticsRequest(delivery({ ...delayedSignup, data: { ...delayedSignup.data, id: delayedUser } }, "msg_delayed"), env);
+    const delayedReturns = sent
+      .map((body) => (body.data as Array<Record<string, unknown>>)[0])
+      .filter((event) => event?.event_name === "ReturnedSecondDay" && event?.event_time === Math.floor(delayedDay2 / 1000));
+    expect(delayedReturns).toHaveLength(1);
+    expect(d1.rows("select user_id from ad_first_agent_runs where user_id = ?", delayedUser)).toEqual([]);
   });
 
   it("gives up on an event Gravity rejects, and account deletion removes the click and its reports", async () => {

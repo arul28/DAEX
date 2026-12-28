@@ -22,7 +22,6 @@ import {
   type SiteFreeModel,
 } from "../../../lib/freeModels";
 import {
-  AD_DISCOUNT_PCT_DEFAULT,
   FREE_PLAN,
   FREE_RULES,
   PRICING_PLANS,
@@ -30,7 +29,7 @@ import {
   formatCount,
   formatUsd,
 } from "../../../lib/cloudPricing";
-import { adPriceOf, useLivePricing } from "../../../lib/pricingView";
+import { useLivePricing } from "../../../lib/pricingView";
 import { planHref } from "../../../lib/planLinks";
 import { MARKETING_CTA_LABELS, MARKETING_FEATURES } from "../../../lib/marketingAnalytics";
 import { Container, Sheet } from "../../../components/dx/Section";
@@ -285,11 +284,7 @@ function WhatElseIsFreeSection() {
   const fullIphone = full.machines.find((machine) => machine.kind === "iphone");
   const adIphone = withAds?.machines.find((machine) => machine.kind === "iphone");
   const fullPhoneMin = fullIphone ? full.timeOn(FREE_PLAN.hours, fullIphone) : 0;
-  const adPhoneMin = withAds && adIphone
-    ? withAds.timeOn(FREE_PLAN.hours, adIphone)
-    : fullIphone
-      ? Math.floor(freeCredits / adPriceOf(fullIphone.price.now, AD_DISCOUNT_PCT_DEFAULT))
-      : fullPhoneMin;
+  const adPhoneMin = withAds && adIphone ? withAds.timeOn(FREE_PLAN.hours, adIphone) : fullPhoneMin;
   const phoneMinutesText = adPhoneMin > fullPhoneMin
     ? `~${formatCount(fullPhoneMin)}–${formatCount(adPhoneMin)} min`
     : `~${formatCount(fullPhoneMin)} min`;

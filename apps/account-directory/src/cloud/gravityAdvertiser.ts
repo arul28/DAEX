@@ -547,11 +547,12 @@ export async function routeFirstAgentRun(
       "select first_agent_run_at, returned_second_day_at from ad_attributions where user_id = ?",
     ).bind(userId).first<{ first_agent_run_at: number | null; returned_second_day_at: number | null }>();
     if (!attr) {
-      // Its sign-up may not be recorded yet (a late webhook): keep the earliest run time unless already reported.
+      // Its sign-up may not be recorded yet (a late webhook): keep both the earliest and latest run times unless already reported.
       await env.DB.prepare(`
-        insert or ignore into ad_first_agent_runs (user_id, ran_at)
-        select ?, ? where not exists (select 1 from ad_attributions where user_id = ? and first_agent_run_at is not null)
-      `).bind(userId, nowMs, userId).run();
+        insert into ad_first_agent_runs (user_id, ran_at, last_ran_at)
+        select ?, ?, ? where not exists (select 1 from ad_attributions where user_id = ? and first_agent_run_at is not null)
+        on conflict (user_id) do update set last_ran_at = max(coalesce(last_ran_at, ran_at), excluded.last_ran_at)
+      `).bind(userId, nowMs, nowMs, userId).run();
     } else if (attr.first_agent_run_at === null) {
       await queueGravityConversion(env, waitUntil, { userId, eventName: "FirstAgentRun", eventKey: "first-agent-run", eventTimeMs: nowMs }, nowMs);
     } else if (attr.returned_second_day_at === null && nowMs - attr.first_agent_run_at >= SECOND_DAY_RETURN_MIN_GAP_MS) {
@@ -583,12 +584,23 @@ export async function deleteGravityAdvertiserAccount(db: D1Database, userId: str
  */
 export async function reportWaitingFirstAgentRuns(env: GravityAdvertiserEnv, waitUntil: CloudWaitUntil, userId: string | null, nowMs = Date.now()): Promise<void> {
   const waiting = (await env.DB.prepare(`
-    select p.user_id, p.ran_at, a.first_agent_run_at from ad_first_agent_runs p join ad_attributions a on a.user_id = p.user_id
+    select p.user_id, p.ran_at, p.last_ran_at, a.first_agent_run_at, a.returned_second_day_at
+    from ad_first_agent_runs p join ad_attributions a on a.user_id = p.user_id
     ${userId ? "where p.user_id = ?" : ""} limit 10
-  `).bind(...(userId ? [userId] : [])).all<{ user_id: string; ran_at: number; first_agent_run_at: number | null }>()).results ?? [];
+  `).bind(...(userId ? [userId] : [])).all<{
+    user_id: string;
+    ran_at: number;
+    last_ran_at: number | null;
+    first_agent_run_at: number | null;
+    returned_second_day_at: number | null;
+  }>()).results ?? [];
   for (const row of waiting) {
     if (row.first_agent_run_at === null) {
       await queueGravityConversion(env, waitUntil, { userId: row.user_id, eventName: "FirstAgentRun", eventKey: "first-agent-run", eventTimeMs: row.ran_at }, nowMs);
+    }
+    const firstRunAt = row.first_agent_run_at ?? row.ran_at;
+    if (row.last_ran_at != null && row.returned_second_day_at === null && row.last_ran_at - firstRunAt >= SECOND_DAY_RETURN_MIN_GAP_MS) {
+      await queueGravityConversion(env, waitUntil, { userId: row.user_id, eventName: "ReturnedSecondDay", eventKey: "returned-second-day", eventTimeMs: row.last_ran_at }, nowMs);
     }
     await env.DB.prepare("delete from ad_first_agent_runs where user_id = ?").bind(row.user_id).run();
   }
