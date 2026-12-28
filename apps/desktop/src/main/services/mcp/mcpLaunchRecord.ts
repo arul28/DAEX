@@ -16,6 +16,14 @@ export type McpLaunchBinding = {
   accountUserId: string | null;
   /** Older registrations are identified by their tool name until removed. */
   connectionId?: string;
+  /**
+   * The stable identity of the OAuth sign-in ADE injects for this server
+   * (`signedInAt ?? clientId`; a renewal keeps it, a new sign-in changes it).
+   * Present only when ADE itself injected the Authorization header: the
+   * volatile Bearer token is then not hashed into the target key, so a silent
+   * background renewal never looks like an integration change.
+   */
+  signInKey?: string;
 };
 
 export type McpLaunchTarget = {
@@ -28,24 +36,45 @@ export type McpLaunchTarget = {
   credential: string | null;
 };
 
-function credentialFingerprint(headers: Readonly<Record<string, string>> | undefined): string | null {
+function credentialFingerprint(
+  headers: Readonly<Record<string, string>> | undefined,
+  excludeOAuthAuthorization = false,
+): string | null {
   const credentials = Object.entries(headers ?? {})
     .filter(([name]) => isMcpAuthHeaderName(name))
+    // ADE's OAuth Bearer token is represented by `binding.signInKey` in `key`;
+    // hashing the access token into `key` would make every silent renewal look
+    // like an integration change.
+    .filter(([name]) => !(excludeOAuthAuthorization && name.trim().toLowerCase() === "authorization"))
     .sort(([a], [b]) => a.localeCompare(b));
   return credentials.length ? createHash("sha256").update(JSON.stringify(credentials)).digest("hex").slice(0, 16) : null;
 }
 
 /**
+ * Identity of a launched server including its actual credential material
+ * (including any injected OAuth access token). Used to match/clear 401 sign-in
+ * hits across background token renewals without churning `target.key`.
+ */
+export function mcpLaunchCredentialKey(target: Pick<McpLaunchTarget, "key" | "credential">): string {
+  return `${target.key}\0${target.credential ?? ""}`;
+}
+
+/**
  * What a registry server reaches (its URL, or its command line), never its
- * env or header values. A sign-in, or a new token after one was refused,
- * changes the key, so the chat picks it up.
+ * raw env or header values. A sign-in, account switch, or hand-edited auth
+ * header changes `key` so the chat offers Refresh; a silent OAuth token
+ * renewal keeps `key` stable while updating `credential` for silent pre-turn
+ * refresh and 401-hit clearing.
  */
 export function mcpLaunchTarget(server: CallerMcpServers[string], binding?: McpLaunchBinding): McpLaunchTarget {
   if (server.type === "stdio") {
     return { binding, key: JSON.stringify([binding, server.type, server.command, server.args ?? []]), url: null, credential: null };
   }
-  const credential = credentialFingerprint(server.headers);
-  return { binding, key: JSON.stringify([binding, server.type, server.url, credential]), url: server.url, credential };
+  const credential = credentialFingerprint(server.headers, false);
+  const keyCredential = binding?.signInKey !== undefined
+    ? credentialFingerprint(server.headers, true)
+    : credential;
+  return { binding, key: JSON.stringify([binding, server.type, server.url, keyCredential]), url: server.url, credential };
 }
 
 /** What one runtime of a chat was started with. */
