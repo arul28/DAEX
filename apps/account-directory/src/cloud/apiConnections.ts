@@ -119,7 +119,10 @@ export async function routeApiConnections(request: Request, url: URL, path: stri
     const body = await readBoundedJson(request, 96 * 1024);
     const draft = parseConnectionDraft(body?.draft);
     if (!body || !draft) return badRequest("Check the name, API format, base URL, headers and computer selection.");
-    const existing = draft.id ? await readOne(relay, draft.id) : null;
+    // The editor owns a single create ID until it closes. New writes must
+    // never inherit credentials, even if the ID collides with an existing row.
+    const creating = !probe && body.revision === "absent" && !!draft.id;
+    const existing = draft.id && !creating ? await readOne(relay, draft.id) : null;
     if (existing instanceof Response) return existing;
     if (!probe && existing && existing.revision !== body.revision) return stale();
     const ready = fillCredentials(draft, existing?.stored);
@@ -142,7 +145,16 @@ export async function routeApiConnections(request: Request, url: URL, path: stri
     });
     if (!result.ok) return unavailable();
     const reply = await result.json() as { updatedAt?: string; results?: Array<{ status: string }> };
-    if (reply.results?.[0]?.status === "stale") return stale();
+    if (reply.results?.[0]?.status === "stale") {
+      if (creating) {
+        // The first response may have been lost after the atomic insert.
+        const current = await readOne(relay, id);
+        if (!(current instanceof Response) && JSON.stringify(current.stored) === item.value) {
+          return json({ connection: apiConnectionSummary(current.stored, current.revision) });
+        }
+      }
+      return stale();
+    }
     if (reply.results?.[0]?.status !== "written" || !reply.updatedAt) return unavailable();
     return json({ connection: apiConnectionSummary(stored, reply.updatedAt) });
   } catch {

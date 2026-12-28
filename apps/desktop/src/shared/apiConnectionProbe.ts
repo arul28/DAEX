@@ -696,6 +696,8 @@ function hasValidChatCompletionsReply(body: unknown): boolean {
     if (!isRecord(message)) continue;
     if (hasNonEmptyText(message.content) || hasNonEmptyContentParts(message.content)) return true;
     if (hasNonEmptyText(message.reasoning_content) || hasNonEmptyText(message.reasoning)) return true;
+    if (message.role === "assistant" && choice.finish_reason === "length"
+      && isRecord(body.usage) && Number(body.usage.completion_tokens) > 0) return true;
     if (hasNonEmptyText(message.refusal)) return true;
   }
   return false;
@@ -744,6 +746,8 @@ function hasValidGeminiReply(body: unknown): boolean {
   for (const candidate of body.candidates) {
     if (!isRecord(candidate)) continue;
     const content = candidate.content;
+    if (candidate.finishReason === "MAX_TOKENS" && isRecord(body.usageMetadata)
+      && (Number(body.usageMetadata.thoughtsTokenCount) > 0 || Number(body.usageMetadata.candidatesTokenCount) > 0)) return true;
     if (!isRecord(content) || !Array.isArray(content.parts)) continue;
     for (const part of content.parts) {
       if (isRecord(part) && hasNonEmptyText(part.text)) return true;

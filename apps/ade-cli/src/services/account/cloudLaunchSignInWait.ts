@@ -153,11 +153,13 @@ export function createProviderReady(
 ): ProviderReady {
   return async (provider, options) => {
     if (provider === "opencode" && /^(?:opencode\/)?daex-/.test(options?.model ?? "")) {
-      const { apiConnectionModel, hasSyncedOpenCodeApiConnection } = await import(
+      const { apiConnectionModel, openCodeApiConnectionReadiness } = await import(
         "../../../../desktop/src/main/services/opencode/openCodeApiConnections"
       );
       if (apiConnectionModel(options?.model)) {
-        return await hasSyncedOpenCodeApiConnection(options?.model) ? "ready" : "missing";
+        // `unknown` on a new computer: the account's connections are bound when the
+        // project opens, after this check. The chat's own start checks again.
+        return await openCodeApiConnectionReadiness(options?.model);
       }
     }
     if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";

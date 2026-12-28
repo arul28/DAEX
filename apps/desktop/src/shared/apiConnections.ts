@@ -97,11 +97,12 @@ function textField(value: unknown, max: number): value is string {
   return typeof value === "string" && value.length <= max && !/[\p{Cc}]/u.test(value);
 }
 
-export function connectionWhere(raw: unknown): WhereScope | null {
+export function connectionWhere(raw: unknown, stored = false): WhereScope | null {
   if (!object(raw) || !Array.isArray(raw.machines) || raw.machines.length > MAX_MACHINES_IN_LIST) return null;
   const { mode, machines } = raw;
   if (mode !== "everywhere" && mode !== "except" && mode !== "only") return null;
-  if (mode === "everywhere" ? machines.length : !machines.length) return null;
+  // Removing the last allowed computer can leave a saved, fully withheld row.
+  if (mode === "everywhere" ? machines.length : !machines.length && !(stored && mode === "only")) return null;
   if (machines.some(key => !textField(key, 128) || !key || key.trim() !== key)) return null;
   return { mode, machines: [...new Set<string>(machines)] };
 }
@@ -129,10 +130,10 @@ export function connectionBasePath(path: string, format: ApiFormat): string {
   return root || "/v1";
 }
 
-export function parseConnectionDraft(input: unknown): ConnectionDraft | null {
+export function parseConnectionDraft(input: unknown, stored = false): ConnectionDraft | null {
   if (!object(input)) return null;
   const { id, name, format, baseUrl, key, headers } = input;
-  const where = connectionWhere(input.where);
+  const where = connectionWhere(input.where, stored);
   if (id !== undefined && (!textField(id, 36) || !apiConnectionId.test(id))) return null;
   if (!where || !textField(name, 100) || !name.trim() || !textField(format, 32) || !Object.hasOwn(API_FORMATS, format)) return null;
   if (!textField(baseUrl, 1024) || !textField(key, 8192) || !Array.isArray(headers) || headers.length > 16) return null;
@@ -173,7 +174,7 @@ export function parseStoredApiConnection(value: string): StoredApiConnection | n
   if (!value || value.length > 64_000) return null;
   try {
     const raw: unknown = JSON.parse(value);
-    const draft = parseConnectionDraft(raw);
+    const draft = parseConnectionDraft(raw, true);
     if (!draft?.id || !object(raw) || !Array.isArray(raw.models) || !raw.models.length || raw.models.length > 5000) return null;
     if (!raw.models.every(validConnectionModel) || draft.headers.some(h => !h.value.trim())) return null;
     if (!draft.key && draft.format === "responses") return null;

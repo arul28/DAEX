@@ -70,8 +70,6 @@ export type ConfigureOpenCodeApiConnectionsOptions = {
 export type SyncOpenCodeApiConnectionsOptions = {
   /** Pull fresh changes from the account relay before reading the vault cache. */
   pullVault?: boolean;
-  /** Optional freshness threshold passed to `vault.sync({ maxAgeMs })`. */
-  maxAgeMs?: number;
   logger?: ApiConnectionsLogger | null;
 };
 
@@ -79,6 +77,8 @@ export type SyncOpenCodeApiConnectionsResult = {
   ok: boolean;
   changed: boolean;
   count: number;
+  /** The account itself answered during this sync, not only the local cache. */
+  pulled?: true;
 };
 
 type RuntimeConfig = {
@@ -106,7 +106,8 @@ type RuntimeState = {
   loaded: boolean;
 };
 
-const EMPTY_FINGERPRINT = "0";
+/** `openCodeApiConnectionsFingerprint` with no connection. */
+export const NO_API_CONNECTIONS_FINGERPRINT = "0";
 
 let runtimeConfig: RuntimeConfig = {
   getAccountVault: null,
@@ -121,8 +122,8 @@ let state: RuntimeState = {
   accountUserId: null,
   connections: new Map(),
   parsedByUuid: new Map(),
-  fullFingerprint: EMPTY_FINGERPRINT,
-  catalogFingerprint: EMPTY_FINGERPRINT,
+  fullFingerprint: NO_API_CONNECTIONS_FINGERPRINT,
+  catalogFingerprint: NO_API_CONNECTIONS_FINGERPRINT,
   loaded: false,
 };
 
@@ -235,7 +236,7 @@ function computeFingerprints(connections: ReadonlyMap<string, StoredApiConnectio
   catalogFingerprint: string;
 } {
   if (connections.size === 0) {
-    return { fullFingerprint: EMPTY_FINGERPRINT, catalogFingerprint: EMPTY_FINGERPRINT };
+    return { fullFingerprint: NO_API_CONNECTIONS_FINGERPRINT, catalogFingerprint: NO_API_CONNECTIONS_FINGERPRINT };
   }
   const sorted = [...connections.values()].sort((left, right) => left.id.localeCompare(right.id));
   const fullFingerprint = sha256Hex(stableStringify(sorted.map((conn) => ({
@@ -296,8 +297,8 @@ function emptyState(): RuntimeState {
     accountUserId: null,
     connections: new Map(),
     parsedByUuid: new Map(),
-    fullFingerprint: EMPTY_FINGERPRINT,
-    catalogFingerprint: EMPTY_FINGERPRINT,
+    fullFingerprint: NO_API_CONNECTIONS_FINGERPRINT,
+    catalogFingerprint: NO_API_CONNECTIONS_FINGERPRINT,
     loaded: false,
   };
 }
@@ -326,18 +327,27 @@ function buildProviderMapFrom(connections: ReadonlyMap<string, StoredApiConnecti
 // just to notify it, and the same hooks run in ESM and packaged builds.
 type SyncServers = (providers: OpenCodeProviderMap, logger?: ApiConnectionsLogger | null) => void;
 let updateServers: SyncServers | undefined;
-let clearInventory: ((options: { modelsMayHaveChanged: boolean }) => void) | undefined;
+/**
+ * The connections this computer may use were read, changed or dropped.
+ * `outdated`: saved model lists were built from other connections. A first read
+ * of the vault is not that: a list saved from the same connections is still good.
+ */
+type ApiConnectionInventoryChange = { modelsMayHaveChanged: boolean; outdated: boolean };
+let updateInventory: ((change: ApiConnectionInventoryChange) => void) | undefined;
 export function registerApiConnectionServerSync(sync: SyncServers): void {
   updateServers = sync;
 }
-export function registerApiConnectionInventoryClear(clear: typeof clearInventory): void {
-  clearInventory = clear;
+export function registerApiConnectionInventorySync(sync: typeof updateInventory): void {
+  updateInventory = sync;
 }
 
-function notifyChange(modelsMayHaveChanged: boolean, logger?: ApiConnectionsLogger | null): void {
+function notifyServers(logger?: ApiConnectionsLogger | null): void {
   updateServers?.(buildProviderMapFrom(state.connections), logger ?? runtimeConfig.logger);
+}
+
+function notifyInventory(change: ApiConnectionInventoryChange, logger?: ApiConnectionsLogger | null): void {
   try {
-    clearInventory?.({ modelsMayHaveChanged });
+    updateInventory?.(change);
   } catch (error) {
     logger?.warn("opencode.api_connections_cache_clear_failed", { error: safeErrorKind(error) });
   }
@@ -362,24 +372,36 @@ export function configureOpenCodeApiConnections(options: ConfigureOpenCodeApiCon
     logger: options.logger ?? null,
   };
   const nextUser = currentAccountUserId();
-  if (!nextVault || !nextUser || (state.accountUserId !== null && state.accountUserId !== nextUser)) {
+  const ownerGone = nextUserIdGetter !== null
+    && (!nextUser || (state.accountUserId !== null && state.accountUserId !== nextUser));
+  if (ownerGone) {
     purgeOpenCodeApiConnections(options.logger ?? null);
+  } else if (!nextVault || !nextUser) {
+    // No vault bound here says nothing about the account (the desktop app binds
+    // the key store before any project): saved model lists stay as they are.
+    dropLoadedConnections(options.logger ?? null, false);
+  }
+}
+
+function dropLoadedConnections(logger: ApiConnectionsLogger | null | undefined, ownerGone: boolean): void {
+  syncEpoch += 1;
+  inFlightSync = null;
+  const hadConnections = state.connections.size > 0;
+  state = emptyState();
+  if (hadConnections) notifyServers(logger);
+  if (hadConnections || ownerGone) {
+    notifyInventory({ modelsMayHaveChanged: hadConnections, outdated: false }, logger);
   }
 }
 
 /**
  * Drop all in-memory synced account API connections and strip them from every
- * running OpenCode server (without starting any server). Called on sign-out and
+ * running OpenCode server (without starting any server) and from the saved
+ * model lists, also when this process never read them. Called on sign-out and
  * account switches.
  */
 export function purgeOpenCodeApiConnections(logger?: ApiConnectionsLogger | null): void {
-  syncEpoch += 1;
-  inFlightSync = null;
-  const hadConnections = state.connections.size > 0;
-  state = emptyState();
-  if (hadConnections) {
-    notifyChange(true, logger);
-  }
+  dropLoadedConnections(logger, true);
 }
 
 /**
@@ -449,11 +471,7 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
   // the previous user's secrets cannot linger if the new vault read fails.
   // Capture `startEpoch` AFTER this purge so the new user's sync is not aborted.
   if (state.accountUserId !== null && state.accountUserId !== startUserId) {
-    const hadPrevious = state.connections.size > 0;
-    state = emptyState();
-    if (hadPrevious) {
-      notifyChange(true, log);
-    }
+    purgeOpenCodeApiConnections(log);
   }
   const startEpoch = syncEpoch;
 
@@ -470,16 +488,18 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
     return { ok: false, changed: false, count: state.connections.size };
   }
 
+  let pulled = false;
   if (options.pullVault === true && typeof vault.sync === "function") {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        vault.sync(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : undefined),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, VAULT_PULL_TIMEOUT_MS);
+      const answer = await Promise.race([
+        vault.sync(),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), VAULT_PULL_TIMEOUT_MS);
           timer.unref?.();
         }),
       ]);
+      pulled = answer?.ok === true && answer.value === "ready";
     } catch (error) {
       log?.warn("opencode.api_connections_vault_pull_failed", {
         error: safeErrorKind(error),
@@ -615,8 +635,9 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
   }
 
   const { fullFingerprint, catalogFingerprint } = computeFingerprints(nextConnections);
-  const changed = fullFingerprint !== state.fullFingerprint || state.accountUserId !== startUserId;
-  const catalogChanged = catalogFingerprint !== state.catalogFingerprint || state.accountUserId !== startUserId;
+  const firstRead = !state.loaded;
+  const changed = fullFingerprint !== state.fullFingerprint;
+  const catalogChanged = catalogFingerprint !== state.catalogFingerprint;
   const prevCount = state.connections.size;
 
   state = {
@@ -628,8 +649,11 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
     loaded: true,
   };
 
+  if (changed) notifyServers(log);
+  if (changed || firstRead) {
+    notifyInventory({ modelsMayHaveChanged: catalogChanged, outdated: changed && !firstRead }, log);
+  }
   if (changed) {
-    notifyChange(catalogChanged, log);
     log?.info("opencode.api_connections_synced", {
       previousCount: prevCount,
       count: nextConnections.size,
@@ -637,7 +661,7 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
     });
   }
 
-  return { ok: true, changed, count: nextConnections.size };
+  return { ok: true, changed, count: nextConnections.size, ...(pulled ? { pulled: true as const } : {}) };
 }
 
 /**
@@ -676,38 +700,55 @@ export async function ensureOpenCodeApiConnectionsLoaded(
 }
 
 /**
+ * `missing` only when the account answered just now and does not offer the model
+ * here. `unknown` when that could not be checked: signed out, no vault bound yet
+ * (a new Cloud computer before its first project opens), or a failed pull.
+ */
+export type OpenCodeApiConnectionReadiness = "ready" | "missing" | "unknown";
+
+/**
  * Prepare synced API connections before starting an OpenCode session/terminal.
  * - Non-`daex-<uuid>` launches only ensure the local vault cache was read once
  *   (zero network).
- * - `daex-<uuid>` launches re-read the vault cache and pull once if the
- *   requested model hasn't arrived yet (fresh computer or mobile edit).
+ * - `daex-<uuid>` launches re-read the vault cache and pull if the requested
+ *   model hasn't arrived yet (fresh computer, or saved moments ago elsewhere).
  */
 async function prepareConnection(
   model: { providerID: string; id: string } | null | undefined,
   logger?: ApiConnectionsLogger | null,
-): Promise<boolean> {
+): Promise<OpenCodeApiConnectionReadiness> {
   enforceAccountOwnershipSync();
   if (!model || !isOpenCodeApiConnectionProviderId(model.providerID)) {
     await ensureOpenCodeApiConnectionsLoaded(logger);
-    return true;
+    return "ready";
   }
   const userId = currentAccountUserId();
-  if (!userId || !runtimeConfig.getAccountVault) return false;
+  if (!userId || !runtimeConfig.getAccountVault) return "unknown";
   const uuid = model.providerID.slice(OPENCODE_API_CONNECTION_PROVIDER_PREFIX.length);
   const available = () => currentAccountUserId() === userId && state.accountUserId === userId
     && state.connections.get(uuid)?.models.includes(model.id) === true;
   const local = await syncOpenCodeApiConnections({ pullVault: false, logger });
-  if (local.ok && available()) return true;
-  if (currentAccountUserId() !== userId) return false;
-  const refreshed = await syncOpenCodeApiConnections({ pullVault: true, maxAgeMs: 15_000, logger });
-  return refreshed.ok && available();
+  if (local.ok && available()) return "ready";
+  // Always a real pull, however recent the last one was. Pulls are shared, so
+  // the first may have started before the model was saved; the second cannot have.
+  for (let pull = 0; pull < 2; pull += 1) {
+    if (currentAccountUserId() !== userId) return "unknown";
+    const refreshed = await syncOpenCodeApiConnections({ pullVault: true, logger });
+    if (refreshed.ok && available()) return "ready";
+    if (!refreshed.ok || !refreshed.pulled) return "unknown";
+  }
+  return "missing";
 }
 
 export async function ensureOpenCodeApiConnectionsForLaunch(
   model: { providerID: string; id: string } | null | undefined,
   logger?: ApiConnectionsLogger | null,
 ): Promise<void> {
-  if (!await prepareConnection(model, logger)) {
+  const readiness = await prepareConnection(model, logger);
+  if (readiness === "unknown") {
+    throw new Error("DAEX couldn’t check this model with your account. Check your connection and DAEX sign-in, then try again.");
+  }
+  if (readiness === "missing") {
     throw new Error("This model isn’t available on this computer. Check the model and computer access in Settings → Providers → API connections.");
   }
 }
@@ -734,9 +775,10 @@ export function apiConnectionModel(modelId?: string | null) {
   return decoded && isOpenCodeApiConnectionProviderId(decoded.openCodeProviderId) ? decoded : null;
 }
 
-export async function hasSyncedOpenCodeApiConnection(modelId?: string | null): Promise<boolean> {
+/** Whether a registry model id (`opencode/daex-<uuid>/<model>`) can run here. */
+export async function openCodeApiConnectionReadiness(modelId?: string | null): Promise<OpenCodeApiConnectionReadiness> {
   const route = apiConnectionModel(modelId);
-  if (!route) return false;
+  if (!route) return "missing";
   return prepareConnection({ providerID: route.openCodeProviderId, id: route.openCodeModelId });
 }
 
@@ -747,6 +789,24 @@ export async function hasSyncedOpenCodeApiConnection(modelId?: string | null): P
 export function openCodeApiConnectionsFingerprint(): string {
   enforceAccountOwnershipSync();
   return state.fullFingerprint;
+}
+
+/** Whether the signed-in account's connections have been read from the vault here. */
+export function openCodeApiConnectionsLoaded(): boolean {
+  enforceAccountOwnershipSync();
+  return state.loaded;
+}
+
+/**
+ * Whether a saved inventory row may be shown: always for OpenCode's own
+ * providers, and for `daex-<uuid>` only while that connection (and model, when
+ * named) is synced here.
+ */
+export function openCodeInventoryRowAllowed(providerId: string | null | undefined, modelId?: string): boolean {
+  if (!isOpenCodeApiConnectionProviderId(providerId)) return true;
+  enforceAccountOwnershipSync();
+  const connection = state.connections.get(providerId!.slice(OPENCODE_API_CONNECTION_PROVIDER_PREFIX.length));
+  return connection !== undefined && (modelId === undefined || connection.models.includes(modelId));
 }
 
 /** Test hook: clear configuration and in-memory state. */

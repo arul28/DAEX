@@ -15,9 +15,9 @@ import {
   ensureOpenCodeApiConnectionsForLaunch,
   getOpenCodeApiConnectionBaseUrl,
   getOpenCodeApiConnectionProviders,
-  hasSyncedOpenCodeApiConnection,
   isOpenCodeApiConnectionProviderId,
   openCodeApiConnectionProviderId,
+  openCodeApiConnectionReadiness,
   openCodeApiConnectionsFingerprint,
   purgeOpenCodeApiConnections,
   syncOpenCodeApiConnections,
@@ -318,16 +318,16 @@ describe("openCodeApiConnections", () => {
     fake.put(makeConnection({ id: UUID_1, where: cloudOnlyWhere }));
     await syncOpenCodeApiConnections();
     expect(getOpenCodeApiConnectionProviders()).toEqual({});
-    expect(await hasSyncedOpenCodeApiConnection(`opencode/daex-${UUID_1}/gpt-4o`)).toBe(false);
+    expect(await openCodeApiConnectionReadiness(`opencode/daex-${UUID_1}/gpt-4o`)).toBe("missing");
 
     // Same connection becomes active on DAEX Cloud.
     isCloud = true;
     await syncOpenCodeApiConnections();
     expect(Object.keys(getOpenCodeApiConnectionProviders())).toEqual([`daex-${UUID_1}`]);
-    expect(await hasSyncedOpenCodeApiConnection(`opencode/daex-${UUID_1}/gpt-4o`)).toBe(true);
+    expect(await openCodeApiConnectionReadiness(`opencode/daex-${UUID_1}/gpt-4o`)).toBe("ready");
 
-    expect(await hasSyncedOpenCodeApiConnection(`opencode/daex-${UUID_1}/other`)).toBe(false);
-    expect(await hasSyncedOpenCodeApiConnection("opencode/openrouter/gpt-4o")).toBe(false);
+    expect(await openCodeApiConnectionReadiness(`opencode/daex-${UUID_1}/other`)).toBe("missing");
+    expect(await openCodeApiConnectionReadiness("opencode/openrouter/gpt-4o")).toBe("missing");
 
     // Tombstone deletion removes the provider.
     fake.tombstone(UUID_1);
@@ -390,6 +390,34 @@ describe("openCodeApiConnections", () => {
     });
     await ensureOpenCodeApiConnectionsForLaunch({ ...requested, id: "new/model" });
     await expect(ensureOpenCodeApiConnectionsForLaunch(requested)).rejects.toThrow();
+  });
+
+  it("calls a model missing only when the account just answered, and pulls again however recent the last pull was", async () => {
+    const model = `opencode/daex-${UUID_1}/gpt-4o`;
+    // A new Cloud computer checks before any project bound the vault.
+    expect(await openCodeApiConnectionReadiness(model)).toBe("unknown");
+
+    const fake = makeFakeVault();
+    configureOpenCodeApiConnections({
+      getAccountVault: () => fake.vault,
+      getAccountUserId: () => "user-a",
+      getMachineKey: () => null,
+      isCloud: () => true,
+    });
+    fake.syncSpy.mockResolvedValueOnce({ ok: true, value: "failed" } as never);
+    expect(await openCodeApiConnectionReadiness(model)).toBe("unknown");
+    expect(await openCodeApiConnectionReadiness(model)).toBe("missing");
+
+    // Saved while a shared pull was already running: that pull ends without it.
+    fake.syncSpy.mockClear();
+    fake.syncSpy.mockResolvedValueOnce({ ok: true, value: "ready" });
+    fake.syncSpy.mockImplementationOnce(async () => {
+      fake.put(makeConnection({ id: UUID_1 }));
+      return { ok: true as const, value: "ready" as const };
+    });
+    expect(await openCodeApiConnectionReadiness(model)).toBe("ready");
+    // Never a freshness window: a pull from seconds ago can predate the save.
+    expect(fake.syncSpy.mock.calls).toEqual([[], []]);
   });
 
   it("reads vault.get in bounded parallel (never serial) and never keeps stale credentials on same-revision withhold", async () => {

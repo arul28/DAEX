@@ -68,7 +68,12 @@ function createRegistry() {
   return { root, projectRoot, expectedProjectRoot, registry };
 }
 
+function initializeRpcClient(handler: ReturnType<typeof createMultiProjectRpcRequestHandler>, params: Record<string, unknown> = {}) {
+  return handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params });
+}
+
 function makeAccountAuthServiceMock() {
+  const signedOut = () => ({ signedIn: false, userId: null, email: null, name: null, expiresAt: null });
   return {
     startLogin: vi.fn(async () => ({
       sessionId: "test-session",
@@ -78,13 +83,7 @@ function makeAccountAuthServiceMock() {
     pollLogin: vi.fn(async () => ({
       status: "pending" as const,
       message: null,
-      authStatus: {
-        signedIn: false,
-        userId: null,
-        email: null,
-        name: null,
-        expiresAt: null,
-      },
+      authStatus: signedOut(),
     })),
     startDeviceLogin: vi.fn(async () => ({
       sessionId: "device-session",
@@ -98,21 +97,9 @@ function makeAccountAuthServiceMock() {
       status: "pending" as const,
       message: null,
       intervalSec: 5,
-      authStatus: {
-        signedIn: false,
-        userId: null,
-        email: null,
-        name: null,
-        expiresAt: null,
-      },
+      authStatus: signedOut(),
     })),
-    getStatus: vi.fn(() => ({
-      signedIn: false,
-      userId: null,
-      email: null,
-      name: null,
-      expiresAt: null,
-    })),
+    getStatus: vi.fn(signedOut),
     getSessionReadState: vi.fn(() => "missing" as const),
     getSessionReadFailureReason: vi.fn(() => null),
     getAccessToken: vi.fn(async () => "test-access-token"),
@@ -122,13 +109,7 @@ function makeAccountAuthServiceMock() {
       guidance: "Set ADE_ACCOUNT_TOKEN.",
     })),
     cancelLogin: vi.fn(),
-    signOut: vi.fn(() => ({
-      signedIn: false,
-      userId: null,
-      email: null,
-      name: null,
-      expiresAt: null,
-    })),
+    signOut: vi.fn(signedOut),
     onSignedIn: vi.fn(() => () => {}),
     consumePairingGrant: vi.fn(() => null),
     dispose: vi.fn(),
@@ -290,7 +271,7 @@ describe("multi-project RPC server", () => {
       projectRegistry: registry,
       scopeRegistry,
     });
-    await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: {} });
+    await initializeRpcClient(handler);
 
     await expect(handler({ jsonrpc: "2.0", id: 3, method: "sync.disconnectFromBrain", params: {} }))
       .rejects.toThrow("sync.disconnectFromBrain needs a projectId");
@@ -323,7 +304,7 @@ describe("multi-project RPC server", () => {
           projectRegistry: projectRegistry as never,
           keepAwakeService: service as never,
         });
-        await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { identity: { role } } });
+        await initializeRpcClient(handler, { identity: { role } });
         return handler;
       };
       const desktop = await connect("cto", keepAwakeService);
@@ -415,12 +396,7 @@ describe("multi-project RPC server", () => {
         productAnalyticsService,
         reconcileAccountOwnership,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: { identity: { role: "cto" } },
-      });
+      await initializeRpcClient(handler, { identity: { role: "cto" } });
 
       await handler({
         jsonrpc: "2.0",
@@ -493,12 +469,7 @@ describe("multi-project RPC server", () => {
         accountAuthService,
         repairMachinePairing,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: { identity: { role: "cto" } },
-      });
+      await initializeRpcClient(handler, { identity: { role: "cto" } });
 
       // The explicit affordance the desktop's "reconnect this machine" button
       // and `ade machines reconnect` both call.
@@ -563,12 +534,7 @@ describe("multi-project RPC server", () => {
         projectRegistry: registry,
         accountAuthService,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: { identity: { role: "agent" } },
-      });
+      await initializeRpcClient(handler, { identity: { role: "agent" } });
       for (const action of [
         "getToken",
         "createToken",
@@ -643,12 +609,7 @@ describe("multi-project RPC server", () => {
         projectRegistry: registry,
         accountAuthService,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: { identity: { role: "cto" } },
-      });
+      await initializeRpcClient(handler, { identity: { role: "cto" } });
       for (const [id, args] of [
         [2, { machine: "mk_studio" }],
         [3, { machine: "mk_studio", confirmation: "remove" }],
@@ -700,7 +661,7 @@ describe("multi-project RPC server", () => {
           projectRegistry: registry,
           accountAuthService,
         });
-        await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { identity } });
+        await initializeRpcClient(handler, { identity });
         await expect(
           handler({
             jsonrpc: "2.0",
@@ -736,7 +697,7 @@ describe("multi-project RPC server", () => {
           projectRegistry: registry,
           accountAuthService,
         });
-        await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { identity } });
+        await initializeRpcClient(handler, { identity });
         await handler({ jsonrpc: "2.0", id: 2, method: "account.call", params: { action: "signOut", args: {} } });
         expect(signOut).toHaveBeenCalledTimes(1);
         // The directory removal is the only thing on this path that asks for a token.
@@ -752,7 +713,7 @@ describe("multi-project RPC server", () => {
   it("never registers a folder the CLI only looked up (requireRegistered), and still answers added projects and their lanes", async () => {
     const { root, projectRoot, registry } = createRegistry();
     const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry });
-    await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientInfo: { name: "ade-cli" }, identity: { callerId: "cli", role: "cto" } } });
+    await initializeRpcClient(handler, { clientInfo: { name: "ade-cli" }, identity: { callerId: "cli", role: "cto" } });
     const lookup = (rootPath: string) => handler({
       jsonrpc: "2.0",
       id: 2,
@@ -804,7 +765,7 @@ describe("multi-project RPC server", () => {
     } as unknown as ProjectScopeRegistry;
     const connect = async (identity: Record<string, unknown>, clientName = "ade-cli", peerDeviceId: string | null = null) => {
       const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, scopeRegistry, botsScopeRuntime, peerDeviceId });
-      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientInfo: { name: clientName }, identity } });
+      await initializeRpcClient(handler, { clientInfo: { name: clientName }, identity });
       return handler;
     };
     const action = (domain: string, name: string, args: Record<string, unknown> = {}) => ({
@@ -917,7 +878,7 @@ describe("multi-project RPC server", () => {
     });
     const notifications: unknown[] = [];
     handler.setNotifier((method, params) => notifications.push({ method, params }));
-    await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: {} });
+    await initializeRpcClient(handler);
 
     const pending = handler({
       jsonrpc: "2.0",
@@ -961,12 +922,7 @@ describe("multi-project RPC server", () => {
     });
 
     try {
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {},
-      });
+      await initializeRpcClient(handler);
       const preflight = await handler({
         jsonrpc: "2.0",
         id: 2,
@@ -1018,12 +974,7 @@ describe("multi-project RPC server", () => {
       projectRegistry: registry,
     });
 
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: {},
-    });
+    await initializeRpcClient(handler);
 
     await expect(handler({
       jsonrpc: "2.0",
@@ -1066,12 +1017,7 @@ describe("multi-project RPC server", () => {
       scopeRegistry,
     });
 
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: {},
-    });
+    await initializeRpcClient(handler);
 
     await expect(handler({
       jsonrpc: "2.0",
@@ -1108,7 +1054,7 @@ describe("multi-project RPC server", () => {
         projectRegistry: registry,
         scopeRegistry,
       });
-      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: {} });
+      await initializeRpcClient(handler);
 
       for (const [id, method] of [
         [2, "sync.setPin"],
@@ -1159,12 +1105,7 @@ describe("multi-project RPC server", () => {
       scopeRegistry,
     });
 
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: {},
-    });
+    await initializeRpcClient(handler);
 
     await expect(handler({
       jsonrpc: "2.0",
@@ -1398,12 +1339,7 @@ describe("machine.updateAndRestart", () => {
     handler: ReturnType<typeof createMultiProjectRpcRequestHandler>,
     role: string,
   ) => {
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: { identity: { role } },
-    });
+    await initializeRpcClient(handler, { identity: { role } });
   };
 
   it("refuses a caller below the cto role", async () => {
@@ -1570,12 +1506,7 @@ describe("machine.reportPowerTransition", () => {
     handler: ReturnType<typeof createMultiProjectRpcRequestHandler>,
     role: string,
   ) => {
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: { identity: { role } },
-    });
+    await initializeRpcClient(handler, { identity: { role } });
   };
 
   it("refuses a caller below the cto role", async () => {
@@ -2045,4 +1976,3 @@ describe("calls from another machine's agents", () => {
     }
   });
 });
-

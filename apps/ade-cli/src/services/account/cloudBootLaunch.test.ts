@@ -14,7 +14,7 @@ import { childWakeToken, configureExternalChatStore, externalChatContext } from 
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { ProjectRegistry } from "../projects/projectRegistry";
 import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
-import { waitForSignIn } from "./cloudLaunchSignInWait";
+import { createProviderReady, waitForSignIn } from "./cloudLaunchSignInWait";
 
 const logger = { info: () => {}, warn: () => {} };
 const signedInAccount = {
@@ -1337,6 +1337,16 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(outcome).toEqual({ kind: "ready", waited: false });
     expect(shown).toHaveLength(0);
     expect(started).toHaveLength(0);
+  });
+
+  it("lets a saved API connection's launch go on when no project has bound the account's connections yet", async () => {
+    const outcome = await waitForSignIn({
+      logger,
+      providerReady: createProviderReady(async () => [], {}),
+      waitForProviderLoginSync: async () => { throw new Error("unexpected wait"); },
+    }, "opencode", { show: async () => { throw new Error("unexpected sign-in"); }, logMeta: {} }, async () => {},
+    "opencode/daex-11111111-1111-4111-8111-111111111111/gpt-4o");
+    expect(outcome).toEqual({ kind: "ready", waited: false });
   });
 
   it("resumes a Grok launch when its newly saved login cannot be probed", async () => {

@@ -384,6 +384,20 @@ describe("probeApiConnection", () => {
     ).toEqual({ ok: true });
   });
 
+  it("recognizes a reasoning model consuming the entire probe budget", async () => {
+    const chat = { choices: [{ message: { role: "assistant", content: "" }, finish_reason: "length" }] };
+    const gemini = { candidates: [{ finishReason: "MAX_TOKENS" }] };
+    for (const [format, reply, usage] of [
+      ["chat", chat, { usage: { completion_tokens: 16 } }],
+      ["gemini", gemini, { usageMetadata: { thoughtsTokenCount: 64 } }],
+    ] as const) {
+      for (const billed of [true, false]) {
+        const { fetchImpl } = makeRecorder(() => jsonResponse(billed ? { ...reply, ...usage } : reply));
+        expect((await probeApiConnection(makeDraft({ format }), "reasoner", fetchImpl, new AbortController().signal)).ok).toBe(billed);
+      }
+    }
+  });
+
   it("rejects empty, mismatched, error-envelope, and non-JSON 200 responses on chat test", async () => {
     const cases: { format: ApiFormat; response: () => Response }[] = [
       { format: "chat", response: () => jsonResponse({ choices: [] }) },
@@ -606,6 +620,35 @@ describe("account API connections", () => {
     where: { mode: "only", machines: ["mac"] },
   };
   const models = ["example/model"];
+
+  it("replays a lost create response without duplicating, overwriting or reviving a connection", async () => {
+    const { call } = accountFixture();
+    const create = { draft: { ...draft, id: crypto.randomUUID() }, models, revision: "absent" };
+    const saved = await (await call("PUT", create)).json() as { connection: ApiConnection };
+    expect(saved.connection.id).toBe(create.draft.id);
+    expect(await (await call("PUT", create)).json()).toEqual(saved);
+    expect((await call("PUT", { ...create, draft: { ...create.draft, key: "different-key" } })).status).toBe(409);
+    expect((await call("PUT", { ...create, draft: { ...create.draft, key: "", headers: [] } })).status).toBe(400);
+    expect(await (await call("GET")).json()).toEqual({ connections: [saved.connection] });
+    await call("DELETE", undefined, "/" + saved.connection.id + "?revision=" + encodeURIComponent(saved.connection.revision!));
+    expect((await call("PUT", create)).status).toBe(409);
+  });
+
+  it("allows a withheld connection to be shared again without accepting empty drafts", async () => {
+    const { call, dispatch, sync } = accountFixture();
+    const { connection } = await (await call("PUT", { draft, models })).json() as { connection: ApiConnection };
+    const where = { mode: "only", machines: [] };
+    expect((await call("PUT", { draft: { ...draft, where }, models })).status).toBe(400);
+    const res = await dispatch(new Request("https://relay.example.org/attention/account/vault/where", {
+      method: "PUT", body: JSON.stringify({ items: [{ scope: "all", kind: "integration", key: "api-connection/" + connection.id }], where }),
+    }));
+    expect(res.status).toBe(200);
+    expect((await sync("mac")).items[0]).toMatchObject({ withheld: true, value: null });
+    const list = await (await call("GET")).json() as { connections: ApiConnection[] };
+    expect(list.connections[0]?.where).toEqual(where);
+    const retry = { draft: { ...draft, id: connection.id, key: "" }, models, revision: list.connections[0]?.revision };
+    expect((await call("PUT", retry)).status).toBe(200);
+  });
 
   it("atomically scopes the secret, shares one redacted entry, rotates and revokes it", async () => {
     const { call, sync, catalog, dispatch } = accountFixture();
