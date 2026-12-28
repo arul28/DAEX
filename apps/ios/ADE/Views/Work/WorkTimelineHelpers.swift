@@ -2272,10 +2272,12 @@ func assembleWorkTimeline(
 struct WorkLeadTurns: Equatable {
   private(set) var background = Set<String>()
   private(set) var ended = Set<String>()
+  private(set) var internalTextTails = Set<String>()
   private(set) var liveCandidate: String?
 
   init(_ transcript: [WorkChatEnvelope]) {
     var personal = Set<String>()
+    var seen = Set<String>()
     for envelope in transcript {
       let id: String?
       if case .subagentResult = envelope.event {
@@ -2303,15 +2305,23 @@ struct WorkLeadTurns: Equatable {
       case .subagentResult:
         background.insert(id)
       case .assistantText, .reasoning:
-        if envelope.leadInternal && !envelope.leadUserUpdate { background.insert(id) }
+        let hidden = envelope.leadInternal && !envelope.leadUserUpdate
+        if hidden { background.insert(id) }
+        // After no-reply, a later error or question can make the end
+        // non-quiet. The line before the internal text is still progress.
+        if case .assistantText(let text, _, _) = envelope.event, !text.allSatisfy(\.isWhitespace) {
+          if hidden { internalTextTails.insert(id) } else { internalTextTails.remove(id) }
+        }
       case .status, .toolCall:
         break
       default:
         continue
       }
-      if !ended.contains(id) { liveCandidate = id }
+      // A delayed tool or delta from an interrupted turn cannot restart it.
+      if !ended.contains(id), seen.insert(id).inserted { liveCandidate = id }
     }
     background.subtract(personal)
+    internalTextTails.formIntersection(background)
   }
 }
 
@@ -2409,11 +2419,13 @@ private func workLeadShowsCard(_ card: WorkEventCardModel, quiet: Bool) -> Bool 
 struct WorkLeadConversation {
   private let liveTurnId: String?
   private let background: Set<String>
+  private let internalTextTails: Set<String>
   private let liveAssistantId: String?
 
   init(snapshot: WorkChatTimelineSnapshot, isStreaming: Bool) {
     liveTurnId = isStreaming ? snapshot.leadTurns?.liveCandidate : nil
     background = snapshot.leadTurns?.background ?? []
+    internalTextTails = snapshot.leadTurns?.internalTextTails ?? []
     liveAssistantId = isStreaming ? snapshot.latestMessageAssistantId : nil
   }
 
@@ -2452,7 +2464,7 @@ struct WorkLeadConversation {
       case .message(let message):
         if message.role.lowercased() == "user" || replies.contains(entry.id) { return true }
         guard let turnId = normalizedWorkTurnId(message.turnId) else { return false }
-        return lastText[turnId] == entry.id && turnId != liveTurnId
+        return lastText[turnId] == entry.id && turnId != liveTurnId && !internalTextTails.contains(turnId)
       case .turnEndMarker(let marker):
         let status = marker.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if marker.usageLimitPaused || !(status.isEmpty || status == "completed") { return true }

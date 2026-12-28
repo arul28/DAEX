@@ -102,6 +102,7 @@ final class LeadThreadTests: XCTestCase {
       #"{"type":"user_message","text":"Ready","turnId":"wake","metadata":{"spawnCompletion":{"spawnKind":"subagent","childSessionId":"child","childTurnId":"other","childTitle":"Build","status":"completed"}}}"#,
       #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"step","turnId":"wake"}"#,
       #"{"type":"text","text":"Checking","turnId":"wake","itemId":"interim"}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{"command":"pwd"},"itemId":"late","turnId":"cut-off"}"#,
       #"{"type":"ade_card","variant":"cross_machine_batch_move_approval","cardId":"move","turnId":"wake","state":"live"}"#,
       #"{"type":"user_message","turnId":"wake","text":"Check issues","steerId":"scheduled","deliveryState":"queued","metadata":{"queuedWake":true}}"#,
       #"{"type":"generated_media","mediaKind":"video","tool":"render_video","paths":["clip.mp4"],"itemId":"video","turnId":"wake","status":"completed"}"#,
@@ -109,6 +110,9 @@ final class LeadThreadTests: XCTestCase {
       #"{"type":"ade_card","variant":"cross_machine_move_approval","cardId":"move-one","turnId":"wake","state":"live"}"#,
       #"{"type":"text","text":"Published","turnId":"wake","itemId":"result"}"#,
       #"{"type":"done","status":"completed","turnId":"wake"}"#,
+      #"{"type":"text","text":"Checking again","turnId":"followup","itemId":"progress"}"#,
+      #"{"type":"text","text":"Internal note","turnId":"followup","itemId":"internal","metadata":{"leadInternal":true}}"#,
+      #"{"type":"done","status":"completed","turnId":"followup"}"#,
     ]
     let wire = events.enumerated().map { i, event in
       #"{"sessionId":"lead","timestamp":"2026-12-24T10:00:\#(String(format: "%02d", i)).000Z","sequence":\#(i + 1),"event":\#(event)}"#
@@ -122,7 +126,7 @@ final class LeadThreadTests: XCTestCase {
         )
         let activity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
         let lead = WorkLeadConversation(snapshot: snapshot, isStreaming: true)
-        let steps = count == 4 ? activity.active : activity.completedByTurnId["wake"]
+        let steps = count < events.count ? activity.active : activity.completedByTurnId["wake"]
         XCTAssertEqual(steps?.members.map(\.id), ["tool:step"])
         return lead.rows(in: snapshot.timeline, toolActivity: activity).map { entry in
           switch entry.payload {
@@ -134,6 +138,7 @@ final class LeadThreadTests: XCTestCase {
         }
       }
       XCTAssertEqual(rows(4), [])
+      XCTAssertEqual(rows(5), [], "A late tool from the interrupted check cannot displace the live check")
       XCTAssertEqual(rows(events.count), [
         "cross_machine_batch_move_approval", "render_video", "cloud_disk_limit", "cross_machine_move_approval", "Published",
       ])
