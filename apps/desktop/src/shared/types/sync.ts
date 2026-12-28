@@ -3615,6 +3615,7 @@ export type SyncRemoteCommandAction =
   | "work.runQuickCommand"
   | "work.runShellBlock"
   | "work.startCliSession"
+  | "work.releaseSignInHold"
   | "work.resumeCliSession"
   | "work.listExternalSessions"
   | "work.getExternalSessionDetail"

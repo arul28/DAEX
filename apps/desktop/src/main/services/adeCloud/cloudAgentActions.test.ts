@@ -463,6 +463,14 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(existing.parentWorkGroupsSet).toEqual([]);
       expect(existing.workGroupPlanCalls).toEqual([{ chatSessionId: "chat_1", originUrl: "https://github.com/acme/widgets.git" }]);
 
+      const cli = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await cli.actions.lane_launch!({
+        ...laneLaunchArgs, approval: agent,
+        launch: { ...laneLaunchArgs.launch, kind: "cli", provider: "codex", cli: { orchestrationParentSessionId: "chat_1", spawnKind: "subagent" } },
+      } as never);
+      expect(cli.starts[0]!.args).toMatchObject({ cli: { workGroup: mintedGroup, orchestrationParentSessionId: "chat_1" } });
+      expect(cli.parentWorkGroupsSet).toEqual([{ chatSessionId: "chat_1", group: mintedGroup }]);
+
       // Auto-minted group on Mac launch: propagates and persists on parent once created.
       const macAuto = setup({ level: "full-auto", answer: "yes", macOffered: true, plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
       await macAuto.actions.lane_launch!({ ...chatLaunchWith({}, { cloud: { os: "mac" } }), approval: agent } as never);

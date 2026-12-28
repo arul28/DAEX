@@ -401,6 +401,15 @@ export function cloudServerLaunchRequestOf(
     ...(cloud.os === "mac" ? { os: "mac" as const } : cloud.sizeChoice ? { sizeChoice: cloud.sizeChoice } : {}),
     project: { origin: cloud.projectOrigin },
     lane: { id: snapshot.laneId, ...cloudLaunchLaneFields(snapshot.laneName, launch.laneConfig) },
+    ...(kind === "cli" && launch.provider ? {
+      cli: {
+        provider: launch.provider,
+        modelId: launch.modelId ?? launch.cli?.model ?? "",
+        prompt: launch.prompt,
+        messageId: snapshot.launchId,
+        ...(files.length ? { attachments: files } : {}),
+      },
+    } : {}),
     ...(kind === "chat" && create && launch.chat
       ? {
         chat: {
@@ -486,7 +495,7 @@ export function showCloudLaunchRecord(
   fact("snapshot", server.snapshot ?? null);
   // The person switched the chat's model/provider in its sign-in step: the launch shows the model that answers.
   // Only the shown model: a Retry still sends the first choice, and the server keeps the move.
-  const movedTo = server.request?.chat?.modelId;
+  const movedTo = server.request?.chat?.modelId ?? server.request?.cli?.modelId;
   if (movedTo && snapshot.modelId !== movedTo) {
     snapshot.modelId = movedTo;
     shown.changed = true;

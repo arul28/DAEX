@@ -1,3 +1,4 @@
+import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import React, { useCallback, useEffect, useMemo } from "react";
 import { ChatCircleDots, Terminal } from "@phosphor-icons/react";
 import type { AgentChatPermissionMode } from "../../../shared/types";
@@ -278,6 +279,7 @@ export function SessionLaunchModelControls({
   /** Opens Settings › Providers › Custom from the Custom empty state. */
   onOpenHarnessSettings?: () => void;
 }) {
+  const allowFreeChat = pickerProps?.offersAdeFreeModels ?? showSessionType;
   const patchNative = useCallback((nativeControls: NativeControlState) => {
     onChange({ nativeControls });
   }, [onChange]);
@@ -308,12 +310,21 @@ export function SessionLaunchModelControls({
       {showSessionType ? (
         <SessionTypeToggle
           value={config.sessionType}
-          onChange={(sessionType) => onChange({ sessionType })}
+          onChange={(sessionType) => onChange({
+            sessionType,
+            ...(sessionType === "cli" && isAdeFreeModelId(config.modelId)
+              ? { modelId: "", presetId: null, reasoningEffort: null, fastMode: false } : {}),
+          })}
           disabled={disabled}
         />
       ) : null}
       <ModelPicker
         {...pickerProps}
+        offersAdeFreeModels={config.sessionType === "chat" && allowFreeChat}
+        allowCliOnlyModels={config.sessionType === "cli"}
+        {...(showSessionType && allowFreeChat && config.sessionType === "cli"
+          ? { onSwitchToChat: () => onChange({ sessionType: "chat" }) }
+          : {})}
         value={config.modelId}
         onChange={(modelId, options) => onChange({
           modelId,

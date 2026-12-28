@@ -70,6 +70,7 @@ import {
   type CloudSponsoredChoice,
   type CloudSponsoredConsent,
 } from "../shared/adeCloud";
+import { savedTerminalSession } from "./state/cloudSavedTerminals";
 import { ADE_FREE_MODELS, adeFreeNextReset } from "../shared/adeFreeModels";
 import { CLOUD_LINUX_AT_REST_WORK_MESSAGE, cloudLaneJobSizeFields, cloudLaneJobStageIds, type CloudLaneChangeTierArgs, type CloudLaneJobSnapshot, type CloudLaneWorkState } from "../shared/cloudLaneLife";
 import { cloudAllSizes, cloudShapeOfSizeId, cloudTierKindOf, cloudTierOfMachine } from "../shared/cloudTiers";
@@ -560,7 +561,7 @@ function fixture(scenario: Scenario): Fixture {
         recentUsedMilli: 61_000,
         lanes: [
           { id: "k3j9x0a1", lane: "checkout-redesign", tier: "medium", diskGb: 8, state: "running", lastActiveAgoMs: 0, createdAgoMs: 6 * DAY, pr: "open" },
-          { id: "m2q8w1b2", lane: "android-push", tier: "large", diskGb: 10, state: "asleep", lastActiveAgoMs: 5 * HOUR, createdAgoMs: 9 * DAY, unpushed: true },
+          { id: "m2q8w1b2", lane: "android-push", tier: "large", diskGb: 10, state: param("mockCliWaking") === "1" ? "starting" : "asleep", lastActiveAgoMs: 5 * HOUR, createdAgoMs: 9 * DAY, unpushed: true },
           { id: "p7r4t5c3", lane: "fix-login-redirect", tier: "small", diskGb: 4, state: "asleep", lastActiveAgoMs: 7 * DAY, createdAgoMs: 12 * DAY, pr: "merged" },
         ],
         without: [{ name: "billing-webhooks", reason: "freed" }],
@@ -929,7 +930,7 @@ function mockSavedChats(now: number, lanes: LaneSpec[]) {
   };
 }
 
-export function applyBrowserMockCloud(ade: any): void {
+export function applyBrowserMockCloud(ade: any, workRows: ReturnType<typeof savedTerminalSession>[]): void {
   // `&mockTheme=<theme id>`: open the preview on that theme (light, dark, ...), for checking both.
   const theme = param("mockTheme");
   if (theme) {
@@ -1778,6 +1779,10 @@ export function applyBrowserMockCloud(ade: any): void {
     const savedShellSession = {
       machineKey: "mock-m2q8w1b2",
       sessionId: "mock-shell-auth-1",
+      toolType: null,
+      projectId: null,
+      parentChatId: null,
+      lastActivityAt: null,
       instanceId: "m2q8w1b2",
       projectKey: "github.com/acme/web",
       laneId: "lane-auth",
@@ -1801,11 +1806,39 @@ export function applyBrowserMockCloud(ade: any): void {
       "   Duration  312ms",
       "Done.",
     ].join("\n");
+    const cliText = [
+      ...Array.from({ length: 64 }, (_, index) => " \x1b[32m✓\x1b[0m Auth round trip " + (index + 1)),
+      "", " \x1b[1;38;5;209m✳ Claude Code\x1b[0m  \x1b[36m~/web\x1b[0m", "",
+      " \x1b[1m❯ Fix the flaky token refresh test\x1b[0m", "",
+      " \x1b[32m●\x1b[0m Update(\x1b[36msrc/auth/tokenRefresh.test.ts\x1b[0m)",
+      "   \x1b[91m- await delay(100)\x1b[0m", "   \x1b[92m+ await refresh.done\x1b[0m", "",
+      " \x1b[32m✓\x1b[0m All 19 tests passed.", "", " ❯",
+    ].join("\r\n");
+    const cli = {
+      ...savedShellSession, sessionId: "mock-cli-auth-1", kind: "cli" as const, toolType: "claude-code",
+      title: "Fix token refresh", format: "xterm", lineCount: cliText.split("\n").length, bytes: new TextEncoder().encode(cliText).length,
+    };
+    const sessions = [cli, savedShellSession];
+    const removed = new Set<string>();
+    // Direct Work links resolve before the first account refresh in the preview.
+    workRows.push(...sessions.map(savedTerminalSession));
     ade.adeCloud = {
       ...adeCloudBridge,
+      ...(param("mockCliWaking") === "1" ? {
+        chatMessages: async ({ chatId }: { chatId: string }) => chatId === cli.sessionId
+          ? ["Run the auth tests again.", "Then check the refresh logs."].map((text, i) => ({
+            chatId, machineKey: cli.machineKey, messageId: "cli-" + i, seq: i + 1, text, state: "queued",
+            attachments: [], createdAt: now + i, updatedAt: now + i,
+          })).filter((row) => !removed.has(row.messageId)) : [],
+        cancelChatMessage: async ({ chatId, messageId }: { chatId: string; messageId: string }) => {
+          if (chatId !== cli.sessionId || removed.has(messageId)) return { ok: false, message: "Already sent." };
+          removed.add(messageId);
+          return { ok: true };
+        },
+      } : {}),
       savedSessions: async (args?: { machineKey?: string | null }) => {
         if (!args?.machineKey || args.machineKey === "mock-m2q8w1b2") {
-          return { sessions: [savedShellSession], nextCursor: null };
+          return { sessions, nextCursor: null };
         }
         return typeof previousSavedSessions === "function" ? await previousSavedSessions(args) : { sessions: [], nextCursor: null };
       },
@@ -1865,14 +1898,9 @@ export function applyBrowserMockCloud(ade: any): void {
             },
           };
         }
-        if (call.call === "savedSession" && call.machineKey === "mock-m2q8w1b2" && call.sessionId === "mock-shell-auth-1") {
-          return {
-            ok: true,
-            result: {
-              ...savedShellSession,
-              text: savedShellText,
-            },
-          };
+        if (call.call === "savedSession" && call.machineKey === "mock-m2q8w1b2") {
+          const session = sessions.find((row) => row.sessionId === call.sessionId);
+          if (session) return { ok: true, result: { session, format: session.format, text: session === cli ? cliText : savedShellText } };
         }
         return typeof previousCall === "function" ? await previousCall(call) : { ok: false, code: "unsupported", message: "Unsupported mock call" };
       },

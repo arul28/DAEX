@@ -1,4 +1,4 @@
-import type { MouseEvent as ReactMouseEvent } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { DotsThreeVertical, Power, Target, Terminal } from "@phosphor-icons/react";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { shouldShowClaudeCacheTtl } from "../../lib/claudeCacheTtl";
@@ -162,7 +162,7 @@ export function CliSessionWorkSurfaceHeader({
   onOpenFullView,
   toolsPaneOpen,
   runtimePin = null,
-  saved = false,
+  savedActions,
 }: {
   session: TerminalSessionSummary;
   lanes: LaneSummary[];
@@ -175,8 +175,10 @@ export function CliSessionWorkSurfaceHeader({
   onOpenFullView?: () => void;
   toolsPaneOpen?: boolean;
   runtimePin?: OpenProjectBinding | null;
-  saved?: boolean;
+  /** A resting copy permits only its explicit Cloud wake controls. */
+  savedActions?: ReactNode;
 }) {
+  const saved = savedActions !== undefined;
   const promptBlocked = useCliPromptBlocked();
   const cliToolUse = sessionToolUseOf(session, "row");
   const sidebar = useWorkSidebarTool(session.laneId, runtimePin);
@@ -227,7 +229,7 @@ export function CliSessionWorkSurfaceHeader({
         onToggleToolsPane={saved ? undefined : onToggleToolsPane}
         onOpenFullView={onOpenFullView}
         toolsPaneOpen={toolsPaneOpen}
-        trailingActions={saved ? null : (
+        trailingActions={saved ? savedActions : (
           <>
             <LaneShareHeaderButton pin={runtimePin} laneId={session.laneId} laneName={lane ? laneDisplayName(lane) : sessionLaneDisplayName(session)} sessionId={session.id} />
             <SessionToolUseMarks
@@ -236,7 +238,7 @@ export function CliSessionWorkSurfaceHeader({
               machineName={runtimePin?.kind === "remote" ? runtimePin.runtimeName : THIS_MACHINE_NAME}
               onOpenTool={sidebar.setTool}
             />
-            <SessionCloudLaneButton session={session} runtimePin={runtimePin} />
+            <SessionCloudLaneButton session={session} runtimePin={runtimePin} pulseWhenWaking={tracked} />
             {hasAttachedTerminalShell(attached) ? (
               <button type="button" className={WORK_HEADER_ICON_BUTTON_CLASS} aria-label="Open terminal" title="Open terminal" onClick={() => sidebar.setTool("terminal")}>
                 <Terminal size={16} weight="bold" />

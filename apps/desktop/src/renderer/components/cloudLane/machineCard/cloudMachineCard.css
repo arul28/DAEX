@@ -372,6 +372,17 @@
 [data-theme="light"] .adecm-pill { color: #3b2386; background: rgba(139, 92, 246, 0.1); box-shadow: inset 0 0 0 1px rgba(109, 63, 214, 0.35); }
 [data-theme="light"] .adecm-pill[data-power="asleep"],
 [data-theme="light"] .adecm-pill[data-power="stopping"] { color: #5b5670; background: rgba(26, 22, 48, 0.04); box-shadow: inset 0 0 0 1px rgba(26, 22, 48, 0.16); }
+.adecm-pill[data-wake-pulse] {
+  box-shadow: inset 0 0 0 1px var(--adec-400), 0 0 6px rgba(139, 92, 246, 0.35);
+}
+@keyframes adecm-cli-wake {
+  50% { box-shadow: inset 0 0 0 1.5px var(--adec-300), 0 0 0 3px rgba(139, 92, 246, 0.24), 0 0 14px rgba(139, 92, 246, 0.7); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) .adecm-pill[data-wake-pulse] {
+    animation: adecm-cli-wake 1.8s ease-in-out infinite;
+  }
+}
 .adecm-pill-os { flex: none; display: inline-flex; }
 .adecm-pill-label { min-width: 0; overflow: hidden; text-overflow: clip; }
 .adecm-pill-label > span { opacity: 0.55; margin: 0 3px; }

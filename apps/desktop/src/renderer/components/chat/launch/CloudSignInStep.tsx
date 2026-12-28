@@ -27,6 +27,7 @@ export const CLOUD_MAC_SIGN_IN_NUDGE_AFTER_MS = 3 * 60_000;
 const SWITCH_PICKUP_MS = 90_000;
 
 export type CloudSignInStepProps = {
+  cli?: boolean;
   signIn: CloudSignInStepFacts;
   /** The DAEX Cloud computer that waits. */
   instanceId: string | null;
@@ -164,6 +165,7 @@ function SwitchedNotice({ switched, testId, className, metaClassName }: CloudSig
 }
 
 function CloudSignInStepBody({
+  cli = false,
   signIn,
   instanceId,
   launchId,
@@ -228,6 +230,7 @@ function CloudSignInStepBody({
       {meta ? <p className={cn("text-muted-fg", metaClassName)}>{meta}</p> : null}
       {launchId ? (
         <CloudSignInWayOuts
+          cli={cli}
           signIn={signIn}
           words={words}
           launchId={launchId}
@@ -245,6 +248,7 @@ function CloudSignInStepBody({
 
 /** The ways out of a launch's step: the free model (when offered) and the full model/provider switcher. */
 function CloudSignInWayOuts({
+  cli,
   signIn,
   words,
   launchId,
@@ -255,6 +259,7 @@ function CloudSignInWayOuts({
   onSwitched,
 }: {
   signIn: CloudSignInStepFacts;
+  cli: boolean;
   words: CloudSignInStepWords;
   launchId: string;
   currentModelId: string | null;
@@ -264,7 +269,7 @@ function CloudSignInWayOuts({
   className?: string;
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
-  const freeModel = words.freeModelButton ? signIn.freeModel ?? null : null;
+  const freeModel = !cli && words.freeModelButton ? signIn.freeModel ?? null : null;
   const consent = useCloudAccount(freeModel !== null)?.freeModels?.consent;
   // After a no the server starts another free model, one without ads, also before the launch names it.
   const adsDeclined = freeModel !== null && isAdeFreeModelId(freeModel.modelId) && consent === "declined";
@@ -291,6 +296,7 @@ function CloudSignInWayOuts({
           />
         ) : null}
         <CloudSignInModelSwitcher
+          cli={cli}
           launchId={launchId}
           currentModelId={currentModelId}
           freeModelId={freeModel?.modelId ?? null}

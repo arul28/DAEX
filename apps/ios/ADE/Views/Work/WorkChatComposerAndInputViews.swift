@@ -956,16 +956,20 @@ struct WorkQueuedSteerStrip: View {
   /// reordered. Offered as a long-press menu and as VoiceOver actions.
   var onMove: (@MainActor (String, Int) async -> Void)? = nil
 
+  /// Non-nil for a saved CLI. Claimed messages are already on their way.
+  var cloudSendingIDs: Set<String>? = nil
+
   // Cancel haptic token: bumped each time a row's cancel lands so the
   // whole strip can drive a single sensoryFeedback modifier.
   @State private var cancelHapticToken: Int = 0
 
   var body: some View {
+    let next = steers.first { cloudSendingIDs?.contains($0.id) != true }?.id
     // No frame or header around the rows: each queued message is its own glass
     // row, the same quiet list desktop draws above its composer.
     VStack(alignment: .leading, spacing: 4) {
       ForEach(Array(steers.enumerated()), id: \.element.id) { index, steer in
-        queuedRow(steer, statusLabel: index == 0 ? "Sends next" : "Queued")
+        queuedRow(steer, statusLabel: steer.id == next ? "Sends next" : "Queued")
           .modifier(WorkQueuedSteerReorderModifier(
             index: index,
             count: steers.count,
@@ -989,6 +993,7 @@ struct WorkQueuedSteerStrip: View {
   }
 
   private var queueLimitNote: String? {
+    guard cloudSendingIDs == nil else { return nil }
     if capability.modes.allSatisfy({ $0 == .queue }) {
       return "\(capability.agentLabel) cannot take a message mid-turn, so \(steers.count == 1 ? "it sends" : "they send") when the turn ends."
     }
@@ -1001,7 +1006,7 @@ struct WorkQueuedSteerStrip: View {
   private func queuedRow(_ steer: WorkPendingSteerModel, statusLabel: String) -> some View {
         WorkQueuedSteerRow(
           steer: steer,
-          statusLabel: statusLabel,
+          statusLabel: cloudSendingIDs?.contains(steer.id) == true ? "Sending…" : statusLabel,
           capability: capability,
           draft: Binding(
             get: { drafts[steer.id] ?? steer.typedText },
@@ -1027,7 +1032,8 @@ struct WorkQueuedSteerStrip: View {
           },
           onDispatchInterrupt: onDispatchInterrupt.map { dispatch in
             { await dispatch(steer.id) }
-          }
+          },
+          cloudSending: cloudSendingIDs?.contains(steer.id)
         )
   }
 
@@ -1110,6 +1116,8 @@ struct WorkQueuedSteerRow: View {
   let onDispatchInline: (@MainActor () async -> Void)?
   let onDispatchInterrupt: (@MainActor () async -> Void)?
 
+  var cloudSending: Bool? = nil
+
   @StateObject private var dictationCoordinator = DictationInsertionCoordinator()
   @EnvironmentObject private var dictationController: DictationController
   private var isDictating: Bool {
@@ -1122,7 +1130,7 @@ struct WorkQueuedSteerRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      if isEditing {
+      if isEditing && cloudSending != true {
         TextField("Queued message", text: $draft, axis: .vertical)
           .lineLimit(1...5)
           .adePromptInputTraits()
@@ -1245,6 +1253,7 @@ struct WorkQueuedSteerRow: View {
               await onCancel()
             }
           }
+          .disabled(cloudSending == true)
         }
       }
     }
@@ -1263,7 +1272,8 @@ struct WorkQueuedSteerRow: View {
         onDispatchInline: onDispatchInline,
         onDispatchInterrupt: onDispatchInterrupt,
         onBeginEdit: onBeginEdit,
-        onCancel: onCancel
+        onCancel: onCancel,
+        cloudSending: cloudSending
       )
     }
   }
@@ -1271,7 +1281,8 @@ struct WorkQueuedSteerRow: View {
   /// Says what happens next, not when it was typed: a queued message's
   /// timestamp is always "a moment ago" and carried no information.
   private var dispositionText: String {
-    workQueuedSteerDisposition(
+    if cloudSending != nil { return statusLabel }
+    return workQueuedSteerDisposition(
       capability: capability,
       turnActive: turnActive,
       inlineBlockedReason: capability.inlineAttachmentBlockReason(

@@ -332,16 +332,18 @@ final class AccountCloudLaunchStore: ObservableObject {
 
   /// The model the picker starts on: the last one used, when the list still
   /// has it, else the first provider that signs in on the computer.
-  func defaultModel() -> (provider: String, modelId: String)? {
+  func defaultModel(cli: Bool = false) -> (provider: String, modelId: String)? {
     guard let catalog else { return nil }
+    func allowed(_ id: String) -> Bool { !cli || !workIsAdeFreeModel(id) }
     if let saved = UserDefaults.standard.dictionary(forKey: Self.lastModelKey) as? [String: String],
-       let provider = saved["provider"], let modelId = saved["modelId"],
+       let provider = saved["provider"], let modelId = saved["modelId"], allowed(modelId),
        catalog.providers.first(where: { $0.provider == provider })?.models.contains(where: { $0.id == modelId }) == true {
       return (provider, modelId)
     }
-    let first = catalog.providers.first { $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" } ?? catalog.providers.first
+    let providers = catalog.providers.filter { $0.models.contains { allowed($0.id) } }
+    let first = providers.first { $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" } ?? providers.first
     guard let first else { return nil }
-    let modelId = first.models.contains(where: { $0.id == first.defaultModelId }) ? first.defaultModelId : first.models.first?.id
+    let modelId = first.models.contains(where: { allowed($0.id) && $0.id == first.defaultModelId }) ? first.defaultModelId : first.models.first(where: { allowed($0.id) })?.id
     return modelId.map { (first.provider, $0) }
   }
 
@@ -431,6 +433,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     prompt: String,
     provider: String,
     modelId: String,
+    cli: Bool = false,
     effort: String? = nil,
     fast: Bool = false,
     runtimeMode: String? = nil,
@@ -492,10 +495,10 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
     var fields: [String: RemoteJSONValue] = [
       "launchId": .string(launchId),
-      "kind": .string("chat"),
+      "kind": .string(cli ? "lane" : "chat"),
       // The server reads the origin from the account's project.
       "project": .object(["accountProjectId": .string(accountProjectId)]),
-      "chat": .object(chat),
+      (cli ? "cli" : "chat"): .object(chat),
       "madeBy": .object(["kind": .string("person")]),
     ]
     // The app's launch args (`cloudLaunchAppArgs`), which the computer lays
@@ -531,13 +534,34 @@ final class AccountCloudLaunchStore: ObservableObject {
         modelId: modelId,
         startError: cloudLaunchTooBigMessage,
         startNeverReached: true,
+        kind: cli ? "cli" : "chat",
         startedHere: true,
         shownFiles: shownFiles
       ), at: 0)
       onCreated?(launchId)
       return launchId
     }
-    fields["launch"] = appArgs
+    if cli {
+      let wire = workRuntimeWireFields(provider: provider, mode: runtimeMode ?? workDefaultRuntimeMode(provider: provider))
+      var controls: [String: RemoteJSONValue] = [
+        "permissionMode": .string(wire.cliPermissionWord ?? "default"),
+        "fastMode": .bool(fast)
+      ]
+      controls["reasoningEffort"] = chat["effort"]
+      if let mode = wire.claudePermissionMode { controls["claudePermissionMode"] = .string(mode) }
+      if let policy = wire.codexApprovalPolicy { controls["codexApprovalPolicy"] = .string(policy) }
+      if let sandbox = wire.codexSandbox { controls["codexSandbox"] = .string(sandbox) }
+      if let mode = wire.droidPermissionMode { controls["droidPermissionMode"] = .string(mode) }
+      if let mode = wire.musePermissionMode { controls["musePermissionMode"] = .string(mode) }
+      if let mode = wire.devinCliPermissionMode { controls["devinPermissionMode"] = .string(mode) }
+      var launch: [String: RemoteJSONValue] = ["kind": .string("cli"), "cli": .object(controls)]
+      if let cloudFileIntents {
+        launch["cloudFileIntents"] = .array(cloudFileIntents.map { $0.map(RemoteJSONValue.string) ?? .null })
+      }
+      fields["launch"] = .object(launch)
+    } else {
+      fields["launch"] = appArgs
+    }
     // A DAEX Cloud Mac, only for a new lane the person picked it for (Linux is left out).
     if os == "mac", existingLane == nil { fields["os"] = .string("mac") }
     // A new Linux lane's size, as the desktop sends it: `picked` when the
@@ -581,6 +605,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       provider: provider,
       modelId: modelId,
       body: body,
+      kind: cli ? "cli" : "chat",
       startedHere: true,
       shownFiles: shownFiles
     ), at: 0)
@@ -1191,6 +1216,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
     entry.expired = false
     entry.record = record
+    if record.kind == "cli" { entry.kind = "cli" }
     guard let lost = entry.answerLost else { return }
     entry.answerLost = nil
     if record.state == "draft" { entry.startError = lost }

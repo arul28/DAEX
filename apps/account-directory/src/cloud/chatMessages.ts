@@ -278,7 +278,7 @@ function signInOf(row: ChatMessageRow): CloudLaunchSignIn | null {
  * exist already. The same message again changes nothing.
  */
 export async function carryLaunchMessagesToChat(env: CloudEnv, launch: LaunchRow, sessionId: string, now: number): Promise<void> {
-  if (launch.kind === "lane" || launch.continue_chat_id || !launch.instance_id) return;
+  if (launch.continue_chat_id || !launch.instance_id) return;
   // Only the ones not carried yet: each report of the chat, and the computer's key arriving, try again.
   const messages = (await env.DB.prepare(`
     select lm.message_id, lm.text, lm.provider, lm.model_id from cloud_launch_messages lm
@@ -316,7 +316,7 @@ export async function carryLaunchMessagesToChat(env: CloudEnv, launch: LaunchRow
 export async function carryLaunchMessagesForComputer(env: CloudEnv, instanceId: string, now: number): Promise<void> {
   try {
     const launch = await env.DB.prepare(`
-      select * from cloud_launches where instance_id = ? and kind = 'chat' and session_id is not null and continue_chat_id is null
+      select * from cloud_launches where instance_id = ? and kind in ('chat', 'lane') and session_id is not null and continue_chat_id is null
       order by created_at desc limit 1
     `).bind(instanceId).first<LaunchRow>();
     if (launch?.session_id) await carryLaunchMessagesToChat(env, launch, launch.session_id, now);

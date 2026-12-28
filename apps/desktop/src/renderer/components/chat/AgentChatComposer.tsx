@@ -1880,7 +1880,7 @@ export function PendingSteerItem({
           specificity, so the reveal never depends on stylesheet order. With a
           pointer the actions sit over the status tag, which hides on hover, so
           every tag lines up at the row's right edge. */}
-      <div
+      {onCancel ? <div
         data-testid="pending-steer-actions"
         className="flex shrink-0 items-center gap-0.5 transition-opacity [@media(hover:hover)]:absolute [@media(hover:hover)]:right-2 [@media(hover:hover)]:top-1/2 [@media(hover:hover)]:-translate-y-1/2 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
       >
@@ -1940,19 +1940,17 @@ export function PendingSteerItem({
               </button>
             </SmartTooltip>
           ) : null}
-          {onCancel ? (
-            <SmartTooltip forceEnabled content={{ label: "Remove queued message", description: "Remove this steer message from the queue without interrupting the active turn." }}>
-              <button
-                type="button"
-                onClick={onCancel}
-                className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/30 hover:bg-red-500/10 hover:text-red-400/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
-                aria-label="Remove queued message"
-              >
-                <X size={11} weight="bold" />
-              </button>
-            </SmartTooltip>
-          ) : null}
-      </div>
+          <SmartTooltip forceEnabled content={{ label: "Remove queued message", description: "Remove this steer message from the queue without interrupting the active turn." }}>
+            <button
+              type="button"
+              onClick={onCancel}
+              className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/30 hover:bg-red-500/10 hover:text-red-400/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
+              aria-label="Remove queued message"
+            >
+              <X size={11} weight="bold" />
+            </button>
+          </SmartTooltip>
+      </div> : null}
     </div>
   );
 }
@@ -2632,6 +2630,7 @@ function AgentChatComposerImpl({
   providerRuntimeMissing,
   allowCliOnlyModels = false,
   offersAdeFreeModels = false,
+  onSwitchToChat,
   adeFreeModelsBlockedInChat = false,
   modelsFromAccount = false,
   accountModels = null,
@@ -2905,6 +2904,7 @@ function AgentChatComposerImpl({
   allowCliOnlyModels?: boolean;
   /** The model picker may offer ADE Free Models (a chat a person watches; see ModelPicker). */
   offersAdeFreeModels?: boolean;
+  onSwitchToChat?: () => void;
   /** The chat reports to its parent: its picker shows ADE Free Models as unavailable (see ModelPicker). */
   adeFreeModelsBlockedInChat?: boolean;
   /** The models come from the account, and this composer asks its machine for none (see ModelPicker). */
@@ -10171,6 +10171,7 @@ function AgentChatComposerImpl({
             catalogScopeKey={modelCatalogScopeKey}
             allowCliOnlyModels={allowCliOnlyModels}
             offersAdeFreeModels={offersAdeFreeModels}
+            {...(onSwitchToChat ? { onSwitchToChat } : {})}
             adeFreeModelsBlockedInChat={adeFreeModelsBlockedInChat}
             {...(modelsFromAccount ? { modelsFromAccount, accountModels } : {})}
             listsHarnessPresets={listsHarnessPresets}
@@ -10264,7 +10265,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial

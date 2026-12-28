@@ -252,7 +252,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // New-lane CLI launches this window started: open their PTY once the brain
   // reports the lane ready. Lives here, beside the roster that owns
   // `launchPtySession`, so it outlives the draft pane that sent the launch.
-  useChatLaunchCliDriver(work.launchPtySession);
+  useChatLaunchCliDriver(work.launchPtySession, work.openExistingImportedSession);
   const { machineRouter, resolveSessionRuntimePin } = work;
   const projectStore = useAppStoreApi();
   const projectRoot = useAppStore(selectActiveProjectRoot);

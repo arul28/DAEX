@@ -170,6 +170,7 @@ func workModelSupportsCursorAvailabilityMode(
   _ model: WorkModelOption,
   mode: WorkCursorAvailabilityMode
 ) -> Bool {
+  if mode == .cli && workIsAdeFreeModel(model.id) { return false }
   guard let availability = model.cursorAvailability else { return true }
   switch mode {
   case .chat:
@@ -183,6 +184,7 @@ func workAgentChatModelSupportsCursorAvailabilityMode(
   _ model: AgentChatModelInfo,
   mode: WorkCursorAvailabilityMode
 ) -> Bool {
+  if mode == .cli && (workIsAdeFreeModel(model.modelId) || workIsAdeFreeModel(model.id)) { return false }
   guard let availability = model.cursorAvailability else { return true }
   switch mode {
   case .chat:
@@ -262,6 +264,7 @@ func workModelAllowedForAvailabilityMode(
   provider: String,
   mode: WorkCursorAvailabilityMode
 ) -> Bool {
+  if mode == .cli && workIsAdeFreeModel(modelId) { return false }
   let groups = workFilterCatalogForCursorAvailability(
     workModelCatalogGroups(currentModelId: modelId, currentProvider: provider),
     mode: mode

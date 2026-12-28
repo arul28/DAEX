@@ -659,8 +659,7 @@ export function useAdeCloudComposer(input: {
    * a fact of the account (out of hours, all computers in use, disk full) or
    * a start refusal the composer can already see (a local file, an
    * "uncommitted" start, no GitHub origin, parallel models). A CLI draft
-   * runs there: its lane is set up, then this window starts the CLI session
-   * on the new computer.
+   * starts on the new computer once its setup and provider sign-in finish.
    * The same sentences main would refuse with, so none appears after Send.
    */
   const { carried: antigravityCarried, checking: antigravityChecking, nothingSignedIn: accountNothingSignedIn } = useAntigravityCarried(
@@ -685,9 +684,8 @@ export function useAdeCloudComposer(input: {
       return { tone: "blocked", message: draft.doBlock, short: `${BRAND.CLOUD_NAME} can't start work now.`, actions: [] };
     }
     // A new lane's size decides whether hours matter (Small never uses them).
-    // A chat draft's send is the person's first message (Pricing v3: Free's Small starts free with ads); a CLI's is not.
     const mac = newLane && draft.os === "mac";
-    const accountBlock = adeCloudAccountBlock(draft.account, { newLane, sizeId: newLane ? draft.tierId : null, personMessage: !input.isCliDraft, os: mac ? "mac" : null });
+    const accountBlock = adeCloudAccountBlock(draft.account, { newLane, sizeId: newLane ? draft.tierId : null, personMessage: true, os: mac ? "mac" : null });
     if (accountBlock) return accountBlock;
     // A provider the server says can't run on a Mac, before the person starts.
     const macRefusal = mac ? cloudMacProviderRefusal(draft.macOffer, input.provider, input.isCliDraft ? "cli" : "chat", input.providerLabel) : null;
@@ -705,17 +703,6 @@ export function useAdeCloudComposer(input: {
       };
     }
     if (!newLane) return null;
-    // ADE Web starts a new lane through the account server, which takes a
-    // chat, its message, and its uploaded files. A CLI session needs a terminal
-    // on the new computer.
-    if (isWebClientMode() && input.isCliDraft) {
-      return {
-        tone: "notice",
-        message: `A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} desktop app. Send a chat here, or pick one of your computers.`,
-        short: `CLI on ${BRAND.CLOUD_NAME}: desktop app only.`,
-        actions: [],
-      };
-    }
     // The account server can't finish a sign-in that runs only on the desktop:
     // the computer would wait on it until it gives up. Antigravity has its own
     // rule above (the carried sign-in).

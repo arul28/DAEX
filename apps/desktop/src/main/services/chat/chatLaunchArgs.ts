@@ -1,3 +1,5 @@
+import { isLaunchProfile, isTrackedCliPermissionMode, trackedCliNativeModes, validateLaunchProfilePermissionMode } from "../../../shared/cliLaunch";
+import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
 import {
   AGENT_CHAT_ACP_PERMISSION_MODE_VALUES,
   AGENT_CHAT_COPILOT_CONTEXT_TIER_VALUES,
@@ -391,6 +393,30 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
   const kind = chatLaunchKindOf(record.kind);
   const attachments = parseAgentChatFileRefs(record.attachments);
   const chat = kind === "chat" ? parseChatLaunchChat(record.chat) : undefined;
+  let cli: ChatLaunchArgs["cli"];
+  if (kind === "cli") {
+    const raw = record.cli == null ? {} : requireRecord(record.cli, "chat.startLaunch");
+    const provider = asTrimmedString(record.provider);
+    if (!isLaunchProfile(provider) || provider === "shell") throw new Error("Choose a CLI provider.");
+    const permissionMode = asTrimmedString(raw.permissionMode) ?? "default";
+    if (!isTrackedCliPermissionMode(permissionMode)) throw new Error("Choose a valid CLI permission mode.");
+    validateLaunchProfilePermissionMode(provider, permissionMode);
+    assertCliModelAllowed(asTrimmedString(record.modelId), asTrimmedString(raw.model));
+    // Only the boot host may restore a parent, spawn kind or report mode from its grant.
+    const workGroup = readRequestedWorkGroup(raw.workGroup);
+    cli = {
+      ...(workGroup !== undefined ? { workGroup } : {}),
+      permissionMode,
+      ...trackedCliNativeModes(provider, raw),
+      model: asTrimmedString(raw.model) ?? asTrimmedString(record.modelId),
+      reasoningEffort: asTrimmedString(raw.reasoningEffort),
+      ...(typeof raw.fastMode === "boolean" ? { fastMode: raw.fastMode } : {}),
+      ...(raw.fastTier === "ultrafast" ? { fastTier: "ultrafast" } : {}),
+      ...(asTrimmedString(raw.presetId) ? { presetId: asTrimmedString(raw.presetId)! } : {}),
+      ...(asTrimmedString(raw.credentialId) ? { credentialId: asTrimmedString(raw.credentialId)! } : {}),
+      ...(asTrimmedString(raw.instanceId) ? { instanceId: asTrimmedString(raw.instanceId)! } : {}),
+    };
+  }
   const laneConfig = parseChatLaunchLaneConfig(record.laneConfig);
   // An ADE Cloud launch's desktop stages, for any kind. A `cloud` target is
   // the desktop's to act on, so a brain never parses one.
@@ -415,6 +441,7 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
     ...(asTrimmedString(record.title) ? { title: asTrimmedString(record.title) } : {}),
     ...(asTrimmedString(record.originClientId) ? { originClientId: asTrimmedString(record.originClientId) } : {}),
     ...(chat ? { chat } : {}),
+    ...(cli ? { cli } : {}),
     ...(priorStages.length ? { priorStages } : {}),
     ...(record.startFetched === true ? { startFetched: true } : {}),
     ...(setupStartedAt && Number.isFinite(Date.parse(setupStartedAt)) ? { setupStartedAt } : {}),

@@ -253,6 +253,7 @@ export type SignInWaitDeps = Pick<CloudBootLaunchDeps, "logger" | "providerReady
  * message reports `waiting_for_sign_in` on the message.
  */
 export type SignInWaitHooks = {
+  signal?: AbortSignal;
   /** Shows the sign-in; true once the report landed (a lost one is sent again). */
   show: (signIn: CloudLaunchSignIn) => Promise<boolean>;
   /** The provider can run now. */
@@ -285,11 +286,13 @@ export async function waitForProviderSignIn(
   sleep: (ms: number) => Promise<void>,
   model?: string | null,
   waitMs: number = SIGN_IN_WAIT_MS,
+  signal?: AbortSignal,
 ): Promise<SignInWait> {
   const { launchId, logger } = deps;
   // The launch as last read for a cancel: it also says whether the chat moved to a free model.
   let latest: CloudLaunchRecord | null = null;
   return await waitForSignIn(deps, provider, {
+    signal,
     show: async (signIn) => await report({
       state: "waiting_for_sign_in",
       stages: [...stages, { id: SIGN_IN_STAGE, status: "running", detail: signIn.label }],
@@ -308,10 +311,10 @@ export async function waitForProviderSignIn(
       return record.state === "cancelled";
     },
     switchedTo: () => {
-      const chat = latest?.request?.chat;
+      const chat = latest?.request?.chat ?? latest?.request?.cli;
       // Any move to a different provider or model from the sign-in wait card.
       if (!chat || !chat.provider || !chat.modelId) return null;
-      if (chat.provider === provider && (!model || chat.modelId === model)) return null;
+      if (chat.provider === provider && chat.modelId === model) return null;
       return { provider: chat.provider, model: chat.modelId };
     },
     logMeta: { launchId },
@@ -395,6 +398,7 @@ export async function waitForSignIn(
       return signInOf(provider, null, errorText(error).slice(0, 300), deadline);
     }
   };
+  if (hooks.signal?.aborted) return { kind: "cancelled" };
   let signIn = await start();
   let shown = "";
   // Counted as shown only once the report landed, so a lost one is sent again.
@@ -414,6 +418,10 @@ export async function waitForSignIn(
   let nextRefresh = Date.now() + SIGN_IN_REFRESH_MS;
   while (Date.now() < deadline) {
     await sleep(SIGN_IN_POLL_MS);
+    if (hooks.signal?.aborted) {
+      await stopSignIn();
+      return { kind: "cancelled" };
+    }
     if (signIn.jobId && remoteSignIn) {
       const status = await remoteSignIn.status(signIn.jobId).catch((error: unknown) => {
         logger.warn("cloud_boot_launch.sign_in_status_failed", { ...meta, provider, error: errorText(error) });

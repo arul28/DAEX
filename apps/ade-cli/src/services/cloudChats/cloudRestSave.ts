@@ -84,6 +84,7 @@ import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../..
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import type { LanePullRequest } from "../../../../desktop/src/main/services/prs/prService";
 import { LINEAR_AGENT_SESSIONS_KV_KEY } from "../../../../desktop/src/main/services/cto/linearAgentService";
+import { protectCloudScreen, replayCloudTerminal } from "../../../../desktop/src/main/services/pty/cloudTerminalSnapshot";
 import { redactSecrets } from "../../../../desktop/src/main/services/shared/utils";
 import { redactedWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { cloudLaneOfMainCheckout } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -1258,7 +1259,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       ...runtime.sessionService.list({ limit, includeArchived: false }),
       ...(archivedLanesOf.get(runtime) ?? []).flatMap((lane) =>
         runtime.sessionService.list({ laneId: lane.id, limit, includeArchived: true }).filter((row) => row.archivedAt != null && row.archivedAt >= lane.archivedAt!)),
-    ];
+    ].filter((row) => !row.authOnly && !runtime.ptyService?.isAuthOnlyTerminal?.(row.id));
 
     // 2. Shell and CLI copies: the newest across every open project.
     const terminals: Array<{ runtime: AdeRuntime; row: TerminalSessionSummary }> = [];
@@ -1283,15 +1284,29 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       try {
         const isCli = isTrackedAgentCliToolType(row.toolType);
         const window = runtime.ptyService.getTranscriptWindow(row.id);
-        let snapshotMark = "";
+        // The transcript stream and disk snapshot can both lag behind a
+        // final paint. Fence the mirror before deciding the copy is unchanged.
+        let live: string | null = null;
+        if (isCli && runtime.ptyService.readCloudTerminalSnapshot) {
+          const result = await withinMs(runtime.ptyService.readCloudTerminalSnapshot(row.id, CLOUD_SESSION_MAX_BYTES)
+            .then((screen) => ({ screen })), deadline - Date.now());
+          if (!result) {
+            copiesSaved = false;
+            return;
+          }
+          live = result.screen;
+        }
+        let snapshotMark = isCli ? "grid2" : "";
         let snapshotFile: string | null = null;
-        if (isCli) {
+        if (live != null) {
+          snapshotMark += "|" + createHash("sha256").update(live).digest("hex").slice(0, 16);
+        } else if (isCli) {
           const file = runtime.ptyService.terminalSnapshotPath(row.id);
           try {
-            snapshotMark = String(fs.statSync(file).mtimeMs);
+            snapshotMark += "|" + fs.statSync(file).mtimeMs;
             snapshotFile = file;
           } catch {
-            snapshotFile = null;
+            // No checkpoint. Replay the bounded raw transcript below.
           }
         }
         // An unknown color keeps the one the copy was last saved with (the end of its mark): a lane list
@@ -1331,30 +1346,37 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const markEnd = `${row.status}${marks}${laneColor ? `|${laneColor}` : ""}`;
         const mark = `${window?.endOffset ?? "none"}|${snapshotMark}|${markEnd}`;
         if (state.sessions[row.id] === mark) return;
-        let snapshot: string | null = null;
-        let snapshotReadFailed = false;
-        if (snapshotFile) {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(snapshotFile, "utf8")) as { serialized?: unknown };
-            snapshot = typeof parsed.serialized === "string" && parsed.serialized ? parsed.serialized : null;
-          } catch {
-            snapshot = null;
-            snapshotReadFailed = true;
-          }
-        }
-        // If reading the snapshot failed (e.g., mid-write torn JSON), omit its mtime from the
-        // stored mark so the next rest-save retries reading the snapshot once it settles.
-        const storedMark = snapshotReadFailed
-          ? `${window?.endOffset ?? "none"}||${markEnd}`
-          : mark;
-        let format: "text" | "xterm" = "text";
-        let text: string;
+        let storedMark = mark;
+        const format = isCli ? "xterm" : "text";
+        let text = live ?? "";
         let lineCount: number;
-        const redactedScreen = snapshot ? redactSecrets(snapshot) : null;
-        if (redactedScreen && Buffer.byteLength(redactedScreen, "utf8") <= CLOUD_SESSION_MAX_BYTES) {
-          format = "xterm";
-          text = redactedScreen;
-          lineCount = redactedScreen.split("\n").length;
+        if (isCli) {
+          let cols: number | undefined;
+          let rows: number | undefined;
+          if (snapshotFile) {
+            try {
+              const saved = JSON.parse(fs.readFileSync(snapshotFile, "utf8"));
+              cols = saved.cols;
+              rows = saved.rows;
+              const raw = saved.serialized || saved.screenSerialized;
+              if (typeof raw === "string") {
+                text = protectCloudScreen(raw);
+                if (Buffer.byteLength(text) > CLOUD_SESSION_MAX_BYTES) {
+                  text = await replayCloudTerminal(raw, CLOUD_SESSION_MAX_BYTES, cols, rows);
+                }
+              }
+            } catch {
+              // Retry a torn checkpoint even if its mtime stays unchanged.
+              storedMark = "";
+            }
+          }
+          if (live == null && !text) {
+            const tail = await runtime.ptyService.readTranscriptTail({
+              sessionId: row.id, maxBytes: SHELL_TAIL_READ_BYTES, alignToLineBoundary: true, raw: true,
+            });
+            text = await replayCloudTerminal(tail, CLOUD_SESSION_MAX_BYTES, cols, rows);
+          }
+          lineCount = Math.min(CLOUD_SESSION_MAX_LINES, text.split("\n").length);
         } else {
           const tail = await runtime.ptyService.readTranscriptTail({ sessionId: row.id, maxBytes: SHELL_TAIL_READ_BYTES, alignToLineBoundary: true });
           ({ text, lineCount } = lastLines(redactSecrets(tail), CLOUD_SESSION_MAX_LINES, CLOUD_SESSION_MAX_BYTES));
@@ -1385,7 +1407,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           statusNote,
         };
         // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
-        const deleted = () => !runtime.sessionService.get(row.id);
+        const deleted = () => {
+          const current = runtime.sessionService.get(row.id);
+          return !current || current.authOnly || runtime.ptyService.isAuthOnlyTerminal?.(row.id);
+        };
         if (deleted()) return;
         await api.putSessionCopy(machineKey, row.id, { instanceId, row: rowInput, format, text, lineCount });
         if (deleted()) {

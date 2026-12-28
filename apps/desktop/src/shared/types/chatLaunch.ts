@@ -1,10 +1,11 @@
+import type { PtyCreateArgs } from "./sessions";
 import type { AgentChatContextAttachment, AgentChatCreateArgs, AgentChatSendArgs, AgentChatFileRef, AgentChatSpawnKind } from "./chat";
 import type { LaneEnvInitStep } from "./config";
 import type { LaneJiraIssue } from "./jira";
 import type { LaneCreator, LaneGitHubIssue, LaneLinearIssue } from "./lanes";
 import type { LaneStart } from "../laneStart";
 import type { OpenProjectBinding } from "./core";
-import type { SessionLeadConfig } from "../lead";
+import type { LeadChildReportMode, SessionLeadConfig } from "../lead";
 import type { SessionWorkGroup } from "../workGroups";
 import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo, CloudRemoteSignInKind } from "../../../../account-directory/src/cloud/contract";
 
@@ -45,8 +46,7 @@ import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudCom
  */
 
 /**
- * What the launch starts in its new lane: a chat, a tracked CLI session (the
- * launching client starts it at `awaiting-client`), or nothing (`lane`: the
+ * What the launch starts in its new lane: a chat, a tracked CLI session, or nothing (`lane`: the
  * lane alone, with no `agent` stage; `ade lanes create --machine cloud`).
  */
 export type ChatLaunchKind = "chat" | "cli" | "lane";
@@ -113,7 +113,7 @@ export type ChatLaunchStage = {
 export type ChatLaunchPhase =
   /** Stages are running. */
   | "running"
-  /** CLI only: the lane is ready and the launching client is starting the CLI session. */
+  /** Older brains only: the lane is ready and the launching client is starting the CLI session. */
   | "awaiting-client"
   /** A stage failed. The launch waits for Retry, Start anyway, or Delete. */
   | "failed"
@@ -273,7 +273,7 @@ export type ChatLaunchSnapshot = {
   mode: ChatLaunchMode;
   /**
    * The chat's session id. Reserved up front for a chat launch; for a CLI
-   * launch it is null until the launching client reports the PTY session.
+   * launch it is null until the brain reports the PTY session.
    */
   sessionId: string | null;
   /** Reserved lane id. The lane row exists once `laneCreated` is true. */
@@ -497,6 +497,10 @@ export type ChatLaunchArgs = {
   createdBy?: LaneCreator | null;
   /** Required for kind "chat"; ignored for kinds "cli" and "lane". */
   chat?: ChatLaunchChatArgs;
+  /** CLI controls only. The target brain supplies the session, provider and prompt. */
+  cli?: Omit<NonNullable<PtyCreateArgs["runtimeCliLaunch"]>, "provider" | "sessionId" | "initialPrompt">
+    & Pick<AgentChatCreateArgs, "orchestrationParentSessionId" | "spawnKind" | "workGroup" | "noParent">
+    & { childReportMode?: LeadChildReportMode };
   /**
    * Run the launch on a new ADE Cloud computer made for this lane alone.
    * Any kind (a chat, a CLI session, or the lane alone). The desktop app handles it, or a brain's

@@ -290,6 +290,12 @@ export function adeFreeModelById(modelId: string | null | undefined): AdeFreeMod
   return id.startsWith(prefix) ? adeFreeModelByAlias(id.slice(prefix.length)) : null;
 }
 
+export const ADE_FREE_MODELS_CHAT_ONLY_MESSAGE = `${BRAND.NAME} Free Models are chat-only.`;
+
+export function assertCliModelAllowed(...models: (string | null | undefined)[]): void {
+  if (models.some(isAdeFreeModelId)) throw new Error(ADE_FREE_MODELS_CHAT_ONLY_MESSAGE);
+}
+
 export function isAdeFreeModelId(modelId: string | null | undefined): boolean {
   return adeFreeModelById(modelId) !== null;
 }
