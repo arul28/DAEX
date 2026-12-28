@@ -2314,11 +2314,11 @@ describe("per-account quota attribution", () => {
     fs.rmSync(tempHome, { recursive: true, force: true });
   });
 
-  function codexChild(account: unknown, result: unknown, error?: unknown) {
+  function codexChild(account: unknown, result: unknown, error?: unknown, chatgptAccountId?: string) {
     mockState.resolveCodexExecutable.mockReturnValue({ path: "/ade-test/tools/codex", source: "path" });
     const fake = createFakeCodexChild({
       stdout: [
-        JSON.stringify({ id: 2, result: { account, requiresOpenaiAuth: true } }),
+        JSON.stringify({ id: 2, result: { account, requiresOpenaiAuth: true, workspaceRouting: chatgptAccountId ? { chatgptAccountId } : null } }),
         JSON.stringify({ id: 1, result, error }),
       ].join("\n") + "\n",
     });
@@ -2346,7 +2346,7 @@ describe("per-account quota attribution", () => {
       rateLimits: { ...limits, spendControlReached: true },
       rateLimitsByLimitId: { codex: limits, other: { primary: { usedPercent: 99 } } },
       rateLimitResetCredits: { availableCount: 3, credits: [{ status: "available", expiresAt: 4102444800 }] },
-    });
+    }, undefined, "team");
     const service = createUsageTrackingService({
       logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "codex" ? instances : [] },
     });
@@ -2361,11 +2361,12 @@ describe("per-account quota attribution", () => {
         .toEqual([[baseHome, "fixture"], [work.configHome, undefined]]);
       expect(process.env.CODEX_HOME).toBe(baseHome);
       expect(scoped.written[0]).toContain("account/rateLimits/read");
+      expect(JSON.parse(scoped.written[0]!.split("\n")[0]!).params.capabilities.experimentalApi).toBe(true);
       const snapshot = await service.poll();
       expect(snapshot.providerStatus?.codex).toMatchObject({ source: "cli", accountEmail: chatgpt.email, accountPlan: "ChatGPT Pro" });
       expect(snapshot.spendControlReached).toBe(true);
       expect(snapshot.accounts?.filter((a) => a.provider === "codex")).toMatchObject([
-        { id: "codex:work", login: "ok", resetCredits: { availableCount: 3 } },
+        { id: "codex:work", accountId: "team", login: "ok", resetCredits: { availableCount: 3 } },
       ]);
       expect(noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 47 } } })).toBe(true);
       expect(noteLiveCodexRateLimit("work", { rateLimits: { secondary: { usedPercent: null } } })).toBe(false);
@@ -2473,10 +2474,12 @@ describe("per-account quota attribution", () => {
     const singleService = createUsageTrackingService({
       logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "codex" ? [instances[1]!] : [] },
     });
+    vi.useFakeTimers({ toFake: ["Date"] });
     try {
       // A sparse live chat update publishes live percentages without clearing the 429 cooldown.
       const spawnsBeforePush = mockState.spawn.mock.calls.length;
-      expect(noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 45 } } })).toBe(true);
+      const resetsAt = Math.floor(Date.now() / 1000) + 10;
+      expect(noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 45, resetsAt } } })).toBe(true);
       expect(_testing.accountRateLimitNextAttemptAtMs("codex:work")).toBeGreaterThan(Date.now());
       expect(singleService.getOwnLiveQuota().windows).toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
       expect((await singleService.poll()).windows).toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
@@ -2484,8 +2487,15 @@ describe("per-account quota attribution", () => {
         .toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
       expect((await singleService.forceRefresh()).windows)
         .toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
+      vi.setSystemTime(resetsAt * 1000 + 1);
+      const expired = await singleService.forceRefresh();
+      expect(expired.windows.filter((w) => w.provider === "codex")).toEqual([]);
+      expect(expired.providerStatus?.codex).toMatchObject({
+        state: "stale", nextRetryAt: new Date(_testing.accountRateLimitNextAttemptAtMs("codex:work")).toISOString(),
+      });
       expect(mockState.spawn).toHaveBeenCalledTimes(spawnsBeforePush);
     } finally {
+      vi.useRealTimers();
       singleService.dispose();
     }
     codexChild(chatgpt, { rateLimits: limits });

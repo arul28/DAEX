@@ -1165,7 +1165,11 @@ async function normalizeDraft(args: {
             ? "codex"
             : provider;
       if (targetProvider !== "claude" && targetProvider !== "codex") return;
-      const root = resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId || execution.targetLaneId || null);
+      const targetLane = laneId || execution.targetLaneId;
+      // Trigger values are available only at dispatch.
+      const root = targetLane && /\{\{[\s\S]*?\}\}/.test(targetLane)
+        ? args.projectRoot
+        : resolveAutomationCwdBase(args.projectRoot, args.laneService, targetLane);
       const message = await unattendedSubscriptionTurnRefusal(
         targetProvider,
         harnessPreflightEnv(targetProvider, route?.env, instanceId),

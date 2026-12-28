@@ -407,9 +407,11 @@ export function createCapture(s: SyncShared) {
       const state = s.appliedCache ?? readAppliedState(deps.adeDir);
       const legacy = state?.applied.codex;
       if (state && legacy && !isSavedKeySource(legacy.source)) {
-        await removeWholeLogin(legacy);
-        delete state.applied.codex;
-        s.saveApplied(state);
+        const { unreadable } = await removeWholeLogin(legacy);
+        if (!unreadable) {
+          delete state.applied.codex;
+          s.saveApplied(state);
+        }
       }
     }
     s.lastPassAt = now();

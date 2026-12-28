@@ -170,8 +170,8 @@ describe("providerInstanceStore", () => {
     fs.mkdirSync(configHome, { recursive: true });
     fs.writeFileSync(path.join(configHome, "config.toml"), 'cli_auth_credentials_store = "keyring"');
     fs.writeFileSync(path.join(configHome, "auth.json"), JSON.stringify({ tokens: { account_id: "stale" } }));
-    const account = { email: "work@example.org", accountId: "team", planType: "business" };
-    const rpc = vi.spyOn(codexRpc, "runCodexAppServerJsonRpc").mockResolvedValueOnce(new Map([[2, { result: { account } }]]))
+    const account = { type: "chatgpt", email: "work@example.org", planType: "business" };
+    const rpc = vi.spyOn(codexRpc, "runCodexAppServerJsonRpc").mockResolvedValueOnce(new Map([[2, { result: { account, workspaceRouting: { chatgptAccountId: "team" } } }]]))
       .mockRejectedValue(new Error("unavailable"));
     try {
       await store.refreshAccounts("codex", id);

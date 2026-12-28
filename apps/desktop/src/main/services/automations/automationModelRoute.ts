@@ -63,14 +63,16 @@ export function automationChatAction(domain: string, action: string, args: unkno
   if (!isRecord(create)) return null;
   const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
   const modelId = handoff ? text(create.targetModelId) : text(create.modelId) || text(create.model);
+  const provider = handoff ? "" : text(create.provider);
   const config: ModelConfig = {
     modelId,
+    ...(provider ? { provider } : {}),
     ...(!handoff && text(create.credentialId) ? { credentialId: text(create.credentialId) } : {}),
     ...(!handoff && text(create.presetId) ? { presetId: text(create.presetId) } : {}),
   };
   return {
     create, config, cloud: name === "cloud.lane_launch",
-    provider: handoff ? "" : text(create.provider),
+    provider,
     instanceId: handoff ? undefined : text(create.instanceId) || undefined,
     laneId: text(handoff ? create.targetLaneId : create.laneId),
   };

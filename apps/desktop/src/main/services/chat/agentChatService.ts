@@ -105228,8 +105228,11 @@ export function createAgentChatService(args: {
     detectAuth,
     providerSetUpHere: async (provider) => (await readProviderModelsHere(provider)).length > 0,
     async unattendedTargetRefusal(managed, target) {
-      const { provider, presetId, credentialId } = target;
+      const { provider, presetId } = target;
       if (!isProviderInstanceProvider(provider) || !isUnattendedSession(managed.session, lookupChatAncestor)) return null;
+      // A model-only move leaves the preset but keeps a key on the same provider.
+      const credentialId = presetId ? undefined : target.credentialId
+        || (provider === managed.session.provider ? managed.session.credentialId : undefined);
       const plan = presetId || credentialId ? resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false }) : null;
       if (plan?.status === "unsupported") return plan.unsupported;
       const instance = getMachineProviderInstanceStore().resolve(provider, plan?.instanceId ?? target.instanceId).instance;

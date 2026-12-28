@@ -437,12 +437,13 @@ describe("unattended session approval", () => {
     });
     const { service } = createService({
       adeActionRegistry: {
-        isAllowed: () => true, getService: () => ({ lane_launch: launch, startLaunch: launch }),
+        isAllowed: () => true, getService: () => ({ lane_launch: launch, startLaunch: launch, createSession: launch }),
         listDomains: () => [], listActions: () => [],
       },
       rules: [
         actionRule("cloud", "lane_launch", { launch: { chat: { create: { provider: "claude", model: "sonnet" } } } }),
         actionRule("chat", "startLaunch", { chat: { create: { provider: "codex", instanceId: account.id } } }),
+        actionRule("chat", "createSession", { provider: "claude", model: "custom-model", credentialId: "work" }),
         rule("native", { modelId: "anthropic/claude-sonnet-5" }),
         rule("key", { modelId: "claude:work:custom-model", credentialId: "work" }),
         rule("custom", { modelId: "custom-model", presetId }),
@@ -465,6 +466,8 @@ describe("unattended session approval", () => {
       } } } });
       await service.triggerManually({ id: "startLaunch", laneId: "lane-1" });
       expect(launch.mock.calls[1]?.[0]).toMatchObject({ chat: { create: { instanceId: account.id, automationId: "startLaunch" } } });
+      await service.triggerManually({ id: "createSession", laneId: "lane-1" });
+      expect(launch.mock.calls[2]?.[0]).toMatchObject({ provider: "claude", model: "custom-model", credentialId: "work" });
     } finally {
       service.dispose();
       summary.mockRestore();
@@ -539,7 +542,7 @@ describe("unattended session approval", () => {
       try {
         fs.mkdirSync(account.configHome, { recursive: true });
         fs.writeFileSync(path.join(account.configHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test" }));
-        expect(await validateAction("chat", "createSession", { ...create, instanceId: account.id })).toBe(true);
+        expect(await validateAction("chat", "createSession", { ...create, instanceId: account.id, laneId: "{{trigger.lane.id}}" })).toBe(true);
         fs.writeFileSync(path.join(account.configHome, "config.toml"), 'cli_auth_credentials_store = "auto"');
         const probe = vi.spyOn(nativeAccounts, "readNativeCodexAccount")
           .mockResolvedValueOnce({ type: "chatgpt" }).mockResolvedValueOnce({ type: "apiKey" });

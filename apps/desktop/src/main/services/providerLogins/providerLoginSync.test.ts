@@ -15,16 +15,7 @@ import { ownLoginCode } from "./removedOwnLogins";
 import { createProviderLoginSync } from "./providerLoginSync";
 import { pickCloudSignIn } from "./providerLoginSyncShared";
 
-/**
- * The capture side must never put a login into the account that the CLI had
- * not finished writing: a half file, a file that moved under the read, or one
- * file of a pair without its partner. Any of those, applied on a cloud
- * computer, is a broken sign-in there. No screen shows this race, so the test
- * is the only check (P5 step 1, T2).
- *
- * Real files, the real vault store; only the relay (network) is faked.
- */
-
+// Real files and vault, fake relay. A partial write must never become a cloud sign-in.
 const USER = "user_capture";
 
 describe("provider login capture: stable reads", () => {
@@ -615,12 +606,14 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
   it("never carries Codex subscription logins across computers while still applying saved OpenAI API keys", async () => {
     const relay = makeRelay();
     const a = await makeComputer("a", { relay, device: "device-a", machineKey: "machine-a", cloud: false });
-    const b = await makeComputer("b", { relay, device: "device-b", machineKey: "machine-b", cloud: false });
+    let offline = true;
+    const cloudAccess = async () => offline ? "unreadable" as const : "ready" as const;
+    const b = await makeComputer("b", { relay, device: "device-b", machineKey: "machine-b", cloud: false, cloudAccess });
     const cloud = await makeComputer("cloud", { relay, device: "device-cloud", machineKey: "machine-cloud", cloud: true });
     // An older sync installed these files. Only the unchanged copies may be removed.
     const legacy = codexLogin("legacy", Date.now() + 90 * HOUR, "refresh-legacy");
     for (const computer of [b, cloud]) {
-      computer.writeCodex(legacy);
+      if (computer === cloud) computer.writeCodex(legacy);
       const state = emptyAppliedState(USER);
       state.applied.codex = {
         provider: "codex", source: "codex/123456789abc.base", contentHash: "legacy",
@@ -636,6 +629,15 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       };
       writeProviderLoginState(computer.adeDir, { ...emptyState(USER), codexAccounts: { [computer.extra.id]: legacyMark } });
     }
+    // A directory in place of auth.json gives a read failure even as root.
+    fs.mkdirSync(b.codexPath, { recursive: true });
+    await b.sync.pass();
+    expect(readAppliedState(b.adeDir)?.applied.codex?.files[0]?.hash).toBe(shortHash(legacy));
+    fs.rmdirSync(b.codexPath);
+    b.writeCodex(legacy);
+    await b.sync.pass();
+    expect(fs.existsSync(b.codexPath)).toBe(false);
+    offline = false;
     a.writeCodex(codexLogin("base", Date.now() + 90 * HOUR, "refresh-base", "base@example.test"));
     a.writeCodex(codexLogin("second", Date.now() + 90 * HOUR, "refresh-second", "second@example.test"), a.extraPath);
     await syncPasses([a, b, cloud], 2);

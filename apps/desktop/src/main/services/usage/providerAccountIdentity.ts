@@ -193,7 +193,9 @@ export function codexAuthPath(home: string = os.homedir(), configHome?: string):
   return path.join(codexHome, "auth.json");
 }
 
-export function codexWorkspaceId(account: Record<string, unknown> | null): string | undefined {
+export function codexWorkspaceId(account: Record<string, unknown> | null, routing?: unknown): string | undefined {
+  const workspace = isRecord(routing) ? routing.chatgptAccountId : null;
+  if (typeof workspace === "string" && workspace.trim()) return workspace.trim();
   const id = account?.accountId ?? account?.account_id ?? account?.chatgptAccountId ?? account?.chatgpt_account_id ?? account?.id;
   return typeof id === "string" ? id.trim() || undefined : undefined;
 }
@@ -204,8 +206,13 @@ export async function readNativeCodexAccount(configHome: string): Promise<Record
     logger: NOOP_LOGGER, configHome,
     requests: [{ id: 2, method: "account/read", params: { refreshToken: false } }],
   });
-  const account = replies.get(2)?.result?.account;
-  if (account === null || isRecord(account)) return account;
+  const result = replies.get(2)?.result;
+  const account = result?.account;
+  if (account === null) return null;
+  if (isRecord(account)) {
+    const accountId = codexWorkspaceId(account, result?.workspaceRouting);
+    return accountId ? { ...account, accountId } : account;
+  }
   throw new ProviderAccountUnreadableError(path.join(configHome, "config.toml"));
 }
 

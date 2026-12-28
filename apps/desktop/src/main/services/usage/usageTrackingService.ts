@@ -1517,7 +1517,7 @@ async function pollCodexViaCliRpc(
     const limits = (isRecord(byId?.codex) ? byId.codex : null) ?? (isRecord(data.rateLimits) ? data.rateLimits : null);
     const plan = formatCodexPlan(account?.planType ?? limits?.planType ?? limits?.plan_type);
     return {
-      ...snapshot, source: "cli", workspaceId: codexWorkspaceId(account),
+      ...snapshot, source: "cli", workspaceId: codexWorkspaceId(account, profile?.workspaceRouting),
       ...(email ? { accountEmail: email } : {}),
       ...(plan ? { accountPlan: plan } : {}),
       ...(credits ? { resetCredits: credits } : {}),
@@ -3013,7 +3013,6 @@ async function stampProviderAccounts(
     // The provider line stays singular and describes the DEFAULT account, so it
     // is stamped once the loop below has read whichever account that is.
     let defaultIdentity = baseIdentity;
-    const workspaces = new Map<string, string>();
     let registryStale = false;
     for (const instance of listInstances(key)) {
       const id = usageAccountId({ provider: key, instanceId: instance.id });
@@ -3037,7 +3036,6 @@ async function stampProviderAccounts(
         ? { email: native.accountEmail ?? localIdentity.email, plan: native.accountPlan ?? localIdentity.plan }
         : localIdentity;
       const workspace = native?.workspaceId ?? localIdentity.id;
-      if (key === "codex" && workspace) workspaces.set(id, workspace);
       if (instance.isDefault) defaultIdentity = identity;
       if (key === "claude" && identity.email && instance.account?.email
         && identity.email.trim().toLowerCase() !== instance.account.email.trim().toLowerCase()) {
@@ -3052,6 +3050,7 @@ async function stampProviderAccounts(
         provider: key,
         ...(identity.email ? { email: identity.email } : {}),
         ...(identity.plan ? { plan: identity.plan } : {}),
+        ...(key === "codex" && workspace ? { accountId: workspace } : {}),
         instanceId: instance.id,
         label: instance.label,
         ...(instance.accentColor ? { accentColor: instance.accentColor } : {}),
@@ -3062,7 +3061,7 @@ async function stampProviderAccounts(
     }
     for (const id of sameLoginDuplicates(
       accounts.filter((account) => account.provider === key),
-      defaultAccountIdByProvider.get(key) ?? "", workspaces,
+      defaultAccountIdByProvider.get(key) ?? "",
     )) {
       duplicateAccountIds.add(id);
     }
@@ -3122,12 +3121,12 @@ function stampAccountReadTimes(accounts: UsageAccount[], windows: readonly Usage
  * browser is still on the first account's claude.ai session does exactly that.
  * They are one quota, so the snapshot shows the login once and balance never
  * counts it twice. The owner is the registry's (`sameLoginOwner`), read
- * against the emails this pass actually read.
+ * against the workspace ids and emails this pass actually read.
  */
-function sameLoginDuplicates(accounts: readonly UsageAccount[], defaultAccountId: string, workspaces: Map<string, string>): string[] {
+function sameLoginDuplicates(accounts: readonly UsageAccount[], defaultAccountId: string): string[] {
   const holdersByLogin = new Map<string, UsageAccount[]>();
   for (const account of accounts) {
-    const login = providerLoginKey(account.provider, { email: account.email, id: workspaces.get(account.id) });
+    const login = providerLoginKey(account.provider, { email: account.email, id: account.accountId });
     if (!login || !account.instanceId) continue;
     holdersByLogin.set(login, [...(holdersByLogin.get(login) ?? []), account]);
   }
@@ -4805,10 +4804,12 @@ export function createUsageTrackingService({
     if (!account) {
       // A turn can beat the very first poll. Only the local registry can
       // introduce an account, and never resurrect a removed or duplicate row.
-      if (instance.account?.email && accounts.some((other) =>
-        other.provider === provider && other.email?.toLowerCase() === instance.account?.email?.toLowerCase())) return snapshot;
+      const login = providerLoginKey(provider, instance.account);
+      if (login && accounts.some((other) => other.provider === provider
+        && providerLoginKey(provider, { id: other.accountId, email: other.email }) === login)) return snapshot;
       account = {
         id, instanceId: instance.id, provider, label: instance.label,
+        ...(provider === "codex" && instance.account?.id ? { accountId: instance.account.id } : {}),
         email: instance.account?.email, plan: instance.account?.plan, login: "ok",
         machines: [{ label: readLocalMachineIdentity()?.label ?? localMachineLabel() }],
       };
@@ -5459,32 +5460,6 @@ export function createUsageTrackingService({
             && !absentAccounts?.some((account) => window.accountId
               ? account.accountId === window.accountId : account.isDefault));
           if (skipped) {
-            /*
-             * A user asked for this refresh and the provider was skipped because
-             * its own `Retry-After` has not elapsed.
-             *
-             * The backoff is honoured rather than bypassed: the only reason we
-             * are here is that the provider told us to wait, and hammering a
-             * 429 lengthens the lockout for the surface the user is trying to
-             * unblock. But "skipped" must not look like "nothing happened" — the
-             * status used to be carried forward byte-identically, so the Retry
-             * button produced an identical snapshot and the UI could not move.
-             * Recording the attempt (and republishing the deadline) is what lets
-             * it say "tried, still blocked" and count down honestly.
-             */
-            if (backoffSkipped && previousStatus) {
-              const retryAtMs = "accountRetryAtMs" in result && result.accountRetryAtMs
-                ? result.accountRetryAtMs : providerNextRetryAtMs[provider] ?? 0;
-              providerStatus[provider] = {
-                ...previousStatus,
-                lastAttemptAt: polledAt,
-                ...(retryAtMs > Date.now()
-                  ? { nextRetryAt: new Date(retryAtMs).toISOString() }
-                  : {}),
-              };
-              mergedRaw.push(...filterUnexpiredCarriedWindows(prevWindows, polledAt));
-              continue;
-            }
             const carriedWindows = filterUnexpiredCarriedWindows(prevWindows, polledAt);
             mergedRaw.push(...carriedWindows);
             const hasLegacyNonInteractiveCredentialError = provider === "claude"
@@ -5495,7 +5470,7 @@ export function createUsageTrackingService({
               && (previousStatus.state !== "ok" || carriedWindows.length > 0)
             ) {
               providerStatus[provider] = previousStatus;
-            } else if (previousStatus?.lastSuccessAt) {
+            } else if (previousStatus && (previousStatus.lastSuccessAt || backoffSkipped)) {
               providerStatus[provider] = {
                 state: "stale",
                 lastSuccessAt: previousStatus.lastSuccessAt,
@@ -5504,6 +5479,18 @@ export function createUsageTrackingService({
                 ...(carriedWindows.length === 0
                   ? { message: `${USAGE_PROVIDER_LABEL[provider]} usage window expired` }
                   : {}),
+              };
+            }
+            // Stamp a skipped explicit retry after expiring carried windows, so a
+            // cooldown cannot keep an empty reading in the "ok" state.
+            if (backoffSkipped && previousStatus) {
+              const retryAtMs = "accountRetryAtMs" in result && result.accountRetryAtMs
+                ? result.accountRetryAtMs : providerNextRetryAtMs[provider] ?? 0;
+              providerStatus[provider] = {
+                ...previousStatus,
+                ...providerStatus[provider],
+                lastAttemptAt: polledAt,
+                ...(retryAtMs > Date.now() ? { nextRetryAt: new Date(retryAtMs).toISOString() } : {}),
               };
             }
             continue;

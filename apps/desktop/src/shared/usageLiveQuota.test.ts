@@ -333,5 +333,22 @@ describe("poolPeerQuota", () => {
     expect(elsewhere?.notSignedInHere).toBe(true);
     expect(elsewhere?.id).not.toBe("claude:claude");
     expect(forDisplay.windows.find((entry) => entry.accountId === elsewhere?.id)?.percentUsed).toBe(50);
+
+    // Two Codex homes can share both email and machine-local id across computers.
+    const codex = (id: string, accountId?: string) => account({ id, provider: "codex", accountId, email: "same@example.com" });
+    const weekly = (accountId: string, percentUsed: number) => window({ provider: "codex", accountId, percentUsed, windowType: "weekly" });
+    const work = environment({ machineKey: "mac", accounts: [codex("codex:codex", "work")], windows: [weekly("codex:codex", 20)] });
+    const personal = environment({
+      machineKey: "studio", accounts: [{ ...codex("codex:codex", "personal"), machines: [{ label: "studio", checkedAt: at(1) }] }],
+      windows: [weekly("codex:codex", 80)],
+    });
+    const pooled = poolLiveQuota([work, personal]);
+    expect(new Set(pooled.accounts.map((a) => a.id)).size).toBe(2);
+    expect(pooled.windows.map((w) => w.accountId)).toEqual(pooled.accounts.map((a) => a.id));
+    expect(poolPeerQuota(work, [personal], NOW).forPicking.windows.map((w) => w.percentUsed)).toEqual([20]);
+    work.accounts.push(codex("codex:other", "personal"));
+    const legacy = peer({ machineKey: "old", accounts: [codex("codex:old")], windows: [weekly("codex:old", 99)] });
+    expect(poolPeerQuota(work, [legacy, personal], NOW).forPicking.windows.map((w) => [w.accountId, w.percentUsed]))
+      .toEqual([["codex:codex", 20], ["codex:other", 80]]);
   });
 });

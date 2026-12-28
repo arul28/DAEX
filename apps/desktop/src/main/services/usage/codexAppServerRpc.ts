@@ -93,7 +93,7 @@ export async function runCodexAppServerJsonRpc(args: {
       method: "initialize",
       params: {
         protocolVersion: "2025-06-18",
-        capabilities: { elicitation: {} },
+        capabilities: { experimentalApi: true, elicitation: {} },
         clientInfo: {
           name: "ade-codex-rpc-client",
           title: "Codex",

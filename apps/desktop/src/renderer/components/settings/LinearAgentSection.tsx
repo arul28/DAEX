@@ -8,7 +8,9 @@ import { getModelById } from "../../../shared/modelRegistry";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
-import { defaultUnattendedModelId, unattendedSubscriptionNotice } from "../../../shared/unattendedModel";
+import { defaultUnattendedModelId, unattendedSubscriptionNotice, UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
+import { decodeRoutePresetId } from "../../../shared/harnessRoutes";
+import { useHarnessPresets } from "./harnesses/useHarnessPresets";
 import { RulePermissionPicker } from "../automations/RulePermissionPicker";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { confirmDialog } from "../ui/dialog";
@@ -92,7 +94,11 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
 
   const [effectiveModelId, setModelId] = useState(defaultUnattendedModelId);
   const [route, setRoute] = useState<Pick<ModelConfig, "credentialId" | "presetId">>({});
-  const notice = !route.credentialId && !route.presetId ? unattendedSubscriptionNotice(effectiveModelId) : null;
+  const { presetById } = useHarnessPresets();
+  const source = route.presetId ? (decodeRoutePresetId(route.presetId) ?? presetById(route.presetId))?.source : undefined;
+  const notice = source?.kind === "account"
+    ? (source.provider === "claude" ? UNATTENDED_CLAUDE_NOTICE : UNATTENDED_CODEX_NOTICE)
+    : route.credentialId || source ? null : unattendedSubscriptionNotice(effectiveModelId);
   const [effort, setEffort] = useState<string | null>(null);
   const [permissionConfig, setPermissionConfig] = useState<AiPermissionSettings | undefined>(undefined);
   const [answerMentions, setAnswerMentions] = useState(true);
