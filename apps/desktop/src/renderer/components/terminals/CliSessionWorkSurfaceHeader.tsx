@@ -1,26 +1,31 @@
-import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
-import { DotsThreeVertical, Info, Square, Target } from "@phosphor-icons/react";
-import { useNavigate } from "react-router-dom";
+import type { MouseEvent as ReactMouseEvent } from "react";
+import { DotsThreeVertical, Power, Target, Terminal } from "@phosphor-icons/react";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
-import { openLaneInLanesTabPath } from "../../lib/laneNavigation";
 import { shouldShowClaudeCacheTtl } from "../../lib/claudeCacheTtl";
-import { formatToolTypeLabel, primarySessionLabel, sessionGoalTitle, truncateSessionLabel } from "../../lib/sessions";
+import { primarySessionLabel, sessionGoalTitle, truncateSessionLabel } from "../../lib/sessions";
 import { SessionCloudLaneButton } from "../cloudLane/CloudLaneHeaderButton";
-import { getLaneAccent } from "../lanes/laneColorPalette";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { cn } from "../ui/cn";
 import {
   WORK_SURFACE_HEADER_ACTION_BASE,
   WORK_SURFACE_HEADER_ACTION_IDLE,
-  WorkSurfaceHeader,
+  CenteredWorkSurfaceHeader,
 } from "../work/WorkSurfaceHeader";
 import { ClaudeLoginPromptButton } from "../work/ClaudeLoginPromptButton";
 import { shouldShowClaudeCliLoginPrompt } from "../../lib/claudeAuthPrompt";
 import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
-import type { WorkSidebarTab } from "../../state/appStore";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { SessionToolUseMarks } from "./SessionToolUseMarks";
 import { sessionToolUseOf } from "../../../shared/chatRemoteWork";
+
+import { CHAT_SHELL_HEADER_CLASS } from "../chat/ChatSurfaceShell";
+import { LaneShareHeaderButton } from "../laneShare/LaneShareHeaderButton";
+import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
+import { useWorkSidebarTool } from "./useWorkSidebarTool";
+import { hasAttachedTerminalShell, useAttachedTerminalShells } from "./useAttachedTerminalShells";
+import { CliActionsToggle, CliReportingMenu, useCliPromptBlocked } from "./CliAgentPane";
+import { CliInputModeToggle } from "./WorkCliInputBox";
+import { isTrackedAgentCliToolType } from "../../../shared/types";
 
 type SessionMouseHandler = (
   session: TerminalSessionSummary,
@@ -49,7 +54,7 @@ function statusForCacheBadgeGate(
   };
 }
 
-/** Red stop button — only rendered while a PTY-backed session is actually running. */
+/** End the PTY. The red square in the composer interrupts just one turn. */
 function StopSessionButton({
   session,
   stopping = false,
@@ -61,43 +66,20 @@ function StopSessionButton({
 }) {
   const canStop = session.status === "running" && Boolean(session.ptyId) && Boolean(onStopRunningSession);
   if (!canStop) return null;
+  const label = session.toolType === "shell" ? "End shell process" : "End CLI process";
   return (
-    <SmartTooltip content={{ label: stopping ? "Stopping…" : "Stop session", description: "Terminate the running session." }}>
+    <SmartTooltip forceEnabled content={{ label: stopping ? "Ending…" : label, description: "Terminate the process running in this terminal." }}>
       <button
         type="button"
         className={cn(
           WORK_SURFACE_HEADER_ACTION_BASE,
-          "w-6 justify-center px-0 border-red-500/25 bg-red-500/[0.08] text-red-400/80 hover:border-red-500/40 hover:bg-red-500/[0.14] hover:text-red-400 disabled:opacity-50",
+          "w-6 justify-center border-transparent px-0 text-fg/60 enabled:hover:border-red-500/25 enabled:hover:bg-red-500/[0.08] enabled:hover:text-red-400 disabled:opacity-50",
         )}
         onClick={() => onStopRunningSession?.(session)}
-        aria-label="Stop session"
+        aria-label={label}
         disabled={stopping}
       >
-        <Square size={9} weight="fill" />
-      </button>
-    </SmartTooltip>
-  );
-}
-
-function SessionInfoButton({
-  session,
-  onInfoClick,
-}: {
-  session: TerminalSessionSummary;
-  onInfoClick?: SessionMouseHandler;
-}) {
-  return (
-    <SmartTooltip
-      content={{ label: "Session info", description: "Open metadata and session actions." }}
-    >
-      <button
-        type="button"
-        className={cn(WORK_SURFACE_HEADER_ACTION_BASE, WORK_SURFACE_HEADER_ACTION_IDLE, "px-1.5")}
-        onClick={(event) => onInfoClick?.(session, event)}
-        aria-label="Session info"
-        disabled={!onInfoClick}
-      >
-        <Info size={13} />
+        <Power size={15} weight="bold" />
       </button>
     </SmartTooltip>
   );
@@ -169,89 +151,40 @@ function ClaudeLoginHeaderAction({
   );
 }
 
-/**
- * Trailing-action set rendered to the right of every CLI session header. Kept
- * intentionally light: Stop, a lane-scoped Run dropdown, an Info button, and the
- * session kebab. The chat surface owns its much larger action set (Simulator,
- * App Control, Browser, Chat actions, terminal, delete, etc.) inline in
- * AgentChatPane.
- */
-export function CliSurfaceTrailingActions({
-  session,
-  stopping = false,
-  onInfoClick,
-  onContextMenu,
-  onStopRunningSession,
-}: {
-  session: TerminalSessionSummary;
-  stopping?: boolean;
-  onInfoClick?: SessionMouseHandler;
-  onContextMenu?: SessionMouseHandler;
-  onStopRunningSession?: (session: TerminalSessionSummary) => void;
-}) {
-  return (
-    <>
-      <StopSessionButton session={session} stopping={stopping} onStopRunningSession={onStopRunningSession} />
-      <SessionInfoButton session={session} onInfoClick={onInfoClick} />
-      <SessionActionsButton session={session} onContextMenu={onContextMenu} />
-    </>
-  );
-}
-
-/**
- * Adapts a TerminalSessionSummary into the unified WorkSurfaceHeader. Replaces
- * the legacy WorkCliSessionHeader so CLI surfaces and ADE chats share the same
- * visual shell (title + lane chip + cache badge + git toolbar) and only diverge
- * in their trailing actions. Grid tiles and the standard (tabs) surface both
- * render it inline.
- */
 export function CliSessionWorkSurfaceHeader({
   session,
   lanes,
   compact = false,
   stopping = false,
-  onInfoClick,
   onContextMenu,
   onStopRunningSession,
   onToggleToolsPane,
   onOpenFullView,
   toolsPaneOpen,
-  onTogglePrPane,
-  prPaneOpen,
   runtimePin = null,
-  prBadgeOnly = false,
-  leadingTrailingAction,
-  onOpenTool,
+  saved = false,
 }: {
   session: TerminalSessionSummary;
   lanes: LaneSummary[];
   compact?: boolean;
   stopping?: boolean;
-  onInfoClick?: SessionMouseHandler;
   onContextMenu?: SessionMouseHandler;
   onStopRunningSession?: (session: TerminalSessionSummary) => void;
   onToggleToolsPane?: () => void;
   /** Focus grid: replaces the Tools toggle with "open in full view". */
   onOpenFullView?: () => void;
   toolsPaneOpen?: boolean;
-  /** When set, the PR pill opens the PR tools tab. */
-  onTogglePrPane?: () => void;
-  prPaneOpen?: boolean;
-  /** See `ChatGitToolbar.runtimePin`. */
   runtimePin?: OpenProjectBinding | null;
-  /** Hide the create button until a pull request exists. */
-  prBadgeOnly?: boolean;
-  /** Drawn first among the trailing actions (a running CLI's input-box toggle). */
-  leadingTrailingAction?: ReactNode;
-  /** A tool mark's click: opens that tool in the tools pane. */
-  onOpenTool?: (tab: WorkSidebarTab) => void;
+  saved?: boolean;
 }) {
+  const promptBlocked = useCliPromptBlocked();
   const cliToolUse = sessionToolUseOf(session, "row");
-  const navigate = useNavigate();
-  const lane = lanes.find((entry) => entry.id === session.laneId) ?? null;
-  const laneAccent = getLaneAccent(lane, 0);
-  const toolLabel = formatToolTypeLabel(session.toolType);
-  const title = truncateSessionLabel(primarySessionLabel(session), compact ? 24 : 44);
+  const sidebar = useWorkSidebarTool(session.laneId, runtimePin);
+  const attached = useAttachedTerminalShells(session.id, runtimePin, { enabled: !saved });
+  const lane = lanes.find((entry) => entry.id === session.laneId);
+  const title = primarySessionLabel(session);
+  const tracked = !saved && session.tracked && isTrackedAgentCliToolType(session.toolType);
+  const running = !saved && session.status === "running" && Boolean(session.ptyId);
   const cacheGate = statusForCacheBadgeGate(session);
   const cacheProvider = providerForCacheBadgeGate(session.toolType);
   const showCache = cacheProvider
@@ -265,60 +198,58 @@ export function CliSessionWorkSurfaceHeader({
     : false;
 
   return (
-    <WorkSurfaceHeader
-      title={`${title} · ${toolLabel}`}
-      laneId={session.laneId}
-      laneChipName={lane ? laneDisplayName(lane) : sessionLaneDisplayName(session)}
-      laneChipColor={laneAccent}
-      showLaneChip
-      titleAccessory={session.activeGoal ? <CliGoalChip goal={session.activeGoal} compact={compact} /> : undefined}
-      onLaneChipClick={
-        session.laneId
-          ? () => navigate(openLaneInLanesTabPath(session.laneId!))
-          : undefined
-      }
-      showCacheBadge={showCache}
-      cacheIdleSinceAt={session.chatIdleSinceAt}
-      promptCache={session.chatPromptCache}
-      showGitToolbar
-      prSessionId={session.id}
-      onTogglePrPane={onTogglePrPane}
-      prPaneOpen={prPaneOpen}
-      runtimePin={runtimePin}
-      prBadgeOnly={prBadgeOnly}
-      onContextMenu={
-        onContextMenu
-          ? (event) => {
-              event.preventDefault();
-              onContextMenu(session, event);
-            }
-          : undefined
-      }
-      onToggleToolsPane={onToggleToolsPane}
-      onOpenFullView={onOpenFullView}
-      toolsPaneOpen={toolsPaneOpen}
-      trailingActions={
-        <>
-          {/* The tools this CLI session's agent uses now, from its own record. */}
-          <SessionToolUseMarks
-            session={cliToolUse?.length ? { ...session, toolUse: [...cliToolUse], title: primarySessionLabel(session) } : null}
-            variant="header"
-            machineName={runtimePin?.kind === "remote" ? runtimePin.runtimeName : THIS_MACHINE_NAME}
-            onOpenTool={onOpenTool}
-          />
-          {leadingTrailingAction}
-          <ClaudeLoginHeaderAction session={session} runtimePin={runtimePin} />
-          <SessionCloudLaneButton session={session} runtimePin={runtimePin} />
-          <CliSurfaceTrailingActions
-            session={session}
-            stopping={stopping}
-            onInfoClick={onInfoClick}
-            onContextMenu={onContextMenu}
-            onStopRunningSession={onStopRunningSession}
-          />
-        </>
-      }
-      testId="work-cli-session-header"
-    />
+    <div data-chat-shell-header="" className={cn("ade-chat-shell-header @container/cli-header relative z-10 w-full min-w-0 shrink-0", CHAT_SHELL_HEADER_CLASS)}>
+      <CenteredWorkSurfaceHeader
+        className="h-8 space-y-0 p-0"
+        title={title}
+        lifecycleSessionId={session.id}
+        laneId={session.laneId}
+        leadingAction={tracked ? <CliReportingMenu /> : null}
+        actionsToggle={tracked ? <CliActionsToggle /> : null}
+        titleAccessory={session.activeGoal ? <CliGoalChip goal={session.activeGoal} compact={compact} /> : undefined}
+        showCacheBadge={showCache}
+        cacheIdleSinceAt={session.chatIdleSinceAt}
+        promptCache={session.chatPromptCache}
+        showGitToolbar
+        prSessionId={session.id}
+        onTogglePrPane={session.laneId ? () => sidebar.setTool("pr") : undefined}
+        prPaneOpen={sidebar.tool === "pr"}
+        runtimePin={runtimePin}
+        prBadgeOnly
+        onContextMenu={
+          onContextMenu
+            ? (event) => {
+                event.preventDefault();
+                onContextMenu(session, event);
+              }
+            : undefined
+        }
+        onToggleToolsPane={onToggleToolsPane}
+        onOpenFullView={onOpenFullView}
+        toolsPaneOpen={toolsPaneOpen}
+        trailingActions={
+          <>
+            <LaneShareHeaderButton pin={runtimePin} laneId={session.laneId} laneName={lane ? laneDisplayName(lane) : sessionLaneDisplayName(session)} sessionId={session.id} />
+            <SessionToolUseMarks
+              session={cliToolUse?.length ? { ...session, toolUse: [...cliToolUse], title: primarySessionLabel(session) } : null}
+              variant="header"
+              machineName={runtimePin?.kind === "remote" ? runtimePin.runtimeName : THIS_MACHINE_NAME}
+              onOpenTool={sidebar.setTool}
+            />
+            <SessionCloudLaneButton session={session} runtimePin={runtimePin} />
+            {hasAttachedTerminalShell(attached) ? (
+              <button type="button" className={WORK_HEADER_ICON_BUTTON_CLASS} aria-label="Open terminal" title="Open terminal" onClick={() => sidebar.setTool("terminal")}>
+                <Terminal size={16} weight="bold" />
+              </button>
+            ) : null}
+            {running && tracked && !promptBlocked ? <CliInputModeToggle sessionId={session.id} /> : null}
+            {!saved ? <ClaudeLoginHeaderAction session={session} runtimePin={runtimePin} /> : null}
+            {running ? <StopSessionButton session={session} stopping={stopping} onStopRunningSession={onStopRunningSession} /> : null}
+            {!tracked && onContextMenu ? <SessionActionsButton session={session} onContextMenu={onContextMenu} /> : null}
+          </>
+        }
+        testId="work-cli-session-header"
+      />
+    </div>
   );
 }

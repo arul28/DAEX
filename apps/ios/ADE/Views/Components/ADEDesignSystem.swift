@@ -1853,12 +1853,6 @@ struct ADEComposerSendButton: View {
   var diameter: CGFloat = 28
   let action: () -> Void
 
-  /// The disc inverts the page: near-white with a dark glyph in dark mode (the
-  /// desktop composer's white disc), near-black with a light glyph in light
-  /// mode, where a white disc on a white composer disappeared.
-  private let discColor = ADEColor.textPrimary
-  private let glyphColor = ADEColor.surfaceBackground
-
   private var resolvedAccessibilityLabel: String {
     if sending { return "Sending message" }
     if !enabled, let disabledAccessibilityLabel { return disabledAccessibilityLabel }
@@ -1867,32 +1861,54 @@ struct ADEComposerSendButton: View {
 
   var body: some View {
     Button(action: action) {
-      ZStack {
-        if sending {
-          ProgressView()
-            .controlSize(.mini)
-            .tint(enabled ? glyphColor : ADEColor.textSecondary)
-        } else {
-          Image(systemName: systemImageName)
-            .font(.system(size: diameter * 0.5, weight: .bold))
-        }
-      }
-      .frame(width: diameter, height: diameter)
-      .foregroundStyle(enabled ? glyphColor : ADEColor.textSecondary.opacity(0.45))
-      .background(
-        Circle()
-          .fill(enabled ? discColor.opacity(0.92) : ADEColor.textPrimary.opacity(0.07))
+      ADEComposerSendLabel(
+        enabled: enabled, sending: sending, systemImageName: systemImageName,
+        minimumTapTargetSize: minimumTapTargetSize, diameter: diameter
       )
-      .shadow(color: Color.black.opacity(enabled ? 0.18 : 0), radius: 4, x: 0, y: 2)
-      .frame(
-        minWidth: minimumTapTargetSize,
-        minHeight: minimumTapTargetSize
-      )
-      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .disabled(!enabled)
     .accessibilityLabel(resolvedAccessibilityLabel)
+  }
+}
+
+/// A menu can offer multiple send modes using the same disc as direct send.
+struct ADEComposerSendLabel: View {
+  let enabled: Bool
+  let sending: Bool
+  var systemImageName = "arrow.up"
+  var minimumTapTargetSize: CGFloat = 34
+  var diameter: CGFloat = 34
+
+  /// The disc inverts the page: near-white with a dark glyph in dark mode (the
+  /// desktop composer's white disc), near-black with a light glyph in light
+  /// mode, where a white disc on a white composer disappeared.
+  private let discColor = ADEColor.textPrimary
+  private let glyphColor = ADEColor.surfaceBackground
+
+  var body: some View {
+    ZStack {
+      if sending {
+        ProgressView()
+          .controlSize(.mini)
+          .tint(enabled ? glyphColor : ADEColor.textSecondary)
+      } else {
+        Image(systemName: systemImageName)
+          .font(.system(size: diameter * 0.5, weight: .bold))
+      }
+    }
+    .frame(width: diameter, height: diameter)
+    .foregroundStyle(enabled ? glyphColor : ADEColor.textSecondary.opacity(0.45))
+    .background(
+      Circle()
+        .fill(enabled ? discColor.opacity(0.92) : ADEColor.textPrimary.opacity(0.07))
+    )
+    .shadow(color: Color.black.opacity(enabled ? 0.18 : 0), radius: 4, x: 0, y: 2)
+    .frame(
+      minWidth: minimumTapTargetSize,
+      minHeight: minimumTapTargetSize
+    )
+    .contentShape(Rectangle())
   }
 }
 

@@ -348,7 +348,12 @@ private struct HubChatCover: View {
             // rule, `terminalOpening`).
             switch handOver?.terminalOpening(sync: syncService) {
             case .streamed(let remote):
-              TerminalSessionScreen(session: remote.session, laneName: remote.session.laneName, leading: .back, remoteTerminal: remote)
+              WorkSessionDestinationView(
+                sessionId: remote.session.id, initialOpeningPrompt: nil,
+                initialSession: remote.session, initialChatSummary: nil, isLive: true,
+                navigationChrome: .pushedDetail, lanes: target.lane.map { [$0.asLaneSummary()] } ?? [],
+                crossProjectContext: remote.commandContext
+              )
                 .environmentObject(syncService)
             case .throughRow:
               ADEEmptyStateView(

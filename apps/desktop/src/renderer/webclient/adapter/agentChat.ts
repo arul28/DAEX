@@ -606,6 +606,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       const result = await callRequiredMutation<{ outcome?: AgentCliTypeResult["outcome"]; typedAtOnce?: boolean }>("chat.typeIntoCli", {
         sessionId: args.sessionId,
         text: args.text,
+        ...(args.attachments?.length ? { attachments: args.attachments } : {}),
         holdUntilFree: args.holdUntilFree === true,
         ...(args.clientMessageId ? { clientMessageId: args.clientMessageId } : {}),
       });

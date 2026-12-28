@@ -1,5 +1,6 @@
+import { cliPromptWithFiles } from "../../../shared/cliPrompt";
 import { useSyncExternalStore } from "react";
-import type { OpenProjectBinding } from "../../../shared/types";
+import type { AgentChatLocalFileRef, OpenProjectBinding } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
 import { sendAgentCliText } from "./agentCliTypeSend";
 import { BRAND } from "../../../shared/brand";
@@ -71,21 +72,22 @@ function randomId(): string {
 
 export type CliInputMode = "terminal" | "box";
 
+const DEFAULT_CLI_INPUT_MODE: CliInputMode = "box";
 const INPUT_MODE_KEY = "ade.work.cliInputMode";
 const modeListeners = new Set<() => void>();
 let cachedMode: CliInputMode | null = null;
 
 function readMode(): CliInputMode {
   if (cachedMode) return cachedMode;
-  // Typing in the terminal stays the default, so nobody's habits change.
-  cachedMode = readStorage(INPUT_MODE_KEY) === "box" ? "box" : "terminal";
+  const stored = readStorage(INPUT_MODE_KEY);
+  cachedMode = stored === "terminal" || stored === "box" ? stored : DEFAULT_CLI_INPUT_MODE;
   return cachedMode;
 }
 
 export function setCliInputMode(mode: CliInputMode): void {
   if (readMode() === mode) return;
   cachedMode = mode;
-  writeStorage(INPUT_MODE_KEY, mode === "box" ? "box" : null);
+  writeStorage(INPUT_MODE_KEY, mode);
   for (const listener of modeListeners) listener();
 }
 
@@ -95,7 +97,7 @@ function subscribeMode(listener: () => void): () => void {
 }
 
 export function useCliInputMode(): CliInputMode {
-  return useSyncExternalStore(subscribeMode, readMode, () => "terminal");
+  return useSyncExternalStore(subscribeMode, readMode, () => DEFAULT_CLI_INPUT_MODE);
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +119,20 @@ export function readCliInputDraft(sessionId: string): string {
 /** Whether the draft reached storage (a full storage refuses it). */
 export function writeCliInputDraft(sessionId: string, text: string): boolean {
   return writeStorage(`${DRAFT_KEY_PREFIX}${sessionId}`, text.trim() ? text : null);
+}
+
+/** Staged paths belong to one machine. Never store file bytes in a draft. */
+export function readCliInputFiles(key: string): AgentChatLocalFileRef[] {
+  return readJsonArray(`ade.work.cliInputFiles.${key}`).filter(isCliInputFile);
+}
+
+function isCliInputFile(file: unknown): file is AgentChatLocalFileRef {
+  return !!file && typeof file === "object" && "path" in file && typeof file.path === "string"
+    && "type" in file && (file.type === "image" || file.type === "file");
+}
+
+export function writeCliInputFiles(key: string, files: AgentChatLocalFileRef[]): void {
+  writeStorage(`ade.work.cliInputFiles.${key}`, files.length ? JSON.stringify(files) : null);
 }
 
 /** Sent texts, oldest first. */
@@ -168,6 +184,7 @@ export type CliInputQueueState = "queued" | "sending" | "offline" | "unconfirmed
 export type CliInputQueueItem = {
   id: string;
   text: string;
+  attachments?: AgentChatLocalFileRef[];
   createdAt: number;
   state: CliInputQueueState;
   error: string | null;
@@ -198,6 +215,7 @@ function parseQueueItem(value: unknown): CliInputQueueItem | null {
   return {
     id: record.id,
     text: record.text,
+    attachments: Array.isArray(record.attachments) ? record.attachments.filter(isCliInputFile) : undefined,
     createdAt: typeof record.createdAt === "number" ? record.createdAt : Date.now(),
     state,
     error: typeof record.error === "string" ? record.error : null,
@@ -292,10 +310,11 @@ export function useCliInputQueue(sessionId: string): readonly CliInputQueueItem[
  * Queue a text. False when it could not be saved (storage full): it still
  * sends from this window, but a reload before then loses it.
  */
-export function enqueueCliInput(sessionId: string, text: string): boolean {
+export function enqueueCliInput(sessionId: string, text: string, attachments: AgentChatLocalFileRef[], steer = false): boolean {
   const item: CliInputQueueItem = {
     id: randomId(),
     text,
+    ...(attachments.length ? { attachments } : {}),
     createdAt: Date.now(),
     state: "queued",
     error: null,
@@ -303,8 +322,32 @@ export function enqueueCliInput(sessionId: string, text: string): boolean {
     claimedAt: null,
   };
   const saved = setQueue(sessionId, [...getQueue(sessionId), item]);
-  kickCliInputQueue(sessionId);
+  if (steer) void steerCliInput(sessionId, item.id);
+  else kickCliInputQueue(sessionId);
   return saved;
+}
+
+/** Claim before dispatch so the normal runner cannot type the same row at idle.
+ * A steer is a one-shot action. Never retry an uncertain delivery automatically. */
+export async function steerCliInput(sessionId: string, itemId: string): Promise<void> {
+  const item = getQueue(sessionId).find((entry) => entry.id === itemId);
+  const route = runners.get(sessionId)?.route;
+  if (!route || !item || item.state !== "queued") return;
+  updateItem(sessionId, itemId, { state: "sending", claimedBy: WINDOW_ID, claimedAt: Date.now() });
+  const result = await sendAgentCliText({ sessionId, text: item.text, clientMessageId: itemId, pin: route.pin, attachments: item.attachments, steer: true });
+  if (result.kind === "typed") {
+    setQueue(sessionId, getQueue(sessionId).filter((entry) => entry.id !== itemId));
+    appendCliInputHistory(sessionId, item.text);
+    route.onDelivered?.(item.text);
+  } else {
+    updateItem(sessionId, itemId, {
+      state: result.kind === "unconfirmed" ? "unconfirmed" : "failed",
+      error: result.kind === "failed" ? result.error : "Couldn't confirm the steer. Check the terminal before retrying.",
+      claimedBy: null,
+      claimedAt: null,
+    });
+  }
+  kickCliInputQueue(sessionId);
 }
 
 /** Take a waiting text out of the queue (cancel or edit). A text being typed stays. */
@@ -331,7 +374,7 @@ export function moveCliInputQueueToContinueDraft(sessionId: string): void {
   const queue = getQueue(sessionId);
   const waiting = queue.filter((item) => item.state !== "sending");
   if (waiting.length === 0) return;
-  appendToContinueDraft(sessionId, waiting.map((item) => item.text));
+  appendToContinueDraft(sessionId, waiting.map((item) => cliPromptWithFiles(item.text, item.attachments?.map((file) => file.path) ?? [])));
   setQueue(sessionId, queue.filter((item) => item.state === "sending"));
 }
 
@@ -344,6 +387,7 @@ export type CliInputRoute = {
   pin: OpenProjectBinding | null;
   /** The CLI's machine is known to be disconnected. */
   offline: boolean;
+  busy?: boolean;
   onDelivered?: (text: string) => void;
   /**
    * With no pin: the key of the project tab the CLI belongs to. An unpinned
@@ -396,6 +440,13 @@ export function setCliInputRoute(sessionId: string, route: CliInputRoute): void 
   kickCliInputQueue(sessionId);
 }
 
+export function releaseCliInputBusy(sessionId: string): void {
+  const runner = runners.get(sessionId);
+  if (!runner?.route.busy) return;
+  runner.route.busy = false;
+  schedule(sessionId, runner, 1_500);
+}
+
 function schedule(sessionId: string, runner: Runner, delayMs: number): void {
   if (runner.timer) clearTimeout(runner.timer);
   runner.timer = setTimeout(() => {
@@ -442,6 +493,10 @@ async function step(sessionId: string): Promise<void> {
     schedule(sessionId, runner, OFFLINE_RETRY_MS);
     return;
   }
+  // Keep rows available for edit, removal and Steer during the active turn.
+  // The mounted composer kicks the queue on idle. A detached queue falls back
+  // to the host's own free-prompt check.
+  if (runner.route.busy) return;
   const appState = useAppStore.getState();
   if (!runner.route.pin && runner.route.projectKey
     && (appState.projectTransition != null || appState.projectBinding?.key !== runner.route.projectKey)) {
@@ -460,6 +515,7 @@ async function step(sessionId: string): Promise<void> {
     const sent = await sendAgentCliText({
       sessionId,
       text: head.text,
+      attachments: head.attachments,
       clientMessageId: head.id,
       pin: route.pin,
     });

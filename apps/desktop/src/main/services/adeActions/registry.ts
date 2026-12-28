@@ -222,6 +222,7 @@ import type {
   LanePreviewInfo,
   ListSessionsArgs,
   PtyDisposeArgs,
+  PtySendToSessionArgs,
   ListLanesArgs,
   UpdateSessionMetaArgs,
   ReadTranscriptTailArgs,
@@ -273,6 +274,7 @@ import {
   type LaneDependencyStatusDeps,
 } from "../lanes/laneDependencyStatus";
 import {
+  parseAgentChatFileRefs,
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
   parseChatLaunchIdArgs,
@@ -1711,7 +1713,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     messageSession: async (args?: unknown) => {
       const record = readObjectActionArg(args, "chat.messageSession");
       const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
-      const text = requireNonEmptyString(record.text, "text");
+      const text = readSendText(record);
       if (typeof agentChatService.messageSession !== "function") {
         throw new Error("Chat messageSession is not available in this runtime.");
       }
@@ -1739,6 +1741,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       return agentChatService.typeIntoAgentCliWhenFree({
         sessionId,
         text,
+        attachments: parseAgentChatFileRefs(record.attachments),
         holdUntilFree: record.holdUntilFree === true,
         // A `now` line: typed at once, with the sender's stamp on its Enter.
         ...(record.when === "now" ? { when: "now" as const, inputOrigin } : {}),
@@ -7697,6 +7700,12 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
+      async sendToSession(args: PtySendToSessionArgs) {
+        const text = args.expandMentions && runtime.agentChatService
+          ? await runtime.agentChatService.expandCliContinuation(args)
+          : args.text;
+        return runtime.ptyService.sendToSession({ ...args, text });
+      },
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true
           ? runtime.ptyService.disposeWithExitReceipt(args)

@@ -10178,6 +10178,7 @@ export function registerIpc({
     return await ensureAgentChatContext().agentChatService.typeIntoAgentCliWhenFree({
       sessionId: arg?.sessionId ?? "",
       text: arg?.text ?? "",
+      attachments: arg?.attachments,
       holdUntilFree: arg?.holdUntilFree === true,
       ...(typeof arg?.clientMessageId === "string" ? { clientMessageId: arg.clientMessageId } : {}),
     });
@@ -10684,9 +10685,10 @@ export function registerIpc({
     return ensureAgentChatContext().agentChatService.deleteThreadComment(arg);
   });
 
-  handle(IPC.agentChatUpdateSession, async (_event, arg: AgentChatUpdateSessionArgs): Promise<AgentChatSession> => {
-    const ctx = ensureAgentChatContext();
-    return await ctx.agentChatService.updateSession(withoutRendererRuntimeActor(arg));
+  handle(IPC.agentChatUpdateSession, async (_event, arg: AgentChatUpdateSessionArgs) => {
+    const { agentChatService } = ensureAgentChatContext();
+    const args = withoutRendererRuntimeActor(arg);
+    return await agentChatService.updateAgentCliSession(args) ?? await agentChatService.updateSession(args);
   });
 
   handle(
@@ -12601,7 +12603,10 @@ export function registerIpc({
 
   handle(IPC.ptySendToSession, async (_event, arg: PtySendToSessionArgs): Promise<PtySendToSessionResult> => {
     const ctx = getCtx();
-    const result = await requirePtyService().sendToSession(arg);
+    const text = arg.expandMentions && ctx.agentChatService
+      ? await ctx.agentChatService.expandCliContinuation(arg)
+      : arg.text;
+    const result = await requirePtyService().sendToSession({ ...arg, text });
     if (result.resumed) {
       try {
         ctx.agentChatService?.notifyParentOfCliChildSpawn?.(result.sessionId, { resumed: true });

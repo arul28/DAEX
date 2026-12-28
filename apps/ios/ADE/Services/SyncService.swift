@@ -24992,6 +24992,20 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
+  /// CLI cards live only in the host process. Never persist a response
+  /// (possibly a secret) for replay against a later process.
+  func respondToCliInput(_ request: AgentChatRespondToInputRequest) async throws {
+    let scope = chatCommandScope(for: request.sessionId)
+    let result = try await sendCommand(
+      action: "chat.respondToInput",
+      args: try encodedCommandArgs(from: request),
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath,
+      queueWhenOffline: false
+    )
+    try throwIfCommandRefused(result, fallback: "Couldn’t submit the answer.")
+  }
+
   func respondToChatInput(
     sessionId: String,
     itemId: String,

@@ -209,3 +209,41 @@ export async function stageAttachmentBytesFromFile(args: {
   rememberDraftAttachmentSource(path, { kind: "bytes", data, filename });
   return { path, mimeType, previewDataUrl };
 }
+
+/** Stage one picked, dropped or pasted file on the composer's machine. */
+export async function stageComposerFile({
+  api, file, plan, pin, sourceName, requiresHeicConversion, canRetry, cancelled, holdOnDevice,
+}: {
+  api: Pick<Window["ade"]["agentChat"], "stageFileAttachment" | "stageBrowserAttachment" | "saveTempAttachment">;
+  file: File;
+  plan: AttachmentStagingPlan;
+  pin: OpenProjectBinding | null;
+  sourceName: string;
+  requiresHeicConversion: boolean;
+  canRetry?: () => boolean;
+  cancelled: () => boolean;
+  holdOnDevice?: boolean;
+}): Promise<StagedAttachment> {
+  const filename = normalizeImageAttachmentFilename(sourceName, file.type);
+  if (plan.transport === "path") {
+    const { path } = await uploadChatAttachment(pin, (chatPin) =>
+      api.stageFileAttachment({ sourcePath: plan.sourcePath, filename }, chatPin), canRetry);
+    rememberDraftAttachmentSource(path, {
+      kind: "local",
+      // On this machine the staged copy survives edits to the original.
+      sourcePath: pin?.kind === "local" ? path : plan.sourcePath,
+      filename,
+    });
+    return { path, mimeType: file.type || null, previewDataUrl: null };
+  }
+  if (plan.transport === "chunked") {
+    const upload = api.stageBrowserAttachment;
+    if (!upload) throw new Error("Browser upload is unavailable.");
+    const result = await withChatPin(pin, (chatPin) => upload({
+      file, filename, canRetry: pin ? canRetry : undefined, cancelled,
+    }, chatPin));
+    rememberDraftAttachmentSource(result.path, { kind: "browser", filename, file });
+    return { ...result, previewDataUrl: null };
+  }
+  return stageAttachmentBytesFromFile({ api, file, filename: sourceName, requiresHeicConversion, pin, canRetry, holdOnDevice });
+}

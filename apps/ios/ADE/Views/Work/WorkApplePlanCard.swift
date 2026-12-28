@@ -149,6 +149,7 @@ struct WorkApplePlanTile: View {
 
 struct WorkApplePlanCard: View {
   let card: WorkApplePlanCardModel
+  let provider: String?
   let busy: Bool
   /// Ceiling for the whole card; the list scrolls inside it. 0 until measured.
   var maxCardHeight: CGFloat = 0
@@ -197,6 +198,7 @@ struct WorkApplePlanCard: View {
 
   init(
     card: WorkApplePlanCardModel,
+    provider: String?,
     busy: Bool,
     maxCardHeight: CGFloat = 0,
     onAnswer: @escaping @MainActor ([String: AgentChatInputAnswerValue]) async -> Bool,
@@ -209,6 +211,7 @@ struct WorkApplePlanCard: View {
   ) {
     // The person is holding the iPhone the card talks about.
     self.card = UIDevice.current.userInterfaceIdiom == .phone ? card.onThisIphone(macName: macName) : card
+    self.provider = provider
     self.busy = busy
     self.maxCardHeight = maxCardHeight
     self.onAnswer = onAnswer
@@ -277,13 +280,11 @@ struct WorkApplePlanCard: View {
   private var regular: Bool { sizeClass == .regular }
   private var question: String { WorkApplePlanWords.question(card) }
   private var mainInk: (fill: Color, label: Color) { WorkPromptCard.mainInk(colorScheme) }
-  /// A scout asks by name; any other agent's card says what it asks.
-  private var askerLine: String? {
+  private var askerLine: String {
     if let info = card.asksWhere, info.helper {
       return info.askerName.map { "\($0), a helper" } ?? "A helper asks"
     }
-    guard let name = scoutAvatar?.name, !name.isEmpty else { return card.asksWhere == nil ? nil : "Your agent asks" }
-    return "\(name) asks"
+    return workCardAskerLine(scoutAvatar, provider: provider)
   }
   /// A helper is not the scout this chat belongs to: no face for it.
   private var asker: CtoBotAvatarContext? { card.asksWhere?.helper == true ? nil : scoutAvatar }
@@ -307,7 +308,7 @@ struct WorkApplePlanCard: View {
 
   private var bodyHeight: CGFloat {
     let budget = maxCardHeight > 0 ? maxCardHeight : 520
-    let top = showsScene ? WorkPromptCard.sceneHeight + Self.footerGap : askerLine == nil ? 0 : askerHeight + Self.footerGap
+    let top = (showsScene ? WorkPromptCard.sceneHeight : askerHeight) + Self.footerGap
     let cap = max(64, budget - top - footerHeight - Self.footerGap - Self.padding * 2)
     guard let measuredBody else { return cap }
     return max(1, min(measuredBody, cap))
@@ -324,7 +325,7 @@ struct WorkApplePlanCard: View {
   private var choices: some View {
     VStack(alignment: .leading, spacing: Self.footerGap) {
       if showsScene {
-        WorkPromptScene(asker: askerLine ?? "Your agent asks", provider: nil, closeLabel: "Close without answering", busy: locked, onClose: close) {
+        WorkPromptScene(asker: askerLine, provider: provider, closeLabel: "Close without answering", busy: locked, onClose: close) {
           if card.asksWhere?.kind == .mac {
             WorkMacArt()
           } else {
@@ -332,9 +333,9 @@ struct WorkApplePlanCard: View {
           }
         }
         .environment(\.ctoBotAvatar, asker)
-      } else if let askerLine {
+      } else {
         HStack(spacing: 8) {
-          WorkPromptAsker(line: askerLine, provider: nil).environment(\.ctoBotAvatar, asker)
+          WorkPromptAsker(line: askerLine, provider: provider).environment(\.ctoBotAvatar, asker)
           Spacer(minLength: 0)
           if let close { closeButton(close) }
         }

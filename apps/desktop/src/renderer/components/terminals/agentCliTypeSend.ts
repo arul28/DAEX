@@ -1,4 +1,4 @@
-import type { OpenProjectBinding } from "../../../shared/types";
+import type { AgentChatLocalFileRef, OpenProjectBinding } from "../../../shared/types";
 import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 import { REMOTE_RUNTIME_MANUALLY_DISCONNECTED_MESSAGE } from "../../../shared/types/remoteRuntime";
 import { requireChatPin } from "../chat/chatMachinePin";
@@ -53,16 +53,30 @@ export async function sendAgentCliText(args: {
   sessionId: string;
   text: string;
   clientMessageId: string;
+  steer?: boolean;
+  attachments?: AgentChatLocalFileRef[];
   /** The CLI's machine. No machine known: the send fails here, never on the tab's machine. */
   pin: OpenProjectBinding | null;
 }): Promise<AgentCliTypeSendResult> {
-  const api = typeof window !== "undefined" ? window.ade?.agentChat?.typeIntoCli : undefined;
-  if (typeof api !== "function") return { kind: "failed", error: `This ${BRAND.NAME} cannot type into a CLI session.` };
+  const api = typeof window !== "undefined" ? window.ade?.agentChat : undefined;
+  if (!api) return { kind: "failed", error: `This ${BRAND.NAME} cannot type into a CLI session.` };
   try {
-    const result = await api({
+    if (args.steer) {
+      await api.steer({
+        sessionId: args.sessionId,
+        text: args.text,
+        attachments: args.attachments,
+        clientSendId: args.clientMessageId,
+        dispatchMode: "inline",
+        sentByUser: true,
+      }, requireChatPin(args.pin));
+      return { kind: "typed" };
+    }
+    const result = await api.typeIntoCli({
       sessionId: args.sessionId,
       text: args.text,
       clientMessageId: args.clientMessageId,
+      attachments: args.attachments,
     }, requireChatPin(args.pin));
     if (result.outcome === "delivered" || result.outcome === "held") return { kind: "typed" };
     if (result.outcome === "ended") return { kind: "ended" };

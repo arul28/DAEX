@@ -2970,15 +2970,12 @@ struct WorkRootListScreen: View, Equatable {
       .id(route.openId)
     } else if let remoteTerminal = route.remoteTerminal {
       // Another machine's terminal: it streams from its own machine.
-      TerminalSessionScreen(
-        session: remoteTerminal.session,
-        laneName: workSessionLaneDisplayName(remoteTerminal.session, lanes: lanes),
-        leading: remoteTerminalLeadingControl(inColumn: inColumn),
-        remoteTerminal: remoteTerminal
-      )
-      .machineVersionGate(laneId: remoteTerminal.session.laneId, onLeave: inColumn ? { duoClearSelection() } : nil)
-      .environmentObject(syncService)
-      .id(route.openId)
+      terminalDestination(remoteTerminal.session, context: remoteTerminal.commandContext, inColumn: inColumn)
+        .machineVersionGate(machineKey: remoteTerminal.machineKey, onLeave: inColumn ? { duoClearSelection() } : nil)
+        .environment(\.workSessionActionsMenu, sessionActionsProvider)
+        .environmentObject(syncService)
+        .environmentObject(dictationController)
+        .id(route.openId)
     } else {
       focusedSessionDestinationView(route, inColumn: inColumn)
     }
@@ -3001,29 +2998,11 @@ struct WorkRootListScreen: View, Equatable {
   private func phoneLaunchTerminalView(_ session: TerminalSessionSummary, handOver: WorkPhoneLaunchHandOver, inColumn: Bool) -> some View {
     switch phoneLaunchTerminalOpening(handOver, session: session) {
     case .focused:
-      WorkSessionDestinationView(
-        sessionId: session.id,
-        initialOpeningPrompt: nil,
-        initialSession: session,
-        initialChatSummary: nil,
-        isLive: workDestinationIsLive(sessionId: session.id, remoteChat: nil),
-        navigationChrome: inColumn ? .column : .pushedDetail,
-        lanes: workOrderedLanes.isEmpty ? lanes : workOrderedLanes,
-        duoPane: inColumn ? duoPane : nil,
-        duoPaneOpen: inColumn && duoPane.isOpen,
-        duoShowsSidebar: inColumn && duoShowsSessionList,
-        onDuoToggleSidebar: inColumn ? { toggleDuoSessionsColumn() } : nil,
-        onDuoBack: inColumn ? { duoClearSelection() } : nil
-      )
+      terminalDestination(session, context: nil, inColumn: inColumn)
     case .streamed(let remote):
-      TerminalSessionScreen(
-        session: remote.session,
-        laneName: workSessionLaneDisplayName(remote.session, lanes: lanes),
-        leading: remoteTerminalLeadingControl(inColumn: inColumn),
-        remoteTerminal: remote
-      )
-      .machineVersionGate(machineKey: remote.machineKey, onLeave: inColumn ? { duoClearSelection() } : nil)
-      .environmentObject(syncService)
+      terminalDestination(remote.session, context: remote.commandContext, inColumn: inColumn)
+        .machineVersionGate(machineKey: remote.machineKey, onLeave: inColumn ? { duoClearSelection() } : nil)
+        .environmentObject(syncService)
     case .throughRow(let laneId):
       ADEEmptyStateView(symbol: "terminal", title: "CLI started", message: "It runs on its machine.", centered: true) {
         Button {
@@ -3041,13 +3020,24 @@ struct WorkRootListScreen: View, Equatable {
     }
   }
 
-  private func remoteTerminalLeadingControl(inColumn: Bool) -> TerminalLeadingControl {
-    guard inColumn else { return .back }
-    if duoShowsSessionList { return .none }
-    return .showChats {
-      ADEHaptics.light()
-      toggleDuoSessionsColumn()
-    }
+  private func terminalDestination(
+    _ session: TerminalSessionSummary, context: WorkChatCrossProjectContext?, inColumn: Bool
+  ) -> some View {
+    WorkSessionDestinationView(
+      sessionId: session.id,
+      initialOpeningPrompt: nil,
+      initialSession: session,
+      initialChatSummary: nil,
+      isLive: workDestinationIsLive(sessionId: session.id, remoteChat: context),
+      navigationChrome: inColumn ? .column : .pushedDetail,
+      lanes: workOrderedLanes.isEmpty ? lanes : workOrderedLanes,
+      crossProjectContext: context,
+      duoPane: inColumn ? duoPane : nil,
+      duoPaneOpen: inColumn && duoPane.isOpen,
+      duoShowsSidebar: inColumn && duoShowsSessionList,
+      onDuoToggleSidebar: inColumn ? { toggleDuoSessionsColumn() } : nil,
+      onDuoBack: inColumn ? { duoClearSelection() } : nil
+    )
   }
 
   /// Another computer's chat, read from that computer's roster. The list's
@@ -3111,9 +3101,17 @@ struct WorkRootListScreen: View, Equatable {
     ))
     // The chat's ⋯ is the list row's own menu (Select aside), wired to the
     // same actions, so the two can never offer different things.
-    .environment(\.workSessionActionsMenu, WorkSessionActionsMenuProvider { session in
-      sessionListRow(
-        mergedSessions.first(where: { $0.id == session.id }) ?? session,
+    .environment(\.workSessionActionsMenu, sessionActionsProvider)
+    .environmentObject(syncService)
+    .environmentObject(dictationController)
+  }
+
+  private var sessionActionsProvider: WorkSessionActionsMenuProvider {
+    WorkSessionActionsMenuProvider { session in
+      // A streamed terminal can share its id with the focused checkout.
+      let row = isChatSession(session) ? mergedSessions.first(where: { $0.id == session.id }) : nil
+      return sessionListRow(
+        row ?? session,
         compact: false,
         showsLaneIdentity: true,
         // Read live, not from the list's copy: the open chat observes the push
@@ -3127,9 +3125,7 @@ struct WorkRootListScreen: View, Equatable {
         place: syncService.place(ofSession: session.id),
         openLead: .some(session.lead)
       )
-    })
-    .environmentObject(syncService)
-    .environmentObject(dictationController)
+    }
   }
 
   /// The chat a route shows, or the chat a start this phone ran handed over.

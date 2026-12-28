@@ -2203,9 +2203,16 @@ machine (`cliSessionLifecycle.ts`).
 (`agentCliSessionActions.ts`), running on the terminal's machine. Plain shells
 are refused with a pointer to `daex terminal write`.
 
+The Desktop and Web prompt box, `daex chat send --attach <path>`
+(`chat.messageSession`) and `chat.steer` share the same attachment handling.
+Relative paths resolve in the CLI's lane on its machine. The composer uploads
+local files and pasted images to that machine first. The host copies files
+from the project into the lane's attachment store when needed and appends
+quoted `@path` references to the prompt. A queued send keeps those references.
+
 | Command | On a tracked agent CLI |
 | --- | --- |
-| `send` | Typed at a free prompt (`deliverWakeToSession`); busy → a durable queued wait (`delivery: "queued"`, cancel with `daex chat wait --cancel`). No attachments. |
+| `send` | Typed at a free prompt (`deliverWakeToSession`); busy → a durable queued wait (`delivery: "queued"`, cancel with `daex chat wait --cancel`). |
 | `steer` | Typed now, even mid-turn. |
 | `interrupt` | Presses the CLI's own stop key (`pty/agentCliKeys.ts`): Esc; Esc twice for OpenCode and Devin; Ctrl-C for Cursor, Copilot and Grok. Nothing at a free prompt. |
 | `restart` | Stops, waits up to 5 s, resumes in the same row. |

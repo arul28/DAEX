@@ -5,15 +5,24 @@ import AVKit
 let workChatBottomAnchorSpacerHeight: CGFloat = 1
 let workChatContentBottomGutterHeight: CGFloat = 2
 let workChatSubagentActivePopupHeight: CGFloat = 34
-/// The composer chip strip. Its capsules declare `minHeight: 44` for the touch
-/// target, so the row that holds them has to be 44 too — pinning it to 34 was
-/// what squeezed the PR chip's label into an ellipsis.
+/// Layout height of the composer chip strip, excluding the gap below it.
 let workChatComposerChipRowHeight: CGFloat = 32
 /// Gap between the floating badge chip row (and the jump-to-latest button in
 /// line with it) and the top of the composer.
 let workChatFloatingBadgeRowBottomPadding: CGFloat = 6
 /// Space between the composer card and the bottom safe-area edge.
 let workChatComposerBottomGap: CGFloat = 4
+
+extension View {
+  /// Keep the draft, attachment uploads and focus state mounted. Only the
+  /// terminal reserves the hidden bar's height to keep its PTY size stable.
+  func workComposerHidden(_ hidden: Bool, reserveSpace: Bool = false) -> some View {
+    frame(height: hidden && !reserveSpace ? 0 : nil)
+      .opacity(hidden ? 0 : 1)
+      .allowsHitTesting(!hidden)
+      .accessibilityHidden(hidden)
+  }
+}
 
 private struct WorkCompactEdgeRailKey: EnvironmentKey {
   static let defaultValue = false
@@ -2575,37 +2584,27 @@ struct WorkChatSessionView: View, Equatable {
     )
   }
 
-  private var pendingCardBudget: WorkPendingCardBudget {
-    let sections = pendingSections
-    let state = pendingStrip.resolved(for: sections)
-    let selected = state.expanded.flatMap { state.selected[$0] }
-    let secondary: CGFloat = sections.bothCoexist ? 44 : 0
-    let height = chatSurfaceHeight
-    let preferred: CGFloat
-    if let selected,
-       case .question(let model)? = pendingInputs.first(where: { pendingInputIdentity($0) == selected }),
-       model.applePlanCard != nil {
-      preferred = workApplePlanMaxHeight(chatSurfaceHeight: height, secondaryHeaderReserve: secondary)
-    } else {
-      preferred = workPendingInputMaxHeight(chatSurfaceHeight: height, secondaryHeaderReserve: secondary)
-    }
-
-    guard selected != nil else { return WorkPendingCardBudget(cardMaxHeight: preferred) }
-    let blocked = composerBlockedNotice != nil
-    let empty = blocked && !isChatReconnectingOrOffline && !jumpToLatestVisible
+  private var composerPillRowEmpty: Bool {
+    composerFeedback == nil && !isChatReconnectingOrOffline && !jumpToLatestVisible
       && !showsComposerBadgeChips && !badgeRowHasContent
+  }
+
+  private var pendingCardBudget: WorkPendingCardBudget {
+    let blocked = composerBlockedNotice != nil
+    let hidden = hasPendingInputGate
     return workPendingCardBudget(
-      usableHeight: height, preferred: preferred, composerHeight: composerBaseHeight,
+      pendingInputs, identity: pendingInputIdentity, strip: pendingStrip,
+      height: chatSurfaceHeight, composerHeight: hidden ? 0 : composerBaseHeight,
       bottomGap: compactRailAligned ? DuoEdgeBar.bottomInset : workChatComposerBottomGap,
-      secondaryHeaderReserve: secondary, noticeHeight: blocked ? blockedNoticeHeight : nil,
-      emptyPillRow: empty
+      noticeHeight: blocked ? blockedNoticeHeight : nil,
+      emptyPillRow: blocked && composerPillRowEmpty,
+      hasPillRow: !(hidden && composerPillRowEmpty)
     )
   }
 
   // The notice and the expanded card must use the same preferred size,
   // including when an Apple plan takes the place of a standard question.
   var pendingInputMaxHeight: CGFloat { pendingCardBudget.cardMaxHeight }
-  var applePlanMaxHeight: CGFloat { pendingCardBudget.cardMaxHeight }
 
   var bulkAcceptScope: WorkBulkAccept.Scope? {
     guard pendingInputAnswerable, thread.key.sessionId == session.id else { return nil }
@@ -2622,16 +2621,11 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   var hasPendingInputGate: Bool {
-    workChatComposerBlocksFreeformInput(
-      pendingInputCount: pendingInputs.filter(\.blocksComposer).count,
-      sessionStatus: sessionStatus
-    )
+    workChatComposerBlocksFreeformInput(pendingInputs)
   }
 
   var composerPlaceholderText: String {
-    // A scout's thread names the scout, unless a prompt above is waiting.
-    if let named = ctoLive?.composerPlaceholder, !hasPendingInputGate, pendingInputs.isEmpty { return named }
-    return workChatComposerPlaceholder(pendingInputs: pendingInputs, sessionStatus: sessionStatus)
+    ctoLive?.composerPlaceholder ?? "Type to vibecode..."
   }
 
   /// A card that asks for the person, and whether it can be answered now. Both
@@ -2826,8 +2820,6 @@ struct WorkChatSessionView: View, Equatable {
     (frame?.hasOlderHistory ?? false) && onLoadOlderTranscript != nil
   }
 
-  /// One derivation for all three composer gates. See `WorkComposerInputGate`
-  /// for why attaching is NOT the same question as typing.
   var composerInputGate: WorkComposerInputGate {
     workChatComposerInputGate(
       canComposeMessages: canComposeMessages,
@@ -2843,12 +2835,6 @@ struct WorkChatSessionView: View, Equatable {
     // a turn is running, except when a blocking pending-input card is open —
     // those replies must go through the structured card the runtime is awaiting.
     composerInputGate.canCompose
-  }
-
-  /// Attaching survives a blocking question; the staged files ride the next
-  /// user turn rather than the structured answer.
-  var canAttach: Bool {
-    composerInputGate.canAttach
   }
 
   var canSend: Bool {
@@ -3666,7 +3652,7 @@ struct WorkChatSessionView: View, Equatable {
   /// while the chat waits on the person (a question, approval or permission
   /// is open). A turn can end with its prompt still open: a Claude
   /// background turn (`claude-idle-…`) ended by a sleep and a wake keeps the
-  /// card, and the composer says "Answer the prompt above".
+  /// card open and the composer hidden until the person answers.
   var sponsoredSlotTurn: CloudSponsoredTurn? {
     guard sponsoredChatShowsCards, !showsStreamingStatus, cloudHeld?.messages.isEmpty ?? true, pendingInputs.isEmpty,
           let turn = cloudSponsoredLastFinishedTurn(
@@ -4332,7 +4318,7 @@ struct WorkChatSessionView: View, Equatable {
 
       leadWorkingFooter
 
-      composerControls(collapseEmptyRow: budget.collapseEmptyRow)
+      composerControls(collapseEmptyRow: budget.collapseEmptyRow || (hasPendingInputGate && composerPillRowEmpty))
     }
   }
 
@@ -4429,7 +4415,6 @@ struct WorkChatSessionView: View, Equatable {
             dictationTargetId: "work-chat:\(session.id)",
             composerPlaceholder: composerPlaceholderText,
             canCompose: canCompose,
-            canAttach: canAttach,
             canSend: canSend && !composerSettingMutationInFlight,
             attachmentsAvailable: attachmentsAvailable,
             // A chat on a sleeping ADE Cloud computer takes files too: they go
@@ -4457,9 +4442,13 @@ struct WorkChatSessionView: View, Equatable {
             hostHasProviderProfiles: hostHasProviderProfiles
           )
           .equatable()
+          .workComposerHidden(hasPendingInputGate)
+          .onChange(of: hasPendingInputGate) { _, hidden in
+            if hidden { composerDraftRef.state?.isFocused = false }
+          }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-          guard height > 0, abs(composerBaseHeight - height) > 0.5 else { return }
+          guard !hasPendingInputGate, height > 0, abs(composerBaseHeight - height) > 0.5 else { return }
           adeWithoutAnimation { composerBaseHeight = height }
         }
       }
@@ -5716,19 +5705,47 @@ struct WorkPendingCardBudget {
   var collapseEmptyRow = false
 }
 
-/// Start with the pill row present on every pass. Neither the visible height
-/// of the capped notice nor the resulting card height feeds back into layout.
+/// Only the enclosing surface and controls outside the card constrain its
+/// height. Measuring the remaining transcript would create a feedback loop.
+func workPendingCardBudget(
+  _ pendingInputs: [WorkPendingInputItem], identity pendingInputIdentity: (WorkPendingInputItem) -> String,
+  strip pendingStrip: WorkPendingStripState, height: CGFloat, composerHeight: CGFloat,
+  bottomGap: CGFloat, noticeHeight: CGFloat? = nil, emptyPillRow: Bool = false, hasPillRow: Bool = true
+) -> WorkPendingCardBudget {
+  let sections = WorkPendingSections(pendingInputs, identity: pendingInputIdentity)
+  let state = pendingStrip.resolved(for: sections)
+  let selected = state.expanded.flatMap { state.selected[$0] }
+  let secondary: CGFloat = sections.bothCoexist ? 44 : 0
+  let preferred: CGFloat
+  if let selected,
+     case .question(let model)? = pendingInputs.first(where: { pendingInputIdentity($0) == selected }),
+     model.applePlanCard != nil {
+    preferred = workApplePlanMaxHeight(chatSurfaceHeight: height, secondaryHeaderReserve: secondary)
+  } else {
+    preferred = workPendingInputMaxHeight(chatSurfaceHeight: height, secondaryHeaderReserve: secondary)
+  }
+  guard selected != nil else { return WorkPendingCardBudget(cardMaxHeight: preferred) }
+  return workPendingCardBudget(
+    usableHeight: height, preferred: preferred, composerHeight: composerHeight,
+    bottomGap: bottomGap, secondaryHeaderReserve: secondary, noticeHeight: noticeHeight,
+    emptyPillRow: emptyPillRow, hasPillRow: hasPillRow
+  )
+}
+
+/// A chat may collapse an empty pill row for a notice or a gate. Terminals never
+/// render that row, so they reserve neither its height nor its gap.
 func workPendingCardBudget(
   usableHeight: CGFloat, preferred: CGFloat, composerHeight: CGFloat,
-  bottomGap: CGFloat, secondaryHeaderReserve: CGFloat, noticeHeight: CGFloat?, emptyPillRow: Bool
+  bottomGap: CGFloat, secondaryHeaderReserve: CGFloat, noticeHeight: CGFloat?, emptyPillRow: Bool,
+  hasPillRow: Bool = true
 ) -> WorkPendingCardBudget {
   let gap: CGFloat = 10
   let header: CGFloat = 36 + 4
-  let pill = workChatComposerChipRowHeight + gap
+  let pill = hasPillRow ? workChatComposerChipRowHeight + gap : 0
   let fixed = header + secondaryHeaderReserve + composerHeight + bottomGap + gap
   let room = usableHeight - fixed - pill
   guard let noticeHeight else { return WorkPendingCardBudget(cardMaxHeight: min(preferred, max(1, room))) }
-  let collapse = emptyPillRow && noticeHeight + gap + preferred > room
+  let collapse = hasPillRow && emptyPillRow && noticeHeight + gap + preferred > room
   let available = room + (collapse ? pill : 0) - gap
   // Aim for two 48 pt rows, then scroll the notice. If visible pills leave
   // less than 80 pt, keep a header-sized scroll target for the question.
@@ -5927,9 +5944,6 @@ private struct WorkChatComposerCard: View, Equatable {
   let dictationTargetId: String
   let composerPlaceholder: String
   let canCompose: Bool
-  /// Staging files stays live while `canCompose` is false for a pending
-  /// question. See `WorkComposerInputGate`.
-  let canAttach: Bool
   let canSend: Bool
   let attachmentsAvailable: Bool
   let canUploadAttachments: Bool
@@ -5967,7 +5981,6 @@ private struct WorkChatComposerCard: View, Equatable {
       && lhs.dictationTargetId == rhs.dictationTargetId
       && lhs.composerPlaceholder == rhs.composerPlaceholder
       && lhs.canCompose == rhs.canCompose
-      && lhs.canAttach == rhs.canAttach
       && lhs.canSend == rhs.canSend
       && lhs.attachmentsAvailable == rhs.attachmentsAvailable
       && lhs.canUploadAttachments == rhs.canUploadAttachments
@@ -6001,7 +6014,6 @@ private struct WorkChatComposerCard: View, Equatable {
       dictationTargetId: dictationTargetId,
       composerPlaceholder: composerPlaceholder,
       canCompose: canCompose,
-      canAttach: canAttach,
       canSend: canSend,
       attachmentsAvailable: attachmentsAvailable,
       canUploadAttachments: canUploadAttachments,
@@ -6044,9 +6056,6 @@ private struct WorkChatComposerDraftInput: View {
   let dictationTargetId: String
   let composerPlaceholder: String
   let canCompose: Bool
-  /// Files are not text: a blocking question leaves this true so the user can
-  /// attach while answering. See `WorkComposerInputGate`.
-  let canAttach: Bool
   let canSend: Bool
   let attachmentsAvailable: Bool
   let canUploadAttachments: Bool
@@ -6111,7 +6120,6 @@ private struct WorkChatComposerDraftInput: View {
   @State private var unresolvedRestoreKey: String?
   @State private var unresolvedRestoreSignature: String?
   @State private var stopMode: AgentChatStopMode = .stopAndClear
-  @State private var stopHapticToken = 0
   @State private var activeSendMode: WorkActiveSendMode = .inline
   /// Set when a send came back unsent. Drives the one retry row above the
   /// field; cleared by the next attempt and by a chat switch.
@@ -6345,7 +6353,7 @@ private struct WorkChatComposerDraftInput: View {
   /// numbered against the empty tray, so its `[Image #k]` would collide with
   /// the saved text's, and it could push a saved slot past the limit.
   private var canAttachNow: Bool {
-    canAttach && !restoringThisDraft
+    canCompose && !restoringThisDraft
   }
 
   private var sendEnabled: Bool {
@@ -6629,10 +6637,6 @@ private struct WorkChatComposerDraftInput: View {
     }
     .onChange(of: laneId) { _, _ in configureSuggestionController() }
     .onChange(of: chatSummary.offersSideChat) { _, _ in configureSuggestionController() }
-    // Focus goes back to the composer field only when it is actually editable.
-    // While a question is open the field is locked, so pushing focus there would
-    // raise a keyboard over a field that rejects every keystroke; the tray and
-    // the question card keep the screen instead.
     .workChatAttachmentPicker(
       isPresented: $presentedPicker.isPresenting(.photos),
       attachments: $inputAttachments,
@@ -6905,7 +6909,6 @@ private struct WorkChatComposerDraftInput: View {
       attachments: $inputAttachments,
       canCompose: canCompose && !settingsMutationInFlight,
       canAttach: canAttachNow && !settingsMutationInFlight,
-      attachHint: workChatComposerAttachHint(canCompose: canCompose, canAttach: canAttachNow),
       attachmentsAvailable: attachmentsAvailable,
       onDictate: { dictationCoordinator.requestStart() },
       draftsAvailable: draftsAvailable,
@@ -7125,9 +7128,29 @@ private struct WorkChatComposerDraftInput: View {
     let title = queueAwareStop
       ? WorkChatStopCapability.copy(mode: mode, jobCount: stopJobCount, childChatCount: activeChildChatCount).title
       : (interruptInFlight ? "Interrupting turn" : "Stop turn")
+    WorkComposerStopButton(interruptInFlight: interruptInFlight, title: title) {
+      await actions.interrupt(mode)
+    }
+    .adeInspectable(
+      "Work.Chat.Composer.StopButton",
+      metadata: [
+        "label": title,
+        "role": "button"
+      ]
+    )
+  }
+}
+
+struct WorkComposerStopButton: View {
+  let interruptInFlight: Bool
+  let title: String
+  let interrupt: @MainActor () async -> Void
+  @State private var stopHapticToken = 0
+
+  var body: some View {
     Button {
       stopHapticToken &+= 1
-      Task { await actions.interrupt(mode) }
+      Task { await interrupt() }
     } label: {
       ZStack {
         if interruptInFlight {
@@ -7149,13 +7172,6 @@ private struct WorkChatComposerDraftInput: View {
     .disabled(interruptInFlight)
     .accessibilityLabel(title)
     .sensoryFeedback(.impact(weight: .medium), trigger: stopHapticToken)
-    .adeInspectable(
-      "Work.Chat.Composer.StopButton",
-      metadata: [
-        "label": title,
-        "role": "button"
-      ]
-    )
   }
 }
 

@@ -9,6 +9,19 @@ import UIKit
 final class ADESwiftTermView: TerminalView {
   var holdScrollOnOutput = false
   var onLayout: (() -> Void)?
+  var onFocusChange: (() -> Void)?
+
+  override func becomeFirstResponder() -> Bool {
+    let accepted = super.becomeFirstResponder()
+    if accepted { onFocusChange?() }
+    return accepted
+  }
+
+  override func resignFirstResponder() -> Bool {
+    let resigned = super.resignFirstResponder()
+    if resigned { onFocusChange?() }
+    return resigned
+  }
 
   // Apps that enable mouse reporting (Claude Code, htop, …) scroll by
   // consuming wheel events, but SwiftTerm's iOS pan handler only synthesizes
@@ -109,6 +122,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   @Published private(set) var hasPainted = false
   @Published private(set) var subscribeError: String?
   @Published private(set) var ctrlArmed = false
+  @Published private(set) var hasKeyboardFocus = false
   @Published private(set) var bellPulse = 0
   /// Bumped when typed input is dropped because the host is unreachable.
   @Published private(set) var blockedInputPulse = 0
@@ -206,6 +220,18 @@ final class TerminalSessionController: NSObject, ObservableObject {
       guard let self else { return }
       await self.subscribeStream(sinceOffset: resumeOffset)
     }
+  }
+
+  func focusKeyboard() {
+    guard !hasExited else { return }
+    _ = terminalView?.becomeFirstResponder()
+  }
+
+  /// The host already restarted the agent. Rejoin its appended transcript
+  /// without issuing another resume command.
+  func reattachAfterRestart() {
+    hasExited = false
+    retrySubscribe()
   }
 
   func retrySubscribe() {
@@ -351,6 +377,15 @@ final class TerminalSessionController: NSObject, ObservableObject {
     view.keyboardAppearance = .dark
     view.changeScrollback(Self.scrollbackLines)
     view.installWheelPanGesture()
+    // A hardware keyboard can focus SwiftTerm without any keyboard-show
+    // notification. Read the settled responder after SwiftUI swaps inputs.
+    view.onFocusChange = { [weak self] in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        let focused = self.terminalView?.isFirstResponder == true
+        if self.hasKeyboardFocus != focused { self.hasKeyboardFocus = focused }
+      }
+    }
     view.onLayout = { [weak self] in
       self?.handleTerminalLayout()
     }
@@ -699,6 +734,12 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   #if DEBUG
+  func showPreview(_ text: String) {
+    handleStreamEvent(.hydrate(
+      text: text, replacing: true, startOffset: 0, endOffset: text.utf8.count, paintFromScreen: false
+    ))
+  }
+
   func handleStreamEventForTesting(_ event: TerminalStreamEvent) {
     readyToFeed = true
     handleStreamEvent(event)

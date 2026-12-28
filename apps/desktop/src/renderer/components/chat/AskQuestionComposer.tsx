@@ -39,12 +39,8 @@ import { isImeComposing } from "../../lib/imeComposition";
 /**
  * The ask-question surface, anchored in the composer.
  *
- * The card is not a card any more — it IS the composer. While a question
- * blocks, this replaces the textarea inside the same prompt-box frame (same
- * border, same radius, same width), so nothing shifts when the question
- * resolves back into a textarea. The old shape put an interactive card in the
- * transcript AND a second "answer in the card above" banner on a composer that
- * was already hard-locked: the composer was dead and wearing a sign saying so.
+ * A blocking question takes the textarea's place in the composer frame.
+ * Non-blocking questions sit above the live composer.
  *
  * Three behaviours here are load-bearing, each fixing a specific defect:
  *

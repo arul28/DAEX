@@ -1,49 +1,23 @@
 import { useSentPromptHistory } from "../chat/chatPromptHistory";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ArrowClockwise,
-  ArrowUp,
-  CloudSlash,
-  Keyboard,
-  PencilSimple,
-  SpinnerGap,
-  WarningCircle,
-  X,
-} from "@phosphor-icons/react";
+import { ArrowUp, Keyboard, Plus, SpinnerGap } from "@phosphor-icons/react";
+import { ActiveTurnSendButton, PendingSteerItem, type ActiveTurnSendCapability } from "../chat/AgentChatComposer";
 import type {
-  AgentChatSlashCommand,
   OpenProjectBinding,
-  TerminalResumeLaunchConfig,
   TerminalResumeProvider,
   TerminalRuntimeState,
 } from "../../../shared/types";
+import { type ActiveTurnSendMode, DEFAULT_ATTACHMENT_ONLY_PROMPT, inferAttachmentType, isHeicAttachment } from "../../../shared/types/chat";
+import { plainErrorText } from "../../lib/plainError";
+import { ActiveTurnStopButton } from "../chat/ActiveTurnStopButton";
+import { ChatAttachmentTray } from "../chat/ChatAttachmentTray";
+import { ChatAttachmentDropOverlay } from "../chat/ChatAttachmentDropOverlay";
+import { attachmentPlanRejection, planAttachmentStaging, readAttachmentStagingMode, stageComposerFile } from "../chat/chatAttachmentStaging";
+import { forgetBrowserAttachment } from "../chat/draftAttachmentSources";
+import { requireChatPin } from "../chat/chatMachinePin";
+import { LaneBranchComposerChip } from "../lanes/LaneBranchDrift";
 import { agentCliReadsFreePrompt } from "../../../shared/cliLaunch";
-import { CliLaunchChips } from "./CliLaunchChips";
-import {
-  composerFileSearchQuery,
-  composerTriggerSpansWholeDraft,
-  detectComposerTrigger,
-  replaceComposerTriggerSpan,
-  type ComposerTrigger,
-} from "../../../shared/composerTriggers";
-import {
-  ChatCommandMenu,
-  handleCommandMenuKeyDown,
-  type ChatCommandMenuHandle,
-  type ChatCommandMenuItem,
-  type ComposerPrSuggestion,
-} from "../chat/ChatCommandMenu";
-import { composerModelSuggestionsFor, initialModelMention } from "../chat/composerModelChip";
-import { searchComposerPullRequests } from "../chat/composerPrSearch";
-import { ensureRuntimeCatalogDescriptors } from "../shared/ModelPicker/modelCatalog";
-import { fetchSharedRuntimeCatalog } from "../shared/ModelPicker/sharedCatalogFetch";
-import { getSharedRuntimeCatalog } from "../shared/ModelPicker/runtimeCatalogCache";
-import { rememberMentionSuggestionLabels } from "../chat/mentionChipLabels";
-import { formatChatMentionToken, parsePersonMentionId } from "../../../shared/chatMentions";
-import { formatModelMentionToken, type ComposerModelSuggestion } from "../../../shared/modelMentions";
-import type { ChatMentionSuggestion } from "../../../shared/types/chatMentions";
-import { deriveConfiguredModelIds } from "../../lib/modelOptions";
-import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
+import { useCliComposerMenu } from "./useCliComposerMenu";
 import { ChatComposerShell } from "../chat/ChatComposerShell";
 import { useAppStore } from "../../state/appStore";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
@@ -58,7 +32,10 @@ import {
   cliInputHistoryVersion,
   cliInputQueueSummary,
   enqueueCliInput,
-  kickCliInputQueue,
+  readCliInputFiles,
+  writeCliInputFiles,
+  releaseCliInputBusy,
+  steerCliInput,
   readCliInputDraft,
   readCliInputHistory,
   removeCliInput,
@@ -72,22 +49,8 @@ import {
 } from "./cliInputBoxState";
 import { BRAND } from "../../../shared/brand";
 
-type CommandMenuAnchor = { top: number; left: number; bottom: number };
-
 const DRAFT_SAVE_DELAY_MS = 400;
-const NO_MODELS: ComposerModelSuggestion[] = [];
 const MAX_BOX_HEIGHT_PX = 180;
-
-function menuAnchor(element: HTMLElement | null): CommandMenuAnchor | null {
-  if (!element) return null;
-  const rect = element.getBoundingClientRect();
-  return { top: rect.top, bottom: rect.bottom, left: rect.left + 16 };
-}
-
-/** `@path` as the CLI reads it; a path with spaces is quoted so it stays one token. */
-function pathMention(path: string): string {
-  return /\s/.test(path) ? `@"${path}" ` : `@${path} `;
-}
 
 /**
  * Whether the CLI's machine is connected. Only a remote machine can be
@@ -120,21 +83,26 @@ export const CliInputModeToggle = memo(function CliInputModeToggle({ sessionId }
   const queue = useCliInputQueue(sessionId);
   const { waiting, needsAttention } = cliInputQueueSummary(queue);
   const boxOn = mode === "box";
-  const label = boxOn ? "Type in the terminal" : "Use the input box";
+  const label = boxOn ? "Hide box" : "Prompt box";
   return (
-    <SmartTooltip content={{ label, description: boxOn ? "Hide the input box and type straight into the CLI." : `Write in a ${BRAND.NAME} box with history, @ mentions (files, models, chats, PRs) and a queue; the terminal stays usable.` }}>
+    <SmartTooltip forceEnabled content={{ label, description: boxOn ? "Hide the input box and type straight into the CLI." : `Write in a ${BRAND.NAME} box with history, @ mentions (files, models, chats, PRs) and a queue; the terminal stays usable.` }}>
       <button
         type="button"
         aria-label={label}
         aria-pressed={boxOn}
-        onClick={() => setCliInputMode(boxOn ? "terminal" : "box")}
+        onClick={(event) => {
+          const surface = event.currentTarget.closest("[data-chat-appearance-root]");
+          setCliInputMode(boxOn ? "terminal" : "box");
+          if (boxOn) surface?.querySelector<HTMLTextAreaElement>(".xterm textarea")?.focus({ preventScroll: true });
+        }}
         className={cn(
-          "relative inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
-          boxOn ? "bg-fg/[0.08] text-fg/85" : "text-muted-fg/70 hover:bg-fg/[0.06] hover:text-fg/85",
+          "relative inline-flex h-6 shrink-0 items-center justify-center gap-1.5 rounded-md border border-fg/10 px-1 text-[11px] font-medium transition-colors min-[1100px]:@[640px]/cli-header:px-2",
+          boxOn ? "bg-fg/[0.08] text-fg/85" : "bg-fg/[0.03] text-fg/80 hover:bg-fg/[0.08]",
         )}
         data-testid="work-cli-input-mode-toggle"
       >
-        <Keyboard size={15} weight={boxOn ? "fill" : "regular"} />
+        <Keyboard size={13} weight={boxOn ? "fill" : "regular"} />
+        <span className="hidden min-[1100px]:@[640px]/cli-header:inline">{label}</span>
         {!boxOn && waiting > 0 ? (
           <span
             aria-hidden
@@ -160,75 +128,13 @@ function queueItemLabel(item: CliInputQueueItem, providerLabel: string, machineN
   return `Queued · sends when ${providerLabel} is free`;
 }
 
-function QueueRow({
-  item,
-  providerLabel,
-  machineName,
-  onEdit,
-  onCancel,
-  onRetry,
-}: {
-  item: CliInputQueueItem;
-  providerLabel: string;
-  machineName: string | null;
-  onEdit: (item: CliInputQueueItem) => void;
-  onCancel: (item: CliInputQueueItem) => void;
-  onRetry: (item: CliInputQueueItem) => void;
-}) {
-  const problem = item.state === "failed" || item.state === "unconfirmed";
-  const sending = item.state === "sending";
-  return (
-    <div className="flex min-w-0 items-start gap-2 px-3 py-1.5" data-testid="work-cli-input-queued">
-      <span className="mt-0.5 shrink-0">
-        {sending ? (
-          <SpinnerGap size={12} className="animate-spin text-sky-200/80" />
-        ) : item.state === "offline" ? (
-          <CloudSlash size={12} className="text-muted-fg/60" />
-        ) : problem ? (
-          <WarningCircle size={12} className="text-amber-300/90" />
-        ) : (
-          <span className="mt-[3px] block h-1.5 w-1.5 rounded-full bg-sky-300/70" />
-        )}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-[12px] text-fg/80">{item.text.split("\n")[0]}</div>
-        <div className={cn("truncate text-[10.5px]", problem ? "text-amber-200/80" : "text-muted-fg/55")}>
-          {queueItemLabel(item, providerLabel, machineName)}
-        </div>
-      </div>
-      {!sending ? (
-        <div className="flex shrink-0 items-center gap-0.5">
-          {problem ? (
-            <button
-              type="button"
-              aria-label="Send again"
-              onClick={() => onRetry(item)}
-              className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-fg/70 hover:bg-fg/[0.06] hover:text-fg/85"
-            >
-              <ArrowClockwise size={12} />
-            </button>
-          ) : null}
-          <button
-            type="button"
-            aria-label="Edit"
-            onClick={() => onEdit(item)}
-            className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-fg/70 hover:bg-fg/[0.06] hover:text-fg/85"
-          >
-            <PencilSimple size={12} />
-          </button>
-          <button
-            type="button"
-            aria-label="Remove from queue"
-            onClick={() => onCancel(item)}
-            className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-fg/70 hover:bg-fg/[0.06] hover:text-fg/85"
-          >
-            <X size={12} />
-          </button>
-        </div>
-      ) : null}
-    </div>
-  );
-}
+const QUEUE_STATUS = {
+  sending: "Sending…",
+  offline: "Offline",
+  unconfirmed: "Unconfirmed",
+  failed: "Failed",
+  queued: "Queued",
+} satisfies Record<CliInputQueueItem["state"], string>;
 
 /**
  * The ADE input box docked below a running agent CLI's terminal. Text goes
@@ -243,32 +149,96 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
   provider,
   providerLabel,
   runtimeState,
+  blocked,
   pin,
   autoFocus,
-  launch,
 }: {
   sessionId: string;
   laneId: string | null;
   provider: TerminalResumeProvider | null;
   providerLabel: string;
   runtimeState: TerminalRuntimeState;
+  blocked: boolean;
   /** The CLI's machine; null for the tab's own machine. Required on purpose. */
   pin: OpenProjectBinding | null;
   autoFocus: boolean;
-  /** What the CLI was launched with, for the model and permission chips. */
-  launch: TerminalResumeLaunchConfig | null;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const commandMenuRef = useRef<ChatCommandMenuHandle | null>(null);
   const [draft, setDraft] = useState(() => readCliInputDraft(sessionId));
-  const [commandMenuTrigger, setCommandMenuTrigger] = useState<ComposerTrigger | null>(null);
-  const [commandMenuAnchor, setCommandMenuAnchor] = useState<CommandMenuAnchor | null>(null);
-  const [slashCommands, setSlashCommands] = useState<AgentChatSlashCommand[]>([]);
+  const { menu, updateDraft, handleMenuKey, closeMenu, placeCaret } = useCliComposerMenu({
+    sessionId, laneId, provider, pin, draft, setDraft, textareaRef,
+  });
+  useEffect(() => {
+    if (blocked) closeMenu();
+  }, [blocked, closeMenu]);
   const queue = useCliInputQueue(sessionId);
   const { offline, machineName } = useCliMachineOffline(pin);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
+  const busy = runtimeState === "running";
+  const canSteer = busy && !blocked && !offline && !!pin;
+  const capability = useMemo<ActiveTurnSendCapability>(() => ({
+    modes: ["queue", "inline"],
+    defaultMode: "queue",
+    agentLabel: providerLabel,
+    interruptContinues: false,
+  }), [providerLabel]);
+  const [sendMode, setSendMode] = useState<ActiveTurnSendMode>(capability.defaultMode);
+  const effectiveMode = canSteer ? sendMode : "queue";
+  const [interrupting, setInterrupting] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(0);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const fileKey = `${pinKey}:${sessionId}`;
+  const [files, setFiles] = useState(() => readCliInputFiles(fileKey));
+  useEffect(() => writeCliInputFiles(fileKey, files), [fileKey, files]);
+
+  const attach = async (picked: File[]) => {
+    if (!picked.length) return;
+    const cancelled = () => !mounted.current || pinRef.current?.key !== pinKey;
+    setUploading((count) => count + 1);
+    try {
+      const target = requireChatPin(pin);
+      const mode = await readAttachmentStagingMode(target);
+      for (const file of picked) {
+        if (cancelled()) return;
+        const sourceName = file.name || "clipboard.png";
+        const requiresHeicConversion = isHeicAttachment(sourceName, file.type);
+        const plan = planAttachmentStaging({
+          mode,
+          sourcePath: window.ade.project?.getDroppedPath?.(file),
+          requiresByteConversion: requiresHeicConversion,
+        });
+        const rejection = attachmentPlanRejection(plan, sourceName, file.size);
+        if (rejection) throw new Error(rejection);
+        const staged = await stageComposerFile({
+          api: window.ade.agentChat, file, plan, pin: target, sourceName, requiresHeicConversion,
+          cancelled, canRetry: () => !cancelled(),
+        });
+        forgetBrowserAttachment(staged.path);
+        if (cancelled()) return;
+        const type = inferAttachmentType(staged.path, staged.mimeType);
+        setFiles((current) => [...current, { path: staged.path, type }]);
+      }
+    } catch (error) {
+      if (!cancelled()) showToast({ title: "Couldn't attach file", message: plainErrorText(error, "Try again."), tone: "error" });
+    } finally {
+      setUploading((count) => count - 1);
+    }
+  };
+
+  const interrupt = async () => {
+    if (interrupting) return;
+    setInterrupting(true);
+    try {
+      await window.ade.agentChat.interrupt({ sessionId, mode: "stop_only" }, requireChatPin(pin));
+    } catch (error) {
+      showToast({ title: "Couldn't interrupt the turn", message: plainErrorText(error, "Try again."), tone: "error" });
+    } finally {
+      setInterrupting(false);
+    }
+  };
 
   // History recall: index into the sent texts, newest last; null = editing the draft.
   const historyRef = useRef<string[]>([]);
@@ -283,13 +253,15 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
   useEffect(() => {
     // The box shows only while this CLI's project is the active tab, so this
     // is its project; queued sends keep it after the box unmounts.
-    setCliInputRoute(sessionId, { pin: pinRef.current, offline, onDelivered: sentPromptHistory.record, ...(pinRef.current ? {} : { projectKey }) });
-  }, [offline, pinKey, projectKey, sentPromptHistory, sessionId]);
+    setCliInputRoute(sessionId, { pin: pinRef.current, offline, busy: busy || blocked, onDelivered: sentPromptHistory.record, ...(pinRef.current ? {} : { projectKey }) });
+  }, [blocked, busy, offline, pinKey, projectKey, sentPromptHistory, sessionId]);
 
-  // A CLI that changes state (a turn ended) may have a free prompt now.
+  useEffect(() => () => releaseCliInputBusy(sessionId), [sessionId]);
+  const mounted = useRef(true);
   useEffect(() => {
-    if (runtimeState !== "running") kickCliInputQueue(sessionId);
-  }, [runtimeState, sessionId]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   // Draft saved shortly after typing stops, so a keystroke is not a storage write.
   const draftRef = useRef(draft);
@@ -322,100 +294,6 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
     return () => clearTimeout(timer);
   }, [autoFocus]);
 
-  useEffect(() => {
-    let cancelled = false;
-    setSlashCommands([]);
-    if (!provider || !laneId) return () => {
-      cancelled = true;
-    };
-    const args = { laneId, provider };
-    const currentPin = pinRef.current;
-    if (!currentPin) {
-      setSlashCommands([]);
-      return undefined;
-    }
-    void window.ade.agentChat.slashCommands(args, currentPin)
-      .then((commands) => {
-        if (!cancelled) setSlashCommands(commands.filter((command) => command.source !== "local"));
-      })
-      .catch(() => {
-        if (!cancelled) setSlashCommands([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [laneId, pinKey, provider]);
-
-  const searchFiles = useCallback(async (query: string) => {
-    const trimmed = composerFileSearchQuery(query).trim();
-    if (!laneId || !trimmed) return [];
-    const args = { workspaceId: laneId, query: trimmed, limit: 40, allowComposerPrefixFallback: true, includeDirectories: true };
-    const currentPin = pinRef.current;
-    if (!currentPin) return [];
-    const hits = await window.ade.files.quickOpen(args, currentPin);
-    return hits.map((hit) => ({ path: hit.path, ...(hit.isDirectory ? { isDirectory: true as const } : {}) }));
-  }, [laneId]);
-
-  // The chat's other @ kinds (chats, lanes, terminals, PRs, machines, MCP):
-  // a token here, expanded into a facts block when the CLI is sent the text.
-  const searchMentions = useCallback(async (query: string): Promise<ChatMentionSuggestion[]> => {
-    const currentPin = pinRef.current;
-    if (!currentPin) return [];
-    try {
-      const result = await window.ade.agentChat.listMentionSuggestions?.(
-        { query: query.trim(), excludeSessionId: sessionId },
-        currentPin,
-      );
-      const suggestions = result?.suggestions ?? [];
-      rememberMentionSuggestionLabels(suggestions);
-      return suggestions;
-    } catch {
-      return [];
-    }
-  }, [sessionId]);
-
-  const searchPullRequests = useCallback(async (query: string): Promise<ComposerPrSuggestion[]> => {
-    const currentPin = pinRef.current;
-    return currentPin ? await searchComposerPullRequests(currentPin, query) : [];
-  }, []);
-
-  // Models the CLI's machine can start, read once per machine when an @ menu
-  // first opens. Kept with the machine's key so another machine's list never shows.
-  const [loadedModels, setLoadedModels] = useState<{ key: string; options: ComposerModelSuggestion[] } | null>(null);
-  const modelsRequestedForRef = useRef<string | null>(null);
-  const atMenuOpen = commandMenuTrigger?.type === "at";
-  useEffect(() => {
-    const currentPin = pinRef.current;
-    if (!atMenuOpen || !currentPin || modelsRequestedForRef.current === currentPin.key) return;
-    const key = currentPin.key;
-    modelsRequestedForRef.current = key;
-    let cancelled = false;
-    let settled = false;
-    // Like the chat composer: load the machine's runtime catalog first, so a
-    // model's reasoning levels (and its default effort) are known.
-    const catalogReady = getSharedRuntimeCatalog(key)
-      ? Promise.resolve()
-      : fetchSharedRuntimeCatalog({ scopeKey: key, mode: "cached", pin: currentPin }).then(() => undefined, () => undefined);
-    void Promise.all([window.ade.ai.getStatus({}, currentPin), catalogReady])
-      .then(([status]) => {
-        settled = true;
-        if (cancelled) return;
-        ensureRuntimeCatalogDescriptors(key, true);
-        setLoadedModels({ key, options: composerModelSuggestionsFor(deriveConfiguredModelIds(status ?? null), key) });
-      })
-      .catch(() => {
-        settled = true;
-        if (modelsRequestedForRef.current === key) modelsRequestedForRef.current = null;
-      });
-    return () => {
-      cancelled = true;
-      // A read cut off before it answered is asked again on the next open.
-      if (!settled && modelsRequestedForRef.current === key) modelsRequestedForRef.current = null;
-    };
-  }, [atMenuOpen, pinKey]);
-  const modelOptions = loadedModels && loadedModels.key === pinKey ? loadedModels.options : NO_MODELS;
-  const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents({ hydrate: false });
-
   // Auto-grow from one line, capped so the terminal keeps the room.
   useEffect(() => {
     const el = textareaRef.current;
@@ -424,69 +302,11 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
     el.style.height = `${Math.min(el.scrollHeight, MAX_BOX_HEIGHT_PX)}px`;
   }, [draft]);
 
-  const placeCaret = useCallback((caret: number) => {
-    requestAnimationFrame(() => {
-      const node = textareaRef.current;
-      if (!node) return;
-      node.focus({ preventScroll: true });
-      try {
-        node.setSelectionRange(caret, caret);
-      } catch {
-        // The node may have been detached.
-      }
-    });
-  }, []);
-
-  const updateDraft = useCallback((next: string, element: HTMLTextAreaElement | null) => {
-    setDraft(next);
-    historyIndexRef.current = null;
-    const trigger = detectComposerTrigger(next, element?.selectionStart ?? next.length);
-    if (trigger && (trigger.type === "slash" || trigger.type === "at")) {
-      setCommandMenuTrigger(trigger);
-      const anchor = menuAnchor(element);
-      if (anchor) setCommandMenuAnchor(anchor);
-      return;
-    }
-    setCommandMenuTrigger(null);
-  }, []);
-
-  const handleMenuSelect = useCallback((item: ChatCommandMenuItem) => {
-    if (!commandMenuTrigger) return;
-    let insertion: string | null = null;
-    if (item.type === "command") {
-      const command = slashCommands.find((candidate) => candidate.name.replace(/^\//, "") === item.name);
-      const argumentHint = command?.argumentHint && composerTriggerSpansWholeDraft(draft, commandMenuTrigger)
-        ? ` ${command.argumentHint}`
-        : "";
-      insertion = `/${item.name}${argumentHint} `;
-    } else if (item.type === "file") {
-      insertion = pathMention(item.path);
-    } else if (item.type === "mention" && item.mention.kind === "person" && item.mention.person) {
-      // A CLI gets the typed text with no expansion, so a person goes in as
-      // something it can read: the GitHub login, or the name with its Linear id.
-      const person = parsePersonMentionId(item.mention.id);
-      insertion = item.mention.person.source === "github"
-        ? `@${person?.key ?? item.mention.title} `
-        : `${item.mention.title} (Linear user ${person?.key ?? item.mention.id}) `;
-    } else if (item.type === "mention") {
-      insertion = `${formatChatMentionToken(item.mention.kind, item.mention.id)} `;
-    } else if (item.type === "pr") {
-      insertion = `${item.pr.url} `;
-    } else if (item.type === "model") {
-      recordModelRecent(item.model.modelId);
-      insertion = `${formatModelMentionToken(initialModelMention(item.model))} `;
-    }
-    if (insertion == null) return;
-    const next = replaceComposerTriggerSpan(draft, commandMenuTrigger, insertion);
-    setDraft(next.text);
-    setCommandMenuTrigger(null);
-    placeCaret(next.caret);
-  }, [commandMenuTrigger, draft, placeCaret, recordModelRecent, slashCommands]);
-
-  const send = useCallback(() => {
-    const text = draft.trim();
-    if (!text) return;
-    if (!enqueueCliInput(sessionId, text)) {
+  const canSend = !blocked && !uploading && (draft.trim().length > 0 || files.length > 0);
+  const send = () => {
+    if (!canSend) return;
+    const text = draft.trim() || (files.length ? DEFAULT_ATTACHMENT_ONLY_PROMPT : "");
+    if (!enqueueCliInput(sessionId, text, files, effectiveMode === "inline")) {
       showToast({
         title: "This message isn't saved yet",
         message: `${BRAND.NAME} couldn't save it (storage is full). It still sends from this window, but reloading ${BRAND.NAME} before then loses it.`,
@@ -494,10 +314,12 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
       });
     }
     setDraft("");
+    setFiles([]);
+    writeCliInputFiles(fileKey, []);
     writeCliInputDraft(sessionId, "");
-    setCommandMenuTrigger(null);
+    closeMenu();
     historyIndexRef.current = null;
-  }, [draft, sessionId]);
+  };
 
   const recallHistory = useCallback((direction: -1 | 1): boolean => {
     const version = cliInputHistoryVersion(sessionId);
@@ -536,101 +358,159 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
   const editQueued = useCallback((item: CliInputQueueItem) => {
     const removed = removeCliInput(sessionId, item.id);
     if (!removed) return;
+    if (removed.attachments) setFiles((current) => [...removed.attachments!, ...current]);
     const next = draft.trim() ? `${removed.text}\n${draft}` : removed.text;
     setDraft(next);
     placeCaret(removed.text.length);
   }, [draft, placeCaret, sessionId]);
 
-  const cancelQueued = useCallback((item: CliInputQueueItem) => {
-    removeCliInput(sessionId, item.id);
-  }, [sessionId]);
-
-  const retryQueued = useCallback((item: CliInputQueueItem) => {
-    retryCliInput(sessionId, item.id);
-  }, [sessionId]);
-
-  const hasText = draft.trim().length > 0;
-  // A CLI whose free prompt ADE cannot read takes the text at once, busy or not.
   const readsFreePrompt = agentCliReadsFreePrompt(provider);
-  const busy = readsFreePrompt && runtimeState === "running";
-  const willQueue = offline || busy || queue.length > 0;
+  const willQueue = offline || queue.length > 0;
   let placeholder = `Message ${providerLabel}…`;
   if (offline) placeholder = `${machineName ?? "This computer"} is offline. What you send goes out when it reconnects.`;
-  else if (busy) placeholder = `${providerLabel} is working. What you send waits for its turn to end.`;
+  else if (busy) placeholder = effectiveMode === "inline" ? "Send during this turn…" : "Queue a message for after this turn…";
   else if (!readsFreePrompt) placeholder = `Message ${providerLabel}… ${BRAND.NAME} can't tell when it is free, so Enter types it at once.`;
 
   return (
-    <div className="shrink-0 bg-[color:var(--chat-canvas-bg)] px-3 pb-3 pt-2" data-testid="work-cli-input-box">
+    <div
+      className="relative px-3 py-3"
+      data-testid="work-cli-input-box"
+      onDragOver={(event) => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setDragging(true);
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+      }}
+      onDrop={(event) => {
+        setDragging(false);
+        if (!event.dataTransfer.files.length) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void attach(Array.from(event.dataTransfer.files));
+      }}
+      onPaste={(event) => {
+        if (!event.clipboardData.files.length) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void attach(Array.from(event.clipboardData.files));
+      }}
+    >
+      {dragging ? <div className="pointer-events-none absolute inset-3 z-20"><ChatAttachmentDropOverlay variant="composer" /></div> : null}
       <ChatComposerShell
         mode="standard"
-        className="mx-auto w-full max-w-[var(--chat-column,46rem)]"
-        trays={queue.length > 0 ? (
-          <div className="max-h-36 overflow-y-auto py-0.5">
-            {queue.map((item) => (
-              <QueueRow
-                key={item.id}
-                item={item}
-                providerLabel={providerLabel}
-                machineName={machineName}
-                onEdit={editQueued}
-                onCancel={cancelQueued}
-                onRetry={retryQueued}
+        className="mx-auto w-full max-w-[var(--chat-column,52rem)]"
+        trays={queue.length || files.length || uploading ? (
+          <div className="max-h-40 overflow-y-auto">
+            {queue.length ? (
+              <div role="list" aria-label="Queued messages" className="space-y-1 px-2 pb-1 pt-2">
+                {queue.map((item) => (
+                  <PendingSteerItem
+                    key={item.id}
+                    steer={{ steerId: item.id, text: item.text, attachments: item.attachments ?? [], contextAttachments: [] }}
+                    capability={capability}
+                    statusLabel={QUEUE_STATUS[item.state]}
+                    statusHint={queueItemLabel(item, providerLabel, machineName)}
+                    onCancel={item.state === "sending" ? undefined : () => removeCliInput(sessionId, item.id)}
+                    onEdit={item.state === "sending" ? undefined : () => editQueued(item)}
+                    onRetry={item.state === "failed" || item.state === "unconfirmed" ? () => retryCliInput(sessionId, item.id) : undefined}
+                    onSendNow={canSteer && item.state === "queued" ? () => void steerCliInput(sessionId, item.id) : undefined}
+                    attachmentTray={item.attachments?.length ? (
+                      <ChatAttachmentTray
+                        mode="standard"
+                        machinePin={pin}
+                        attachments={item.attachments}
+                        className="mt-1 gap-1.5 px-0 py-0"
+                      />
+                    ) : null}
+                  />
+                ))}
+              </div>
+            ) : null}
+            {files.length ? (
+              <ChatAttachmentTray
+                mode="standard"
+                machinePin={pin}
+                attachments={files}
+                onRemove={(path) => setFiles((current) => current.filter((file) => file.path !== path))}
+                onFocusPrompt={() => textareaRef.current?.focus()}
               />
-            ))}
+            ) : null}
+            {uploading ? <div role="status" className="flex items-center gap-2 px-3 py-1 text-xs text-muted-fg"><SpinnerGap className="animate-spin" />Attaching…</div> : null}
           </div>
         ) : null}
         footer={(
-          <div className="flex min-h-10 flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
-            <CliLaunchChips launch={launch} providerLabel={providerLabel} />
+          <div className="flex min-h-10 flex-wrap items-center gap-2 px-2.5 py-1.5">
+            <input
+              ref={fileInput}
+              type="file"
+              multiple
+              hidden
+              onChange={(event) => {
+                void attach(Array.from(event.target.files ?? []));
+                event.target.value = "";
+              }}
+            />
             <button
               type="button"
-              disabled={!hasText}
-              onClick={send}
-              aria-label={willQueue ? "Queue" : "Send"}
-              className={cn(
-                "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all",
-                !hasText ? "bg-fg/[0.06] text-muted-fg/20" : "bg-white/90 text-zinc-900 hover:bg-white",
-              )}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-fg/70 hover:bg-fg/[0.06] hover:text-fg"
+              title="Attach files or images"
+              aria-label="Attach files or images"
+              onClick={() => fileInput.current?.click()}
             >
-              <ArrowUp size={14} weight="bold" />
+              <Plus size={16} weight="bold" />
             </button>
+            <LaneBranchComposerChip laneId={laneId} />
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              {busy ? (
+                <>
+                  <ActiveTurnSendButton
+                    key={blocked ? "hidden" : "visible"}
+                    enabled={canSend}
+                    mode={effectiveMode}
+                    capability={capability}
+                    allowInline={canSteer}
+                    allowInterrupt={false}
+                    onModeChange={setSendMode}
+                    onSend={send}
+                  />
+                  <ActiveTurnStopButton onStop={() => void interrupt()} disabled={interrupting || offline} />
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canSend}
+                  onClick={send}
+                  aria-label={willQueue ? "Queue" : "Send"}
+                  title={willQueue ? "Queue" : "Send"}
+                  className={cn(
+                    "inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-full text-[11px] font-medium transition-all",
+                    willQueue ? "px-2.5" : "w-7",
+                    !canSend ? "bg-fg/[0.06] text-muted-fg/30" : "bg-fg/90 text-bg hover:bg-fg",
+                  )}
+                >
+                  {willQueue ? "Queue" : null}
+                  <ArrowUp size={14} weight="bold" />
+                </button>
+              )}
+            </div>
           </div>
         )}
       >
-        <ChatCommandMenu
-          ref={commandMenuRef}
-          trigger={commandMenuTrigger}
-          slashCommands={slashCommands.map((command) => ({
-            name: command.name.replace(/^\//, ""),
-            description: command.description,
-            argumentHint: command.argumentHint,
-            source: command.source,
-          }))}
-          onFileSearch={laneId ? searchFiles : undefined}
-          onMentionSearch={searchMentions}
-          onPrSearch={searchPullRequests}
-          modelOptions={modelOptions}
-          recentModelIds={modelRecents}
-          anchor={commandMenuAnchor}
-          onSelect={handleMenuSelect}
-          onClose={() => setCommandMenuTrigger(null)}
-          onNoMatches={() => setCommandMenuTrigger(null)}
-        />
+        {blocked ? null : menu}
         <textarea
+          data-chat-composer-text=""
           ref={textareaRef}
           value={draft}
           rows={1}
-          onChange={(event) => updateDraft(event.currentTarget.value, event.currentTarget)}
+          onChange={(event) => {
+            historyIndexRef.current = null;
+            updateDraft(event.currentTarget.value, event.currentTarget);
+          }}
           onKeyDown={(event) => {
-            if (commandMenuTrigger && handleCommandMenuKeyDown(event, commandMenuRef, () => setCommandMenuTrigger(null))) {
-              return;
-            }
-            if (commandMenuTrigger && event.key === "Enter" && !event.shiftKey && !isImeComposing(event)) {
-              // Nothing matched: close the menu; a second Enter sends as typed.
-              event.preventDefault();
-              setCommandMenuTrigger(null);
-              return;
-            }
+            if (handleMenuKey(event)) return;
             if (event.key === "Enter" && !event.shiftKey && !isImeComposing(event)) {
               event.preventDefault();
               send();

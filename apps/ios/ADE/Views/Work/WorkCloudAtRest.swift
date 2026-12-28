@@ -72,6 +72,9 @@ struct CloudSessionCopyScreen: View {
         .navigationTitle(nonEmptyTrimmed(row.title) ?? (row.isShell ? "Shell" : "CLI session"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+          ToolbarItem(placement: .topBarTrailing) {
+            CloudLaneHeaderStateButton(fleetKey: fleetKey, inToolbar: true, inTerminal: true, chatId: row.sessionId)
+          }
           ToolbarItem(placement: .cancellationAction) {
             Button("Done") { dismiss() }
           }

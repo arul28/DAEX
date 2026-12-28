@@ -1,6 +1,6 @@
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { agentCliReadsFreePrompt } from "../../../shared/cliLaunch";
-import type { AgentChatMessageSessionArgs, AgentCliTypeArgs, AgentCliTypeResult } from "../../../shared/types";
+import type { AgentChatMessageSessionArgs, AgentCliTypeArgs, AgentCliTypeResult, TerminalSessionSummary } from "../../../shared/types";
 import { providerFromTool } from "../../utils/terminalSessionSignals";
 import { isExactCliTurnSource } from "../pty/cliTurnSignals";
 import type { createPtyService } from "../pty/ptyService";
@@ -40,7 +40,7 @@ export type AgentCliTypingDeps = {
   getChatWaits: () => ChatWaitRegistry | null;
   isTrackedAgentCliSession: (sessionId: string) => boolean;
   /** `@model:` / `@chat:` / `@lane:` … tokens get the facts block a chat send appends. */
-  expandMentions: (args: { sessionId: string; text: string }) => Promise<{ text: string }>;
+  preparePrompt: (row: TerminalSessionSummary, args: AgentCliTypeArgs) => Promise<string>;
   deliverWakeToSession: (args: AgentChatMessageSessionArgs) => Promise<"delivered" | "deferred">;
   agentCliTypingDeferred: (sessionId: string) => boolean;
   isDisposed: () => boolean;
@@ -105,14 +105,16 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     return { outcome: typed ? "delivered" : "ended" };
   };
 
-  const typeOrQueue = async (sessionId: string, text: string, holdUntilFree: boolean): Promise<AgentCliTypeResult> => {
-    if (processEnded(sessionId)) return { outcome: "ended" };
-    // The chat's own expansion step logs a failed lookup, sends the text as
-    // typed, and records the same usage event.
-    const typedText = (await deps.expandMentions({ sessionId, text })).text;
-    // A CLI whose free prompt ADE cannot read takes the text at once
-    // (`canTakeTypedMessage`); the person is told it did not wait.
+  const typeOrQueue = async (sessionId: string, args: AgentCliTypeArgs): Promise<AgentCliTypeResult> => {
     const row = sessionService.get(sessionId);
+    if (!row || processEnded(sessionId)) return { outcome: "ended" };
+    const holdUntilFree = args.holdUntilFree === true;
+    // Avoid copying the same attachment on each busy retry.
+    if (args.attachments?.length && !holdUntilFree && (deps.agentCliTypingDeferred(sessionId) || await hasQueuedSends(sessionId))) {
+      return { outcome: "deferred" };
+    }
+    const typedText = await deps.preparePrompt(row, args);
+    if (processEnded(sessionId)) return { outcome: "ended" };
     const delivered: AgentCliTypeResult = agentCliReadsFreePrompt(row?.resumeMetadata?.provider ?? providerFromTool(row?.toolType))
       ? { outcome: "delivered" }
       : { outcome: "delivered", typedAtOnce: true };
@@ -160,7 +162,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     }
     const flight = (flights.get(sessionId) ?? Promise.resolve())
       .catch(() => undefined)
-      .then(() => typeOrQueue(sessionId, text, args.holdUntilFree === true));
+      .then(() => typeOrQueue(sessionId, args));
     flights.set(sessionId, flight);
     try {
       return await flight;

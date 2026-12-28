@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { type ComponentProps, useCallback, useEffect, useMemo, useState } from "react";
 import { adeCloudLaneComputerForMachine } from "../../state/adeCloudLaneIndex";
 import { ArrowClockwise, PaperPlaneRight, Play, Terminal as TerminalIcon } from "@phosphor-icons/react";
 import type { CloudChatQueuedMessage } from "../../../../../account-directory/src/cloud/contract";
-import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
 import { adeCloudFailedMessageDismissed, dismissAdeCloudFailedMessage } from "../../state/adeCloudChatQueue";
 import { draftWithPutBack } from "../chat/CloudQueuedMessages";
 import { captureError } from "../../../shared/sentry/capture";
@@ -17,7 +17,6 @@ import { focusWorkSession } from "../../lib/workSessionRequests";
 import type { MachineAddress } from "../../../shared/machineAddress";
 import { AccountReadFailed } from "../adeCloud/AccountReadFailed";
 import { Button } from "../ui/Button";
-import { SessionCloudLaneButton } from "../cloudLane/CloudLaneHeaderButton";
 import { normalizeTranscriptToGrid } from "./terminalTranscriptNormalize";
 import { BRAND } from "../../../shared/brand";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
@@ -291,14 +290,7 @@ function SavedCliSendBox({ machineKey, sessionId }: { machineKey: string; sessio
  * The read-only view of one saved terminal copy. Reading it never wakes the
  * computer; "Continue" does, and the live terminal opens when it connects.
  */
-export function SavedTerminalCopyView({
-  session,
-  runtimePin,
-}: {
-  session: Pick<TerminalSessionSummary, "id" | "title" | "toolType" | "lastActivityAt" | "laneId" | "status">;
-  /** The Work row's pin: the lane's cloud button reads (never wakes) the computer here. */
-  runtimePin: OpenProjectBinding | null;
-}): JSX.Element | null {
+export function SavedTerminalCopyView({ session, ...header }: ComponentProps<typeof CliSessionWorkSurfaceHeader>): JSX.Element | null {
   useEffect(() => {
     notifyDesktopWindowReady();
   }, []);
@@ -324,15 +316,14 @@ export function SavedTerminalCopyView({
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden" data-testid="saved-terminal-copy">
+      <CliSessionWorkSurfaceHeader {...header} session={session} saved />
       <div className="flex shrink-0 items-center gap-3 border-b border-border/40 px-4 py-2.5">
         <TerminalIcon size={15} className="shrink-0 text-muted-fg/70" />
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-semibold text-fg">{session.title ?? (isShell ? "Shell" : "CLI")}</div>
           <div className="truncate text-[11px] text-muted-fg/70">
             {saved ?? "Saved"} on {BRAND.CLOUD_NAME}. {isShell ? "The last lines it showed." : "Its screen when it went to rest."} Reading this doesn't wake it.
           </div>
         </div>
-        <SessionCloudLaneButton session={session} runtimePin={runtimePin} />
         <Button
           size="sm"
           variant="primary"

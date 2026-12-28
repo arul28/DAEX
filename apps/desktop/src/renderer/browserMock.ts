@@ -1,6 +1,7 @@
 import type { AdeCardDevicePick } from "../shared/adeCard";
 import type { DevicePickKind, DevicePickPlace, DevicePickScope } from "../shared/devicePicks";
-import type { AgentChatEventEnvelope } from "../shared/types";
+import type { AgentChatEventEnvelope, PendingInputRequest } from "../shared/types";
+import { isTrackedAgentCliToolType } from "../shared/types/sessions";
 import { BRAND } from "../shared/brand";
 import { emptyAppStoreConnectStatus } from "../shared/appStoreConnect";
 import { APPLE_PLAN_PREF_SLOTS } from "../shared/applePlan";
@@ -2038,6 +2039,7 @@ const MOCK_ASC_APPS = [
 
 const MOCK_APP_STORE_MULTI_TEAM = browserMockFlag("mockAppStoreMultiTeam");
 let mockAppStoreCardResolved = false;
+const answeredCliCards = new Set<string>();
 
 /**
  * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5,
@@ -4281,6 +4283,11 @@ function getBrowserMockReadFilePayload(
   };
 }
 
+function mockTrackedCliSession(sessionId: string) {
+  const session = MOCK_SESSIONS.find((row) => row.id === sessionId);
+  return session?.tracked && isTrackedAgentCliToolType(session.toolType) ? session : null;
+}
+
 function isMockChatToolType(toolType: unknown): boolean {
   const normalized = String(toolType ?? "")
     .trim()
@@ -5435,7 +5442,7 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
           kind: "structured_question",
           title: card.receipt ?? card.question,
           description: card.receipt ?? card.question,
-          blocking: variant !== "receipt",
+          blocking: key !== "preview" && variant !== "receipt",
           allowsFreeform: false,
           canProceedWithoutAnswer: variant === "receipt",
           turnId: "mock-question-turn",
@@ -11802,10 +11809,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       readTranscriptTail: async (args: any = {}) => {
         const sessionId = String(args?.sessionId ?? "").trim();
-        const lines = getMockChatTranscriptEvents(sessionId).map((entry) =>
-          JSON.stringify(entry),
-        );
-        const raw = lines.join("\n");
+        // xterm hydrates from this tail. CLI cards arrive separately via listPendingInputs.
+        const cli = mockTrackedCliSession(sessionId);
+        const raw = cli
+          ? (cli.lastOutputPreview ?? "")
+          : getMockChatTranscriptEvents(sessionId).map((entry) => JSON.stringify(entry)).join("\n");
         const maxBytes = Number.isFinite(args?.maxBytes)
           ? Math.max(0, Math.floor(args.maxBytes))
           : raw.length;
@@ -12345,6 +12353,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         const session = MOCK_SESSIONS.find((row) => row.id === sessionId);
         return mockAgentChatSummaryFromSession(session) ?? null;
       },
+      listPendingInputs: async ({ sessionId }: { sessionId: string }) => {
+        if (!mockTrackedCliSession(sessionId)) return { requests: [] };
+        const pending = new Map<string, PendingInputRequest>();
+        for (const { event } of browserMockApplePlanCardEvents(sessionId, now) ?? []) {
+          if (event.type === "approval_request" && event.detail?.request) pending.set(event.itemId, event.detail.request);
+          if (event.type === "pending_input_resolved") pending.delete(event.itemId);
+        }
+        return { requests: [...pending.values()].filter((request) => !answeredCliCards.has(`${sessionId}:${request.itemId}`)) };
+      },
       getFallbackChain: async (args: any = {}) => mockFallbackChainView(String(args?.sessionId ?? "")),
       setFallbackChain: async (args: any = {}) => setMockFallbackChain(args),
       create: async (args: any = {}) => createBrowserMockDemoChat(args),
@@ -12375,7 +12392,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         setClaudeOutputStyle: { id: "mock", provider: "claude", claudeOutputStyle: "Default" }, listClaudeSessions: [],
         getClaudeSessionInfo: null, getClaudeSessionMessages: [], getMainTranscript: null, getSubagentTranscript: null,
         getContextUsage: null, rewindFiles: { canRewind: false, filesChanged: [], insertions: 0, deletions: 0, dryRun: true },
-        fileSearch: [], getTurnFileDiff: null, listSubagents: [], listPendingInputs: { requests: [] }, killDroidWorker: undefined,
+        fileSearch: [], getTurnFileDiff: null, listSubagents: [], killDroidWorker: undefined,
         getSessionCapabilities: {
           supportsSubagentInspection: false,
           supportsSubagentControl: false,
@@ -12845,13 +12862,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         browserMockDevicePick = { place, label: chosen?.label ?? place, scope };
         return { sessionId, kind, question: BROWSER_MOCK_DEVICE_QUESTION[kind], current: browserMockDevicePick, places: BROWSER_MOCK_DEVICE_PLACES[kind], scopes: ["chat", "lane", "project", "everywhere"], defaultScope: scope };
       },
-      respondToInput: async (args?: { requestId?: string }) => {
+      respondToInput: async (args?: { requestId?: string; sessionId?: string; itemId?: string }) => {
         const mode = browserMockPendingInputMode();
         if (mode === "slow") {
           await new Promise((resolve) => window.setTimeout(resolve, 4_000));
         } else if (mode === "fail") {
           await new Promise((resolve) => window.setTimeout(resolve, 600));
           throw new Error("Cloud computer failed to wake: connection timed out.");
+        }
+        if (args?.sessionId && args.itemId && mockTrackedCliSession(args.sessionId)) {
+          answeredCliCards.add(`${args.sessionId}:${args.itemId}`);
         }
         if (args?.requestId === "mock-asc-connect-card") {
           mockAppStoreCardResolved = true;
