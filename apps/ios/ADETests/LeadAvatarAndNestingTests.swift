@@ -1400,7 +1400,9 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertTrue(model.isLocked(rows[2]))
     XCTAssertEqual(model.lanesGoing.map(\.id), ["own", "on"])
     // helper, stranger, parent, and child with its parent; the Lead is not counted.
-    XCTAssertEqual(model.confirmLabel, "Delete Lead, 2 lanes and 4 chats")
+    XCTAssertEqual(model.confirmLabel, "Delete Lead")
+    XCTAssertTrue(model.liveCountsLine.contains("2 lanes"))
+    XCTAssertTrue(model.liveCountsLine.contains("4 chats"))
     let childChat = try XCTUnwrap(model.chats["gone-b"]?.first)
     model.toggle(try XCTUnwrap(model.chats["gone-a"]?.first), in: rows[3], false)
     XCTAssertFalse(model.goes(childChat, in: rows[4]))

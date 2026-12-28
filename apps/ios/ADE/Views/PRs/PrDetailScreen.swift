@@ -842,12 +842,12 @@ private struct PrDetailPage: View, Equatable {
           }
         } else {
           Button(action: openCurrentLane) { Label("Open lane", systemImage: "arrow.triangle.branch") }
-          // Archive runs on the lane's computer: none while its ADE Cloud computer is asleep.
-          if !isOpen, !laneRestsOnCloud(currentPr.laneId, sync: syncService) {
+          if !isOpen {
             Button {
               askCleanup(.archive)
             } label: { Label("Archive lane…", systemImage: "archivebox") }
-            .disabled(!canRunLaneActions)
+            // The account archives a cloud lane that nothing runs for now.
+            .disabled(!canRunLaneActions && !syncService.accountArchives(currentPr.laneId))
           }
         }
       }
@@ -1856,7 +1856,7 @@ private struct PrDetailPage: View, Equatable {
     do {
       switch choice {
       case .archive:
-        try await syncService.archiveLane(laneId, at: place.get())
+        try await syncService.setLaneArchived(laneId, archived: true, at: place)
       case .deleteBranch:
         try await syncService.deleteLane(laneId, at: place.get(), deleteBranch: true, deleteRemoteBranch: true)
       }

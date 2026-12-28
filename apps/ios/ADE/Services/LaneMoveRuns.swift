@@ -580,8 +580,10 @@ final class LaneMoveRuns: ObservableObject {
           instanceId: computer.instanceId,
           accountMachineKey: computer.accountMachineKey,
           laneId: computer.laneId,
+          name: run.laneName,
           // Unknown (an older run): no saved chat is deleted.
           onlyChats: Set(run.movedChatIds ?? []),
+          onlyBefore: holdsUntil,
           sync: sync
         )
         failure = outcome.failure
@@ -673,6 +675,7 @@ final class LaneMoveRuns: ObservableObject {
       instanceId: computer.instanceId,
       accountMachineKey: computer.accountMachineKey,
       laneId: computer.laneId,
+      name: run.laneName,
       onlyChats: Set(run.movedChatIds ?? []),
       sync: sync
     )

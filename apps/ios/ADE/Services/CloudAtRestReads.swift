@@ -226,8 +226,10 @@ struct CloudLaneOverview: Decodable, Equatable {
   let prState: String?
   /// The lane's pull requests; nil from an older server, which does not list them.
   let prs: [CloudLanePr]?
+  /// When the lane was archived (ms), said only while its computer is not up. Nil: active, or an older server.
+  let archivedAt: Double?
 
-  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState, prs }
+  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState, prs, archivedAt }
   private struct Without: Decodable { let reason: String? }
 
   init(from decoder: Decoder) throws {
@@ -241,6 +243,7 @@ struct CloudLaneOverview: Decodable, Equatable {
     withoutComputerReason = c.lenient(Without.self, forKey: .withoutComputer).map { $0.reason ?? "other" }
     prState = c.lenient(String.self, forKey: .prState)
     prs = c.lenient(ADELossyArray<CloudLanePr>.self, forKey: .prs)?.wrappedValue
+    archivedAt = c.lenient(Double.self, forKey: .archivedAt)
   }
 }
 
@@ -1362,9 +1365,11 @@ final class CloudAtRestStore: ObservableObject {
 
   /// Reads one project's overview, unless it was read in the last 15 s. A
   /// 404 (an older server) keeps the last answer and today's reads.
-  func refreshOverview(origin: String, client: CloudServerClient, force: Bool = false) async {
+  /// True when this call put a new answer in place.
+  @discardableResult
+  func refreshOverview(origin: String, client: CloudServerClient, force: Bool = false) async -> Bool {
     let origin = origin.lowercased()
-    if !force, let at = overviewReadAt[origin], Date().timeIntervalSince(at) < Self.overviewFloor { return }
+    if !force, let at = overviewReadAt[origin], Date().timeIntervalSince(at) < Self.overviewFloor { return false }
     overviewReadAt[origin] = Date()
     let started = generation
     do {
@@ -1375,23 +1380,25 @@ final class CloudAtRestStore: ObservableObject {
         edits = sessionEdits
         overview = try await client.projectOverview(origin: origin)
       }
-      guard started == generation else { return }
+      guard started == generation else { return false }
       guard edits == sessionEdits else {
         overviewReadAt.removeValue(forKey: origin)
-        return
+        return false
       }
       overviews[origin] = overview
       overviewFailures.removeValue(forKey: origin)
+      return true
     } catch CloudServerClient.Failure.noAccess {
-      guard started == generation else { return }
+      guard started == generation else { return false }
       overviewFailures.removeValue(forKey: origin)
       // An older server: nothing new to show, and nothing taken away.
     } catch {
-      guard started == generation else { return }
+      guard started == generation else { return false }
       overviewReadAt.removeValue(forKey: origin)
       overviewFailures[origin] = cloudServerFailureMessage(error)
       cloudAtRestLog.error("cloud_at_rest read=overview failed error=\(String(describing: error), privacy: .public)")
     }
+    return false
   }
 
   /// One lane's Git summary, read at most every 15 s.
