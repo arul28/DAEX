@@ -10,9 +10,14 @@ import {
 } from "../state/appStore";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 
+// Direct summary reads and shared lane reads must agree on start order,
+// including callers that join a request after it started.
+let chatReadSequence = 0;
+export const nextChatReadSequence = () => ++chatReadSequence;
+type ListRead = { rows: AgentChatSessionSummary[]; seq: number };
 type CacheEntry = {
-  value?: AgentChatSessionSummary[];
-  promise?: Promise<AgentChatSessionSummary[]>;
+  value?: ListRead;
+  promise?: Promise<ListRead>;
   expiresAt: number;
 };
 
@@ -49,7 +54,15 @@ export async function listAgentChatSessionsCached(
   options: { force?: boolean; ttlMs?: number } | undefined,
   pin: OpenProjectBinding | null,
 ): Promise<AgentChatSessionSummary[]> {
-  if (!pin) return [];
+  return (await listAgentChatSessionsRead(args, options, pin)).rows;
+}
+
+export async function listAgentChatSessionsRead(
+  args: AgentChatListArgs | undefined,
+  options: { force?: boolean; ttlMs?: number } | undefined,
+  pin: OpenProjectBinding | null,
+): Promise<ListRead> {
+  if (!pin) return { rows: [], seq: nextChatReadSequence() };
   const key = cacheKey(args, pin);
   const now = Date.now();
   const ttlMs = options?.ttlMs ?? DEFAULT_TTL_MS;
@@ -61,7 +74,9 @@ export async function listAgentChatSessionsCached(
   if (!options?.force && cached?.promise) return cached.promise;
 
   const normalized = normalizeArgs(args);
-  const promise = window.ade.agentChat.list(normalized, pin).then((value) => {
+  const seq = nextChatReadSequence();
+  const promise = window.ade.agentChat.list(normalized, pin).then((rows) => {
+    const value = { rows, seq };
     const current = chatSessionListCache.get(key);
     if (current?.promise === promise) {
       chatSessionListCache.set(key, {
