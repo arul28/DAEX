@@ -9,6 +9,7 @@ import {
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createHash,
+  createScheduledWorkDb,
   createService,
   detectAllAuth,
   enforceCrossMachineForkEncodedBudget,
@@ -24,6 +25,7 @@ import {
   runGit,
   spawn,
   stableStringify,
+  storedWakeup,
   streamText,
   tmpHomeRoot,
   tmpRoot,
@@ -222,6 +224,15 @@ function makeReturnBriefCapsule(args: {
       arrivalHandoffId: args.arrivalHandoffId,
     },
   };
+}
+
+function handoffDb() {
+  const values = new Map<string, unknown>();
+  const db = {
+    getJson: vi.fn((key: string) => values.get(key) ?? null),
+    setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
+  };
+  return { db, values };
 }
 
 function seedContinuedCrossMachineMove(
@@ -4160,11 +4171,7 @@ describe("createAgentChatService", () => {
           yield { type: "finish", totalUsage: { inputTokens: 1, outputTokens: 1 } };
         })(),
       } as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const borrowedComputersMoved: string[][] = [];
       const { service, laneService, sessionService } = createService({
         db,
@@ -4256,11 +4263,7 @@ describe("createAgentChatService", () => {
           yield { type: "finish", totalUsage: { inputTokens: 1, outputTokens: 1 } };
         })(),
       } as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db } = handoffDb();
       const { service } = createService({ db, getLocalGitHubToken: () => ["ghp", "destination-token"].join("_") });
       const capsule: AgentChatCrossMachineHandoffCapsule = {
         version: 1,
@@ -4316,11 +4319,7 @@ describe("createAgentChatService", () => {
       vi.mocked(detectAllAuth).mockResolvedValue([
         { type: "cli-subscription", cli: "droid", path: "/usr/local/bin/droid", authenticated: true, verified: true },
       ] as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const scheduler = {
         start: vi.fn(async () => {}),
         dispose: vi.fn(),
@@ -4388,6 +4387,47 @@ describe("createAgentChatService", () => {
       };
       expect(persistedMove.record).toMatchObject({ state: "returned", targetSessionId: null, continuedOn: null });
       expect(crossMachineMoveLock(persistedMove.record)).toBeNull();
+    });
+
+    it("moves a tracked CLI's schedule once and refuses new work on the old machine", async () => {
+      installCleanCrossMachineGitFixture();
+      const { db, values } = handoffDb();
+      const source = createService({ db });
+      const sessionId = "cli-to-move";
+      source.sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex" });
+      source.sessionService.end({ sessionId, status: "completed" });
+      const job = { sessionId, cron: "0 9 * * *", timeZone: "America/New_York", prompt: "Check the build" };
+      const { item } = await source.service.createScheduledWork(job);
+      const move = await source.service.prepareCrossMachineHandoff({
+        sourceSessionId: sessionId, handoffId: "cli-scheduled-move", mode: "brief", targetModelId: "openai/gpt-5.4",
+      });
+      // Returning to a previous computer finds its cancelled copy under the original id.
+      const destinationDb = createScheduledWorkDb({
+        version: 1, pausedSessionIds: [],
+        schedules: [storedWakeup("earlier-cli", {
+          id: item.id, kind: "cron", cron: job.cron, status: "cancelled", terminalAt: Date.now(), pausedFlag: true,
+        })],
+      });
+      const destination = createService({
+        db: destinationDb.db,
+        ptyService: { create: async (args: unknown) => destination.sessionService.create(args) },
+      });
+      const accepted = await destination.service.acceptCrossMachineHandoff(move);
+      expect(accepted.scheduledWorkIds).toEqual([item.id]);
+      expect(destinationDb.readState()?.schedules).toMatchObject([
+        { ...job, sessionId: accepted.session.id, id: item.id, status: "scheduled", pausedFlag: false },
+      ]);
+      await destination.service.cancelScheduledWork({ sessionId: accepted.session.id, scheduleId: item.id });
+      await destination.service.acceptCrossMachineHandoff(move);
+      expect(destinationDb.readState()?.schedules).toMatchObject([{ id: item.id, status: "cancelled" }]);
+      const invalid = structuredClone(move.capsule);
+      invalid.scheduledWork![0]!.timeZone = "Unknown/Zone";
+      const capsuleFingerprint = createHash("sha256").update(stableStringify(invalid)).digest("hex");
+      await expect(destination.service.acceptCrossMachineHandoff({ capsule: invalid, capsuleFingerprint })).rejects.toThrow(/time zone/i);
+      seedContinuedCrossMachineMove(values, sessionId, accepted.session.id);
+      await expect(source.service.createScheduledWork(job)).rejects.toMatchObject({ name: "MovedAwayChatError" });
+      source.service.forceDisposeAll();
+      destination.service.forceDisposeAll();
     });
 
     it("carries scheduled work on a single move and cancels only recreated jobs", async () => {
@@ -4611,11 +4651,7 @@ describe("createAgentChatService", () => {
       vi.mocked(detectAllAuth).mockResolvedValue([
         { type: "cli-subscription", cli: "droid", path: "/usr/local/bin/droid", authenticated: true, verified: true },
       ] as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const promptsSentWhenWatchStarted: number[] = [];
       const prService = {
         claimLanePrChatOrigin: vi.fn(() => ({ status: "skipped" })),
@@ -4975,11 +5011,7 @@ describe("createAgentChatService", () => {
       installCleanCrossMachineGitFixture();
       installRealTranscriptParser();
       process.env.CLAUDE_CONFIG_DIR = path.join(tmpHomeRoot, "claude-return-append");
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const { service, sessionService } = createService({ db, getLocalMachineKey: () => "machine-a" });
       const original = await service.createSession({
         laneId: "lane-1",
@@ -5082,11 +5114,7 @@ describe("createAgentChatService", () => {
 
     it("refuses a mismatched fork provider before changing the original lane", async () => {
       installCrossMachineDestinationLaneGitFixture({ branchRef: "feature/selected" });
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const { service } = createService({ db, getLocalMachineKey: () => "machine-a" });
       const original = await service.createSession({
         laneId: "lane-2",
@@ -5129,11 +5157,7 @@ describe("createAgentChatService", () => {
       ["diverged", { laneHead: HANDOFF_DIVERGED_SHA, ancestorExitCode: 1 }],
     ] as const)("refuses to return into a %s original lane without unlocking it", async (_kind, gitOptions) => {
       installCrossMachineDestinationLaneGitFixture({ ...gitOptions, branchRef: "feature/selected" });
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const { service, sessionService } = createService({ db, getLocalMachineKey: () => "machine-a" });
       const original = await service.createSession({
         laneId: "lane-2",
@@ -5282,11 +5306,7 @@ describe("createAgentChatService", () => {
         { type: "cli-subscription", cli: "droid", path: "/usr/local/bin/droid", authenticated: true, verified: true },
       ] as any);
       mockState.droidPromptError = new Error("provider dispatch rejected");
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const { service } = createService({ db });
       const capsule: AgentChatCrossMachineHandoffCapsule = {
         version: 1,
@@ -5366,11 +5386,7 @@ describe("createAgentChatService", () => {
         sessionId: "sdk-handoff-checkpoint",
         setPermissionMode: vi.fn().mockResolvedValue(undefined),
       } as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       let stateAtFirstBackendEvent: string | null = null;
       const eventTypes: string[] = [];
       const { service } = createService({
@@ -5446,11 +5462,7 @@ describe("createAgentChatService", () => {
         sessionId: "sdk-handoff-auth",
         setPermissionMode: vi.fn().mockResolvedValue(undefined),
       } as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({
         db,

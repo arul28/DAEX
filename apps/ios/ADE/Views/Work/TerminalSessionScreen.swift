@@ -60,6 +60,7 @@ struct TerminalSessionScreen: View {
   let session: TerminalSessionSummary
   let header: TerminalHeaderState
   let remoteTerminal: WorkRemoteTerminalContext?
+  let refreshScheduledWork: @MainActor () async -> Void
   let openChildSession: @MainActor (String) -> Void
   @Binding var actionError: String?
   @Environment(\.scenePhase) private var scenePhase
@@ -166,6 +167,11 @@ struct TerminalSessionScreen: View {
       let hidePrompt = messageBarOn && canCompose && blocked
       let visibleHeight = hidePrompt ? 0 : inputHeight
       terminalStack(target: target)
+        // Populate the existing Chat Info badge on entry and reconnect, independently of PTY output.
+        .task(id: isAgentCli && scenePhase == .active && target.live && target.ownsRoute ? target : nil) {
+          guard isAgentCli, scenePhase == .active, target.live, target.ownsRoute else { return }
+          await refreshScheduledWork()
+        }
         .background(Color.black.ignoresSafeArea())
         // Only the bottom controls reserve space. A blocking request covers
         // the mounted bar without changing SwiftTerm's row count.
