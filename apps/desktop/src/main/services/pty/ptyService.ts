@@ -7724,6 +7724,7 @@ export function createPtyService({
 
   // --- Tracked agent CLI turns (cliTurnSignals.ts) ---------------------------
 
+  const cliPersonSubmitListeners = new Set<(sessionId: string) => void>();
   const cliTurnStartedListeners = new Set<(event: TrackedCliTurnStartedEvent) => void>();
   /** A stopped CLI's process id until it has exited, for `stopAndWaitForExit` retries. */
   const pendingAgentCliExitPids = new Map<string, number>();
@@ -9960,6 +9961,7 @@ export function createPtyService({
     args: Pick<PtySendToSessionArgs, "cols" | "rows">,
     promptAtLaunch = false,
     neverPrompted = false,
+    wake?: AgentChatEventMetadata,
   ): { flight: Promise<PtyCreateResult>; created: boolean } => {
     let flight = resumeRuntimeFlights.get(session.id);
     if (flight) return { flight, created: false };
@@ -9990,7 +9992,7 @@ export function createPtyService({
       // same text through `writeSubmittedText`, which reports delivery failure
       // to the user instead of logging and moving on. Forwarding it here would
       // write the prompt twice.
-    });
+    }, { wake: promptAtLaunch ? wake : undefined });
     resumeRuntimeFlights.set(session.id, flight);
     void flight
       .finally(() => {
@@ -10096,12 +10098,17 @@ export function createPtyService({
     }
   };
 
-  const clearCommittedCliActivity = (entry: PtyEntry, data: string): void => {
+  const clearCommittedCliActivity = (entry: PtyEntry, data: string, fromPerson: boolean): void => {
     if (
       entry.tracked
       && isTrackedAgentCliToolType(entry.toolTypeHint)
       && isTurnSubmitWrite(data)
     ) {
+      // Only successful person submissions count for a pending Cloud choice.
+      // Never expose the text of the line to subscribers.
+      if (fromPerson) {
+        for (const listener of cliPersonSubmitListeners) listener(entry.sessionId);
+      }
       sessionService.clearSessionActivity(entry.sessionId);
     }
   };
@@ -10274,6 +10281,8 @@ export function createPtyService({
          * conversation). `resume`: the caller's resume again, as it was.
          */
         signInRelaunch?: "fresh" | "resume";
+        /** Host-only origin for a wake embedded in the resume command. */
+        wake?: AgentChatEventMetadata;
       } = {},
     ): Promise<PtyCreateResult> {
       const signInRelaunch = internal.signInRelaunch ?? null;
@@ -11946,7 +11955,7 @@ export function createPtyService({
         // whose conversation holds none (it never got a prompt): that is Ready.
         cliTurnRan: priorEndState != null && effectiveArgs.reopenNeverPrompted !== true,
         cliReportOrigin: !existingSession && effectiveSpawnLineage?.spawnKind === "subagent"
-          && (runtimeCliLaunch?.initialPrompt ?? effectiveArgs.firstPrompt)?.trim() ? "delegation" : undefined,
+          && (runtimeCliLaunch?.initialPrompt ?? effectiveArgs.firstPrompt)?.trim() ? "delegation" : internal.wake,
         cliTurnSeenThisLaunch: false,
         cliPromptLine: "",
         cliPromptInPaste: false,
@@ -13077,7 +13086,7 @@ export function createPtyService({
               let generation = entry.userInputGeneration;
               const write = (data: string) => {
                 if (entry.userInputGeneration !== generation) pureWake = undefined;
-                const ok = service.writeBySessionId(targetSessionId, data);
+                const ok = service.writeBySessionId(targetSessionId, data, "host");
                 generation = entry.userInputGeneration;
                 if (ok && data === submitKey) entry.cliReportOrigin = pureWake;
                 return ok;
@@ -13214,6 +13223,7 @@ export function createPtyService({
         args,
         promptAtLaunch,
         builtResume.neverPrompted,
+        wake,
       );
       const created = await flight;
       // Held from launch: an exit removes the entry from the map, and the
@@ -13667,7 +13677,7 @@ export function createPtyService({
         // The bytes are out. What follows is bookkeeping, and a database or
         // title failure here must not report the user's line as not sent.
         try {
-          clearCommittedCliActivity(entry, data);
+          clearCommittedCliActivity(entry, data, true);
           tryCliUserTitleFromWrite(entry, data);
           setRuntimeState(entry.sessionId, "running");
           scheduleIdleTransition(entry.sessionId);
@@ -14207,7 +14217,7 @@ export function createPtyService({
           markPtyUserInput(target, data);
           if (args.fromUser === true) claimAgentShellForUser(target, data);
           target.pty.write(data);
-          clearCommittedCliActivity(target, data);
+          clearCommittedCliActivity(target, data, args.fromUser === true);
           tryCliUserTitleFromWrite(target, data);
           setRuntimeState(target.sessionId, "running");
           scheduleIdleTransition(target.sessionId);
@@ -14327,7 +14337,7 @@ export function createPtyService({
      * (e.g. iOS attached after the host process exited — the caller should
      * surface a "session inactive" hint and skip the write).
      */
-    writeBySessionId(sessionId: string, data: string): boolean {
+    writeBySessionId(sessionId: string, data: string, source: "person" | "host" = "person"): boolean {
       if (!sessionId || typeof data !== "string") return false;
       const live = liveEntryBySessionId(sessionId);
       if (!live) return false;
@@ -14342,7 +14352,7 @@ export function createPtyService({
         markPtyUserInput(entry, data);
         claimAgentShellForUser(entry, data);
         entry.pty.write(data);
-        clearCommittedCliActivity(entry, data);
+        clearCommittedCliActivity(entry, data, source === "person");
         tryCliUserTitleFromWrite(entry, data);
         setRuntimeState(entry.sessionId, "running");
         scheduleIdleTransition(entry.sessionId);
@@ -15357,6 +15367,12 @@ export function createPtyService({
         turnStartedAt: turn.turnStartedAt != null ? new Date(turn.turnStartedAt).toISOString() : null,
         backgroundAgentCount: entry.cliSubagents?.live.size ?? 0,
       };
+    },
+
+    /** A person submitted a line in a tracked terminal. No input text leaves the PTY. */
+    onTrackedCliPersonSubmit(listener: (sessionId: string) => void): () => void {
+      cliPersonSubmitListeners.add(listener);
+      return () => { cliPersonSubmitListeners.delete(listener); };
     },
 
     /** A tracked CLI's turn started (see TrackedCliTurnStartedEvent). */

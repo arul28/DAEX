@@ -546,7 +546,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       throw new Error(`${providerName(row)} has no "allow for this session" answer DAEX can press. Use --approve or --deny.`);
     }
     const pty = requirePty();
-    if (!pty.writeBySessionId?.(sessionId, key)) {
+    if (!pty.writeBySessionId?.(sessionId, key, "host")) {
       throw new Error(`Terminal session '${sessionId}' is not running, so its prompt cannot be answered.`);
     }
     logger.info("agent_chat.cli_prompt_answered", { sessionId, provider, decision });

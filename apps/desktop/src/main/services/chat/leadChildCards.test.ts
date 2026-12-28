@@ -132,6 +132,28 @@ describe("cards of a Lead's crew", () => {
     }
   });
 
+  it("restores a terminal wait in its manager without an update and only answers in the child's PTY", async () => {
+    const { sessionService, service } = crew();
+    const parent = "cli-manager";
+    const child = "waiting-cli";
+    for (const sessionId of [parent, child]) sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex" });
+    Object.assign(sessionService.get(child)!, {
+      orchestrationParentSessionId: parent, spawnKind: "subagent",
+      attentionRequestedAt: new Date().toISOString(), attentionSource: "cli_prompt",
+    });
+    service.forceDisposeAll();
+    const writeBySessionId = vi.fn(() => true);
+    const restored = createService({ sessionService, ptyService: { writeBySessionId, enrichSessions: (rows: unknown[]) => rows } }).service;
+    const [jump] = restored.listPendingInputs({ sessionId: parent }).requests;
+    expect(jump?.providerMetadata?.cliWaitSessionId).toBe(child);
+    await expect(restored.respondToInput({ sessionId: parent, itemId: jump!.itemId!, decision: "accept" })).rejects.toThrow(/Open the child/);
+    expect(writeBySessionId).not.toHaveBeenCalled();
+    // Legacy callers omit the item id to answer the current terminal prompt.
+    await restored.respondToInput({ sessionId: child, decision: "accept" } as Parameters<typeof restored.respondToInput>[0]);
+    expect(writeBySessionId.mock.calls).toMatchObject([[child, "y", "host"]]);
+    restored.forceDisposeAll();
+  });
+
   it("moves an open card with the nearest Lead, and takes it down with the chat that asks", async () => {
     const { service, chat, lead, setLead, cards, ask, told } = crew();
     const top = await lead("Lead");

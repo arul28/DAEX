@@ -352,11 +352,11 @@ describe("sessionService resume metadata", () => {
       },
     });
     const devinLineage = {
-      chatSessionId: null,
-      orchestrationParentSessionId: "parent-session-1",
-      launchedBySessionId: "parent-session-1",
-      spawnKind: "subagent",
+      chatSessionId: null, orchestrationParentSessionId: parent, launchedBySessionId: parent, spawnKind: "subagent",
     };
+    // A record from a different host may contain launch data this one cannot project.
+    const hidden = { provider: "devin", launch: { model: "future-model" } };
+    db.run("update terminal_sessions set resume_metadata_json = ? where id = 'session-devin-child'", [JSON.stringify({ ...hidden, ...devinLineage })]);
     expect(service.get("session-devin-child")).toEqual(expect.objectContaining({ ...devinLineage, resumeMetadata: null }));
     service.setResumeCommand("session-devin-child", "devin --resume 3f2a9c");
     expect(service.get("session-devin-child")).toEqual(expect.objectContaining(devinLineage));
@@ -375,6 +375,8 @@ describe("sessionService resume metadata", () => {
     reopened.setCliLineage("session-devin-child", {});
     expect(reopened.listIndexedSubagentIds("session-lineage")).toEqual([]);
     expect(reopened.get("session-devin-child")?.orchestrationParentSessionId).toBeFalsy();
+    const stored = db.get<{ meta: string }>("select resume_metadata_json as meta from terminal_sessions where id = 'session-devin-child'");
+    expect(JSON.parse(stored!.meta)).toMatchObject(hidden);
   });
 
   it("preserves Codex approval and sandbox settings when rebuilding the resume command", async () => {

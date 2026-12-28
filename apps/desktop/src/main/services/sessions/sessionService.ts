@@ -2957,14 +2957,21 @@ export function createSessionService({
     setCliLineage(sessionId: string, lineage: SessionSpawnLineage): void {
       const row = this.get(sessionId);
       if (!row?.tracked || !isTrackedAgentCliToolType(row.toolType)) throw new Error("Expected a tracked CLI session.");
-      const metadata = { ...row.resumeMetadata, ...lineage };
-      delete metadata.launchedBySessionId;
-      if (lineage.spawnKind !== "peer" || lineage.reportingTakenOver !== true) delete metadata.reportingTakenOver;
-      if (!lineage.orchestrationParentSessionId) {
-        delete metadata.orchestrationParentSessionId;
-        delete metadata.spawnKind;
-      }
-      db.run("update terminal_sessions set resume_metadata_json = ? where id = ?", [JSON.stringify(metadata), sessionId]);
+      // The public projection hides unsupported providers and unknown launch
+      // fields. Patch the stored object in place. JSON Merge Patch removes
+      // keys set to null, including a takeover cleared by promotion.
+      const parent = lineage.orchestrationParentSessionId ?? null;
+      const kind = parent ? lineage.spawnKind ?? null : null;
+      const patch = {
+        orchestrationParentSessionId: parent,
+        launchedBySessionId: null,
+        spawnKind: kind,
+        reportingTakenOver: kind === "peer" && lineage.reportingTakenOver === true ? true : null,
+      };
+      db.run(
+        "update terminal_sessions set resume_metadata_json = json_patch(case when json_valid(resume_metadata_json) then resume_metadata_json else '{}' end, ?) where id = ?",
+        [JSON.stringify(patch), sessionId],
+      );
       upsertSpawnLineage([{ sessionId, ...lineage }]);
       emitChanged({ sessionId, reason: "meta-updated" });
     },
@@ -3472,9 +3479,20 @@ export function createSessionService({
       const next = nextMetadata
         ? buildTrackedCliResumeCommand(nextMetadata)
         : normalizeResumeCommand(resumeCommand, preferredToolType);
+      if (!nextMetadata) {
+        // An unrecognized resume hint cannot replace opaque launch metadata.
+        db.run("update terminal_sessions set resume_command = ? where id = ?", [next, sessionId]);
+        return;
+      }
+      // A hint updates the target. Preserve opaque fields from the same
+      // provider, but never carry them across a provider change.
+      const metadata = serializeResumeMetadata(nextMetadata, sessionSpawnLineage(currentSession));
       db.run(
-        "update terminal_sessions set resume_command = ?, resume_metadata_json = ? where id = ?",
-        [next, serializeResumeMetadata(nextMetadata, sessionSpawnLineage(currentSession)), sessionId],
+        `update terminal_sessions set resume_command = ?, resume_metadata_json = case
+           when not json_valid(resume_metadata_json) then ?
+           when json_extract(resume_metadata_json, '$.provider') = ? then json_patch(resume_metadata_json, ?)
+           else ? end where id = ?`,
+        [next, metadata, nextMetadata.provider, metadata, metadata, sessionId],
       );
     },
 

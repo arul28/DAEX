@@ -64,7 +64,10 @@ export function createCliChildReports(deps: {
   /** The host is shutting down: nothing more reports. */
   isClosed: () => boolean;
   readTrackedCliRow: (sessionId: string) => { row: TrackedCliRow; lineage: CliChildLineage | null } | null;
-  takeReportRequest?: (event: TrackedCliTurnEndedEvent, parentId: string) => { quiet?: boolean; milestone?: boolean; alert?: string } | null;
+  /** Snapshot at the PTY boundary, consume only once this is a real reply. */
+  prepareReportRequest?: (event: TrackedCliTurnEndedEvent, parentId: string) => (() => {
+    quiet?: boolean; milestone?: boolean; alert?: string;
+  } | null) | null;
   parentSessionReachableHere: (parentSessionId: string) => boolean;
   waitForResumeTargetBackfill: (sessionId: string) => Promise<unknown> | undefined;
   /** `partial`: the turn was stopped; a reply cut short counts (Devin's `sessions.db`). */
@@ -230,7 +233,7 @@ export function createCliChildReports(deps: {
     // An ended CLI reports through its exit.
     if (row.status !== "running") return;
     if (!deps.parentSessionReachableHere(lineage.parentSessionId)) return;
-    const request = deps.takeReportRequest?.(event, lineage.parentSessionId);
+    const consumeRequest = deps.prepareReportRequest?.(event, lineage.parentSessionId);
     await deps.waitForResumeTargetBackfill(row.id);
     const latestRow = deps.readTrackedCliRow(row.id)?.row ?? row;
     const stopped = resultStatus === "stopped";
@@ -253,6 +256,7 @@ export function createCliChildReports(deps: {
     if (deps.isClosed()) return;
     const current = deps.readTrackedCliRow(row.id)?.lineage;
     if (current?.parentSessionId !== lineage.parentSessionId || current.spawnKind !== lineage.spawnKind) return;
+    const request = repeatsRestoredTurn ? null : consumeRequest?.();
     const report = composeCliChildReport({ status: resultStatus, exitCode: null, providerMessage, terminalTail, scope: "turn" });
     const summary = request?.alert ? `${request.alert}\n\n${report}` : report;
     const quiet = request?.quiet === true && resultStatus === "completed" && Boolean(providerMessage?.trim() || terminalTail?.trim());

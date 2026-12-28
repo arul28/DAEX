@@ -349,7 +349,13 @@ describe("createAgentChatService", () => {
       const row = { id: "cli", toolType: "codex", status: "running", startedAt: CLI_ENDED_AT, exitCode: null } as any;
       let message: string | null = "Old answer.";
       const delivered: Array<[string, boolean]> = [];
+      let alert = true;
       const reports = createCliChildReports({
+        prepareReportRequest: () => () => {
+          if (!alert) return null;
+          alert = false;
+          return { alert: "Blocked" };
+        },
         logger: { info: vi.fn(), warn: vi.fn() },
         isClosed: () => false,
         readTrackedCliRow: () => ({ row, lineage: { parentSessionId: "lead", spawnKind: "subagent", provider: "codex", model: null, reasoningEffort: null } }),
@@ -375,7 +381,7 @@ describe("createAgentChatService", () => {
       await ended("codex-osc");
       message = "New answer.";
       await ended("heuristic");
-      expect(delivered.splice(0)).toEqual([["Old answer.", false], ["New answer.", false]]);
+      expect(delivered.splice(0)).toEqual([["Blocked\n\nOld answer.", false], ["New answer.", false]]);
       // Closed before any turn here, with no answer to read: quiet. A crash still speaks.
       for (const [status, quiet] of [["disposed", true], ["failed", false]] as const) {
         message = null;

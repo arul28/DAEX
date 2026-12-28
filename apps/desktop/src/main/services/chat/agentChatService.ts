@@ -15241,6 +15241,7 @@ export function listMachineProviderAccountChatLoad(): Map<string, ProviderAccoun
  * pty surface has none keeps the exit-only reports it had.
  */
 type TrackedCliTurnSignals = {
+  onTrackedCliPersonSubmit?: (listener: (sessionId: string) => void) => () => void;
   onTrackedCliTurnEnded?: (listener: (event: TrackedCliTurnEndedEvent) => void) => () => void;
   onTrackedCliTurnStarted?: (listener: (event: TrackedCliTurnStartedEvent) => void) => () => void;
 };
@@ -70286,7 +70287,7 @@ export function createAgentChatService(args: {
       for (const request of cliCardInputs.list(childId)) {
         if (isMirrorableChildPendingInput(request)) next.set(request.itemId ?? request.requestId, request);
       }
-      const signIn = ptyService?.enrichSessions([row])[0]?.signInNeeded;
+      const signIn = ptyService?.enrichSessions?.([row])[0]?.signInNeeded;
       if (signIn) {
         const key = `cli-login:${signIn.since}`;
         next.set(key, cliChildWaitRequest(childId, key, "Sign in needed"));
@@ -71985,27 +71986,34 @@ export function createAgentChatService(args: {
     isClosed: () => cliChildReportsClosed,
     readTrackedCliRow,
     parentSessionReachableHere: (id) => parentSessionReachableHere(id) || externalParentReachable(id),
-    takeReportRequest: (event, parentId) => {
-      const request = cliReportRequests.get(event.sessionId);
-      const delegation = cliTurnContinuations.get(event.sessionId);
-      cliTurnContinuations.delete(event.sessionId);
-      if (!request || request.startedAt !== event.turnStartedAt) {
-        // No guess from terminal text. A steer or keystroke clears the origin.
-        const origin = ptyService?.cliReportOrigin?.(event.sessionId);
-        if (!origin || delegation?.startedAt !== event.turnStartedAt || delegation.parentId !== parentId) return null;
-        const row = sessionService.get(event.sessionId);
-        const mode = externalChatContext(parentId)?.childReportMode ?? getSessionLead(parentId)?.childReportMode;
-        if (mode !== "on_milestone" || row?.spawnKind !== "subagent" || row.attentionRequestedAt) return null;
-        const end = readContinuationSnapshot(event.sessionId);
-        return end && isRoutineLeadMilestoneProgress(
-          origin === "delegation", origin === "delegation" ? [] : [origin], delegation.snapshot, end,
-        ) ? { quiet: true, milestone: true } : null;
+    prepareReportRequest: (event, parentId) => {
+      const id = event.sessionId;
+      const request = cliReportRequests.get(id);
+      if (request && request.startedAt === event.turnStartedAt && request.parentId === parentId) {
+        return () => {
+          // The provider read can overlap another turn or an explicit clear.
+          if (cliReportRequests.get(id) !== request) return null;
+          cliReportRequests.delete(id);
+          if (request.alert !== undefined) return { alert: request.alert ? `${LEAD_CHILD_ALERT_PREFIX}${request.alert}]` : "" };
+          return request.continuation && reportContinuation(id) === request.continuation
+            && !sessionService.get(id)?.attentionRequestedAt ? { quiet: true } : null;
+        };
       }
-      cliReportRequests.delete(event.sessionId);
-      if (request.parentId !== parentId) return null;
-      if (request.alert !== undefined) return { alert: request.alert ? `${LEAD_CHILD_ALERT_PREFIX}${request.alert}]` : "" };
-      return request.continuation && reportContinuation(event.sessionId) === request.continuation
-        && !sessionService.get(event.sessionId)?.attentionRequestedAt ? { quiet: true } : null;
+      // The PTY clears the origin after synchronous turn listeners return.
+      const origin = ptyService?.cliReportOrigin?.(id);
+      const delegation = cliTurnContinuations.get(id);
+      if (!origin || delegation?.startedAt !== event.turnStartedAt || delegation.parentId !== parentId) return null;
+      const row = sessionService.get(id);
+      const mode = externalChatContext(parentId)?.childReportMode ?? getSessionLead(parentId)?.childReportMode;
+      if (mode !== "on_milestone" || row?.spawnKind !== "subagent" || row.attentionRequestedAt) return null;
+      const end = readContinuationSnapshot(id);
+      if (!end || !isRoutineLeadMilestoneProgress(
+        origin === "delegation", origin === "delegation" ? [] : [origin], delegation.snapshot, end,
+      )) return null;
+      return () => {
+        if (cliTurnContinuations.get(id) === delegation) cliTurnContinuations.delete(id);
+        return { quiet: true, milestone: true };
+      };
     },
     waitForResumeTargetBackfill: (sessionId) => ptyService?.waitForResumeTargetBackfill?.(sessionId),
     readProviderMessage: readCliProviderMessage,
@@ -108719,6 +108727,7 @@ export function createAgentChatService(args: {
     // Before the host tears its PTYs down: a brain shutting down must not read
     // its own terminal disposal as every CLI child stopping.
     cliChildReportsClosed = true;
+    unsubscribeCliPersonSubmit?.();
     unsubscribeCliChildExit?.();
     unsubscribeCliWaits?.();
     unsubscribeCliChildTurnEnded?.();
@@ -109563,9 +109572,29 @@ export function createAgentChatService(args: {
     };
   };
 
+  const noteCliPersonInput = (sessionId: string): void => {
+    try {
+      if (readCliCards(sessionId).some((card) => card.variant === "cloud_tier_request")) {
+        db?.setJson(`tracked-cli.person-input.${sessionId}`, Date.now());
+      }
+    } catch (error) {
+      logger.warn("agent_chat.cli_card_input_time_failed", { sessionId, error: getErrorMessage(error) });
+    }
+  };
+  const unsubscribeCliPersonSubmit = ptyService?.onTrackedCliPersonSubmit?.(noteCliPersonInput);
   const unsubscribeCliWaits = sessionService.onChanged?.(({ sessionId, reason }) => {
     if (reason === "meta-updated" || cliChildWaits.has(sessionId)) syncCliChildWaits(sessionId, reason === "deleted");
   });
+  // A child may already be waiting when this project runtime comes up.
+  // Reuse the live routing path so local and remote managers both see it.
+  try {
+    const running = sessionService.list({ status: "running", toolTypes: [...TRACKED_AGENT_CLI_TOOL_TYPES], limit: null, includeArchived: false });
+    for (const row of running) {
+      if (row.tracked && row.orchestrationParentSessionId) syncCliChildWaits(row.id);
+    }
+  } catch (error) {
+    logger.warn("agent_chat.cli_wait_restore_failed", { error: getErrorMessage(error) });
+  }
   const unsubscribeCliChildExit = ptyService?.onExit?.((event) => {
     settleCliTurnWaiters(event.sessionId, "exited");
     // Nobody is left in the terminal to read a card's answer.
@@ -118501,14 +118530,8 @@ ${schedule.prompt}`
     typeIntoAgentCliWhenFree: async (args: Parameters<typeof typeIntoAgentCliWhenFree>[0]) => {
       const result = await typeIntoAgentCliWhenFree(args);
       if (result.outcome === "delivered" || result.outcome === "held") {
-        // Only the person's CLI input counts, never a wake from a child.
-        try {
-          if (readCliCards(args.sessionId).some((card) => card.variant === "cloud_tier_request")) {
-            db?.setJson(`tracked-cli.person-input.${args.sessionId}`, Date.now());
-          }
-        } catch (error) {
-          logger.warn("agent_chat.cli_card_input_time_failed", { sessionId: args.sessionId, error: getErrorMessage(error) });
-        }
+        // Held input counts when accepted, before the host submits it later.
+        noteCliPersonInput(args.sessionId);
       }
       return result;
     },
@@ -118892,7 +118915,7 @@ ${schedule.prompt}`
     scoutIdOfThread,
     approveToolUse: async (approveArgs: Parameters<typeof approveToolUse>[0]) => {
       const cli = agentCliActions.target(approveArgs?.sessionId, "answer");
-      if (cli && parseMirroredChildCardItemId(approveArgs.itemId.trim())) return await approveToolUse(approveArgs);
+      if (cli && parseMirroredChildCardItemId(approveArgs.itemId?.trim() ?? "")) return await approveToolUse(approveArgs);
       if (cli && await cliCardInputs.respond(approveArgs, { unattributed: true })) return;
       return cli ? await agentCliActions.respondToInput(cli, approveArgs) : await approveToolUse(approveArgs);
     },
@@ -118922,7 +118945,7 @@ ${schedule.prompt}`
     },
     respondToInput: async (respondArgs: AgentChatRespondToInputArgs) => {
       const cli = agentCliActions.target(respondArgs?.sessionId, "answer");
-      if (!cli || parseMirroredChildCardItemId(respondArgs.itemId.trim())) return await respondToInput(respondArgs);
+      if (!cli || parseMirroredChildCardItemId(respondArgs.itemId?.trim() ?? "")) return await respondToInput(respondArgs);
       if (await cliCardInputs.respond(respondArgs)) return;
       return await agentCliActions.respondToInput(cli, respondArgs);
     },
@@ -118933,7 +118956,7 @@ ${schedule.prompt}`
      */
     respondToDaexCard: async (respondArgs: AgentChatRespondToInputArgs) => {
       const cli = agentCliActions.target(respondArgs?.sessionId, "answer");
-      if (cli && parseMirroredChildCardItemId(respondArgs.itemId.trim())) return await respondToInput(respondArgs);
+      if (cli && parseMirroredChildCardItemId(respondArgs.itemId?.trim() ?? "")) return await respondToInput(respondArgs);
       if (!cli) {
         // DAEX's own cards wait in `localPendingInputs`, and a device card also in
         // `openDeviceCards`, which a restart keeps; anything else is gone.
