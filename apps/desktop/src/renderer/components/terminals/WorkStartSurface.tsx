@@ -32,6 +32,7 @@ type WorkStartSurfaceProps = {
   onLaunchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
   /** Switch this draft to a chat, keeping its prompt for Chat-only Free Models. */
   onShowChatDraft?: () => void;
+  onShowCliDraft?: () => void;
   onImportedSession?: (
     summary: ExternalSessionSummary,
     result: ExternalSessionImportResult,
@@ -71,6 +72,7 @@ function WorkStartSurfaceUnmemoized({
   onOpenChatSession,
   onLaunchPtySession,
   onShowChatDraft,
+  onShowCliDraft,
   onImportedSession,
   onOpenExistingImportedSession,
   onDraftLaneChange,
@@ -258,6 +260,7 @@ function WorkStartSurfaceUnmemoized({
           onSessionCreated={onOpenChatSession}
           onLaunchCliSession={onLaunchPtySession}
           onShowChatDraft={onShowChatDraft}
+          onShowCliDraft={onShowCliDraft}
           onImportedSession={onImportedSession}
           onOpenExistingImportedSession={onOpenExistingImportedSession}
           onOpenShellSession={popupHost ? undefined : launchShell}

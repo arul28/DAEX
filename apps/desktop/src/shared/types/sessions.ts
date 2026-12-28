@@ -826,6 +826,32 @@ export type WindowsShellKind = "powershell" | "cmd" | "git-bash";
 /** The chat that started an agent CLI, and how it reports back to that chat. */
 export type AgentSpawnLineage = { parentChatSessionId: string; spawnKind: AgentChatSpawnKind | null };
 
+export type AuthTerminalCreateArgs = {
+  provider: "claude";
+  instanceId?: string | null;
+  cols: number;
+  rows: number;
+};
+
+/** Live, controller-only traffic. Never queue, persist or replay a write. */
+export type AuthTerminalRequest = {
+  ptyId: string;
+  offset?: number;
+  data?: string;
+  cols?: number;
+  rows?: number;
+  verify?: boolean;
+  dispose?: boolean;
+};
+
+export type AuthTerminalFrame = {
+  output: string;
+  offset: number;
+  exitCode: number | null;
+  verified?: boolean;
+  email?: string | null;
+};
+
 export type PtyCreateArgs = {
   sessionId?: string;
   /** Allow callers to pre-assign a new session id instead of only resuming an existing tracked session. */

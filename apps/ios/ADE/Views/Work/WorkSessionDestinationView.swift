@@ -4921,8 +4921,6 @@ struct WorkSessionDestinationContent: View {
       providerSignInHost: providerSignInHost,
       providerSignInMachineName: providerSignInMachineName,
       providerSignInInstanceId: composerChatSummary?.instanceId,
-      providerSignInIsAdeCloud: providerSignInIsAdeCloud,
-      adeCloudSignInReadHosts: adeCloudSignInReadHosts,
       threadComments: threadCommentsForView,
       threadCommentSaveStates: syncService.threadCommentSaveStates(sessionId: session.id),
       duoPane: duoPane,

@@ -1284,7 +1284,9 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
                 cli: { workGroup: { id: "grp_tests", name: "Tests" } },
                 parentGrant: { parentSessionId: "remote:device-a:lead-1", machineKey: "key-a", wakeToken: "token-token-token-token-1234", spawnKind: "subagent" },
               },
-            } : { chat }),
+            // Claude subscriptions launch through the CLI. Use a provider with
+            // a Chat sign-in gate for the two SDK cases.
+            } : { chat: { ...chat, provider: "codex", modelId: "openai/gpt-5" } }),
             lane: { id: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", name: "Fix it" },
           };
           return { launchId: LAUNCH, kind: request.kind, state, request, stages: [] };
@@ -1347,50 +1349,47 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     const shown: unknown[] = [];
     const started: string[] = [];
 
-    const outcome = await waitForSignIn(
-      {
-        logger,
-        providerReady: async () => (synced ? "ready" : "missing"),
-        waitForProviderLoginSync: async () => {
-          synced = true;
-        },
-        remoteSignIn: {
-          start: async (provider) => {
-            started.push(provider);
-            return { jobId: "job-1", state: "pending", url: "https://example.com", userCode: null, needsPastedCode: true, reason: null, codeSent: false, verdict: null };
-          },
-          status: async () => ({ jobId: "job-1", state: "pending", url: "https://example.com", userCode: null, needsPastedCode: true, reason: null, codeSent: false, verdict: null }),
-        },
+    const outcome = await waitForSignIn({
+      logger,
+      providerReady: async () => (synced ? "ready" : "missing"),
+      waitForProviderLoginSync: async () => { synced = true; },
+      remoteSignIn: {
+        start: async (provider) => { started.push(provider); throw new Error("unexpected sign-in"); },
+        status: async () => { throw new Error("unexpected poll"); },
       },
-      "claude",
-      {
-        show: async (signIn) => {
-          shown.push(signIn);
-          return true;
-        },
-        logMeta: { chatId: "chat-1" },
-      },
-      async () => {},
-    );
-
+    }, "codex", {
+      show: async signIn => { shown.push(signIn); return true; },
+      logMeta: { chatId: "chat-1" },
+    }, async () => {});
     expect(outcome).toEqual({ kind: "ready", waited: false });
     expect(shown).toHaveLength(0);
     expect(started).toHaveLength(0);
   });
 
-  it("shows the sign-in card once the bounded sync wait expires and the provider is still missing", async () => {
+  it("resumes a Grok launch when its newly saved login cannot be probed", async () => {
+    const outcome = await waitForSignIn({
+      logger,
+      providerReady: async (_provider, options) => options?.fresh ? "missing" : "unknown",
+    }, "grok", { show: async () => true, logMeta: {} }, vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error("unexpected second poll")));
+    expect(outcome).toEqual({ kind: "ready", waited: true });
+  });
+
+  it.each(["missing", "unknown", "failed"] as const)("Claude waits for a native terminal login after a %s first probe", async first => {
     const shown: unknown[] = [];
     let checks = 0;
+    const isCancelled = vi.fn(async () => false);
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    let elapsed = 0;
 
     const outcome = await waitForSignIn(
       {
         logger,
         providerReady: async () => {
-          checks += 1;
-          return checks >= 3 ? "ready" : "missing";
+          if (++checks > 1) return checks >= 8 ? "ready" : "unknown";
+          if (first === "failed") throw new Error("Probe unavailable");
+          return first;
         },
-        // Never settles on its own: the bounded initial wait must still let sign-in proceed.
-        waitForProviderLoginSync: () => new Promise<void>(() => {}),
+        waitForProviderLoginSync: async () => { throw new Error("Unexpected login sync"); },
       },
       "claude",
       {
@@ -1398,14 +1397,20 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
           shown.push(signIn);
           return true;
         },
-        initialSyncWaitMs: 0,
+        isCancelled,
         logMeta: { chatId: "chat-2" },
       },
-      async () => {},
-    );
+      async (ms) => {
+        elapsed += ms;
+        now.mockReturnValue(elapsed);
+      },
+    ).finally(() => now.mockRestore());
+
+    expect(elapsed).toBe(14_000);
+    expect(isCancelled).toHaveBeenCalledTimes(1);
 
     expect(outcome).toEqual({ kind: "ready", waited: true });
-    expect(shown).toHaveLength(1);
+    expect(shown).toEqual([expect.objectContaining({ kind: "terminal", provider: "claude", jobId: null, url: null, needsPastedCode: false })]);
   });
 });
 

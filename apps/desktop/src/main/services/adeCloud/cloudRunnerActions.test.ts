@@ -65,6 +65,8 @@ describe("a chat's runner standing in for the size a command names", () => {
   });
 
   it("says a standard computer isn't a full one, not that it is smaller, when only that is missing", async () => {
+    await expect(runnerAt("c-4x32").ensure({ size: "c-4x16" })).resolves.toBeDefined();
+    await expect(runnerAt("c-4x16").ensure({ size: "vm-2x8" })).rejects.toThrow(/full computer/);
     await expect(runnerAt("c-4x32").ensure({ size: "large" })).rejects.toThrow("This chat already has a standard 4 CPU, 32 GB DAEX Cloud runner, which isn't a full computer like large.");
     await expect(runnerAt("vm-2x8").ensure({ size: "medium" })).rejects.toThrow("This chat already has a full 2 CPU, 8 GB DAEX Cloud runner, which is smaller than medium.");
   });

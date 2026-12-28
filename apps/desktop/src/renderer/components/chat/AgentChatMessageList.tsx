@@ -7144,6 +7144,7 @@ function AgentChatMessageListMain({
   events: inputEvents,
   chatSources = null,
   showStreamingIndicator = false,
+  awaitingClaude = false,
   textPacingEnabled = true,
   transcriptPending = false,
   emptyTranscript = null,
@@ -7235,6 +7236,7 @@ function AgentChatMessageListMain({
   /** Sources derived once by the owning pane and shared with its drawer. */
   chatSources?: ChatSources | null;
   showStreamingIndicator?: boolean;
+  awaitingClaude?: boolean;
   /**
    * Pace the trailing streaming assistant text row (default). Surfaces that
    * are not the user's main prose view — subagent transcripts above all — pass
@@ -11804,7 +11806,9 @@ function AgentChatMessageListMain({
   // waits on its computer, its agent or its provider keeps the line that says so.
   const showsLeadFooter = leadSurface && !sessionEnded && !wakingIndicator
     && !(liveTurnIndicator && (activeProviderRetryActivity || agentSetupWait));
-  const streamingIndicator = showsLeadFooter ? (leadWorkingInfo ? (
+  const streamingIndicator = awaitingClaude ? (
+    <div className="py-2 text-xs text-muted-fg" role="status">Waiting for Claude sign-in</div>
+  ) : showsLeadFooter ? (leadWorkingInfo ? (
     <motion.div
       className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2"
       initial={rowEntranceGate.opening ? false : { opacity: 0 }}

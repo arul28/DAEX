@@ -1132,6 +1132,7 @@ import type {
   PublishProjectResult,
   ProjectFindForRepoResult,
   RecentProjectSummary,
+  AuthTerminalCreateArgs, AuthTerminalRequest, AuthTerminalFrame,
   PtyCreateArgs,
   PtyCreateResult,
   PtyDisposeArgs,
@@ -14101,6 +14102,12 @@ const adeBridge = {
       ).then(normalizeProviderInstanceListResult),
   },
   pty: {
+    createAuthTerminal: (args: AuthTerminalCreateArgs, pin: OpenProjectBinding | null) =>
+      callPinnedOrBoundRuntimeActionOr<PtyCreateResult>(pin, "pty", "createAuthTerminal", { args },
+        () => ipcRenderer.invoke(IPC.ptyCreateAuthTerminal, args)),
+    authTerminal: (args: AuthTerminalRequest, pin: OpenProjectBinding | null) =>
+      callPinnedOrBoundRuntimeActionOr<AuthTerminalFrame>(pin, "pty", "authTerminal", { args },
+        () => ipcRenderer.invoke(IPC.ptyAuthTerminal, args)),
     create: async (args: PtyCreateArgs, pin?: OpenProjectBinding | null): Promise<PtyCreateResult> => {
       const stamped = args.runtimeCliLaunch?.initialPrompt
         ? { ...args, inputOrigin: await sessionInputOriginFor(pin) } : args;

@@ -4455,3 +4455,35 @@ export function TerminalView({
     </div>
   );
 }
+
+/** A sign-in has no session, transcript, link handlers, or cached renderer. */
+export function AuthTerminalView({ bind, send, resize }: {
+  bind: (terminal: Terminal | null) => void;
+  send: (data: string) => void;
+  resize: (cols: number, rows: number) => void;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!host.current) return;
+    const term = new Terminal({
+      fontFamily: DEFAULT_TERMINAL_FONT_FAMILY, fontSize: 13, scrollback: 200,
+      theme: { background: "#0B0C0E", foreground: "#F4F4F5", cursor: "#D97757" },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host.current);
+    term.onData(send);
+    term.onResize(({ cols, rows }) => resize(cols, rows));
+    const observer = new ResizeObserver(() => fit.fit());
+    observer.observe(host.current);
+    bind(term);
+    fit.fit();
+    term.focus();
+    return () => {
+      observer.disconnect();
+      bind(null);
+      term.dispose();
+    };
+  }, [bind, resize, send]);
+  return <div className="ade-sis-claude-terminal ph-no-capture" data-ph-mask="" ref={host} />;
+}

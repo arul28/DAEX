@@ -36,6 +36,7 @@ import { useAccountOwnedDropEpoch } from "../../../state/accountOwnedCaches";
 import { ProviderLogo } from "../../shared/ProviderLogos";
 import { humanizeProvider } from "../../usage/usageProviderNames";
 import { machineRouteNeedsUpdate, routedPageFor, type SettingsMachinePage } from "../SettingsMachinesNav";
+import { useAccountSignInSheet } from "../providers/AccountSignInSheet";
 import { useComputerSignIns } from "../providers/computers/useComputerSignIns";
 import { computerRow, noAnswerGap } from "../providers/computers/computerSignInsModel";
 import { SIGN_IN_PROVIDERS } from "../providers/descriptors";
@@ -346,13 +347,15 @@ export function MachineOnThisComputer({
   const computer = signIns.computers.find((entry) => entry.id === scope.machineId) ?? null;
   const read = signIns.reads.get(scope.machineId) ?? { state: "loading" as const };
 
+  const claude = useAccountSignInSheet({ provider: "claude", providerLabel: "Claude", onChanged: () => refresh() });
+  const claudeTarget = signIns.reach(scope.machineId);
   const ai = useMemo(() => {
     if (!computer) return [];
     const now = Date.now();
     return SIGN_IN_PROVIDERS
       .map((provider) => ({ provider, row: computerRow(provider, computer, read, signIns.account, signIns.names, now, providerSignedIn(provider, aiStatus)) }))
       // What it has: a sign-in it uses, or one the account kept from it while it can't be asked.
-      .filter(({ row }) => row.held.length > 0);
+      .filter(({ provider, row }) => provider === "claude" || row.held.length > 0);
   }, [aiStatus, computer, read, signIns.account, signIns.names]);
   const aiKnown = read.state === "ok" || (aiStatus != null && read.state !== "loading");
   // Why nothing is known (offline, unreachable, no answer): the same words for every provider.
@@ -405,8 +408,15 @@ export function MachineOnThisComputer({
           icon={<ProviderLogo family={provider} size={15} />}
           title={humanizeProvider(provider)}
           value={row.held.map((held) => held.name).filter(Boolean).join(", ") || null}
-          side={[...new Set(row.held.map((held) => held.how))].join(" · ")}
-          {...(scope.online ? {
+          {...(provider === "claude" && scope.online && claudeTarget ? {
+            side: row.held.length ? "Sign in again" : "Sign in",
+            openLabel: row.held.length ? "Sign in to Claude again" : "Sign in to Claude",
+            onOpen: () => claude.open({
+              existing: read.state === "ok" ? read.instances?.find(account => account.id === "claude") ?? null : null,
+              machine: { pin: claudeTarget.pin, isThisMachine: scope.isThisMachine, machineName: scope.machineName },
+            }),
+          } : scope.online ? {
+            side: [...new Set(row.held.map((held) => held.how))].join(" · "),
             openLabel: `Open ${humanizeProvider(provider)} on ${hereWords}`,
             onOpen: () => openMachine(scope.machineId, "agents", { provider }),
           } : {})}
@@ -499,6 +509,7 @@ export function MachineOnThisComputer({
 
   return (
     <section className="ade-mx-group ade-on-tiles" aria-label={title} data-testid="machine-on-this-computer">
+      {claude.element}
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
         <h2 className="ade-mx-group-title" style={{ flex: 1 }} data-ph-mask={scope.isThisMachine ? undefined : ""}>{title}</h2>
         <button

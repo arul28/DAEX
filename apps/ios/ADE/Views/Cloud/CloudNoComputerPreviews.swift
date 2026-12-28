@@ -244,7 +244,9 @@ private enum CloudSignInFixture {
     let claude = #"{"provider":"claude","label":"Claude","kind":"url_paste","jobId":"j1","url":"https://example.com/sign-in/fake","needsPastedCode":true,"expiresAt":\#(soon),\#(ways),\#(free)}"#
     switch variant {
     case "claude":
-      return card(signIn: claude, provider: "claude")
+      let deadline = Date().timeIntervalSince1970 * 1000 + 15 * 60_000
+      let terminal = #"{"provider":"claude","label":"Claude","kind":"terminal","expiresAt":\#(deadline),\#(ways),\#(free)}"#
+      return card(signIn: terminal, provider: "claude", cloning: true)
     case "devin":
       return card(signIn: #"{"provider":"devin","label":"Devin","kind":"url_paste","jobId":"j2","url":"https://example.com/sign-in/fake","needsPastedCode":true,"reason":"The sign-in page changed. Open it again.","expiresAt":\#(soon - 12 * 60_000),"charge":{"free":false,"sentence":"This Medium computer uses credits while it waits."}}"#, provider: "devin")
     case "device":
@@ -274,16 +276,26 @@ private enum CloudSignInFixture {
 
   /// The launch card, as the chat's page shows it.
   @MainActor
-  private static func card(signIn: String?, provider: String, fields: String? = nil) -> AnyView {
-    let stages = signIn == nil
+  private static func card(signIn: String?, provider: String, fields: String? = nil, cloning: Bool = false) -> AnyView {
+    let stages = cloning
+      ? #"[{"id":"computer","status":"done"},{"id":"join","status":"done"},{"id":"clone","status":"running"},{"id":"sign_in","status":"running"}]"#
+      : signIn == nil
       ? #"[{"id":"computer","status":"done"},{"id":"join","status":"done"},{"id":"clone","status":"done"},{"id":"agent","status":"failed"}]"#
       : #"[{"id":"computer","status":"done"},{"id":"join","status":"done"},{"id":"clone","status":"done"}]"#
-    let state = fields ?? #""state":"waiting_for_sign_in","signIn":\#(signIn ?? "null")"#
+    let state = fields ?? #""state":"\#(cloning ? "joined" : "waiting_for_sign_in")","signIn":\#(signIn ?? "null")"#
     let record = #"{"launchId":"l_sign_in",\#(state),"projectOrigin":"github.com/octocat/hello-world","laneName":"Fix the README typo","instanceId":"i_sign_in","stages":\#(stages),"request":{"chat":{"provider":"\#(provider)","prompt":"Fix the README typo"}}}"#
     let entry = AccountCloudLaunchStore.Entry(
       launchId: "sign-in", origin: "github.com/octocat/hello-world", prompt: "Fix the README typo",
       provider: provider, modelId: nil, record: CloudNoComputerFixtureData.decode(record), startError: nil, body: nil
     )
+    if cloning {
+      AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.catalog, catalogError: nil, entries: [entry])
+      return AnyView(NavigationStack {
+        WorkCloudLaunchPendingScreen(launchId: entry.launchId, onChatReady: { _, _ in .notListed })
+      }
+      .environmentObject(WorkPreviewData.dictationController)
+      .environmentObject(WorkPreviewData.syncService))
+    }
     return AnyView(frame {
       WorkCloudLaunchSetupCard(entry: entry)
     }

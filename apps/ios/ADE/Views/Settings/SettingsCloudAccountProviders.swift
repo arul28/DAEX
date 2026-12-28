@@ -132,27 +132,31 @@ private struct SettingsCloudProviderRow: View {
   /// Dropped on save: the keyboard would hide the answer under the field.
   @FocusState private var fieldFocused: Bool
 
+  // Older catalogs still describe Claude as a pasted pass. Subscription
+  // sign-in belongs to the computer even if the account reports a saved item.
+  private var perComputer: Bool { provider.provider == "claude" || provider.remoteSignIn == "terminal" }
   private var saved: Bool { signIn?.saved == true }
 
   private var status: (text: String, tone: ADEKitTone) {
+    if perComputer { return ("Per computer", .neutral) }
     switch provider.remoteSignIn {
     case "desktop": return carried == true ? ("Signed in from \(Brand.name) desktop", .ok) : ("Sign in from \(Brand.name) desktop", .neutral)
     case "api_key":
       if saved { return ("Key saved", .ok) }
       return vaultUnknown ? ("Couldn't check", .neutral) : ("Needs a key", .warn)
-    case "url_paste": return saved ? ("Pass saved", .ok) : ("Signs in at your first chat", .neutral)
     default: return ("Signs in at your first chat", .neutral)
     }
   }
 
   private var line: String {
+    if perComputer { return "Not shared. Sign in on each cloud computer" }
     switch provider.remoteSignIn {
     case "desktop":
       return carried == true
         ? "Your \(Brand.name) desktop sign-in reached \(Brand.cloudName), so cloud chats can use it."
         : "This provider signs in only in \(Brand.name) desktop. Sign in there, and cloud chats can use it."
     case "api_key": return "\(signIn?.keyName ?? "An API key"), saved to your account."
-    case "url_paste": return "The cloud computer opens a sign-in page. Paste the code it shows, and \(Brand.name) keeps the pass for later computers."
+    case "url_paste": return "Open the provider’s sign-in page and paste the code when prompted."
     default: return "The cloud computer shows a code. Enter it on the provider's page."
     }
   }
@@ -171,7 +175,7 @@ private struct SettingsCloudProviderRow: View {
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
-      if provider.remoteSignIn == "api_key", let signIn {
+      if !perComputer, provider.remoteSignIn == "api_key", let signIn {
         if editing {
           HStack(spacing: 8) {
             SecureField(signIn.keyName, text: $value)

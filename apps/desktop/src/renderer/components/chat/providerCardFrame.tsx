@@ -30,7 +30,7 @@ export function ProviderCardFrame({
   art?: boolean;
   /** The banner's right end: chips, then the buttons. */
   tools: ReactNode;
-  onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   testId: string;
   /** `data-provider`, when the card is about one provider's sign-in. */
   provider?: string;
@@ -40,6 +40,7 @@ export function ProviderCardFrame({
   children: ReactNode;
 }) {
   const brand = providerBrand(brandId);
+  const claudeLogin = signInCard && brandId === "claude";
   return (
     <div
       ref={rootRef}
@@ -54,8 +55,8 @@ export function ProviderCardFrame({
       onKeyDown={onKeyDown}
       tabIndex={-1}
     >
-      <div className="ade-icc-banner" style={brand.banner}>
-        {art && brand.bannerArt ? (
+      <div className="ade-icc-banner" style={claudeLogin ? { background: "linear-gradient(115deg, #2c2424, #191920)" } : brand.banner}>
+        {!claudeLogin && art && brand.bannerArt ? (
           <img className="ade-icc-banner-art ade-psc-banner-art" src={brand.bannerArt.src} alt="" draggable={false} style={{ opacity: brand.bannerArt.opacity ?? 1 }} />
         ) : null}
         <div className="ade-icc-banner-shade" aria-hidden />

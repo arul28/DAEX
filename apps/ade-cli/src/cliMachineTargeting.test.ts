@@ -1195,10 +1195,10 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
     expect(peekCloudRunnerOs(["apple", "window", "--size", "600x800"])).toBeNull();
     expect(peekCloudRunnerOs(["apple", "launch", "--os", "mac", "--", "--os", "linux"])).toBe("mac");
     expect(peekCloudRunnerOs(["shell", "start", "--title", "--os=mac", "--", "echo", "ok"])).toBeNull();
-    const win = extractCloudRunnerFlags(["apple", "window", "--size", "600x800", "--os", "mac"]);
-    expect(win).toEqual({ command: ["apple", "window", "--size", "600x800"], os: "mac", size: null });
-    const titled = extractCloudRunnerFlags(["shell", "start", "--title", "--os=mac", "--size", "auto", "--", "echo", "ok"]);
-    expect(titled).toEqual({ command: ["shell", "start", "--title", "--os=mac", "--", "echo", "ok"], os: null, size: "auto" });
+    expect(extractCloudRunnerFlags(["shell", "start", "--size", "c-4x16"])).toMatchObject({ size: "c-4x16" });
+    expect(extractCloudRunnerFlags(["app-control", "launch", "--size=vm-8x32"])).toMatchObject({ size: "vm-8x32" });
+    expect(extractCloudRunnerFlags(["apple", "window", "--size", "600x800", "--os", "mac"])).toEqual({ command: ["apple", "window", "--size", "600x800"], os: "mac", size: null });
+    expect(extractCloudRunnerFlags(["shell", "start", "--title", "--os=mac", "--size", "auto", "--", "echo", "ok"])).toEqual({ command: ["shell", "start", "--title", "--os=mac", "--", "echo", "ok"], os: null, size: "auto" });
     expect(() => extractCloudRunnerFlags(["app-control", "launch", "--size", "huge"])).toThrow(/--size takes/);
     // Full CLI plan for `daex apple window --size 600x800` must succeed cleanly.
     const parsedWin = extractMachineTargeting(parseCliArgs(["apple", "window", "--size", "600x800"]));
