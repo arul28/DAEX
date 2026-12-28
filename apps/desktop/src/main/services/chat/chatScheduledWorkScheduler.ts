@@ -440,7 +440,7 @@ export type ChatScheduledWorkScheduler = {
   start(): Promise<void>;
   dispose(): void;
   /** `fromSnapshot`: the provider only lists the row again, so one that waits for Resume goes on waiting. */
-  upsert(schedule: ChatScheduledWorkUpsert, options?: { fromSnapshot?: boolean }): Promise<ChatScheduledWorkRecord>;
+  upsert(schedule: ChatScheduledWorkUpsert, options?: { fromSnapshot?: boolean; fromCliMove?: boolean }): Promise<ChatScheduledWorkRecord>;
   /** `check` throws to refuse; it sees the row in the same step as the cancel. */
   cancel(scheduleId: string, check?: ChatScheduledWorkCheck): Promise<ChatScheduledWorkRecord | null>;
   /**
@@ -1840,7 +1840,13 @@ export function createChatScheduledWorkScheduler(
 
     async upsert(input, upsertOptions): Promise<ChatScheduledWorkRecord> {
       await start();
-      const existing = schedules.get(input.id);
+      const previous = schedules.get(input.id);
+      // A CLI destination id is stable across retries, but changes on each
+      // move. Keep a retry's local decisions, including a cancel or a fire.
+      if (upsertOptions?.fromCliMove && previous?.sessionId === input.sessionId) return cloneSchedule(previous);
+      // Returning to this computer replaces the old move's cancelled copy.
+      // Only its terminal timestamp matters for ordering across brains.
+      const existing = upsertOptions?.fromCliMove && previous?.status === "cancelled" ? undefined : previous;
       const schedule: ChatScheduledWorkRecord = {
         ...existing,
         ...input,
@@ -1849,7 +1855,7 @@ export function createChatScheduledWorkScheduler(
         pausedFlag: input.pausedFlag ?? existing?.pausedFlag ?? false,
         lateFlag: input.lateFlag ?? existing?.lateFlag ?? false,
         // A provider's list only names the row again: that sets nothing, and undoes no cancel.
-        armedAt: upsertOptions?.fromSnapshot && existing && !isTerminal(existing) ? existing.armedAt : Math.max(now(), (existing?.terminalAt ?? 0) + 1),
+        armedAt: upsertOptions?.fromSnapshot && existing && !isTerminal(existing) ? existing.armedAt : Math.max(now(), (previous?.terminalAt ?? 0) + 1),
       };
       delete schedule.madeElsewhere;
       if (!isTerminal(schedule) && !(upsertOptions?.fromSnapshot && waitingIds.has(schedule.id))) startHere(schedule);
@@ -1877,7 +1883,10 @@ export function createChatScheduledWorkScheduler(
       } catch (error) {
         // A retry looks up the same durable id. Never let a failed insert
         // look like an already armed routine, or undo a newer upsert.
-        if (!existing && schedules.get(schedule.id) === schedule) schedules.delete(schedule.id);
+        if (!existing && schedules.get(schedule.id) === schedule) {
+          if (previous) schedules.set(schedule.id, previous);
+          else schedules.delete(schedule.id);
+        }
         throw error;
       }
       await emitTransition(schedule, schedule.status);

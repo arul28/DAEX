@@ -633,6 +633,11 @@ describe("createAgentChatService", () => {
       ptyService.canTakeTypedMessage.mockReturnValue(true);
       ptyService.canAcceptScheduledTurn.mockReturnValue(true);
       ptyService.sendToSession.mockResolvedValue({ sessionId: parent.id, resumed: false });
+      const waiting = seedCliChild(sessionService, { id: "cli-asking", parentId: parent.id });
+      waiting.orchestrationParentSessionId = parent.id;
+      waiting.spawnKind = "subagent";
+      const question = service.requestChatInput({ chatSessionId: waiting.id, title: "Branch", body: "Which branch?" });
+      expect(service.listPendingInputs({ sessionId: parent.id }).requests).toMatchObject([{ blocking: true }]);
       fireTurnEnded(child.id, CLI_ENDED_AT);
       await vi.waitFor(() => expect(ptyService.sendToSession).toHaveBeenCalledWith({
         sessionId: parent.id, text: expect.stringContaining("All 12 tests passed."),
@@ -648,6 +653,16 @@ describe("createAgentChatService", () => {
       expect(ptyService.sendToSession).toHaveBeenCalledTimes(1);
       expect(await service.deliverExternalChildCompletion(report)).toBe("delivered");
       expect(ptyService.sendToSession).toHaveBeenLastCalledWith({ sessionId: parent.id, text: "Checked" });
+      await service.steer({ sessionId: parent.id, text: "Keep working" });
+      expect(ptyService.sendToSession).toHaveBeenLastCalledWith({ sessionId: parent.id, text: "Keep working" });
+      await expect(service.steer({ sessionId: waiting.id, text: "Skip it" })).rejects.toThrow(/pending card/i);
+      await expect(service.messageSession({ sessionId: waiting.id, text: "Skip it" })).rejects.toThrow(/pending card/i);
+      const [card] = service.listPendingInputs({ sessionId: waiting.id }).requests;
+      // A prompt detected independently in the PTY is still answerable alongside the card.
+      ptyService.getRuntimeState.mockReturnValueOnce("waiting-input");
+      expect(service.listPendingInputs({ sessionId: waiting.id }).requests).toMatchObject([card, { itemId: "cli-prompt" }]);
+      await service.respondToInput({ sessionId: waiting.id, itemId: card!.requestId, decision: "decline" });
+      await question;
       await service.disposeAll();
     });
 

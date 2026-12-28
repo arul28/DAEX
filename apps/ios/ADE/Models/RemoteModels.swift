@@ -8650,6 +8650,7 @@ struct ComputerUseArtifactReviewMetadata: Codable, Equatable {
 }
 
 struct TerminalResumeLaunchConfig: Codable, Equatable {
+  var model: String? = nil
   var instanceId: String? = nil
   var permissionMode: String?
   var claudePermissionMode: String?

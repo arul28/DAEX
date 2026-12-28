@@ -5241,6 +5241,7 @@ export async function createAdeRuntime(args: {
         listArchivedWorkingChats: agentChatService.listArchivedWorkingChats,
         sessionIdentityKeyNow: agentChatService.sessionIdentityKeyNow,
         persistChatRecordsForLane: (laneId) => agentChatService.persistChatRecordsForLane(laneId),
+        settleCliResumeTargets: agentChatService.settleCliResumeTargets,
         disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
         releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
         releaseRemoteWorkForLane: (laneId, ended) => agentChatService.releaseRemoteWorkForLane(laneId, ended),

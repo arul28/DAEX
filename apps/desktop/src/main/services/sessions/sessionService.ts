@@ -414,6 +414,22 @@ function normalizeSpawnLineage(raw: unknown): SessionSpawnLineage {
   };
 }
 
+/** Decode terminal metadata the same way for live rows and Recently deleted. */
+export function readStoredSessionMetadata(json: string | null): {
+  resumeMetadata: TerminalResumeMetadata | null;
+  lineage: SessionSpawnLineage;
+} {
+  if (json) {
+    try {
+      const stored = JSON.parse(json) as unknown;
+      return { resumeMetadata: normalizeResumeMetadata(stored), lineage: normalizeSpawnLineage(stored) };
+    } catch {
+      // A damaged record can still be opened as a fresh terminal.
+    }
+  }
+  return { resumeMetadata: null, lineage: {} };
+}
+
 /**
  * The chat that started a chat, from its stored metadata column: its
  * orchestration parent, else (also when that is blank) its launcher. Null when
@@ -1138,17 +1154,7 @@ export function createSessionService({
       normalizeToolType(row.toolType),
       row.resumeCommand ?? null,
     );
-    let resumeMetadata: TerminalResumeMetadata | null = null;
-    let lineage: SessionSpawnLineage = {};
-    if (row.resumeMetadataJson) {
-      try {
-        const stored = JSON.parse(row.resumeMetadataJson) as unknown;
-        resumeMetadata = normalizeResumeMetadata(stored);
-        lineage = normalizeSpawnLineage(stored);
-      } catch {
-        resumeMetadata = null;
-      }
-    }
+    const { resumeMetadata, lineage } = readStoredSessionMetadata(row.resumeMetadataJson);
     return withoutLeadSettleAndSnooze({
       ...summaryRow,
       tracked: row.tracked === 1,

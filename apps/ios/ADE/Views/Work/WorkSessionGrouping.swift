@@ -931,6 +931,8 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(session.laneId)
     hasher.combine(session.laneName)
     hasher.combine(session.toolType)
+    hasher.combine(session.tracked)
+    hasher.combine(session.crossMachineHandoff)
     hasher.combine(session.summary)
     hasher.combine(session.lastOutputPreview)
     hasher.combine(session.status)
