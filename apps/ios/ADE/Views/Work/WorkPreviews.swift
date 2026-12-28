@@ -783,6 +783,112 @@ enum WorkProviderRowsPreviewData {
   ]
 }
 
+#Preview("Work CLI · active turn") {
+  WorkCliPreviewHost(state: .active)
+}
+
+#Preview("Work CLI · idle with request") {
+  WorkCliPreviewHost(state: .idle)
+}
+
+enum WorkCliPreviewState {
+  case active, idle, approval
+
+  var transcript: String {
+    let progress: String
+    switch self {
+    case .active: progress = "• Checking the simulator build…"
+    case .idle: progress = "• Choose a simulator to preview the app."
+    case .approval: progress = "• Ready to run the iOS test suite."
+    }
+    return [
+      "\u{1B}[1mCodex\u{1B}[0m  ·  release notes",
+      "",
+      "› Review the changes for this release.",
+      "",
+      "• I checked the last three commits.",
+      "  Two changes affect the iOS app.",
+      "",
+      "  \u{1B}[32m✓\u{1B}[0m Open a lane from a shared link",
+      "  \u{1B}[32m✓\u{1B}[0m Resume a session after reconnecting",
+      "",
+      progress, ""
+    ].joined(separator: "\r\n")
+  }
+
+  @MainActor var requests: [WorkPendingInputItem] {
+    if self == .approval {
+      let detail = """
+      {
+        "request": {
+          "requestId": "cli-approval", "itemId": "cli-approval", "kind": "approval",
+          "source": "codex", "blocking": true, "questions": [], "allowsFreeform": false,
+          "description": "Check the release changes on the iOS simulator.",
+          "providerMetadata": {
+            "tool": "shell", "command": "daex apple test --scheme ADE --only ADETests",
+            "agentCard": {
+              "v": 1, "headline": "Run the iOS tests?", "asker": { "toolName": "shell" },
+              "body": {
+                "kind": "approve", "about": { "kind": "command", "label": "daex" },
+                "subject": { "label": "daex apple test", "verbatim": "daex apple test --scheme ADE --only ADETests" },
+                "choices": [], "allowForChat": { "scope": "command", "label": "Allow this command for this chat" }
+              }
+            }
+          }
+        }
+      }
+      """
+      return derivePendingWorkInputs(from: [
+        WorkPreviewData.envelope(sequence: 1, event: .approvalRequest(
+          description: "Check the release changes on the iOS simulator.", detail: detail, itemId: "cli-approval", turnId: "turn-1"
+        ))
+      ])
+    }
+    guard self == .idle else { return [] }
+    let (question, detail) = WorkApplePlanCardFixtures.detailText("sim-model", blocking: false)
+    return derivePendingWorkInputs(from: [
+      WorkPreviewData.envelope(sequence: 1, event: .approvalRequest(
+        description: question, detail: detail, itemId: "cli-apple-plan", turnId: "turn-1"
+      ))
+    ])
+  }
+}
+
+extension EnvironmentValues {
+  @Entry var cliPreview: WorkCliPreviewState?
+}
+
+private struct WorkCliPreviewHost: View {
+  let state: WorkCliPreviewState
+  var duo = false
+  @StateObject private var pane = DuoWorkPaneModel()
+
+  private var lane: LaneSummary {
+    var lane = WorkPreviewData.iosSimLane
+    lane.name = "iOS"
+    return lane
+  }
+
+  var body: some View {
+    let row = WorkPreviewData.sessionFixture(
+      id: "preview-cli-turn", lane: lane, title: "Release notes",
+      toolType: "codex-orchestrated", status: "running", runtimeState: state == .active ? "running" : "idle",
+      startedAt: WorkPreviewData.timestamp
+    )
+    NavigationStack {
+      WorkSessionDestinationView(
+        sessionId: row.id, initialOpeningPrompt: nil, initialSession: row,
+        initialChatSummary: nil, isLive: false, navigationChrome: .pushedDetail,
+        lanes: [lane], duoPane: duo ? pane : nil
+      )
+    }
+    .environment(\.cliPreview, state)
+    .environmentObject(WorkPreviewData.syncService)
+    .environmentObject(WorkPreviewData.dictationController)
+    .preferredColorScheme(.dark)
+  }
+}
+
 #Preview("Work chat") {
   NavigationStack {
     workPreviewChatSessionView()
@@ -2473,6 +2579,11 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// Import session on a lane, and an ended shell that ran two agent sessions.
   case importSession = "import-session"
   case endedShellSessions = "ended-shell-sessions"
+  /// Live terminal chrome with an offline stream fixture.
+  case cliActive = "cli-active"
+  case cliIdle = "cli-idle"
+  case cliApproval = "cli-approval"
+  case cliDuo = "cli-duo"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2934,6 +3045,12 @@ struct ADEPreviewScreenHost: View {
       WorkDraftSchedulePreviewHost()
     case .importSession:
       WorkImportSessionPreviewHost(endedShell: false)
+    case .cliActive, .cliDuo:
+      WorkCliPreviewHost(state: .active, duo: screen == .cliDuo)
+    case .cliIdle:
+      WorkCliPreviewHost(state: .idle)
+    case .cliApproval:
+      WorkCliPreviewHost(state: .approval)
     case .endedShellSessions:
       WorkImportSessionPreviewHost(endedShell: true)
     case .handoffSheet:
@@ -3843,7 +3960,10 @@ private struct WorkImportSessionPreviewHost: View {
       if !seeded {
         Color.clear
       } else if endedShell {
-        TerminalSessionScreen(session: Self.shell, laneName: Self.lane.name)
+        WorkSessionDestinationView(
+          sessionId: Self.shell.id, initialOpeningPrompt: nil, initialSession: Self.shell,
+          initialChatSummary: nil, isLive: false, navigationChrome: .pushedDetail, lanes: [Self.lane]
+        )
       } else {
         WorkImportSessionScreen(
           lane: Self.lane,
@@ -6049,7 +6169,7 @@ struct WorkApplePlanCardPreview: View {
       WorkPreviewData.envelope(sequence: 3, event: .approvalRequest(description: question, detail: detail, itemId: "apple-plan-1", turnId: "turn-1")),
     ]
     let error = expired ? "These options have expired. That choice isn't available any more." : nil
-    var chatView = workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: error)
+    var chatView = workPreviewChatSessionView(transcript: transcript, provider: "claude", artifacts: [], errorMessage: error)
     if error != nil { chatView.errorNoticeTitle = workCardAnswerErrorTitle }
     chatView.onSteerPlainText = { _ in true }
     return NavigationStack { chatView }

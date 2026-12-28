@@ -13264,8 +13264,12 @@ enum WorkCliTypeOutcome: Equatable {
 /// The `chat.typeIntoCli` arguments. `clientMessageId` names one message: a
 /// send repeated after a lost answer carries the same id, and the computer
 /// types the message once (it keeps typed and queued answers by this id).
-func workCliTypeArgs(sessionId: String, text: String, clientMessageId: String) -> [String: Any] {
-  ["sessionId": sessionId, "text": text, "holdUntilFree": true, "clientMessageId": clientMessageId]
+func workCliTypeArgs(
+  sessionId: String, text: String, attachments: [AgentChatFileRef] = [], clientMessageId: String
+) -> [String: Any] {
+  var args: [String: Any] = ["sessionId": sessionId, "text": text, "holdUntilFree": true, "clientMessageId": clientMessageId]
+  if !attachments.isEmpty { args["attachments"] = chatAttachmentArgs(attachments) }
+  return args
 }
 
 /// Reads the host's `{ outcome }` answer, or the offline queue's `{ queued }`.

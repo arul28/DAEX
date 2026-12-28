@@ -4407,12 +4407,8 @@ export function TerminalView({
       data-ade-terminal-visible={isVisible ? "true" : "false"}
       data-ade-terminal-active={isActive ? "true" : "false"}
       data-ade-terminal-session-id={sessionId}
-      className={cn(
-        "relative h-full min-h-0 min-w-0 w-full overflow-hidden rounded-xl bg-surface-recessed",
-        exited == null && "ade-terminal-active-glow shadow-[0_0_12px_-4px_rgba(34,197,94,0.2)]",
-        exited != null && "shadow-card",
-        className
-      )}
+      style={{ backgroundColor: termTheme?.background }}
+      className={cn("relative h-full min-h-0 min-w-0 w-full overflow-hidden", className, "rounded-none")}
     >
       <div ref={containerRef} className="ade-terminal-host h-full w-full m-0 p-0 border-0 overflow-hidden" />
       {inRouter ? (

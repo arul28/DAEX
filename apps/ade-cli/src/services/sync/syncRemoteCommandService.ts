@@ -3138,6 +3138,7 @@ function parseSendToSessionArgs(value: Record<string, unknown>): SyncSendToSessi
   const text = requireString(value.text, "work.sendToSession requires text.");
   return {
     sessionId: requireString(value.sessionId, "work.sendToSession requires sessionId."),
+    attachments: parseAgentChatFileRefs(value.attachments),
     text,
     cols: asOptionalNumber(value.cols),
     rows: asOptionalNumber(value.rows),
@@ -5632,7 +5633,9 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const parsed = parseSendToSessionArgs(payload);
     const result = await args.ptyService.sendToSession({
       sessionId: parsed.sessionId,
-      text: parsed.text,
+      text: parsed.attachments?.length || (payload.expandMentions === true && args.agentChatService)
+        ? await requireService(args.agentChatService, "Agent chat service not available.").expandCliContinuation(parsed)
+        : parsed.text,
       ...(parsed.cols != null ? { cols: parsed.cols } : {}),
       ...(parsed.rows != null ? { rows: parsed.rows } : {}),
       ...(parsed.model != null ? { model: parsed.model } : {}),
@@ -6634,6 +6637,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const result = await agentChatService.typeIntoAgentCliWhenFree({
       sessionId,
       text,
+      attachments: parseAgentChatFileRefs(payload.attachments),
       holdUntilFree: payload.holdUntilFree !== false,
       ...(typeof payload.clientMessageId === "string" && payload.clientMessageId.trim()
         ? { clientMessageId: payload.clientMessageId.trim().slice(0, 128) }
@@ -6691,8 +6695,15 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").resumeSession({
       sessionId: requireString(payload.sessionId, "chat.restart requires sessionId."),
     }));
-  register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload) =>
-    requireService(args.agentChatService, "Agent chat service not available.").updateSession(parseAgentChatUpdateSessionArgs(payload)));
+  register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const service = requireService(args.agentChatService, "Agent chat service not available.");
+    const update = parseAgentChatUpdateSessionArgs(payload);
+    if (update.spawnKind) {
+      const cli = await service.updateAgentCliSession(update);
+      if (cli) return cli;
+    }
+    return service.updateSession(update);
+  });
   register("chat.regenerateSessionMetadata", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").regenerateSessionMetadata(
       parseAgentChatRegenerateSessionMetadataArgs(payload),

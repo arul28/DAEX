@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useMemo, useRef, useState } from "react";
 import { adeCloudLaneComputerForMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { ArrowClockwise, ArrowUp, Play, SpinnerGap } from "@phosphor-icons/react";
 import type { CloudChatQueuedMessage } from "../../../../../account-directory/src/cloud/contract";
-import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { noteAdeCloudQueuedSend, useAdeCloudChatQueue } from "../../state/adeCloudChatQueue";
 import { PendingSteerItem } from "../chat/AgentChatComposer";
 import { CloudQueuedMessages, draftWithPutBack } from "../chat/CloudQueuedMessages";
 import { ChatComposerShell } from "../chat/ChatComposerShell";
-import { WorkSurfaceHeader } from "../work/WorkSurfaceHeader";
+import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
 import { useCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
 import { cloudLanePower } from "../cloudLane/cloudLaneStatus";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
@@ -254,14 +253,7 @@ function SavedCliSendBox({ machineKey, sessionId }: {
  * The read-only view of one saved terminal copy. Reading it never wakes the
  * computer. Only a send or an explicit Wake starts it.
  */
-export function SavedTerminalCopyView({
-  session,
-  runtimePin,
-}: {
-  session: Pick<TerminalSessionSummary, "id" | "title" | "toolType" | "lastActivityAt" | "laneId" | "status">;
-  /** The Work row's pin: the lane's cloud button reads (never wakes) the computer here. */
-  runtimePin: OpenProjectBinding | null;
-}): JSX.Element | null {
+export function SavedTerminalCopyView({ session, ...header }: ComponentProps<typeof CliSessionWorkSurfaceHeader>): JSX.Element | null {
   useEffect(() => {
     notifyDesktopWindowReady();
   }, []);
@@ -301,12 +293,12 @@ export function SavedTerminalCopyView({
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden" data-testid="saved-terminal-copy">
-      <WorkSurfaceHeader
-        title={session.title ?? (isShell ? "Shell" : "CLI")}
-        laneId={laneId}
-        trailingActions={(
+      <CliSessionWorkSurfaceHeader
+        {...header}
+        session={session}
+        savedActions={(
           <>
-            <SessionCloudLaneButton pulseWhenWaking={!isShell} session={{ ...session, laneId }} runtimePin={runtimePin} />
+            <SessionCloudLaneButton pulseWhenWaking={!isShell} session={{ ...session, laneId }} runtimePin={header.runtimePin ?? null} />
             {isShell ? (
               <Button
                 size="sm"
