@@ -1182,7 +1182,13 @@ is owed, sends Gravity that chat's last message and reply.
   writes the single billing proof - returning in one edge RTT with zero Gravity
   call, caching the confirmed ad locally so re-opens paint at 0 ms, and
   guaranteeing two devices never paint or double-count impressions for the same
-  reply.
+  reply. Because Gravity rejects impressions on ads older than one hour, any
+  unshown prefetched/saved card (`IS_PREFETCHED_SQL`, `shown_by = ''`) expires
+  after 55 minutes (`UNSHOWN_AD_TTL_MS` in `sponsoredTurns.ts`) so a later open
+  or warm-up discards it and fetches a fresh ad (and an unshown legacy `send`
+  card past 55 minutes suppresses the stale ad without re-asking Gravity or
+  losing its send-time target binding / timed-turn record), while already-shown
+  cards remain kept for 24 hours (`TURN_TTL_MS`) for reload dedupe and feedback.
   Favicon inlining (`inlineFavicon`) is capped at 400 ms and LRU-cached per
   isolate. At the reply's end the client asks once more under the same id, as
   older apps do, with the turn's text: every rule is checked again, that ask
