@@ -7,8 +7,8 @@ import {
   probeClaudeKeychainLogin,
   readClaudeFileLogin,
 } from "./providerCredentialSources";
+import { codexLoginInKeyring } from "./codexKeyringAuth";
 import {
-  readCodexAccount,
   resolveProviderAccounts,
   type ProviderAccountIdentity,
 } from "../usage/providerAccountIdentity";
@@ -204,9 +204,7 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
  */
 export async function savedSignInPresent(provider: "claude" | "codex", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
   if (provider === "codex") {
-    if (await codexAuthFilePresent(env)) return true;
-    const account = await readCodexAccount(undefined, codexConfigHome({ env })).catch(() => null);
-    return Boolean(account?.id || account?.email || account?.plan);
+    return await codexAuthFilePresent(env) || codexLoginInKeyring(codexConfigHome({ env }));
   }
   if (CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(env[key]?.trim())) || await readClaudeFileLogin()) return true;
   return process.platform === "darwin" && (await probeClaudeKeychainLogin()) === "present";

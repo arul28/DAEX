@@ -1,3 +1,4 @@
+import { isAtOwnPlace } from "../../../../desktop/src/shared/adeDirNames";
 import { isRetiredProxyAuth } from "../../../../desktop/src/shared/types/subscriptionProxy";
 import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { randomBytes } from "node:crypto";
@@ -581,7 +582,7 @@ export class CliProxyApiSupervisor {
   private retireAuthFiles(authDir: string): void {
     // The proxy loads and may refresh auth files before management is ready.
     // Retire legacy subscriptions before every spawn, including crash restarts.
-    if (!fs.existsSync(authDir)) return;
+    if (!isAtOwnPlace(this.adeHome, authDir)) return;
     for (const entry of fs.readdirSync(authDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       const file = path.join(authDir, entry.name);

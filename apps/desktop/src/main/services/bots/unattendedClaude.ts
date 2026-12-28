@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { claudeApiKeyHelperConfigured, claudeApiKeyHelperConfiguredSync } from "../ai/claudeApiKeyHelper";
-import { readCodexKeyringAuth } from "../ai/codexKeyringAuth";
+import { readNativeCodexAccount } from "../usage/providerAccountIdentity";
 import { parseProviderConfigToml } from "../shared/kimiCodeLogin";
 import { isRecord } from "../shared/utils";
 import { codexConfigHome } from "../shared/providerConfigHomes";
@@ -38,8 +38,7 @@ function codexAllows(
   env: NodeJS.ProcessEnv,
   authRaw: string | null | undefined,
   configRaw: string | null | undefined,
-  fromKeyring = false,
-): boolean {
+): boolean | "probe" {
   if (configRaw === undefined) return false;
   try {
     const config = parseProviderConfigToml(configRaw ?? "");
@@ -60,10 +59,12 @@ function codexAllows(
         }
       }
     }
-    // A keyring can shadow a file. Ambient variables do not override a
-    // ChatGPT login in the Codex app-server.
+    const explicitRoute = Boolean(env.OPENAI_API_KEY?.trim() || env.ADE_PRESET_OPENAI_API_KEY?.trim()
+      || env.ADE_PRESET_API_KEY?.trim() || isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL));
     const store = config.cli_auth_credentials_store;
-    if (store && store !== "file" && store !== "auto" && !(store === "keyring" && fromKeyring)) return false;
+    // Only Codex knows whether auto selected a keyring entry or the file fallback.
+    if (store === "auto" || store === "keyring") return explicitRoute || "probe";
+    if (store && store !== "file") return false;
     if (authRaw === undefined) return false;
     if (authRaw !== null) {
       const auth: unknown = JSON.parse(authRaw);
@@ -77,9 +78,7 @@ function codexAllows(
       if (typeof auth.OPENAI_API_KEY === "string" && auth.OPENAI_API_KEY.trim()) return true;
       if (auth.tokens || auth.auth_mode != null) return false;
     }
-    if (store === "auto" || store === "keyring") return false;
-    return Boolean(env.OPENAI_API_KEY?.trim() || env.ADE_PRESET_OPENAI_API_KEY?.trim()
-      || env.ADE_PRESET_API_KEY?.trim() || isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL));
+    return explicitRoute;
   } catch {
     return false;
   }
@@ -113,7 +112,7 @@ export type UnattendedSubscriptionCheckOptions = {
   codexConfigToml?: string;
 };
 
-/** Synchronous preflight for draft validation and save (Claude and Codex). */
+/** Disk-only preflight. A route requiring native verification stays blocked. */
 export function unattendedSubscriptionRefusal(
   provider: string,
   env: NodeJS.ProcessEnv,
@@ -130,7 +129,7 @@ export function unattendedSubscriptionRefusal(
     const configRaw = options?.codexConfigToml !== undefined
       ? options.codexConfigToml
       : readConfigSync(path.join(home, "config.toml"));
-    return codexAllows(env, readConfigSync(path.join(home, "auth.json")), configRaw)
+    return codexAllows(env, readConfigSync(path.join(home, "auth.json")), configRaw) === true
       ? null : UNATTENDED_CODEX_NOTICE;
   }
   return null;
@@ -154,19 +153,19 @@ export async function unattendedSubscriptionTurnRefusal(
     const config = options?.codexConfigToml !== undefined
       ? options.codexConfigToml
       : await fs.promises.readFile(path.join(home, "config.toml"), "utf8").catch(missingFile);
-    if (config && process.platform !== "darwin") {
-      let store: unknown;
-      try {
-        store = parseProviderConfigToml(config).cli_auth_credentials_store;
-      } catch {
+    const allowed = codexAllows(env, auth, config);
+    if (allowed !== "probe") return allowed ? null : UNATTENDED_CODEX_NOTICE;
+    const account = await readNativeCodexAccount(home).catch(() => null);
+    switch (account?.type) {
+      case "apiKey":
+      case "bedrockApiKey":
+      case "bedrockAccessKeys":
+      case "amazonBedrock":
+      case "gcp":
+        return null;
+      default:
         return UNATTENDED_CODEX_NOTICE;
-      }
-      if (store === "auto" || store === "keyring") {
-        const saved = await readCodexKeyringAuth(home, { fresh: true });
-        if (saved) return codexAllows(env, saved, config, true) ? null : UNATTENDED_CODEX_NOTICE;
-      }
     }
-    return codexAllows(env, auth, config) ? null : UNATTENDED_CODEX_NOTICE;
   }
   return null;
 }

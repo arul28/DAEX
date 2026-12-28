@@ -292,6 +292,10 @@ describe("CLIProxyAPI supervisor", () => {
         startedAt: Date.now() - 1_000,
         healthyAt: Date.now(),
       });
+      const other = makeTemporaryDirectory();
+      const copy = path.join(other, "ade-borrow-codex-work.json");
+      fs.writeFileSync(copy, "{}");
+      fs.symlinkSync(other, path.join(adeHome, "proxy", "auth"), "junction");
       let live = true;
       const fetchImpl = vi.fn(async () => new Response(null, { status: 200 }));
       const supervisor = new CliProxyApiSupervisor({
@@ -309,6 +313,7 @@ describe("CLIProxyAPI supervisor", () => {
       });
 
       await supervisor.ensureRunning();
+      expect(fs.existsSync(copy)).toBe(true);
       const firstHealthyAt = readCliProxyApiState(statePath)?.healthyAt ?? 0;
       await vi.advanceTimersByTimeAsync(10);
 

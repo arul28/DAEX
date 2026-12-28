@@ -198,32 +198,37 @@ export function codexWorkspaceId(account: Record<string, unknown> | null): strin
   return typeof id === "string" ? id.trim() || undefined : undefined;
 }
 
-/**
- * `~/.codex/auth.json` → `tokens.id_token` → `email` and the OpenAI auth claim's
- * `chatgpt_plan_type`. Honours `CODEX_HOME`, or an explicit instance home.
- */
+/** Read the active store through Codex without exposing credentials or forcing renewal. */
+export async function readNativeCodexAccount(configHome: string): Promise<Record<string, unknown> | null> {
+  const replies = await runCodexAppServerJsonRpc({
+    logger: NOOP_LOGGER, configHome,
+    requests: [{ id: 2, method: "account/read", params: { refreshToken: false } }],
+  });
+  const account = replies.get(2)?.result?.account;
+  if (account === null || isRecord(account)) return account;
+  throw new ProviderAccountUnreadableError(path.join(configHome, "config.toml"));
+}
+
+/** Only registry refresh and verification opt into starting the native CLI. */
 export async function readCodexAccount(
   home: string = os.homedir(),
   configHome?: string,
+  { probeNative = false } = {},
 ): Promise<ProviderAccountIdentity> {
   const file = codexAuthPath(home, configHome);
-  const parsed = await readJsonFile(file);
-  if (!parsed) {
-    const directory = path.dirname(file);
-    if (!codexLoginInKeyring(directory)) return {};
-    // Ask Codex itself, including on macOS where opening its Keychain item would prompt.
-    const replies = await runCodexAppServerJsonRpc({
-      logger: NOOP_LOGGER, configHome: directory,
-      requests: [{ id: 2, method: "account/read", params: { refreshToken: false } }],
-    });
-    const account = replies.get(2)?.result?.account;
-    if (account === null) return {};
-    if (!isRecord(account)) throw new ProviderAccountUnreadableError(file);
+  const directory = path.dirname(file);
+  if (codexLoginInKeyring(directory)) {
+    // Even an existing file can describe a different, inactive workspace.
+    if (!probeNative) return {};
+    const account = await readNativeCodexAccount(directory);
+    if (!account) return {};
     const email = normalizeEmail(account.email);
     const plan = formatCodexPlan(account.planType);
     const id = codexWorkspaceId(account);
     return { ...(email ? { email } : {}), ...(plan ? { plan } : {}), ...(id ? { id } : {}) };
   }
+  const parsed = await readJsonFile(file);
+  if (!parsed) return {};
   const tokens = isRecord(parsed.tokens) ? parsed.tokens : parsed;
   const idToken = typeof tokens.id_token === "string" ? tokens.id_token : undefined;
   const claims = decodeJwtClaims(idToken);

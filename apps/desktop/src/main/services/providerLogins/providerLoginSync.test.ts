@@ -630,13 +630,11 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       writeAppliedState(computer.adeDir, state);
       computer.writeCodex(legacy, computer.extraPath);
       const localContent = loginContentHash({ files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data: legacy }] });
-      writeProviderLoginState(computer.adeDir, {
-        ...emptyState(USER),
-        codexAccounts: { [computer.extra.id]: {
-          key: "codex/123456789abc/x.work", copy: true, owned: false, off: false,
-          absentSince: null, account: null, accountContent: "legacy", localContent, expiresAt: null,
-        } },
-      });
+      const legacyMark = {
+        key: "codex/123456789abc/x.work", copy: true, owned: false, off: false,
+        absentSince: null, account: null, accountContent: "legacy", localContent, expiresAt: null,
+      };
+      writeProviderLoginState(computer.adeDir, { ...emptyState(USER), codexAccounts: { [computer.extra.id]: legacyMark } });
     }
     a.writeCodex(codexLogin("base", Date.now() + 90 * HOUR, "refresh-base", "base@example.test"));
     a.writeCodex(codexLogin("second", Date.now() + 90 * HOUR, "refresh-second", "second@example.test"), a.extraPath);

@@ -246,9 +246,10 @@ export { buildKeySourceLaunch, stripTrailingV1 };
 
 /** Before a session exists, an unqualified Codex launch uses the machine's
  * selected default. An explicit route (including the base account) wins. */
-export function harnessPreflightEnv(provider: string, routeEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (provider === "codex" && !routeEnv) {
-    const instance = getMachineProviderInstanceStore().getDefault("codex");
+export function harnessPreflightEnv(provider: string, routeEnv?: NodeJS.ProcessEnv, instanceId?: string): NodeJS.ProcessEnv {
+  if (!routeEnv && (provider === "codex" || (provider === "claude" && instanceId))) {
+    const store = getMachineProviderInstanceStore();
+    const instance = instanceId ? store.resolve(provider, instanceId).instance : store.getDefault(provider);
     return { ...process.env, ...providerInstanceEnvPatch(instance) };
   }
   return { ...process.env, ...routeEnv };

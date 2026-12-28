@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loginContentHash } from "./providerLoginPayload";
-import { readSavedLoginState, type ProviderLoginStateFile } from "./providerLoginState";
+import { clearProviderLoginState, readSavedLoginState, type ProviderLoginStateFile } from "./providerLoginState";
 import type { SyncShared } from "./providerLoginSyncShared";
 
 /**
@@ -9,13 +9,17 @@ import type { SyncShared } from "./providerLoginSyncShared";
  * applied.json list. Only remove a copy whose bytes still match that mark.
  * Paths come from the local registry. Leave account cards and history alone.
  */
-export function retireCodexCopies(s: SyncShared): void {
+export function retireCodexCopies(s: SyncShared, forgetting = false): ProviderLoginStateFile["codexAccounts"] {
   // On account switch the new user's id no longer names the marks on disk.
   const state = s.stateCache ?? readSavedLoginState(s.deps.adeDir);
-  if (!state?.codexAccounts || !s.deps.codexAccounts) return;
+  if (!state?.codexAccounts || !s.deps.codexAccounts) return state?.codexAccounts;
   const removed = retireMarkedCodexCopies(state, s.deps.codexAccounts.list(), s.deps.logger);
-  s.saveState(state);
+  if (!forgetting) {
+    if (state.accountUserId) s.saveState(state);
+    else clearProviderLoginState(s.deps.adeDir, state.codexAccounts);
+  }
   if (removed) s.deps.codexAccounts.changed?.();
+  return state.codexAccounts;
 }
 
 export function retireMarkedCodexCopies(

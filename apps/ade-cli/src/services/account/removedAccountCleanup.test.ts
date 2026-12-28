@@ -65,14 +65,14 @@ describe("clearRemovedAccountData", () => {
     const state = emptyState("user_removed");
     state.codexAccounts = {};
     const localContent = loginContentHash({ files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data: copiedLoginContent }] });
-    for (const id of ["copied", "replaced", "native"]) {
+    for (const id of ["copied", "replaced", "native", "locked"]) {
       fs.mkdirSync(path.dirname(extra(id)), { recursive: true });
       fs.writeFileSync(extra(id), id === "replaced" ? "new local login" : copiedLoginContent);
-      state.codexAccounts[id] = {
-        key: "codex/0123456789ab.base", copy: id !== "native", owned: false, off: false,
-        absentSince: null, account: null, accountContent: "old", localContent, expiresAt: null,
-      };
+      state.codexAccounts[id] = { copy: id !== "native", localContent };
     }
+    // A directory in place of the file produces a retryable read failure.
+    fs.unlinkSync(extra("locked"));
+    fs.mkdirSync(extra("locked"));
     writeProviderLoginState(adeDir, state);
 
     const overwrittenLoginPath = path.join(root, ".claude-overwritten", "credentials.json");
@@ -223,6 +223,15 @@ describe("clearRemovedAccountData", () => {
     // Copied login & carried env var removed; overwritten & purely local logins untouched.
     expect(fs.existsSync(copiedLoginPath)).toBe(false);
     expect(fs.existsSync(extra("copied"))).toBe(false);
+    const marksPath = path.join(adeDir, "provider-logins", "state.json");
+    expect(JSON.parse(fs.readFileSync(marksPath, "utf8"))).toEqual({
+      v: 1, codexAccounts: { locked: { copy: true, localContent } },
+    });
+    fs.rmdirSync(extra("locked"));
+    fs.writeFileSync(extra("locked"), copiedLoginContent);
+    await clearRemovedAccountData({ adeDir, secretsDir, env });
+    expect(fs.existsSync(extra("locked"))).toBe(false);
+    expect(fs.existsSync(marksPath)).toBe(false);
     expect(fs.readFileSync(extra("replaced"), "utf8")).toBe("new local login");
     expect(fs.readFileSync(extra("native"), "utf8")).toBe(copiedLoginContent);
     expect(env.COPIED_API_KEY).toBeUndefined();

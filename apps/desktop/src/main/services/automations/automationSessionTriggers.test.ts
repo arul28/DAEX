@@ -2,6 +2,8 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
+import * as nativeAccounts from "../usage/providerAccountIdentity";
+import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import * as apiKeys from "../ai/apiKeyStore";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import { createRequire } from "node:module";
@@ -424,8 +426,23 @@ describe("unattended session approval", () => {
       id, execution: { kind: "built-in", builtIn: { actions: [{ type: "agent-session", prompt: "Review", modelConfig }] } },
     });
     const createSession = vi.fn(async () => ({ id: "chat" }));
+    const launch = vi.fn(async (_args: unknown) => ({ id: "launch" }));
+    const account = getMachineProviderInstanceStore().create({ provider: "codex", label: "Key" }).instance;
+    fs.mkdirSync(account.configHome, { recursive: true });
+    fs.writeFileSync(path.join(account.configHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test" }));
+    const actionRule = (domain: string, action: string, args: Record<string, unknown>) => makeRule({
+      id: action, execution: { kind: "built-in", builtIn: {
+        actions: [{ type: "ade-action", adeAction: { domain, action, args } }],
+      } },
+    });
     const { service } = createService({
+      adeActionRegistry: {
+        isAllowed: () => true, getService: () => ({ lane_launch: launch, startLaunch: launch }),
+        listDomains: () => [], listActions: () => [],
+      },
       rules: [
+        actionRule("cloud", "lane_launch", { launch: { chat: { create: { provider: "claude", model: "sonnet" } } } }),
+        actionRule("chat", "startLaunch", { chat: { create: { provider: "codex", instanceId: account.id } } }),
         rule("native", { modelId: "anthropic/claude-sonnet-5" }),
         rule("key", { modelId: "claude:work:custom-model", credentialId: "work" }),
         rule("custom", { modelId: "custom-model", presetId }),
@@ -442,6 +459,12 @@ describe("unattended session approval", () => {
         }));
       }
       expect(JSON.stringify(createSession.mock.calls)).not.toContain("test-api-key");
+      await service.triggerManually({ id: "lane_launch", laneId: "lane-1" });
+      expect(launch.mock.calls[0]?.[0]).toMatchObject({ launch: { chat: { create: {
+        inheritedUnattended: true, automationId: "lane_launch", automationRunId: expect.any(String),
+      } } } });
+      await service.triggerManually({ id: "startLaunch", laneId: "lane-1" });
+      expect(launch.mock.calls[1]?.[0]).toMatchObject({ chat: { create: { instanceId: account.id, automationId: "startLaunch" } } });
     } finally {
       service.dispose();
       summary.mockRestore();
@@ -451,7 +474,7 @@ describe("unattended session approval", () => {
     }
   });
 
-  it("refuses subscription-backed automation saves, including Cloud rules and inherited agent steps", () => {
+  it("refuses subscription-backed automation saves, including Cloud rules and inherited agent steps", async () => {
     const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "automation-helper-"));
     const planner = createAutomationPlannerService({
       logger: createLogger(),
@@ -477,11 +500,12 @@ describe("unattended session approval", () => {
     vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription");
     vi.stubEnv("OPENAI_API_KEY", "");
     vi.stubEnv("OPENAI_BASE_URL", "");
+    vi.stubEnv("ADE_HOME", path.join(projectRoot, "machine"));
     vi.stubEnv("CODEX_HOME", path.join(projectRoot, "absent-codex-home"));
     try {
       const handoff = { type: "handoff", targetModelId: draft.modelConfig!.modelId } as const;
       for (const rule of [draft, { ...draft, home: "ade-cloud" as const }, chain, { ...chain, actions: [handoff] }]) {
-        expect(() => planner.saveDraft({ draft: rule })).toThrow(UNATTENDED_CLAUDE_NOTICE);
+        await expect(planner.saveDraft({ draft: rule })).rejects.toThrow(UNATTENDED_CLAUDE_NOTICE);
       }
       const codexDraft: AutomationRuleDraft = { ...draft, modelConfig: { modelId: "openai/gpt-6.3-astra" } };
       const codexChain: AutomationRuleDraft = {
@@ -489,33 +513,59 @@ describe("unattended session approval", () => {
       };
       const codexHandoff = { type: "handoff", targetModelId: codexDraft.modelConfig!.modelId } as const;
       for (const rule of [codexDraft, { ...codexDraft, home: "ade-cloud" as const }, codexChain, { ...codexChain, actions: [codexHandoff] }]) {
-        expect(() => planner.saveDraft({ draft: rule })).toThrow(UNATTENDED_CODEX_NOTICE);
+        await expect(planner.saveDraft({ draft: rule })).rejects.toThrow(UNATTENDED_CODEX_NOTICE);
       }
-      expect(planner.validateDraft({ draft: {
+      expect((await planner.validateDraft({ draft: {
         ...chain, actions: [{ ...handoff, handoffMode: "fork" }],
-      } }).ok).toBe(true);
-      expect(planner.validateDraft({ draft: {
+      } })).ok).toBe(true);
+      expect((await planner.validateDraft({ draft: {
         ...codexChain, actions: [{ ...codexHandoff, handoffMode: "fork" }],
-      } }).ok).toBe(true);
-      expect(planner.validateDraft({ draft: {
+      } })).ok).toBe(true);
+      expect((await planner.validateDraft({ draft: {
         ...draft, execution: { kind: "agent-session", session: { chatSessionId: "existing" } },
-      } }).ok).toBe(true);
-      expect(planner.validateDraft({ draft: {
+      } })).ok).toBe(true);
+      expect((await planner.validateDraft({ draft: {
         ...chain, actions: [{ type: "agent-session", modelConfig: { modelId: "xai/grok-4-6" } }],
-      } }).ok).toBe(true);
+      } })).ok).toBe(true);
+      const create = { modelId: codexDraft.modelConfig!.modelId, provider: "codex" };
+      const validateAction = async (domain: string, action: string, args: Record<string, unknown>) =>
+        (await planner.validateDraft({ draft: {
+          ...codexChain, actions: [{ type: "ade-action", adeAction: { domain, action, args } }],
+        } })).ok;
+      expect(await validateAction("cloud", "lane_launch", { launch: { chat: { create } } })).toBe(true);
+      expect(await validateAction("chat", "createSession", create)).toBe(false);
+      const store = getMachineProviderInstanceStore();
+      const account = store.create({ provider: "codex", label: "Automation" }).instance;
+      try {
+        fs.mkdirSync(account.configHome, { recursive: true });
+        fs.writeFileSync(path.join(account.configHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test" }));
+        expect(await validateAction("chat", "createSession", { ...create, instanceId: account.id })).toBe(true);
+        fs.writeFileSync(path.join(account.configHome, "config.toml"), 'cli_auth_credentials_store = "auto"');
+        const probe = vi.spyOn(nativeAccounts, "readNativeCodexAccount")
+          .mockResolvedValueOnce({ type: "chatgpt" }).mockResolvedValueOnce({ type: "apiKey" });
+        try {
+          expect(await validateAction("chat", "createSession", { ...create, instanceId: account.id })).toBe(false);
+          expect(await validateAction("chat", "createSession", { ...create, instanceId: account.id })).toBe(true);
+          expect(probe).toHaveBeenCalledWith(account.configHome);
+        } finally {
+          probe.mockRestore();
+        }
+      } finally {
+        store.remove(account.id);
+      }
       vi.stubEnv("OPENAI_API_KEY", "sk-proj-test");
-      expect(planner.validateDraft({ draft: codexDraft }).ok).toBe(true);
+      expect((await planner.validateDraft({ draft: codexDraft })).ok).toBe(true);
       vi.stubEnv("OPENAI_API_KEY", "");
       vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
       vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
       vi.stubEnv("ANTHROPIC_API_KEY", "api-key");
-      expect(planner.validateDraft({ draft }).ok).toBe(true);
+      expect((await planner.validateDraft({ draft })).ok).toBe(true);
       vi.stubEnv("ANTHROPIC_API_KEY", "");
       vi.stubEnv("ANTHROPIC_BASE_URL", "");
       vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(projectRoot, "user-config"));
       fs.mkdirSync(path.join(projectRoot, ".claude"));
       fs.writeFileSync(path.join(projectRoot, ".claude", "settings.local.json"), JSON.stringify({ apiKeyHelper: "get-work-key" }));
-      expect(planner.validateDraft({ draft }).ok).toBe(true);
+      expect((await planner.validateDraft({ draft })).ok).toBe(true);
     } finally {
       vi.unstubAllEnvs();
       fs.rmSync(projectRoot, { recursive: true, force: true });

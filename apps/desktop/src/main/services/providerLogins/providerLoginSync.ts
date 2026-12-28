@@ -50,7 +50,7 @@ import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
 import { setCopilotCarriedToken } from "./providerLoginCopilotEnv";
 import { createGate } from "./providerLoginGate";
 import { installProviderLoginGate, installSharedSignOut, notifyProviderLoginPass } from "./providerLoginHooks";
-import { removeProviderLoginState } from "./providerLoginState";
+import { clearProviderLoginState } from "./providerLoginState";
 import { createStatus } from "./providerLoginStatus";
 import { OFF_MESSAGES, SHORT_WAIT_GATE_LIMIT_MS, createSyncShared, isSavedKeySource, type ProviderLoginSyncDeps, type SyncJobs } from "./providerLoginSyncShared";
 import { createTakeover } from "./providerLoginTakeover";
@@ -228,7 +228,7 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     forgetAccount(): void {
       // An apply in flight for this account stops before its next write, and
       // on a cloud computer the account's sign-ins leave with the account.
-      retireCodexCopies(s);
+      const remaining = retireCodexCopies(s, true);
       apply.forgetApplied();
       bundleMemos.clear();
       localStates.clear();
@@ -244,7 +244,7 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
         captureOff: "signed_out",
       });
       try {
-        removeProviderLoginState(deps.adeDir);
+        clearProviderLoginState(deps.adeDir, remaining);
       } catch (error) {
         // Nothing secret is in it; the next account's load starts it over anyway.
         deps.logger.warn("provider_login.state_remove_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });

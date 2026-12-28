@@ -4,6 +4,8 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentChatEvent, AgentChatSession } from "../../../shared/types";
 import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
+import * as nativeAccounts from "../usage/providerAccountIdentity";
+import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
 import { createChatSpendCapGate, type RefusedSend } from "./chatSpendCapGate";
 
 describe("unattended Claude and Codex turns without a spend cap", () => {
@@ -118,10 +120,21 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
         fs.writeFileSync(config, `model_provider = "${provider}"`);
         expect(await turn()).toBeNull();
       }
-      fs.writeFileSync(config, 'cli_auth_credentials_store = "auto"');
-      expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
-      fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test" }));
-      expect(await turn()).toBeNull();
+      const probe = vi.spyOn(nativeAccounts, "readNativeCodexAccount");
+      try {
+        fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test" }));
+        for (const store of ["auto", "keyring"]) {
+          fs.writeFileSync(config, `cli_auth_credentials_store = "${store}"`);
+          expect(unattendedSubscriptionRefusal("codex", { CODEX_HOME: codexHome })).toBe(UNATTENDED_CODEX_NOTICE);
+          probe.mockResolvedValueOnce({ type: "chatgpt" }).mockRejectedValueOnce(new Error("locked"))
+            .mockResolvedValueOnce({ type: "apiKey" });
+          expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
+          expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
+          expect(await turn()).toBeNull();
+        }
+      } finally {
+        probe.mockRestore();
+      }
       fs.unlinkSync(config);
       for (const auth_mode of ["bedrockApiKey", "bedrockAccessKeys"]) {
         fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ auth_mode }));

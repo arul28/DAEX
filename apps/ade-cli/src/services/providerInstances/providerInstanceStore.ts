@@ -1222,7 +1222,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         ? await options.readAccount(provider, record.configHome)
         : provider === "claude"
           ? await readClaudeAccount(homeDir, scopedHome)
-          : await readCodexAccount(homeDir, record.configHome);
+          : await readCodexAccount(homeDir, record.configHome, { probeNative: true });
       return { readable: true, account };
     } catch {
       // An unreadable config is not a sign-out; keep whatever was known.

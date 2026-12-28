@@ -14,7 +14,8 @@ vi.mock("node:child_process", () => ({
 vi.mock("./cursorSdkAuth", () => ({ getCursorSdkAuthSnapshot: async () => ({ adeKeyPresent: false }) }));
 vi.mock("./museAuth", () => ({ inspectMuseCredentials: () => ({ source: null }) }));
 
-import { buildProviderConnections } from "./providerConnectionStatus";
+import * as codexRpc from "../usage/codexAppServerRpc";
+import { buildProviderConnections, savedSignInPresent } from "./providerConnectionStatus";
 import {
   claudeKeychainServiceName,
   probeClaudeKeychainLogin,
@@ -147,6 +148,15 @@ describe("per-account credential reads", () => {
   });
 
   it("reads Codex auth from the account's home, outranking CODEX_HOME", async () => {
+    const keyringHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-marker-"));
+    try {
+      fs.writeFileSync(path.join(keyringHome, "config.toml"), 'cli_auth_credentials_store = "keyring"');
+      const probe = vi.spyOn(codexRpc, "runCodexAppServerJsonRpc").mockRejectedValue(new Error("unexpected probe"));
+      expect(await savedSignInPresent("codex", { CODEX_HOME: keyringHome })).toBe(true);
+      expect(probe).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(keyringHome, { recursive: true, force: true });
+    }
     const workHome = path.join(os.tmpdir(), "ade-instance-codex-work");
     const envHome = path.join(os.tmpdir(), "ade-env-codex");
     vi.stubEnv("CODEX_HOME", envHome);

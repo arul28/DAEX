@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { parseProviderConfigToml } from "../shared/kimiCodeLogin";
 import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
 import { windowsPowerShellCommand } from "../shared/processExecution";
 
@@ -77,14 +78,19 @@ if ($null -ne $value) { [Console]::Out.Write($value) }
 `;
 
 /**
- * Whether this CODEX_HOME's Codex keeps its login in the OS keyring rather
+ * Whether Codex checks the OS keyring first for this CODEX_HOME rather
  * than `auth.json` (`cli_auth_credentials_store = "keyring"` or `"auto"`).
  */
 export function codexLoginInKeyring(codexHome: string): boolean {
-  if (fs.existsSync(path.join(codexHome, "auth.json"))) return false;
   try {
     const config = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
-    return /^\s*cli_auth_credentials_store\s*=\s*["'](keyring|auto)["']/m.test(config);
+    try {
+      const store = parseProviderConfigToml(config).cli_auth_credentials_store;
+      return store === "auto" || store === "keyring";
+    } catch {
+      // The lightweight parser may not recognize unrelated Codex settings.
+      return /^\s*["']?cli_auth_credentials_store["']?\s*=\s*["'](keyring|auto)["']/m.test(config);
+    }
   } catch {
     return false;
   }

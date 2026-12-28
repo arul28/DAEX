@@ -8,7 +8,7 @@ import {
   removeApplied,
   writeAppliedState,
 } from "../../../../desktop/src/main/services/providerLogins/providerLoginApply";
-import { readSavedLoginState } from "../../../../desktop/src/main/services/providerLogins/providerLoginState";
+import { clearProviderLoginState, readSavedLoginState } from "../../../../desktop/src/main/services/providerLogins/providerLoginState";
 import { retireMarkedCodexCopies } from "../../../../desktop/src/main/services/providerLogins/providerLoginCodexAccounts";
 import { createProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import { shortHash } from "../../../../desktop/src/main/services/providerLogins/providerLoginPayload";
@@ -70,11 +70,6 @@ async function removeCopiedProviderSignIns(
   env: NodeJS.ProcessEnv,
   logger?: RemovedAccountCleanupLogger,
 ): Promise<void> {
-  const marks = readSavedLoginState(adeDir);
-  if (marks?.codexAccounts) {
-    const homes = createProviderInstanceStore({ adeDir, env }).conversationHomes("codex");
-    retireMarkedCodexCopies(marks, homes, logger);
-  }
   // If providerLoginSync is active in this process, let it cancel any in-flight
   // apply pass and drop its in-memory caches first.
   try {
@@ -117,7 +112,12 @@ async function removeCopiedProviderSignIns(
     safeRemove(path.join(adeDir, "provider-logins", "applied.json"), false, logger, "provider-logins/applied.json");
   }
   setCopilotCarriedToken(null);
-  safeRemove(path.join(adeDir, "provider-logins", "state.json"), false, logger, "provider-logins/state.json");
+  const marks = readSavedLoginState(adeDir);
+  if (marks?.codexAccounts) {
+    const homes = createProviderInstanceStore({ adeDir, env }).conversationHomes("codex");
+    retireMarkedCodexCopies(marks, homes, logger);
+  }
+  clearProviderLoginState(adeDir, marks?.codexAccounts);
 }
 
 /**

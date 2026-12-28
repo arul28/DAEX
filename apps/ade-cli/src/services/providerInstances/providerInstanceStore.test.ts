@@ -169,6 +169,7 @@ describe("providerInstanceStore", () => {
     const { id, configHome } = created.instance;
     fs.mkdirSync(configHome, { recursive: true });
     fs.writeFileSync(path.join(configHome, "config.toml"), 'cli_auth_credentials_store = "keyring"');
+    fs.writeFileSync(path.join(configHome, "auth.json"), JSON.stringify({ tokens: { account_id: "stale" } }));
     const account = { email: "work@example.org", accountId: "team", planType: "business" };
     const rpc = vi.spyOn(codexRpc, "runCodexAppServerJsonRpc").mockResolvedValueOnce(new Map([[2, { result: { account } }]]))
       .mockRejectedValue(new Error("unavailable"));

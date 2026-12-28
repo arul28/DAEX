@@ -997,6 +997,7 @@ export function scopeAutomationAdeActionArgs(
   if (chat) {
     delete chat.create.lead;
     chat.create.automationId = ruleId;
+    if (chat.cloud) chat.create.inheritedUnattended = true;
     delete chat.create.automationRunId;
   }
   if (domain === "chat" || domain === "cloud") {
@@ -4165,9 +4166,12 @@ export function createAutomationService({
       const chat = automationChatAction(domain, actionName, resolvedArgs);
       if (chat) {
         chat.create.automationRunId = runId;
-        const route = resolveAutomationModelRoute(chat.config);
-        const descriptor = route?.descriptor ?? getModelById(chat.config.modelId) ?? resolveModelAlias(chat.config.modelId);
-        await checkAutomationRoute(descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider, route, chat.laneId || null);
+        // A Cloud launch uses the executing computer's key store and turn gate.
+        if (!chat.cloud) {
+          const route = resolveAutomationModelRoute(chat.config);
+          const descriptor = route?.descriptor ?? getModelById(chat.config.modelId) ?? resolveModelAlias(chat.config.modelId);
+          await checkAutomationRoute(descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider, route, chat.laneId || null, chat.instanceId);
+        }
       }
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
         // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
@@ -4370,7 +4374,7 @@ export function createAutomationService({
       // A brief or a prompted fork sends a turn in a new Work chat. Check
       // before creating the lane, including rules saved by older clients.
       if (mode === "brief" || handoffNote) {
-        const refusal = unattendedSubscriptionModelRefusal(targetModelId, projectRoot);
+        const refusal = await unattendedSubscriptionModelRefusal(targetModelId, projectRoot);
         if (refusal) throw new AdeExpectedError(refusal, "user");
       }
       let targetLaneId: string | null = null;
@@ -5042,11 +5046,12 @@ export function createAutomationService({
     provider: string,
     route: ReturnType<typeof resolveAutomationModelRoute>,
     laneId: string | null,
+    instanceId?: string,
   ) => {
     if (provider !== "claude" && provider !== "codex") return;
     const refusal = await unattendedSubscriptionTurnRefusal(
       provider,
-      harnessPreflightEnv(provider, route?.env),
+      harnessPreflightEnv(provider, route?.env, instanceId),
       laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
       { codexConfigToml: route?.codexConfigToml },
     );

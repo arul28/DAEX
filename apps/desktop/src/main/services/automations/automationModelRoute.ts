@@ -6,13 +6,13 @@ import type { ModelConfig } from "../../../shared/types";
 import { createCredentialModelDescriptorBase } from "../chat/harnessPresetCredentialCatalog";
 import { harnessPreflightEnv, resolveLaunchBrain } from "../chat/harnessPresetLaunch";
 import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
-import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
+import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 
 /** Drafts and handoffs identify their target by model before a session exists. */
-export function unattendedSubscriptionModelRefusal(modelId: string | undefined, projectRoot?: string): string | null {
+export async function unattendedSubscriptionModelRefusal(modelId: string | undefined, projectRoot?: string): Promise<string | null> {
   if (!modelId) return null;
-  if (usesClaudeCode(modelId)) return unattendedSubscriptionRefusal("claude", process.env, projectRoot);
-  if (usesCodex(modelId)) return unattendedSubscriptionRefusal("codex", harnessPreflightEnv("codex"), projectRoot);
+  if (usesClaudeCode(modelId)) return unattendedSubscriptionTurnRefusal("claude", process.env, projectRoot);
+  if (usesCodex(modelId)) return unattendedSubscriptionTurnRefusal("codex", harnessPreflightEnv("codex"), projectRoot);
   return null;
 }
 
@@ -68,5 +68,10 @@ export function automationChatAction(domain: string, action: string, args: unkno
     ...(!handoff && text(create.credentialId) ? { credentialId: text(create.credentialId) } : {}),
     ...(!handoff && text(create.presetId) ? { presetId: text(create.presetId) } : {}),
   };
-  return { create, config, provider: handoff ? "" : text(create.provider), laneId: text(handoff ? create.targetLaneId : create.laneId) };
+  return {
+    create, config, cloud: name === "cloud.lane_launch",
+    provider: handoff ? "" : text(create.provider),
+    instanceId: handoff ? undefined : text(create.instanceId) || undefined,
+    laneId: text(handoff ? create.targetLaneId : create.laneId),
+  };
 }
