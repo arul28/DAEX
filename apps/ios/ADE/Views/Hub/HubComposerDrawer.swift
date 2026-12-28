@@ -634,7 +634,7 @@ struct HubInlineComposer: View {
     // free default first); the account's answer arriving (sign-ins, the model
     // list) or a start ending runs it again, as on the Work screen.
     .task(id: cloudFreeDefaultTaskKey) {
-      if pickedAccountCloud { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+      if pickedMachineIsCloud { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
       guard !Task.isCancelled else { return }
       pickCloudModelIfNeeded()
     }
@@ -1924,9 +1924,9 @@ struct HubInlineComposer: View {
     pickedAccountCloud || syncService.isCloudFleetKey(pickedMachineKey ?? syncService.workspaceMachineKey)
   }
 
-  /// What runs DAEX Cloud's free default again: the pick, its answer, a start ending.
+  /// What runs DAEX Cloud's free default (and existing Cloud computer sign-in refresh) again: the pick, its answer, a start ending.
   private var cloudFreeDefaultTaskKey: String {
-    "\(pickedAccountCloud)|\(cloudFreeDefaultModelId ?? "-")|\(busy)|\(sessionMode)"
+    "\(pickedAccountCloud)|\(pickedMachineIsCloud)|\(cloudFreeDefaultModelId ?? "-")|\(busy)|\(sessionMode)"
   }
 
   /// DAEX Cloud's free default for a new chat (`NewChatCloudPick.freeDefaultModelId`), while DAEX Cloud is picked.
