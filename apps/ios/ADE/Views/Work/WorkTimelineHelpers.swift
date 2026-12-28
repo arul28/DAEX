@@ -2874,7 +2874,8 @@ struct WorkLeadConversation {
       guard !text.isEmpty else { continue }
       // A short first reply or deliberate milestone stays as more text arrives.
       // Match JavaScript's length and paragraph/proof checks for unlabelled text.
-      if owesReply || message.leadUserUpdate || message.textPhase == "final_answer"
+      let phase = message.textPhase?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if owesReply || message.leadUserUpdate || phase == "final_answer" || phase == "partial_answer"
         || text.utf16.count >= 280 || text.contains("![") || text.contains("](cite:")
         || text.contains("ade-proof://") || text.range(of: #"\n\s*\n"#, options: .regularExpression) != nil {
         replies.insert(entry.id)
@@ -2883,9 +2884,9 @@ struct WorkLeadConversation {
       if let turnId = normalizedWorkTurnId(message.turnId) {
         flushLegacyAnswer()
         lastText[turnId] = entry.id
-      } else {
-        // Older saved chats may have no turn ids: keep only the last answer
-        // between boundaries.
+      } else if phase != "commentary" {
+        // In older chats without turn IDs, trailing commentary must not
+        // replace the last answer between boundaries.
         pendingLegacyAnswerId = entry.id
       }
     }

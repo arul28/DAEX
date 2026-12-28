@@ -286,7 +286,9 @@ final class LeadThreadTests: XCTestCase {
       #"{"type":"done","turnId":"","status":"completed"}"#,
       #"{"type":"user_message","text":"What changed?"}"#,
       #"{"type":"text","text":"Still working","itemId":"a4"}"#,
-      #"{"type":"text","text":"All done","itemId":"a5"}"#,
+      #"{"type":"text","text":"The build passed","phase":"partial_answer","itemId":"a5"}"#,
+      #"{"type":"text","text":"The tests passed","phase":"partial_answer","itemId":"tests"}"#,
+      #"{"type":"text","text":"Cleaning up","phase":"commentary","itemId":"cleanup"}"#,
       #"{"type":"done","turnId":"","status":"completed"}"#,
       #"{"type":"user_message","text":"Thanks"}"#,
       #"{"type":"text","text":"You're welcome","itemId":"a6"}"#,
@@ -302,7 +304,7 @@ final class LeadThreadTests: XCTestCase {
       }
       XCTAssertEqual(texts, [
         "Ship the release", "On it", "The release is out",
-        "What changed?", "Still working", "All done",
+        "What changed?", "Still working", "The build passed", "The tests passed",
         "Thanks", "You're welcome",
       ])
       let streaming = buildWorkChatTimelineSnapshot(

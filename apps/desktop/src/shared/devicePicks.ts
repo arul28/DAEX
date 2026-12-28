@@ -484,11 +484,13 @@ export function mayNameNewDevice(message: string): boolean {
   if (message.length > 2_000 || /[?？]/.test(message)) return false;
   const command = withoutQuotedTask(message);
   const text = plain(command);
-  if (discussesDevicePick(command) || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return false;
+  if (NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return false;
   if (readTypedMachineOrder(command)) return true;
-  // Don't refresh the fleet for "use blue" or "choose the first option".
-  return /\b(?:mac|macbook|imac|laptop|desktop|computer|pc|machine|here|locally)\b/.test(text)
-    && /^(?:(?:ok|okay|please|yes|lets|actually)[, ]+)*(?:use|using|choose|pick|switch to|move (?:it )?to|go with|(?:run|do|build|test|keep|stay)(?: it)?(?: on)?)\s+/.test(text);
+  // A new computer can have any name. Require an order outside the quotes,
+  // then let readTypedDevicePick verify the actual label against the fleet.
+  const request = text.replace(/^(?:(?:ok|okay|please|yes|lets|actually)[, ]+)+/, "");
+  return ORDERS.some((order) => request.startsWith(order.join(" ") + " "))
+    || ORDERS_HERE.some((order) => HERE_WORDS.some(([where]) => request.startsWith(order.join(" ") + " " + where)));
 }
 
 /**

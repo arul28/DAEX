@@ -844,7 +844,11 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       if (before) {
         store.save(target, { place: before.place, label: before.label, price: "price" in before && typeof before.price === "string" ? before.price : null }, "chat", "device-picker");
       }
-      if (heldAnswer(root, args.kind)?.state !== "no") clearHold(root, args.kind);
+      // Keep this chat's No. An older lookup must not overwrite the new
+      // default or the pick we just pinned to this chat.
+      const held = heldAnswer(root, args.kind);
+      if (held?.state === "no") delete held.pendingChoice;
+      else clearHold(root, args.kind);
       const stays = store.resolve(target);
       if (stays) noteUse(target, stays, { inPlace: true, ...(before ? { next: { label: pick.label, scope: args.scope } } : {}) });
       deps.track?.("changed", args.kind);
@@ -1037,35 +1041,33 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const original = readTypedDevicePick(text, prior, { requireName: true });
     const known = prior.find((option) => option.id === original?.optionId);
     if (!known && !mayNameNewDevice(text)) return null;
-    if (known?.paid) return () => setReopen(root, kind, held, true);
     const save = (place: DevicePlaceId, label: string, scope: DevicePickScope | null) => {
       const saved = savePick(target, { place, option: { label }, priceKey: null }, scope ?? defaultDevicePickScope(kind, Boolean(target.laneId)));
       release();
       noteUse(target, saved, { fresh: true });
       tellAskers(held, saved, kind);
     };
-    // Expo Go is an app-specific preview preference, absent from the
-    // generic computer inventory. The preview plan checks eligibility
-    // for this app, and authorize never binds a computer to Expo Go.
-    if (known?.id === DEVICE_PLACE_EXPO_GO && original) return () => save(known.id, known.label, original.scope);
-
     const reconcile = () => {
       const check: Promise<void> = deps.places(target, { fresh: true }).then((places) => {
         if (held.pendingChoice !== check || holds.get(key) !== held || openCard(root, kind)
           || store.rootOf(chatSessionId) !== root || chats.laneOf(chatSessionId) !== target.laneId) return;
-        const options = typedOptions(places.map((entry) => entry.option), false);
-        // Check the name against all places, then require it to be online.
-        const fresh = readTypedDevicePick(text, options.map((option) => ({ ...option, unavailable: undefined })), { requireName: true });
-        const current = fresh && places.find((entry) => entry.option.id === fresh.optionId);
+        // An old option can conflict with a newly connected computer. Keep
+        // missing and offline destinations in contention even for a paid
+        // retry or an app-specific preview absent from the generic inventory.
+        const options = places.map(({ place, option, priceKey }) => ({
+          id: place, label: option.label, machineKey: option.machineKey, paid: option.requiresSpendConsent || priceKey !== null,
+        }));
+        const missing = prior.filter((old) => !options.some((option) => sameDevicePlace(option.id, old.id)));
+        const fresh = readTypedDevicePick(text, [...options, ...missing], { requireName: true });
+        if (!fresh || (known && !sameDevicePlace(fresh.optionId, known.id))) return;
+        if (!known && prior.some((option) => readTypedDevicePick(text, [option], { requireName: true }))) return;
+        if (known?.paid) return setReopen(root, kind, held, true);
+        const current = places.find((entry) => sameDevicePlace(entry.place, fresh.optionId));
+        // An offered Expo Go preference only selects the preview. The app's
+        // plan checks eligibility and it never authorizes a computer.
+        if (fresh.optionId === DEVICE_PLACE_EXPO_GO && !known) return;
+        if (!current && known?.id === DEVICE_PLACE_EXPO_GO) return save(known.id, known.label, fresh.scope);
         if (!current || current.option.unavailable) return;
-        if (known) {
-          const identity = normalizeDevicePlace(known.id, store.selfKey());
-          if (!identity || !sameDevicePlace(current.place, identity)) return;
-        } else if (prior.some((option) => readTypedDevicePick(text, [option], { requireName: true }))) {
-          // An ambiguous old choice cannot become a new machine order just
-          // because one of the possible matches disappeared.
-          return;
-        }
         if (current.option.requiresSpendConsent || current.priceKey !== null) return setReopen(root, kind, held, true);
         save(current.place, current.option.label, fresh.scope);
       }).catch((error: unknown) => deps.warn("device_pick.typed_order_failed", { error: error instanceof Error ? error.message : String(error) }))
