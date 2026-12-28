@@ -140,7 +140,7 @@ real one, so:
 | `free_models_fallback_hard_daily_usd` | `40`, `20`, `50`, `80`, `100`, `200`, `500` | none | The most DAEX's own key spends a UTC day, for every account together, in dollars. At it no call goes on that key until midnight UTC, and the owner gets one email |
 | `free_models_fallback_account_daily_usd` | `3`, `1`, `2`, `5`, `10`, `20` | none | One account's DAEX Free Models a UTC day, in dollars of model cost: 100% of its daily bar. At 0% every one stops until midnight UTC |
 | `free_models_gravity_weight_pct` | `10`, `0`, `5`, `20` | none | The percent of a Gravity call's would-be cost that comes off the bar |
-| `free_models_own_key` | `off`, `testers`, `all` | none (needs `free_models_fallback` on) | GPT-6.1 Terra and GPT-6.2 Sol, which only DAEX's own key runs: nobody, the testers list, or everyone DAEX Free Models reach |
+| `free_models_own_key` | `off`, `testers`, `all` | none (needs `free_models_fallback` on) | The 7 own-key OpenRouter DAEX Free Models (Muse Ember 1.1, MiniMax M3.1 Flash, GPT-6 Luna, Claude Haiku 5.5, and Plus-only Particle-1, GPT-6.1 Terra and GPT-6.2 Sol): nobody, the testers list, or everyone DAEX Free Models reach |
 | `mac_computers` | `off`, `testers`, `all` | `MAC_COMPUTERS` | The DAEX Cloud Mac: nobody, the Mac's testers list, or every account. At `off` no answer says anything of the Mac; going back stops every running Mac and keeps its drive under the normal cleanup clock. Off too without `NOMAC_API_KEY` |
 | `upstream` | `off`, `testers`, `all` | | DAEX Upstream: nobody, its testers list, or every account. At `off` every route is a 404 and no app shows the page |
 | `resend_daily_soft_cap` | `50`, `off`, `10` to `90` in tens | none | The welcome and campaign emails wait for the next UTC day once Resend sent this many emails today, every kind together, so the rest of its free plan's 100 stay for security, credits, billing and deletion emails. `off` for a campaign to more people than that in one day. Holds nothing on a paid Resend plan |
@@ -174,20 +174,24 @@ everyone else needs `all` with `gravity_live` on.
 
 ### The Free rule
 
-The Free rule is part of the ad switch. A Free account that the ad switch
-reaches runs Small computers without hours only while it said yes to
-ads and, in the last 7 days, an ad was asked for from the US
-under a finished reply in one of its DAEX Cloud chats (any answer, a test ad
-or none to show included). The yes itself (the US notice's or one in
-Settings), an open chat with no reply and a terminal don't count: after a new
-yes, Small uses credits until the first finished reply's ad. A paid account acting as Free sees the rule's question and
-notices, but is never charged by it. A no, or no answer yet (outside the card
-countries, or never asked), has Small use half a Medium-hour an hour. Accounts
-the ad switch doesn't reach are untouched, so with `gravity_ads=testers` only
-the testers see the rule. A no is asked again two weeks later
-(`SPONSORED_REASK_MS`), and at once when it came before the ad switch last
-changed; until the person answers, it still counts as a no. A yes from outside the card countries is refused (403): there are
-no cards to show there, so Small keeps using hours.
+Under current Pricing v3 (US, Canada, UK and Australia), Small on Free is free
+with ads on while an eligible DAEX Cloud chat or tracked interactive DAEX CLI
+session is in use (starting or waking it yourself counts) and for the ad window
+after each qualifying turn, and otherwise uses 5 credits an hour.
+
+In the legacy pre-Pricing v3 fallback (older clients that do not show ad
+prices), the Free rule is part of the ad switch: a Free account that the ad
+switch reaches runs Small computers without hours only while it said yes to ads
+and, in the last 7 days, an ad was asked for from the US under a finished reply
+in one of its DAEX Cloud chats (any answer, a test ad or none to show
+included). A paid account acting as Free sees the rule's question and notices,
+but is never charged by it. A no, or no answer yet (outside the card countries,
+or never asked), has Small use its no-ads rate. Accounts the ad switch doesn't
+reach are untouched, so with `gravity_ads=testers` only the testers see the
+rule. A no is asked again two weeks later (`SPONSORED_REASK_MS`), and at once
+when it came before the ad switch last changed; until the person answers, it
+still counts as a no. A yes from outside the card countries is refused (403):
+there are no cards to show there, so Small keeps using credits.
 
 ### Where cards start on
 

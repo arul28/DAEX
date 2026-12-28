@@ -772,7 +772,7 @@ it.
     (`free_models_locked`, `free_models_no_cards`, `adeFreeModelsRefusal.ts`)
     reads plainly in the transcript, and a reply refused for no ads still
     asks for its ad so the chat can run again (`lastFinishedTurn`).
-    `free_models_no_ads` (Terra and Sol on a connection that gets no ads) has
+    `free_models_no_ads` (own-key Free Models on a connection that gets no ads) has
     a **Switch model** button on its row, and `free_models_connect_github`
     (the smaller daily limit on an unverified Free account) **Connect GitHub** and **Switch model**
     (`failureActions` in `AgentChatMessageList.tsx`). The
