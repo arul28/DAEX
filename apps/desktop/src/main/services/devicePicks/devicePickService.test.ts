@@ -258,8 +258,9 @@ describe("the person's device pick", () => {
     await expect(at.use("next", "here")).resolves.toBe("runs");
   });
 
-  it("a closed card is not a No, and a No holds until the person writes", async () => {
-    const at = setUp();
+  it("a No holds until the person asks to retry or names a place, even after the card expires", async () => {
+    let clock = Date.now();
+    const at = setUp({ now: () => clock });
     const closed = at.use("main", "cloud-iphone");
     (await at.card()).close();
     await expect(closed).resolves.toBe("device_pick_closed");
@@ -288,8 +289,12 @@ describe("the person's device pick", () => {
     const renewed = at.use("main", "cloud-iphone");
     await (await at.card()).answer(null);
     await expect(renewed).resolves.toBe("device_pick_no");
-    // Their next message can name the place itself, and that is the answer.
+    // A refusal outlives the half-hour window for answering a closed card.
+    clock += 31 * 60_000;
+    at.service.host.onPersonMessage("main", "You said to use \"Mac Studio\".");
+    await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     at.service.host.onPersonMessage("main", "ok use the mac studio");
+    expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })?.place).toBe(`machine:${STUDIO}`);
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
     expect(at.cards).toHaveLength(3);
     // Asking to change and getting a No holds even the old saved place until the person writes again.
@@ -308,7 +313,9 @@ describe("the person's device pick", () => {
     at.automations.delete("main");
     at.service.host.onPersonMessage("main", "Why did you ask? Go ahead and show the picker again.");
     const retry = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Choose again" });
-    await (await at.card()).answer(pick(`machine:${STUDIO}`, "chat"));
+    await at.card();
+    at.service.host.onPersonMessage("main", "Use `Mac Studio` for this chat.");
+    await vi.waitFor(() => expect(at.open("main")).toHaveLength(0));
     await expect(retry).resolves.toMatchObject({ state: "picked" });
   });
 
@@ -338,6 +345,7 @@ describe("the person's device pick", () => {
       "Use the cloud iPhone, but only if it costs no credits", "Use the cloud iPhone for tests, but wait for my approval.",
       // Small talk is no yes to a price.
       "ok", "sure", "You said ‘use Cloud iPhone’. I declined.", "You told me to use Cloud iPhone.",
+      "“Use Cloud iPhone”", "`use Cloud iPhone`", "Did you mean “Mac Studio”?",
     ]) at.service.host.onPersonMessage("main", text);
     // A yes to the agent's own question (even one mentioning iPhone) is not a yes to the card.
     at.service.host.onPersonMessage("main", "yes", "Should I also delete the old tests?");
@@ -346,6 +354,12 @@ describe("the person's device pick", () => {
     at.service.host.onPersonMessage("main", "use the cloud iphone for this project");
     await expect(run).resolves.toBe("runs");
     expect(at.service.resolve({ kind: "ios", chatSessionId: "far", laneId: "L2" })).toMatchObject({ place: "cloud-iphone", scope: "project" });
+    const free = setUp();
+    const mac = free.use("main", `machine:${STUDIO}`);
+    await free.card();
+    free.service.host.onPersonMessage("main", "“Mac Studio”");
+    await vi.waitFor(() => expect(free.open("main")).toHaveLength(0));
+    await expect(mac).resolves.toBe("runs");
   });
 
   it("a picked computer that is off or gone asks for another place once, and only for the pick itself", async () => {

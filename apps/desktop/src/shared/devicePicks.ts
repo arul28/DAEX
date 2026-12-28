@@ -465,10 +465,21 @@ function ordersPlace(clause: readonly string[], option: TypedPickOption): boolea
  * words that fit two places never count, and a place that costs credits needs
  * its own name or a yes that can't be small talk.
  */
-export function readTypedDevicePick(message: string, options: readonly TypedPickOption[]): TypedPickAnswer | null {
-  const usable = options.filter((option) => !option.unavailable && option.id !== "check-again");
+export function readTypedDevicePick(
+  message: string, options: readonly TypedPickOption[], { requireName = false } = {},
+): TypedPickAnswer | null {
+  if (message.length > 2_000) return null;
+  let usable = options.filter((option) => !option.unavailable && option.id !== "check-again");
+  // Formatting the name of a free computer is common. Only unwrap the
+  // label itself, never a quoted command, price or recommendation.
+  const quoted = message.match(/"[^"\n]+"|“[^”\n]+”|‘[^’\n]+’|`[^`\n]+`|(?<!\w)'[^'\n]+'/);
+  if (quoted) {
+    const name = quoted[0].slice(1, -1);
+    usable = usable.filter((option) => !option.paid && plain(option.label) === plain(name));
+    message = message.replace(quoted[0], () => name);
+  }
   const text = plain(message);
-  if (!text || !usable.length || text.length > 2_000 || discussesDevicePick(message) || /[?？]/.test(text) || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
+  if (!text || !usable.length || discussesDevicePick(message) || /[?？]/.test(text) || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
   const scope = typedScope(text);
   // "use my @mac:<key>": the mention names the computer exactly.
   if (/@mac(?:hine)?:/.test(text)) {
@@ -478,6 +489,12 @@ export function readTypedDevicePick(message: string, options: readonly TypedPick
   }
   const ordered = usable.filter((option) => text.split(/[.,;:!\n]+/).some((clause) => ordersPlace(words(clause), option)));
   if (ordered.length) return ordered.length === 1 ? { optionId: ordered[0]!.id, scope } : null;
+  // Long after a refusal, require an order (above) or an exact label.
+  // A partial name or a bare yes cannot replace that refusal.
+  if (requireName) {
+    const exact = usable.filter((option) => plain(option.label) === text.replace(/[.!]+$/, ""));
+    return exact.length === 1 ? { optionId: exact[0]!.id, scope } : null;
+  }
 
   const typed = words(text);
   if (typed.length > 16) return null;

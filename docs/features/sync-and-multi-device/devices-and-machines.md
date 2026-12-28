@@ -94,6 +94,8 @@ building, running and testing (`shared/devicePicks.ts`,
 - **When it asks again.** The picked place can't do it, is off or gone, its price went up, or
   the person pressed Change. Restarts and lower prices don't ask. Closing the
   card leaves it unanswered. **No** holds until the person asks to retry or names a new choice.
+  Even after the 30-minute answer window, a new order or the exact name of a computer
+  on the declined card can replace a No. The computer name itself can be in quotes.
   Discussing the prompt or quoting an old instruction leaves that refusal in place.
   A declined card cannot confirm a price for a later request.
 - **When it doesn't ask.** An automation, an always-allowed cloud computer,
