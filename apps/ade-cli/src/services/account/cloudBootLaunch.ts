@@ -844,6 +844,36 @@ function beginLaunchSignIn(
     const deadline = Math.min(expiresAt ?? Infinity, Date.now() + cloudSignInWaitMsFor(request));
     const signal = AbortSignal.any([controller.signal, current.signal]);
     if (!target) return;
+    const checkCancelledAfterSync = async (): Promise<boolean> => {
+      if (signal.aborted) return true;
+      const api = deps.api();
+      if (!api) return false;
+      const cancelReadBy = Math.min(deadline, Date.now() + 5_000);
+      const readOnce = async (): Promise<boolean | null> => {
+        const left = cancelReadBy - Date.now();
+        if (left <= 0) return null;
+        const latest = await withTimeout(
+          api.launchStatus(deps.launchId).catch((error: unknown) => {
+            deps.logger.warn("cloud_boot_launch.sign_in_launch_read_failed", {
+              launchId: deps.launchId, error: errorText(error),
+            });
+            return null;
+          }),
+          left,
+        );
+        if (!latest) return null;
+        return latest.state === "cancelled" || latest.state === "done" || latest.state === "failed";
+      };
+      let cancelled = await readOnce();
+      while (cancelled === null && !signal.aborted && Date.now() + 500 < cancelReadBy) {
+        await sleep(500);
+        cancelled = await readOnce();
+      }
+      if (cancelled === null) {
+        deps.logger.warn("cloud_boot_launch.cancel_read_unavailable", { launchId: deps.launchId, provider: target.provider });
+      }
+      return signal.aborted || cancelled === true;
+    };
     if (isCodexSdkChat) {
       const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
       const controls = launch?.chat?.create;
@@ -859,6 +889,7 @@ function beginLaunchSignIn(
       const initial = deps.providerReady
         ? await deps.providerReady("codex", { ...route, fresh: true, model: target.modelId }).catch(() => "missing" as const)
         : "missing";
+      if (typeof initial === "object") throw new Error(initial.error);
       if (initial !== "ready" && deps.waitForProviderLoginSync && !signal.aborted) {
         const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
         await withTimeout(
@@ -869,8 +900,10 @@ function beginLaunchSignIn(
           }),
           syncWaitMs,
         );
-        if (!signal.aborted && deps.providerReady) {
-          await deps.providerReady("codex", { ...route, fresh: true, model: target.modelId }).catch(() => "missing" as const);
+        if (await checkCancelledAfterSync()) throw new Error(STOPPED_ON_COMPUTER);
+        if (deps.providerReady) {
+          const again = await deps.providerReady("codex", { ...route, fresh: true, model: target.modelId }).catch(() => "missing" as const);
+          if (typeof again === "object") throw new Error(again.error);
         }
       }
       return;
@@ -925,6 +958,7 @@ function beginLaunchSignIn(
                 }),
                 syncWaitMs,
               );
+              if (await checkCancelledAfterSync()) throw new Error(STOPPED_ON_COMPUTER);
             }
             const nextState = await providerReady(target.provider, {
               fresh: true,
@@ -934,6 +968,7 @@ function beginLaunchSignIn(
                 if (!signal.aborted) storedKey = credentialId;
               },
             }).catch(() => "missing" as const);
+            if (signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
             if (nextState === "ready") {
               await signInReport({ state: "joined", stages: [doneStage(SIGN_IN_STAGE, target.provider)] });
               return;

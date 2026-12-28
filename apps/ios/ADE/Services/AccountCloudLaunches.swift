@@ -186,7 +186,12 @@ final class AccountCloudLaunchStore: ObservableObject {
   private var accountGeneration = 0
   /// The account generation whose ADE Cloud sign-ins were read: a read that
   /// failed or was cancelled leaves it behind, so the next load reads again.
-  private var signInsReadGeneration: Int?
+  @Published private(set) var signInsReadGeneration: Int?
+  /// True only once `accountSignIns` reflects a completed read since the last
+  /// `signInsMayHaveChanged()` or account switch (not a stale cached value while a reload is in flight).
+  var hasCurrentAccountSignIns: Bool {
+    signInsReadGeneration == accountGeneration && accountSignIns != nil
+  }
   /// Bumped when a save's answer lands or the sign-ins may have changed: a
   /// read that started before it is older than what the store knows.
   private var signInsRevision = 0

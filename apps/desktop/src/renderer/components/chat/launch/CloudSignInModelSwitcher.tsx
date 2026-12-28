@@ -47,24 +47,38 @@ export function CloudSignInModelSwitcher({
   useEffect(() => {
     if (cli || codexKeySaved !== undefined) return undefined;
     let cancelled = false;
+    let seq = 0;
     const read = async () => {
+      const mySeq = ++seq;
       try {
         if (isWebClientMode() && window.ade?.cloudLaunches?.signIns) {
           const status = await window.ade.cloudLaunches.signIns();
-          if (!cancelled) setDetectedCodexKeySaved(status.signIns?.some((entry) => entry.id === "codex" && entry.saved) === true);
+          if (!cancelled && mySeq === seq) {
+            setDetectedCodexKeySaved(status.signIns?.some((entry) => entry.id === "codex" && entry.saved) === true);
+          }
           return;
         }
         const status = await window.ade?.cloud?.cloudSignInStatus?.();
-        if (!cancelled) setDetectedCodexKeySaved(status?.saved?.some((entry) => entry.id === "codex" && entry.saved) === true);
+        if (!cancelled && mySeq === seq) {
+          setDetectedCodexKeySaved(status?.saved?.some((entry) => entry.id === "codex" && entry.saved) === true);
+        }
       } catch {
         // Unknown stays false so we never offer an unready Chat switch to Codex.
       }
     };
     void read();
     const off = window.ade?.cloud?.onCloudSignInChanged?.(() => { void read(); });
+    const onFocus = () => { void read(); };
+    const onVisibility = () => {
+      if (!document.hidden) void read();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
       off?.();
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [cli, codexKeySaved]);
   const codexAllowedInChat = codexKeySaved ?? detectedCodexKeySaved;

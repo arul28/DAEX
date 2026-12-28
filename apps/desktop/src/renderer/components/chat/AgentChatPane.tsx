@@ -26411,22 +26411,25 @@ function AgentChatPaneContent({
     && !parallelChatMode && effectiveCloudSubscriptionProvider !== null;
   // Switch once on a new pick. Explicitly returning to Chat keeps the draft paused.
   // For Codex, wait while checking whether the account has a saved Cloud OpenAI API key
-  // so users with a saved key never flicker into CLI mode.
+  // (and never force CLI on a transient/unknown read) so users with a saved key keep Chat.
   const wasCloudClaude = useRef<string | null>(null);
-  const cloudClaudePaused = cloudClaudeCli && workDraftKind !== "cli"
-    && !(effectiveCloudSubscriptionProvider === "codex" && cloudCodexKeyStatus === "loading");
+  const cloudCodexKeyUnresolved = effectiveCloudSubscriptionProvider === "codex"
+    && (cloudCodexKeyStatus === "loading" || cloudCodexKeyStatus === "unknown");
+  const cloudClaudePaused = cloudClaudeCli && workDraftKind !== "cli" && !cloudCodexKeyUnresolved;
   const cloudCliProviderLabel = effectiveCloudSubscriptionProvider === "codex" ? "Codex" : "Claude";
   const cloudClaudeBlock = cloudClaudePaused
     ? `${cloudCliProviderLabel} can only run as CLI on ${BRAND.CLOUD_NAME}. Switch to CLI or pick another model to use Chat.`
-    // The send guard holds this draft until the answer is here, so Send says why.
-    : cloudClaudeCli && workDraftKind !== "cli" ? "Checking your saved OpenAI key…" : null;
+    // The send guard holds this draft only while loading; unknown lets the server check decide.
+    : cloudClaudeCli && workDraftKind !== "cli" && cloudCodexKeyStatus === "loading"
+      ? "Checking your saved OpenAI key…"
+      : null;
   useEffect(() => {
     if (!isTileVisible) return;
-    if (effectiveCloudSubscriptionProvider === "codex" && cloudCodexKeyStatus === "loading") return;
+    if (cloudCodexKeyUnresolved) return;
     const key = cloudClaudeCli ? effectiveCloudSubscriptionProvider : null;
     if (key && wasCloudClaude.current !== key && cloudClaudePaused) onShowCliDraft?.();
     wasCloudClaude.current = key;
-  }, [cloudClaudeCli, cloudClaudePaused, cloudCodexKeyStatus, effectiveCloudSubscriptionProvider, isTileVisible, onShowCliDraft]);
+  }, [cloudClaudeCli, cloudClaudePaused, cloudCodexKeyUnresolved, effectiveCloudSubscriptionProvider, isTileVisible, onShowCliDraft]);
   // A new chat bound for DAEX Cloud, in Chat mode: its free default comes from
   // the account (its DAEX Cloud sign-ins, the read above; its `freeModels`;
   // DAEX Cloud's model list), never from a computer. ADE Web reads the

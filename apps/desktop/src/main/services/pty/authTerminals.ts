@@ -32,17 +32,24 @@ const CODEX_LOGIN_CONFIG_KEYS = ["forced_login_method", "forced_chatgpt_workspac
  */
 function codexStagingConfig(realHome: string): string {
   const lines = ['cli_auth_credentials_store = "file"'];
+  let raw: string;
   try {
-    const config = parseProviderConfigToml(fs.readFileSync(path.join(realHome, "config.toml"), "utf8"));
-    for (const key of CODEX_LOGIN_CONFIG_KEYS) {
-      const value = config[key];
-      // A JSON string (or a list of them) is also valid TOML.
-      if (typeof value === "string" || (Array.isArray(value) && value.every((item) => typeof item === "string"))) {
-        lines.push(`${key} = ${JSON.stringify(value)}`);
-      }
+    raw = fs.readFileSync(path.join(realHome, "config.toml"), "utf8");
+  } catch (error) {
+    // A missing config.toml is normal on a fresh home; any other read failure
+    // (EACCES, EISDIR, etc.) must abort so login restrictions aren't silently skipped.
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return `${lines.join("\n")}\n`;
     }
-  } catch {
-    // A missing config.toml is normal on a fresh home. Codex itself reports an unreadable one.
+    throw error;
+  }
+  const config = parseProviderConfigToml(raw);
+  for (const key of CODEX_LOGIN_CONFIG_KEYS) {
+    const value = config[key];
+    // A JSON string (or a list of them) is also valid TOML.
+    if (typeof value === "string" || (Array.isArray(value) && value.every((item) => typeof item === "string"))) {
+      lines.push(`${key} = ${JSON.stringify(value)}`);
+    }
   }
   return `${lines.join("\n")}\n`;
 }

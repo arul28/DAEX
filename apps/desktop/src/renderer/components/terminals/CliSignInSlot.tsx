@@ -148,9 +148,9 @@ export function CliSignInSlot({
             pin={binding}
             machineName={machineName}
             instanceId={instanceId}
-            onClose={(ok, savedKey) => {
+            allowApiKey={false}
+            onClose={(ok) => {
               setTerminalSheetKey(null);
-              if (savedKey) showToast({ tone: "success", title: "API key saved", message: "Select it in the model picker of a new chat." });
               if (ok) void release(key, "signed-in");
             }}
           />

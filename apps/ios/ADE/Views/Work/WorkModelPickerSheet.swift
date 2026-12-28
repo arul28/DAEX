@@ -764,7 +764,8 @@ struct WorkModelPickerSheet: View {
                 onShowPlans: { showsCloudPlans = true },
                 syncService: syncService,
                 cheapestFirst: showsAdeFreeTab,
-                cloudChat: cloudCatalog != nil && cursorAvailabilityMode == .chat
+                cloudChat: cloudCatalog != nil && cursorAvailabilityMode == .chat,
+                runtimeProvider: runtimeProvider(for:)
               )
               .task(id: freeSetupTaskKey) { await checkFreeSetupIfNeeded() }
             }
@@ -2045,6 +2046,7 @@ struct ModelPickerContentPane: View {
   /// The rows are DAEX Free Models, in that order.
   var cheapestFirst = false
   var cloudChat = false
+  var runtimeProvider: (WorkModelOption) -> String = { $0.provider }
 
   private var catalogGroupKey: String? {
     if case .providerGroup(let key, _) = selection { return key }
@@ -2184,11 +2186,13 @@ struct ModelPickerContentPane: View {
           skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
           barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
           suppressAdSupportedBadge: cheapestFirst,
-          cloudCliOnly: cloudChat && model.credentialId == nil && (
-            providerFamilyKey(model.provider) == "claude"
-            || (providerFamilyKey(model.provider) == "codex"
-              && AccountCloudLaunchStore.shared.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) != true)
-          )
+          cloudCliOnly: {
+            guard cloudChat, model.credentialId == nil else { return false }
+            let runtime = providerFamilyKey(runtimeProvider(model))
+            if runtime == "claude" { return true }
+            return runtime == "codex"
+              && AccountCloudLaunchStore.shared.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) != true
+          }()
         )
       }
       .adeKitCard(padding: nil)

@@ -154,7 +154,18 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   if (!listed.ok && listed.reason === "failed") return { items: null, carried: null };
   if (listed.ok) {
     const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
-    const wanted = listed.value.filter((row: VaultKeyRecord) => row.kind === KEY_KIND && signInKeys.has(row.key));
+    const apiStoreKeys = new Set<string>();
+    for (const spec of CLOUD_SIGN_INS) {
+      const rows = cloudKeyApiStoreRows(spec.id);
+      if (rows) {
+        apiStoreKeys.add(rows.cloud);
+        apiStoreKeys.add(rows.own);
+      }
+    }
+    const wanted = listed.value.filter((row: VaultKeyRecord) =>
+      (row.kind === KEY_KIND && signInKeys.has(row.key))
+      || (row.kind === CLOUD_KEY_API_STORE_KIND && apiStoreKeys.has(row.key)),
+    );
     const carried = carriedKeysOf(listed.value);
     const reads = await Promise.all(wanted.map((row) => readVaultItem(env, authorization, row)));
     if (reads.every((read) => read.ok)) {
@@ -176,14 +187,21 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
   const carried = carriedKeys ? carriedOf(carriedKeys) : null;
   const carriedOn = carriedKeys && setting ? carriedOnOf(carriedKeys, setting) : null;
   const found = new Map<string, number | null>();
+  const apiStoreFound = new Set<string>();
   for (const item of items ?? []) {
-    if (item.kind !== KEY_KIND || typeof item.key !== "string" || item.key === LEGACY_CLAUDE_SIGN_IN_KEY) continue;
-    const stored = parseCloudSignIn(item.value, (token) => token.trim().length > 0);
-    if (stored) found.set(item.key, stored.savedAt);
+    if (typeof item.key !== "string") continue;
+    if (item.kind === KEY_KIND && item.key !== LEGACY_CLAUDE_SIGN_IN_KEY) {
+      const stored = parseCloudSignIn(item.value, (token) => token.trim().length > 0);
+      if (stored) found.set(item.key, stored.savedAt);
+    } else if (item.kind === CLOUD_KEY_API_STORE_KIND && typeof item.value === "string" && item.value.trim().length > 0) {
+      apiStoreFound.add(item.key);
+    }
   }
   const signIns: CloudAccountSignIn[] = CLOUD_SIGN_INS.map((spec) => {
     const id: CloudAccountSignInId = spec.id;
     const keyOf = cloudSignInVaultKey(id);
+    const rows = cloudKeyApiStoreRows(id);
+    const hasApiStoreRow = rows ? (apiStoreFound.has(rows.cloud) || apiStoreFound.has(rows.own)) : false;
     return {
       id,
       label: spec.label,
@@ -191,7 +209,7 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
       method: spec.method,
       keyName: spec.keyName,
       keyUrl: spec.keyUrl,
-      saved: found.has(keyOf),
+      saved: found.has(keyOf) || hasApiStoreRow,
       savedAt: found.get(keyOf) ?? null,
     };
   });

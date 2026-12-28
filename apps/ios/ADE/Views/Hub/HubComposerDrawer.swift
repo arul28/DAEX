@@ -551,7 +551,10 @@ struct HubInlineComposer: View {
         )
         .padding(.horizontal, 6)
         // An existing Cloud computer too: a saved key turns Chat on.
-        .task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+        .task {
+          cloudLaunches.signInsMayHaveChanged()
+          await cloudLaunches.loadCatalogIfNeeded(using: syncService)
+        }
       }
       composerCard
     }
@@ -590,7 +593,14 @@ struct HubInlineComposer: View {
     .onChange(of: expanded) { _, nowExpanded in
       // The hub collapses us from the outside (tap on the list) by flipping the
       // binding — drop focus so the keyboard goes down with the panel.
-      if !nowExpanded { composerFocused = false }
+      if !nowExpanded {
+        composerFocused = false
+      } else {
+        cloudLaunches.signInsMayHaveChanged()
+        if pickedMachineIsCloud {
+          Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+        }
+      }
     }
     // The keyboard can disappear while the panel is open (interactive scroll
     // dismissal). Never leave the panel expanded once the field lost focus —
@@ -1905,8 +1915,8 @@ struct HubInlineComposer: View {
   }
 
   private var cloudCliProvider: String? {
-    // Codex keeps Chat with a saved key: do not switch to CLI before the account answers.
-    guard cloudClaude, provider != "codex" || cloudLaunches.accountSignIns != nil else { return nil }
+    // Codex keeps Chat with a saved key: do not switch to CLI while a fresh sign-ins read is in flight.
+    guard cloudClaude, provider != "codex" || cloudLaunches.hasCurrentAccountSignIns else { return nil }
     return provider == "codex" ? "codex" : "claude"
   }
 

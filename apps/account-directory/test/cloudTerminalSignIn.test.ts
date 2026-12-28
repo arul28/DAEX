@@ -107,6 +107,17 @@ describe("Claude CLI launch sign-in", () => {
         url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false,
       },
     });
+    // Repeated POST /cloud/launches applies the exact same client capability adapter.
+    const legacyReplay = await harness.send(OWNER, "POST", "/cloud/launches", request);
+    expect(legacyReplay.status).toBe(200);
+    expect(await legacyReplay.json()).toMatchObject({
+      signIn: { provider: "codex", kind: "desktop", signInId: "codex" },
+    });
+    const modernReplay = await harness.send(OWNER, "POST", "/cloud/launches?codexTerminal=1", request);
+    expect(modernReplay.status).toBe(200);
+    expect(await modernReplay.json()).toMatchObject({
+      signIn: { provider: "codex", kind: "terminal", signInId: "codex" },
+    });
     // A chat message that waits on this launch carries the same step, adapted the same way.
     harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 4).toString("base64");
     const { instanceId } = await modernRead.clone().json() as { instanceId: string };
@@ -126,6 +137,37 @@ describe("Claude CLI launch sign-in", () => {
     expect(await (await harness.send(OWNER, "GET", path + "?codexTerminal=1")).json()).toMatchObject({
       state: "failed", error: expect.stringMatching(/^Codex sign-in timed out after 15 minutes\./),
     });
+  });
+
+  it("recognizes API-store-only openai and openai#ade-cloud rows in GET /cloud/sign-ins", async () => {
+    for (const key of ["openai", "openai#ade-cloud"]) {
+      const vaultRow = { scope: "all", kind: "provider_api_key", key, value: "sk-openai-test", updatedAt: "2026-11-01T00:00:00.000Z" };
+      Object.assign(harness.env, {
+        PUSH_RELAY_URL: "https://relay.test",
+        ACTIVITY_RELAY: {
+          fetch: async (input: RequestInfo | URL) => {
+            const url = new URL(String(input));
+            if (url.pathname === "/attention/account/vault/keys") {
+              return new Response(JSON.stringify({ ok: true, items: [{ scope: "all", kind: vaultRow.kind, key: vaultRow.key }] }), { status: 200 });
+            }
+            if (url.pathname === "/attention/account/vault/item"
+              && url.searchParams.get("scope") === "all"
+              && url.searchParams.get("kind") === vaultRow.kind
+              && url.searchParams.get("key") === vaultRow.key) {
+              return new Response(JSON.stringify({ ok: true, item: vaultRow }), { status: 200 });
+            }
+            if (url.pathname === "/attention/account/settings") {
+              return new Response(JSON.stringify({ settings: [], truncated: false }), { status: 200 });
+            }
+            return new Response("{}", { status: 404 });
+          },
+        },
+      });
+      const response = await harness.send(OWNER, "GET", "/cloud/sign-ins");
+      expect(response.status).toBe(200);
+      const body = await response.json() as { signIns: Array<{ id: string; saved: boolean; savedAt: number | null }> };
+      expect(body.signIns.find((entry) => entry.id === "codex")).toMatchObject({ id: "codex", saved: true, savedAt: null });
+    }
   });
 
   it("refuses switching a non-CLI chat launch to codex unless a Cloud OpenAI API key is saved", async () => {

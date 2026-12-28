@@ -1433,16 +1433,21 @@ export async function startServerLaunch(
     // An app that knows only tiers sends its Retry without the `shapeId` the record gave it: the size stays.
     if (!options.exactSize && before?.shapeId && before.sizeId === parsed.sizeId) parsed = { ...parsed, shapeId: before.shapeId };
   }
+  const replyRow = async (row: LaunchRow, status = 200): Promise<Response> => {
+    const answer = recordOf(row, now);
+    await withSignInFacts(env, [{ row, answer }], deps);
+    return json(answer, status);
+  };
   // The same launch again answers what it is now. A start whose create didn't
   // finish (`making` with no computer) goes on, and the create's own replay
   // gives back a computer an earlier attempt made.
   if (existing && existing.state !== "draft" && !(existing.state === "making" && !existing.instance_id)) {
-    return json(recordOf(existing, now), 200);
+    return await replyRow(existing, 200);
   }
   // One launch continues one chat on one lane: a second start (another device, a resend) answers the first.
   if (parsed.continueChat && (!existing || existing.state === "draft")) {
     const running = await activeContinueLaunch(env, userId, parsed.lane.id, parsed.continueChat.chatId);
-    if (running) return json(recordOf(running, now), 200);
+    if (running) return await replyRow(running, 200);
   }
   // Only a launch that is new here: a start of one already making its computer goes on to the create's replay.
   if (!existing || existing.state === "draft") {
@@ -1540,7 +1545,7 @@ export async function startServerLaunch(
     // Two starts raced to continue the same chat: the unique index let one in, and this one answers it.
     if (parsed.continueChat && error instanceof Error && /UNIQUE/i.test(error.message)) {
       const running = await activeContinueLaunch(env, userId, parsed.lane.id, parsed.continueChat.chatId);
-      if (running) return json(recordOf(running, now), 200);
+      if (running) return await replyRow(running, 200);
     }
     throw error;
   }
@@ -1550,7 +1555,7 @@ export async function startServerLaunch(
     if (GIT_ORIGIN.test(parsed.project.origin) && (!row || row.state === "draft")) return notFound();
     if (!row || row.user_id !== userId) return badRequest("That launch id can't be used.");
     // Not ours to make: another start holds it (or it's a retry of one that never got a computer).
-    if (!(row.state === "making" && !row.instance_id)) return json(recordOf(row, now), 200);
+    if (!(row.state === "making" && !row.instance_id)) return await replyRow(row, 200);
     // A retry: the salt the first attempt kept, so the computer it may have made has this code.
     // Every claim writes the salt, so a `making` row always has one.
     if (!row.join_salt) {

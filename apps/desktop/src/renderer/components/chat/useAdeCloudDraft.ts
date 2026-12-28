@@ -467,18 +467,19 @@ function useAntigravityCarried(
   wanted: boolean,
   freeDefaultDraftKey: string | null,
   codexKeyWanted = false,
+  visible = true,
 ): {
   carried: boolean | null;
   /** The first read hasn't answered or failed yet. */
   checking: boolean;
   nothingSignedIn: boolean | null;
-  codexSavedKeyStatus: "loading" | "saved" | "absent";
+  codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown";
 } {
   const [answer, setAnswer] = useState<{
     key: string;
     carried: boolean | null;
     nothingSignedIn: boolean | null;
-    codexSavedKey: boolean;
+    codexSavedKey: boolean | null;
   } | null>(null);
   const scope = useAccountScope();
   // A fresh web draft keys the read on the draft, so Antigravity coming and
@@ -493,27 +494,36 @@ function useAntigravityCarried(
     // web takes this one. The desktop has no `cloudLaunches`: it asks main.
     const webRead = isWebClientMode() ? window.ade?.cloudLaunches?.signIns : undefined;
     const desktopRead = window.ade?.cloud?.carriedSignIns;
-    const reply: Promise<{ carried: boolean | null; nothingSignedIn: boolean | null; codexSavedKey: boolean }> = webRead
+    const reply: Promise<{ carried: boolean | null; nothingSignedIn: boolean | null; codexSavedKey: boolean | null }> = webRead
       // With no account client the web's read throws at once: a failed read like any other, never a throw here.
       ? Promise.resolve().then(webRead).then((signIns) => ({
         carried: typeof signIns.carried?.antigravity === "boolean" ? signIns.carried.antigravity : null,
         nothingSignedIn: cloudNothingSignedIn(cloudSignInFactsOfSignIns(signIns)),
-        codexSavedKey: signIns.signIns?.some((entry) => entry.id === "codex" && entry.saved) === true,
+        codexSavedKey: signIns.unknown
+          ? null
+          : signIns.signIns?.some((entry) => entry.id === "codex" && entry.saved) === true,
       }))
       : desktopRead
         ? desktopRead().then((value) => ({
           carried: typeof value?.antigravity === "boolean" ? value.antigravity : null,
           nothingSignedIn: null,
-          codexSavedKey: false,
+          codexSavedKey: null,
         }))
-        : Promise.resolve({ carried: null, nothingSignedIn: null, codexSavedKey: false });
+        : Promise.resolve({ carried: null, nothingSignedIn: null, codexSavedKey: null });
     void reply.then(
       (value) => {
-        if (!isCancelled() && isAccountReadCurrent(stamp)) setAnswer({ key, ...value });
+        if (!isCancelled() && isAccountReadCurrent(stamp)) {
+          setAnswer((last) => ({
+            key,
+            ...value,
+            // Preserve the last confirmed Codex key status for this key when a refresh comes back unknown.
+            codexSavedKey: value.codexSavedKey ?? (last?.key === key ? last.codexSavedKey : null),
+          }));
+        }
       },
-      // Unknown stays unknown; the next focus reads again (Antigravity only).
+      // Unknown stays unknown; the next focus or visibility return reads again.
       (error: unknown) => {
-        if (!isCancelled()) setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null, codexSavedKey: false });
+        if (!isCancelled()) setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null, codexSavedKey: null });
         captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "carried-sign-ins-read"] });
       },
     );
@@ -539,14 +549,28 @@ function useAntigravityCarried(
       window.removeEventListener("focus", onFocus);
     };
   }, [codexKeyWanted, read, readKey, wanted]);
+  // Back from Settings in the same tab is a route change (no window focus): re-read when the tile returns.
+  const wasVisible = useRef(visible);
+  useEffect(() => {
+    const cameBack = visible && !wasVisible.current;
+    wasVisible.current = visible;
+    if (!cameBack || (!wanted && !codexKeyWanted) || !readKey) return undefined;
+    let cancelled = false;
+    read(readKey, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [codexKeyWanted, read, readKey, visible, wanted]);
   const current = answer && answer.key === readKey ? answer : null;
-  const codexSavedKeyStatus: "loading" | "saved" | "absent" = !isWebClientMode() || !codexKeyWanted
+  const codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown" = !isWebClientMode() || !codexKeyWanted
     ? "absent"
     : !current
       ? "loading"
-      : current.codexSavedKey
+      : current.codexSavedKey === true
         ? "saved"
-        : "absent";
+        : current.codexSavedKey === false
+          ? "absent"
+          : "unknown";
   return {
     carried: wanted ? current?.carried ?? null : null,
     checking: wanted && !current,
@@ -692,6 +716,7 @@ export function useAdeCloudComposer(input: {
     Boolean(mode && input.showControls && !input.isCliDraft && input.provider === "antigravity"),
     mode && input.showControls && !input.isCliDraft ? input.freeDefaultDraftKey ?? null : null,
     Boolean(isWebClientMode() && mode && input.showControls && input.provider === "codex"),
+    visible,
   );
   const notice = useMemo<AdeCloudTrayNotice | null>(() => {
     if (!mode || !input.showControls) return null;

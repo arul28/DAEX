@@ -83,7 +83,7 @@ export function useAdeCloudSignInNeed({
   /** The account has nothing a DAEX Cloud computer could run a chat with; null while not known. */
   accountNothingSignedIn: boolean | null;
   /** Whether the account has a saved DAEX Cloud OpenAI API key for Codex. */
-  codexSavedKeyStatus: "loading" | "saved" | "absent";
+  codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown";
 } {
   // The need holds Send only for a model that needs a sign-in; the read runs
   // for any draft bound for DAEX Cloud (the free default reads it too).
@@ -159,12 +159,14 @@ export function useAdeCloudSignInNeed({
     () => (state?.account.state === "ok" ? cloudNothingSignedIn(cloudSignInFactsOfAccount(state.account.status, state.saved)) : null),
     [state],
   );
-  const codexSavedKeyStatus: "loading" | "saved" | "absent" = !enabled
+  const codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown" = !enabled
     ? "absent"
     : !readDone
       ? "loading"
-      : state?.saved?.some((entry) => entry.id === "codex" && entry.saved)
-        ? "saved"
-        : "absent";
+      : state?.saved == null
+        ? "unknown"
+        : state.saved.some((entry) => entry.id === "codex" && entry.saved)
+          ? "saved"
+          : "absent";
   return { need, recheck, blockReason, openSignIn, accountNothingSignedIn, codexSavedKeyStatus };
 }

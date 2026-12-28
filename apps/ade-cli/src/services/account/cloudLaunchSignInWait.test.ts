@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } from "../providerInstances/providerInstanceStore";
 import { runCloudBootLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
 import { createProviderReady, waitForSignIn } from "./cloudLaunchSignInWait";
 
@@ -110,22 +111,30 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
 describe("Codex Cloud boot sign-in wait contracts", () => {
   let dir: string;
   beforeEach(() => {
+    resetSharedProviderInstanceStoresForTests();
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-wait-"));
   });
   afterEach(() => {
+    resetSharedProviderInstanceStoresForTests();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("isolates named secondary Codex accounts from ambient OPENAI_API_KEY", async () => {
-    const ready = createProviderReady(async () => [], {
+  it("isolates a real named secondary Codex account from ambient OPENAI_API_KEY in both CLI and SDK chat modes", async () => {
+    const adeHome = path.join(dir, ".ade");
+    const codexHome = path.join(dir, ".codex");
+    const env = {
       HOME: dir,
-      ADE_HOME: path.join(dir, ".ade"),
-      CODEX_HOME: path.join(dir, ".codex"),
+      ADE_HOME: adeHome,
+      CODEX_HOME: codexHome,
       OPENAI_API_KEY: "sk-ambient-base-only",
-    });
-    expect(await ready("codex", { instanceId: "codex" })).toBe("ready");
-    expect(await ready("codex", { instanceId: "codex-2" })).toBe("missing");
+    };
+    const secondary = getMachineProviderInstanceStore(env).create({ provider: "codex", label: "Work" }).instance;
+    const ready = createProviderReady(async () => [], env);
+    expect(await ready("codex", { instanceId: "codex", cli: true })).toBe("ready");
+    expect(await ready("codex", { instanceId: "codex", cli: false })).toBe("ready");
+    expect(await ready("codex", { instanceId: secondary.id, cli: true })).toBe("missing");
+    expect(await ready("codex", { instanceId: secondary.id, cli: false })).toBe("missing");
   });
 
   it("prefers stored OPENAI_API_KEY over a ChatGPT login for Codex SDK chat while keeping CLI subscription-first", async () => {
@@ -134,6 +143,7 @@ describe("Codex Cloud boot sign-in wait contracts", () => {
     fs.mkdirSync(codexHome, { recursive: true });
     fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ tokens: { refresh_token: "sub-tok" } }), "utf8");
     const env = { HOME: dir, ADE_HOME: adeHome, CODEX_HOME: codexHome };
+    const secondary = getMachineProviderInstanceStore(env).create({ provider: "codex", label: "Work" }).instance;
     const apiKeyStore = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
     const harnessLaunch = await import("../../../../desktop/src/main/services/chat/harnessPresetLaunch");
     const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary");
@@ -151,7 +161,7 @@ describe("Codex Cloud boot sign-in wait contracts", () => {
     // With BOTH a ChatGPT subscription login AND a stored OpenAI key:
     // - SDK chat binds the stored key explicitly via useStoredKey
     // - CLI remains subscription-first (does not call useStoredKey)
-    // - Named secondary account codex-2 stays isolated from the default key
+    // - Real named secondary account stays isolated from the default key
     summarySpy.mockReturnValue({
       provider: "openai",
       credentialId: "default",
@@ -171,7 +181,7 @@ describe("Codex Cloud boot sign-in wait contracts", () => {
     expect(cliUsedKeyBoth).not.toHaveBeenCalled();
 
     const secondaryUsedKey = vi.fn();
-    expect(await ready("codex", { cli: false, instanceId: "codex-2", useStoredKey: secondaryUsedKey })).toBe("missing");
+    expect(await ready("codex", { cli: false, instanceId: secondary.id, useStoredKey: secondaryUsedKey })).toBe("missing");
     expect(secondaryUsedKey).not.toHaveBeenCalled();
   });
 
@@ -292,5 +302,85 @@ describe("Codex Cloud boot sign-in wait contracts", () => {
     expect(waitIndex).toBeGreaterThanOrEqual(0);
     expect(reports.slice(waitIndex + 1).some((entry) => entry.state === "joined")).toBe(false);
     expect(reports.some((entry) => entry.state === "failed" && /CLI session/i.test(String(entry.error ?? "")))).toBe(true);
+  });
+
+  it("surfaces invalid-route errors immediately and respects cancellation after Codex SDK login sync", async () => {
+    const request = {
+      launchId: LAUNCH,
+      kind: "chat",
+      sizeId: "small",
+      project: { origin: "https://github.com/acme/app" },
+      lane: { id: "lane-codex-3", name: "Fix" },
+      chat: { provider: "codex", modelId: "openai/gpt-5.4", permissions: "default", prompt: "Fix it", messageId: "msg_3" },
+      launch: { kind: "chat", chat: { create: {}, message: { text: "Fix it" } } },
+    };
+
+    // 1. An invalid-route failure from providerReady fails immediately without running sync.
+    const invalidReports: Array<Record<string, any>> = [];
+    const invalidSync = vi.fn(async () => {});
+    const invalidStart = vi.fn();
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "codexinv01",
+      stateFile: path.join(dir, "cloud-launch-inv.json"),
+      logger,
+      api: () => ({
+        launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+        reportLaunchStages: async (_id: string, body: Record<string, any>) => { invalidReports.push(body); return {}; },
+      }) as unknown as CloudApiClient,
+      account: signedInAccount,
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "proj-1", rootPath: dir }),
+      launches: async () => ({
+        start: async (args, beforeAgent) => {
+          if (beforeAgent) await beforeAgent(new AbortController().signal);
+          invalidStart(args);
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      providerReady: async () => ({ kind: "failed", error: "Saved key is missing." }),
+      waitForProviderLoginSync: invalidSync,
+      sleep: async () => {},
+    });
+    expect(invalidSync).not.toHaveBeenCalled();
+    expect(invalidStart).not.toHaveBeenCalled();
+    expect(invalidReports.some((entry) => entry.state === "failed" && /Saved key is missing\./.test(String(entry.error ?? "")))).toBe(true);
+
+    // 2. Cancelling while waitForProviderLoginSync("codex") runs stops before starting the agent.
+    let statusCalls = 0;
+    const cancelledStart = vi.fn();
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "codexcan01",
+      stateFile: path.join(dir, "cloud-launch-can.json"),
+      logger,
+      api: () => ({
+        launchStatus: async () => {
+          statusCalls += 1;
+          return { launchId: LAUNCH, kind: "chat", state: statusCalls === 1 ? "joined" : "cancelled", request, stages: [] };
+        },
+        reportLaunchStages: async () => ({}),
+      }) as unknown as CloudApiClient,
+      account: signedInAccount,
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "proj-1", rootPath: dir }),
+      launches: async () => ({
+        start: async (args, beforeAgent) => {
+          if (beforeAgent) await beforeAgent(new AbortController().signal);
+          cancelledStart(args);
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      providerReady: async () => "missing",
+      waitForProviderLoginSync: async () => {},
+      sleep: async () => {},
+    });
+    expect(cancelledStart).not.toHaveBeenCalled();
   });
 });

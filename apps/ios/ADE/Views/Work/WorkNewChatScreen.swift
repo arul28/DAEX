@@ -1123,8 +1123,8 @@ struct WorkNewChatScreen: View {
   }
 
   private var cloudCliProvider: String? {
-    // Codex keeps Chat with a saved key: do not switch to CLI before the account answers.
-    guard cloudClaude, provider != "codex" || cloudLaunches.accountSignIns != nil else { return nil }
+    // Codex keeps Chat with a saved key: do not switch to CLI while a fresh sign-ins read is in flight.
+    guard cloudClaude, provider != "codex" || cloudLaunches.hasCurrentAccountSignIns else { return nil }
     return provider == "codex" ? "codex" : "claude"
   }
 

@@ -17618,14 +17618,32 @@ export function createAgentChatService(args: {
   const launchRouteBlockReason = async (
     managed: ManagedChatSession,
     metadata?: AgentChatSendArgs["metadata"],
+    attempt = 0,
   ): Promise<string | null> => {
     const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
     if (freeModelBlock) return freeModelBlock;
-    const presetId = managed.session.presetId?.trim() ?? "";
+    let presetId = managed.session.presetId?.trim() ?? "";
     let credentialId = managed.session.credentialId?.trim() ?? "";
     if (!presetId && !credentialId && managed.session.provider === "codex" && isAdeCloudComputer()) {
-      const storedCredentialId = await resolveCloudStoredOpenAiCredential(managed.session.instanceId);
-      if (storedCredentialId) {
+      const snapshot = {
+        provider: managed.session.provider,
+        instanceId: managed.session.instanceId,
+        presetId,
+        credentialId,
+      };
+      const storedCredentialId = await resolveCloudStoredOpenAiCredential(snapshot.instanceId);
+      const stillLive = managedSessions.get(managed.session.id) === managed;
+      const routeChanged = !stillLive
+        || managed.session.provider !== snapshot.provider
+        || managed.session.instanceId !== snapshot.instanceId
+        || (managed.session.presetId?.trim() ?? "") !== snapshot.presetId
+        || (managed.session.credentialId?.trim() ?? "") !== snapshot.credentialId;
+      if (routeChanged) {
+        if (!stillLive) return null;
+        if (attempt < 3) return launchRouteBlockReason(managed, metadata, attempt + 1);
+        presetId = managed.session.presetId?.trim() ?? "";
+        credentialId = managed.session.credentialId?.trim() ?? "";
+      } else if (storedCredentialId) {
         credentialId = storedCredentialId;
         managed.session.credentialId = storedCredentialId;
         persistChatState(managed);

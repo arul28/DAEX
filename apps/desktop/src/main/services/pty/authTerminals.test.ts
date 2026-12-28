@@ -241,6 +241,13 @@ it("stages Codex device-auth in a private temp CODEX_HOME, preserves existing au
     savedLogin.mockResolvedValue("present");
     await expect(createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 })).rejects.toMatchObject({ code: "codex_keyring_login" });
     expect(spawn).toHaveBeenCalledTimes(4);
+
+    // 5. An unreadable config.toml (non-ENOENT, e.g. EISDIR) aborts instead of dropping enterprise login restrictions.
+    savedLogin.mockResolvedValue("absent");
+    fs.rmSync(path.join(realHome, "config.toml"), { force: true });
+    fs.mkdirSync(path.join(realHome, "config.toml"));
+    await expect(createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 })).rejects.toThrow();
+    expect(spawn).toHaveBeenCalledTimes(4);
   } finally {
     savedLogin.mockRestore();
     vi.unstubAllEnvs();
