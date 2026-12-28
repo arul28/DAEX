@@ -369,9 +369,6 @@ export function createCloudLaneComputerStages(
   const serverFailure = (server: CloudLaunchRecord, onSignIn: boolean): LaunchStepError =>
     new LaunchStepError(cloudLaunchFailureSentence(server), null, onSignIn);
 
-  // An early key opens the private terminal before the normal join/rename pass.
-  const pendingJoin = new WeakSet<CloudLaneLaunchRecord>();
-
   /** Pairs and connects, retrying while the computer's account row and relay route come up. */
   const pairAndConnect = (record: CloudLaneLaunchRecord, machineKey: string, signal: AbortSignal): Promise<string> =>
     pairAndConnectWithRetry({
@@ -515,7 +512,7 @@ export function createCloudLaneComputerStages(
         if (server.state === "waiting_for_sign_in" && server.machineKey && server.instanceId === record.snapshot.cloud.instanceId
           && !record.snapshot.cloud.machineKey) {
           record.snapshot.cloud.machineKey = server.machineKey;
-          pendingJoin.add(record);
+          record.pendingJoin = true;
           persist(record);
         }
         showServerRecord(record, server, desktopApproval);
@@ -600,11 +597,11 @@ export function createCloudLaneComputerStages(
   const bindToComputer = async (record: CloudLaneLaunchRecord, current: () => CloudLaunchRecord, signal: AbortSignal): Promise<ChatLaunchSnapshot | null> => {
     const launchId = record.snapshot.launchId;
     const instanceId = record.snapshot.cloud.instanceId!;
-    if (!record.snapshot.cloud.machineKey || pendingJoin.has(record)) {
+    if (!record.snapshot.cloud.machineKey || record.pendingJoin) {
       const row = await waitForCloudAccountRow(deps.creator, { client: await providerClient(), instanceId, name: record.computerName, requestId: launchId, signal });
       assertActive(record, signal);
       if (!row.machineKey) return null;
-      pendingJoin.delete(record);
+      delete record.pendingJoin;
       record.snapshot.cloud.machineKey = row.machineKey;
       persist(record);
     }

@@ -22724,7 +22724,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     mode: String = "refresh-stale",
     refreshProvider: String? = nil,
     cursorSource: String? = nil,
-    project: SyncCatalogProject? = nil
+    project: SyncCatalogProject? = nil,
+    bypassCache: Bool = false
   ) async throws -> AgentChatModelCatalog {
     let normalizedCursorSource = cursorSource?
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -22736,7 +22737,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
     let now = Date()
 
-    if mode != "force",
+    if !bypassCache, mode != "force",
        let cached = chatModelCatalogCache[cacheKey],
        now.timeIntervalSince(cached.fetchedAt) < chatModelsCacheTTL {
       return cached.catalog
@@ -22753,7 +22754,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
 
     if let task = chatModelCatalogInFlight[cacheKey] {
-      return try await task.value
+      if !bypassCache { return try await task.value }
+      _ = await task.result
+      try Task.checkCancellation()
     }
 
     let task = Task { @MainActor [weak self] in
@@ -22783,7 +22786,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       chatModelCatalogCache[cacheKey] = ChatModelCatalogCacheEntry(catalog: catalog, fetchedAt: now)
       // The composer's `@` menu and model chips name models from this list.
       WorkModelMentionDirectory.shared.record(catalog: catalog)
-      if mode == "force", let refreshProvider {
+      if mode == "force" {
+        let refreshProvider = refreshProvider ?? ""
         let refreshStaleKey = chatModelsCacheKey(
           provider: "catalog:refresh-stale:\(refreshProvider)\(cursorSourceKeySuffix)",
           project: project

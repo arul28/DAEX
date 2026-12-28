@@ -864,6 +864,20 @@ function noteAccountPollOutcome(
   accountRateLimits.set(accountId, { nextAttemptAtMs: nowMs + cooldownMs, failureCount });
 }
 
+// A registry row can outlive a replacement login in the very same config home.
+async function currentClaudeEmail(instance?: QuotaInstance): Promise<string | undefined> {
+  if (!instance) return undefined;
+  return (await readClaudeAccount(os.homedir(), scopedConfigHome("claude", instance)).catch(() => null))?.email ?? undefined;
+}
+
+function sameClaudeDefault(previous: UsageSnapshot | undefined, instance?: QuotaInstance, currentEmail?: string | null): boolean {
+  if (!previous || !instance?.isDefault) return false;
+  const id = usageAccountId({ provider: "claude", instanceId: instance.id });
+  if (previous.claudeDefaultAccountId && previous.claudeDefaultAccountId !== id) return false;
+  const email = previous.providerStatus?.claude?.accountEmail ?? previous.accounts?.find(account => account.id === id)?.email;
+  return (email ?? "").trim().toLowerCase() === (currentEmail ?? "").trim().toLowerCase();
+}
+
 /**
  * Fold one provider's per-account results into the single result the scheduler
  * consumes.
@@ -881,18 +895,11 @@ function noteAccountPollOutcome(
  * series, Claude's extra usage) come from the DEFAULT account, so a
  * single-account machine gets byte-equivalent output.
  */
-function sameClaudeDefault(previous: UsageSnapshot | undefined, instance?: QuotaInstance): boolean {
-  if (!previous || !instance?.isDefault) return false;
-  const id = usageAccountId({ provider: "claude", instanceId: instance.id });
-  if (previous.claudeDefaultAccountId && previous.claudeDefaultAccountId !== id) return false;
-  const email = previous.providerStatus?.claude?.accountEmail ?? previous.accounts?.find(account => account.id === id)?.email;
-  return !email || !instance.account?.email || email.toLowerCase() === instance.account.email.toLowerCase();
-}
-
 function mergeInstancePollResults(
   provider: QuotaInstanceProvider,
   entries: ReadonlyArray<{ instance: QuotaInstance; result: UsageProviderPollResult | null }>,
   previousSnapshot?: UsageSnapshot,
+  diskEmail?: string,
 ): UsageProviderPollResult {
   const fresh: Array<{ instance: QuotaInstance; result: FreshUsageProviderPollResult }> = [];
   const unreadableAccounts: QuotaInstance[] = [];
@@ -1003,9 +1010,9 @@ function mergeInstancePollResults(
       ));
     }
   }
-  const previousExtraUsage = provider === "claude" && sameClaudeDefault(previousSnapshot, entries.find(entry => entry.instance.isDefault)?.instance) && (preservedDefault || (
-    unreadableAccounts.some((instance) => instance.isDefault) || defaultResult?.errorKind
-  ))
+  const previousExtraUsage = provider === "claude" && !defaultResult?.extraUsage
+    && sameClaudeDefault(previousSnapshot, entries.find(entry => entry.instance.isDefault)?.instance, defaultResult?.accountEmail ?? diskEmail)
+    && (preservedDefault || unreadableAccounts.some((instance) => instance.isDefault) || defaultResult?.errorKind)
     ? previousSnapshot?.extraUsage.find((extra) => extra.provider === provider)
     : undefined;
   const previousDailyUsage7d = preservedDefault
@@ -1098,7 +1105,10 @@ async function pollQuotaInstances(
   if (skippedForRateLimit > 0 && entries.every((entry) => entry.result === null)) {
     return { disposition: "preserve_previous", windows: [], errors: [], source: "cli" };
   }
-  return mergeInstancePollResults(provider, entries, context.previousSnapshot);
+  const primary = entries.find(entry => entry.instance.isDefault);
+  const diskEmail = provider === "claude" && context.previousSnapshot?.extraUsage.some(extra => extra.provider === "claude")
+    && !primary?.result?.accountEmail ? await currentClaudeEmail(primary?.instance) : undefined;
+  return mergeInstancePollResults(provider, entries, context.previousSnapshot, diskEmail);
 }
 
 function withoutEmail(account: UsageAccount): UsageAccount {
@@ -1436,11 +1446,12 @@ async function pollNativeInstance(
         spendControlReached: codexMetadata.get(id)?.spendControlReached,
       };
     }
-    const extraUsage = reading?.extraUsage ?? (sameClaudeDefault(context.previousSnapshot, instance)
+    const extraUsage = reading?.extraUsage ?? (sameClaudeDefault(context.previousSnapshot, instance, reading?.accountEmail)
       ? context.previousSnapshot?.extraUsage.find((extra) => extra.provider === "claude") : undefined);
     const overage = windows.find((window) => window.windowType === "monthly");
     return {
       source: "cli", errors: [], windows, freshWindowCount: updates.length,
+      accountEmail: reading?.accountEmail,
       extraUsage: overage && extraUsage ? { ...extraUsage, utilization: overage.percentUsed } : extraUsage,
     };
   };
@@ -5110,7 +5121,7 @@ export function createUsageTrackingService({
     // A turn reports utilization, but only get_usage supplies monetary amounts.
     // Keep the provider-wide card tied to the default account.
     const overage = updates.find((window) => window.windowType === "monthly");
-    const extraUsage = provider === "claude" && overage && sameClaudeDefault(snapshot, instance)
+    const extraUsage = provider === "claude" && overage && sameClaudeDefault(snapshot, instance, quotaReads.get(id)?.reading.accountEmail)
       ? snapshot.extraUsage.map((extra) => extra.provider === "claude"
         ? { ...extra, utilization: overage.percentUsed } : extra)
       : snapshot.extraUsage;
@@ -5842,12 +5853,15 @@ export function createUsageTrackingService({
         const claudePoll: UsageProviderPollResult | undefined = claudePollEntry?.result;
         if (claudeResult.extraUsage) extraUsage.push(claudeResult.extraUsage);
         else if (
-          sameClaudeDefault(lastSnapshot, readQuotaInstances("claude").find(instance => instance.isDefault))
-          && !claudePollEntry?.absent && !claudePoll?.absentAccounts?.some((account) => account.isDefault)
+          !claudePollEntry?.absent && !claudePoll?.absentAccounts?.some((account) => account.isDefault)
           && (claudePollEntry?.skipped || providerStatus.claude?.state === "stale" || providerStatus.claude?.state === "unauthed")
         ) {
           const previousClaudeExtra = lastSnapshot.extraUsage.find((extra) => extra.provider === "claude");
-          if (previousClaudeExtra) extraUsage.push(previousClaudeExtra);
+          if (previousClaudeExtra) {
+            const primary = readQuotaInstances("claude").find(instance => instance.isDefault);
+            const email = claudeResult.accountEmail ?? await currentClaudeEmail(primary);
+            if (sameClaudeDefault(lastSnapshot, primary, email)) extraUsage.push(previousClaudeExtra);
+          }
         }
         const costsLastPolledAt = lastSnapshot.costsLastPolledAt;
         const dailyUsage7d: Partial<Record<UsageProvider, number[]>> = { ...cachedDaily7d };

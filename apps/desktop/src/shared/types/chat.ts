@@ -5591,7 +5591,7 @@ export type AgentChatPrewarmDraftResult = {
     | "provider_not_supported";
 };
 
-export type AgentChatImportExternalSessionArgs = {
+export type AgentChatImportExternalSessionArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
   provider: AgentChatImportProvider;
   externalSessionId: string;
   laneId: string;

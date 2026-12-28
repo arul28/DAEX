@@ -6,6 +6,12 @@ export function unattendedClaudeModelRefusal(modelId: string | undefined, projec
   return modelId && usesClaudeCode(modelId) ? unattendedClaudeRefusal("claude", process.env, projectRoot) : null;
 }
 
+export function hasClaudeOAuthToken(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.CLAUDE_CODE_OAUTH_TOKEN?.trim()
+    || env.ANTHROPIC_API_KEY?.trim().startsWith("sk-ant-oat")
+    || env.ANTHROPIC_AUTH_TOKEN?.trim().startsWith("sk-ant-oat"));
+}
+
 /** Check the launch environment on the computer doing the work. A model name
  * alone cannot distinguish Claude Code on a subscription from an API route. */
 function environmentRefusal(provider: string, env: NodeJS.ProcessEnv): string | null | undefined {
@@ -14,7 +20,7 @@ function environmentRefusal(provider: string, env: NodeJS.ProcessEnv): string | 
   if (enabled(env.CLAUDE_CODE_USE_BEDROCK) || enabled(env.CLAUDE_CODE_USE_VERTEX)) return null;
   const key = env.ANTHROPIC_API_KEY?.trim();
   const token = env.ANTHROPIC_AUTH_TOKEN?.trim();
-  if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || key?.startsWith("sk-ant-oat") || token?.startsWith("sk-ant-oat")) {
+  if (hasClaudeOAuthToken(env)) {
     return UNATTENDED_CLAUDE_NOTICE;
   }
   if (key || token) return null;

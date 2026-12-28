@@ -707,6 +707,7 @@ function launchPayloadOf(
       ),
     )
     : {};
+  const baseCli = base?.cli as ChatLaunchArgs["cli"];
   const baseWithoutLead = (() => {
     if (!base || allowLead) return base;
     const topClean = withoutLeadConfig(base as Record<string, unknown> & { lead?: unknown });
@@ -761,10 +762,14 @@ function launchPayloadOf(
       // A provider switch keeps the permission ceiling, never a preset,
       // credential, or native flags from the previous provider.
       ...(request.cli.switchedFrom || options.storedKey ? { cli: {
-        ...(!request.cli.switchedFrom ? base?.cli as ChatLaunchArgs["cli"] : {}),
+        ...(!request.cli.switchedFrom ? baseCli : {
+          automationId: baseCli?.automationId,
+          automationRunId: baseCli?.automationRunId,
+          surface: baseCli?.surface,
+        }),
         ...(options.storedKey ? { credentialId: options.storedKey } : {}),
-        permissionMode: (base?.cli as ChatLaunchArgs["cli"])?.permissionMode,
-        workGroup: (base?.cli as ChatLaunchArgs["cli"])?.workGroup,
+        permissionMode: baseCli?.permissionMode,
+        workGroup: baseCli?.workGroup,
       } } : {}),
     } : {}),
     mode: "background",

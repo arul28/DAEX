@@ -1111,6 +1111,7 @@ func workRestingCloudCatalog(
     }
   }
 
+  let current = currentModelId.trimmingCharacters(in: .whitespacesAndNewlines)
   let savedByProvider = Dictionary(grouping: saved?.models ?? [], by: \.provider)
   let listedKeys = cloudProviders.map(\.provider)
   let providerKeys = listedKeys + savedByProvider.keys.filter { !listedKeys.contains($0) }.sorted()
@@ -1130,11 +1131,11 @@ func workRestingCloudCatalog(
       label: listed?.label ?? providerLabel(key),
       remoteSignIn: listed?.remoteSignIn ?? "device",
       defaultModelId: listed?.defaultModelId,
-      models: rows.filter { seen.insert($0.id).inserted }
+      // A resting chat can change model IDs only. Keep its key-backed row for display.
+      models: rows.filter { seen.insert($0.id).inserted && ($0.credentialId == nil || $0.id == current) }
     )
   }
 
-  let current = currentModelId.trimmingCharacters(in: .whitespacesAndNewlines)
   if !current.isEmpty, !providers.contains(where: { $0.models.contains { $0.id == current } }) {
     let key = workModelCatalogGroupKey(for: current, currentProvider: currentProvider)
     let index = providers.firstIndex { $0.provider == key }

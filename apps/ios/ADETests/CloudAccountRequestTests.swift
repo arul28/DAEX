@@ -1204,7 +1204,7 @@ extension CloudAccountRequestTests {
       })
     })
 
-    let own = [Self.ownKey, Self.ownClaudeKey, Self.opus, Self.astra, Self.goGlm, Self.zenGpt, Self.router, "cursor/auto"]
+    let own = [Self.opus, Self.astra, Self.goGlm, Self.zenGpt, Self.router, "cursor/auto"]
     let cloudOnly = [Self.opus, Self.sonnet, Self.astra, Self.goGlm, Self.goKimi, Self.zenGpt]
     let cases: [(name: String, saved: CloudSavedModelsCompact?, signIns: [CloudAccountSignIn], current: String, expected: [String])] = [
       ("the computer's rows where it has some, DAEX Cloud's elsewhere, also inside OpenCode", try saved(), [], "", own),
@@ -1228,7 +1228,7 @@ extension CloudAccountRequestTests {
       XCTAssertEqual(picker.sorted(), c.expected.sorted(), "\(c.name): the picker lists each one")
     }
 
-    let models = workRestingCloudCatalog(saved: try saved(), cloud: cloud, signIns: [], currentModelId: "", currentProvider: "").providers.flatMap(\.models)
+    let models = workRestingCloudCatalog(saved: try saved(), cloud: cloud, signIns: [], currentModelId: Self.ownClaudeKey, currentProvider: "claude").providers.flatMap(\.models)
     XCTAssertEqual(models.first { $0.id == Self.ownClaudeKey }?.credentialId, "cred-2")
     let opus = try XCTUnwrap(models.first { $0.id == Self.opus })
     XCTAssertEqual(opus.displayName, "cloud \(Self.opus)", "only an id on the wire: DAEX Cloud's own row describes it")

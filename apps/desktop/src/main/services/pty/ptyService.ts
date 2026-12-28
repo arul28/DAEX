@@ -10454,12 +10454,6 @@ export function createPtyService({
           credentialId: runtimeCliLaunch.credentialId ?? null,
         });
       }
-      if (runtimeCliLaunch?.automationId && runtimeCliLaunch.provider === "claude") {
-        const { unattendedClaudeTurnRefusal } = await import("../bots/unattendedClaude");
-        const plan = resolveTrackedCliPreset("claude", runtimeCliLaunch)?.preset;
-        const refusal = await unattendedClaudeTurnRefusal("claude", { ...process.env, ...plan?.env }, worktreePath);
-        if (refusal) throw new Error(refusal);
-      }
       const runtimeUserMcp = runtimeCliLaunch
         ? await resolveTrackedCliUserMcp({
             provider: String(runtimeCliLaunch.provider),
@@ -10527,6 +10521,20 @@ export function createPtyService({
       }
       if (existingSession && !existingSession.tracked) {
         throw ptySendPreDeliveryError(`Terminal session '${requestedSessionId}' is not tracked and cannot be resumed.`);
+      }
+      // Check the actual command and its materialized route before attaching or creating a row.
+      if (args.automationId || runtimeCliLaunch?.automationId) {
+        const claude = runtimeCliLaunch?.provider === "claude"
+          || isClaudeTrackedCliToolType(args.toolType) || isClaudeTrackedCliToolType(existingSession?.toolType)
+          || launchNamesProviderCli({
+            directCommand: effectiveArgs.command ?? "", directArgs: effectiveArgs.args ?? [],
+            startupCommand: effectiveArgs.startupCommand ?? "",
+          }, pinnedCliBinaries("claude"));
+        if (claude) {
+          const { unattendedClaudeTurnRefusal } = await import("../bots/unattendedClaude");
+          const refusal = await unattendedClaudeTurnRefusal("claude", { ...process.env, ...effectiveArgs.env }, worktreePath);
+          if (refusal) throw new Error(refusal);
+        }
       }
       // A fresh run (App Control's relaunch in an ended shell) is a new process,
       // not a resume: it keeps no prior end state and gets its own start time.
@@ -13204,6 +13212,14 @@ export function createPtyService({
 
       const session = sessionService.get(sessionId);
       assertAgentCliSessionAction(sessionId, session, "continued");
+      if (args.automationId && session && (isClaudeTrackedCliToolType(session.toolType) || session.resumeMetadata?.provider === "claude")) {
+        const { unattendedClaudeTurnRefusal } = await import("../bots/unattendedClaude");
+        await prepareResumePresetLaunch("claude", session.resumeMetadata);
+        const preset = resolveResumePresetLaunch("claude", session.resumeMetadata);
+        const root = laneService.getLaneBaseAndBranch(session.laneId).worktreePath;
+        const refusal = await unattendedClaudeTurnRefusal("claude", { ...process.env, ...preset?.env }, root);
+        if (refusal) throw new Error(refusal);
+      }
       if (session && isOwnedByLivePeerRuntime(session)) {
         throw ptySendPreDeliveryError(
           `Terminal session '${sessionId}' is owned by another live ${BRAND.NAME} runtime.`,
@@ -13267,7 +13283,7 @@ export function createPtyService({
                   entry.signInScreenWatchStop?.();
                   watchFirstMessageRefusal(entry, ptyId, provider, line, {
                     provider,
-                    resume: () => service.sendToSession({ sessionId, text: inputText }, wake, cliOrigin),
+                    resume: () => service.sendToSession({ ...args, sessionId, text: inputText }, wake, cliOrigin),
                     submit: (expectedEntry) => writeSubmittedText(sessionId, inputText, provider, { expectedEntry }),
                   });
                 }

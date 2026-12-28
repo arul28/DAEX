@@ -1,4 +1,5 @@
 import { APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
+import { hasClaudeOAuthToken, unattendedClaudeTurnRefusal } from "../bots/unattendedClaude";
 import { closedAsTimedOut, PENDING_INPUT_TIMED_OUT, PENDING_INPUT_TIMED_OUT_REFUSAL, PENDING_INPUT_TIME_LIMIT_KEY, readPendingInputTimeLimit, type PendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
 import {
@@ -17401,13 +17402,13 @@ export function createAgentChatService(args: {
       const source = presetId ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
       if (!presetId || (source && !isClaudeSubscriptionSource(source))) {
         const plan = resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false });
-        if (plan?.status === "ready" && plan.provider === provider && !plan.instanceId) return null;
+        if (plan?.status === "ready" && plan.provider === provider && !plan.instanceId && !hasClaudeOAuthToken(plan.env)) return null;
       }
     } else if (!instanceId?.trim() || instanceId.trim() === defaultProviderInstanceId("claude")) {
       const enabled = (value?: string) => /^(1|true|yes|on)$/i.test(value?.trim() ?? "");
       if (enabled(process.env.CLAUDE_CODE_USE_BEDROCK) || enabled(process.env.CLAUDE_CODE_USE_VERTEX)) return null;
       const key = process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim();
-      if (key && !key.startsWith("sk-ant-oat") && !process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return null;
+      if (key && !hasClaudeOAuthToken(process.env)) return null;
     }
     return `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
   };
@@ -74087,6 +74088,15 @@ export function createAgentChatService(args: {
     }
   };
 
+  const automationOrigin = (args: Pick<AgentChatCreateArgs, "automationId" | "automationRunId">) =>
+    args.automationId ? { automationId: args.automationId, automationRunId: args.automationRunId, surface: "automation" as const } : {};
+
+  const guardAutomationHandoff = async (args: AgentChatHandoffArgs, provider: string, laneId: string) => {
+    if (!args.automationId || provider !== "claude") return;
+    const refusal = await unattendedClaudeTurnRefusal(provider, process.env, laneService.getLaneBaseAndBranch(laneId).worktreePath);
+    if (refusal) throw new Error(refusal);
+  };
+
   /**
    * Handoff and fork from a tracked agent CLI terminal (Claude Code, Codex, …)
    * into a new chat. A fork whose CLI conversation ADE knows copies it whole
@@ -74132,6 +74142,8 @@ export function createAgentChatService(args: {
     }
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const targetLaneId = requestedTargetLaneId || row.laneId;
+    const targetProvider = resolveProviderGroupForModel(targetDescriptor);
+    await guardAutomationHandoff(args, targetProvider, targetLaneId);
     const cliTargetLaneChanged = targetLaneId !== row.laneId;
     if (cliTargetLaneChanged) {
       const targetLaneSummary = await laneService.getSummary(targetLaneId, { includeStatus: false }).catch(() => null);
@@ -74149,6 +74161,7 @@ export function createAgentChatService(args: {
         laneCwd = null;
       }
       const imported = await importExternalChatSessionWithOptions({
+        ...automationOrigin(args),
         provider: context.provider,
         externalSessionId: context.conversationId,
         laneId: targetLaneId,
@@ -74174,7 +74187,6 @@ export function createAgentChatService(args: {
       };
     }
 
-    const targetProvider = resolveProviderGroupForModel(targetDescriptor);
     const targetModel = targetDescriptor.isCliWrapped ? targetDescriptor.providerModelId : targetDescriptor.id;
     const targetReasoningEffort = pickHandoffReasoningEffort(targetDescriptor, args.reasoningEffort ?? null);
     // The chat handoff brief, fed from the CLI (the same brief a moved CLI carries).
@@ -74194,6 +74206,7 @@ export function createAgentChatService(args: {
       ...(args.codexSandbox ? { codexSandbox: args.codexSandbox } : {}),
       ...(args.codexConfigSource ? { codexConfigSource: args.codexConfigSource } : {}),
       surface: "work",
+      ...automationOrigin(args),
     });
     const createdManaged = ensureManagedSession(created.id);
     const goal = row.goal?.trim() || null;
@@ -74345,11 +74358,7 @@ export function createAgentChatService(args: {
       resolvedTargetLaneId = requestedTargetLaneId;
     }
     const targetLaneId = resolvedTargetLaneId;
-    if (args.automationId && targetProvider === "claude" && (handoffMode === "brief" || args.handoffNote?.trim())) {
-      const { unattendedClaudeTurnRefusal } = await import("../bots/unattendedClaude");
-      const refusal = await unattendedClaudeTurnRefusal(targetProvider, process.env, laneService.getLaneWorktreePath(targetLaneId));
-      if (refusal) throw new Error(refusal);
-    }
+    if (handoffMode === "brief" || args.handoffNote?.trim()) await guardAutomationHandoff(args, targetProvider, targetLaneId);
     const targetLaneChanged = targetLaneId !== sourceLaneId;
     const forkIntoDifferentLane = handoffMode === "fork" && targetLaneChanged;
     if (ended && targetLaneId === sourceLaneId && (await laneService.getSummary(targetLaneId))?.archivedAt) {
@@ -79088,9 +79097,10 @@ export function createAgentChatService(args: {
   const importedLaunchSettings = (
     args: AgentChatImportExternalSessionArgs,
     targetDescriptor: ReturnType<typeof getModelById> | null | undefined,
-  ): Pick<AgentChatCreateArgs, "reasoningEffort" | "permissionMode"> => {
+  ): Pick<AgentChatCreateArgs, "reasoningEffort" | "permissionMode" | "automationId" | "automationRunId" | "surface"> => {
     const reasoningEffort = importedReasoningEffort(args, targetDescriptor);
     return {
+      ...automationOrigin(args),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(args.sourcePermissionMode ? { permissionMode: args.sourcePermissionMode } : {}),
     };
@@ -79981,6 +79991,7 @@ export function createAgentChatService(args: {
       const created = await createSessionInternal({
         laneId: args.laneId,
         provider: options.targetProvider,
+        ...automationOrigin(args),
         model: targetModel,
         modelId: options.targetDescriptor.id,
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),

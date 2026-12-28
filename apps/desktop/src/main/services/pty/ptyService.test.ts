@@ -1146,6 +1146,22 @@ describe("ptyService", () => {
       expect(opts?.env?.CLAUDE_CONFIG_DIR).toBe(WORK_HOME);
     });
 
+    it("blocks automation Claude subscriptions on direct and nested launches and tracked prompts", async () => {
+      const { service, sessionService } = createHarness();
+      const origin = { automationId: "rule", automationRunId: "run", surface: "automation" as const };
+      const args = { laneId: "lane-1", title: "Claude", cols: 80, rows: 24, toolType: "claude" as const };
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "test");
+      try {
+        await expect(service.create({ ...args, ...origin })).rejects.toThrow(/Claude subscription/);
+        await expect(service.create({ ...args, ...origin, toolType: "shell", startupCommand: "claude -p task" }))
+          .rejects.toThrow(/Claude subscription/);
+        await expect(service.create({ ...args, runtimeCliLaunch: { ...origin, provider: "claude", permissionMode: "edit" } })).rejects.toThrow(/Claude subscription/);
+        sessionService.create({ ...args, sessionId: "existing", tracked: true });
+        await expect(service.sendToSession({ ...origin, sessionId: "existing", text: "continue" })).rejects.toThrow(/Claude subscription/);
+        expect(service.listBusyFacts()).toEqual([]);
+      } finally { vi.unstubAllEnvs(); }
+    });
+
     it.each(["claude", "codex"] as const)("rejects private %s logins on the Work terminal path", async (provider) => {
       const { service } = createHarness();
       await expect(service.create({

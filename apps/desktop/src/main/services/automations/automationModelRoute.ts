@@ -42,11 +42,14 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
   return { selection, descriptor, env: plan.env };
 }
 
+export type AutomationSourceLookup = (sessionId: string) => { laneId: string; toolType: string | null } | null;
+
 /** Read the same launch shape before save and again after resolving trigger placeholders. */
 export function automationLaunchProblem(
   domain: string, action: string, args: unknown,
   root: (laneId?: string) => string,
   stamp?: { automationId: string; automationRunId: string },
+  lookup?: AutomationSourceLookup,
 ): string | null {
   if (!AUTOMATION_AGENT_LAUNCHES.has(`${domain}.${action}`)) return null;
   const input = readRecord(Array.isArray(args) ? args[0] : args);
@@ -63,9 +66,15 @@ export function automationLaunchProblem(
   }
   const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
   const model = text(action === "handoffSession" ? input.targetModelId : route.modelId ?? route.model ?? input.modelId);
-  const provider = text(nested && cli ? input.provider : route.provider ?? input.provider);
+  const handoff = action === "handoffSession";
+  const sourceId = handoff ? text(input.sourceSessionId) : "";
+  const source = sourceId && !sourceId.includes("{{") ? lookup?.(sourceId) : null;
+  // An unnamed CLI handoff inherits its agent. The runtime checks the resolved model too.
+  const provider = handoff
+    ? (!model && source?.toolType?.split("-")[0] === "claude" ? "claude" : "")
+    : text(nested && cli ? input.provider : route.provider ?? input.provider);
   if (provider !== "claude" && !usesClaudeCode(model)) return null;
-  const lane = text(action === "handoffSession" ? input.targetLaneId : input.laneId);
+  const lane = handoff ? text(input.targetLaneId) || source?.laneId || "" : text(input.laneId);
   const cwd = root(nested || lane.includes("{{") ? undefined : lane);
   const plan = action === "handoffSession" ? null : resolveLaunchBrain({
     provider: "claude", presetId: text(route.presetId), credentialId: text(route.credentialId),

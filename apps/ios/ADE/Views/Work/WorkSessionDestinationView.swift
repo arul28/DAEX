@@ -1690,7 +1690,11 @@ struct WorkSessionDestinationContent: View {
             currentProvider: ""
           )
         }
-        return catalog.map { catalog in catalog.providers.flatMap { provider in provider.models.map(\.id) } }
+        return catalog.map { catalog in
+          catalog.providers.flatMap { provider in
+            provider.models.filter { restingChatId == nil || $0.credentialId == nil }.map(\.id)
+          }
+        }
       }
     }
     if personalChat {

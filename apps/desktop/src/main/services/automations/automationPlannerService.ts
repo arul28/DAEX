@@ -41,7 +41,7 @@ import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../
 import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { usesClaudeCode } from "../../../shared/unattendedModel";
 import { unattendedClaudeRefusal } from "../bots/unattendedClaude";
-import { automationLaunchProblem, resolveAutomationModelRoute } from "./automationModelRoute";
+import { automationLaunchProblem, resolveAutomationModelRoute, type AutomationSourceLookup } from "./automationModelRoute";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeAutomationAgentLimits,
@@ -738,6 +738,7 @@ function normalizeDraft(args: {
   projectRoot: string;
   laneService: ReturnType<typeof createLaneService>;
   /** Why this machine cannot run an `ade-action` step, or null. */
+  automationSource?: AutomationSourceLookup;
   adeActionStepProblem?: ((domain: string, action: string) => string | null) | null;
 }): {
   normalized: AutomationRuleDraftNormalized | null;
@@ -946,7 +947,7 @@ function normalizeDraft(args: {
       }
       try {
         const problem = automationLaunchProblem(domain, actionName, adeAction?.args,
-          (laneId) => resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId));
+          (laneId) => resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId), undefined, args.automationSource);
         if (problem) issues.push({ level: "error", path: `actions[${idx}].adeAction.args`, message: problem });
       } catch (error) {
         issues.push({ level: "error", path: `actions[${idx}].adeAction.args`, message: getErrorMessage(error) });
@@ -1370,6 +1371,7 @@ export function createAutomationPlannerService({
     syncFromConfig: () => void;
     assertWebhookGatewayReadyForRule?: (rule: Pick<AutomationRule, "name" | "triggers" | "trigger">) => void;
     noteRunOnChanged?: () => void;
+    automationSource?: AutomationSourceLookup;
     adeActionStepProblem?: (domain: string, action: string) => string | null;
   };
 }) {
@@ -1542,7 +1544,7 @@ export function createAutomationPlannerService({
         ? { kind: "built-in", builtIn: { actions: [] } }
         : { kind: "agent-session", session: {} };
 
-      const normalizedRes = normalizeDraft({ draft, suites, projectRoot, laneService, adeActionStepProblem: automationService.adeActionStepProblem ?? null });
+      const normalizedRes = normalizeDraft({ draft, suites, projectRoot, laneService, automationSource: automationService.automationSource, adeActionStepProblem: automationService.adeActionStepProblem ?? null });
       const confidence = clampNumber(1 - normalizedRes.ambiguities.length * 0.18 - normalizedRes.issues.filter((i) => i.level === "warning").length * 0.08, 0, 1);
 
       return {
@@ -1563,6 +1565,7 @@ export function createAutomationPlannerService({
         suites,
         projectRoot,
         laneService,
+        automationSource: automationService.automationSource,
         adeActionStepProblem: automationService.adeActionStepProblem ?? null,
       });
       const required = normalized ? requiredConfirmationsForDraft(normalized) : [];
@@ -1690,7 +1693,7 @@ export function createAutomationPlannerService({
 
     simulate(req: AutomationSimulateRequest): AutomationSimulateResult {
       const suites = readSuites();
-      const { normalized, issues } = normalizeDraft({ draft: req?.draft, suites, projectRoot, laneService });
+      const { normalized, issues } = normalizeDraft({ draft: req?.draft, suites, projectRoot, laneService, automationSource: automationService.automationSource });
       if (!normalized) {
         return { normalized: null, actions: [], notes: [], issues };
       }

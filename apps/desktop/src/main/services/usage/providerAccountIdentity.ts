@@ -19,6 +19,7 @@
  * platform-specific to fall back from. Unknown stays `undefined` rather than
  * being guessed.
  */
+import { baseClaudeLoginHome } from "../shared/providerConfigHomes";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -223,7 +224,7 @@ export async function readCodexAccount(
  * someone else's session and must never be stamped on this one's usage.
  */
 export function claudeAccountCandidatePaths(home: string = os.homedir(), configHome?: string): string[] {
-  const configDir = configHome?.trim() || process.env.CLAUDE_CONFIG_DIR?.trim();
+  const configDir = configHome?.trim() || baseClaudeLoginHome(process.env);
   return configDir
     ? [path.join(configDir, ".claude.json")]
     : [path.join(home, ".claude.json"), path.join(home, ".claude", ".claude.json")];

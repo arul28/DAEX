@@ -196,6 +196,7 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // A saved harness preset the caller picked (the phone's Custom section). The
   // runtime resolves it against its own account-scoped list and machine stores;
   // an id that no longer names a preset fails the chat's turns, not the create.
+  if (asTrimmedString(value.credentialId)) parsed.credentialId = asTrimmedString(value.credentialId)!;
   if (asTrimmedString(value.presetId)) parsed.presetId = asTrimmedString(value.presetId)!;
   // The launching machine's copy of that preset, for a list not synced here yet.
   const presetSnapshot = parsed.presetId ? normalizeHarnessPreset(value.presetSnapshot) : null;
@@ -290,7 +291,6 @@ function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
     // run identity to enforce unattended sign-in rules on every turn.
     ...(automationId ? { automationId, ...(rawCreate.surface === "automation" ? { surface: "automation" as const } : {}) } : {}),
     ...(automationRunId ? { automationRunId } : {}),
-    ...(asTrimmedString(rawCreate.credentialId) ? { credentialId: asTrimmedString(rawCreate.credentialId)! } : {}),
     // A title the caller chose for the chat (`daex chat launch --title`); the
     // chat keeps it instead of an AI title. The launch's own `title` is only its label.
     ...(asTrimmedString(rawCreate.title) ? { title: asTrimmedString(rawCreate.title)! } : {}),

@@ -15,7 +15,7 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
   `extraProviderQuota.ts`, `museLiveQuota.ts`, `antigravityLiveQuota.ts`:
   Cursor, Copilot, Grok, OpenCode, Kimi, Muse and Antigravity.
 - `claudeSdkUsageProbe.ts` asks Claude Code for plan limits.
-  `claudeStatusLineUsage.ts` accepts live CLI readings and
+  `claudeStatusLineUsage.ts` is a legacy parser used only by tests.
   `claudeCliUsageProbe.ts` handles older builds without the control request.
 - `sharedUsageTracking.ts`: one tracker per DAEX home. `bootedUsageScope.ts`:
   unbound windows borrow a booted brain scope.

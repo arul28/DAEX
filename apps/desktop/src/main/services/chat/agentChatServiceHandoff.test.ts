@@ -268,6 +268,24 @@ async function startClaudeThread(service: { runSessionTurn: (args: { sessionId: 
 
 describe("createAgentChatService", () => {
   describe("handoffSession", () => {
+    it("checks the inherited Claude CLI model before either automation handoff path", async () => {
+      const { service, sessionService } = createService();
+      sessionService.create({ sessionId: "cli", laneId: "lane-1", toolType: "claude", tracked: true });
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "test");
+      try {
+        for (const mode of ["brief", "fork"] as const) {
+          await expect(service.handoffSession({
+            sourceSessionId: "cli", mode, targetModelId: "", automationId: "rule", automationRunId: "run",
+          })).rejects.toThrow(/Claude subscription/);
+        }
+        expect(sessionService.create).toHaveBeenCalledTimes(1);
+        const { session } = await service.handoffSession({
+          sourceSessionId: "cli", mode: "brief", targetModelId: "openai/gpt-5.5", automationId: "rule", automationRunId: "run",
+        });
+        expect(session).toMatchObject({ automationId: "rule", automationRunId: "run", surface: "automation" });
+      } finally { vi.unstubAllEnvs(); }
+    });
+
     it("forks a stopped child from saved history without reviving its old provider or changing the source", async () => {
       installRealTranscriptParser();
       const { service, sessionService, laneService } = createService();

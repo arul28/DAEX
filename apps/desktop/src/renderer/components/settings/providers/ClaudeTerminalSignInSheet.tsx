@@ -8,7 +8,7 @@ import { plainErrorText } from "../../../lib/plainError";
 import { useMachineSlotHold } from "../../../lib/machineSlotHolds";
 import { SignInMismatch, SignInSheetDialog, SignInSuccess, signInAccountMismatch } from "./signInSheetParts";
 import { useSuccessHold } from "./signInSheetFrame";
-import { checkProviderSignIn } from "../../../lib/providerSignInCheck";
+import { invalidateAiDiscoveryCache } from "../../../lib/aiDiscoveryCache";
 import { useSignInApiKey } from "./keys/SignInApiKey";
 import "./signInSheet.css";
 
@@ -30,6 +30,11 @@ export function claudeLoginUrl(output: string): string | null {
     if (next >= lines.length || /%(?:[\da-f]?)$/i.test(link)) continue;
     try {
       const url = new URL(link);
+      // A single newline may be the first half of a wrapped OAuth link.
+      if (next === lines.length - 1 && !lines[next]!.trim()) {
+        const query = url.searchParams;
+        if (!query.get("client_id") || !(query.get("code_challenge") || query.get("state"))) continue;
+      }
       if (!url.username && !url.password && !url.port && /(^|\.)(claude\.ai|anthropic\.com)$/i.test(url.hostname)
         && url.search && /auth|login/i.test(url.pathname)) return link;
     } catch { /* Another output chunk may finish the link. */ }
@@ -47,7 +52,7 @@ type Props = {
 
 export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expectedEmail, onClose }: Props) {
   const key = useSignInApiKey("claude", "Claude", pin, () => {
-    void checkProviderSignIn("claude", pin);
+    invalidateAiDiscoveryCache();
     onClose(false, true);
   });
   const addingKey = !!key.sheet;

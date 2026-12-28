@@ -57,7 +57,8 @@ const SIGN_IN_RESTARTS = 5;
 /** The stage row the wait shows. */
 export const SIGN_IN_STAGE = "sign_in";
 
-export type ProviderReadiness = "ready" | "missing" | "unknown";
+type InvalidRoute = { kind: "failed"; error: string; reasonCode?: string };
+export type ProviderReadiness = "ready" | "missing" | "unknown" | InvalidRoute;
 /**
  * `fresh` drops the cached sign-in reads first; the wait asks for it once, not on every poll.
  * `model` is the chat's model: a free one (OpenCode Zen's, or an ADE Free Model) needs no sign-in.
@@ -137,14 +138,16 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 
 /** Dry-run the same route that the chat or tracked terminal will materialize. */
 async function launchPlan(provider: string, route: LaunchRoute) {
-  if (route.cli && cliPresetGateReason(provider)) return null;
+  const gate = route.cli && cliPresetGateReason(provider);
+  if (gate) return { status: "unsupported" as const, unsupported: gate };
   const { resolveLaunchBrain } = await import("../../../../desktop/src/main/services/chat/harnessPresetLaunch");
   const plan = resolveLaunchBrain({ provider, ...route }, { writeConfig: false });
   if (plan?.status === "unsupported" && plan.reasonCode === "proxy-not-ready") {
     // The project registers its proxy starter after clone, before the real launch.
-    return { instanceId: null };
+    return { status: "ready" as const, instanceId: null };
   }
-  return plan?.status === "ready" && plan.provider === provider ? plan : null;
+  if (plan?.status === "unsupported" || plan?.provider === provider) return plan;
+  return { status: "unsupported" as const, unsupported: "The selected route cannot run with this provider." };
 }
 
 /**
@@ -163,15 +166,15 @@ export function createProviderReady(
   logger?: WarnLogger,
 ): ProviderReady {
   return async (provider, options) => {
-    if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
     let instanceId = options?.instanceId?.trim();
-    if (options?.presetId || options?.credentialId) {
+    if (options?.presetId?.trim() || options?.credentialId?.trim()) {
       const plan = await launchPlan(provider, options);
-      // A broken explicit route must fail at launch with its own reason.
-      if (!plan) return "unknown";
+      if (plan.status === "unsupported") {
+        return { kind: "failed", error: plan.unsupported, reasonCode: "reasonCode" in plan ? plan.reasonCode : undefined };
+      }
       if (!plan.instanceId) return "ready";
       instanceId = plan.instanceId;
-    }
+    } else if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
     if (provider === "claude" || provider === "codex") {
@@ -197,7 +200,7 @@ export function createProviderReady(
       && isHarnessPresetBody(provider)) {
       const { getApiCredentialSummary } = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
       const key = getApiCredentialSummary(credentialStoreProviderForHarness(provider), DEFAULT_API_CREDENTIAL_ID);
-      if (key?.source === "store" && await launchPlan(provider, { cli: options.cli, credentialId: key.credentialId })) {
+      if (key?.source === "store" && (await launchPlan(provider, { cli: options.cli, credentialId: key.credentialId })).status === "ready") {
         options.useStoredKey(key.credentialId);
         return "ready";
       }
@@ -253,7 +256,7 @@ export type SignInWait =
   | { kind: "ready"; waited: boolean }
   /** The person moved the chat to a DAEX Free Model from the step (`POST .../free-model`): it starts on that. */
   | { kind: "switched"; provider: string; model: string }
-  | { kind: "failed"; error: string }
+  | InvalidRoute
   | { kind: "cancelled" };
 
 /** What the launch shows while it waits: the provider's own sign-in, a key to save, or ADE desktop. */
@@ -381,7 +384,9 @@ export async function waitForSignIn(
     logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
     return fresh ? "unknown" : "missing";
   });
-  if (ready(await readiness(true))) return { kind: "ready", waited: false };
+  let state = await readiness(true);
+  if (typeof state !== "string") return state;
+  if (ready(state)) return { kind: "ready", waited: false };
   // On a fresh boot or wake, wait (bounded) for the account's synced provider
   // logins to finish applying before deciding a sign-in is
   // needed and showing a sign-in card to the person.
@@ -415,7 +420,9 @@ export async function waitForSignIn(
     // Unreadable for the whole retry window: the account server is down, so a
     // cancel could not have been recorded through it meanwhile either. Logged.
     if (cancelled === null) logger.warn("cloud_boot_launch.cancel_read_unavailable", { ...meta, provider });
-    if (ready(await readiness(true))) return { kind: "ready", waited: false };
+    state = await readiness(true);
+    if (typeof state !== "string") return state;
+    if (ready(state)) return { kind: "ready", waited: false };
   }
   const row = cloudRemoteSignInOf(provider);
   const remoteSignIn = row && cloudRemoteSignInRuns(row) ? deps.remoteSignIn : undefined;
@@ -514,7 +521,12 @@ export async function waitForSignIn(
         return { kind: "switched", ...switched };
       }
     }
-    if (ready(await readiness(false))) {
+    state = await readiness(false);
+    if (typeof state !== "string") {
+      await stopSignIn();
+      return state;
+    }
+    if (ready(state)) {
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

@@ -145,7 +145,7 @@ function ClaudeLoginHeaderAction({
     <ClaudeLoginPromptButton
       visible={shouldShowClaudeCliLoginPrompt(session)}
       storageKey={`cli:${session.id}`}
-      instanceId={session.resumeMetadata?.launch?.instanceId}
+      instanceId={session.resumeMetadata?.launch?.instanceId?.trim() || session.resumeMetadata?.instanceId?.trim() || null}
       runtimePin={runtimePin}
     />
   );

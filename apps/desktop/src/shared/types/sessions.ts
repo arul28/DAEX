@@ -852,7 +852,13 @@ export type AuthTerminalFrame = {
   email?: string | null;
 };
 
-export type PtyCreateArgs = {
+type PtyAutomationOrigin = {
+  automationId?: string;
+  automationRunId?: string;
+  surface?: "automation";
+};
+
+export type PtyCreateArgs = PtyAutomationOrigin & {
   sessionId?: string;
   /** Allow callers to pre-assign a new session id instead of only resuming an existing tracked session. */
   allowNewSessionId?: boolean;
@@ -1090,7 +1096,7 @@ export type AgentCliTypeResult = {
   typedAtOnce?: true;
 };
 
-export type PtySendToSessionArgs = {
+export type PtySendToSessionArgs = PtyAutomationOrigin & {
   /** The Work continuation composer inserts chat mention tokens. Raw PTY sends stay literal. */
   expandMentions?: boolean;
   attachments?: AgentChatFileRef[];

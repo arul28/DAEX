@@ -14,7 +14,7 @@ import { childWakeToken, configureExternalChatStore, externalChatContext } from 
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { ProjectRegistry } from "../projects/projectRegistry";
 import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
-import { waitForSignIn } from "./cloudLaunchSignInWait";
+import { createProviderReady, waitForSignIn } from "./cloudLaunchSignInWait";
 
 const logger = { info: () => {}, warn: () => {} };
 const signedInAccount = {
@@ -1326,6 +1326,17 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
 });
 
 describe("waitForSignIn: waits for initial provider-login sync before showing a sign-in card", () => {
+  it("fails a missing Claude route before opening a billable sign-in wait", async () => {
+    const show = vi.fn(async () => true);
+    const sleep = vi.fn(async () => { throw new Error("unexpected wait"); });
+    const outcome = await waitForSignIn({
+      logger, providerReady: createProviderReady(async () => []),
+    }, "claude", { show, logMeta: {}, route: { cli: true, presetId: "deleted-test-preset" } }, sleep);
+    expect(outcome).toMatchObject({ kind: "failed", reasonCode: expect.stringMatching(/^preset-(not-found|unreadable)$/), error: expect.any(String) });
+    expect(show).not.toHaveBeenCalled();
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
   it("skips the sign-in card when the initial provider-login sync supplies the login", async () => {
     let synced = false;
     const shown: unknown[] = [];

@@ -1590,8 +1590,9 @@ struct WorkModelPickerSheet: View {
   @MainActor
   @discardableResult
   private func refreshCatalog(for groupKey: String) async -> Bool {
-    guard cloudCatalog == nil, Self.refreshableGroupKeys.contains(groupKey) else { return true }
-    let refreshProvider = groupKey
+    guard cloudCatalog == nil, groupKey == "claude" || Self.refreshableGroupKeys.contains(groupKey) else { return true }
+    // Claude has no provider-scoped refresh. Read the full host list after login.
+    let refreshProvider = groupKey == "claude" ? nil : groupKey
     let scope = catalogMachineKey
     do {
       let hostCatalog = try await modelCatalog(mode: "refresh-stale", refreshProvider: refreshProvider)
@@ -1654,7 +1655,8 @@ struct WorkModelPickerSheet: View {
       mode: mode,
       refreshProvider: refreshProvider,
       cursorSource: cursorSource,
-      project: catalogProject
+      project: catalogProject,
+      bypassCache: refreshProvider == nil && mode != "cached"
     )
   }
 

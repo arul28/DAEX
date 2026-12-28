@@ -990,8 +990,17 @@ export function scopeAutomationAdeActionArgs(
   runChatSessionId?: string | null,
   /** False for a rule last saved by an agent: it does not get unattended cloud spend trust. */
   personSaved = true,
+  runId?: string,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
+  if (domain === "pty" && (action === "create" || action === "sendToSession")) {
+    const input = candidates[0];
+    if (isRecord(input)) {
+      const origin = { automationId: ruleId, automationRunId: runId, surface: "automation" };
+      Object.assign(input, origin);
+      if (isRecord(input.runtimeCliLaunch)) Object.assign(input.runtimeCliLaunch, origin);
+    }
+  }
   if (domain === "chat" || domain === "cloud") {
     // An automation's own step makes no Lead: the args of a new chat, alone, with a message or in a launch.
     for (const candidate of candidates) {
@@ -3673,6 +3682,11 @@ export function createAutomationService({
     }
   };
 
+  const automationSource = (sessionId: string) =>
+    db.get<{ laneId: string; toolType: string | null }>(
+      "select lane_id as laneId, tool_type as toolType from terminal_sessions where id = ? limit 1", [sessionId],
+    ) ?? null;
+
   /** The chat that started a chat, from its saved session row; null when unknown. */
   const parentLookupWarnThrottle = createPerKeyThrottle(10 * 60_000);
   const parentSessionOf = (sessionId: string): string | null => {
@@ -4154,10 +4168,10 @@ export function createAutomationService({
 
     try {
       const personSaved = findRule(ruleId)?.savedBy !== "agent";
-      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved);
+      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved, runId);
       const problem = automationLaunchProblem(domain, actionName, resolvedArgs,
         (laneId) => laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
-        { automationId: ruleId, automationRunId: runId });
+        { automationId: ruleId, automationRunId: runId }, automationSource);
       if (problem) return { status: "failed", output: problem, retryable: false };
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
         // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
@@ -4409,7 +4423,8 @@ export function createAutomationService({
       }
       try {
         if ((mode === "brief" || handoffNote) && usesClaudeCode(targetModelId)) {
-          const laneId = targetLaneId || (await agentChatServiceRef.getSessionSummary(sourceSessionId))?.laneId;
+          const laneId = targetLaneId || automationSource(sourceSessionId)?.laneId
+            || (await agentChatServiceRef.getSessionSummary(sourceSessionId))?.laneId;
           const refusal = unattendedClaudeModelRefusal(targetModelId, laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot);
           if (refusal) throw new AdeExpectedError(refusal, "user");
         }
@@ -6740,6 +6755,8 @@ export function createAutomationService({
           : null,
       };
     },
+
+    automationSource,
 
     /**
      * Why an `ade-action` step cannot run on this machine, or null. Checked

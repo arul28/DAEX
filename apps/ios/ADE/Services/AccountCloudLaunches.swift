@@ -1190,6 +1190,13 @@ final class AccountCloudLaunchStore: ObservableObject {
         if UIApplication.shared.applicationState != .active { delay = 10; continue }
         let open = self.entries.filter { $0.awaitsChat && !self.hiddenIds.contains($0.launchId) }
         if open.isEmpty { break }
+        // The computer may keep returning the same record, or stop responding.
+        let now = Date()
+        for entry in open where entry.pendingSwitch != nil {
+          var updated = entry
+          Self.expirePendingSwitch(in: &updated, now: now)
+          if updated.pendingSwitch == nil { self.patch(entry.launchId) { $0.pendingSwitch = nil } }
+        }
         guard let client = await sync.cloudServerClient() else { break }
         var changed = false
         for entry in open {
@@ -1230,6 +1237,12 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
   }
 
+  static func expirePendingSwitch(in entry: inout Entry, now: Date = Date()) {
+    if let pending = entry.pendingSwitch, now.timeIntervalSince(pending.startedAt) >= 60 {
+      entry.pendingSwitch = nil
+    }
+  }
+
   /// A launch read from the server. Following a lost answer, a launch back in
   /// `draft` (a start with files the server refused with a 5xx) ends with the
   /// kept error and Retry; any other state goes on as a normal start.
@@ -1241,10 +1254,10 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
     // A switch updates the request before the computer replaces its old sign-in.
     // Restore the controls on a stalled switch, including a same-provider switch.
-    if let pending = entry.pendingSwitch, record.state != "waiting_for_sign_in"
+    expirePendingSwitch(in: &entry)
+    if record.state != "waiting_for_sign_in"
         || record.instanceId != entry.record?.instanceId
-        || record.signIn?.attemptIdentity != entry.record?.signIn?.attemptIdentity
-        || Date().timeIntervalSince(pending.startedAt) >= 60 {
+        || record.signIn?.attemptIdentity != entry.record?.signIn?.attemptIdentity {
       entry.pendingSwitch = nil
     }
     entry.expired = false
