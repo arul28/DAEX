@@ -23,9 +23,13 @@ export type ParentWakeReport = {
   spawnCompletion: AgentChatSpawnCompletion;
 };
 
-type PendingEntry = ParentWakeReport & {
+type WakeWaiter = {
   resolve: (delivered: boolean) => void;
   reject: (error: unknown) => void;
+};
+
+type PendingEntry = ParentWakeReport & {
+  waiters: WakeWaiter[];
 };
 
 type PendingBatch = {
@@ -36,9 +40,46 @@ type PendingBatch = {
   dueAt: number;
   /** The batch stays open until then for more of the same wave. */
   gatherUntil: number;
-  /** The person stopped the parent's turn: nothing here restarts it until a turn ends or a new result lands. */
-  stopped: boolean;
 };
+
+const nonEmptyTurnId = (completion: AgentChatSpawnCompletion): string | null => {
+  const turnId = completion.childTurnId?.trim();
+  return turnId && turnId.length > 0 ? turnId : null;
+};
+
+/** Stable per-turn identity key when a child turn id is known; null otherwise. */
+const turnIdentityKey = (childSessionId: string, spawnCompletion: AgentChatSpawnCompletion): string | null => {
+  const turnId = nonEmptyTurnId(spawnCompletion);
+  return turnId ? `${childSessionId}\u0000${turnId}` : null;
+};
+
+/** The same child turn already queued in a held batch (only when the turn id is known). */
+const sameHeldTurn = (
+  entry: ParentWakeReport,
+  childSessionId: string,
+  spawnCompletion: AgentChatSpawnCompletion,
+): boolean => {
+  const turnId = nonEmptyTurnId(spawnCompletion);
+  return turnId !== null
+    && entry.childSessionId === childSessionId
+    && nonEmptyTurnId(entry.spawnCompletion) === turnId;
+};
+
+const MAX_REMEMBERED_TURN_KEYS = 64;
+
+function rememberKey(map: Map<string, Set<string>>, parentSessionId: string, key: string): void {
+  let set = map.get(parentSessionId);
+  if (!set) {
+    set = new Set<string>();
+    map.set(parentSessionId, set);
+  }
+  set.delete(key);
+  set.add(key);
+  if (set.size > MAX_REMEMBERED_TURN_KEYS) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+}
 
 /**
  * Child completions waiting to wake an idle parent together. A parent that is
@@ -80,14 +121,24 @@ export function createParentWakeBatcher(deps: {
 }) {
   const holdMs = deps.holdMs ?? PARENT_WAKE_BATCH_HOLD_MS;
   const pending = new Map<string, PendingBatch>();
+  /**
+   * Parents the person stopped, mapped to the `(childSessionId, childTurnId)`
+   * keys already seen before Stop. A present key means "stopped"; retries of
+   * pre-Stop turns stay held instead of restarting the stopped parent, while
+   * any genuinely new child turn clears Stop and flushes the batch.
+   */
+  const stoppedParents = new Map<string, Set<string>>();
+  /** Bounded recent `(childSessionId, childTurnId)` keys seen per parent. */
+  const recentTurnKeys = new Map<string, Set<string>>();
   /** Parents a wake is on its way to: its turn is about to start, though the parent does not read busy yet. */
   const delivering = new Set<string>();
 
-  const flush = async (parentSessionId: string): Promise<void> => {
+  async function flush(parentSessionId: string): Promise<void> {
     const batch = pending.get(parentSessionId);
     if (!batch) return;
     pending.delete(parentSessionId);
     if (batch.timer) clearTimeout(batch.timer);
+    batch.timer = null;
     const [lead, ...rest] = batch.entries;
     if (!lead) return;
     delivering.add(parentSessionId);
@@ -117,21 +168,25 @@ export function createParentWakeBatcher(deps: {
       } catch {
         // Telemetry only; the wake already landed.
       }
-      for (const entry of batch.entries) entry.resolve(true);
+      for (const entry of batch.entries) {
+        for (const waiter of entry.waiters) waiter.resolve(true);
+      }
     } catch (error) {
-      for (const entry of batch.entries) entry.reject(error);
+      for (const entry of batch.entries) {
+        for (const waiter of entry.waiters) waiter.reject(error);
+      }
     } finally {
       delivering.delete(parentSessionId);
     }
-  };
+  }
 
   /** Sends the batch if it may go now, else arms the one timer that asks again. */
-  const pump = (parentSessionId: string): void => {
+  function pump(parentSessionId: string): void {
     const batch = pending.get(parentSessionId);
     if (!batch) return;
     if (batch.timer) clearTimeout(batch.timer);
     batch.timer = null;
-    if (batch.stopped) return;
+    if (stoppedParents.has(parentSessionId)) return;
     const busy = deps.isParentBusy(parentSessionId);
     const held = (busy || delivering.has(parentSessionId)) && deps.holdsWhileBusy?.(parentSessionId) === true;
     const waitMs = held ? PARENT_BUSY_RECHECK_MS : busy ? 0 : Math.max(batch.dueAt, batch.gatherUntil) - Date.now();
@@ -141,7 +196,7 @@ export function createParentWakeBatcher(deps: {
     }
     batch.timer = setTimeout(() => pump(parentSessionId), waitMs);
     batch.timer.unref?.();
-  };
+  }
 
   return {
     /**
@@ -157,7 +212,13 @@ export function createParentWakeBatcher(deps: {
       options?: { onHeld?: () => void },
     ): Promise<boolean> {
       const existing = pending.get(parentSessionId);
-      if (!existing && deps.isParentBusy(parentSessionId) && deps.holdsWhileBusy?.(parentSessionId) !== true) {
+      const stoppedKeys = stoppedParents.get(parentSessionId);
+      const turnKey = turnIdentityKey(childSessionId, spawnCompletion);
+      const isKnownPreStopTurn = Boolean(turnKey && stoppedKeys?.has(turnKey));
+      if (turnKey) rememberKey(recentTurnKeys, parentSessionId, turnKey);
+      if (!existing && !isKnownPreStopTurn
+        && deps.isParentBusy(parentSessionId) && deps.holdsWhileBusy?.(parentSessionId) !== true) {
+        stoppedParents.delete(parentSessionId);
         return deps.deliverWake(parentSessionId, wakeText, spawnCompletion, [{ childSessionId, wakeText, spawnCompletion }]).then(() => {
           try {
             deps.onDelivered({ parentSessionId, completions: 1, heldMs: 0, joinedLiveTurn: true });
@@ -168,11 +229,25 @@ export function createParentWakeBatcher(deps: {
         });
       }
       return new Promise<boolean>((resolve, reject) => {
+        const waiter: WakeWaiter = { resolve, reject };
         const now = Date.now();
+        const matchedEntry = existing
+          ? existing.entries.find((entry) => sameHeldTurn(entry, childSessionId, spawnCompletion))
+          : undefined;
+        // A retry or duplicate of what was already held (or previously seen before
+        // Stop) must never clear Stop and restart the Lead.
+        const keepStopped = stoppedKeys !== undefined && (isKnownPreStopTurn || matchedEntry !== undefined);
+        if (existing && matchedEntry) {
+          matchedEntry.waiters.push(waiter);
+          if (!keepStopped) stoppedParents.delete(parentSessionId);
+          pump(parentSessionId);
+          if (pending.get(parentSessionId) === existing) options?.onHeld?.();
+          return;
+        }
         const batch: PendingBatch = existing
-          ?? { entries: [], timer: null, startedAt: now, dueAt: Number.POSITIVE_INFINITY, gatherUntil: 0, stopped: false };
-        batch.entries.push({ childSessionId, wakeText, spawnCompletion, resolve, reject });
-        batch.stopped = false;
+          ?? { entries: [], timer: null, startedAt: now, dueAt: Number.POSITIVE_INFINITY, gatherUntil: 0 };
+        if (!keepStopped) stoppedParents.delete(parentSessionId);
+        batch.entries.push({ childSessionId, wakeText, spawnCompletion, waiters: [waiter] });
         pending.set(parentSessionId, batch);
         // A 0 ms hold (a failed, blocked or alerting child of a Lead) and the
         // last running sibling both mean there is nothing left to wait for.
@@ -192,11 +267,36 @@ export function createParentWakeBatcher(deps: {
      * restart the work the person just stopped.
      */
     parentTurnEnded(parentSessionId: string, options?: { stopped?: boolean }): void {
+      const stopped = options?.stopped === true;
+      if (stopped) {
+        const snapshot = new Set<string>(recentTurnKeys.get(parentSessionId));
+        const openBatch = pending.get(parentSessionId);
+        if (openBatch) {
+          for (const entry of openBatch.entries) {
+            const key = turnIdentityKey(entry.childSessionId, entry.spawnCompletion);
+            if (key) snapshot.add(key);
+          }
+        }
+        stoppedParents.set(parentSessionId, snapshot);
+      } else {
+        stoppedParents.delete(parentSessionId);
+      }
       const batch = pending.get(parentSessionId);
       if (!batch) return;
-      batch.stopped = options?.stopped === true;
-      if (!batch.stopped && !deps.hasRunningSibling(parentSessionId, "")) batch.dueAt = Date.now();
+      if (!stopped && !deps.hasRunningSibling(parentSessionId, "")) batch.dueAt = Date.now();
       pump(parentSessionId);
+    },
+    /** The person started a new turn: Stop no longer holds reports back, and their turn's end lets them go. */
+    parentHumanTurnStarted(parentSessionId: string): void {
+      stoppedParents.delete(parentSessionId);
+      const batch = pending.get(parentSessionId);
+      if (!batch) return;
+      // Do not splice into the running turn. For a Lead this only re-arms the
+      // busy recheck (also recovering a turn end nobody reports); otherwise
+      // the turn's end (`parentTurnEnded`) pumps.
+      if (deps.isParentBusy(parentSessionId) && deps.holdsWhileBusy?.(parentSessionId) === true) {
+        pump(parentSessionId);
+      }
     },
     /** A takeover retires this child's pending wake without retrying it or losing siblings. */
     withdraw(parentSessionId: string, childSessionId: string): void {
@@ -204,28 +304,37 @@ export function createParentWakeBatcher(deps: {
       if (!batch) return;
       batch.entries = batch.entries.filter((entry) => {
         if (entry.childSessionId !== childSessionId) return true;
-        entry.resolve(false);
+        for (const waiter of entry.waiters) waiter.resolve(false);
         return false;
       });
       if (!batch.entries.length) {
         if (batch.timer) clearTimeout(batch.timer);
+        batch.timer = null;
         pending.delete(parentSessionId);
       }
     },
     /** The parent session is gone: cancel its pending timer and reject held wakes immediately. */
     forgetParent(parentSessionId: string): void {
+      stoppedParents.delete(parentSessionId);
+      recentTurnKeys.delete(parentSessionId);
       const batch = pending.get(parentSessionId);
       if (!batch) return;
       pending.delete(parentSessionId);
       if (batch.timer) clearTimeout(batch.timer);
       const error = new Error(PARENT_SESSION_DELETED_MESSAGE);
-      for (const entry of batch.entries) entry.reject(error);
+      for (const entry of batch.entries) {
+        for (const waiter of entry.waiters) waiter.reject(error);
+      }
     },
     /** Drop every held batch; each child's delivery fails through its normal path. */
     dispose(): void {
+      stoppedParents.clear();
+      recentTurnKeys.clear();
       for (const [parentSessionId, batch] of pending) {
         if (batch.timer) clearTimeout(batch.timer);
-        for (const entry of batch.entries) entry.reject(new Error("Chat service is shutting down."));
+        for (const entry of batch.entries) {
+          for (const waiter of entry.waiters) waiter.reject(new Error("Chat service is shutting down."));
+        }
         pending.delete(parentSessionId);
       }
     },

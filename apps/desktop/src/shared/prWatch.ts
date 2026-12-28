@@ -243,11 +243,102 @@ export function isAgentReviewer(remark: PrWatchRemark): boolean {
   return classifyPrAuthor(remark.author, remark.authorIsBot).role === "agent-reviewer";
 }
 
+const CODERABBIT_REVIEW_IN_PROGRESS_MARKER = /<!--\s*This is an auto-generated comment:\s*review in progress by coderabbit\.ai\s*-->/i;
+const REVIEW_STACK_BADGE_BLOCK = /<!--\s*review_stack_entry_start\s*-->[\s\S]*?<!--\s*review_stack_entry_end\s*-->/gi;
+const REVIEW_IN_PROGRESS_HEADING = /^(?:currently processing new changes(?: in this (?:pr|pull request))?|review in progress)[.!… ]*$/i;
+
+/** Strip nested `<details>...</details>` blocks innermost-first (bounded loop, no backtracking). */
+function stripHtmlDetailsBlocks(input: string): string {
+  let out = input;
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = out.replaceAll(/<details\b[^>]*>(?:(?!<details\b)[\s\S])*?<\/details>/gi, " ");
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
 // A quota notice means the review didn't happen. Only a standalone
 // progress message can safely wait for another update.
 function isReviewStatusOnly(remark: PrWatchRemark): boolean {
   if (remark.kind !== "comment" || !isAgentReviewer(remark)) return false;
-  return /^(?:review in progress|(?:greptile|coderabbit|devin|bugbot) is reviewing(?: (?:this (?:pr|pull request)|your changes))?)[.!… ]*$/i.test(remark.body?.trim() ?? "");
+  const raw = remark.body ?? "";
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/^(?:review in progress|(?:greptile|coderabbit|devin|bugbot) is reviewing(?: (?:this (?:pr|pull request)|your changes))?)[.!… ]*$/i.test(trimmed)) {
+    return true;
+  }
+  if (!CODERABBIT_REVIEW_IN_PROGRESS_MARKER.test(raw)) return false;
+  if (REVIEW_FINDINGS_MARKER.test(raw) || CODE_FENCE_OR_FILE_LINE_REF.test(raw)) return false;
+  const text = stripHtmlDetailsBlocks(
+    raw
+      .replaceAll(REVIEW_STACK_BADGE_BLOCK, " ")
+      .replaceAll(/<!--[\s\S]*?-->/g, " ")
+      .replaceAll(/\r\n?/g, "\n"),
+  );
+  for (const match of text.matchAll(MARKDOWN_HEADING_LINE)) {
+    const heading = (match[1] ?? "").replace(/^[*_`\s]+|[*_`\s]+$/g, "");
+    if (!REVIEW_IN_PROGRESS_HEADING.test(heading)) return false;
+  }
+  return true;
+}
+
+const REVIEW_QUOTA_OR_SKIPPED_HEADING =
+  /^(?:>[ \t]*\[!(?:WARNING|IMPORTANT|NOTE|CAUTION)\][ \t]*\n(?:[ \t]*>[ \t]*\n)*)?[ \t]*(?:>[ \t]*)*(?:#{1,6}[ \t]+)?(?:[*_`]+)?(?:review\s+(?:limit\s+reached|skipped)|(?:rate|usage)\s+limit\s+(?:exceeded|reached)|quota\s+(?:reached|exceeded))(?:[*_`]+)?[.!… ]*(?:\n|$)/i;
+// Fail closed: any sign of a real review means the comment is not a notice.
+const REVIEW_FINDINGS_MARKER =
+  /\b(?:actionable\s+comments?\s+posted\s*:?\s*\*{0,2}\s*[1-9]\d*|found\s+\*{0,2}[1-9]\d*\*{0,2}\s+potential\s+issues?)\b/i;
+const MARKDOWN_HEADING_LINE = /^[ \t]*(?:>[ \t]*)*#{1,6}[ \t]+(.+?)[ \t]*$/gm;
+const SETEXT_HEADING_LINE = /^[ \t]*(?:>[ \t]*)*[^\n]+\n[ \t]*(?:>[ \t]*)*(?:={3,}|-{3,})[ \t]*$/m;
+const CODE_FENCE_OR_FILE_LINE_REF = /(?:^|\n)[ \t]*(?:>[ \t]*)*(?:`{3,}|~{3,})|(?:^|[\s(`])[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|swift|py|go|rs|java|kt|json|yml|yaml|css|html|sh|ps1|md):\d+\b/i;
+const ALLOWED_NOTICE_HEADING = /^review\s+(?:limit\s+reached|skipped)[.!…]*$/i;
+// Fail closed on body text outside collapsible metadata: only known quota/skip
+// boilerplate sentences and bot footers qualify, so plain-prose findings under
+// a quota heading are never swallowed.
+const KNOWN_QUOTA_OR_SKIP_BODY_LINE = new RegExp([
+  "^\\[!(?:WARNING|IMPORTANT|NOTE|CAUTION)\\]$",
+  "^#{1,6}\\s+",
+  "^---+$",
+  "^\\s*-\\s*\\[[ xX]\\]\\s+.*\\bautofix\\b",
+  "^thanks\\s+for\\s+using\\s+\\[?coderabbit\\]?",
+  "\\b(?:review\\s+(?:limit\\s+reached|skipped|capacity|usage|credits?)|rate\\s+limit|usage\\s+limit|quota|free\\s+(?:oss\\s+)?reviews?|next\\s+(?:included\\s+)?review\\s+available|wait\\s+for\\s+the\\s+(?:free\\s+)?limit|check\\s+out\\s+review\\s+usage|learn\\s+how\\s+review\\s+limits|upgrade\\s+to|too\\s+many\\s+files|over\\s+the\\s+limit|reduce\\s+the\\s+pr|draft\\s+(?:detected|pr|pull\\s+request)|no\\s+reviewable\\s+changes|auto-?review\\s+(?:is\\s+)?disabled|reviews?\\s+(?:are\\s+)?paused|configuration\\s+settings|splitting\\s+it\\s+into\\s+smaller\\s+prs)\\b",
+  "^\\[[^\\]]+\\]\\(https?:\\/\\/(?:app|docs)\\.coderabbit\\.ai\\/[^)]+\\)[.!]*$",
+].join("|"), "i");
+
+/**
+ * A standalone review-bot comment that says the bot did not review this push:
+ * a quota/rate-limit notice or an explicit review-skipped notice. Bots such as
+ * CodeRabbit rewrite their summary comment with one on every push, and waking
+ * an agent for it spends a turn on nothing.
+ *
+ * Fail-closed: only a top-level comment from an agent reviewer whose opening
+ * heading/callout declares a quota/skip notice AND whose visible body contains
+ * only known quota/skip notice lines qualifies. Any finding count, code fence,
+ * file:line reference, extra heading, or unrecognized prose keeps it deliverable.
+ */
+export function isReviewQuotaOrSkippedNotice(remark: PrWatchRemark): boolean {
+  if (remark.kind !== "comment" || !isAgentReviewer(remark)) return false;
+  const body = remark.body ?? "";
+  if (!body.trim()) return false;
+  if (REVIEW_FINDINGS_MARKER.test(body) || CODE_FENCE_OR_FILE_LINE_REF.test(body)) return false;
+  const withoutComments = body
+    .replaceAll(REVIEW_STACK_BADGE_BLOCK, " ")
+    .replaceAll(/<!--[\s\S]*?-->/g, " ")
+    .replaceAll(/\r\n?/g, "\n")
+    .trim();
+  if (!REVIEW_QUOTA_OR_SKIPPED_HEADING.test(withoutComments)) return false;
+  if (SETEXT_HEADING_LINE.test(withoutComments)) return false;
+  for (const match of withoutComments.matchAll(MARKDOWN_HEADING_LINE)) {
+    const heading = (match[1] ?? "").replace(/^[*_`\s]+|[*_`\s]+$/g, "");
+    if (!ALLOWED_NOTICE_HEADING.test(heading)) return false;
+  }
+  const visibleBody = stripHtmlDetailsBlocks(withoutComments);
+  for (const rawLine of visibleBody.split("\n")) {
+    const line = rawLine.replace(/^[ \t]*(?:>[ \t]*)*/, "").trim();
+    if (!line) continue;
+    if (!KNOWN_QUOTA_OR_SKIP_BODY_LINE.test(line)) return false;
+  }
+  return true;
 }
 
 /** The instant a remark last said something: a review bot's edit when it has one. */
@@ -307,7 +398,7 @@ type PrWatchCurrent = {
 
 /** Whether a remark still asks for something, as far as this pass knows. */
 function isOpenRemark(remark: PrWatchRemark): boolean {
-  if (remark.isResolved || isReviewStatusOnly(remark)) return false;
+  if (remark.isResolved || isReviewStatusOnly(remark) || isReviewQuotaOrSkippedNotice(remark)) return false;
   // A push also moves the code under a person's unanswered comment, and that
   // person still waits for an answer. A bot reviews the new code by itself.
   if (remark.kind !== "review_comment" || !isAgentReviewer(remark)) return true;
@@ -389,7 +480,8 @@ function reconcilePrWatchChanges(
         else if (now.mergeQueueRemoval === undefined) unverified.push(change);
         break;
       case "remarks": {
-        const { open, unread } = recheckRemarks(change.remarks, now.remarks, now.remarks !== null);
+        const deliverable = change.remarks.filter((remark) => !isReviewQuotaOrSkippedNotice(remark));
+        const { open, unread } = recheckRemarks(deliverable, now.remarks, now.remarks !== null);
         current.push(...remarksChange(open));
         unverified.push(...remarksChange(unread));
         break;
@@ -446,26 +538,34 @@ function readFreshRemarks(
   previous: PrWatchState,
   remarks: PrWatchRemark[] | null,
   ignoredRemarkIds: ReadonlySet<string> | undefined,
-): { fresh: PrWatchRemark[]; remarksThrough: string | null; remarkIds: string[] } {
-  const unchanged = { fresh: [], remarksThrough: previous.remarksThrough, remarkIds: previous.remarkIds };
+): { fresh: PrWatchRemark[]; quotaNotices: PrWatchRemark[]; remarksThrough: string | null; remarkIds: string[] } {
+  const unchanged = {
+    fresh: [],
+    quotaNotices: [],
+    remarksThrough: previous.remarksThrough,
+    remarkIds: previous.remarkIds,
+  };
   if (!remarks) return unchanged;
   const through = timeMs(previous.remarksThrough);
   const ignored = ignoredRemarkIds ?? new Set<string>();
-  const fresh = remarks.filter((remark) => {
+  const candidates = remarks.filter((remark) => {
     if (ignored.has(remark.id)) return false;
     if (!isPrWatchRemarkAuthorRelevant(remark.author, remark.authorIsBot)) return false;
-    // A sticky notice may gain findings in the same GitHub second. Only
-    // delivered content can consume its id at the timestamp boundary.
+    // A sticky progress notice may gain findings in the same GitHub second.
+    // Only content the watch consumes can occupy its id at the boundary.
     if (isReviewStatusOnly(remark)) return false;
     const at = timeMs(remarkAt(remark));
     // GitHub times are per second; remarks on the boundary are told apart by id.
     return at > through || (at === through && !previous.remarkIds.includes(remark.id));
   }).sort((left, right) => timeMs(remarkAt(left)) - timeMs(remarkAt(right)));
-  if (fresh.length === 0) return unchanged;
-  const latest = Math.max(through, ...fresh.map((remark) => timeMs(remarkAt(remark))));
-  const atLatest = fresh.filter((remark) => timeMs(remarkAt(remark)) === latest);
+  if (candidates.length === 0) return unchanged;
+  const quotaNotices = candidates.filter((remark) => isReviewQuotaOrSkippedNotice(remark));
+  const fresh = candidates.filter((remark) => !isReviewQuotaOrSkippedNotice(remark));
+  const latest = Math.max(through, ...candidates.map((remark) => timeMs(remarkAt(remark))));
+  const atLatest = candidates.filter((remark) => timeMs(remarkAt(remark)) === latest);
   return {
     fresh,
+    quotaNotices,
     remarksThrough: (latest !== through && atLatest[0] ? remarkAt(atLatest[0]) : null) ?? previous.remarksThrough,
     remarkIds: latest === through
       ? [...previous.remarkIds, ...atLatest.map((remark) => remark.id)]
@@ -636,7 +736,9 @@ export function evaluatePrWatch(args: {
   const botsHeard = headSeenAt !== null && (
     (!headMoved && previous.botsHeard === true)
     // What was held or found, not what is still open: a bot whose findings are
-    // all resolved has had its say.
+    // all resolved has had its say. Quota/skipped notices intentionally do NOT
+    // set `botsHeard`: another review bot (e.g. Bugbot, Greptile) may still be
+    // running on this head.
     || [...held, ...found].some((change) => change.kind === "remarks" && change.remarks.some((remark) =>
       isAgentReviewer(remark) && timeMs(remarkAt(remark)) >= timeMs(headSeenAt)))
   );
@@ -662,7 +764,16 @@ export function evaluatePrWatch(args: {
     const release = waitable.length > 0
       && (urgent || (checksTerminal && remarksRead && (botsHeard || graceOver)));
     if (release) {
-      changes = due;
+      // If a review bot posted a quota/skipped notice on this head, include it
+      // alongside the real releasing wake (e.g. `checks_passed`) so Ship knows
+      // that bot did not review this commit, without ever waking for it alone.
+      const headQuotaNotices = headSeenAt !== null && args.remarks
+        ? args.remarks.filter((remark) =>
+          isReviewQuotaOrSkippedNotice(remark)
+          && !(args.ignoredRemarkIds?.has(remark.id))
+          && timeMs(remarkAt(remark)) >= timeMs(headSeenAt))
+        : [];
+      changes = headQuotaNotices.length > 0 ? mergeHeld(due, remarksChange(headQuotaNotices)) : due;
       held = unverified;
     } else if (noChecksDue) {
       changes = due.filter((change) => change.kind === "no_checks");
@@ -709,9 +820,12 @@ export function evaluatePrWatch(args: {
 }
 
 function snippet(body: string | null | undefined): string {
-  const text = (body ?? "")
-    .replaceAll(/<!--[\s\S]*?-->/g, " ")
-    .replaceAll(/<details>[\s\S]*?<\/details>/gi, " ")
+  const text = stripHtmlDetailsBlocks(
+    (body ?? "")
+      .replaceAll(REVIEW_STACK_BADGE_BLOCK, " ")
+      .replaceAll(/<!--[\s\S]*?-->/g, " "),
+  )
+    .replaceAll(/<\/?[a-z][a-z0-9-]*(?:\s+[^<>]*?)?\s*\/?>/gi, " ")
     .replaceAll(/\s+/g, " ")
     .trim();
   return text.length <= SNIPPET_LENGTH ? text : `${cutTextAtCodePoint(text, SNIPPET_LENGTH - 1).trimEnd()}…`;
