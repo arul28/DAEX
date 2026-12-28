@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -650,10 +650,10 @@ describe("runGit off-thread spawn contracts", () => {
       const input = `${"0123456789abcdef".repeat(8_192)}\n`;
       const blob = Buffer.alloc(150_000);
       for (let index = 0; index < blob.length; index += 1) blob[index] = (index * 31 + 7) & 0xff;
-      const hash = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd: repo, input: blob, encoding: "utf8" });
+      const hash = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd: repo, windowsHide: true, input: blob, encoding: "utf8" });
       expect(hash.status).toBe(0);
       const blobSha = (hash.stdout ?? "").trim();
-      const expectedTextSha = (spawnSync("git", ["hash-object", "--stdin"], { cwd: repo, input, encoding: "utf8" }).stdout ?? "").trim();
+      const expectedTextSha = (spawnSync("git", ["hash-object", "--stdin"], { cwd: repo, windowsHide: true, input, encoding: "utf8" }).stdout ?? "").trim();
 
       const runBothPaths = async () => {
         const stdin = await runGit(["hash-object", "--stdin"], { cwd: repo, timeoutMs: 20_000, stdin: input });
@@ -683,7 +683,7 @@ describe("runGit off-thread spawn contracts", () => {
     const repo = initRepo("ade-git-spawn-cancel-write-");
     try {
       const content = "cancelled object content\n";
-      const blobSha = (spawnSync("git", ["hash-object", "--stdin"], { cwd: repo, input: content, encoding: "utf8" }).stdout ?? "").trim();
+      const blobSha = (spawnSync("git", ["hash-object", "--stdin"], { cwd: repo, windowsHide: true, input: content, encoding: "utf8" }).stdout ?? "").trim();
       const controller = new AbortController();
       const queued = runGit(["hash-object", "-w", "--stdin"], {
         cwd: repo,
@@ -693,7 +693,7 @@ describe("runGit off-thread spawn contracts", () => {
       });
       controller.abort();
       expect(await queued).toMatchObject({ exitCode: 130, stdout: "", cancelled: true });
-      expect(spawnSync("git", ["cat-file", "-e", blobSha], { cwd: repo }).status).not.toBe(0);
+      expect(spawnSync("git", ["cat-file", "-e", blobSha], { cwd: repo, windowsHide: true }).status).not.toBe(0);
 
       const headBefore = git(repo, ["rev-parse", "HEAD"]);
       fs.writeFileSync(path.join(repo, "README.md"), "changed\n", "utf8");
@@ -718,22 +718,51 @@ describe("runGit off-thread spawn contracts", () => {
     try {
       git(repo, ["branch", "side"]);
       const hook = path.join(repo, ".git", "hooks", "post-checkout");
-      fs.writeFileSync(
-        hook,
-        "#!/usr/bin/env node\nprocess.stderr.write('hook-ready\\n');\nsetTimeout(() => process.exit(1), 12000);\n",
-        { mode: 0o755 },
-      );
+      git(repo, ["config", "core.hooksPath", path.dirname(hook)]);
+      fs.writeFileSync(hook, `#!/usr/bin/env node
+process.stderr.write("hook-ready:" + process.pid + "\\n");
+setTimeout(() => {
+  require("node:fs").writeSync(2, "hook-survived\\n");
+  process.exit(1);
+}, 12000);
+`, { mode: 0o755 });
       const controller = new AbortController();
-      const pending = runGit(["worktree", "add", path.join(worktrees, "cancelled"), "side"], {
+      let ready!: (pid: number) => void;
+      const hookReady = new Promise<number>((resolve) => { ready = resolve; });
+      const pending = withSpawnDisabled(false, () => runGit(["worktree", "add", path.join(worktrees, "cancelled"), "side"], {
         cwd: repo,
         timeoutMs: 10_000,
         signal: controller.signal,
         onStderrLine: (line) => {
-          if (!line.includes("hook-ready")) return;
-          controller.abort();
+          const match = /hook-ready:(\d+)/.exec(line);
+          if (match) ready(Number(match[1]));
         },
-      });
-      await expect(pending).resolves.toMatchObject({ exitCode: 130, cancelled: true });
+      }));
+      const pid = await Promise.race([hookReady, pending.then(() => { throw new Error("Checkout ended before the hook started"); })]);
+      let settled = false;
+      const completion = pending.finally(() => { settled = true; });
+      // Advance only the caller's grace period. The worker cannot deliver its
+      // close message until we yield to I/O, even if the child is already gone.
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+      try {
+        controller.abort();
+        vi.advanceTimersByTime(10_000);
+        await new Promise<void>((resolve) => process.nextTick(resolve));
+      } finally {
+        vi.useRealTimers();
+      }
+      const settledBeforeWorkerReply = settled;
+      const result = await completion;
+      expect(settledBeforeWorkerReply).toBe(false);
+      expect(result).toMatchObject({ exitCode: 130, cancelled: true });
+      expect(result.stderr).not.toContain("hook-survived");
+      // A dead hook can remain visible until its new parent reaps it.
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+        expect(["Z", "X", "x"]).toContain(stat[stat.lastIndexOf(")") + 2]);
+      } catch (error) {
+        if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      }
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
       fs.rmSync(worktrees, { recursive: true, force: true });

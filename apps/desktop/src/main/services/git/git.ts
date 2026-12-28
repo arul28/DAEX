@@ -645,15 +645,21 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
       terminationReason = reason;
       clearTimeout(onTimeout);
       if (idleTimer) clearTimeout(idleTimer);
-      // The off-thread worker does the Windows taskkill synchronously, then
-      // reports close. Do not let callers clean up a worktree while Git may
-      // still be writing to it. The fallback covers a stuck worker/taskkill.
       terminateChildTree();
       if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) {
         finishTermination();
         return;
       }
-      terminationFallback = setTimeout(finishTermination, 5_000);
+      const allowPipeDrain = () => {
+        terminationFallback = setTimeout(finishTermination, 5_000);
+      };
+      // Linux can still be blocked in spawn. Wait for confirmed Git exit
+      // before bounding the wait for pipes inherited by a background helper.
+      if (process.platform === "linux" && child instanceof OffThreadChild) {
+        child.once("exit", allowPipeDrain);
+      } else {
+        allowPipeDrain();
+      }
     };
 
     const onTimeout = setTimeout(() => terminateAndWait("timeout"), timeoutMs);

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mergeManagedScheduledWorkSnapshots } from "../../shared/chatScheduledWork";
 import type { AdeAccountStatus, AgentChatSessionSummary, ComputerUseArtifactView } from "../../shared/types";
 
 /** An IndexedDB with the two stores of the cache. Its transactions run one at a time, as real readwrite ones do. */
@@ -104,6 +105,70 @@ describe("chatActionsCache", () => {
     await first.answered("chat", 600, []);
     await second.answered("chat", 550, [proof("p3")]);
     expect(await second.proofIds("chat")).toBeNull();
+  });
+
+  it("keeps armed transcript timers visible when the saved inventory is clipped", async () => {
+    const cache = await openWindow("user-a");
+    const createdAt = "2026-12-28T15:30:00Z";
+    const work = Array.from({ length: 80 }, (_, index) => ({
+      sessionId: "chat", id: `action:${index}`, kind: "wakeup" as const, status: "scheduled" as const,
+      createdAt, nextRunAt: "2026-12-28T16:30:00Z", title: "Wake", prompt: "a".repeat(500),
+      durable: true, cancellable: true,
+    }));
+    const events = work.map((item, index) => ({
+      sessionId: item.sessionId, timestamp: createdAt, sequence: index + 1,
+      event: { type: "scheduled_work_update" as const, origin: "action" as const, ...item },
+    }));
+    const value = {
+      ...summary("Check the build"), scheduledWork: work,
+      scheduledWorkCoverage: { throughSequence: events.length, complete: true, changedAt: Date.parse(createdAt), endedAt: {} },
+    };
+    await cache.answered("chat", 100, value);
+    const saved = (await cache.readSavedChatPart("user-a", "chat", "summary"))!.fields;
+    expect(saved.scheduledWork!.length).toBeLessThan(work.length);
+    expect(saved.scheduledWork!.length).toBeGreaterThan(0);
+    expect(mergeManagedScheduledWorkSnapshots(events, saved.scheduledWork, saved.scheduledWorkCoverage)).toHaveLength(work.length);
+
+    await cache.answered("chat", 200, { ...value, scheduledWork: [{ ...work[0]!, id: "x".repeat(33_000) }] });
+    const clipped = (await cache.readSavedChatPart("user-a", "chat", "summary"))!.fields;
+    expect(clipped.scheduledWork).toEqual([]);
+    expect(mergeManagedScheduledWorkSnapshots(events, clipped.scheduledWork, clipped.scheduledWorkCoverage)).toHaveLength(work.length);
+
+    // A chat with a long cancellation history still keeps the active row
+    // and the newest ends when the two together exceed the device budget.
+    const endedAt = Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`action:${"z".repeat(75)}${i}`, i]));
+    await cache.answered("chat", 300, {
+      ...value, scheduledWork: [work[0]!], scheduledWorkCoverage: { ...value.scheduledWorkCoverage, endedAt },
+    });
+    const full = (await cache.readSavedChatPart("user-a", "chat", "summary"))!.fields;
+    expect(full.scheduledWork).toEqual([work[0]]);
+    expect(full.scheduledWorkCoverage?.complete).toBe(true);
+    const ends = Object.values(full.scheduledWorkCoverage!.endedAt);
+    expect(ends).toContain(399);
+    expect(ends).not.toContain(0);
+  });
+
+  it("keeps cancellation identity across a long saved prompt only for the same timer", async () => {
+    const cache = await openWindow("user-a");
+    const item = {
+      sessionId: "chat", id: "wakeup:chat", kind: "wakeup" as const, status: "scheduled" as const,
+      createdAt: "2026-12-28T15:30:00Z", nextRunAt: "2026-12-28T16:30:00Z", title: "Wake",
+      prompt: "a".repeat(600) + "1", durable: true, cancellable: true,
+    };
+    await cache.answered("chat", 100, {
+      ...summary("Check the build"), scheduledWork: [item],
+      scheduledWorkCoverage: { throughSequence: 1, complete: true, changedAt: Date.parse(item.createdAt), endedAt: {} },
+    });
+    const saved = (await cache.readSavedChatPart("user-a", "chat", "summary"))!;
+    expect(saved.readAtMs).toBe(100);
+    const { scheduledWork, scheduledWorkCoverage } = saved.fields;
+    expect(scheduledWork![0]!.prompt.length).toBeLessThan(item.prompt.length);
+    const paused = (prompt: string) => mergeManagedScheduledWorkSnapshots([{
+      sessionId: item.sessionId, timestamp: "2026-12-28T15:31:00Z", sequence: 2,
+      event: { ...item, type: "scheduled_work_update", status: "paused", prompt },
+    }], scheduledWork, scheduledWorkCoverage)[0];
+    expect(paused(item.prompt)).toMatchObject({ status: "paused", createdAt: item.createdAt, cancellable: true });
+    expect(paused("a".repeat(600) + "2")?.cancellable).not.toBe(true);
   });
 
   it("keeps the size limit over the records of every window, oldest use first", async () => {
