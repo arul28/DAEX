@@ -301,8 +301,8 @@ describe("pollCodexViaCliRpc", () => {
         id: 1,
         result: {
           rateLimits: {
-            primary: { usedPercent: 17, resetsAt: 1773446952 },
-            secondary: { usedPercent: 64, resetsAt: 1773853354 },
+            primary: { usedPercent: 17, resetsAt: "unknown" },
+            secondary: { usedPercent: 64, reset_at: 1e30 },
           },
         },
       })}\n`,
@@ -326,8 +326,11 @@ describe("pollCodexViaCliRpc", () => {
     expect(fake.written[0]).toMatch(/\n$/);
     expect(fake.written[0]).not.toMatch(/\n\n$/);
     expect(result.errors).toEqual([]);
-    expect(result.windows).toHaveLength(2);
-    expect(result.windows.find((window) => window.windowType === "five_hour")?.percentUsed).toBe(17);
+    expect(result.windows).toMatchObject([
+      { windowType: "five_hour", percentUsed: 17, resetsAt: "", resetsInMs: 0 },
+      { windowType: "weekly", percentUsed: 64, resetsAt: "", resetsInMs: 0 },
+    ]);
+    expect(calculatePacing(result.windows)).toMatchObject({ resetsInHours: 0, etaHours: null });
   });
 
   it("keeps app-server stdin open until a delayed rate-limit reply arrives", async () => {
@@ -2370,10 +2373,16 @@ describe("per-account quota attribution", () => {
       expect(live.windows.map((w) => [w.accountId, w.percentUsed])).toEqual([["codex:work", 47], ["codex:work", 62]]);
       expect(live.accounts.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(3);
       expect(mockState.spawn).toHaveBeenCalledTimes(2);
-      // Login change invalidates cached Codex quota even if the stored email still
-      // matches, and a fresh full read without credits or spend cap clears both.
+      // A scoped sign-in must leave the other account's live window and credits intact.
       service.start();
       await service.poll();
+      codexChild({ type: "apiKey" }, { rateLimits: limits });
+      noteProviderLoginChanged("codex", { restart: { instanceIds: ["codex"] } });
+      const sibling = await service.poll();
+      expect(sibling.windows.map((w) => w.percentUsed)).toEqual([47, 62]);
+      expect(sibling.accounts?.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(3);
+      expect(mockState.spawn).toHaveBeenCalledTimes(3);
+      // A provider-wide recheck invalidates cached quota even if the email matches.
       work.account = { email: chatgpt.email };
       codexChild({ type: "apiKey" }, { rateLimits: limits });
       codexChild(
@@ -2386,7 +2395,7 @@ describe("per-account quota attribution", () => {
       expect(refreshed.accounts?.find((a) => a.id === "codex:work")?.resetCredits).toBeUndefined();
       expect(refreshed.providerStatus?.codex).toMatchObject({ accountEmail: "next@example.com", accountPlan: "ChatGPT Plus" });
       expect(refreshed.windows.map((w) => w.percentUsed)).toEqual([12, 19]);
-      expect(mockState.spawn).toHaveBeenCalledTimes(4);
+      expect(mockState.spawn).toHaveBeenCalledTimes(5);
       expect(fetch).not.toHaveBeenCalled();
     } finally {
       service.dispose();
@@ -2395,27 +2404,46 @@ describe("per-account quota attribution", () => {
 
   it("refreshes stale siblings and honors manual checks without overwriting a newer turn", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "codex" ? [workInstance()] : [] },
+    });
     try {
       const start = Date.now();
       const poll = (reason: UsageProviderPollContext["reason"]) =>
         pollCodexUsage(logger, { reason, pollIntervalMs: 60_000 }, [workInstance()]);
-      noteLiveCodexRateLimit("work", { rateLimits: limits });
+      noteLiveCodexRateLimit("work", { rateLimits: { ...limits, primary: { usedPercent: 28, resetsAt: start + 60_000 } } });
       expect((await poll("automatic")).windows.map((w) => w.percentUsed)).toEqual([28, 62]);
       expect(mockState.spawn).not.toHaveBeenCalled();
       vi.setSystemTime(start + 60_001);
-      noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 32 } } });
+      noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 32, resetsAt: "unknown" } } });
+      expect(service.getOwnLiveQuota().windows).toMatchObject([{ percentUsed: 32, resetsAt: "", resetsInMs: 0 }, { percentUsed: 62 }]);
       codexChild(chatgpt, { rateLimits: { ...limits, secondary: { usedPercent: 71 } } });
       const pending = poll("automatic");
       noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 49 } } });
       expect((await pending).windows.map((w) => w.percentUsed)).toEqual([49, 71]);
       codexChild(chatgpt, { rateLimits: limits });
       expect((await poll("user")).windows.map((w) => w.percentUsed)).toEqual([28, 62]);
+      // A rolling push renews both windows but never the reset inventory.
+      noteLiveCodexRateLimit("work", { rateLimits: limits, rateLimitResetCredits: { availableCount: 2 } });
+      const creditsDue = Date.now() + 15 * 60_000;
+      vi.setSystemTime(creditsDue - 1);
+      noteLiveCodexRateLimit("work", { rateLimits: limits });
+      expect((await service.poll()).accounts?.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(2);
+      expect(mockState.spawn).toHaveBeenCalledTimes(2);
+      vi.setSystemTime(creditsDue);
+      noteLiveCodexRateLimit("work", { rateLimits: limits });
+      codexChild(chatgpt, { rateLimits: limits, rateLimitResetCredits: { availableCount: 0 } });
+      const refreshed = await service.poll({ reason: "remote" });
+      expect(refreshed.accounts?.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(0);
+      await poll("automatic");
+      expect(mockState.spawn).toHaveBeenCalledTimes(3);
       // A weekly-only plan is complete, but a stale weekly window never is.
       codexChild(chatgpt, { rateLimits: { primary: { usedPercent: 15, windowDurationMins: 10080 } } });
       await poll("user");
       expect((await poll("remote")).windows).toMatchObject([{ windowType: "weekly", percentUsed: 15 }]);
-      expect(mockState.spawn).toHaveBeenCalledTimes(3);
+      expect(mockState.spawn).toHaveBeenCalledTimes(4);
     } finally {
+      service.dispose();
       vi.useRealTimers();
     }
   });

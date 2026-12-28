@@ -1081,7 +1081,9 @@ function withoutEmail(account: UsageAccount): UsageAccount {
 type CodexProbe = { controller: AbortController; callers: number };
 const codexProbes = new Map<string, CodexProbe>();
 type CodexMetadata = {
-  resetCredits?: CodexResetCredits;
+  // A chat can send both windows indefinitely without reporting banked resets.
+  firstSeenAt: number;
+  creditRead?: { at: number; summary?: CodexResetCredits };
   spendControlReached?: boolean;
   /** A full read can establish that a plan exposes just one limit. */
   singleWindow?: UsageWindow["windowType"] | null;
@@ -1102,7 +1104,7 @@ function mergeQuotaWindows(previous: UsageWindow[], updates: UsageWindow[]): Usa
     const samePeriod = old && (!update.resetsAt || Date.parse(old.resetsAt) === Date.parse(update.resetsAt));
     windows.set(update.windowType, {
       ...update,
-      resetsAt: update.resetsAt || old?.resetsAt || "",
+      resetsAt: update.resetsAt || (old && Date.parse(old.resetsAt) > Date.now() ? old.resetsAt : ""),
       ...(samePeriod && old.modelBreakdown
         ? { modelBreakdown: { ...old.modelBreakdown, ...update.modelBreakdown } } : {}),
     });
@@ -1161,11 +1163,14 @@ export function noteLiveCodexRateLimit(instanceId: string | null | undefined, pa
   const updates = filterUnexpiredCarriedWindows(windows, readAt).map((window) => ({ ...window, accountId, readAt }));
   const resetCredits = parseCodexResetCredits(payload);
   if (!updates.length && !resetCredits && spendControlReached === undefined) return false;
-  const fullRead = "rateLimitsByLimitId" in payload || "rateLimitResetCredits" in payload;
+  const hasInventory = "rateLimitResetCredits" in payload || "rate_limit_reset_credits" in payload;
+  const fullRead = hasInventory || "rateLimitsByLimitId" in payload || "rate_limits_by_limit_id" in payload;
+  const at = Date.now();
   codexMetadata.set(accountId, {
+    firstSeenAt: at,
     ...codexMetadata.get(accountId),
-    ...(fullRead ? { singleWindow: windows.length === 1 ? windows[0]!.windowType : null } : {}),
-    ...(resetCredits ? { resetCredits } : {}),
+    ...(fullRead && windows.length ? { singleWindow: windows.length === 1 ? windows[0]!.windowType : null } : {}),
+    ...(hasInventory ? { creditRead: { at, summary: resetCredits ?? undefined } } : {}),
     ...(spendControlReached !== undefined ? { spendControlReached } : {}),
   });
   if (!updates.length) {
@@ -1276,19 +1281,20 @@ function readNativeQuota(
       if (result.noPlan || result.login === "signed_out") codexMetadata.delete(id);
       else if (result.windows.length || result.resetCredits || result.spendControlReached !== undefined) {
         const current = codexMetadata.get(id);
-        const metadata = { ...current };
+        const metadata: CodexMetadata = { firstSeenAt: at, ...current };
+        // A full read replaces even a missing inventory unless a newer read
+        // arrived during the probe. Sparse pushes keep the same creditRead.
+        if ((result.windows.length || result.resetCredits) && current?.creditRead === metadataBefore?.creditRead) {
+          metadata.creditRead = { at, summary: result.resetCredits };
+        }
         if (result.windows.length) {
           if (current?.singleWindow === metadataBefore?.singleWindow) {
             metadata.singleWindow = result.windows.length === 1 ? result.windows[0]!.windowType : null;
           }
-          // A fresh full read replaces prior credits and spend-control unless
-          // a newer live update already superseded them while in flight.
-          if (current?.resetCredits === metadataBefore?.resetCredits) metadata.resetCredits = result.resetCredits;
           if (current?.spendControlReached === metadataBefore?.spendControlReached) {
             metadata.spendControlReached = result.spendControlReached;
           }
         } else {
-          if (result.resetCredits && current?.resetCredits === metadataBefore?.resetCredits) metadata.resetCredits = result.resetCredits;
           if (result.spendControlReached !== undefined && current?.spendControlReached === metadataBefore?.spendControlReached) {
             metadata.spendControlReached = result.spendControlReached;
           }
@@ -1384,9 +1390,14 @@ async function pollNativeInstance(
       const bothFresh = windows.some((window) => window.windowType === "five_hour" && isFresh(window))
         && windows.some((window) => window.windowType === "weekly" && isFresh(window));
       if (provider === "codex") {
-        const onlyWindow = windows.length === 1 && codexMetadata.get(id)?.singleWindow === windows[0]?.windowType;
-        if ((bothFresh || onlyWindow) && windows.every(isFresh)) {
-          return { ...candidate, spendControlReached: codexMetadata.get(id)?.spendControlReached };
+        const metadata = codexMetadata.get(id);
+        const onlyWindow = windows.length === 1 && metadata?.singleWindow === windows[0]?.windowType;
+        // Give a push that beats the initial read one bounded grace period.
+        // Subsequent window updates cannot extend the credit refresh deadline.
+        const creditBaseline = metadata?.creditRead?.at ?? metadata?.firstSeenAt;
+        if (creditBaseline !== undefined && now - creditBaseline < MAX_POLL_INTERVAL_MS
+          && (bothFresh || onlyWindow) && windows.every(isFresh)) {
+          return { ...candidate, spendControlReached: metadata?.spendControlReached };
         }
       } else if (bothFresh && windows.every((window) => Date.parse(window.readAt ?? "") > now - MAX_POLL_INTERVAL_MS
         && !(Date.parse(window.resetsAt) <= now))) return candidate;
@@ -3246,7 +3257,7 @@ async function stampProviderAccounts(
       const known = Boolean(identity.email || identity.plan);
       const signedIn = instance.signedIn === true;
       if (!instance.isDefault && !known && !signedIn && !activeAccountIds.has(id)) continue;
-      const resetCredits = codexMetadata.get(id)?.resetCredits;
+      const resetCredits = codexMetadata.get(id)?.creditRead?.summary;
       accounts.push({
         id,
         provider: key,
@@ -5004,8 +5015,8 @@ export function createUsageTrackingService({
       if (!metadata || !accounts.some((entry) => entry.id === id)) return snapshot;
       return {
         ...snapshot, ...spend,
-        accounts: accounts.map((entry) => entry.id === id && metadata.resetCredits
-          ? { ...entry, resetCredits: metadata.resetCredits } : entry),
+        accounts: accounts.map((entry) => entry.id === id && metadata.creditRead
+          ? { ...entry, resetCredits: metadata.creditRead.summary } : entry),
       };
     }
     let account = accounts.find((candidate) => candidate.id === id);
@@ -5027,7 +5038,7 @@ export function createUsageTrackingService({
     const at = snapshot.windows.findIndex((window) => window.accountId === id);
     windows.splice(at === -1 ? windows.length : at, 0, ...merged);
     const { notice: _notice, ...refreshed } = account;
-    if (metadata?.resetCredits) refreshed.resetCredits = metadata.resetCredits;
+    if (metadata?.creditRead) refreshed.resetCredits = metadata.creditRead.summary;
     accounts = accounts.map((entry) => entry === account ? refreshed : entry);
     stampAccountReadTimes(accounts, merged);
     // A turn reports utilization, but only get_usage supplies monetary amounts.
@@ -5911,15 +5922,18 @@ export function createUsageTrackingService({
     if (pollingEnabled) return;
     pollingEnabled = true;
     unsubscribeLoginChanged?.();
-    unsubscribeLoginChanged = onProviderLoginChanged((provider) => {
+    unsubscribeLoginChanged = onProviderLoginChanged((provider, instanceIds) => {
       if (provider === "claude" || provider === "codex") {
         providerFailureCount[provider] = 0;
         providerNextRetryAtMs[provider] = 0;
+        const changed = provider === "codex" && instanceIds
+          ? new Set(instanceIds.map((instanceId) => usageAccountId({ provider, instanceId }))) : null;
         for (const map of [quotaBackoff, accountRateLimits]) {
-          for (const id of map.keys()) if (id.startsWith(`${provider}:`)) map.delete(id);
+          for (const id of map.keys()) if (changed ? changed.has(id) : id.startsWith(`${provider}:`)) map.delete(id);
         }
         for (const instance of readQuotaInstances(provider)) {
           const id = usageAccountId({ provider, instanceId: instance.id });
+          if (changed && !changed.has(id)) continue;
           const reading = quotaReads.get(id)?.reading;
           const justRechecked = reading != null && recentAfterLoginReads.get(id) === reading;
           if (justRechecked) recentAfterLoginReads.delete(id);

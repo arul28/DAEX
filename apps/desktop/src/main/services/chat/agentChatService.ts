@@ -50,7 +50,7 @@ import { formatContinuityConversation, isAdeAuthored } from "./continuityConvers
 import { droidSessionInPlanMode, museSessionInPlanMode, nativeModeBesideWord, settleDroidPlanMode, syncPermissionWordAfterNativeUpdate } from "./sessionPermissionControls";
 import { probeClaudeKeychainLogin } from "../ai/providerCredentialSources";
 import { noteProviderModelsChanged, providerLoginGeneration, providerModelsGeneration } from "../ai/providerLoginChanged";
-import { providerLoginGate, type ProviderLoginRestartOptions } from "../providerLogins/providerLoginHooks";
+import { codexLoginGeneration, providerLoginGate, type ProviderLoginRestartOptions } from "../providerLogins/providerLoginHooks";
 import { claudePromptCacheTtlOfWrites, normalizeClaudePromptCache, type ClaudePromptCache } from "../../../shared/claudePromptCache";
 import { claudeCompactionSettings, claudeCompactWindow, claudeEstimatedCompactAt, codexAutoCompactTokenLimit, compactionIdleModeDefault, compactionRuntimeSignature, normalizeCompactionSettings } from "../../../shared/compactionSettings";
 import { withClaudeSubagentCompactWindow } from "../../../shared/claudeBuiltinAgentPrompts";
@@ -55580,14 +55580,18 @@ export function createAgentChatService(args: {
     });
   };
 
+  const recordCodexQuotaPayload = (runtime: CodexRuntime, payload: unknown): void => {
+    const instanceId = runtime.quotaInstanceId;
+    if (!instanceId || runtime.quotaLoginGeneration !== codexLoginGeneration(instanceId)) return;
+    if (runtime.authMode !== "chatgpt" && runtime.authMode !== "chatgptAuthTokens") return;
+    noteLiveCodexRateLimit(instanceId, payload);
+  };
+
   const flushCodexQuotaPayloads = (runtime: CodexRuntime): void => {
     const pending = runtime.pendingQuotaPayloads;
     if (!pending?.length) return;
     runtime.pendingQuotaPayloads = undefined;
-    const instanceId = runtime.quotaInstanceId;
-    if (!instanceId || runtime.quotaLoginGeneration !== providerLoginGeneration("codex")) return;
-    if (runtime.authMode !== "chatgpt" && runtime.authMode !== "chatgptAuthTokens") return;
-    for (const item of pending) noteLiveCodexRateLimit(instanceId, item);
+    for (const item of pending) recordCodexQuotaPayload(runtime, item);
   };
 
   const applyCodexRateLimitPayload = (
@@ -55600,8 +55604,7 @@ export function createAgentChatService(args: {
     const rateLimits = normalizeCodexRateLimits(record?.rateLimits ?? payload);
     // Both the initial read and sparse pushes can race the startup account
     // read. Buffer in arrival order and only apply once confirmed as a subscription.
-    const instanceId = runtime.quotaInstanceId;
-    if (instanceId) {
+    if (runtime.quotaInstanceId) {
       if (runtime.authMode === undefined && runtime.accountRead) {
         if (runtime.pendingQuotaPayloads) runtime.pendingQuotaPayloads.push(payload);
         else {
@@ -55610,10 +55613,7 @@ export function createAgentChatService(args: {
         }
       } else {
         flushCodexQuotaPayloads(runtime);
-        if (runtime.quotaLoginGeneration === providerLoginGeneration("codex")
-          && (runtime.authMode === "chatgpt" || runtime.authMode === "chatgptAuthTokens")) {
-          noteLiveCodexRateLimit(instanceId, payload);
-        }
+        recordCodexQuotaPayload(runtime, payload);
       }
     }
     // A rolling update is sparse: one that carries no windows keeps the last
@@ -63027,7 +63027,7 @@ export function createAgentChatService(args: {
       kind: "codex",
       quotaInstanceId: quotaAccount && quotaAccount.id === quotaId
         && pathsEqual(quotaAccount.configHome, codexConfigHome({ env: processEnv, homeDir: os.homedir() })) ? quotaId : undefined,
-      quotaLoginGeneration: providerLoginGeneration("codex"),
+      quotaLoginGeneration: quotaId ? codexLoginGeneration(quotaId) : undefined,
       agentSkillRoots,
       skillCatalogSettle: null,
       serverVersion: null,

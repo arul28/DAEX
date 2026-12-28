@@ -14,6 +14,7 @@ import {
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { describe, expect, it, test, vi } from "vitest";
+import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { createUsageTrackingService, _testing as usageTesting } from "../usage/usageTrackingService";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 
@@ -1295,19 +1296,27 @@ describe("createAgentChatService", () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service, logger } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const usage = createUsageTrackingService({ logger });
-      const warned = () => events.some(({ event }) => event.type === "system_notice"
-        && event.noticeKind === "rate_limit" && event.status === "allowed_warning");
+      const warnings = () => events.filter(({ event }) => event.type === "system_notice"
+        && event.noticeKind === "rate_limit" && event.status === "allowed_warning").length;
       const push = (params: unknown) => mockState.emitCodexPayload({ jsonrpc: "2.0", method: "account/rateLimits/updated", params });
       try {
         const session = await service.createSession({ laneId: "lane-1", provider: "codex", instanceId, model: "gpt-5.4" });
         await service.sendMessage({ sessionId: session.id, text: "Keep working." }, { awaitDispatch: true });
         push({ remaining: 10, limit: 100 });
         await Promise.resolve();
-        expect(warned()).toBe(false);
+        expect(warnings()).toBe(0);
+        const changeLogin = (id: string) => noteProviderLoginChanged("codex", { restart: { instanceIds: [id] } });
+        changeLogin(instanceId === "codex" ? "sibling" : "codex");
         push({ rateLimits: { primary: { used_percent: 50 } } });
-        await vi.waitFor(() => expect(warned()).toBe(true));
-        expect(usage.getOwnLiveQuota().windows.map((w) => [w.accountId, w.percentUsed]))
-          .toEqual(type === "chatgpt" ? [[`codex:${instanceId}`, 50], [`codex:${instanceId}`, 22]] : []);
+        await vi.waitFor(() => expect(warnings()).toBe(1));
+        const meters = () => usage.getOwnLiveQuota().windows.map((w) => [w.accountId, w.percentUsed]);
+        const beforeSwitch = meters();
+        expect(beforeSwitch).toEqual(type === "chatgpt" ? [[`codex:${instanceId}`, 50], [`codex:${instanceId}`, 22]] : []);
+        changeLogin(instanceId);
+        push({ rateLimits: { primary: { usedPercent: 1 } } });
+        push({ rateLimits: { primary: { usedPercent: 81 } } });
+        await vi.waitFor(() => expect(warnings()).toBe(2));
+        expect(meters()).toEqual(beforeSwitch);
       } finally {
         service.forceDisposeAll();
         usage.dispose();

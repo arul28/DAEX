@@ -416,6 +416,10 @@ clear the affected throttle.
 ChatGPT sessions forward the initial read and sparse
 `account/rateLimits/updated` notifications to `noteLiveCodexRateLimit` for
 the account selected at launch. A keyed preset cannot update a local meter.
+Switching one login stops its old chats from updating that meter. Chats on
+other logins keep reporting. A missing or invalid reset time leaves the
+reported percentage visible without a countdown.
+
 Each window keeps its own read time. Automatic polls reuse unexpired windows
 within the active, normal or idle poll interval. A sparse update alone cannot
 establish a single-window plan. Refresh requests a new reading while honoring
@@ -430,6 +434,8 @@ forwarded claims. Manage Claude resets in Claude Code.
 Codex reports full resets in `rateLimitResetCredits` on the same native read.
 `parseCodexResetCredits` uses the summary count because detail rows can be
 capped or omitted. A sparse notification leaves that inventory intact.
+Once the inventory is 15 minutes old, the next eligible automatic or remote
+poll requests a full read even if a busy chat keeps every window fresh.
 `UsageAccount.resetCredits.availableCount` gates spending. The expiry
 accepts Unix seconds or ISO timestamps. The shared contract retains other
 reset kinds for compatibility with older clients.

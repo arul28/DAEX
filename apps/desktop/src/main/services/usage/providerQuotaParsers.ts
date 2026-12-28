@@ -64,7 +64,7 @@ function kimiWindowType(durationMs: number | null, name: string): UsageWindowTyp
   return "monthly";
 }
 
-function kimiResetAt(value: unknown): string {
+function validResetAt(value: unknown): string {
   const reset = codexResetAt(value);
   return reset && Number.isFinite(Date.parse(reset)) ? reset : "";
 }
@@ -115,7 +115,7 @@ export function parseKimiUsage(
     if (percentUsed == null) continue;
     const windowType = kimiWindowType(row.durationMs, row.name);
     if (windows.some((window) => window.windowType === windowType)) continue;
-    const resetsAt = kimiResetAt(row.detail?.resetTime);
+    const resetsAt = validResetAt(row.detail?.resetTime);
     const resetMs = resetsAt ? Date.parse(resetsAt) : Number.NaN;
     windows.push({
       provider: "kimi",
@@ -551,8 +551,7 @@ export function parseCodexRateLimitSnapshot(data: Record<string, unknown>): Code
     const percentUsed = finiteNumberOrNull(bucket.usedPercent ?? bucket.used_percent ?? bucket.percentUsed ?? bucket.percent_used);
     if (percentUsed === null || percentUsed < 0 || percentUsed > 100) return;
     const reset = bucket.resetsAt ?? bucket.reset_at ?? bucket.resets_at;
-    const resetsAt = codexResetAt(reset);
-    if (reset != null && !Number.isFinite(Date.parse(resetsAt))) return;
+    const resetsAt = validResetAt(reset);
     const windowDurationMins = codexWindowDurationMins(bucket);
     const windowDurationMs = codexWindowDurationMs(windowDurationMins);
     const windowType = codexWindowTypeFromDuration(windowDurationMins) ?? fallbackWindowType;
