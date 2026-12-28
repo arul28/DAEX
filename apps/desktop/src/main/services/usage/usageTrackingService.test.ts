@@ -2859,6 +2859,15 @@ describe("per-account quota attribution", () => {
     }
   });
 
+  it("keeps an overlapping quota probe when a healthy turn confirms the existing login", async () => {
+    const instances = [workInstance()];
+    mockState.probeClaude.mockResolvedValueOnce(reading(25)).mockResolvedValueOnce(reading(83));
+    await _testing.pollClaudeUsage(logger, { reason: "user" }, instances);
+    const pending = _testing.pollClaudeUsage(logger, { reason: "user" }, instances);
+    reportProviderAccountAuthRestored("claude", "work");
+    expect((await pending).windows[0]).toMatchObject({ accountId: "claude:work", percentUsed: 83 });
+  });
+
   it("keeps newer turn verdicts over late checks and verifies a new sign-in through Claude Code", async () => {
     const instance = { ...workInstance(), signedIn: true };
     const store = getMachineProviderInstanceStore();
@@ -2881,6 +2890,52 @@ describe("per-account quota attribution", () => {
     } finally {
       list.mockRestore();
       setBroken.mockRestore();
+    }
+  });
+
+  it("keeps the spending card through a transient failure and drops it on a switch to an unmetered login", async () => {
+    const extraUsage = { provider: "claude", isEnabled: true, usedCreditsUsd: 4, monthlyLimitUsd: 10, utilization: 40, currency: "usd" };
+    mockState.probeClaude
+      .mockResolvedValueOnce({ ...reading(35), extraUsage })
+      .mockResolvedValueOnce({ windows: [], errors: ["offline"], errorKind: "unavailable" })
+      .mockResolvedValueOnce({ login: "ok", noPlan: true, windows: [], errors: [] });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "claude" ? [defaultInstance()] : [] },
+    });
+    try {
+      expect((await service.poll()).extraUsage).toEqual([extraUsage]);
+      expect((await service.poll({ reason: "user" })).extraUsage).toEqual([extraUsage]);
+      expect((await service.poll()).extraUsage).toEqual([extraUsage]);
+      const switched = await service.poll({ reason: "user" });
+      expect(switched.providerStatus?.claude).toBeUndefined();
+      expect(switched.extraUsage).toEqual([]);
+      expect(switched.windows).toEqual([]);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each(["claude", "work"])("preserves only the cooling account %s when its sibling loses its meter", async (coolingId) => {
+    const extraUsage = { provider: "claude", isEnabled: true, usedCreditsUsd: 4, monthlyLimitUsd: 10, utilization: 40, currency: "usd" };
+    const instances = [defaultInstance(), workInstance()];
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "claude" ? instances : [] },
+    });
+    try {
+      mockState.probeClaude.mockImplementation(async (home) => home ? reading(61) : { ...reading(20), extraUsage });
+      const first = await service.poll();
+      const cooling = first.windows.filter((window) => window.accountId === `claude:${coolingId}`);
+      expect(cooling).toHaveLength(2);
+      _testing.noteAccountPollOutcome(`claude:${coolingId}`, { windows: [], errors: ["slow down"], errorKind: "rate_limited" });
+      mockState.probeClaude.mockResolvedValue({ login: "ok", noPlan: true, windows: [], errors: [] });
+      const switched = await service.poll({ reason: "user" });
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(3);
+      expect(switched.providerStatus?.claude).toBeDefined();
+      expect(switched.windows.map(({ accountId, readAt, percentUsed }) => [accountId, readAt, percentUsed]))
+        .toEqual(cooling.map(({ accountId, readAt, percentUsed }) => [accountId, readAt, percentUsed]));
+      expect(switched.extraUsage).toEqual(coolingId === "claude" ? [extraUsage] : []);
+    } finally {
+      service.dispose();
     }
   });
 

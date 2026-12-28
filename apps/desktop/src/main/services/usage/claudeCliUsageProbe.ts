@@ -20,13 +20,14 @@ import { computeResetsInMs } from "./providerQuotaParsers";
 // and reads the session and weekly windows off its panel. The usage poller
 // falls back to it only for a CLI without the get_usage control request.
 
-/** A probe always targets the native login, even when launched from another Claude session. */
+/** Keep the base CLI's API/cloud configuration out of scoped subscription probes. */
 export function claudeUsageEnv(configHome?: string): NodeJS.ProcessEnv {
   const env = userProcessEnv();
   stripParentClaudeSessionEnv(env);
   stripInheritedProviderHomeEnv(env);
   for (const key of Object.keys(env)) {
-    if (/^(?:CLAUDECODE|CLAUDE_CODE_(?:OAUTH_TOKEN.*|USE_.*|SESSION_ACCESS_TOKEN)|ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL))$/i.test(key)) {
+    if (/^(?:CLAUDECODE|CLAUDE_CODE_(?:OAUTH_TOKEN.*|SESSION_ACCESS_TOKEN))$/i.test(key)
+      || (configHome && /^(?:CLAUDE_CODE_USE_.*|ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL))$/i.test(key))) {
       delete env[key];
     }
   }

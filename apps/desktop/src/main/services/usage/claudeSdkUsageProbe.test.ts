@@ -17,7 +17,6 @@ describe("Claude Code usage control channel", () => {
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE_PATH", "/pinned/claude");
     vi.stubEnv("CLAUDE_CONFIG_DIR", "/home/.ade/provider-homes/claude/another");
     vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "unrelated");
-    vi.stubEnv("ANTHROPIC_API_KEY", "unrelated");
     initializationResult.mockResolvedValue({ account: { email: "person@example.com", subscriptionType: "max" } });
     query.mockReturnValue(stream);
   });
@@ -55,7 +54,6 @@ describe("Claude Code usage control channel", () => {
     expect(options).toMatchObject({ pathToClaudeCodeExecutable: "/pinned/claude", tools: [], settingSources: [], strictMcpConfig: true, persistSession: false });
     expect(options.env.CLAUDE_CONFIG_DIR).toBeUndefined();
     expect(options.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
-    expect(options.env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(options.abortController.signal.aborted).toBe(true);
     await expect(prompt.next()).resolves.toMatchObject({ done: true });
     expect(usage).toHaveBeenCalledWith({ skipBehaviors: true });
@@ -76,14 +74,28 @@ describe("Claude Code usage control channel", () => {
     expect(close).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps a custom shell home for the base login and overrides it for a scoped account", async () => {
+  it("keeps shell API and cloud settings on the base login only and strips session OAuth from both", async () => {
     vi.stubEnv("CLAUDE_CONFIG_DIR", "/home/.claude-personal");
+    const baseSettings = {
+      ANTHROPIC_API_KEY: "fixture-key",
+      ANTHROPIC_AUTH_TOKEN: "fixture-token",
+      ANTHROPIC_BASE_URL: "https://example.invalid",
+      CLAUDE_CODE_USE_BEDROCK: "1",
+      CLAUDE_CODE_USE_VERTEX: "1",
+    };
+    for (const [key, value] of Object.entries(baseSettings)) vi.stubEnv(key, value);
     usage.mockResolvedValue({ rate_limits_available: false, rate_limits: null });
     await probeClaudeSdkUsage();
     await probeClaudeSdkUsage("/work");
-    expect(query.mock.calls.map(([call]) => call.options.env.CLAUDE_CONFIG_DIR))
-      .toEqual(["/home/.claude-personal", "/work"]);
-    expect(query.mock.calls[0]![0].options.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    const [base, scoped] = query.mock.calls.map(([call]) => call.options.env);
+    expect(base.CLAUDE_CONFIG_DIR).toBe("/home/.claude-personal");
+    expect(scoped.CLAUDE_CONFIG_DIR).toBe("/work");
+    expect(base.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(scoped.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    for (const [key, value] of Object.entries(baseSettings)) {
+      expect(base[key]).toBe(value);
+      expect(scoped[key]).toBeUndefined();
+    }
     expect(process.env.CLAUDE_CONFIG_DIR).toBe("/home/.claude-personal");
   });
 

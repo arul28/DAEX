@@ -831,7 +831,6 @@ export function reportProviderAccountAuthRestored(
   const trimmedId = instanceId.trim();
   if (!trimmedId) return;
   const accountId = usageAccountId({ provider, instanceId: trimmedId });
-  advanceAuthRevision(accountId);
   let brokenInStore = false;
   try {
     brokenInStore = getMachineProviderInstanceStore().get(trimmedId)?.loginBroken === true;
@@ -840,6 +839,7 @@ export function reportProviderAccountAuthRestored(
   }
   const currentLogin = accountLogins.get(accountId);
   if (currentLogin !== "signed_out" && currentLogin !== "expired" && !brokenInStore) return;
+  advanceAuthRevision(accountId);
   claudeBackoff.delete(accountId);
   noteAccountLogin(accountId, trimmedId, "ok");
 }
@@ -981,6 +981,7 @@ function mergeInstancePollResults(
 ): UsageProviderPollResult {
   const fresh: Array<{ instance: QuotaInstance; result: FreshUsageProviderPollResult }> = [];
   const unreadableAccounts: QuotaInstance[] = [];
+  const absentAccounts: Array<{ accountId: string; isDefault: boolean }> = [];
   let preservedSource: UsageProviderSource | undefined;
   let preservedDefaultSource: UsageProviderSource | undefined;
   let preservedDefault: QuotaInstance | undefined;
@@ -1004,18 +1005,27 @@ function mergeInstancePollResults(
       preservedSource = preservedSource ?? entry.result.source;
       continue;
     }
-    if (entry.result.disposition === "not_signed_in") continue;
+    if (entry.result.disposition === "not_signed_in") {
+      absentAccounts.push({
+        accountId: usageAccountId({ provider, instanceId: entry.instance.id }),
+        isDefault: entry.instance.isDefault,
+      });
+      continue;
+    }
     fresh.push({ instance: entry.instance, result: entry.result });
   }
+  const exclusions = absentAccounts.length ? { absentAccounts } : {};
   if (fresh.length === 0) {
-    // Nothing was authoritatively checked. Preserving is the whole-provider
-    // answer, which is what it was when a provider had one account.
-    if (preserved && preservedSource) {
-      return { disposition: "preserve_previous", windows: [], errors: [], source: preservedSource };
-    }
-    if (preserved) return { disposition: "preserve_previous", windows: [], errors: [] };
-    if (entries.some((entry) => entry.result?.disposition === "not_signed_in")) {
+    if (entries.length && absentAccounts.length === entries.length) {
       return { disposition: "not_signed_in", windows: [], errors: [] };
+    }
+    // A skipped account can still have a useful reading, even when every
+    // account that answered this poll has no meter.
+    if (preserved || absentAccounts.length) {
+      return {
+        disposition: "preserve_previous", windows: [], errors: [], ...exclusions,
+        ...(preservedSource ? { source: preservedSource } : {}),
+      };
     }
     return { windows: [], errors: [] };
   }
@@ -1098,6 +1108,7 @@ function mergeInstancePollResults(
   return {
     windows,
     errors,
+    ...exclusions,
     // How many of `windows` a live read produced this pass. `windows` also
     // carries previous readings for accounts that failed or could not be read,
     // so it is not a success signal on its own.
@@ -5834,7 +5845,6 @@ export function createUsageTrackingService({
         // Reconcile each provider against the last snapshot so a transient
         // failure (409/timeout) carries forward good data instead of wiping it.
         const polledAt = nowIso();
-        const prevWindows = lastSnapshot.windows;
         const providerStatus: UsageProviderStatusMap = {};
         const mergedRaw: UsageWindow[] = [];
         for (const entry of providerResults) {
@@ -5843,6 +5853,10 @@ export function createUsageTrackingService({
           // Signed out, or never signed in. Drop any previous windows so the
           // chip leaves with the credential instead of lingering as stale.
           if (entry.absent) continue;
+          const { absentAccounts }: UsageProviderPollResult = result;
+          const prevWindows = lastSnapshot.windows.filter((window) => window.provider === provider
+            && !absentAccounts?.some((account) => window.accountId
+              ? account.accountId === window.accountId : account.isDefault));
           if (skipped) {
             /*
              * A user asked for this refresh and the provider was skipped because
@@ -5866,16 +5880,10 @@ export function createUsageTrackingService({
                   ? { nextRetryAt: new Date(retryAtMs).toISOString() }
                   : {}),
               };
-              mergedRaw.push(...filterUnexpiredCarriedWindows(
-                prevWindows.filter((window) => window.provider === provider),
-                polledAt,
-              ));
+              mergedRaw.push(...filterUnexpiredCarriedWindows(prevWindows, polledAt));
               continue;
             }
-            const carriedWindows = filterUnexpiredCarriedWindows(
-              prevWindows.filter((window) => window.provider === provider),
-              polledAt,
-            );
+            const carriedWindows = filterUnexpiredCarriedWindows(prevWindows, polledAt);
             mergedRaw.push(...carriedWindows);
             const hasLegacyNonInteractiveCredentialError = provider === "claude"
               && lastSnapshot.errors.includes("claude: no non-interactive credentials found");
@@ -5903,7 +5911,7 @@ export function createUsageTrackingService({
             provider,
             result.windows,
             result.errors,
-            prevWindows.filter((w) => w.provider === provider),
+            prevWindows,
             previousStatus ?? (providerLastSuccess[provider] || providerLastReading[provider]
               ? {
                 state: "stale",
@@ -5945,9 +5953,10 @@ export function createUsageTrackingService({
         const pacing = calculatePacing(allWindows);
         const pacingByProvider = calculatePacingByProvider(allWindows);
         const extraUsage: ExtraUsage[] = [];
+        const claudePoll: UsageProviderPollResult | undefined = claudePollEntry?.result;
         if (claudeResult.extraUsage) extraUsage.push(claudeResult.extraUsage);
         else if (
-          !off.has("claude")
+          !claudePollEntry?.absent && !claudePoll?.absentAccounts?.some((account) => account.isDefault)
           && (claudePollEntry?.skipped || providerStatus.claude?.state === "stale" || providerStatus.claude?.state === "unauthed")
         ) {
           const previousClaudeExtra = lastSnapshot.extraUsage.find((extra) => extra.provider === "claude");

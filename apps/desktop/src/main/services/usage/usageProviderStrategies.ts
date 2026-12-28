@@ -96,10 +96,14 @@ type AbsentUsageProviderPollResult = {
   accountPlan?: never;
 };
 
-export type UsageProviderPollResult =
+export type UsageProviderPollResult = (
   | FreshUsageProviderPollResult
   | PreserveUsageProviderPollResult
-  | AbsentUsageProviderPollResult;
+  | AbsentUsageProviderPollResult
+) & {
+  /** A sibling may still need its last reading. Exclude only these accounts from carry-forward. */
+  absentAccounts?: ReadonlyArray<{ accountId: string; isDefault: boolean }>;
+};
 
 /**
  * Boundary between the quota scheduler and provider-specific auth/fallback
