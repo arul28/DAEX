@@ -5063,8 +5063,7 @@ export type CloudLaunchStagesUpdate = {
  * How a provider's own sign-in can be done from another screen:
  * - `device`: the CLI shows a link and a code; the person approves on any device.
  * - `url_paste`: the person opens a link, then pastes the code it shows back.
- *   Claude is one: `claude setup-token` on the cloud computer, and the pass
- *   it makes goes to the account vault.
+ * - `terminal`: the person signs in directly in a private terminal on the computer.
  * - `api_key`: the provider reads a key the account vault keeps
  *   (`accountSignIn`, saved with `PUT /cloud/sign-ins/:id`).
  * - `desktop`: it can't move (`reason` says why); the person signs in in ADE
@@ -5189,7 +5188,7 @@ export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "muse", label: "Muse", remoteSignIn: "device", reason: null, accountSignIn: "muse" },
   { provider: "droid", label: "Droid", remoteSignIn: "device", reason: null, accountSignIn: "droid" },
   { provider: "devin", label: "Devin", remoteSignIn: "url_paste", reason: null, accountSignIn: "devin" },
-  { provider: "claude", label: "Claude", remoteSignIn: "terminal", reason: null, accountSignIn: null },
+  { provider: "claude", label: "Claude", remoteSignIn: "terminal", reason: "Claude requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: null },
   { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
   { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "OpenCode on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },

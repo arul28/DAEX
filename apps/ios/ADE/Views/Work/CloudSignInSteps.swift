@@ -80,6 +80,7 @@ struct CloudSignInStepDetail: View {
   /// The launch this step belongs to: it enables "Start with … instead".
   /// Nil for a woken chat's step.
   var launchId: String? = nil
+  let isCli: Bool
   /// The code or key went through: read the launch or the chat again.
   var onDone: @MainActor () async -> Void = {}
 
@@ -116,10 +117,11 @@ struct CloudSignInStepDetail: View {
   /// Dropped on send: the keyboard would hide the answer under the field.
   @FocusState private var fieldFocused: Bool
 
-  init(signIn: CloudLaunchSignIn, instanceId: String?, launchId: String? = nil, codeState: CodeState = .idle, consentOpen: Bool = false, onDone: @escaping @MainActor () async -> Void = {}) {
+  init(signIn: CloudLaunchSignIn, instanceId: String?, launchId: String? = nil, isCli: Bool = false, codeState: CodeState = .idle, consentOpen: Bool = false, onDone: @escaping @MainActor () async -> Void = {}) {
     self.signIn = signIn
     self.instanceId = instanceId
     self.launchId = launchId
+    self.isCli = isCli
     self.onDone = onDone
     _codeState = State(initialValue: codeState)
     _consentOpen = State(initialValue: consentOpen)
@@ -265,15 +267,16 @@ struct CloudSignInStepDetail: View {
         if let launchId, let providers = launches.catalog?.providers {
           Menu("Switch model") {
             ForEach(providers.filter { $0.provider != "claude" }, id: \.provider) { provider in
-              Menu(provider.label) {
-                ForEach(provider.models, id: \.id) { model in
-                  Button(model.displayName) {
-                    Task {
-                      do {
-                        guard let client = await syncService.cloudServerClient() else { throw URLError(.notConnectedToInternet) }
-                        _ = try await client.switchLaunchModel(launchId, provider: provider.provider, modelId: model.id)
-                        await onDone()
-                      } catch { self.error = "Couldn’t switch models. Try again." }
+              let models = provider.models.filter { !isCli || !workIsAdeFreeModel($0.id) }
+              if !models.isEmpty {
+                Menu(provider.label) {
+                  ForEach(models, id: \.id) { model in
+                    Button(model.displayName) {
+                      Task {
+                        do {
+                          try await launches.switchModel(launchId, provider: provider.provider, modelId: model.id, using: syncService)
+                        } catch { self.error = "Couldn’t switch models. Try again." }
+                      }
                     }
                   }
                 }

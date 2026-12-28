@@ -30,7 +30,7 @@ describe("Claude CLI launch sign-in", () => {
     const waiting = await harness.send(OWNER, "PUT", path + "/stages", {
       state: "waiting_for_sign_in",
       signIn: { provider: "claude", kind: "terminal", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
-        userCode: "ABCD-1234", needsPastedCode: true, expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
+        userCode: "ABCD-1234", reason: "Private login output", needsPastedCode: true, expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
       stages: [{ id: "clone", status: "running" }, { id: "sign_in", status: "running", detail: "Claude" }],
     });
     expect(waiting.status).toBe(200);
@@ -44,9 +44,16 @@ describe("Claude CLI launch sign-in", () => {
   it("keeps login data off the launch while clone is running", async () => {
     const read = await harness.send(OWNER, "GET", path);
     expect(await read.json()).toMatchObject({
-      signIn: { kind: "terminal", url: null, jobId: null, userCode: null, needsPastedCode: false, expiresAt: clock + 15 * MINUTE },
+      signIn: { kind: "terminal", url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false, expiresAt: clock + 15 * MINUTE },
       stages: expect.arrayContaining([expect.objectContaining({ id: "clone", status: "running" })]),
     });
+  });
+
+  it("directs remote Claude link requests to the private terminal", async () => {
+    const { instanceId } = await (await harness.send(OWNER, "GET", path)).json() as { instanceId: string };
+    const reply = await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/sign-ins`, { provider: "claude" });
+    expect(reply.status).toBe(409);
+    expect(await reply.json()).toMatchObject({ error: { code: "sign_in_elsewhere", message: expect.stringMatching(/terminal/i) } });
   });
 
   it("switches Claude models on a lane CLI without ending its terminal wait", async () => {

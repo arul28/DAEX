@@ -7967,7 +7967,7 @@ const REQUIRED_VALUE_HINTS: Readonly<Record<string, string>> = {
   sessionId: "a chat or CLI session id (`daex chat list --text` lists them)",
   workSessionId: "a chat, CLI or shell session id (`daex chat list --text` lists chats and CLI sessions; `daex terminal list --text` lists shells)",
   launchProvider: `a provider (--provider ${CHAT_PROVIDER_IDS.join(" | ")}), or shell for a plain terminal`,
-  signInProvider: "the provider to sign in, as the first word (daex providers sign-in claude --remote)",
+  signInProvider: "the provider to sign in, as the first word (daex providers sign-in codex --remote)",
   proxyProvider: "--provider codex",
   chatSessionId: "a chat id (`daex chat list --text` lists them)",
   prId: "a PR number or id (`daex prs list --text` lists them)",

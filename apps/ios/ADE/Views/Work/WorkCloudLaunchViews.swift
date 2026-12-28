@@ -69,8 +69,8 @@ func workCloudLaunchTitle(_ entry: AccountCloudLaunchStore.Entry) -> String {
 /// The provider the launch signs in to, in its own words.
 @MainActor
 func workCloudLaunchProviderLabel(_ entry: AccountCloudLaunchStore.Entry, catalog: CloudModelCatalog?) -> String {
-  if let label = entry.record?.signIn?.label, !label.isEmpty { return label }
-  let id = entry.provider ?? entry.record?.provider
+  let id = entry.shownProvider
+  if let signIn = entry.record?.signIn, id == nil || signIn.provider == id, !signIn.label.isEmpty { return signIn.label }
   return catalog?.providers.first { $0.provider == id }?.label ?? (id.map { $0.capitalized } ?? "your provider")
 }
 
@@ -439,7 +439,7 @@ struct WorkCloudLaunchPendingScreen: View {
       if !entry.isLane {
         VStack(spacing: 0) {
           if let signIn = entry.record?.signIn, signIn.provider == "claude" {
-            CloudSignInStepDetail(signIn: signIn, instanceId: entry.record?.instanceId, launchId: entry.launchId) {
+            CloudSignInStepDetail(signIn: signIn, instanceId: entry.record?.instanceId, launchId: entry.launchId, isCli: entry.kind == "cli") {
               await launches.refresh(entry.launchId, using: syncService)
             }
             .id(entry.launchId)
@@ -682,7 +682,7 @@ struct WorkCloudLaunchSetupCard: View {
         .padding(.top, 6)
       }
       if let signIn = record?.signIn, !docksClaude || signIn.provider != "claude" {
-        CloudSignInStepDetail(signIn: signIn, instanceId: record?.instanceId, launchId: entry.launchId) {
+        CloudSignInStepDetail(signIn: signIn, instanceId: record?.instanceId, launchId: entry.launchId, isCli: entry.kind == "cli") {
           await launches.refresh(entry.launchId, using: syncService)
         }
         .padding(.top, 8)

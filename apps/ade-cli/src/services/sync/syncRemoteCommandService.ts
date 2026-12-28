@@ -959,10 +959,11 @@ type SyncRemoteCommandServiceArgs = {
   logger: Logger;
 };
 
-// Live subscriptions and voice credentials must never enter either replay ledger.
+// Private sign-in terminals, live subscriptions and voice credentials must never enter either replay ledger.
 // A call syncs every second or two, so its commands would also push people's own
 // sends out of the ledger. A scout's call arrives as `bots.call`: its method decides.
 export function isLiveSessionCommand(action: string, args?: unknown): boolean {
+  if (action === "pty.createAuthTerminal" || action === "pty.authTerminal") return true;
   if (action === "bots.call" && isRecord(args) && typeof args.method === "string") return isLiveSessionCommand(args.method.trim());
   return /GeminiVoice|CodexRealtime/.test(action) || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
 }
