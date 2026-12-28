@@ -256,14 +256,12 @@ export function CloudSignIns() {
                 </li>
               ))}
               {perComputer ? (
-                <li key={perComputer.descriptor.id}>
-                  <button type="button" className="adecd-signin" onClick={() => open(perComputer.descriptor.id)}>
-                    <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(perComputer.descriptor, 22)}</span>
-                    <span className="adecd-signin-text">
-                      <b>{perComputer.descriptor.label}</b>
-                      <span className="adecd-signin-wrap">{perComputer.tile.chipLabel}</span>
-                    </span>
-                  </button>
+                <li key={perComputer.descriptor.id} className="adecd-signin">
+                  <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(perComputer.descriptor, 22)}</span>
+                  <span className="adecd-signin-text">
+                    <b>{perComputer.descriptor.label}</b>
+                    <span className="adecd-signin-wrap">{perComputer.tile.chipLabel}</span>
+                  </span>
                 </li>
               ) : null}
             </ul>

@@ -34,7 +34,6 @@ import { useSignInWrites } from "./signInWrites";
 import { useHeldWrites } from "./useHeldWrites";
 import { useAllowAntigravityKeychain } from "./useAllowKeychain";
 import { AdeCloudProviderPage } from "./AdeCloudProviderPage";
-import { AdeCloudClaudePage } from "./AdeCloudClaudePage";
 import "../../machines/machinesPage.css";
 import { settingsRouteFor } from "../../../../../shared/settingsManifest";
 import { BRAND } from "../../../../../shared/brand";
@@ -224,16 +223,6 @@ export function AdeCloudProvidersView({
   const signInsOn = cloudSignInsOn(account);
 
   const opened = providerParam ? rows.find((row) => row.descriptor.id === providerParam) ?? null : null;
-  if (opened?.descriptor.id === "claude") {
-    return (
-      <div className="ade-pv-page">
-        {/* The anchor a provider page opens at (its top), as on a computer's page. */}
-        <div id={`${PROVIDER_ANCHOR_PREFIX}claude`}>
-          <AdeCloudClaudePage descriptor={opened.descriptor} tile={opened.tile} accountPin={accountPin} />
-        </div>
-      </div>
-    );
-  }
   if (opened) {
     const providerRow = account.state === "ok"
       ? account.status.providers.find((entry) => entry.provider === opened.descriptor.id) ?? null
@@ -299,19 +288,20 @@ export function AdeCloudProvidersView({
         <div className="ade-pvl-grid">
           {tiles.map(({ descriptor, tile }) => {
             const brand = providerBrand(descriptor.id);
+            const perComputer = descriptor.id === "claude";
             return (
               <ProviderTileView
                 key={descriptor.id}
                 descriptor={descriptor}
                 state={tile.state}
-                chipLabel={tile.chipLabel}
+                chipLabel={perComputer ? null : tile.chipLabel}
                 chipTone={tile.chipTone}
-                facts={tile.facts}
+                facts={perComputer ? [{ text: tile.chipLabel }] : tile.facts}
                 accent={brand.neutral ? "var(--color-fg)" : brand.accent}
                 action={tileAction(descriptor, tile)}
                 row={tile.row}
                 wrapFacts
-                onOpen={onProviderChange ? () => onProviderChange(descriptor.id) : undefined}
+                onOpen={!perComputer && onProviderChange ? () => onProviderChange(descriptor.id) : undefined}
               />
             );
           })}
