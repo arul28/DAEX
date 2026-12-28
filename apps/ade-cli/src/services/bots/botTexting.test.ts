@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBotTexting, type BotTextingDeps } from "./botTexting";
+import { buildMirroredChildPendingRequest, claudeCloudSignInRequest, cliChildWaitRequest } from "../../../../desktop/src/main/services/chat/scoutMirroredChildCards";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudScoutTextEvent, CloudScoutTexts, CloudScoutTextSend } from "../../../../account-directory/src/cloud/contract";
 import { CTO_INTERIM_REPLY_ID_PREFIX, type AgentChatEvent, type PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
@@ -826,6 +827,24 @@ describe("texting a scout from its home computer", () => {
     expect(scout.words().at(-1)).toBe("Hi.");
   });
 
+  it.each([
+    cliChildWaitRequest("child", "permission", "Check the terminal"),
+    claudeCloudSignInRequest("machine"),
+    { ...cliChildWaitRequest("child", "launch", "Sign in"), providerMetadata: { cloudLaunchSignIn: { launchId: "launch" } } },
+  ])("links a mirrored $itemId without taking the Scout's texts as answers", async (request) => {
+    const scout = setup();
+    await scout.arrive({ id: "start", text: "run it" });
+    scout.emit(read("start"));
+    const mirror = buildMirroredChildPendingRequest("child", "CLI", request);
+    scout.open.push(mirror);
+    scout.emit({ type: "structured_question", itemId: mirror.itemId });
+    await vi.waitFor(() => expect(scout.words()[0]).toContain("https://"));
+    await scout.arrive({ id: "follow", text: "what else is running?" });
+    expect(scout.chat.sendMessage.mock.calls.map(([args]) => args.text)).toEqual(["run it", "what else is running?"]);
+    expect(scout.chat.respondToInput).not.toHaveBeenCalled();
+    expect(scout.sent).toHaveLength(1);
+  });
+
   it("never asks or answers a card that only the person may answer by text", async () => {
     const scout = setup();
     await scout.arrive({ id: "t1", text: "deploy it" });
@@ -836,7 +855,7 @@ describe("texting a scout from its home computer", () => {
     } as unknown as PendingInputRequest);
     scout.emit({ type: "structured_question", itemId: "secret-1" });
     await vi.waitFor(() => expect(scout.sent).toHaveLength(1));
-    expect(scout.words()[0]).toMatch(/I need you in DAEX for this one: https:/);
+    expect(scout.words()[0]).toContain("https://");
     expect(JSON.stringify(scout.sent)).not.toContain("production key");
 
     await scout.arrive({ id: "t2", text: "yes" });

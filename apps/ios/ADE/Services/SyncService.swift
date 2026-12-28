@@ -22053,6 +22053,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     canInvokeRemoteAction("chat.typeIntoCli")
   }
 
+  /// A terminal keeps its original owner as focus changes. Only text can go
+  /// through the account queue: staged attachment paths need the live host.
+  func cloudCliQueueTarget(sessionId: String, machineKey: String?, attachments: [AgentChatFileRef]) -> (machineKey: String, chatId: String)? {
+    guard attachments.isEmpty, let key = chatThreadKey(for: sessionId),
+          key.machineKey == machineKey,
+          let accountKey = savedCloudChatAccountKey(forThreadKey: key) else { return nil }
+    return (accountKey, key.sessionId)
+  }
+
   /// A message for a running agent CLI. The host types it only at a free
   /// prompt: a busy CLI keeps it there until its turn ends (`held`). Offline,
   /// the command is queued here and goes out when the machine reconnects.

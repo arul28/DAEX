@@ -21,6 +21,7 @@ import type {
   ChatTerminalReadArgs,
   ChatTerminalReadResult,
   PtyCreateArgs,
+  PtyExitEvent,
   TerminalSessionChangedEvent,
 } from "../../../shared/types/sessions";
 import type { Logger } from "../logging/logger";
@@ -68,7 +69,7 @@ export type TerminalWatchServiceDeps = {
   logger: Logger;
   ptyService: {
     onData: (listener: (event: { sessionId: string; data: string; replace?: boolean }) => void) => () => void;
-    onExit: (listener: (event: { sessionId: string; exitCode: number | null }) => void) => () => void;
+    onExit: (listener: (event: Pick<PtyExitEvent, "sessionId" | "exitCode" | "relaunching">) => void) => () => void;
     /** Resolves a terminal id, PTY id or a chat's active shell, and refuses chat rows. */
     readTerminal: (args: ChatTerminalReadArgs) => Promise<ChatTerminalReadResult>;
     hasLivePty: (sessionId: string) => boolean;
@@ -340,7 +341,8 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     for (const watch of set) appendOutput(watch, event.data);
   }
 
-  function onExit(event: { sessionId: string; exitCode: number | null }): void {
+  function onExit(event: Pick<PtyExitEvent, "sessionId" | "exitCode" | "relaunching">): void {
+    if (event.relaunching === true) return;
     const set = byTerminal.get(event.sessionId);
     if (!set) return;
     for (const watch of [...set]) {

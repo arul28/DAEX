@@ -551,6 +551,10 @@ function createHarness(overrides: {
         s.ptyId = null;
       }
     }),
+    markCliLaunchStarted: (sessionId: string, ptyId: string, startedAt: string) => {
+      const row = sessionStore.get(sessionId);
+      if (row?.ptyId === ptyId) row.startedAt = startedAt;
+    },
     reattach: vi.fn((args: any) => {
       const session = sessionStore.get(args.sessionId);
       if (!session) return null;
@@ -4101,11 +4105,13 @@ describe("ptyService", () => {
         expect(row().signInNeeded).toMatchObject({ provider: "droid", reason: "no-login", holdsFirstMessage: true });
         expect(row().attentionRequestedAt).toBeTruthy();
 
+        const launchTime = new Date().toISOString();
         const [first, second] = await Promise.all([
           service.releaseSignInHold({ sessionId: created.sessionId, action: "signed-in" }),
           service.releaseSignInHold({ sessionId: created.sessionId, action: "signed-in" }),
         ]);
         expect([first.released, second.released].sort()).toEqual([false, true]);
+        expect(row().startedAt).toBe(launchTime);
         await vi.advanceTimersByTimeAsync(1_000);
         const launchLines = writes().filter((data) => /droid/.test(data) && data.endsWith("\r"));
         expect(launchLines).toHaveLength(1);

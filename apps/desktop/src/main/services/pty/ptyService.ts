@@ -213,6 +213,7 @@ import {
   resolveCanonicalCommandLineLaunch,
 } from "../../../shared/shell";
 import { claudeProjectSlugForCwd } from "../externalSessions/discoveryUtils";
+import { qwenProjectSlugForCwd, qwenSessionRoot } from "../externalSessions/discoverQwen";
 import { discoverPiSessions } from "../externalSessions/discoverPi";
 import { cursorCliChatIdsCreatedBetween } from "../externalSessions/discoverCursor";
 import { droidProjectSlugForCwd, droidSessionAfterClears } from "../externalSessions/discoverDroid";
@@ -1189,6 +1190,8 @@ type PtyEntry = CliPromptDraft & {
   };
   /** This launch carries a first message (typed, or in its argv) that a relaunch sends again. */
   signInFirstMessage?: boolean;
+  /** A durable caller retries this submit if the sign-in receipt settles false. */
+  signInRetryOwnedByCaller?: boolean;
   /** The CLI runs on the provider's default sign-in, so a signed-out CLI marks it for chats too. */
   signInReportsHealth?: boolean;
   /** The CLI's own device sign-in screen is up (`CLI_DEVICE_SIGN_IN_SCREENS`): the row waits on the person. */
@@ -3965,7 +3968,7 @@ export function createPtyService({
       const provider = session.resumeMetadata?.provider ?? providerFromTool(session.toolType);
       if (entry.signInHold) {
         const original = entry.signInRelaunchArgs;
-        const prompt = entry.signInHold.need.holdsFirstMessage
+        const prompt = entry.signInHold.need.holdsFirstMessage && !entry.signInRetryOwnedByCaller
           ? entry.refusedSubmit?.prompt ?? original?.runtimeCliLaunch?.initialPrompt ?? original?.firstPrompt ?? original?.initialInput
           : null;
         entries.push({ sessionId: entry.sessionId, midTurn: false, signInHold: prompt ? { prompt: redactSecrets(prompt) } : {} });
@@ -9911,8 +9914,7 @@ export function createPtyService({
    * Claude (`<home>/projects/<cwd>/<id>.jsonl`), Grok
    * (`<home>/sessions/<cwd>/<id>/`) and Copilot (a `user.message` in
    * `<home>/session-state/<id>/events.jsonl`): the CLIs with a pre-assigned id
-   * whose store layout is known. Qwen also pre-assigns one; its store is not
-   * read here, so it resumes as before.
+   * whose store layout is known, along with Qwen's per-project chat JSONL.
    */
   /** Grok's folders for session `id` (`<home>/sessions/<cwd>/<id>/`), across every home it can run under. */
   const grokSessionDirs = (id: string, launchEnv: Record<string, string> | undefined): string[] => {
@@ -9965,6 +9967,11 @@ export function createPtyService({
         const own = launchEnv?.CLAUDE_CONFIG_DIR?.trim();
         if (own) homes.push(own);
         return homes.every((home) => resolveClaudeSdkTranscriptPath(id, cwd, home) === null);
+      }
+      if (provider === "qwen" && cwd) {
+        const roots = new Set([qwenSessionRoot({}), qwenSessionRoot({ env: { ...process.env, ...launchEnv } })]);
+        const slug = qwenProjectSlugForCwd(cwd);
+        return [...roots].every((root) => !fs.existsSync(path.join(root, "projects", slug, "chats", `${id}.jsonl`)));
       }
       if (provider === "grok") return grokSessionDirs(id, launchEnv).length === 0;
       if (provider === "copilot") {
@@ -10026,13 +10033,13 @@ export function createPtyService({
       resumePreset,
     ).env;
     const neverWritten = metadata != null
-      && (provider === "claude" || provider === "grok" || provider === "copilot")
+      && (provider === "claude" || isPreassignedSessionIdProvider(provider))
       && cliConversationNeverWritten(provider, metadata.targetId, resolveSessionRunCwd(session), launchHomeEnv);
     // A Grok session whose folder exists with no prompt in it resumes as
     // before; only its row's label changes (Ready, not Done).
     const neverPrompted = neverWritten
       || (metadata != null && provider === "grok" && grokSessionNeverPrompted(metadata.targetId, launchHomeEnv));
-    // Copilot's `--resume=<id>` reopens a session with no turn; the other two
+    // Copilot's `--resume=<id>` reopens a session with no turn; the others
     // fail, so they start the conversation under the same id instead.
     const freshSession = neverWritten && provider !== "copilot";
     if (neverPrompted) {
@@ -12274,12 +12281,6 @@ export function createPtyService({
           },
         });
       }
-      if (
-        isTrackedAgentCliToolType(toolTypeHint)
-        && !sanitizeResumeTargetId(initialResumeMetadata?.targetId ?? null)
-      ) {
-        scheduleProviderSessionHandleCapture(entry);
-      }
       if (chatSessionId) {
         setBoundedMapEntry(
           terminalChatSessions,
@@ -12618,6 +12619,34 @@ export function createPtyService({
       const selectedStartupCommand = selectedWindowsShellKind && !pinnedCliApplied
         ? effectiveArgs.windowsStartupCommands?.[selectedWindowsShellKind] ?? renderForSelectedShell(startupCommand)
         : renderForSelectedShell(startupCommand);
+      // An existing row may be a held launch that never ran. Start every
+      // capture window at the command, including storage backfill on close.
+      const startResumeCapture = (launchTime: string): void => {
+        if (entry.disposed || !isTrackedAgentCliToolType(toolTypeHint)) return;
+        const row = sessionService.get(sessionId);
+        const provider = providerFromTool(toolTypeHint);
+        if (!row || (provider && resumeTargetIdForProvider(row, provider))) return;
+        if (pendingPinnedLaunch) sessionService.markCliLaunchStarted(sessionId, ptyId, launchTime);
+        scheduleProviderSessionHandleCapture(entry);
+        if (!cwd) return;
+        if (toolTypeHint === "codex" || toolTypeHint === "codex-orchestrated") {
+          scheduleCodexSessionIdCaptureBestEffort(
+            sessionId, cwd, launchTime,
+            codexLaunchOwnershipNeedle({ initialInput: requestedInitialInput, args: directArgs }),
+            codexLaunchOriginator,
+          );
+        } else if (tracked && toolTypeHint === "muse") {
+          scheduleMuseSessionIdCaptureBestEffort(sessionId, cwd, launchTime);
+        } else if (toolTypeHint === "kimi") {
+          scheduleKimiSessionIdCaptureBestEffort(sessionId, cwd, launchTime);
+        } else if (toolTypeHint === "devin") {
+          // Only a direct launch has the pid of the process holding the session.
+          scheduleDevinSessionIdCaptureBestEffort(
+            sessionId, laneId, cwd, launchTime,
+            launchedDirectCommand && typeof pty.pid === "number" ? pty.pid : null,
+          );
+        }
+      };
       const writeStartupLine = (line: string): boolean => {
         entry.startupTimer = null;
         if (entry.disposed) return false;
@@ -12642,6 +12671,7 @@ export function createPtyService({
             err: String(err),
           });
         }
+        if (written && pendingPinnedLaunch) startResumeCapture(new Date().toISOString());
         return written;
       };
       const scheduleStartupLine = (line: string) => {
@@ -12699,6 +12729,7 @@ export function createPtyService({
       // the watch for a CLI that opens signed out though the disk said yes.
       const signInWatchProvider = tracked && isTrackedAgentCliToolType(toolTypeHint) ? providerFromTool(toolTypeHint) : null;
       if (signInWatchProvider) {
+        if (!pendingPinnedLaunch?.signInHold && existingSession?.attentionSource === "sign_in") announceSignInHold(entry);
         // A late signed-out screen must not replay an automation's argv on sign-in or restart.
         entry.signInRelaunchArgs = internal.wake?.automationRun ? null : args;
         entry.signInRelaunchMode = !existingSession || freshSignInRelaunch ? "fresh" : "resume";
@@ -13106,41 +13137,7 @@ export function createPtyService({
         }
       }
 
-      if (
-        !existingSession
-        && (toolTypeHint === "codex" || toolTypeHint === "codex-orchestrated")
-        && cwd
-      ) {
-        // Derived from what this launch delivers, not from what it succeeds in
-        // delivering: if the write never lands the rollout never carries the
-        // needle, and capture is skipped rather than guessed at.
-        scheduleCodexSessionIdCaptureBestEffort(
-          sessionId,
-          cwd,
-          startedAt,
-          codexLaunchOwnershipNeedle({ initialInput: requestedInitialInput, args: directArgs }),
-          codexLaunchOriginator,
-        );
-      }
-      if (!existingSession && tracked && toolTypeHint === "muse" && cwd) {
-        scheduleMuseSessionIdCaptureBestEffort(sessionId, cwd, startedAt);
-      }
-      if (!existingSession && toolTypeHint === "kimi" && cwd) {
-        // Kimi takes no session id at launch, so the id has to be adopted from
-        // the file it writes. Fresh launches only: a resume already knows its id.
-        scheduleKimiSessionIdCaptureBestEffort(sessionId, cwd, startedAt);
-      }
-      if (!existingSession && toolTypeHint === "devin" && cwd) {
-        // Only a direct launch is the process that holds Devin's session; a
-        // CLI typed into a shell (first-use download) has another pid.
-        scheduleDevinSessionIdCaptureBestEffort(
-          sessionId,
-          laneId,
-          cwd,
-          startedAt,
-          launchedDirectCommand && typeof pty.pid === "number" ? pty.pid : null,
-        );
-      }
+      if (!pendingPinnedLaunch) startResumeCapture(startedAt);
       if (isClaudeTrackedCliToolType(toolTypeHint) && cwd) {
         scheduleClaudeRuntimeTitleCaptureBestEffort(
           sessionId,
@@ -13303,6 +13300,7 @@ export function createPtyService({
         const receipt = entry.signInHold?.completion ?? entry.refusalReceipt
           ?? entry.cliLaunchPending?.then((started) => entry.signInHold?.completion ?? entry.refusalReceipt ?? started);
         if (!receipt) return result;
+        entry.signInRetryOwnedByCaller = true;
         onSignInHold(receipt);
         return { ...result, outcome: "held_for_sign_in" };
       };
@@ -13352,6 +13350,7 @@ export function createPtyService({
                 if (entry.userInputGeneration !== generation) pureWake = undefined;
                 if (provider && data === submitKey) {
                   entry.signInScreenWatchStop?.();
+                  entry.signInRetryOwnedByCaller = Boolean(onSignInHold);
                   watchFirstMessageRefusal(entry, ptyId, provider, line, wake?.automationRun ? null : {
                     prompt: inputText,
                     provider,
@@ -13512,10 +13511,13 @@ export function createPtyService({
         // A blocking automation fails here. Never attach its text to a later release.
         if (wake?.automationRun) throw new AdeExpectedError("Sign in to the CLI on its machine, then retry the automation.", "user");
         if (!resumeFlightCreated) throw ptySendPreDeliveryError("The CLI is waiting for sign-in.");
+        // An interactive send needs its prompt in the reopen record. A Cloud
+        // claim already owns the retry, even if sign-in leads to another refusal.
+        if (launchedEntry) {
+          launchedEntry.signInRetryOwnedByCaller = Boolean(onSignInHold);
+          if (!onSignInHold && launchedEntry.signInRelaunchArgs) launchedEntry.signInRelaunchArgs.firstPrompt = text;
+        }
         onSignInHold?.(hold.completion);
-        // A resumed send can live in argv or in a release callback. Keep
-        // just the caller's message for a planned stop in either case.
-        if (launchedEntry?.signInRelaunchArgs) launchedEntry.signInRelaunchArgs.firstPrompt = text;
         if (!promptAtLaunch) {
           // Cursor and launches without a prompt in argv still owe a submit.
           // The shell is empty until the held launch line has run.
@@ -13888,6 +13890,7 @@ export function createPtyService({
         await hold.release(action);
         // A relaunch or retry can itself be refused, even after login.
         const target = liveEntryBySessionId(sessionId)?.[1];
+        if (target && target !== entry) target.signInRetryOwnedByCaller = entry.signInRetryOwnedByCaller;
         hold.settle(target?.signInHold?.completion ?? target?.refusalReceipt ?? Boolean(target));
         return { released: true };
       } catch (error) {

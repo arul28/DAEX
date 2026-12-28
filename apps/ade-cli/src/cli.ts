@@ -16539,11 +16539,17 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     };
   }
   if (sub === "notify") {
-    if (readFlag(args, ["--list"])) {
-      return { kind: "execute", label: "chat notify list", steps: [actionStep("result", "chat", "listWebhooks", sessionId ? { sessionId } : {})] };
-    }
-    if (readFlag(args, ["--cancel"])) {
-      return { kind: "execute", label: "chat notify cancel", steps: [actionStep("result", "chat", "cancelWebhook", { sessionId: requireValue(sessionId, "sessionId") })] };
+    const list = readFlag(args, ["--list"]);
+    if (list || readFlag(args, ["--cancel"])) {
+      const target = list ? sessionId : requireValue(sessionId, "sessionId");
+      return {
+        kind: "execute",
+        label: list ? "chat notify list" : "chat notify cancel",
+        steps: [
+          ...(target ? [actionArgsListStep("summary", "chat", "getTurnStatus", [target])] : []),
+          actionStep("result", "chat", list ? "listWebhooks" : "cancelWebhook", target ? { sessionId: target } : {}),
+        ],
+      };
     }
     const url = requireValue(readValue(args, ["--url"]), "--url");
     assertChatWebhookUrl(url);
@@ -50873,6 +50879,16 @@ function summarizeExecution(args: {
         : {}),
       ...(enrichment?.timeZone !== undefined ? { timeZone: enrichment.timeZone } : {}),
     };
+  }
+
+  if (plan.label === "chat notify list" || plan.label === "chat notify cancel") {
+    const result = unwrapActionEnvelope(values.result);
+    // A hook can outlive its session. Only search elsewhere if neither is here.
+    const empty = plan.label === "chat notify list"
+      ? Array.isArray(result) && result.length === 0
+      : isRecord(result) && result.cancelled === 0;
+    if (empty && "summary" in values && unwrapActionEnvelope(values.summary) == null) chatMissedHere = true;
+    return result;
   }
 
   if (plan.label === "chat notify") {
