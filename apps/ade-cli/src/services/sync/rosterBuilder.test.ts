@@ -177,6 +177,8 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
         { ...idle, id: "middle", chatSessionId: "middle", launchedBySessionId: "lead", lastActivityAt: "2026-12-01" },
       ],
     };
+    const named = rosterChatsPage([project], { projectId: "p", ids: ["worker"] });
+    expect(named.chats.map((chat) => chat.id)).toEqual(["worker", "middle", "lead"]);
     const page = rosterChatsPage([project], { projectId: "p", limit: 1 });
     expect(page.chats.map((chat) => chat.id)).toEqual(["worker", "middle"]);
     expect(page.next?.id).toBe("worker");

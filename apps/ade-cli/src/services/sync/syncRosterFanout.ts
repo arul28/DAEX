@@ -223,7 +223,9 @@ export function rosterChatsPage(
         .slice(0, SYNC_ROSTER_CHAT_PAGE_MAX)
         .map((id) => id.trim()),
     );
-    return { projectId, chats: project.chats.filter((chat) => wanted.has(chat.id)), hasMore: false, total };
+    const chats = project.chats.filter((chat) => wanted.has(chat.id));
+    const parents = includeRosterAncestors(wanted, new Map(project.chats.map((chat) => [chat.id, chat])));
+    return { projectId, chats: [...chats, ...parents], hasMore: false, total };
   }
   const limitValue = typeof request?.limit === "number" && Number.isFinite(request.limit) ? Math.floor(request.limit) : SYNC_ROSTER_CHAT_PAGE_DEFAULT;
   const limit = Math.min(SYNC_ROSTER_CHAT_PAGE_MAX, Math.max(1, limitValue));

@@ -1166,9 +1166,11 @@ struct WorkSessionDestinationContent: View {
     let next = workChatChildRoster(
       parentId: sessionId,
       sessions: combined,
+      parentOnlySessions: chatChildRoster.parentOnlySessions,
       chatSummaries: scopedSummaries,
       archivedSessionIds: archivedIds,
       focusedMachineKey: syncService.focusedMachineKey,
+      sharedChatIds: chatChildRoster.sharedChatIds,
       now: Date()
     )
     if mergedChatChildRoster != next {

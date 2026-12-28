@@ -98,16 +98,20 @@ final class LeadThreadTests: XCTestCase {
 
   func testChildWakeUsesTheLeadTurnWithoutLosingStepsOrAnAction() throws {
     let events = [
+      #"{"type":"tool_call","tool":"Bash","args":{"command":"pwd"},"itemId":"old","turnId":"cut-off"}"#,
       #"{"type":"user_message","text":"Ready","turnId":"wake","metadata":{"spawnCompletion":{"childSessionId":"child","childTurnId":"other","childTitle":"Build","status":"completed"}}}"#,
       #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"step","turnId":"wake"}"#,
       #"{"type":"text","text":"Checking","turnId":"wake","itemId":"interim"}"#,
       #"{"type":"ade_card","variant":"cross_machine_batch_move_approval","cardId":"move","turnId":"wake","status":"pending"}"#,
-      #"{"type":"generated_media","mediaKind":"video","paths":["clip.mp4"],"itemId":"video","turnId":"wake","status":"completed"}"#,
+      #"{"type":"user_message","turnId":"wake","text":"Check issues","steerId":"scheduled","deliveryState":"queued","metadata":{"queuedWake":true}}"#,
+      #"{"type":"generated_media","mediaKind":"video","tool":"render_video","paths":["clip.mp4"],"itemId":"video","turnId":"wake","status":"completed"}"#,
+      #"{"type":"ade_card","variant":"cloud_disk_limit","cardId":"limit","turnId":"wake","state":"terminal"}"#,
+      #"{"type":"ade_card","variant":"cross_machine_move_approval","cardId":"move-one","turnId":"wake","state":"live"}"#,
       #"{"type":"text","text":"Published","turnId":"wake","itemId":"result"}"#,
       #"{"type":"done","status":"completed","turnId":"wake"}"#,
     ]
     let wire = events.enumerated().map { i, event in
-      #"{"sessionId":"lead","timestamp":"2026-12-24T10:00:0\#(i).000Z","sequence":\#(i + 1),"event":\#(event)}"#
+      #"{"sessionId":"lead","timestamp":"2026-12-24T10:00:\#(String(format: "%02d", i)).000Z","sequence":\#(i + 1),"event":\#(event)}"#
     }
     let live = try wire.map { try JSONDecoder().decode(AgentChatEventEnvelope.self, from: Data($0.utf8)) }
     let replay = parseWorkChatTranscript(wire.joined(separator: "\n"))
@@ -116,9 +120,9 @@ final class LeadThreadTests: XCTestCase {
         let snapshot = buildWorkChatTimelineSnapshot(
           transcript: Array(transcript.prefix(count)), fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
         )
-        let activity = workTurnToolActivityIndex(from: snapshot.timeline)
+        let activity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
         let lead = WorkLeadConversation(snapshot: snapshot, isStreaming: true)
-        if count == 3 { XCTAssertNotNil(activity.active) }
+        if count == 4 { XCTAssertEqual(activity.active?.members.count, 1) }
         return lead.rows(in: snapshot.timeline, toolActivity: activity).map { entry in
           switch entry.payload {
           case .message(let message): return message.markdown
@@ -128,8 +132,10 @@ final class LeadThreadTests: XCTestCase {
           }
         }
       }
-      XCTAssertEqual(rows(3), [])
-      XCTAssertEqual(rows(events.count), ["cross_machine_batch_move_approval", "generate_video", "Published"])
+      XCTAssertEqual(rows(4), [])
+      XCTAssertEqual(rows(events.count), [
+        "cross_machine_batch_move_approval", "render_video", "cloud_disk_limit", "cross_machine_move_approval", "Published",
+      ])
     }
   }
 

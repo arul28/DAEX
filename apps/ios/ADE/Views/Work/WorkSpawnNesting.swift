@@ -195,6 +195,8 @@ final class WorkSessionParents {
   /// Listed chats whose id a second project on the same computer has too.
   private let sharedChatIds: Set<String>
   private var crewLeads: [String: String?] = [:]
+  /// A roster page can only include ancestors on its own computer.
+  private(set) var missingForeignParents: [String: Set<String>] = [:]
 
   /// A row wins over a later one with the same id.
   init(
@@ -222,7 +224,15 @@ final class WorkSessionParents {
 
   /// The chat `session` reports to, or reported to before it was a peer.
   func parent(of session: TerminalSessionSummary) -> TerminalSessionSummary? {
-    chat(workOrchestrationParentId(session, summary: chatSummaries[session.id]), namedBy: session)
+    let reference = workOrchestrationParentId(session, summary: chatSummaries[session.id])
+    let parent = chat(reference, namedBy: session)
+    if parent == nil, let foreign = workParseForeignCallerSessionId(reference),
+       let id = foreign.chatSessionId, byId[id] == nil, !sharedChatIds.contains(id),
+       staysWithSpawner(session) {
+      let machine = HiddenMachineStore.fleetKey(deviceId: foreign.peerDeviceId)
+      missingForeignParents[machine, default: []].insert(id)
+    }
+    return parent
   }
 
   /// The chat that owns or started `session`. Mirrors desktop `sessionParentOrLauncherId`.
@@ -279,7 +289,11 @@ final class WorkSessionParents {
     switch workSpawnKind(session, summary: summary) {
     case .subagent: return true
     case .peer:
-      return (session.reportingTakenOver ?? (summary?.spawnKind == .peer ? summary?.reportingTakenOver : nil)) == false
+      // Roster-only, remote and recently moved rows can also lag a handover.
+      let parent = workOrchestrationParentId(session, summary: summary)
+      let samePeer = summary?.spawnKind == .peer && nonEmptyTrimmed(summary?.orchestrationParentSessionId) == parent
+      let taken = samePeer ? summary?.reportingTakenOver : nil
+      return taken != true && (session.reportingTakenOver ?? taken) == false
     default: return false
     }
   }
@@ -921,6 +935,9 @@ struct WorkNestedSubagentMark: Hashable {
 /// so a child found here opens on its own machine. Holds only this chat's
 /// children, so churn elsewhere in the list leaves it equal.
 struct WorkChatChildRoster: Equatable {
+  /// Reused when Chat Info adds lane rows. Never display these as children.
+  var parentOnlySessions: [TerminalSessionSummary] = []
+  var sharedChatIds: Set<String> = []
   /// Every session the nesting index files under this chat (grandchildren
   /// included), in filing order. The Work list leaves them out, so Chat Info
   /// is where they are reached. Mirrors desktop `filedSubagentsOf`.
@@ -983,6 +1000,7 @@ func workParentChatRowId(_ parentId: String?) -> String? {
 func workChatChildRoster(
   parentId: String,
   sessions: [TerminalSessionSummary],
+  parentOnlySessions: [TerminalSessionSummary] = [],
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String> = [],
   focusedMachineKey: String?,
@@ -993,7 +1011,7 @@ func workChatChildRoster(
   // The list's own calculation over the same rows: what the list hides under
   // this chat is here, and nothing is in neither.
   let parentage = WorkSessionParents(
-    sessions: sessions,
+    sessions: sessions + parentOnlySessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
     focusedMachineKey: focusedMachineKey,
@@ -1065,6 +1083,8 @@ func workChatChildRoster(
       && (isCrew($0) || parentage.parent(of: $0)?.id == parentId) }
     .sorted(by: workNestedChildSort)
   return WorkChatChildRoster(
+    parentOnlySessions: parentOnlySessions,
+    sharedChatIds: sharedChatIds,
     filed: filed,
     managed: managed,
     childrenById: childrenById,

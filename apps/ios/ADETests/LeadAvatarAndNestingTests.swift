@@ -277,6 +277,15 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(index.nestedChildToRootParentId["child-remote-ref"], "lead-1")
     XCTAssertFalse(index.nestedChildIds.contains("child-other-computer"))
 
+    // Missing remote ancestors are requested by id on the named machine.
+    // A worker with no confirmed parent remains reachable in Work.
+    let partial = buildWorkRootSessionPresentation(
+      sessions: [remoteRefLeadChild], optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+      selectedStatus: .all, selectedLaneId: "all", searchText: "", organization: .byLane, orderedLanes: []
+    )
+    XCTAssertEqual(partial.missingForeignParents, ["machine:mac-studio": ["lead-1"]])
+    XCTAssertTrue(partial.topLevelDisplaySessionIds.contains(remoteRefLeadChild.id))
+
     // Non-Lead must NOT tuck cross-lane children
     XCTAssertFalse(index.nestedChildIds.contains("child-reg-cross"))
   }
@@ -352,6 +361,12 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     }
     XCTAssertEqual(handover(false, true), true)
     XCTAssertEqual(handover(true, false), true)
+    let projectedPeer = roster.chats[0].asTerminalSessionSummary(laneName: "L")
+    let taken = workChatChildRoster(
+      parentId: lead.id, sessions: [lead, cli, projectedPeer], chatSummaries: [worker.id: summary],
+      focusedMachineKey: nil, now: Date()
+    )
+    XCTAssertFalse(taken.managedIds.contains(worker.id))
     var saved = cli
     saved.id = cloudSessionCopyRowId(machineKey: "machine-a", sessionId: cli.id)
     XCTAssertEqual(owner(saved), lead.id)
@@ -372,16 +387,23 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       title: "CLI", provider: "claude", model: nil, toolType: "claude", status: .idle
     ))
     let projection = overlayActiveProjectRoster(localSessions: [lead, worker], localLanes: [], roster: roster)
-    func topLevel(_ search: String) -> Set<String> {
+    func list(_ search: String) -> WorkRootSessionPresentation {
       buildWorkRootSessionPresentation(
         sessions: projection.sessions, parentOnlySessions: projection.parentOnlySessions,
         optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
         selectedStatus: .all, selectedLaneId: "all", searchText: search,
         organization: .byLane, orderedLanes: []
-      ).topLevelDisplaySessionIds
+      )
     }
-    XCTAssertEqual(topLevel(""), [lead.id])
-    XCTAssertEqual(topLevel("Chat"), [lead.id, worker.id])
+    let work = list("")
+    XCTAssertEqual(work.topLevelDisplaySessionIds, [lead.id])
+    let info = workChatChildRoster(
+      parentId: lead.id, sessions: work.mergedSessions, parentOnlySessions: work.parentOnlySessions,
+      chatSummaries: [:], focusedMachineKey: nil, now: Date()
+    )
+    XCTAssertEqual(info.managed.map(\.id), [worker.id])
+    XCTAssertNil(info.childrenById[cli.id])
+    XCTAssertEqual(list("Chat").topLevelDisplaySessionIds, [lead.id, worker.id])
   }
 
   func testLeadThatAnOlderHostSettledKeepsItsWholeCrew() {

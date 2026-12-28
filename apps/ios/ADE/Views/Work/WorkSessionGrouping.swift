@@ -267,6 +267,8 @@ func workListSectionIds(_ groups: [WorkSessionGroup]) -> [WorkSessionGroup] {
 }
 
 struct WorkRootSessionPresentation: Equatable {
+  /// Chat Info must be able to trace every row hidden from Work.
+  let parentOnlySessions: [TerminalSessionSummary]
   let mergedSessions: [TerminalSessionSummary]
   /// The newest copy of every row. Rows draw from here, so what a row says
   /// changes at once also while its place is held (`keepingPlaces`).
@@ -320,6 +322,7 @@ struct WorkRootSessionPresentation: Equatable {
   var savedModelById: [String: String] = [:]
   /// `WorkRemoteMachineMerge.sharedChatIds`, for Chat Info's own calculation.
   var sharedChatIds: Set<String> = []
+  var missingForeignParents: [String: Set<String>] = [:]
   private var renderSignature: Int
   /// Which rows and sections there are, and in what order; nothing about what
   /// they say.
@@ -327,6 +330,7 @@ struct WorkRootSessionPresentation: Equatable {
 
   init(
     mergedSessions: [TerminalSessionSummary],
+    parentOnlySessions: [TerminalSessionSummary] = [],
     displaySessions: [TerminalSessionSummary],
     displaySessionIds: Set<String>,
     topLevelDisplaySessionIds: Set<String>,
@@ -355,6 +359,7 @@ struct WorkRootSessionPresentation: Equatable {
     self.effectiveChatSummariesById = effectiveChatSummariesById
     self.archivedSessionIds = archivedSessionIds
     self.mergedSessions = mergedSessions
+    self.parentOnlySessions = parentOnlySessions
     self.rowById = Dictionary(mergedSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     self.displaySessions = displaySessions
     self.displaySessionIds = displaySessionIds
@@ -430,6 +435,8 @@ struct WorkRootSessionPresentation: Equatable {
 
   static func == (lhs: WorkRootSessionPresentation, rhs: WorkRootSessionPresentation) -> Bool {
     lhs.renderSignature == rhs.renderSignature && lhs.archivedSessionIds == rhs.archivedSessionIds
+      && lhs.parentOnlySessions == rhs.parentOnlySessions && lhs.sharedChatIds == rhs.sharedChatIds
+      && lhs.missingForeignParents == rhs.missingForeignParents
   }
 }
 
@@ -856,8 +863,9 @@ func buildWorkRootSessionPresentation(
     now: now
   )
 
-  return WorkRootSessionPresentation(
+  var presentation = WorkRootSessionPresentation(
     mergedSessions: mergedSessions,
+    parentOnlySessions: parentOnlySessions,
     displaySessions: displaySessions,
     displaySessionIds: displaySessionIds,
     topLevelDisplaySessionIds: topLevelDisplaySessionIds,
@@ -894,6 +902,9 @@ func buildWorkRootSessionPresentation(
       chatSummaries: chatSummaries
     )
   )
+  presentation.missingForeignParents = parentage.missingForeignParents
+  presentation.sharedChatIds = sharedChatIds
+  return presentation
 }
 
 private func workRootSessionPresentationRenderSignature(

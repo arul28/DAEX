@@ -5064,6 +5064,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   var userMessageWrittenByAde: Bool = false
   /// A child result carries its own turn id. Keep the enclosing wake on the parent too.
   var userMessageTurnId: String? = nil
+  /// The host can name the same generated result after any provider tool.
+  var isGeneratedMedia = false
   /// True for a `user_message` that DAEX or another agent put in the chat: its
   /// queued form is not the person's (`derivePendingWorkSteers`).
   var userMessageIsAutomatic: Bool = false
@@ -5476,6 +5478,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     stopSource = rawEvent?.stopSource
     stopReason = rawEvent?.stopReason
     userMessageTurnId = rawEvent?.type == "user_message" ? rawEvent?.turnId : nil
+    isGeneratedMedia = rawEvent?.type == "generated_media"
     userMessageWrittenByAde = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAdeAuthor == true
     userMessageIsAutomatic = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAutomatic == true
     userMessageFromSideChat = rawEvent?.type == "user_message" && rawEvent?.metadataMarksSideChat == true

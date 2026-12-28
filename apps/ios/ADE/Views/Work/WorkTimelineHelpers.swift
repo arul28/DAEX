@@ -209,6 +209,7 @@ struct WorkTimelineSignatureFold {
     hasher.combine(envelope.leadInternal)
     hasher.combine(envelope.leadUserUpdate)
     hasher.combine(envelope.userMessageTurnId)
+    hasher.combine(envelope.isGeneratedMedia)
     hasher.combine(envelope.userMessageWrittenByAde)
     hasher.combine(envelope.doneQuiet)
     combineWorkChatEventSignature(envelope.event, into: &hasher)
@@ -2286,7 +2287,8 @@ struct WorkLeadTurns: Equatable {
         if liveCandidate == id { liveCandidate = nil }
         continue
       case .userMessage(_, _, _, _, let deliveryState, _):
-        guard deliveryState != "unprocessed" else { continue }
+        // A queued message borrows the running turn's ID until it is delivered.
+        guard deliveryState?.lowercased() != "unprocessed", deliveryState?.lowercased() != "queued" else { continue }
         if envelope.userMessageWrittenByAde || envelope.leadInternal || envelope.userMessageProvenance?.source == .agent {
           background.insert(id)
         } else if envelope.userMessageProvenance == nil {
@@ -2346,7 +2348,11 @@ private func workLeadTimelineEntries(_ entries: [WorkTimelineEntry]) -> [WorkTim
       case "proof_artifact", WorkDevicePickFacts.variant, WorkApplePhoneLink.variant, WorkMcpAppLimits.cardVariant,
            cloudTierRequestVariant:
         return true
-      case "claude_session_quota", "cloud_disk_limit", "cloud_disk_grow", "cross_machine_batch_move_approval":
+      case "cloud_disk_limit":
+        return true
+      case "cloud_disk_grow":
+        return !card.isTerminal || card.rows.contains { $0.icon == .fail }
+      case "claude_session_quota", "cross_machine_move_approval", "cross_machine_batch_move_approval":
         return !card.isTerminal
       case cloudSponsoredPickVariant:
         return !inQuietTurn
@@ -2363,13 +2369,15 @@ private func workLeadTimelineEntries(_ entries: [WorkTimelineEntry]) -> [WorkTim
 
 /// Keep finished media separate from the steps that produced it.
 private func workLeadMediaResult(_ card: WorkToolCardModel) -> Bool {
-  card.status != .running && ["image_generation", "generate_video", "generate_3d_model"].contains(card.toolName)
+  card.status != .running && (card.isGeneratedMedia || card.toolName == "image_generation")
 }
 
 private func workLeadShowsCard(_ card: WorkEventCardModel, quiet: Bool) -> Bool {
   switch card.kind {
   case "error", "question", "permission", "approval", "planApproval", "codexRecovery", "rootFullAccess", "resetCredit":
     return true
+  case "codexRecoveryReceipt":
+    return card.tint == .danger
   case "autoApproval":
     return card.autoReview?.blocked == true
   case "contextCompact":
@@ -2414,7 +2422,7 @@ struct WorkLeadConversation {
       guard case .message(let message) = entry.payload else { continue }
       if message.role.lowercased() == "user" {
         // An optimistic echo can arrive while a scheduled check is still writing.
-        if !entry.id.hasPrefix("echo-") && message.deliveryState != "unprocessed" && message.deliveryState != "sending" {
+        if !entry.id.hasPrefix("echo-"), !["sending", "queued", "unprocessed"].contains(message.deliveryState?.lowercased() ?? "") {
           owesReply = true
         }
         continue
@@ -3924,6 +3932,10 @@ func collapseConsecutiveWorkToolEntries(_ entries: [WorkTimelineEntry], isLead: 
       flushCluster()
       result.append(entry)
     } else if workToolGroupMember(from: entry) != nil {
+      // A sleeping host can drop a done event between two hidden wake prompts.
+      if isLead, let previous = cluster.last?.turnId, let next = entry.turnId, previous != next {
+        flushCluster()
+      }
       // If we had buffered soft-break events between the previous cluster and
       // this new tool entry, flush them now so they land before the new group
       // rather than being absorbed into it.

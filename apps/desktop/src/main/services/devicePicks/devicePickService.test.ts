@@ -270,6 +270,8 @@ describe("the person's device pick", () => {
     await (await at.card()).answer(null);
     await expect(declined).resolves.toBe("device_pick_no");
     for (const message of [
+      "You said ‘use Cloud iPhone’. I declined.", "Why are you showing me this again?",
+      "I said no. Why did this come back?", "The instructions say: use Cloud iPhone.",
       "Why are you asking me? Didn't I say use my Mac Studio?", "Why did you ask again?", "Stop asking me",
       "Didn't I already tell you to use Mac Studio?", "Why did that popup show up?", "I already said not Cloud iPhone",
     ]) {
@@ -279,10 +281,17 @@ describe("the person's device pick", () => {
     await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_no");
     await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     expect(at.cards).toHaveLength(2);
+    expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toBeNull();
+    // A new request can reopen the question. A declined price is never reused.
+    at.service.host.onPersonMessage("main", "Use Cloud iPhone for this lane");
+    expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toBeNull();
+    const renewed = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(null);
+    await expect(renewed).resolves.toBe("device_pick_no");
     // Their next message can name the place itself, and that is the answer.
     at.service.host.onPersonMessage("main", "ok use the mac studio");
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
-    expect(at.cards).toHaveLength(2);
+    expect(at.cards).toHaveLength(3);
     // Asking to change and getting a No holds even the old saved place until the person writes again.
     await expect(at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "Old Mac" })).rejects.toThrow(/Mac Studio/);
     const changeAsk = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "cloud" });
@@ -328,7 +337,7 @@ describe("the person's device pick", () => {
       // Conditional or withheld approval never approves spend.
       "Use the cloud iPhone, but only if it costs no credits", "Use the cloud iPhone for tests, but wait for my approval.",
       // Small talk is no yes to a price.
-      "ok", "sure",
+      "ok", "sure", "You said ‘use Cloud iPhone’. I declined.", "You told me to use Cloud iPhone.",
     ]) at.service.host.onPersonMessage("main", text);
     // A yes to the agent's own question (even one mentioning iPhone) is not a yes to the card.
     at.service.host.onPersonMessage("main", "yes", "Should I also delete the old tests?");

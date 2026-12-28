@@ -95,6 +95,7 @@ enum WorkToolCardStatus: String, Equatable {
 }
 
 struct WorkToolCardModel: Identifiable, Hashable {
+  var isGeneratedMedia = false
   let id: String
   let toolName: String
   let status: WorkToolCardStatus
@@ -3008,6 +3009,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var userMessageWrittenByAde = false
   /// A child result carries its own turn id. Keep the enclosing wake on the parent too.
   var userMessageTurnId: String? = nil
+  /// The host can name the same generated result after any provider tool.
+  var isGeneratedMedia = false
   /// True for a user message that DAEX or another agent put in the chat.
   var userMessageIsAutomatic = false
   /// True for a user message a side chat sent to this chat (`metadata.sideChat`).

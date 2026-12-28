@@ -1326,6 +1326,7 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           ? optionalString(eventDict["steerId"]) ?? optionalString(eventDict["steer_id"])
           : nil
       )
+      parsed.isGeneratedMedia = type == "generated_media"
       if type == "text" {
         parsed.assistantMessageReactionKey = workAssistantMessageReactionKey(
           messageId: eventDict["messageId"] as? String,

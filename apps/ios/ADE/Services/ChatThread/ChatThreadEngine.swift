@@ -803,7 +803,7 @@ actor ChatThreadEngine {
     // `buildWorkChatTimelineSnapshot`, so every change takes it.
     if timelineWork == .rebuild {
       rebuildTimeline()
-      toolActivity = workTurnToolActivityIndex(from: snapshot.timeline)
+      toolActivity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
     }
 
     // 3. Presentation + frame.

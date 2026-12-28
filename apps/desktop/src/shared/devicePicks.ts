@@ -468,7 +468,7 @@ function ordersPlace(clause: readonly string[], option: TypedPickOption): boolea
 export function readTypedDevicePick(message: string, options: readonly TypedPickOption[]): TypedPickAnswer | null {
   const usable = options.filter((option) => !option.unavailable && option.id !== "check-again");
   const text = plain(message);
-  if (!text || !usable.length || text.length > 2_000 || text.includes("?") || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
+  if (!text || !usable.length || text.length > 2_000 || discussesDevicePick(message) || /[?？]/.test(text) || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
   const scope = typedScope(text);
   // "use my @mac:<key>": the mention names the computer exactly.
   if (/@mac(?:hine)?:/.test(text)) {
@@ -512,20 +512,25 @@ export function isTypedNo(message: string): boolean {
   return /^(?:no|nope|nah|no thanks?|no thank you|not now|dont)[\s.!]*$/.test(plain(message));
 }
 
-/** Asking why a device prompt appeared doesn't lift an earlier No. This
- * check can only keep a refusal, never select a device or grant permission. */
-export function keepsDevicePickRefusal(message: string): boolean {
+/** Discussion of a prior choice isn't an answer, including when a quoted
+ * instruction would be a complete answer on its own. Check before plain()
+ * removes apostrophes and the order parser splits the message into clauses. */
+function discussesDevicePick(message: string): boolean {
+  return /["“”‘`]|(?:^|\s)'[^'\n]+'/.test(message)
+    || /\b(?:said|told|says?|declined?|rejected?|refused?|didnt|wasnt|already asked)\b/.test(plain(message));
+}
+
+/** A retry only releases the hold. It cannot approve a place or price. */
+export function requestsDevicePickRetry(message: string): boolean {
+  if (discussesDevicePick(message)) return false;
   const text = plain(message);
-  if (isTypedNo(text)) return true;
-  // Only an explicit request to reopen the picker can override a complaint
-  // in the same message. This lets a new card be shown, never answers it.
-  if (/(?:^|[.!?？\n]\s*)(?:(?:please|go ahead and|can you|could you)\s+)?(?:show|open|reopen) (?:me )?(?:the )?(?:picker|card|dialog)\b/.test(text)) return false;
-  const refersToDevice = /\b(?:mac(?:book)?|ipad|iphone|cloud|device|machine|computer|simulator|emulator|android|windows|linux|picker)\b/.test(text);
-  if (refersToDevice && (/\b(?:didnt i|did i not) (?:already )?(?:say|tell you|choose|pick)\b/.test(text)
-    || /\bi already (?:said|told you|chose|picked)\b/.test(text))) return true;
-  return /\b(?:stop|quit|dont|do not|never)\s+(?:keep\s+)?(?:ask|prompt|show)(?:ing)?\b/.test(text)
-    || /\b(?:why|how come)\b[^.!?？\n]{0,80}\b(?:ask(?:ing|ed)?|prompt(?:ing|ed)?|picker|card|pop[ -]?up|dialog)\b/.test(text)
-    || /\b(?:asked|prompted|asking|prompting)\s+(?:me\s+)?again\b/.test(text);
+  if (NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return false;
+  return text.split(/[.!?,？\n]+/).some((part) => {
+    const request = part.trim().replace(/^(?:(?:please|go ahead and|can you|could you|ok|okay|yes|just)\s+)+/, "");
+    return /^(?:show|open|reopen) (?:me )?(?:the )?(?:picker|card|dialog)\b/.test(request)
+      || /^(?:try again|retry|go ahead|proceed)(?: please| now)?$/.test(request)
+      || /^(?:run|build|test|do) (?:it|them|the tests|the app) (?:now|again)\b/.test(request);
+  });
 }
 
 /**
@@ -534,7 +539,7 @@ export function keepsDevicePickRefusal(message: string): boolean {
  */
 export function readTypedMachineOrder(message: string): string | null {
   const text = plain(message);
-  if (!text.includes("@mac") || text.includes("?") || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
+  if (!text.includes("@mac") || discussesDevicePick(message) || /[?？]/.test(text) || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
   const keys = new Set([...text.matchAll(/@mac(?:hine)?:([0-9a-f]{16,64})/g)].map((match) => match[1]!));
   if (keys.size !== 1) return null;
   return /\b(?:use|switch to|move to|(?:run|build|test|do)(?: \w+){0,4} on)\b(?:\s+\w+){0,3}\s*@mac(?:hine)?:/.test(text) ? [...keys][0]! : null;

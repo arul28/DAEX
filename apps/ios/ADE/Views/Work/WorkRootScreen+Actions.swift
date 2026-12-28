@@ -2504,7 +2504,6 @@ func workPrepareAndBuildRootSessionPresentation(
     focusedMachineKey: input.focusedMachineKey,
     sharedChatIds: remoteMerge.sharedChatIds
   )
-  presentation.sharedChatIds = remoteMerge.sharedChatIds
   for chat in input.activeRoster?.chats ?? [] where effectiveChatSummaries[chat.id] == nil {
     presentation.savedModelById[chat.id] = chat.model
   }

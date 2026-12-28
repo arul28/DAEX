@@ -52,7 +52,7 @@ import {
   devicePickPriceWords,
   isDevicePickScope,
   isTypedNo,
-  keepsDevicePickRefusal,
+  requestsDevicePickRetry,
   machinePlace,
   normalizeDevicePlace,
   placeMachineKey,
@@ -978,11 +978,25 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     for (const kind of DEVICE_PICK_KINDS) {
       const key = keyOf(root, kind);
       const held = heldAnswer(root, kind);
-      // A question about the prompt isn't a request to retry. Keep the veto
-      // for helpers and saved choices as well as the chat that got the card.
-      if (held?.state === "no" && !orderedKey && keepsDevicePickRefusal(text)) continue;
+      const target: DevicePickTarget = { kind, chatSessionId: sessionId, laneId: chats.laneOf(sessionId) };
+      const last = lastAsked.get(key);
+      const recent = last && now() - last.at < TYPED_AFTER_CLOSE_MS ? last : null;
+      // No card open: only the place's own name, or an order that names one computer, counts.
+      const typed = recent && (held?.state === "no" || !store.resolve(target))
+        ? readTypedDevicePick(text, typedOptions(recent.places.map((entry) => entry.option), false))
+        : null;
+      const said = recent && typed ? recent.places.find((entry) => entry.option.id === typed.optionId) : null;
+      // A refusal is shared with helpers. Discussing it or quoting an old
+      // order must not reopen the picker or restore a wider paid choice.
+      if (held?.state === "no" && !orderedKey && !said && !requestsDevicePickRetry(text)) continue;
       clearHold(root, kind);
       settled.delete(key);
+      // A declined card cannot supply a price for a later typed request.
+      // Let the next use confirm the current price with a fresh card.
+      if (held?.state === "no") {
+        lastAsked.delete(key);
+        if (said?.option.requiresSpendConsent) continue;
+      }
       const card = openCard(root, kind);
       if (card) {
         const typed = readTypedDevicePick(text, typedOptions(card.card.options, !elsewhere));
@@ -993,12 +1007,6 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
         }
         continue;
       }
-      const target: DevicePickTarget = { kind, chatSessionId: sessionId, laneId: chats.laneOf(sessionId) };
-      const last = lastAsked.get(key);
-      const recent = last && now() - last.at < TYPED_AFTER_CLOSE_MS ? last : null;
-      // No card open: only the place's own name, or an order that names one computer, counts.
-      const typed = recent && !store.resolve(target) ? readTypedDevicePick(text, typedOptions(recent.places.map((entry) => entry.option), false)) : null;
-      const said = recent && typed ? recent.places.find((entry) => entry.option.id === typed.optionId) : null;
       if (said && typed) {
         named.push(() => {
           const saved = savePick(target, said, typed.scope ?? defaultDevicePickScope(kind, Boolean(target.laneId)));

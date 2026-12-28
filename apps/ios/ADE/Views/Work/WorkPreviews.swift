@@ -845,7 +845,7 @@ func workPreviewThreadModel(
     usageLimitTurnId: nil,
     isLead: isLead
   )
-  let toolActivity = workTurnToolActivityIndex(from: snapshot.timeline)
+  let toolActivity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
   let presentation = makeWorkTimelinePresentation(
     timeline: isLead ? snapshot.timeline : workPresentedTimelineEntries(snapshot.timeline, provider: provider, toolActivity: toolActivity),
     visibleCount: workTimelinePageSize,
