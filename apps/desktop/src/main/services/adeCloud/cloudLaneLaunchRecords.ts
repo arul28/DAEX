@@ -17,6 +17,8 @@ import { getErrorMessage } from "../shared/utils";
  */
 
 export type CloudLaneLaunchRecord = {
+  /** Sign-in exposed the machine key before the account row was joined and named. */
+  pendingJoin?: boolean;
   v: 1;
   /** Always carries `cloud`. After the hand-off, the computer's brain's snapshot as last seen. */
   snapshot: ChatLaunchSnapshot & { cloud: NonNullable<ChatLaunchSnapshot["cloud"]> };

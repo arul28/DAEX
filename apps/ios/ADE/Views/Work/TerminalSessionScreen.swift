@@ -1013,6 +1013,7 @@ private struct TerminalSignInHold: View {
   let instanceId: String?
   let onReleased: (_ signedIn: Bool) -> Void
   @State private var showingSignIn = false
+  @State private var savedClaudeKey = false
   @State private var releasing = false
   @State private var problem: String?
 
@@ -1037,6 +1038,7 @@ private struct TerminalSignInHold: View {
         Text("Continue on \(machine) to open this session.").font(.caption)
       } else {
         if let problem { Text(problem).font(.caption).foregroundStyle(ADEColor.warningText) }
+        if savedClaudeKey { Text("API key saved. This terminal still needs its Claude login.").font(.caption) }
         HStack {
           if provider == "claude" {
             if problem != nil {
@@ -1070,7 +1072,7 @@ private struct TerminalSignInHold: View {
     .sheet(isPresented: $showingSignIn) {
       if let host {
         if provider == "claude" {
-          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId) { _ in
+          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId, onKeySaved: { savedClaudeKey = true }) { _ in
             release(signedIn: true)
           }
         } else {

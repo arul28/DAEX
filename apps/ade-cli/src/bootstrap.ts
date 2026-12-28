@@ -582,14 +582,18 @@ const CLOUD_TURN_SIGN_IN_WAIT_MS = 30_000;
  * `CLOUD_TURN_SIGN_IN_WAIT_MS`. Signed in, or a provider ADE can't tell,
  * costs one local check.
  */
-function ensureCloudTurnSignIn(vault: AccountVaultStore | null): (provider: string, modelId?: string | null) => Promise<void> {
+function ensureCloudTurnSignIn(vault: AccountVaultStore | null): (
+  provider: string, modelId?: string | null, route?: import("./services/account/cloudLaunchSignInWait").LaunchRoute | null,
+) => Promise<void> {
   let providerReady: import("./services/account/cloudLaunchSignInWait").ProviderReady | null = null;
-  return async (provider, modelId) => {
+  return async (provider, modelId, route) => {
     if (!providerReady) {
       const { createBrainProviderReady } = await import("./services/account/cloudLaunchSignInWait");
       providerReady = createBrainProviderReady(process.env);
     }
-    if ((await providerReady(provider, { model: modelId ?? null })) !== "missing") return;
+    if ((await providerReady(provider, {
+      model: modelId ?? null, presetId: route?.presetId, credentialId: route?.credentialId, instanceId: route?.instanceId,
+    })) !== "missing") return;
     const pull = (async () => {
       await vault?.sync();
       const { providerLoginSync } = await import("../../desktop/src/main/services/providerLogins/providerLoginSync");

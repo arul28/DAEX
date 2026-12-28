@@ -343,7 +343,10 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
    */
   function assertLifecycleAvailable(command: string): void {
     if (client.getStatus().state !== "connected") throw SessionLifecycleUnavailableError.disconnected();
-    if (!commands.hasAction(command)) throw SessionLifecycleUnavailableError.unsupported();
+    if (!commands.hasAction(command)) {
+      if (command === "work.releaseSignInHold") throw new Error("Update DAEX on this computer to resume the CLI after sign-in.");
+      throw SessionLifecycleUnavailableError.unsupported();
+    }
   }
 
   /**

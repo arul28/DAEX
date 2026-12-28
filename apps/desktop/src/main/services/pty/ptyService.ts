@@ -94,7 +94,7 @@ import { noteLiveTurn, plannedStopRecordedFor, registerPlannedStopCliSource } fr
 import { trackedCliReopensAfterRestart } from "../../../shared/cliChildSession";
 import { CLI_NOT_REOPENED_NOTICE, isCliRestartMessage } from "../../../shared/chatAutoResume";
 import { createCliTurnRecorder, recordCliSessionsToReopen, resetCliCrashReopenCount, type CliReopenEntry } from "./cliReopenAfterRestart";
-import { createAuthTerminals, denyAuthTerminal, newAuthTerminalId } from "./authTerminals";
+import { createAuthTerminals, denyAuthTerminal } from "./authTerminals";
 import { ensureNodePtySpawnHelperExecutable } from "./nodePtySpawnHelper";
 import { CODEX_LARGE_PASTE_CHARS, codexComposerPasteState } from "./codexPasteSubmit";
 import { remoteWorkLaneIdFor } from "../remoteWork/remoteWorkCopyService";
@@ -203,7 +203,7 @@ import {
   resolveWindowsShellKind,
 } from "../../../shared/cliLaunch";
 import { buildAdeRuntimeSocketEnv } from "../../../shared/adeCliGuidance";
-import { resolveTrackedCliPreset } from "../chat/harnessPresetLaunch";
+import { harnessPreflightEnv, resolveTrackedCliPreset } from "../chat/harnessPresetLaunch";
 import { prepareHarnessLaunch } from "../chat/harnessLaunchPrepare";
 import {
   cmdLineCannotCarryArg,
@@ -1074,6 +1074,8 @@ type PtySignInHold = {
 };
 
 type PtyEntry = CliPromptDraft & {
+  /** Captures the live process route only. Never persist launch credentials. */
+  checkAutomationInput?: () => Promise<void>;
   /** Set only by the private login path, never caller-supplied PtyCreateArgs. */
   authOnly?: boolean;
   pty: IPty;
@@ -10397,6 +10399,12 @@ export function createPtyService({
   };
 
   const service = {
+    async checkAutomationInput(target: { ptyId: string } | { sessionId: string }): Promise<void> {
+      const entry = "ptyId" in target ? ptys.get(target.ptyId) : liveEntryBySessionId(target.sessionId)?.[1];
+      if (!entry) throw new Error("The terminal is no longer running.");
+      await entry.checkAutomationInput?.();
+    },
+
     async waitForResumeTargetBackfill(sessionId: string): Promise<void> {
       const work = transcriptDependentWorkBySession.get(sessionId.trim());
       if (work) await work;
@@ -10470,17 +10478,9 @@ export function createPtyService({
         authOnly?: boolean;
       } = {},
     ): Promise<PtyCreateResult> {
-      // createAuthTerminal always builds a lane-free request. Its pinned Claude
-      // process uses the private exchange, never Work's stream or session map.
-      // An internal Work login for a specific lane retains the untracked PTY
-      // lifecycle, but gets the same RPC protection and no caller-supplied argv.
       if (internal.authOnly) {
-        if (!args.laneId) return authTerminals.create(args);
-        const { laneId, title, cols, rows, toolType } = args;
-        if (toolType !== "claude" && toolType !== "codex") throw new Error("Unsupported sign-in provider.");
-        if (args.sessionId) throw new Error("A private sign-in needs its own terminal.");
-        args = { laneId, title, cols, rows, toolType, tracked: false,
-          command: toolType, args: toolType === "claude" ? ["auth", "login"] : ["login"] };
+        if (args.laneId || args.sessionId) throw new Error("A private sign-in cannot be attached to Work.");
+        return authTerminals.create(args);
       }
       denyAuthTerminal(args);
       const signInRelaunch = internal.signInRelaunch ?? null;
@@ -10594,6 +10594,25 @@ export function createPtyService({
       if (existingSession && !existingSession.tracked) {
         throw ptySendPreDeliveryError(`Terminal session '${requestedSessionId}' is not tracked and cannot be resumed.`);
       }
+      const metadata = args.resumeMetadata ?? existingSession?.resumeMetadata;
+      const parts = {
+        directCommand: effectiveArgs.command ?? "", directArgs: effectiveArgs.args ?? [],
+        startupCommand: effectiveArgs.startupCommand ?? "",
+      };
+      const guardedProviders = (["claude", "codex"] as const).filter(provider =>
+        provider === runtimeCliLaunch?.provider || provider === providerFromTool(args.toolType)
+        || provider === providerFromTool(existingSession?.toolType) || provider === metadata?.provider
+        || launchNamesProviderCli(parts, pinnedCliBinaries(provider)));
+      const automated = args.automationId || runtimeCliLaunch?.automationId || internal.wake?.automationRun;
+      // The materialized launch already carries its own named home or preset.
+      // A bare command inherits the shell environment, never the Settings default.
+      const checkRoute = async (env: NodeJS.ProcessEnv) => {
+        for (const provider of guardedProviders) {
+          const { unattendedSubscriptionTurnRefusal } = await import("../bots/unattendedClaude");
+          const refusal = await unattendedSubscriptionTurnRefusal(provider, env, worktreePath);
+          if (refusal) throw new Error(refusal);
+        }
+      };
       // A fresh run (App Control's relaunch in an ended shell) is a new process,
       // not a resume: it keeps no prior end state and gets its own start time.
       const freshRun = args.freshRun === true && Boolean(existingSession);
@@ -10612,6 +10631,7 @@ export function createPtyService({
       const liveAttachedEntry = existingSession ? liveEntryBySessionId(existingSession.id) : null;
       if (existingSession && liveAttachedEntry) {
         const [attachedPtyId, attachedEntry] = liveAttachedEntry;
+        if (automated) await attachedEntry.checkAutomationInput?.();
         if (chatSessionId) {
           attachedEntry.chatSessionId = chatSessionId;
           setBoundedMapEntry(
@@ -10648,11 +10668,23 @@ export function createPtyService({
         };
       }
 
-      const ptyId = internal.authOnly ? newAuthTerminalId() : randomUUID();
-      const sessionId = internal.authOnly ? newAuthTerminalId() : existingSession?.id ?? (requestedSessionId || randomUUID());
+      // A shell a chat or terminal on another machine runs in its work copy
+      // here (`pty.create` with `remoteWork`, owned by `remote:<device>:<chat>`
+      // or `remote:<device>:terminal`). Its row sits in the primary lane, but
+      // the primary lane's ports and host name are not the copy's. The copy is
+      // keyed by the whole owner id, as the work copy service keys it.
+      const workCopyOwnerId = args.allowExternalCwd && chatSessionId && parseForeignCallerSessionId(chatSessionId)
+        ? chatSessionId
+        : null;
+      const workCopyShell = workCopyOwnerId != null;
+      const preflightLaneEnv = automated && guardedProviders.length && !workCopyShell
+        ? (await getLaneRuntimeEnv?.(laneId)) ?? {} : undefined;
+      if (automated && guardedProviders.length) await checkRoute({ ...process.env, ...preflightLaneEnv, ...effectiveArgs.env });
+      const ptyId = randomUUID();
+      const sessionId = existingSession?.id ?? (requestedSessionId || randomUUID());
       const startedAt = new Date().toISOString();
       // Sign-in terminals never create tracked transcripts or uploadable CLI copies.
-      const tracked = !internal.authOnly && (existingSession?.tracked ?? args.tracked !== false);
+      const tracked = existingSession?.tracked ?? args.tracked !== false;
       const toolTypeHint = normalizeToolType(args.toolType ?? existingSession?.toolType ?? null);
       // Reaching here always spawns a NEW PTY/process — the live-attach case
       // returned above — so resuming a tracked CLI session whose PTY is gone
@@ -11022,16 +11054,7 @@ export function createPtyService({
         ? effectiveArgs.args.filter((value): value is string => typeof value === "string")
         : [];
 
-      // A shell a chat or terminal on another machine runs in its work copy
-      // here (`pty.create` with `remoteWork`, owned by `remote:<device>:<chat>`
-      // or `remote:<device>:terminal`). Its row sits in the primary lane, but
-      // the primary lane's ports and host name are not the copy's. The copy is
-      // keyed by the whole owner id, as the work copy service keys it.
-      const workCopyOwnerId = args.allowExternalCwd && chatSessionId && parseForeignCallerSessionId(chatSessionId)
-        ? chatSessionId
-        : null;
-      const workCopyShell = workCopyOwnerId != null;
-      const laneRuntimeEnv = workCopyShell ? {} : (await getLaneRuntimeEnv?.(laneId)) ?? {};
+      const laneRuntimeEnv = workCopyShell ? {} : preflightLaneEnv ?? (await getLaneRuntimeEnv?.(laneId)) ?? {};
       try {
         internal.beforeLaunch?.();
       } catch (error) {
@@ -12064,8 +12087,8 @@ export function createPtyService({
       // sent now (DAEX's own reopen message, a later prompt) never names it.
       const cliTitleLockedAtLaunch = Boolean(existingSession && !freshRun && cliSessionHasFirstPromptTitle(existingSession));
       const entry: PtyEntry = {
-        authOnly: internal.authOnly,
         pty,
+        checkAutomationInput: guardedProviders.length ? () => checkRoute(launchEnv) : undefined,
         laneId,
         laneWorktreePath: worktreePath,
         boundCwd: cwd,
@@ -13350,7 +13373,7 @@ export function createPtyService({
                   watchFirstMessageRefusal(entry, ptyId, provider, line, wake?.automationRun ? null : {
                     prompt: inputText,
                     provider,
-                    resume: () => service.sendToSession({ sessionId, text: inputText }, wake, cliOrigin),
+                    resume: () => service.sendToSession({ ...args, sessionId, text: inputText }, wake, cliOrigin),
                     submit: (expectedEntry) => writeSubmittedText(sessionId, inputText, provider, { expectedEntry }),
                   });
                 }
@@ -13388,6 +13411,7 @@ export function createPtyService({
       const live = liveEntryBySessionId(sessionId);
       if (live) {
         const [ptyId, entry] = live;
+        if (args.automationId || wake?.automationRun) await entry.checkAutomationInput?.();
         if (entry.signInHold || entry.cliLaunchPending) throw ptySendPreDeliveryError("The CLI is still starting or waiting for sign-in.");
         // A running CLI takes typed text without a provider ADE can name: only
         // a resume needs one.
@@ -13407,7 +13431,7 @@ export function createPtyService({
         // DAEX's own restart message never names the session or becomes its goal.
         if (isCliRestartMessage(text)) entry.cliTitleSkipNextLine = true;
         const written = await writeSubmittedText(sessionId, text, provider, {
-          waitForReady: provider === "cursor",
+          waitForReady: provider === "cursor", expectedEntry: entry,
         });
         if (!written) throw new Error(`Terminal session '${sessionId}' is not accepting input.`);
         return submittedResult(entry, buildSessionActionResult(
@@ -13416,6 +13440,19 @@ export function createPtyService({
         ));
       }
 
+      if ((args.automationId || wake?.automationRun) && session) {
+        const metadata = session.resumeMetadata;
+        const provider = metadata?.provider ?? providerFromTool(session.toolType);
+        if (provider === "claude" || provider === "codex") {
+          const { unattendedSubscriptionTurnRefusal } = await import("../bots/unattendedClaude");
+          await prepareResumePresetLaunch(provider, metadata);
+          const preset = resolveResumePresetLaunch(provider, metadata);
+          const env = harnessPreflightEnv(provider, preset?.env, trackedCliResumeInstanceId(metadata) ?? undefined);
+          const root = laneService.getLaneBaseAndBranch(session.laneId).worktreePath;
+          const refusal = await unattendedSubscriptionTurnRefusal(provider, env, root);
+          if (refusal) throw new Error(refusal);
+        }
+      }
       const resolvedResume = await resolveEndedResumeSession(sessionId, session);
       let resumableSession = resolvedResume.session;
       const provider = resolvedResume.provider;
@@ -14541,6 +14578,7 @@ export function createPtyService({
         entry = live[1];
       }
       const target = entry;
+      if (args.automationId) await target.checkAutomationInput?.();
       const writeOnce = (data: string): boolean => {
         try {
           if (writeIsTerminalReport(data)) {

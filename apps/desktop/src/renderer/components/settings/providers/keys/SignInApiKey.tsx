@@ -6,7 +6,7 @@ import { AddApiKeySheet, type ApiKeyDraft } from "./AddApiKeySheet";
 import { allProviderKeySpecs, resolveKeyEnvVar } from "./providerKeySpecs";
 
 /** Switch sheets in place. Saving a key never confirms a subscription. */
-export function useSignInApiKey(provider: string, label: string, pin: OpenProjectBinding | null, close: () => void) {
+export function useSignInApiKey(provider: string, label: string, pin: OpenProjectBinding | null, onSaved: () => void) {
   const [editing, setEditing] = useState(false);
   const spec = allProviderKeySpecs().find(row => row.provider === provider);
   const actions = spec ? [{
@@ -35,7 +35,7 @@ export function useSignInApiKey(provider: string, label: string, pin: OpenProjec
       const hasDefault = rows.some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
       await store.store({ ...args, ...(!hasDefault ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}) }, pin);
     }
-    close();
+    onSaved();
   };
   const sheet = editing && spec ? (
     <AddApiKeySheet spec={spec} providerLabel={label} modelListPin={pin} onSave={save} onClose={() => setEditing(false)} />

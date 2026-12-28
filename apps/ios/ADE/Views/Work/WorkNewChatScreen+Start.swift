@@ -85,6 +85,7 @@ extension WorkNewChatScreen {
       provider: entry.provider,
       modelId: modelId,
       cli: sessionMode == .cli,
+      credentialId: cloudCredentialId,
       effort: reasoningEffort,
       // Only a model ADE Cloud runs fast; the saved preference stays.
       fast: codexFastMode && cloudModelRunsFast,
@@ -174,6 +175,7 @@ extension WorkNewChatScreen {
         copilotAutoTier: copilotAutoTier,
         modelOption: selectedModelOption,
         presetId: selectedPreset?.id,
+        credentialId: cloudCredentialId,
         // The raw id, not the resolved row: a failed refresh empties the rows,
         // but the pick is still the account the machine should resolve.
         accountId: selectedLaunchAccountId,
@@ -213,6 +215,7 @@ extension WorkNewChatScreen {
       reasoningEffort: reasoningEffort,
       codexFastMode: request.codexFastMode,
       presetId: request.presetId,
+      credentialId: request.credentialId,
       piMetadata: request.piMetadata,
       wire: request.wire,
       projectId: activeProjectId,

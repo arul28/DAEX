@@ -58,6 +58,7 @@ struct CloudLaunchMessage: Decodable, Equatable, Identifiable {
 
 /// What a launch waiting on a provider sign-in shows (`waiting_for_sign_in`).
 struct CloudLaunchSignIn: Decodable, Equatable {
+  let providerInstanceId: String?
   let provider: String
   let label: String
   /// `device`, `url_paste`, `api_key` or `desktop`.
@@ -79,6 +80,11 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   /// The server's line about what the wait costs. Nil, or a nil sentence, shows nothing.
   let charge: Charge?
 
+  // Charge and explanatory copy can change during the same sign-in.
+  var attemptIdentity: [String?] {
+    [provider, providerInstanceId, kind, signInId, jobId, url, userCode, expiresAt.map { String($0) }]
+  }
+
   struct FreeModel: Decodable, Equatable {
     let modelId: String
     let label: String
@@ -98,11 +104,12 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case provider, label, kind, jobId, url, userCode, needsPastedCode, signInId, reason, expiresAt, freeModel, ownComputer, charge
+    case providerInstanceId, provider, label, kind, jobId, url, userCode, needsPastedCode, signInId, reason, expiresAt, freeModel, ownComputer, charge
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
+    providerInstanceId = c.lenient(String.self, forKey: .providerInstanceId).flatMap { nonEmptyTrimmed($0) }
     provider = c.lenient(String.self, forKey: .provider) ?? ""
     label = c.lenient(String.self, forKey: .label) ?? ""
     kind = c.lenient(String.self, forKey: .kind) ?? "device"
@@ -380,13 +387,14 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
 
   private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free, credentialId }
 
-  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?) {
+  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?, credentialId: String? = nil) {
     self.id = id
     self.displayName = displayName
     self.reasoningTiers = reasoningTiers
     self.defaultReasoningEffort = defaultReasoningEffort
     self.fast = fast
     self.free = free
+    self.credentialId = credentialId
   }
 
   init(from decoder: Decoder) throws {

@@ -1,6 +1,34 @@
 import SwiftUI
 import UIKit
 
+func claudeLoginURL(in output: String) -> URL? {
+  let clean = output
+    .replacingOccurrences(of: #"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"#, with: "", options: .regularExpression)
+    .replacingOccurrences(of: #"\x1b\[[0-?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
+    .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+  let lines = clean.components(separatedBy: "\n")
+  for i in lines.indices.reversed() {
+    guard let match = lines[i].range(of: #"https://[^\s<>"']*"#, options: [.regularExpression, .caseInsensitive]) else { continue }
+    var raw = String(lines[i][match])
+    var j = i + 1
+    while j < lines.count {
+      let part = lines[j].trimmingCharacters(in: .whitespaces)
+      guard part.range(of: #"^[\w%&+./=?#~:-]+$"#, options: .regularExpression) != nil else { break }
+      raw += part
+      j += 1
+    }
+    guard j < lines.count,
+          j < lines.count - 1 || !lines[j].trimmingCharacters(in: .whitespaces).isEmpty,
+          raw.range(of: #"%[\da-f]?$"#, options: [.regularExpression, .caseInsensitive]) == nil,
+          let url = URL(string: raw), let host = url.host?.lowercased(), url.query != nil,
+          url.user == nil, url.password == nil, url.port == nil,
+          ["claude.ai", "anthropic.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }),
+          url.path.contains("auth") || url.path.contains("login") else { continue }
+    return url
+  }
+  return nil
+}
+
 /// This controller lives for one sheet and never creates a Work session.
 @MainActor
 private final class ClaudeLoginTerminal: ObservableObject {
@@ -22,30 +50,7 @@ private final class ClaudeLoginTerminal: ObservableObject {
 
   private func append(_ text: String) {
     output = String((output + text).suffix(131072))
-    let clean = output
-      .replacingOccurrences(of: #"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"#, with: "", options: .regularExpression)
-      .replacingOccurrences(of: #"\x1b\[[0-?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
-      .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-    let lines = clean.components(separatedBy: "\n")
-    for i in lines.indices.reversed() {
-      guard let match = lines[i].range(of: #"https://[^\s<>"']*"#, options: [.regularExpression, .caseInsensitive]) else { continue }
-      var raw = String(lines[i][match])
-      var j = i + 1
-      while j < lines.count {
-        let part = lines[j].trimmingCharacters(in: .whitespaces)
-        guard part.range(of: #"^[\w%&+./=?#~:-]+$"#, options: .regularExpression) != nil else { break }
-        raw += part
-        j += 1
-      }
-      guard j < lines.count - 1 || (j < lines.count && !lines[j].isEmpty),
-            raw.range(of: #"%[\da-f]?$"#, options: [.regularExpression, .caseInsensitive]) == nil,
-            let url = URL(string: raw), let host = url.host?.lowercased(), url.query != nil,
-            url.user == nil, url.password == nil, url.port == nil,
-            ["claude.ai", "anthropic.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }),
-            url.path.contains("auth") || url.path.contains("login") else { continue }
-      link = url
-      return
-    }
+    link = claudeLoginURL(in: output)
   }
 
   func run(host: ProviderAccountsHost, instanceId: String?) async {
@@ -72,12 +77,16 @@ private final class ClaudeLoginTerminal: ObservableObject {
     guard !Task.isCancelled else { return }
     var offset = 0
     var exitChecks = 0
+    var inputSeq = 1
+    var batch = ""
     ready = true
     focus()
     while !Task.isCancelled {
       var request: [String: Any] = ["offset": offset]
       if let (cols, rows) = size { request["cols"] = cols; request["rows"] = rows; size = nil }
-      if !pending.isEmpty { request["data"] = pending; pending = "" }
+      // New keystrokes wait behind an unacknowledged batch, even across reconnects.
+      if batch.isEmpty { batch = pending; pending = "" }
+      if !batch.isEmpty { request["data"] = batch; request["inputSeq"] = inputSeq }
       if Date() >= verifyAt {
         request["verify"] = true
         verifyAt = Date().addingTimeInterval(2)
@@ -85,6 +94,7 @@ private final class ClaudeLoginTerminal: ObservableObject {
       do {
         let frame = try await host.authTerminal(id, request)
         guard !Task.isCancelled else { return }
+        if !batch.isEmpty { batch = ""; inputSeq += 1 }
         status = "Waiting for Claude to confirm sign-in…"
         if let text = frame["output"] as? String, !text.isEmpty { terminal.feedAuth(text) }
         offset = frame["offset"] as? Int ?? offset
@@ -105,7 +115,7 @@ private final class ClaudeLoginTerminal: ObservableObject {
         }
       } catch {
         guard !Task.isCancelled else { return }
-        status = "Reconnecting…"
+        status = batch.isEmpty && pending.isEmpty ? "Reconnecting…" : "Connection lost. Retrying your input…"
       }
       try? await Task.sleep(for: .milliseconds(180))
     }
@@ -117,19 +127,32 @@ struct ClaudeTerminalSignInSheet: View {
   let machineName: String
   var instanceId: String? = nil
   var expectedEmail: String? = nil
+  var onKeySaved: (() -> Void)? = nil
   let onSignedIn: (String?) -> Void
   @Environment(\.dismiss) private var dismiss
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var login = ClaudeLoginTerminal()
   @State private var attempt = 0
+  @State private var finished = false
   @State private var addingKey = false
   @State private var hasStrings = UIPasteboard.general.hasStrings
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   private let accent = Color(red: 217 / 255, green: 119 / 255, blue: 87 / 255)
 
-  private func finish() {
-    dismiss()
-    onSignedIn(login.email)
+  private var matchesAccount: Bool {
+    guard let expectedEmail, let email = login.email else { return true }
+    return expectedEmail.caseInsensitiveCompare(email) == .orderedSame
+  }
+
+  private func finish(keep: Bool = false, savedKey: Bool = false, close: Bool = true) {
+    guard !finished else { return }
+    finished = true
+    if savedKey {
+      if let onKeySaved { onKeySaved() } else { onSignedIn(nil) }
+    } else if login.signedIn && (keep || matchesAccount) {
+      onSignedIn(login.email)
+    }
+    if close { dismiss() }
   }
 
   var body: some View {
@@ -139,7 +162,7 @@ struct ClaudeTerminalSignInSheet: View {
         Text("Sign in to Claude").font(.subheadline.weight(.semibold)).fixedSize()
         Text("on \(machineName)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
         Spacer(minLength: 0)
-        Button { dismiss() } label: {
+        Button { finish() } label: {
           Image(systemName: "xmark").font(.caption.weight(.bold)).frame(width: 30, height: 30)
             .background(.quaternary, in: Circle())
         }
@@ -151,7 +174,7 @@ struct ClaudeTerminalSignInSheet: View {
           Text(streamerMode ? "A different account signed in." : "Signed in as \(email) instead of \(expectedEmail).")
           HStack {
             Button("Try again") { attempt += 1 }
-            Button("Keep", action: finish).buttonStyle(.borderedProminent)
+            Button("Keep") { finish(keep: true) }.buttonStyle(.borderedProminent)
           }
         } else {
           Label("Signed in to Claude", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
@@ -206,8 +229,9 @@ struct ClaudeTerminalSignInSheet: View {
       hasStrings = UIPasteboard.general.hasStrings
     }
     .sheet(isPresented: $addingKey) {
-      ProviderSignInKeySheet(provider: "claude", host: host, onSaved: { dismiss() })
+      ProviderSignInKeySheet(provider: "claude", host: host, onSaved: { finish(savedKey: true) })
     }
+    .onDisappear { if login.signedIn { finish(close: false) } }
     .task(id: addingKey ? nil : attempt) {
       if !addingKey { await login.run(host: host, instanceId: instanceId) }
     }

@@ -633,6 +633,7 @@ struct ChatLaunchChatConfig: Equatable {
   /// Saved Custom harness the launch runs under; the host resolves it against
   /// its own account-scoped list and machine stores.
   var presetId: String? = nil
+  var credentialId: String? = nil
   var piProfileId: String? = nil
   var piProviderId: String? = nil
   var piModelId: String? = nil
@@ -704,6 +705,7 @@ extension ChatLaunchRequest {
     reasoningEffort: String,
     codexFastMode: Bool?,
     presetId: String? = nil,
+    credentialId: String? = nil,
     piMetadata: WorkPiModelMetadata?,
     wire: WorkRuntimeWireFields,
     projectId: String?,
@@ -736,6 +738,7 @@ extension ChatLaunchRequest {
         reasoningEffort: reasoning.isEmpty ? nil : reasoning,
         codexFastMode: codexFastMode,
         presetId: presetId,
+        credentialId: credentialId,
         piProfileId: piMetadata?.profileId,
         piProviderId: piMetadata?.providerId,
         piModelId: piMetadata?.modelId,

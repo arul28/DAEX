@@ -106,7 +106,7 @@ describe("collectStorageEnvironment", () => {
     expect(result.roots).toHaveLength(1);
     expect(result.roots[0]).toMatchObject({
       label: "Project",
-      location: "local",
+      location: root.startsWith("/Volumes/") ? "external-volume" : "local",
       sampledFiles: 3,
       datalessFiles: 2,
       sampleTruncated: false,
