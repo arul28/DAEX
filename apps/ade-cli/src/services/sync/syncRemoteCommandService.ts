@@ -2452,12 +2452,17 @@ function parseArchiveLaneArgs(value: Record<string, unknown>, action: string): A
 }
 
 function parseDeleteLaneArgs(value: Record<string, unknown>): DeleteLaneArgs {
+  const extraLocalBranches = asStringArray(value.extraLocalBranches);
+  const extraRemoteBranches = asStringArray(value.extraRemoteBranches);
   return {
     ...readDeleteLaneTarget(value),
     deleteBranch: asOptionalBoolean(value.deleteBranch),
     deleteRemoteBranch: asOptionalBoolean(value.deleteRemoteBranch),
     ...(asTrimmedString(value.remoteName) ? { remoteName: asTrimmedString(value.remoteName)! } : {}),
     force: asOptionalBoolean(value.force),
+    ...(value.allowBranchMismatch === true ? { allowBranchMismatch: true } : {}),
+    ...(extraLocalBranches.length > 0 ? { extraLocalBranches } : {}),
+    ...(extraRemoteBranches.length > 0 ? { extraRemoteBranches } : {}),
     ...(value.keepChats === true ? { keepChats: true } : {}),
     ...(value.onlyIfArchived === true ? { onlyIfArchived: true } : {}),
   };

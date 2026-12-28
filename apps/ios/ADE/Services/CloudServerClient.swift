@@ -53,6 +53,15 @@ enum CloudRefusalCode {
     "work_changed", "computer_awake", "backup_not_current", "backup_never_saved",
   ]
 
+  /// Nothing broke, and the same delete can work in a moment.
+  static let tryAgain = "try_again"
+  /// Its delete is under way already.
+  static let deleting = "computer_deleting"
+
+  /// The server couldn't save a copy of the lane's work first (`CLOUD_WORK_NOT_SAVED_CODE`):
+  /// nothing was deleted, and the person may say to delete it without one.
+  static let workNotSaved = "work_not_saved"
+
   /// Refusals of the Linear, Jira and limits routes (`CLOUD_INTEGRATION_ERROR_CODES`,
   /// `limits_changed`). Each comes with the sentence to show; none is a
   /// reason to stop other ADE Cloud work.
@@ -576,6 +585,8 @@ struct CloudLaneWithoutComputer: Decodable, Equatable, Identifiable {
   let sizeIdKnown: Bool
   /// That size's own id (`c-4x16`); nil for a Mac and from an older server.
   let shapeId: String?
+  /// When the person archived the lane (ms). Nil: active, or an older server.
+  let archivedAt: Double?
 
   var id: String { laneId }
   /// The key the app names that size by (`cloudSizeKey`), or `cloudMacSizeId`.
@@ -586,7 +597,7 @@ struct CloudLaneWithoutComputer: Decodable, Equatable, Identifiable {
     return ref.hasPrefix("origin/") ? String(ref.dropFirst("origin/".count)) : ref
   }
 
-  private enum CodingKeys: String, CodingKey { case laneId, laneName, projectOrigin, branchRef, reason, type, cpu, memoryGb, formerMachineKey, formerInstanceId, since, sizeId, shapeId }
+  private enum CodingKeys: String, CodingKey { case laneId, laneName, projectOrigin, branchRef, reason, type, cpu, memoryGb, formerMachineKey, formerInstanceId, since, sizeId, shapeId, archivedAt }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -604,7 +615,17 @@ struct CloudLaneWithoutComputer: Decodable, Equatable, Identifiable {
     sizeIdKnown = c.contains(.sizeId)
     sizeId = c.lenient(String.self, forKey: .sizeId).flatMap { nonEmptyTrimmed($0) }
     shapeId = c.lenient(String.self, forKey: .shapeId).flatMap { nonEmptyTrimmed($0) }
+    archivedAt = c.lenient(Double.self, forKey: .archivedAt)
   }
+}
+
+/// What the account server did with an archive or a restore of a cloud lane.
+enum CloudLaneArchiveAnswer: Equatable {
+  case done
+  /// The lane's computer is up: the change belongs there (`lanes.archive`).
+  case awake
+  /// An older server, or a lane it does not know.
+  case unsupported
 }
 
 /// A message the server holds for an existing cloud chat until its computer
@@ -1074,6 +1095,27 @@ struct CloudServerClient {
     _ = try await send("DELETE", "cloud/lanes/without-computer/\(segment(laneId))")
   }
 
+  /// Archives or restores a cloud lane that nothing runs for now (`POST /cloud/lanes/archived/:lane`).
+  /// It wakes nothing. The server saves the lane's work and frees its computer by itself.
+  func setLaneArchived(laneId: String, archived: Bool) async throws -> CloudLaneArchiveAnswer {
+    do {
+      _ = try await send(
+        "POST", "cloud/lanes/archived/\(segment(laneId))",
+        body: try JSONEncoder().encode(["archived": archived]), timeout: 60
+      )
+      return .done
+    } catch Failure.noAccess {
+      return .unsupported
+    } catch Failure.refused(code: "computer_awake", message: _, github: _) {
+      return .awake
+    }
+  }
+
+  /// Whether the server keeps a copy of a deleted lane's work for 30 days (`GET /cloud/lanes/deleted`); an older one has no such list.
+  func keepsDeletedLanes() async -> Bool {
+    (try? await send("GET", "cloud/lanes/deleted", timeout: 30)) != nil
+  }
+
   /// The lane's saved work that isn't on GitHub (`laneBackups.ts`), newest first. Reads with no wake and no hours.
   func laneBackups(laneId: String) async throws -> [CloudLaneBackupRow] {
     try decode(LaneBackupList.self, from: try await send("GET", "cloud/backups", query: [URLQueryItem(name: "laneId", value: laneId)], timeout: 30)).backups
@@ -1106,6 +1148,9 @@ struct CloudServerClient {
     _ = try await send("POST", "cloud/backups/\(segment(backup.machineKey))/\(segment(backup.laneId))/forget", body: Data("{}".utf8), timeout: 30)
   }
 
+  /// How long a delete may save the work first (`CLOUD_SAVE_FIRST_TIMEOUT_MS`).
+  static let saveFirstTimeout: TimeInterval = 7 * 60
+
   /// Deletes a lane's computer, and with it the lane and its saved work
   /// (`DELETE /cloud/instances/:id`, a person's delete: no `who`). Needs no
   /// wake. With `keepLaneBranch` the server keeps the lane as a lane without
@@ -1115,7 +1160,10 @@ struct CloudServerClient {
   /// `onlyIfRestedAt`: the rest the person's look at its saved work read
   /// (`savedRestStamp`); the server deletes only while the computer still
   /// rests from it, else refuses with one of `CloudRefusalCode.deleteWaits`.
-  func deleteInstance(_ instanceId: String, keepLaneBranch: String? = nil, keepLane: Bool = false, keepChats: Bool = false, onlyIfRestedAt: Double? = nil) async throws {
+  /// When `withoutCopy` is false, asks the server to save a 30-day copy first
+  /// (`saveFirst: true`) and refuses with `CloudRefusalCode.workNotSaved` if it
+  /// can't; `withoutCopy: true` confirms deleting anyway with the same `onlyIfRestedAt`.
+  func deleteInstance(_ instanceId: String, keepLaneBranch: String? = nil, keepLane: Bool = false, keepChats: Bool = false, onlyIfRestedAt: Double? = nil, withoutCopy: Bool = false) async throws {
     let keeps = keepLane || keepLaneBranch != nil
     var payload: [String: Any] = ["reason": keeps ? "freed" : "user"]
     if keeps { payload["keepLane"] = ["branchRef": keepLaneBranch.map { $0 as Any } ?? NSNull()] }
@@ -1124,8 +1172,11 @@ struct CloudServerClient {
     if !keeps, let onlyIfRestedAt, onlyIfRestedAt.isFinite {
       payload["onlyIfRestedAt"] = onlyIfRestedAt.rounded() == onlyIfRestedAt ? Int64(onlyIfRestedAt) as Any : onlyIfRestedAt
     }
+    if !keeps {
+      payload[withoutCopy ? "withoutCopy" : "saveFirst"] = true
+    }
     let body = try JSONSerialization.data(withJSONObject: payload)
-    _ = try await send("DELETE", "cloud/instances/\(segment(instanceId))", body: body, timeout: 60)
+    _ = try await send("DELETE", "cloud/instances/\(segment(instanceId))", body: body, timeout: (!keeps && !withoutCopy) ? Self.saveFirstTimeout : 60)
   }
 
   /// One computer of the account (`GET /cloud/instances/:id`); `.noAccess` once it is gone.
@@ -1520,7 +1571,8 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
   if code == CloudComputerLimit.code {
     return .computerLimit(CloudComputerLimit(refusal: body, message: message))
   }
-  if let code, CloudRefusalCode.all.contains(code) || CloudRefusalCode.reads.contains(code) || CloudRefusalCode.deleteWaits.contains(code) {
+  if let code, CloudRefusalCode.all.contains(code) || CloudRefusalCode.reads.contains(code) || CloudRefusalCode.deleteWaits.contains(code)
+    || code == CloudRefusalCode.workNotSaved || code == CloudRefusalCode.tryAgain || code == CloudRefusalCode.deleting {
     let github = CloudGitHubRefusalAction(
       code: code,
       reason: detail?.reason.flatMap { nonEmptyTrimmed($0) },
@@ -2039,12 +2091,17 @@ extension CloudServerClient {
   /// or `deleted`), as `cloudMachines.run("delete")` does. A repeat delete's
   /// 404 is what a delete wants. False when the delete was taken but isn't
   /// finished yet.
-  func deleteInstanceConfirmed(_ instanceId: String, keepLaneBranch: String? = nil, keepLane: Bool = false, keepChats: Bool = false, onlyIfRestedAt: Double? = nil) async throws -> Bool {
+  func deleteInstanceConfirmed(_ instanceId: String, keepLaneBranch: String? = nil, keepLane: Bool = false, keepChats: Bool = false, onlyIfRestedAt: Double? = nil, withoutCopy: Bool = false) async throws -> Bool {
     do {
-      try await deleteInstance(instanceId, keepLaneBranch: keepLaneBranch, keepLane: keepLane, keepChats: keepChats, onlyIfRestedAt: onlyIfRestedAt)
+      try await deleteInstance(instanceId, keepLaneBranch: keepLaneBranch, keepLane: keepLane, keepChats: keepChats, onlyIfRestedAt: onlyIfRestedAt, withoutCopy: withoutCopy)
     } catch Failure.noAccess {
       // Already gone.
     }
+    return await isGoneSoon(instanceId)
+  }
+
+  /// Whether a computer whose delete got no answer goes in the next half minute.
+  func isGoneSoon(_ instanceId: String) async -> Bool {
     for attempt in 0..<15 {
       do {
         if try await instance(instanceId).isGone { return true }
@@ -2053,7 +2110,7 @@ extension CloudServerClient {
       } catch {
         // Read again on the next round.
       }
-      if attempt < 14 { try? await Task.sleep(for: .seconds(2)) }
+      if attempt < 14, (try? await Task.sleep(for: .seconds(2))) == nil { return false }
     }
     return false
   }

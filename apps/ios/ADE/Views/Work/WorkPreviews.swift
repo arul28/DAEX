@@ -4348,10 +4348,13 @@ enum WorkListPreviewData {
     /// `chats`: "name", or "name|running", "|settled", "|archived", "|other" (not the Lead's).
     func add(
       _ name: String, kind: WorkLeadDeleteRow.Kind = .lane, own: Bool = false, branch: String? = nil,
-      color: String? = nil, icon: LaneIcon? = nil, computer: String = "Mac Studio", off: Bool = false,
-      dirty: Bool = false, commits: Int = 0, ignored: [String] = [], unpushed: Bool = false, resting: Bool = false, asleep: Bool = false, _ chats: [String]
+      color: String? = nil, emoji: String? = nil, computer: String = "Mac Studio", off: Bool = false,
+      dirty: Bool = false, changedFiles: [String] = [], branchMismatch: Bool = false, checkedOutBranch: String? = nil,
+      relatedBranches: [LaneDeleteBranchInfo]? = nil,
+      commits: Int = 0, ignored: [String] = [], unpushed: Bool = false, resting: Bool = false, asleep: Bool = false, _ chats: [String]
     ) {
-      let lane = Self.lane(id: "wl-del-\(name)", name: name, type: kind == .chats ? "primary" : "worktree", branch: branch ?? name, color: nil)
+      let laneBranch = branch ?? name
+      let lane = Self.lane(id: "wl-del-\(name)", name: name, type: kind == .chats ? "primary" : "worktree", branch: laneBranch, color: nil)
       var sessions = chats.enumerated().map { index, text -> TerminalSessionSummary in
         let parts = text.split(separator: "|").map(String.init)
         let state = parts.count > 1 ? parts[1] : ""
@@ -4365,36 +4368,102 @@ enum WorkListPreviewData {
       }
       if own { sessions.insert(leadDeleteLead, at: 0) }
       rows.append(WorkLeadDeleteRow(
-        id: name, kind: kind, own: own, name: name, branch: branch ?? name, computer: computer,
+        id: name, kind: kind, own: own, name: name, branch: laneBranch, computer: computer,
         place: place, laneId: lane.id, listedLaneId: lane.id, target: nil,
         cloud: kind == .cloud
           ? CloudLaneDeleteTarget(instanceId: "wl-del-cloud", accountMachineKey: nil, laneId: lane.id, laneName: name, unpushed: unpushed)
           : nil,
-        resting: resting || asleep, asleep: asleep, off: off, color: color, icon: icon,
+        resting: resting || asleep, asleep: asleep, off: off, color: color, icon: nil, emoji: emoji,
         machine: kind == .cloud ? .init(facts: "Linux, standard computer, Medium") : nil,
         crew: sessions.filter { $0.orchestrationParentSessionId == leadId }
       ))
       listed[name] = sessions
+      let repoUrl = "https://github.com/acme/checkout"
       work[name] = kind == .cloud
         ? .cloud(unpushed: unpushed, restedAt: nil)
         : .lane(LaneDeleteRisk(
-          branchRef: "refs/heads/\(branch ?? name)", dirty: dirty, unpushedCommitCount: commits, remoteBranchExists: true,
-          ignoredFiles: ignored.isEmpty ? nil : .init(names: ignored)
+          branchRef: "refs/heads/\(laneBranch)",
+          dirty: dirty,
+          changedFileCount: changedFiles.isEmpty ? nil : changedFiles.count,
+          changedFiles: changedFiles.isEmpty ? nil : changedFiles,
+          checkedOutBranchRef: checkedOutBranch,
+          branchMismatch: branchMismatch ? true : nil,
+          unpushedCommitCount: commits,
+          remoteBranchExists: true,
+          ignoredFiles: ignored.isEmpty ? nil : .init(names: ignored),
+          relatedBranches: relatedBranches,
+          repoGithubUrl: repoUrl,
+          remoteHostKind: .github
         ))
     }
 
-    add("checkout-page", own: true, branch: "ade/relaunch-checkout", color: "#8b5cf6", icon: .star, dirty: true, commits: 3, ignored: [".env", "dev.db"], [])
-    add("ios-receipt", color: "#3b82f6", commits: 2, ["Cache the receipt|running", "Read the old code|settled", "Fix the small screen|archived"])
-    add("tax-rules", color: "#22c55e", icon: .flag, dirty: true, ["Build the tax rules"])
+    add(
+      "checkout-page",
+      own: true,
+      branch: "ade/relaunch-checkout",
+      color: "#8b5cf6",
+      dirty: true,
+      changedFiles: ["src/checkout/SummaryCard.tsx", "src/checkout/totals.ts"],
+      commits: 3,
+      ignored: [".env", "dev.db"],
+      ["Review spacing tokens", "Audit cart summary|settled"]
+    )
+    add(
+      "ios-receipt",
+      branch: "feat/ios-receipt",
+      color: "#3b82f6",
+      commits: 2,
+      ["Cache the receipt|running", "Read the old code|settled", "Debug quick test|other"]
+    )
+    let taxBranches: [LaneDeleteBranchInfo] = [
+      LaneDeleteBranchInfo(
+        name: "feat/hotfix-vat",
+        isLaneBranch: false,
+        isCheckedOut: true,
+        existsLocal: true,
+        existsRemote: true,
+        otherLaneNames: [],
+        githubUrl: "https://github.com/acme/checkout/tree/feat/hotfix-vat"
+      ),
+      LaneDeleteBranchInfo(
+        name: "feat/tax-rules",
+        isLaneBranch: true,
+        isCheckedOut: false,
+        existsLocal: true,
+        existsRemote: true,
+        otherLaneNames: [],
+        githubUrl: "https://github.com/acme/checkout/tree/feat/tax-rules"
+      ),
+      LaneDeleteBranchInfo(
+        name: "feat/shared-tax",
+        isLaneBranch: false,
+        isCheckedOut: false,
+        existsLocal: true,
+        existsRemote: true,
+        otherLaneNames: ["iphone-leads"],
+        githubUrl: "https://github.com/acme/checkout/tree/feat/shared-tax"
+      ),
+    ]
+    add(
+      "tax-rules",
+      branch: "feat/tax-rules",
+      color: "#22c55e",
+      dirty: true,
+      changedFiles: ["src/tax/euVat.ts", "src/tax/euVat.test.ts"],
+      branchMismatch: true,
+      checkedOutBranch: "feat/hotfix-vat",
+      relatedBranches: taxBranches,
+      ["Build the tax rules"]
+    )
     if screen == .leadDeleteStrangers || screen == .leadDeleteMany {
       add("address-form", color: "#f59e0b", dirty: true, commits: 1, [
         "Build the address form|running", "Write the tests", "Try a new cart icon|other", "Compare two map services|other",
         "Read the old code|settled", "Check the texts|settled", "First sketch|archived",
       ])
-      add("checkout-fix", color: "#ec4899", icon: .bolt, ["New checkout page|running", "Why does the button jump?|other"])
+      add("checkout-fix", color: "#ec4899", ["New checkout page|running", "Why does the button jump?|other"])
     } else {
       let asleep = [.leadDeleteOff, .leadDeleteAsleep, .leadDeleteChatsOnly].contains(screen)
-      add("checkout-fix", kind: .cloud, color: "#ec4899", icon: .bolt, asleep: asleep, [asleep ? "New checkout page" : "New checkout page|running"])
+      add("checkout-fix", kind: .cloud, color: "#ec4899", asleep: asleep, [asleep ? "New checkout page" : "New checkout page|running"])
     }
     if screen == .leadDeleteMany {
       for (index, name) in ["product-search", "gift-cards", "refund-page", "load-time", "order-emails", "guest-login", "price-labels"].enumerated() {
@@ -4421,7 +4490,7 @@ enum WorkListPreviewData {
     let firstChatOnMain = "wl-del-Main checkout-1"
     switch screen {
     case .leadDeleteOpen:
-      return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed, opened: ["ios-receipt"])
+      return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed, opened: ["tax-rules"])
     case .leadDeleteChecking:
       work["ios-receipt"] = .checking
       work["tax-rules"] = .checking

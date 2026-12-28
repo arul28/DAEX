@@ -884,7 +884,14 @@ struct CloudLanesCard: View {
       busy: store.busy.contains(machine.instanceId),
       title: store.displayName(for: machine)
     )
-    if let onOpenComputer {
+    if machine.lane != nil, pushes || onOpenComputer == nil {
+      // A lane's computer is a tab of its Manage lane. Beside the list (the
+      // Duo) its page shows as before.
+      Button {
+        CloudLaneActions.shared.manageComputer(instanceId: machine.instanceId)
+      } label: { rowView }
+        .buttonStyle(ADEKitRowButtonStyle())
+    } else if let onOpenComputer {
       Button {
         if !pushes { ADEHaptics.light() }
         onOpenComputer(machine.instanceId)

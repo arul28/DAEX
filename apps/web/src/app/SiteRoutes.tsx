@@ -36,6 +36,7 @@ const ROUTE_LOADERS: Record<LazyRouteKey, RouteLoader> = {
   "/pair": () => import("./pages/PairPage").then((m) => ({ default: m.PairPage })),
   "/ios": () => import("./pages/IosPage").then((m) => ({ default: m.IosPage })),
   "/pricing": () => import("./pages/PricingPage").then((m) => ({ default: m.PricingPage })),
+  "/free": () => import("./pages/product/FreePage").then((m) => ({ default: m.FreePage })),
   "/cloud": () => import("./pages/product/CloudPage").then((m) => ({ default: m.CloudPage })),
   "/ios-apps": () => import("./pages/product/IosAppsPage").then((m) => ({ default: m.IosAppsPage })),
   "/scouts": () => import("./pages/product/ScoutsPage").then((m) => ({ default: m.ScoutsPage })),

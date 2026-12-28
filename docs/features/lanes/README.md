@@ -355,21 +355,34 @@ checkout or `.ade/worktrees` itself, and never through a symlink.
 
 ### One delete window
 
-Every delete of a lane shows the same choices (`components/lanes/laneDelete/`):
+Every delete of a lane shows the same unified design (`components/lanes/laneDelete/`
+and native iOS `LaneDeleteChecklist.swift` / `LaneManageSheet.swift` / `LaneBatchManageSheet.swift` / `WorkLeadDeleteSheet.swift`):
 the lane menus, a batch, Delete Lead, History, Settings › Deleted & Archived,
 Free up space and the limit card. `openLaneDelete` is the window for code outside
-React; Manage lane, Delete Lead and the limit card draw `LaneDeleteForm` in their own dialog.
+React; Manage lane, Delete Lead and the limit card draw `LaneDeleteForm` in their own dialog
+with a single scrolling body and fixed header/footer.
 
-- **Choices:** folder and local branch go. Branch on GitHub is off, and its row
-  names the pull request it closes. Keep the chats is off: a local lane's chats go on
-  as copies in the main checkout (`DeleteLaneArgs.keepChats`), a cloud lane's stay in
-  Work to read. A choice that can't apply stays in view, dimmed, with the reason.
-- **Work that is only here** is named before the delete and needs a tick. The tick
-  covers the work on screen: more work found later needs a new one. Nothing shows when nothing would be lost.
+- **Choices & per-branch controls:** worktree folder deletion is always stated with an inline
+  **Archive instead** switch (no disabled folder checkbox). Single-branch lanes stack explicit
+  **Local branch** and remote branch rows (**Delete on GitHub** with GitHub icon + external link,
+  **Delete on DAEX** with Cloud icon on Cloudflare Artifacts projects, or hidden on unpublished local repos).
+  Multi-branch or switched-checkout lanes (`Switched from <a> to <b>`) are non-blocking (`DeleteLaneArgs.allowBranchMismatch`)
+  and list each reflog/checked-out branch with usage badges (`Only this lane`, `Used by <lane>`, `Protected`)
+  and explicit **Delete local** / **Delete on GitHub|DAEX** checkboxes (`extraLocalBranches`, `extraRemoteBranches`).
+  Multi-lane and Delete Lead rows keep per-lane branch and chat controls inside each row's right-side dropdown
+  (no shared bottom branch bar). Local chats remain recoverable for 30 days in Settings › Deleted & Archived;
+  only DAEX Cloud lanes offer an opt-in **Keep saved chats in Work to read** checkbox (off by default).
+- **Per-row inline warnings:** uncommitted files (with expandable **View files**), unpushed commits,
+  running work, switched checkouts, and truthful recovery notes render directly inside each affected row
+  with no separate "Discard these changes" toggle — clicking Delete confirms the shown state.
+  Nested git repositories remain a non-bypassable hard blocker because the 30-day copy cannot store them.
+- **Preflight & partial retry:** selected rows are preflighted before any lane is removed. In Delete Lead,
+  the Lead's own worktree lane can be deleted last (after child lanes succeed) or unchecked to keep the lane
+  and pick individual helper chats; remote partial retries reconcile confirmed-deleted chats via
+  `agentChat.listDeleted` and collapse completed rows to 1-line `Deleted` rows while showing remaining failures inline.
 - **A sleeping lane is never woken for a check.** The window says that it couldn't
   be checked. DAEX Cloud saves a copy before every delete; when it can't, one more
   question offers "Delete without a copy" (`removeCloudLane`).
-- **The result** is one toast: what went, what stayed and why (`runLaneDeletes`).
 - `deleteGithubBranch` deletes a cloud lane's branch from any open copy of its project.
   It refuses the project's own branch and one that a lane there is on.
 

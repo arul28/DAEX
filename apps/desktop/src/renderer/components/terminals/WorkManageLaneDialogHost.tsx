@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   LaneSummary,
@@ -35,6 +35,9 @@ export const WorkManageLaneDialogHost = memo(function WorkManageLaneDialogHost({
   // so its calls go to that copy. An offline copy leaves no pin and the calls refuse.
   const tabCopyPin = useTabCopyPin();
   const runtimePin = lanePinProp ?? tabCopyPin ?? undefined;
+  const runtimePinKey = runtimePin?.key ?? null;
+  const runtimePinRef = useRef(runtimePin);
+  runtimePinRef.current = runtimePin;
   const lanes = useAppStore((state) => state.lanes);
   const refreshLanes = useAppStore((state) => state.refreshLanes);
   const [pinnedLanes, setPinnedLanes] = useState<LaneSummary[]>(() => pinnedLane ? [pinnedLane] : []);
@@ -119,21 +122,20 @@ export const WorkManageLaneDialogHost = memo(function WorkManageLaneDialogHost({
   const handleArchive = useCallback(async (): Promise<boolean> => {
     if (!lane || lane.laneType === "primary") return false;
     return await runLaneAction(async () => {
-      await archiveLane(lane.id, requireChatPin(runtimePin));
+      await archiveLane(lane.id, requireChatPin(runtimePinRef.current));
     }, "Archiving lane…");
-  }, [lane, runLaneAction, runtimePin]);
+  }, [lane, runLaneAction, runtimePinKey]);
 
   const cloud = useCloudLaneDelete();
   const deleteTargets = useLaneDeleteTargets(lane, runtimePin);
   const runDelete = useLaneDeleteRun();
-  const handleDelete = useCallback((picks: LaneDeletePick[]) => {
-    onClose();
-    void runDelete(picks);
-  }, [onClose, runDelete]);
+  const handleDelete = useCallback(async (picks: LaneDeletePick[]) => {
+    return await runDelete(picks, undefined, { preflight: true, inlineFailures: true });
+  }, [runDelete]);
 
   const cloudLaneIds = useMemo(
-    () => (lane && cloud.isCloudLane(runtimePin, lane.id) ? new Set([lane.id]) : null),
-    [cloud, lane, runtimePin],
+    () => (lane && cloud.isCloudLane(runtimePinRef.current, lane.id) ? new Set([lane.id]) : null),
+    [cloud, lane, runtimePinKey],
   );
 
   if (!laneId || !lane) return null;

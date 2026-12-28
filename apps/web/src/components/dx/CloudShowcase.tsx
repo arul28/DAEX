@@ -6,7 +6,7 @@ import { useLivePricing } from "../../lib/pricingView";
 import { PRICING_SIZES } from "../../lib/cloudPricing";
 import { AppleMark, LinuxMark } from "../home/marks";
 import { ProviderMark, providerById } from "../home/providers";
-import { FREE_MODEL_LOGOS } from "../../lib/freeModels";
+import { ALL_PLAN_MODELS, FREE_MODEL_LOGOS, UNLIMITED_FREE_MODELS } from "../../lib/freeModels";
 import { Container, SectionHead, Sheet } from "./Section";
 import { CloudSignupButton } from "./ctas";
 import { Video } from "./Media";
@@ -25,7 +25,7 @@ const CYCLE_MS = 11000;
 /** The free models, beside the free computers. */
 function FreeModelsCard({ className }: { className?: string }) {
   return (
-    <Link to="/models#free" data-from="right" className={cn("dx-glide group flex min-h-[56px] max-w-full items-center gap-3.5 rounded-[16px] bg-white/[0.07] py-2 pl-3 pr-5 ring-1 ring-white/[0.12] backdrop-blur-md transition-colors hover:bg-white/[0.11]", className)}>
+    <Link to="/free" data-from="right" className={cn("dx-glide group flex min-h-[56px] max-w-full items-center gap-3.5 rounded-[16px] bg-white/[0.07] py-2 pl-3 pr-5 ring-1 ring-white/[0.12] backdrop-blur-md transition-colors hover:bg-white/[0.11]", className)}>
       {/* Below 420px the logos give their room to the model names, which never break mid-name. */}
       <span className="hidden shrink-0 items-center -space-x-2 min-[420px]:flex">
         {FREE_MODEL_LOGOS.map((id) => (
@@ -39,7 +39,7 @@ function FreeModelsCard({ className }: { className?: string }) {
           <span className="dx-free">Free Models</span> too, no AI account or key
         </span>
         <span className="mt-0.5 block text-[13.5px] leading-snug text-white/75">
-          <span className="whitespace-nowrap">GPT-6, DeepSeek and GLM.</span> <span className="whitespace-nowrap">Fresh every day.</span>
+          <span className="whitespace-nowrap">{ALL_PLAN_MODELS.length} models ({UNLIMITED_FREE_MODELS.length} unlimited).</span> <span className="whitespace-nowrap">Fresh every day.</span>
         </span>
       </span>
     </Link>

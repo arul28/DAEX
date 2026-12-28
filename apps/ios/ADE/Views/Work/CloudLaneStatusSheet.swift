@@ -185,7 +185,6 @@ struct CloudLaneStatusSheet: View {
   /// it stays (and closes) even if the computer leaves the account's list.
   @State private var macScreen: CloudMacScreenTarget?
   @State private var confirmClear = false
-  @State private var confirmFree = false
   @State private var confirmDeleteBorrowed = false
   @State private var wakingBorrowed = false
   @State private var deletingBorrowed = false
@@ -313,15 +312,6 @@ struct CloudLaneStatusSheet: View {
       Button("Cancel", role: .cancel) {}
     } message: {
       Text(CloudComputerActionWords.clearBody(awake: true))
-    }
-    .alert(
-      CloudComputerActionWords.freeTitle(subjectName, mac: instance?.isMac == true),
-      isPresented: $confirmFree
-    ) {
-      Button(CloudComputerActionWords.freeButton(mac: instance?.isMac == true)) { freeComputer() }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      Text(CloudComputerActionWords.freeBody(mac: instance?.isMac == true, awake: instance?.isAwake == true))
     }
     .alert(
       sleepAsk?.question.title ?? "",
@@ -712,11 +702,10 @@ struct CloudLaneStatusSheet: View {
     }
   }
 
-  /// "Machine inspector": the facts behind the card, the ids to copy, and two
-  /// power moves (copy diagnostics, free the computer and keep the lane).
+  /// "Machine inspector": the facts behind the card, the ids to copy, and the
+  /// diagnostics as text.
   private func inspector(_ model: CloudLaneStatusModel, instance: CloudServerInstance, macPhase: CloudMacPhase?, meters: [CloudTelemetryMeter]) -> some View {
     let facts = cloudLiveInspectorFacts(live: live, instance: instance, now: Date())
-    let running = computerActions.isRunning(instance.id)
     return CloudInspectorDisclosure(title: "Machine inspector", open: $inspectorOpen) {
       VStack(alignment: .leading, spacing: 12) {
         if !model.details.isEmpty {
@@ -731,15 +720,6 @@ struct CloudLaneStatusSheet: View {
       ADESettingsHairline()
       actionRow("Copy diagnostics", symbol: "doc.on.clipboard", hint: "Copies a short summary of this computer to share with support.") {
         copyDiagnostics(model, meters: meters, facts: facts)
-      }
-      if instance.laneId != nil, macPhase != .driveLost, !model.changing {
-        ADESettingsHairline()
-        actionRow(
-          running ? "Working…" : (model.isMac ? "Delete the Mac (keep lane)" : "Free computer (keep lane)"),
-          symbol: "shippingbox",
-          hint: "Pushes the lane's work to GitHub, then removes the computer. The lane and its chats stay.",
-          disabled: running
-        ) { confirmFree = true }
       }
     }
   }
@@ -944,7 +924,7 @@ struct CloudLaneStatusSheet: View {
     Task { @MainActor in
       defer { deletingBorrowed = false }
       guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { client in
-        try await cloudDeleteComputer(instanceId: instanceId, machineKey: current.machineKey, isBorrowed: true, client: client)
+        await cloudDeleteComputer(instanceId: instanceId, machineKey: current.machineKey, isBorrowed: true, client: client)
       }) else { return }
       if outcome.ok {
         ADEHaptics.success()
@@ -1038,28 +1018,6 @@ struct CloudLaneStatusSheet: View {
         kind: outcome.ok ? .success : .failure,
         detail: cloudPhoneWords(outcome.message)
       )
-      await sync.refreshCloudServerInstances()
-    }
-  }
-
-  /// "Free computer (keep lane)": the work is pushed, the computer goes, the
-  /// lane and its chats stay (`freeLane`). The sheet closes when it worked.
-  private func freeComputer() {
-    guard let instance else { return }
-    let instanceId = instance.id
-    let mac = instance.isMac
-    let name = subjectName
-    let sync = syncService
-    Task { @MainActor in
-      guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { await $0.freeLane(instanceId: instanceId) }) else { return }
-      if outcome.ok {
-        ADEHaptics.success()
-        CloudLaneActions.shared.toast = ADEToastMessage(text: CloudComputerActionWords.freed(name, mac: mac), kind: .success, detail: CloudComputerActionWords.freedDetail(mac: mac))
-        dismiss()
-      } else {
-        ADEHaptics.error()
-        CloudLaneActions.shared.toast = ADEToastMessage(text: CloudComputerActionWords.kept(name, mac: mac), kind: .failure, detail: cloudPhoneWords(outcome.message))
-      }
       await sync.refreshCloudServerInstances()
     }
   }
