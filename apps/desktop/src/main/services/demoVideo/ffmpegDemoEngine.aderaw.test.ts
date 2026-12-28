@@ -10,12 +10,13 @@ import {
   type DemoEngine,
 } from "../../../shared/demoVideo/demoContract";
 import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
+import { produceAndroidRecordingVideo } from "../android/androidDemoRecording";
 import type { Logger } from "../logging/logger";
 import { createDemoEngineSet } from "./demoEngines";
 import { createDemoRawWriter } from "./demoRawFormat";
 import { findDemoRawRecordIndexAtTime, inspectDemoRaw } from "./demoRawReader";
 import { connectSentry, type SentryApi } from "../../../shared/sentry/capture";
-import { produceDemoVideo } from "./demoRenderService";
+import { DemoRawOversizeError, DemoRecordingUnusableError, produceDemoVideo } from "./demoRenderService";
 import { createFfmpegDemoEngine, resolveFfmpegTools, type FfmpegTools } from "./ffmpegDemoEngine";
 
 const silentLogger = {
@@ -130,6 +131,63 @@ describe("demoEngines priority for .aderaw", () => {
     expect(findDemoRawRecordIndexAtTime(records, 10.0)).toBe(2);
   });
 
+  const fragmentedMp4 = "\x00\x00\x00\x08moov\x00\x00\x00\x08moof\x00\x00\x00\x00mdat";
+  const renderFailure: DemoEngine = {
+    id: "swift",
+    canRead: () => true,
+    async analyze() {
+      return { version: 1, width: 640, height: 480, durationSeconds: 4.2, frames: [{ t: 0, changed: 1 }] };
+    },
+    async render() { throw new Error("decoder stderr /private/client.mov"); },
+  };
+
+  it("keeps diagnostic details out of missing-engine and successful plain-retry proof", async () => {
+    const dir = makeTempDir("ade-demo-plain-");
+    const args = {
+      rawPath: path.join(dir, "raw.mp4"), outputPath: path.join(dir, "demo.mp4"),
+      track: null, plain: false, logger: silentLogger,
+    };
+    fs.writeFileSync(args.rawPath, fragmentedMp4);
+    const missing = await produceDemoVideo({ ...args, engines: [], missingEngineReason: "socket /private/client.mov" });
+    expect(missing.metadata.fallbackReason).toMatch(/no demo engine/);
+    expect(JSON.stringify(missing.metadata)).not.toMatch(/socket|client\.mov|private/);
+
+    fs.renameSync(args.outputPath, args.rawPath);
+    let attempts = 0;
+    const engine: DemoEngine = {
+      ...renderFailure,
+      async render(request) {
+        if (++attempts === 1) return renderFailure.render(request);
+        fs.writeFileSync(request.output, "plain");
+        return { bytes: 5, durationSeconds: 4.2, frames: 1 };
+      },
+    };
+    const plain = await produceDemoVideo({ ...args, engines: [engine] });
+    expect(plain.metadata).toMatchObject({ plain: true, engine: "swift", fallbackReason: expect.stringMatching(/plain/) });
+    expect(JSON.stringify(plain.metadata)).not.toMatch(/decoder|stderr|client\.mov|private/);
+  });
+
+  it.each(["oversize", "single", "join"])("preserves Android originals without exposing %s diagnostics", async (mode) => {
+    const dir = makeTempDir("ade-demo-android-");
+    const outputPath = path.join(dir, "demo.mp4");
+    const segments = Array.from({ length: mode === "join" ? 2 : 1 }, (_, i) => {
+      const file = path.join(dir, `part${i}.mp4`);
+      fs.writeFileSync(file, fragmentedMp4);
+      if (mode === "oversize") fs.truncateSync(file, DEMO_MAX_BYTES + 1);
+      return { path: file, width: 640, height: 480, durationMs: 4200, bytes: fs.statSync(file).size, frames: 1 };
+    });
+    // Fail engine selection before the join can look for external tools.
+    const unavailable = { ...renderFailure, canRead() { throw new Error("probe /private/client.mov"); } };
+    const result = await produceAndroidRecordingVideo({
+      segments, outputPath, track: null, plain: false, logger: silentLogger,
+      engines: [mode === "oversize" ? { ...renderFailure, id: "ffmpeg" } : unavailable],
+    });
+    expect(result.files.map((file) => file.path)).toEqual(mode === "join" ? segments.map((s) => s.path) : [outputPath]);
+    expect(result.files.map((file) => fs.statSync(file.path).size)).toEqual(segments.map((s) => s.bytes));
+    expect(result.demo?.fallbackReason).toMatch(mode === "oversize" ? /rendered.*exceeds/ : mode === "join" ? /joined/ : /demo/);
+    expect(JSON.stringify(result.demo)).not.toMatch(/probe|decoder|stderr|client\.mov|private/);
+  });
+
   it("attaches only closed Apple domain/code tokens on demo_video.all_engines_failed without leaking filenames", async () => {
     const dir = makeTempDir("ade-demo-swift-telemetry-");
     const rawPath = path.join(dir, "capture.aderaw");
@@ -183,6 +241,51 @@ describe("demoEngines priority for .aderaw", () => {
       ]);
       expect(JSON.stringify({ capturedTags, capturedExtras })).not.toContain("acme-layoffs");
       expect(JSON.stringify({ capturedTags, capturedExtras })).not.toContain("/Users/alice");
+
+      // A fragmented movie has no duration our index reader can supply.
+      const movie = path.join(dir, "capture.raw.mp4");
+      fs.writeFileSync(movie, fragmentedMp4);
+      fs.truncateSync(movie, DEMO_MAX_BYTES + 1);
+      const produce = () => produceDemoVideo({
+        rawPath: movie, outputPath, track: null, plain: false, engines: [failingSwift], logger: silentLogger,
+      });
+      const failure = await produce().catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(DemoRawOversizeError);
+      expect(failure).toMatchObject({
+        bytes: DEMO_MAX_BYTES + 1, durationSeconds: null,
+        fallbackReason: expect.stringMatching(/could not be read/),
+      });
+      expect((failure as DemoRawOversizeError).fallbackReason).not.toMatch(/alice|acme|AVFoundationErrorDomain/);
+      expect(fs.statSync(movie).size).toBe(DEMO_MAX_BYTES + 1);
+      expect(capturedCalls).toBe(1); // Same engine set, still deduplicated.
+
+      fs.truncateSync(movie, DEMO_MAX_BYTES);
+      const raw = await produce();
+      expect(raw).toMatchObject({ path: outputPath, bytes: DEMO_MAX_BYTES, engine: null });
+      expect(raw.metadata.fallbackReason).toMatch(/could not be read/);
+      expect(JSON.stringify(raw.metadata)).not.toMatch(/alice|acme|AVFoundationErrorDomain|exceeds/);
+
+      // A subsequent read failure must not hide a render failure or discard its measured duration.
+      fs.renameSync(outputPath, movie);
+      const mixed = () => produceDemoVideo({
+        rawPath: movie, outputPath, track: null, plain: false, logger: silentLogger,
+        engines: [renderFailure, { ...failingSwift, id: "chromium" }],
+      });
+      fs.truncateSync(movie, DEMO_MAX_BYTES + 1);
+      const oversized = await mixed().catch((error: unknown) => error);
+      expect(oversized).toBeInstanceOf(DemoRawOversizeError);
+      expect(oversized).toMatchObject({ durationSeconds: 4.2, fallbackReason: expect.stringMatching(/rendered.*exceeds/) });
+      expect((oversized as DemoRawOversizeError).fallbackReason).not.toMatch(/alice|acme|private|stderr/);
+      fs.truncateSync(movie, DEMO_MAX_BYTES);
+      const { metadata } = await mixed();
+      expect(metadata).toMatchObject({ sourceSeconds: 4.2, outputSeconds: 4.2, fallbackReason: expect.stringMatching(/rendered/) });
+      expect(JSON.stringify(metadata)).not.toMatch(/alice|acme|private|stderr|exceeds/);
+      expect(capturedCalls).toBe(2);
+      expect(capturedExtras).toMatchObject({ engines: "swift,chromium", stage: "analyze" });
+
+      fs.writeFileSync(movie, "\x00\x00\x00\x00mdat");
+      fs.truncateSync(movie, DEMO_MAX_BYTES + 1);
+      await expect(produce()).rejects.toBeInstanceOf(DemoRecordingUnusableError);
     } finally {
       connectSentry(null as unknown as SentryApi);
     }
