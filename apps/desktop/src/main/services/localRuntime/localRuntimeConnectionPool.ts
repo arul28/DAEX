@@ -4133,7 +4133,6 @@ export class LocalRuntimeConnectionPool {
     }
 
     if (isPrimaryMachineRuntimeSocketPath(socketPath, layout.socketPath)) {
-      const repairInstall = this.serviceInstallStatus;
       await this.refreshServiceHealth(0);
       this.assertNotDisposed();
       const lastFailure = readLastFailure({ kind: "machine" });
@@ -4153,32 +4152,9 @@ export class LocalRuntimeConnectionPool {
       ) {
         return this.startAppFallback(socketPath, fallbackReason);
       }
-      // A replacement can become ready after the installer times out. Health
-      // alone cannot identify the listener. Verify it once without re-entering
-      // tryConnect, which can start another repair or an isolated runtime.
-      if (
-        this.options.preferServiceRepair
-        && repairInstall !== installBeforeRepair
-        && repairInstall === this.serviceInstallStatus
-        && this.installFailures.get(repairInstall) === "timeout"
-        && this.serviceHealthStatus.state === "running"
-        && this.serviceHealthStatus.running === true
-        && !this.isUpdateWindowActive()
-        && !(lastFailure && APP_FALLBACK_REFUSED_FAILURES.has(lastFailure.code))
-      ) {
-        try {
-          const client = await this.connectClient(socketPath, {
-            isMachineService: true,
-            connectTimeoutMs: LOCAL_RUNTIME_STARTUP_PROBE_TIMEOUT_MS,
-            initializeTimeoutMs: LOCAL_RUNTIME_STATUS_REFRESH_TIMEOUT_MS,
-          });
-          return this.finishServiceConnection(client, socketPath);
-        } catch (error) {
-          if (error instanceof LocalRuntimePoolClosedError) throw error;
-          this.assertNotDisposed();
-          if (error instanceof LocalRuntimeCompatibilityError) this.noteCompatibilityError(error);
-          // Keep the existing refusal and installer diagnostics below.
-        }
+      const late = await this.tryLateServiceReconnect(socketPath, installBeforeRepair, lastFailure);
+      if (late) {
+        return late;
       }
       const message = this.options.preferServiceRepair
         ? `${BRAND.NAME} service repair did not restore the runtime endpoint at ${socketPath}; ` +
@@ -4263,6 +4239,52 @@ export class LocalRuntimeConnectionPool {
     }
   }
 
+  // A replacement can become ready after the installer times out. Health
+  // alone cannot identify the listener. Verify it once without re-entering
+  // tryConnect, which can start another repair or an isolated runtime.
+  private async tryLateServiceReconnect(
+    socketPath: string,
+    installBeforeRepair: LocalRuntimeStatus["serviceInstall"],
+    knownLastFailure?: ReturnType<typeof readLastFailure>,
+  ): Promise<LocalRuntimeConnection | null> {
+    const repairInstall = this.serviceInstallStatus;
+    if (
+      !this.options.preferServiceRepair
+      || repairInstall === installBeforeRepair
+      || this.installFailures.get(repairInstall) !== "timeout"
+    ) {
+      return null;
+    }
+    let lastFailure = knownLastFailure;
+    if (knownLastFailure === undefined) {
+      await this.refreshServiceHealth(0);
+      this.assertNotDisposed();
+      lastFailure = readLastFailure({ kind: "machine" });
+    }
+    if (
+      repairInstall !== this.serviceInstallStatus
+      || this.serviceHealthStatus.state !== "running"
+      || this.serviceHealthStatus.running !== true
+      || this.isUpdateWindowActive()
+      || (lastFailure && APP_FALLBACK_REFUSED_FAILURES.has(lastFailure.code))
+    ) {
+      return null;
+    }
+    try {
+      const client = await this.connectClient(socketPath, {
+        isMachineService: true,
+        connectTimeoutMs: LOCAL_RUNTIME_STARTUP_PROBE_TIMEOUT_MS,
+        initializeTimeoutMs: LOCAL_RUNTIME_STATUS_REFRESH_TIMEOUT_MS,
+      });
+      return this.finishServiceConnection(client, socketPath);
+    } catch (error) {
+      if (error instanceof LocalRuntimePoolClosedError) throw error;
+      this.assertNotDisposed();
+      if (error instanceof LocalRuntimeCompatibilityError) this.noteCompatibilityError(error);
+      return null;
+    }
+  }
+
   private async tryConnect(socketPath: string): Promise<LocalRuntimeConnection | null> {
     try {
       const client = await this.connectClient(socketPath, { isMachineService: true });
@@ -4292,6 +4314,7 @@ export class LocalRuntimeConnectionPool {
           });
           throw new Error(LOCAL_RUNTIME_UPDATE_IN_PROGRESS_MESSAGE);
         }
+        const installBeforeRepair = this.serviceInstallStatus;
         const repaired = await this.tryRepairServiceConnection(socketPath, "incompatible", error);
         if (repaired) return repaired;
         const releaseBuildBlock = this.releaseBuildOutputRuntimeBlock();
@@ -4308,6 +4331,8 @@ export class LocalRuntimeConnectionPool {
           });
           throw new Error(releaseBuildBlock.message);
         }
+        const late = await this.tryLateServiceReconnect(socketPath, installBeforeRepair);
+        if (late) return late;
         return await this.startIsolatedRuntime(socketPath, error);
       }
       this.logger.debug("local_runtime.connect_existing_failed", {
