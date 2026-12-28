@@ -617,7 +617,10 @@ describe("a restart that cuts off a managed subagent", () => {
       vi.setSystemTime(Date.now() + away);
       run.provider.turn = "finish";
       const first = await run.start(false, true);
+      // With recovery enabled even an old cutoff waits for the host's
+      // final rescan. Advance only as far as the start of the report pass.
       await vi.advanceTimersByTimeAsync(3_000);
+      if (run.host.continues) await vi.advanceTimersByTimeAsync(STALE_RUNNING_SESSION_RESCAN_DELAY_MS + 5_000 - 3_000);
       await waitForResults(run, first.events, count, 4_000);
       await settle(240_000);
       expect(run.reports(first.events).sort()).toEqual(run.children.map((_, index) => `${index}:stopped`).sort());

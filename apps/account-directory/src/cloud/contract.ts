@@ -4630,7 +4630,7 @@ export type CloudRunnerLaunchRequest = CloudShapeAsk & {
   /** Recorded on the created computer's metadata so delete ownership stays accurate across restarts. */
   madeBy?:
     | { kind: "person" }
-    | { kind: "agent"; agent: "chat" | "mcp" | "automation"; chatSessionId?: string | null };
+    | { kind: "agent"; agent: "chat" | "cli" | "mcp" | "automation"; chatSessionId?: string | null };
 };
 
 /** What a `runner` launch made (returned on `CloudLaunchRecord.runner`). */
