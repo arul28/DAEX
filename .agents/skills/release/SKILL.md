@@ -112,23 +112,41 @@ bash scripts/release-tools/scope.sh
 
 ### 1b. Pin the desktop release commit
 
-Use the next patch version printed by `scope.sh`. Fetch tags and main first.
-Choose the source before preparing the release notes.
+Fetch main and tags from origin. Use the desktop `since` and `next` tags
+from `scope.sh` for the previous stable and the new patch version.
+Resolve the previous stable to `PREV_SHA`. Resolve every stable tag matching
+`^v[0-9]+\.[0-9]+\.[0-9]+$` and each candidate beta tag to its commit with
+`git rev-parse --verify "refs/tags/$TAG^{commit}"` so annotated tags work too.
 
-- **Immediate or forced stable cut requested by the owner.** Pin
-  `RELEASE_SHA=$(git rev-parse origin/main)`. Confirm the requested fixes are
-  included. Proceed directly without waiting for a beta build or publication.
+Apply these checks to every candidate before sorting betas or accepting a
+specific tag. They also apply to an immediate cut from main.
+
+- Exclude any commit with a stable tag. Require `CANDIDATE_SHA` to differ
+  from `PREV_SHA` and `git merge-base --is-ancestor "$PREV_SHA" "$CANDIDATE_SHA"`
+  to succeed.
+- Require a nonempty diff from `PREV_SHA` to `CANDIDATE_SHA` over the exact
+  `desktop_changes` paths in `scripts/release-tools/scope.sh`. Substitute
+  the candidate for `origin/main` in that comparison. Only exit 1 from
+  `git diff --quiet` indicates changes. Stop desktop selection on a lookup
+  or comparison error.
+
+Choose the release source before preparing the notes.
+
+- **Immediate or forced stable cut requested by the owner.** Pin the eligible
+  `RELEASE_SHA=$(git rev-parse --verify origin/main)`. Confirm the requested
+  fixes are included. Proceed without waiting for a beta build or publication.
 - **Normal release.** Fetch all pages with
   `gh api "repos/arul28/DAEX/releases?per_page=100" --paginate`. Keep only
   non-draft releases with a `published_at` timestamp whose entire `tag_name`
   matches `^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$` and starts with the
   exact next tag from `scope.sh` followed by `-beta.`. This excludes previews
   such as `v1.2.156-beta.0.preview.1` and all other suffixes.
-  Choose the newest match by `published_at` across all pages. If the owner
-  selected a tag, require it to be in that same filtered set. If no match
-  exists or the selected tag is ineligible, report the problem and continue
-  only with the other tiers. Pin the chosen tag with
-  `RELEASE_SHA=$(git rev-parse --verify "refs/tags/$BETA_TAG^{commit}")`.
+  Choose the newest eligible commit by `published_at` across all pages.
+  An explicit owner selection must belong to the same eligible set.
+  Pin the selected beta's commit as `RELEASE_SHA`.
+
+If no eligible source exists or the requested source is ineligible, report
+the reason and continue only with the other tiers.
 
 For either source, verify `git merge-base --is-ancestor "$RELEASE_SHA" origin/main`
 and check the latest main CI run on that exact SHA for a completed, successful
