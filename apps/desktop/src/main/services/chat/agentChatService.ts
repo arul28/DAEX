@@ -2104,6 +2104,7 @@ import { resolveOpenCodeBinaryPath } from "../opencode/openCodeBinaryManager";
 import {
   applyOpenCodeSessionContext,
   applyOpenCodeSessionMode,
+  isMissingOpenCodeMessage,
   isOpenCodeNotFoundError,
   openCodePromptFiles,
   openCodeSessionEnvironment,
@@ -5435,6 +5436,8 @@ type OpenCodeInboxRow = QueuedSteer & {
 type OpenCodeRuntime = {
   kind: "opencode";
   handle: OpenCodeSessionHandle;
+  /** Execution may finish before the server returns the prompt's rewind point. */
+  pendingPromptAdmissions: Set<{ turnId: string }>;
   /** When the last usage limit lifts (OpenCode's `retryAfterMs`), for auto-continue. */
   usageLimitResetAt?: string | null;
   busy: boolean;
@@ -27421,6 +27424,10 @@ export function createAgentChatService(args: {
     }
   };
 
+  function openCodeResumeId(managed: ManagedChatSession, savedId?: string | null) {
+    return managed.runtimeInvalidated ? undefined : managed.seededProviderSessionId ?? savedId ?? undefined;
+  }
+
   const startOpenCodeSessionRuntime = async (managed: ManagedChatSession): Promise<"handled" | "fallthrough"> => {
     const modelId = managed.session.modelId;
     if (!modelId) return "fallthrough";
@@ -27556,7 +27563,7 @@ export function createAgentChatService(args: {
         model,
         permissions: openCodeSessionRulesFor(permMode, { images: providerMakesImages("opencode") }),
         title: manualSessionTitleForRuntime(managed),
-        sessionId: persisted?.providerSessionId,
+        sessionId: openCodeResumeId(managed, persisted?.providerSessionId),
         instructions,
         // The same shell environment every other provider's agent gets, so `ade`
         // resolves and knows which chat, lane, and workspace it acts for.
@@ -27606,6 +27613,7 @@ export function createAgentChatService(args: {
     const runtime: OpenCodeRuntime = {
       kind: "opencode",
       handle,
+      pendingPromptAdmissions: new Set(),
       busy: false,
       activeTurn: null,
       activeTurnId: null,
@@ -27655,6 +27663,11 @@ export function createAgentChatService(args: {
     managed.runtime = runtime;
     managed.runtimeInvalidated = false;
     managed.session.provider = "opencode";
+    delete managed.seededProviderSessionId;
+    // A replacement session has no messages from the previous one.
+    managed.rewindPointIds = handle.resumed
+      ? managed.rewindPointIds ?? persisted?.rewindPointIds ?? {}
+      : {};
     managed.session.opencodePermissionMode = permMode;
     managed.session.permissionMode = syncLegacyPermissionMode(managed.session) ?? managed.session.permissionMode;
     enforceManagedLocalHarnessPermissionMode(managed, descriptor);
@@ -55476,20 +55489,27 @@ export function createAgentChatService(args: {
           const text = [pendingContext, `${body}${attachmentHint}`]
             .filter((section): section is string => Boolean(section))
             .join("\n\n");
-          const admitted = await client.session.prompt({
-            sessionID,
-            text,
-            ...(files.length ? { files } : {}),
-            ...(nativeSkillId ? { skills: [{ id: nativeSkillId }] } : {}),
-          });
-          // The prompt's message id, the point a file rewind restores to
-          // (`session.revert.stage`). Preserve the original admission point if
-          // a retry runs under the same user turn id.
-          if (typeof admitted?.id === "string" && admitted.id) {
-            const existingRewind = rewindPointIdsOf(managed);
-            if (!existingRewind[turn.turnId]) {
-              managed.rewindPointIds = { ...existingRewind, [turn.turnId]: admitted.id };
+          // A rewind can commit while the prompt reply is in flight. Track
+          // each request separately because a retry may reuse the turn id.
+          const admission = { turnId: turn.turnId };
+          runtime.pendingPromptAdmissions.add(admission);
+          try {
+            const admitted = await client.session.prompt({
+              sessionID,
+              text,
+              ...(files.length ? { files } : {}),
+              ...(nativeSkillId ? { skills: [{ id: nativeSkillId }] } : {}),
+            });
+            if (managed.runtime === runtime && runtime.pendingPromptAdmissions.has(admission)
+                && typeof admitted?.id === "string" && admitted.id) {
+              const existing = rewindPointIdsOf(managed);
+              if (!existing[turn.turnId]) {
+                managed.rewindPointIds = { ...existing, [turn.turnId]: admitted.id };
+                if (runtime.activeTurn !== turn) persistChatState(managed);
+              }
             }
+          } finally {
+            runtime.pendingPromptAdmissions.delete(admission);
           }
         }
         turn.admittedAt = Date.now();
@@ -114813,15 +114833,11 @@ export function createAgentChatService(args: {
     });
   };
 
-  /**
-   * The agent's own rewind point for a person's message (OpenCode, Droid): the
-   * id recorded for the turn that message started (`rewindPointIds`).
-   */
-  const vendorRewindPointFor = (managed: ManagedChatSession, messageId: string): string | undefined => {
+  /** The turn that owns the provider's rewind point for a user message. */
+  const vendorRewindTurnFor = (managed: ManagedChatSession, messageId: string): string | undefined => {
     const target = readTranscriptEnvelopes(managed, { includeBuffered: true })
       .find((envelope) => envelope.event.type === "user_message" && envelope.event.messageId === messageId)?.event;
-    const turnId = target?.type === "user_message" ? target.turnId : undefined;
-    return turnId ? rewindPointIdsOf(managed)[turnId] : undefined;
+    return target?.type === "user_message" ? target.turnId ?? undefined : undefined;
   };
 
   /**
@@ -115473,22 +115489,79 @@ export function createAgentChatService(args: {
     };
   };
 
+  function revertedOpenCodeTurns(managed: ManagedChatSession, target: string): Set<string> {
+    // Scan in append order. The display transcript sorts by wall time, and
+    // late steer status rows can refer to a much earlier turn.
+    const removed = new Set([target]);
+    const seen = new Set<string>();
+    let lastSequence = -1;
+    let afterTarget = false;
+    for (const stream of [readRawTranscriptEnvelopes(managed), eventHistoryBySession.get(managed.session.id) ?? []]) {
+      for (const entry of stream) {
+        const { event, sequence } = entry;
+        if (!isParentVisibleTranscriptEnvelope(entry) || event.type !== "user_message" || !event.turnId
+            || (event.deliveryState !== undefined && event.deliveryState !== "delivered")
+            || seen.has(event.turnId)) continue;
+        // Older transcripts can lack sequences or reset them on restart.
+        // In that case only the target is known to be gone.
+        if (typeof sequence !== "number" || !Number.isFinite(sequence) || sequence <= lastSequence) return new Set([target]);
+        lastSequence = sequence;
+        seen.add(event.turnId);
+        if (afterTarget) removed.add(event.turnId);
+        if (event.turnId === target) afterTarget = true;
+      }
+    }
+    return removed;
+  }
+
   /**
    * OpenCode's own revert (2.4 `session.revert.stage` then `commit`), to
    * before the turn's prompt, by the message id its `prompt` answered.
    */
   const rewindOpenCodeChat: RewindStrategy = async (managed, messageId, dryRun) => {
-    const openCodeMessageId = vendorRewindPointFor(managed, messageId);
-    if (!openCodeMessageId) {
+    const turnId = vendorRewindTurnFor(managed, messageId);
+    const openCodeMessageId = turnId && rewindPointIdsOf(managed)[turnId];
+    if (!turnId || !openCodeMessageId) {
       return rewindRefused(`OpenCode has no rewind point for that message (a command, or a message sent before ${BRAND.NAME} recorded them).`, dryRun);
     }
     if (managed.runtime?.kind !== "opencode") await startOpenCodeSessionRuntime(managed);
     const runtime = managed.runtime?.kind === "opencode" ? managed.runtime : null;
     if (!runtime) return rewindRefused("OpenCode is not running for this chat.", dryRun);
+    if (rewindPointIdsOf(managed)[turnId] !== openCodeMessageId) {
+      return rewindRefused("The OpenCode session changed. That message is no longer available to rewind.", dryRun);
+    }
     if (!dryRun && (runtime.activeTurn || managed.session.status === "active")) {
       throw turnInFlightError("Wait for the current OpenCode turn to finish before rewinding files.");
     }
     const { client, sessionId: openCodeSessionId } = runtime.handle;
+    const forgetPoints = (removed: Set<string>) => {
+      // Restart can detach or replace the runtime without changing the conversation.
+      if (managed.deleted || managed.session.provider !== "opencode") return;
+      const current = managed.runtime;
+      if (current && current.kind !== "opencode") return;
+      const sessionId = current
+        ? current.handle.sessionId
+        : openCodeResumeId(managed, readPersistedState(managed.session.id)?.providerSessionId);
+      if (sessionId !== openCodeSessionId) return;
+      const remaining = { ...rewindPointIdsOf(managed) };
+      for (const id of removed) delete remaining[id];
+      // Only the attached runtime can still record prompt replies.
+      if (current) {
+        for (const admission of current.pendingPromptAdmissions) {
+          if (removed.has(admission.turnId)) current.pendingPromptAdmissions.delete(admission);
+        }
+      }
+      managed.rewindPointIds = remaining;
+      persistChatState(managed);
+    };
+    const onLookupError = (error: unknown): never => {
+      if (isMissingOpenCodeMessage(error, openCodeSessionId, openCodeMessageId)
+          && rewindPointIdsOf(managed)[turnId] === openCodeMessageId) {
+        forgetPoints(new Set([turnId]));
+      }
+      // Preserve the provider error for the dialog and IPC reporting.
+      throw error;
+    };
     const total = (files: ReadonlyArray<{ additions: number; deletions: number }>) => ({
       insertions: files.reduce((sum, file) => sum + file.additions, 0),
       deletions: files.reduce((sum, file) => sum + file.deletions, 0),
@@ -115496,16 +115569,20 @@ export function createAgentChatService(args: {
     // OpenCode's snapshots can miss a file a shell command wrote; DAEX's
     // fill restores those from Git (`planVendorRewindFill`).
     if (dryRun) {
-      const diff = await client.session.diff({ sessionID: openCodeSessionId, from: openCodeMessageId });
+      const diff = await client.session.diff({ sessionID: openCodeSessionId, from: openCodeMessageId }).catch(onLookupError);
       const fill = await planVendorRewindFill(managed, messageId, diff.map((file) => file.file), { measure: true });
       return withVendorRewindFill({ canRewind: true, filesChanged: [], ...total(diff), dryRun, conversationRollback: true }, fill);
     }
-    const staged = await client.session.revert.stage({ sessionID: openCodeSessionId, messageID: openCodeMessageId, files: true });
+    // A resumed runtime may start new turns while the provider processes the revert.
+    const removed = revertedOpenCodeTurns(managed, turnId);
+    const staged = await client.session.revert.stage({
+      sessionID: openCodeSessionId, messageID: openCodeMessageId, files: true,
+    }).catch(onLookupError);
     await client.session.revert.commit({ sessionID: openCodeSessionId });
+    // Committed provider history stays gone even if restoring additional Git files fails.
+    forgetPoints(removed);
     const files = staged?.files ?? [];
     const { restored, skippedFiles } = await restoreVendorRewindGap(managed, messageId, files.map((file) => file.file));
-    // Rewind points after the restored message are gone with their messages.
-    persistChatState(managed);
     emitRewindDoneNotice(managed, "OpenCode", restored);
     emitRewindSkippedFilesNotice(managed, skippedFiles);
     void refreshHeadShaStartForManagedExecutionLane(managed).catch(() => undefined);
@@ -115517,7 +115594,8 @@ export function createAgentChatService(args: {
    * reached by the Droid id of the turn's prompt that the worker reported.
    */
   const rewindDroidChat: RewindStrategy = async (managed, messageId, dryRun) => {
-    const droidMessageId = vendorRewindPointFor(managed, messageId);
+    const turnId = vendorRewindTurnFor(managed, messageId);
+    const droidMessageId = turnId && rewindPointIdsOf(managed)[turnId];
     if (!droidMessageId) {
       return rewindRefused("Droid has no rewind point for that message. Only messages sent since this chat's last compaction can be rewound.", dryRun);
     }
