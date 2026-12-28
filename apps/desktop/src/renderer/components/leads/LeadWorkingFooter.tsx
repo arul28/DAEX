@@ -9,15 +9,17 @@ import {
   GitPullRequest,
   XCircle,
 } from "@phosphor-icons/react";
-import type { SessionLeadConfig } from "../../../shared/lead";
 import {
-  leadTurnPhaseLabel,
-  resolveLeadTurnPhase,
+  DEFAULT_LEAD_AVATAR_COLOR,
+  normalizeLeadHexColor,
+  type SessionLeadConfig,
+} from "../../../shared/lead";
+import {
+  leadActivityBucketLabel,
   type LeadActiveHelper,
   type LeadActivityBucket,
   type LeadCrewActivityLine,
   type LeadPassiveWait,
-  type LeadTurnPhase,
 } from "../../../shared/leadOperationalState";
 import { SESSION_TONE_TEXT_CLASS } from "../../../shared/sessionStatusPresentation";
 import type { OperatorNavigationSuggestion } from "../../../shared/types";
@@ -25,11 +27,12 @@ import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
 import { subscribeToTicker } from "../../lib/ticker";
 import { useAppearanceStore } from "../../state/appearanceStore";
 import { ChatCommandBackgroundAction, latestBackgroundableEntry } from "../chat/ChatCommandBackgroundAction";
-import { ChatToolActivityDetails } from "../chat/ChatWorkLogBlock";
+import { ChatToolActivityDetails, runningToolProgress } from "../chat/ChatWorkLogBlock";
 import type { ChatWorkLogEntry } from "../chat/chatTranscriptRows";
 import { cn } from "../ui/cn";
 import type { DaexActivityKind } from "../ui/daexActivityGlyph";
-import { LeadWorkingAvatar } from "./LeadWorkingAvatar";
+import { ThinkingIndicator } from "../ui/ThinkingIndicator";
+import { LeadWorkingAvatar, leadContrastTone } from "./LeadWorkingAvatar";
 import "./leadWorkingFooter.css";
 
 /** What the chat pane knows about a Lead and its crew; the transcript adds live turn details. */
@@ -65,41 +68,48 @@ export type LeadWorkingInfo = {
   onOpenManaging: () => void;
 };
 
-/** Calmer hold window than worker threads so a Lead's phase stays steady across brief tool hops. */
-const LEAD_PHASE_STEADY_MS = 1_200;
-const LEAD_PHASE_MAX_HOLD_MS = 2_400;
+/**
+ * Same steady hold as the normal thread `WorkingIndicator`: a new label/glyph
+ * shows once it has held for 300ms, capped at 1000ms behind a changing stream.
+ */
+const WORKING_LABEL_STEADY_MS = 300;
+const WORKING_LABEL_MAX_HOLD_MS = 1_000;
 
-function useSteadyLeadTurnPhase(phase: LeadTurnPhase, active: boolean): LeadTurnPhase {
-  const [shown, setShown] = useState<LeadTurnPhase>(phase);
+function useSteadyWorkingStatus(
+  label: string,
+  kind: DaexActivityKind,
+  active: boolean,
+): { label: string; kind: DaexActivityKind } {
+  const [shown, setShown] = useState<{ label: string; kind: DaexActivityKind }>({ label, kind });
   const behindSinceRef = useRef<number | null>(null);
   const wasActiveRef = useRef(active);
 
   useEffect(() => {
     const justEntered = active && !wasActiveRef.current;
     wasActiveRef.current = active;
-    if (!active || justEntered || phase === "compacting" || phase === "retrying") {
+    if (!active || justEntered || kind === "compacting" || kind === "retrying") {
       behindSinceRef.current = null;
-      if (shown !== phase) setShown(phase);
-      return;
+      if (shown.label !== label || shown.kind !== kind) setShown({ label, kind });
+      return undefined;
     }
-    if (phase === shown) {
+    if (label === shown.label && kind === shown.kind) {
       behindSinceRef.current = null;
-      return;
+      return undefined;
     }
     const now = performance.now();
     behindSinceRef.current ??= now;
-    const untilMaxHold = Math.max(0, behindSinceRef.current + LEAD_PHASE_MAX_HOLD_MS - now);
+    const untilMaxHold = Math.max(0, behindSinceRef.current + WORKING_LABEL_MAX_HOLD_MS - now);
     const timer = window.setTimeout(
       () => {
         behindSinceRef.current = null;
-        setShown(phase);
+        setShown({ label, kind });
       },
-      Math.min(LEAD_PHASE_STEADY_MS, untilMaxHold),
+      Math.min(WORKING_LABEL_STEADY_MS, untilMaxHold),
     );
     return () => window.clearTimeout(timer);
-  }, [active, phase, shown]);
+  }, [active, kind, label, shown.kind, shown.label]);
 
-  return active ? shown : phase;
+  return active ? shown : { label, kind };
 }
 
 function formatElapsedCompact(totalSeconds: number): string {
@@ -160,10 +170,10 @@ function formatHelpersTooltip(
 
 /**
  * The Lead thread's single status line:
- * - During a Lead turn: calm 6-phase commanding status (Thinking, Checking,
- *   Editing, Testing, Reviewing, Delegating, plus Compacting/Retrying), steady
- *   1.2s phase hold, elapsed timer, expandable tool details on click, and the
- *   filled Lead avatar cleanly morphed into a bare Lead-colored icon.
+ * - During a Lead turn: DAEX's shared activity glyph and gliding label
+ *   (ThinkingIndicator, tinted in the Lead's contrast-safe color), same steady
+ *   hold and elapsed timer as a normal thread, optional running tool progress,
+ *   expandable tool details on click, plus quiet helper/failure badges.
  * - While the Lead is idle and helpers work: familiar calm Lead avatar pose
  *   and a single steady aggregate/single-helper line.
  * - On genuine unresolved needs-you / failure: actionable status kept visible
@@ -188,6 +198,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   passiveWait,
   onOpenManaging,
   toolEntries,
+  activity = null,
   activityKind = "working",
   startedAt = null,
   onNavigateSuggestion,
@@ -211,12 +222,14 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   const startMsRef = useRef<number | null>(null);
 
   const ownTurnActive = compacting || leadAtWork;
-  const livePhase = resolveLeadTurnPhase({
-    indicatorKind: activityKind,
-    detectedBucket: leadActivityBucket,
-    compacting,
-  });
-  const steadyPhase = useSteadyLeadTurnPhase(livePhase, ownTurnActive);
+  const isCompacting = compacting || activityKind === "compacting" || leadActivityBucket === "compacting";
+  const liveActivityLabel = isCompacting
+    ? "Compacting"
+    : activity?.trim() || (leadActivityBucket ? leadActivityBucketLabel(leadActivityBucket) : "Working");
+  const liveActivityKind: DaexActivityKind = isCompacting ? "compacting" : activityKind;
+  const steadyStatus = useSteadyWorkingStatus(liveActivityLabel, liveActivityKind, ownTurnActive);
+  const leadColor = normalizeLeadHexColor(lead.avatar?.color, DEFAULT_LEAD_AVATAR_COLOR);
+  const leadTone = leadContrastTone(leadColor);
   const hasToolActivity = ownTurnActive && toolEntries.length > 0;
   const backgroundableEntry = useMemo(
     () => (hasToolActivity ? latestBackgroundableEntry(toolEntries) : null),
@@ -286,22 +299,38 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
     );
   }
 
-  // 2. Lead's own active turn (calm 6-phase commanding status + bare icon morph; live tool details expand on click).
+  // 2. Lead's own active turn: shared DAEX activity glyph tinted in the Lead's color,
+  //    matching the normal thread's steady label, progress, timer and tool details.
   if (ownTurnActive) {
-    const phaseLabel = leadTurnPhaseLabel(steadyPhase);
     const helperBadge = activeCrewCount > 0
       ? `${activeCrewCount} ${activeCrewCount === 1 ? "helper" : "helpers"}`
       : null;
     const failedBadge = failure && failure.failedCount > 0
       ? `${failure.failedCount} failed`
       : null;
+    const progress = runningToolProgress(toolEntries.findLast((entry) => entry.status === "running"));
 
     const statusLine = (
-      <span className="inline-flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*12.5/14)]">
-        <LeadWorkingAvatar lead={lead} seed={seed} mode="activity" activitySymbol={steadyPhase} />
-        <span className="min-w-0 truncate font-medium text-fg/85">{phaseLabel}</span>
+      <span className="inline-flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*12/14)]">
+        <span
+          className="ade-lead-activity-tint inline-flex min-w-0 items-center"
+          data-lead-contrast={leadTone}
+          data-reduced-motion={reduced ? "true" : undefined}
+          style={{ "--ade-lead-color": leadColor } as React.CSSProperties}
+        >
+          <ThinkingIndicator
+            label={steadyStatus.label}
+            activity={steadyStatus.kind}
+          />
+        </span>
+        {progress ? (
+          <>
+            <span className="shrink-0 text-fg/28" aria-hidden>·</span>
+            <span className="min-w-0 truncate text-fg/55">{progress}</span>
+          </>
+        ) : null}
         <span className="shrink-0 text-fg/28" aria-hidden>·</span>
-        <span className="shrink-0 text-fg/40">
+        <span className="shrink-0 text-fg/38">
           working for <span ref={attachTimer} className="tabular-nums">0s</span>
         </span>
         {hasToolActivity ? (
