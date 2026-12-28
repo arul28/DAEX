@@ -2290,6 +2290,7 @@ enum WorkPendingInputItem: Identifiable, Equatable {
   /// Approve & Implement or Reject & Revise before acting.
   case planApproval(WorkPendingPlanApprovalModel)
   case modelSelection(WorkPendingModelSelectionModel)
+  case sessionCard(id: String, title: String, card: WorkPendingSessionCard)
 
   var id: String {
     switch self {
@@ -2297,6 +2298,7 @@ enum WorkPendingInputItem: Identifiable, Equatable {
     case .question(let model): return "question:\(model.id)"
     case .permission(let model): return "permission:\(model.id)"
     case .planApproval(let model): return "plan-approval:\(model.id)"
+    case .sessionCard(let id, _, _): return "session-card:\(id)"
     case .modelSelection(let model): return "model-selection:\(model.id)"
     }
   }
@@ -2307,6 +2309,7 @@ enum WorkPendingInputItem: Identifiable, Equatable {
     case .question(let model): return model.id
     case .permission(let model): return model.id
     case .planApproval(let model): return model.id
+    case .sessionCard(let id, _, _): return id
     case .modelSelection(let model): return model.id
     }
   }
@@ -2315,6 +2318,8 @@ enum WorkPendingInputItem: Identifiable, Equatable {
   /// and Codex steering) keep the composer live. Only blocking requests hide it.
   var blocksComposer: Bool {
     switch self {
+    case .sessionCard:
+      return false
     case .question(let model):
       return model.blocking
     case .approval, .permission, .planApproval, .modelSelection:
@@ -2525,7 +2530,7 @@ func workPendingInputProvider(_ item: WorkPendingInputItem) -> String? {
   case .planApproval(let model):
     let source = model.source.trimmingCharacters(in: .whitespacesAndNewlines)
     return source.isEmpty ? nil : source
-  case .approval, .permission, .modelSelection:
+  case .approval, .permission, .modelSelection, .sessionCard:
     return nil
   }
 }
@@ -2554,6 +2559,8 @@ func workPendingInputCollapsedSummary(_ item: WorkPendingInputItem) -> String {
     let tool = model.tool.trimmingCharacters(in: .whitespacesAndNewlines)
     if !tool.isEmpty { return "Permission: \(tool)" }
     return firstNonEmpty([model.description, model.detail]) ?? "Permission requested"
+  case .sessionCard(_, let title, _):
+    return title
   case .modelSelection(let model):
     return model.title
   }
@@ -2956,12 +2963,51 @@ func workReadConnectCard(_ request: [String: Any]) -> WorkConnectCardModel? {
   )
 }
 
+/// A launch may also carry its launch ID as cliWaitSessionId. It has no child to open yet.
+func pendingWorkSessionCard(_ request: [String: Any], itemId: String) -> WorkPendingInputItem? {
+  guard let metadata = request["providerMetadata"] as? [String: Any] else { return nil }
+  func decode<T: Decodable>(_ type: T.Type, _ raw: Any) -> T? {
+    guard let object = raw as? [String: Any],
+          let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+    return try? JSONDecoder().decode(type, from: data)
+  }
+  let card: WorkPendingSessionCard
+  if let raw = metadata["cloudLaunchSignIn"], !(raw is NSNull) {
+    if let launch = decode(WorkPendingSessionCard.Launch.self, raw),
+       nonEmptyTrimmed(launch.launchId) != nil, nonEmptyTrimmed(launch.signIn.provider) != nil {
+      card = .signIn(launch)
+    } else {
+      card = .unavailable
+    }
+  } else if let child = metadata["cliWaitSessionId"] as? String {
+    card = nonEmptyTrimmed(child).map(WorkPendingSessionCard.openSession) ?? .unavailable
+  } else if let raw = metadata["cliCard"], !(raw is NSNull) {
+    if let payload = decode(AgentChatAdeCardPayload.self, raw) {
+      card = .display(makeWorkAdeCardModel(from: payload))
+    } else {
+      card = .unavailable
+    }
+  } else {
+    return nil
+  }
+  let title = optionalString(request["title"]) ?? optionalString(request["description"]) ?? "Session needs you"
+  return .sessionCard(id: itemId, title: title, card: card)
+}
+
 func pendingWorkQuestionFromApproval(
   description: String,
   detail: String?,
   itemId: String
 ) -> WorkPendingQuestionModel? {
   guard let detailObject = workJSONObject(from: detail) else { return nil }
+  if let request = detailObject["request"] as? [String: Any],
+     pendingWorkSessionCard(request, itemId: itemId) != nil { return nil }
+  return pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId, detailObject: detailObject)
+}
+
+func pendingWorkQuestionFromApproval(
+  description: String, detail: String?, itemId: String, detailObject: [String: Any]
+) -> WorkPendingQuestionModel? {
   if let request = detailObject["request"] as? [String: Any] {
     let kind = optionalString(request["kind"])?.lowercased() ?? ""
     let rawQuestions = request["questions"] as? [[String: Any]] ?? []

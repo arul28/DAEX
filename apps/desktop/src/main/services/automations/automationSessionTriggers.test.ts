@@ -1070,6 +1070,25 @@ describe("agent-session run budget", () => {
     service.dispose();
   });
 
+  it.each([true, false])("fails a held CLI step without resubmitting (waitForTurn %s)", async (waitForTurn) => {
+    const sendToSession = vi.fn(async () => ({ sessionId: "cli", outcome: "held_for_sign_in" }));
+    const rule = makeRule({
+      id: "held-cli",
+      execution: { kind: "built-in", builtIn: { actions: [{
+        type: "ade-action", adeAction: { domain: "pty", action: "sendToSession", args: { sessionId: "cli", text: "check", waitForTurn } },
+      }] } },
+    });
+    const { service } = createService({ rules: [rule], adeActionRegistry: {
+      isAllowed: () => true, getService: () => ({ sendToSession }), listDomains: () => [], listActions: () => [],
+    } });
+    try {
+      expect((await service.triggerManually({ id: rule.id })).status).toBe("failed");
+      expect(sendToSession).toHaveBeenCalledOnce();
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("releases the run-budget attempt when an ADE action's chat moved away", async () => {
     const startCrossMachineHandoff = vi.fn(async () => {
       throw new MovedAwayChatError("chat-123", {

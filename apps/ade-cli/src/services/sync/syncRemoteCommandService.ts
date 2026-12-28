@@ -3484,6 +3484,9 @@ function parseAgentChatSetSpawnKindArgs(value: Record<string, unknown>): AgentCh
   const actingAgentSessionId = typeof value.actingAgentSessionId === "string" ? value.actingAgentSessionId.trim() : "";
   return {
     sessionId: requireString(value.sessionId, "chat.setSpawnKind requires sessionId."),
+    ...(value.expectedParentSessionId !== undefined
+      ? { expectedParentSessionId: requireString(value.expectedParentSessionId, "Expected parent must be a session id.") }
+      : {}),
     spawnKind,
     // The CTO's tool on another machine, releasing a chat it started (checked by the service).
     ...(actingAgentSessionId ? { actingAgentSessionId } : {}),

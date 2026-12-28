@@ -38,6 +38,7 @@ import {
   detachCliInputBox,
   steerCliInput,
   readCliInputDraft,
+  useCliInputDraft,
   readCliInputHistory,
   removeCliInput,
   retryCliInput,
@@ -164,7 +165,7 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
   autoFocus: boolean;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [draft, setDraft] = useState(() => readCliInputDraft(sessionId));
+  const [draft, setDraft] = useCliInputDraft(sessionId);
   const { menu, updateDraft, handleMenuKey, closeMenu, placeCaret } = useCliComposerMenu({
     sessionId, laneId, provider, pin, draft, setDraft, textareaRef,
   });
@@ -278,11 +279,11 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
   const savedDraftRef = useRef(draft);
   useEffect(() => {
     const timer = setTimeout(() => {
-      if (writeCliInputDraft(sessionId, draft)) savedDraftRef.current = draft;
+      if (readCliInputDraft(sessionId) === draft && writeCliInputDraft(sessionId, draft)) savedDraftRef.current = draft;
     }, DRAFT_SAVE_DELAY_MS);
     return () => clearTimeout(timer);
   }, [draft, sessionId]);
-  useEffect(() => () => { writeCliInputDraft(sessionId, draftRef.current); }, [sessionId]);
+  useEffect(() => () => { writeCliInputDraft(sessionId, readCliInputDraft(sessionId)); }, [sessionId]);
   // Quit destroys the window without unmounting the box: save what the delay still
   // holds. A box with no new edit writes nothing, so it cannot overwrite a newer
   // draft that the same CLI's box in another window saved.

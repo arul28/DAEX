@@ -8720,6 +8720,7 @@ struct TerminalSpawnLineage: Codable, Equatable {
 /// Why a tracked agent CLI waits on its sign-in (desktop `TerminalSignInNeed`).
 /// Only what the row needs; extra fields are ignored.
 struct TerminalSignInNeed: Codable, Equatable {
+  var since: String? = nil
   var provider: String? = nil
   /// `no-login`, `signed-out-screen` or `refused`.
   var reason: String? = nil

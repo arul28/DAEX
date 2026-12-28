@@ -482,6 +482,22 @@ struct WorkConnectCardModel: Hashable {
   let staysOnComputer: Bool
 }
 
+/// Resolved by the owning session, launch or card action, never by answering a question.
+enum WorkPendingSessionCard: Equatable {
+  case openSession(String)
+  case signIn(Launch)
+  case display(WorkAdeCardModel)
+  case unavailable
+
+  struct Launch: Decodable, Equatable {
+    let launchId: String
+    let instanceId: String?
+    let machineKey: String?
+    let laneName: String?
+    let signIn: CloudLaunchSignIn
+  }
+}
+
 struct WorkPendingQuestionModel: Identifiable, Hashable {
   let id: String
   var questions: [WorkPendingQuestion]
@@ -2340,22 +2356,24 @@ struct WorkSubagentSelection: Identifiable, Equatable {
 /// dedicated `chat.setSpawnKind` advertise check is the gate.
 func workCanDemoteChatToPeer(
   isChat: Bool,
+  isAgentCli: Bool = false,
   spawnKind: AgentChatSpawnKind?,
   parentSessionId: String?,
   hostSupportsSpawnKindUpdate: Bool
 ) -> Bool {
-  guard hostSupportsSpawnKindUpdate, isChat, spawnKind == .subagent else { return false }
+  guard hostSupportsSpawnKindUpdate, isChat || isAgentCli, spawnKind == .subagent else { return false }
   let parent = parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return !parent.isEmpty
 }
 
 func workCanPromoteChatToSubagent(
   isChat: Bool,
+  isAgentCli: Bool = false,
   spawnKind: AgentChatSpawnKind?,
   parentSessionId: String?,
   hostSupportsSpawnKindUpdate: Bool
 ) -> Bool {
-  guard hostSupportsSpawnKindUpdate, isChat, spawnKind == .peer else { return false }
+  guard hostSupportsSpawnKindUpdate, isChat || isAgentCli, spawnKind == .peer else { return false }
   let parent = parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return !parent.isEmpty
 }

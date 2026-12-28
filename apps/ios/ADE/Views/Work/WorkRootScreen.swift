@@ -4870,7 +4870,7 @@ struct WorkRootListScreen: View, Equatable {
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = offers.workGroups ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = offers.workGroups ? workGroupCreateHandler : nil
     let summary = effectiveChatSummaries[session.id]
-    let parentReference = summary?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
+    let parentReference = workOrchestrationParentId(session, summary: summary)
     var rowMoreMenu = WorkSessionMoreMenuActions(onOpenInWeb: openSessionInWeb)
     // A side chat stays on its main chat's model.
     if offers.fallbackChain, isChatSession(session), summary?.sideChatParentSessionId == nil {
@@ -4933,9 +4933,7 @@ struct WorkRootListScreen: View, Equatable {
       onWake: wakeSession,
       onDemoteToPeer: demoteSessionToPeer,
       onPromoteToSubagent: promoteSessionToSubagent,
-      parentChatTitle: workParentChatRowId(
-        effectiveChatSummaries[session.id]?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
-      ).flatMap { parentId in
+      parentChatTitle: workParentChatRowId(parentReference).flatMap { parentId in
         effectiveChatSummaries[parentId]?.title
           ?? syncService.chatSummaryCache[parentId]?.title
           ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title

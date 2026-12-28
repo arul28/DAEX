@@ -257,6 +257,7 @@ struct ProviderSignInSheet: View {
     provider: String,
     machineName: String,
     host: ProviderAccountsHost?,
+    instanceId: String? = nil,
     expected: String?,
     readAccount: @escaping () async -> String?,
     onDone: @escaping () -> Void
@@ -266,7 +267,7 @@ struct ProviderSignInSheet: View {
     self.expected = expected
     self.readAccount = readAccount
     self.onDone = onDone
-    _controller = StateObject(wrappedValue: WorkProviderSignInController(provider: provider, host: host, instanceId: nil))
+    _controller = StateObject(wrappedValue: WorkProviderSignInController(provider: provider, host: host, instanceId: instanceId))
   }
 
   #if DEBUG
