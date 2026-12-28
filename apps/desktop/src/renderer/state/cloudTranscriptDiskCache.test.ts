@@ -32,9 +32,12 @@ function makeEvent(sessionId: string, text: string, sequence = 1): AgentChatEven
  */
 function createFakeIndexedDb(options?: {
   failWriteOnceWithQuota?: boolean;
+  closeOnQuota?: boolean;
   failWriteOnceTransient?: boolean;
   alwaysFailQuota?: boolean;
   failOpen?: boolean;
+  alwaysClosed?: boolean;
+  blockFirstOpen?: boolean;
 }) {
   const store = new Map<string, unknown>();
   let writeTransactions = 0;
@@ -54,12 +57,17 @@ function createFakeIndexedDb(options?: {
     return req;
   };
 
-  const db = {
+  const makeDb = () => ({
     objectStoreNames: { contains: () => true },
     createObjectStore: () => undefined,
-    close: () => undefined,
+    closed: false,
+    close() { this.closed = true; },
+    onclose: null as null | (() => void),
     onversionchange: null as null | (() => void),
-    transaction: (_name: string, mode: "readonly" | "readwrite") => {
+    transaction(_name: string, mode: "readonly" | "readwrite") {
+      if (this.closed || options?.alwaysClosed) {
+        throw Object.assign(new Error("Connection closed"), { name: "InvalidStateError" });
+      }
       const staged = new Map<string, { op: "put"; value: unknown } | { op: "delete" }>();
       let cleared = false;
       let hasPut = false;
@@ -90,6 +98,7 @@ function createFakeIndexedDb(options?: {
         if (mode === "readwrite" && hasPut && (options?.alwaysFailQuota || quotaFailuresRemaining > 0)) {
           if (quotaFailuresRemaining > 0) quotaFailuresRemaining -= 1;
           tx.error = Object.assign(new Error("Storage quota exceeded"), { name: "QuotaExceededError", code: 22 });
+          if (options?.closeOnQuota) this.close();
           tx.onerror?.();
           return;
         }
@@ -108,26 +117,43 @@ function createFakeIndexedDb(options?: {
       });
       return tx;
     },
-  };
+  });
 
+  const connections: ReturnType<typeof makeDb>[] = [];
+  let finishBlockedOpen: (() => void) | undefined;
+  let onNextOpen: (() => void) | undefined;
   const indexedDB = {
     open: () => {
+      const db = makeDb();
+      connections.push(db);
       const req: {
         result?: typeof db;
         error?: unknown;
+        onblocked?: () => void;
         onsuccess?: () => void;
         onerror?: () => void;
         onupgradeneeded?: () => void;
       } = {};
+      const succeed = () => {
+        req.result = db;
+        req.onupgradeneeded?.();
+        req.onsuccess?.();
+      };
       scheduleMicrotask(() => {
+        const beforeSuccess = onNextOpen;
+        onNextOpen = undefined;
+        beforeSuccess?.();
+        if (options?.blockFirstOpen && db === connections[0]) {
+          finishBlockedOpen = succeed;
+          req.onblocked?.();
+          return;
+        }
         if (options?.failOpen) {
           req.error = new Error("IDB open failed");
           req.onerror?.();
           return;
         }
-        req.result = db;
-        req.onupgradeneeded?.();
-        req.onsuccess?.();
+        succeed();
       });
       return req;
     },
@@ -136,6 +162,9 @@ function createFakeIndexedDb(options?: {
   return {
     indexedDB,
     store,
+    connections,
+    finishBlockedOpen: () => finishBlockedOpen?.(),
+    onNextOpen: (fn: () => void) => { onNextOpen = fn; },
     getWriteTransactions: () => writeTransactions,
     resetWriteTransactions: () => {
       writeTransactions = 0;
@@ -299,6 +328,103 @@ describe("cloudTranscriptDiskCache", () => {
     expect((stored.events[0]?.event as { text: string }).text).toBe("chunk-25");
   });
 
+  it("reopens after unexpected closure and ignores late events from a replaced connection", async () => {
+    const fake = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    const { cache } = await freshWindow("user-a");
+    await cache.hydrateCloudTranscriptDiskCache();
+    const original = fake.connections[0]!;
+    original.onclose?.();
+    cache.writeCloudTranscriptDiskCache("chat", { events: [makeEvent("chat", "first")] });
+    await cache.flushCloudTranscriptDiskWrites();
+    expect(fake.store.has("chat")).toBe(true);
+    expect(fake.connections).toHaveLength(2);
+
+    original.onversionchange?.();
+    original.onclose?.();
+    cache.writeCloudTranscriptDiskCache("chat", { events: [makeEvent("chat", "latest", 2)] });
+    await cache.flushCloudTranscriptDiskWrites();
+    expect(fake.connections).toHaveLength(2);
+    const reloaded = await freshWindow("user-a");
+    await reloaded.cache.hydrateCloudTranscriptDiskCache();
+    expect(reloaded.cache.peekCloudTranscriptDiskCache("chat")?.events).toEqual([makeEvent("chat", "latest", 2)]);
+  });
+
+  it("closes a late blocked open without displacing the new connection", async () => {
+    const fake = createFakeIndexedDb({ blockFirstOpen: true });
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    const { cache } = await freshWindow("user-a");
+    cache.writeCloudTranscriptDiskCache("chat", { events: [makeEvent("chat", "first")] });
+    await cache.flushCloudTranscriptDiskWrites();
+    expect(fake.store.size).toBe(0);
+    await cache.flushCloudTranscriptDiskWrites();
+    expect(fake.store.has("chat")).toBe(true);
+    fake.finishBlockedOpen();
+    expect(fake.connections[0]!.closed).toBe(true);
+    cache.deleteCloudTranscriptDiskCache("chat");
+    await cache.flushCloudTranscriptDiskWrites();
+    expect(fake.store.size).toBe(0);
+    expect(fake.connections).toHaveLength(2);
+  });
+
+  it("retries a previously throwing open to wipe storage when the account changes", async () => {
+    vi.stubGlobal("indexedDB", { open() { throw new Error("Storage unavailable"); } });
+    const { cache, publishAccountStatus } = await freshWindow("user-a");
+    await cache.hydrateCloudTranscriptDiskCache();
+    const fake = createFakeIndexedDb();
+    fake.store.set("private", { accountId: "user-a" });
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    publishAccountStatus(accountStatus("user-b"));
+    await vi.waitFor(() => expect(fake.store.size).toBe(0));
+  });
+
+  it("recovers in one flush before a close event, leaving newer writes and deletes for their own flush", async () => {
+    const fake = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    const { cache } = await freshWindow("user-a");
+    const write = (id: string, text: string) =>
+      cache.writeCloudTranscriptDiskCache(id, { events: [makeEvent(id, text)] });
+    write("restored", "seed");
+    await cache.flushCloudTranscriptDiskWrites();
+    fake.connections[0]!.close();
+    cache.deleteCloudTranscriptDiskCache("restored");
+    write("kept", "keep");
+    write("replaced", "old");
+    write("gone", "old");
+    fake.onNextOpen(() => {
+      write("restored", "new");
+      write("replaced", "new");
+      cache.deleteCloudTranscriptDiskCache("gone");
+    });
+    await cache.flushCloudTranscriptDiskWrites();
+    expect(fake.connections).toHaveLength(2);
+    expect([...fake.store.keys()].sort()).toEqual(["kept", "restored"]);
+    await cache.flushCloudTranscriptDiskWrites();
+    expect(fake.store.has("gone")).toBe(false);
+    for (const id of ["restored", "replaced"]) {
+      expect(fake.store.get(id)).toMatchObject({ events: [makeEvent(id, "new")] });
+    }
+  });
+
+  it("abandons a previous account's flush when the account switches during reopen", async () => {
+    const fake = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    const { cache, publishAccountStatus } = await freshWindow("user-a");
+    cache.writeCloudTranscriptDiskCache("seed", { events: [makeEvent("seed", "first")] });
+    await cache.flushCloudTranscriptDiskWrites();
+    fake.resetWriteTransactions();
+    fake.connections[0]!.close();
+    cache.writeCloudTranscriptDiskCache("private", { events: [makeEvent("private", "old")] });
+    fake.onNextOpen(() => publishAccountStatus(accountStatus("user-b")));
+    await cache.flushCloudTranscriptDiskWrites();
+    await vi.waitFor(() => expect(fake.store.size).toBe(0));
+    expect(fake.getWriteTransactions()).toBe(1); // Only the account wipe.
+    cache.writeCloudTranscriptDiskCache("new", { events: [makeEvent("new", "new")] });
+    await cache.flushCloudTranscriptDiskWrites();
+    expect([...fake.store.keys()]).toEqual(["new"]);
+    expect(fake.store.get("new")).toMatchObject({ accountId: "user-b" });
+  });
+
   it("wipes memory and IndexedDB on sign-out or account switch, never exposes another account's cache, and strips secret fields", async () => {
     const fake = createFakeIndexedDb();
     vi.stubGlobal("indexedDB", fake.indexedDB);
@@ -324,7 +450,8 @@ describe("cloudTranscriptDiskCache", () => {
     expect("authToken" in storedEvent).toBe(false);
     expect(storedEvent.meta).toEqual({ safe: true });
 
-    // Account switch while mounted wipes memory AND IndexedDB immediately.
+    // Account switch must also wipe disk before the close notification arrives.
+    fake.connections[0]!.close();
     sessionA.publishAccountStatus(accountStatus("user-b"));
     expect(sessionA.cache.peekCloudTranscriptDiskCache("secret-chat")).toBeNull();
     await vi.waitFor(() => expect(fake.store.size).toBe(0));
@@ -384,8 +511,8 @@ describe("cloudTranscriptDiskCache", () => {
     expect(noIdb.cache.peekCloudTranscriptDiskCache("mem-only")?.events).toHaveLength(1);
     await expect(noIdb.cache.flushCloudTranscriptDiskWrites()).resolves.toBeUndefined();
 
-    // 2. Transient QuotaExceededError evicts oldest half and retries cleanly.
-    const quotaOnce = createFakeIndexedDb({ failWriteOnceWithQuota: true });
+    // 2. Quota eviction and retry still work when the failing connection closes.
+    const quotaOnce = createFakeIndexedDb({ failWriteOnceWithQuota: true, closeOnQuota: true });
     vi.stubGlobal("indexedDB", quotaOnce.indexedDB);
     const retrySession = await freshWindow("user-a");
     await observeReports();
@@ -418,6 +545,20 @@ describe("cloudTranscriptDiskCache", () => {
     await retrying.cache.flushCloudTranscriptDiskWrites();
     expect(transient.store.has("retry-1")).toBe(true);
     expect(reports).toHaveLength(1);
+
+    // 5. Reopening cannot escape the bounded retry budget or suppress reporting.
+    const closed = createFakeIndexedDb({ alwaysClosed: true });
+    vi.stubGlobal("indexedDB", closed.indexedDB);
+    const failing = await freshWindow("user-a");
+    await observeReports();
+    failing.cache.writeCloudTranscriptDiskCache("retry-2", { events: [makeEvent("retry-2", "keep")] });
+    await failing.cache.flushCloudTranscriptDiskWrites();
+    await failing.cache.flushCloudTranscriptDiskWrites();
+    expect(reports).toHaveLength(1);
+    await failing.cache.flushCloudTranscriptDiskWrites();
+    expect(closed.connections).toHaveLength(6);
+    expect(reports.slice(1)).toEqual([["renderer", "transcript_cache", "write_exhausted"]]);
+    expect(failing.cache.peekCloudTranscriptDiskCache("retry-2")).not.toBeNull();
   });
 
   it("aligns event-count trims to assistant message boundaries so streamed scenes are never cached mid-fence, and persists delta resume metadata", async () => {
