@@ -1035,6 +1035,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** A person used the computer while an idle save may hold it; 409 `computer_deleting` when the delete is claimed. */
     recordComputerUse: (instanceId: string) =>
       request<{ ok: true }>("POST", cloudInstanceUsePath(instanceId), { body: {}, headers: { [CLOUD_INSTANCE_HEADER]: instanceId } }),
+    reportCliActivity: (machineKey: string, sessionId: string, instanceId: string, submitId?: string) =>
+      request<{ ok: true }>("PUT", cloudSessionPath(machineKey, sessionId), {
+        headers: { [CLOUD_INSTANCE_HEADER]: instanceId, [ACCOUNT_MACHINE_KEY_HEADER]: machineKey },
+        body: { kind: "cli_activity", instanceId, submitId },
+      }),
     putSessionCopy: (machineKey: string, sessionId: string, upload: CloudSessionUpload) =>
       request<{ ok: true; updatedAt: number }>("PUT", cloudSessionPath(machineKey, sessionId), { body: upload, timeoutMs: timeoutMs * 2 }),
     /** `kept`: the server holds a newer read and kept it. */

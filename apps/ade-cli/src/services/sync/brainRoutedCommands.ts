@@ -10,6 +10,7 @@ import type {
 import type { SyncPairingRecord } from "./syncPairingStore";
 import {
   commandErrorResult,
+  controllerCommandContext,
   evaluateRemoteCommandPolicy,
   isInteractiveControllerPeer,
   isLiveSessionCommand,
@@ -42,7 +43,7 @@ export type BrainProjectCommandRouter = {
   getDescriptor(projectId: string, action: string): Promise<SyncRemoteCommandDescriptor | null>;
   execute(
     payload: SyncCommandPayload & { projectId: string },
-    context: Pick<SyncRemoteCommandExecutionContext, "signal" | "controller" | "attachmentOwner" | "showSink">,
+    context: Pick<SyncRemoteCommandExecutionContext, "signal" | "controller" | "cliOrigin" | "attachmentOwner" | "showSink">,
   ): Promise<unknown>;
 };
 
@@ -310,7 +311,8 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       let result: SyncCommandResultPayload;
       try {
         // The pairing decides, as the policy gate above did; never the wire.
-        const controller = isInteractiveControllerPeer(peer);
+        const context = controllerCommandContext(peer, action);
+        const { controller } = context;
         let connection = connections.get(peer);
         if (!connection && controller && action.startsWith("workTools.")) {
           connection = new ShowConnection();
@@ -319,7 +321,7 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         const created = await router.execute(
           { ...payload, action, projectId },
           {
-            ...(controller ? { controller: true } : {}),
+            ...context,
             attachmentOwner: JSON.stringify([projectId, peer.metadata?.deviceId, peer.pairingRecord?.accountOwnerUserId]),
             ...(controller && connection ? { showSink: {
               projectId, connection,

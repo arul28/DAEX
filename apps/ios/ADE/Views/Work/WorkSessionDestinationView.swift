@@ -2200,6 +2200,7 @@ struct WorkSessionDestinationContent: View {
       CloudLaneHeaderStateButton(
         fleetKey: sessionCloudMachineKey,
         inTerminal: isTerminalSession,
+        trackedCli: (session ?? initialSession).map(terminalIsAgentCli) == true,
         turnRunning: isTerminalSession ? nil : chatTurnRuns,
         connectionState: sessionHeaderConnectionState,
         chatId: sessionId
@@ -2234,6 +2235,7 @@ struct WorkSessionDestinationContent: View {
       fleetKey: sessionCloudMachineKey,
       inToolbar: true,
       inTerminal: isTerminalSession,
+      trackedCli: (session ?? initialSession).map(terminalIsAgentCli) == true,
       turnRunning: isTerminalSession ? nil : chatTurnRuns,
       connectionState: sessionHeaderConnectionState,
       chatId: sessionId

@@ -179,7 +179,7 @@
 [data-chat-composer-overlay] [data-chat-composer-dock] > [data-sponsored-dock-outlet] {
   pointer-events: none;
 }
-[data-sponsored-dock-outlet] > * {
+[data-chat-composer-overlay] [data-chat-composer-dock] > [data-sponsored-dock-outlet] > * {
   pointer-events: auto;
 }
 [data-sponsored-dock-outlet]:not(:empty) {
@@ -358,22 +358,6 @@
   line-height: 1.4;
   color: var(--color-fg);
 }
-/* A card for a lane this chat made: one quiet line above it names the lane it keeps at the ad price. */
-.ade-sponsored-routed { display: flex; flex-direction: column; gap: 3px; width: 100%; }
-.ade-sponsored-routed-label {
-  align-self: flex-start;
-  max-width: 100%;
-  margin: 0 0 0 2px;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: var(--chat-canvas-bg, var(--color-bg, #0f0f11));
-  font-size: 11px;
-  color: var(--kit-text-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* The reply's last sentence: same size as the reply, quieter, marked Sponsored. */
 /* Plain text flow, so a long ad wraps as one sentence (the tag, the link and
    hide stay on the line they reach) instead of stacking as three rows. */

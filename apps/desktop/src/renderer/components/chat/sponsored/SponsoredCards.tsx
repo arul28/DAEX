@@ -27,8 +27,7 @@ const FORMAT_PLACE: Record<CloudSponsoredFormat, string> = {
 };
 
 /** What Gravity gets, as the question, the notice and Settings say it. */
-const SPONSORED_SENDS =
-  `To pick them, ${BRAND.NAME} sends Gravity, our ad partner, your last message and the reply (or the agent's search), your IP address, your device type and a hashed copy of your account email. Sponsored cards are for people 18 or older.`;
+const SPONSORED_SENDS = CLOUD_ADS_WORDS.sends;
 
 /**
  * Turns sponsored cards on, from the question or Settings. When the server

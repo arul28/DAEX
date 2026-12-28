@@ -827,12 +827,12 @@ export const CLOUD_BACKSTOP_SLEEP_MINUTES = 5;
 /** The chat whose agent made a machine (create, copy, move): only that chat's unattended agent may delete it. */
 export const CLOUD_MADE_BY_CHAT_METADATA = "ade_made_by_chat";
 /**
- * Which kind of agent made a machine (`chat`, `automation`, `mcp`), also with
+ * Which kind of agent made a machine (`chat`, `cli`, `automation`, `mcp`), also with
  * no chat: the agents' daily limit counts it from the account's list, so it
  * holds across restarts and brains. A person's own make carries neither key.
  */
 export const CLOUD_MADE_BY_AGENT_METADATA = "ade_made_by_agent";
-export type CloudAgentMaker = "chat" | "automation" | "mcp";
+export type CloudAgentMaker = "chat" | "cli" | "automation" | "mcp";
 
 /** The made-by keys for a new machine's metadata; empty for a person's own make. */
 export function cloudMadeByMetadata(made: { madeByChat?: string | null; madeByAgent?: CloudAgentMaker | null }): Record<string, string> {

@@ -263,6 +263,8 @@ export const CLOUD_MAC_BUSY_REPORT_MS = 5 * 60_000;
 
 /** What the busy list reads, per runtime on this brain. */
 export type CloudBusyTerminal = {
+  /** Private provider sign-in PTY. Never agent work or an ad surface. */
+  authOnly?: boolean;
   /** A tracked agent CLI session, or a terminal (a shell, or a command run in one). */
   kind: "agent_cli" | "shell";
   state: "running" | "idle" | "waiting-input" | string;
@@ -412,8 +414,9 @@ function isAdeDiskGrowCommand(args: readonly string[] | null | undefined): boole
   return has("android", "start");
 }
 
-function terminalBusyReason(terminal: CloudBusyTerminal, now: number): "agent_cli" | "shell_agent_cli" | "disk_grow_command" | "terminal" | null {
+function terminalBusyReason(terminal: CloudBusyTerminal, now: number): "provider_sign_in" | "agent_cli" | "shell_agent_cli" | "disk_grow_command" | "terminal" | null {
   const untouched = now - Math.max(terminal.lastOutputAt, terminal.lastInputAt) >= CLOUD_UNTOUCHED_IDLE_MS;
+  if (terminal.authOnly) return untouched || terminal.state !== "running" ? null : "provider_sign_in";
   if (terminal.kind === "agent_cli" || (terminal.foreground != null && AGENT_CLI_PROCESS_NAMES.has(terminal.foreground))) {
     // An agent CLI's own screen moves (a spinner, a timer) while it works, and
     // stops at its prompt. `waiting-input` is it asking the person: idle.

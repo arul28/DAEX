@@ -265,7 +265,6 @@ export function useAdeCloudDraft({
   enabled,
   originUrl,
   savedOs = true,
-  fullPrice = false,
 }: {
   /** The draft's launch controls show. */
   enabled: boolean;
@@ -277,11 +276,6 @@ export function useAdeCloudDraft({
    * person picks a Mac there.
    */
   savedOs?: boolean;
-  /**
-   * The start pays the full price whatever the ads (a CLI session): the Run on
-   * line counts time at it. A chat's start gets the price with ads while ads are on.
-   */
-  fullPrice?: boolean;
 }) {
   const cloudEnabled = useAdeCloudEnabled();
   const access = useAdeCloudAccess();
@@ -350,7 +344,7 @@ export function useAdeCloudDraft({
   // Pricing v3: the size menu shows each size's two prices (the account's ads decide which leads).
   const priced = useMemo(() => (cloudPricingOf(account) ? { view: cloudAdsViewOf(account) } : null), [account]);
   // The ads that price this start: none for a start that pays the full price.
-  const startView = fullPrice ? null : priced?.view ?? null;
+  const startView = priced?.view ?? null;
   const runOnLine = useMemo(() => {
     if (os === "mac" && macOffer && account) {
       if (cloudOutOfHours(account) && hoursLeftMilli === 0) return `Mac · no ${words.noun} left`;

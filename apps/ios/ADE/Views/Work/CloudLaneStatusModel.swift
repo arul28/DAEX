@@ -239,7 +239,7 @@ func cloudLaneStatusModel(
   job: CloudLaneStatusLine? = nil,
   setup: String? = nil,
   timeText: (Double) -> String,
-  /// The sheet sits in a chat (not a CLI session): a next message there can bring the price with ads.
+  /// The sheet sits in a chat or tracked agent CLI: a next message there can bring the price with ads.
   inChat: Bool = false,
   /// True when inspecting a chat's borrowed runner computer rather than a lane's own computer.
   isBorrowed: Bool = false,

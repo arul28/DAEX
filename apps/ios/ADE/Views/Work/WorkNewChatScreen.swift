@@ -901,9 +901,6 @@ struct WorkNewChatScreen: View {
   @State var sessionMode: WorkNewSessionMode = .chat
   /// The person picked Lead for this start (`startChoice` says whether it holds).
   @State var picksLead = false
-  /// Pricing v3's CLI start notice while it is up, and the launch waiting on its answer.
-  @State var cliPriceNotice: String?
-  @State var cliPriceChoice: CheckedContinuation<WorkNewSessionMode?, Never>?
   @State var shellLaunchBusy: Bool = false
   @State private var queuedShellLaneIds = Set<String>()
   @State private var usageRefreshRevision = 0
@@ -1276,33 +1273,6 @@ struct WorkNewChatScreen: View {
   var body: some View {
     screenBody
       .fills(dismiss)
-      // Pricing v3: starting an agent CLI on a DAEX Cloud computer while ads are on.
-      .alert(
-        cliPriceNotice ?? "",
-        isPresented: Binding(get: { cliPriceNotice != nil }, set: { if !$0 { resolveCliPriceNotice(nil) } })
-      ) {
-        Button(CloudAdPriceWords.openAsChat) { resolveCliPriceNotice(.chat) }
-        Button(CloudAdPriceWords.startCli) { resolveCliPriceNotice(.cli) }
-        Button("Cancel", role: .cancel) { resolveCliPriceNotice(nil) }
-      }
-      // A screen closed while the notice is up starts nothing, and the waiting submit returns.
-      .onDisappear { resolveCliPriceNotice(nil) }
-  }
-
-  /// Answers the CLI start notice: chat, CLI, or nil (dismissed: nothing starts).
-  private func resolveCliPriceNotice(_ mode: WorkNewSessionMode?) {
-    let choice = cliPriceChoice
-    cliPriceChoice = nil
-    cliPriceNotice = nil
-    choice?.resume(returning: mode)
-  }
-
-  /// The CLI start notice is due: a person starts an agent CLI on a DAEX Cloud
-  /// computer while ads are on. The CLI uses the full price. Never
-  /// for an agent's or an automation's CLI: only this composer asks.
-  var cliPriceNoticeText: String? {
-    guard sessionMode == .cli, isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.focusedMachineKey) else { return nil }
-    return CloudAdPriceWords(AccountCloudStore.shared.account)?.cliStartNotice
   }
 
   /// Pricing v3: the opening message a person sent here is that new chat's

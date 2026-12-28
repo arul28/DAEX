@@ -1,3 +1,4 @@
+import { isTrackedAgentCliToolType } from "../../../shared/types";
 import { useEffect, useRef, useState } from "react";
 import { idleCleanupWhen, type CloudIdleCleanupEntry } from "../../../shared/adeCloud";
 import { cloudComputerRestartOf } from "../../../shared/cloudComputerChange";
@@ -64,7 +65,7 @@ type ScoutCloudComputer = AdeCloudComputerFacts & { instanceId: string; machineK
 const ownerWord = (runningKind: CloudSleepRunning) => (runningKind === "session" ? "session" : "chat");
 
 type OwnCloudPillSubject =
-  | { kind: "lane"; computer: AdeCloudLaneComputer; displayName: string; pulseWhenWaking?: boolean }
+  | { kind: "lane"; trackedCli?: boolean; computer: AdeCloudLaneComputer; displayName: string; pulseWhenWaking?: boolean }
   | { kind: "scout"; computer: ScoutCloudComputer; displayName: string; live: boolean; waking: boolean };
 
 type CloudPillSubject =
@@ -135,6 +136,7 @@ export function CloudLaneHeaderButton({
   turnRunning,
   runningKind = "chats",
   pulseWhenWaking,
+  trackedCli = false,
 }: {
   laneId: string | null;
   /** Optional chat session id: renders one pill per live borrowed DAEX Cloud runner alongside any cloud lane computer. */
@@ -142,6 +144,7 @@ export function CloudLaneHeaderButton({
   turnRunning: boolean;
   runningKind?: CloudSleepRunning;
   pulseWhenWaking?: boolean;
+  trackedCli?: boolean;
 }) {
   const laneComputer = useCloudLaneComputer(laneId);
   const own: OwnCloudPillSubject | null = laneComputer
@@ -149,6 +152,7 @@ export function CloudLaneHeaderButton({
         kind: "lane",
         computer: laneComputer,
         pulseWhenWaking,
+        trackedCli,
         displayName: laneComputer.laneName ? laneDisplayName({ name: laneComputer.laneName }) : "this lane",
       }
     : null;
@@ -375,7 +379,7 @@ function CloudLaneAwakeWatch({ awake, online }: { awake: boolean; online: boolea
   return null;
 }
 
-export function SessionCloudLaneButton({ session, runtimePin, pulseWhenWaking }: { pulseWhenWaking?: boolean; session: Pick<TerminalSessionSummary, "id" | "laneId" | "status">; runtimePin: OpenProjectBinding | null }) {
+export function SessionCloudLaneButton({ session, runtimePin, pulseWhenWaking }: { pulseWhenWaking?: boolean; session: Pick<TerminalSessionSummary, "id" | "laneId" | "status" | "toolType"> & Partial<Pick<TerminalSessionSummary, "tracked">>; runtimePin: OpenProjectBinding | null }) {
   const laneId = session.laneId ?? null;
   const computer = useCloudLaneComputer(laneId);
   const borrowed = useCloudRunnersForChat(session.id);
@@ -385,7 +389,7 @@ export function SessionCloudLaneButton({ session, runtimePin, pulseWhenWaking }:
     <ChatRuntimeScopeProvider pin={runtimePin} binding={runtimePin ?? boundBinding} laneId={laneId} sessionId={null}>
       <ChatMachineWakeProvider>
         {computer ? <SessionWakeFailureToast name={computer.laneName ? laneDisplayName({ name: computer.laneName }) : "this lane"} /> : null}
-        <CloudLaneHeaderButton pulseWhenWaking={pulseWhenWaking} laneId={laneId} runnerChatId={session.id} turnRunning={session.status === "running"} runningKind="session" />
+        <CloudLaneHeaderButton pulseWhenWaking={pulseWhenWaking} laneId={laneId} runnerChatId={session.id} turnRunning={session.status === "running"} runningKind="session" trackedCli={session.tracked && isTrackedAgentCliToolType(session.toolType)} />
       </ChatMachineWakeProvider>
     </ChatRuntimeScopeProvider>
   );
@@ -468,7 +472,7 @@ function CloudLaneStatusMenu({
     job,
     setup,
     timeText: priceTimeText,
-    inChat: runningKind === "chats",
+    inChat: runningKind === "chats" || (subject.kind === "lane" && subject.trackedCli === true),
     cloudChatRunner,
   });
   const runnerWhyLine = isRunner

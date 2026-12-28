@@ -87,6 +87,10 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       { maxBytes: LIVE_TERMINAL_SUBSCRIBE_MAX_BYTES },
       {
         snapshot: (payload) => {
+          if (payload.cliAdTurn !== undefined) {
+            invalidateSessionLists();
+            events.emit("sessionsChanged", { sessionId: payload.sessionId, reason: "meta-updated" });
+          }
           const resolvedPtyId = terminalRegistry.ptyForSession(payload.sessionId) ?? ptyId;
           if (!resolvedPtyId) return;
           terminalRegistry.register(payload.sessionId, resolvedPtyId);
@@ -102,6 +106,15 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
           });
         },
         data: (payload) => {
+          if (payload.cliAdTurn && !payload.data) {
+            // The live projection rides work.listSessions. Refresh it even on a
+            // terminal-only link. Never feed the metadata chunk to xterm.
+            if (!payload.cliAdTurn.submit) {
+              invalidateSessionLists();
+              events.emit("sessionsChanged", { sessionId: payload.sessionId, reason: "meta-updated" });
+            }
+            return;
+          }
           terminalRegistry.register(payload.sessionId, payload.ptyId);
           events.emit("ptyData", {
             ptyId: payload.ptyId,

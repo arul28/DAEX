@@ -2,6 +2,25 @@ import { describe, expect, it, vi } from "vitest";
 import type { CloudComputerActivityReport, CloudComputerResourcesReport } from "../../../../account-directory/src/cloud/contract";
 import { createCloudActivityReporter, createSystemResourceReader } from "./cloudActivityReporter";
 
+it("charges only raw shell agents and automations at full price, excluding private sign-ins from activity", async () => {
+  const sent: CloudComputerActivityReport[] = [];
+  const reporter = createCloudActivityReporter({
+    instanceId: "cloud", now: () => 10_000,
+    send: async (_id, report) => { sent.push(report); },
+  });
+  const shell = { kind: "shell" as const, state: "running", foreground: "codex", atPrompt: false, lastInputAt: 1, lastOutputAt: 2 };
+  const tracked = { ...shell, kind: "agent_cli" as const };
+  const idle = { busy: true, idleSince: null, sleepsAt: null, awakeSince: 1 };
+  reporter.noteAgents({ chats: [], terminals: [tracked, { ...tracked, state: "idle" }, { ...shell, authOnly: true }, { ...tracked, authOnly: true }] });
+  reporter.noteIdle(idle);
+  expect(sent[0]).toMatchObject({ runningAgents: 1, openTerminals: 2, fullPriceWork: [] });
+  await Promise.resolve();
+  reporter.noteAgents({ chats: [{ automation: true, waitingOnPerson: false, lastActivityAt: 1 }], terminals: [tracked, shell] });
+  reporter.noteIdle(idle);
+  await Promise.resolve();
+  expect(sent[1]).toMatchObject({ runningAgents: 3, fullPriceWork: ["cli_session", "automation"] });
+});
+
 describe("createCloudActivityReporter resources telemetry", () => {
   it("piggybacks resources on Linux without triggering extra requests when only CPU/RAM changes, and tracks numeric openTerminals", async () => {
     let clock = 1_700_000_000_000;

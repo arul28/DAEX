@@ -1,3 +1,4 @@
+import type { CliHumanOrigin } from "../../../shared/sessionInputOrigin";
 import { randomUUID } from "node:crypto";
 import {
   chatWaitsOnUser,
@@ -72,7 +73,7 @@ export type ChatWaitRegistryDeps = {
    * Deliver a wake or a queued prompt. Throws `ChatWakeDeferredError` when
    * the session cannot take it yet; the waiter then stays armed.
    */
-  messageSession: (args: AgentChatMessageSessionArgs) => Promise<unknown>;
+  messageSession: (args: AgentChatMessageSessionArgs, cliOrigin?: CliHumanOrigin) => Promise<unknown>;
   /**
    * Whether a wake or a queued prompt can ever reach this session: an agent
    * chat, or a tracked agent CLI. A wait that could never be delivered is
@@ -213,7 +214,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
    * another machine, pass it on to the chat there. `forwardId` names this one
    * message, so a forward tried again lands once.
    */
-  const deliver = async (args: AgentChatMessageSessionArgs, forwardId: string): Promise<void> => {
+  const deliver = async (args: AgentChatMessageSessionArgs, forwardId: string, cliOrigin?: CliHumanOrigin): Promise<void> => {
     const forwarded = deps.passMessageToMovedChat({
       sessionId: args.sessionId,
       forwardId,
@@ -221,7 +222,10 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       ...(args.metadata ? { metadata: args.metadata } : {}),
     });
     if (forwarded === "unsaved") throw new ForwardNotSavedError(args.sessionId);
-    if (forwarded === "not_moved") await deps.messageSession(args);
+    if (forwarded === "not_moved") {
+      if (cliOrigin) await deps.messageSession(args, cliOrigin);
+      else await deps.messageSession(args);
+    }
   };
 
   const fire = async (waiter: ChatWaiter, outcome: "matched" | "expired"): Promise<void> => {
@@ -235,7 +239,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
         kind: "wake",
         text: waiter.action.text,
         ...(waiter.action.metadata ? { metadata: waiter.action.metadata } : {}),
-      }, `${waiter.id}.send`);
+      }, `${waiter.id}.send`, waiter.cliOrigin);
       return;
     }
     if (!waiter.callerSessionId) return;
@@ -629,7 +633,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
      * chat) once all — or any — of the targets reach the state. Survives brain
      * restarts and fires once.
      */
-    async arm(args: ArmChatWaitArgs): Promise<ChatWaiter> {
+    async arm(args: ArmChatWaitArgs, cliOrigin?: CliHumanOrigin): Promise<ChatWaiter> {
       const targets = [...new Set((args.targetSessionIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean))];
       if (targets.length === 0) throw new Error("Name at least one chat to wait on.");
       for (const target of targets) {
@@ -663,6 +667,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       const waiter: ChatWaiter = {
         id: randomUUID(),
         callerSessionId: caller,
+        ...(sendTo && cliOrigin ? { cliOrigin } : {}),
         targetSessionIds: targets,
         mode: args.mode === "any" ? "any" : "all",
         waitFor: args.waitFor ?? "idle",

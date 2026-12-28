@@ -10282,6 +10282,7 @@ struct TerminalScreenSnapshot: Codable, Equatable {
 }
 
 struct TerminalSnapshot: Codable, Equatable {
+  var cliAdTurn: TerminalCliTurn?
   var sessionId: String
   var transcript: String
   var status: String?

@@ -611,6 +611,19 @@ function stableJsonValue(value: unknown): unknown {
   return output;
 }
 
+/** Both sync ingresses derive human CLI input from the host's pairing. */
+export function controllerCommandContext(peer: { pairingRecord: SyncPairingRecord | null }, action: string):
+  Pick<SyncRemoteCommandExecutionContext, "controller" | "cliOrigin"> {
+  if (!isInteractiveControllerPeer(peer)) return {};
+  if (action !== "chat.typeIntoCli" && action !== "terminal_input" && action !== "work.startCliSession" && action !== "chat.startLaunch" && action !== "chat.launchCli" && action !== "work.sendToSession") return { controller: true };
+  return { controller: true, cliOrigin: peer.pairingRecord?.peerDeviceType === "browser" ? "desktop" : "mobile" };
+}
+
+function trustedCliOpening(context: SyncRemoteCommandExecutionContext) {
+  return context.controller && !context.readOnly && !context.author && context.cliOrigin
+    ? { openingSubmit: { origin: context.cliOrigin } } : undefined;
+}
+
 /** Key-order-independent JSON of a command's args. */
 export function stableJsonKey(value: unknown): string {
   return JSON.stringify(stableJsonValue(value)) ?? "null";
@@ -1043,6 +1056,8 @@ export type SyncRemoteCommandExecutionContext = {
    * else (`workTools.readBrowserTabFrame`'s `viewport`). Absent: a viewer.
    */
   controller?: boolean;
+  /** Host pairing identity for chat.typeIntoCli, never read from command arguments. */
+  cliOrigin?: "desktop" | "mobile";
   /**
    * Set only by the host, for `machineDesktop.*`: the invoking peer's pairing
    * record (null when it is not a paired peer), whether it is a lane-share
@@ -5377,7 +5392,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       toolType: "shell",
     });
   });
-  register("work.startCliSession", { viewerAllowed: false, controllerAllowed: true, queueable: true }, async (payload) => {
+  register("work.startCliSession", { viewerAllowed: false, controllerAllowed: true, queueable: true }, async (payload, context) => {
     const parsed = parseStartCliSessionArgs(payload);
     assertCliModelAllowed(parsed.model, parsed.modelId);
     const cols = clampCliDimension(parsed.cols, DEFAULT_CLI_COLS, 20, MAX_CLI_COLS);
@@ -5542,7 +5557,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       // so the CLI inherits ADE_LINEAR_* on the machine that owns the lane.
       ...(parsed.linearIssues?.length ? { linearIssues: parsed.linearIssues } : {}),
       ...(resumeMetadata ? { resumeMetadata } : {}),
-    });
+    }, trustedCliOpening(context));
     accountCommitted = true;
     } finally {
       if (!accountCommitted) accountReservation?.release();
@@ -5629,7 +5644,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const result = await resolveExternalSessionsService(args).importExternalSession(parsed);
     return result satisfies SyncImportExternalSessionResult;
   });
-  register("work.sendToSession", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("work.sendToSession", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const parsed = parseSendToSessionArgs(payload);
     const result = await args.ptyService.sendToSession({
       sessionId: parsed.sessionId,
@@ -5645,7 +5660,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(parsed.codexApprovalPolicy != null ? { codexApprovalPolicy: parsed.codexApprovalPolicy } : {}),
       ...(parsed.codexSandbox != null ? { codexSandbox: parsed.codexSandbox } : {}),
       ...(parsed.codexConfigSource != null ? { codexConfigSource: parsed.codexConfigSource } : {}),
-    });
+    }, undefined, trustedCliOpening(context)?.openingSubmit.origin);
     if (result.resumed) {
       try {
         args.agentChatService?.notifyParentOfCliChildSpawn?.(result.sessionId, { resumed: true });
@@ -6115,9 +6130,10 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // Tracked CLI launch (the Linear batch-launch path). Without it the web
   // client's launch resolved to `null` and reported a launch that never
   // spawned a pty.
-  register("chat.launchCli", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("chat.launchCli", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const agentChatService = args.agentChatService;
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
+      ...trustedCliOpening(context),
       laneService: args.laneService,
       ptyService: args.ptyService,
       projectRoot: args.projectRoot ?? null,
@@ -6529,8 +6545,9 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // minutes later from an offline outbox would surprise everyone.
   const requireChatLaunchService = () => requireService(args.chatLaunchService, "New-lane launches are not available on this host.");
   // The lane it makes is the person's, as for `lanes.create`.
-  register("chat.startLaunch", { viewerAllowed: true }, async (payload) =>
-    requireChatLaunchService().start(parseChatLaunchArgs({ ...withoutClientRuntimeActor(payload), createdBy: { kind: "person" } })));
+  register("chat.startLaunch", { viewerAllowed: true }, async (payload, context) =>
+    requireChatLaunchService().start(parseChatLaunchArgs({ ...withoutClientRuntimeActor(payload), createdBy: { kind: "person" } }),
+      undefined, trustedCliOpening(context)?.openingSubmit));
   register("chat.getLaunch", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().get(parseChatLaunchIdArgs(payload, "chat.getLaunch")));
   register("chat.listLaunches", { viewerAllowed: true }, async () => args.chatLaunchService?.list() ?? []);
@@ -6630,7 +6647,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // prompt is free, else held on this host and typed when it is (neither
   // client keeps a queue of its own). Queueable, so an offline phone's send
   // goes out on reconnect. Lane share guests are not offered it.
-  register("chat.typeIntoCli", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("chat.typeIntoCli", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
     const sessionId = requireString(payload.sessionId, "chat.typeIntoCli requires sessionId.");
     const text = requireString(payload.text, "chat.typeIntoCli requires text.");
@@ -6642,7 +6659,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(typeof payload.clientMessageId === "string" && payload.clientMessageId.trim()
         ? { clientMessageId: payload.clientMessageId.trim().slice(0, 128) }
         : {}),
-    });
+    }, context.controller && !context.readOnly && !context.author && context.cliOrigin ? { trustedOrigin: context.cliOrigin } : undefined);
     return { ok: true, outcome: result.outcome, ...(result.typedAtOnce ? { typedAtOnce: true } : {}) };
   });
   register("chat.cancelSteer", { viewerAllowed: true, queueable: false }, async (payload) => {

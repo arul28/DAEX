@@ -387,6 +387,7 @@ import { enqueueTailscaleServe } from "./tailscaleServeCommand";
 import { registerMachineTailnetRoute } from "./machineConnectionRoutes";
 import {
   commandErrorResult,
+  controllerCommandContext,
   createSyncRemoteCommandService,
   evaluateRemoteCommandPolicy,
   isInteractiveControllerPeer,
@@ -3130,6 +3131,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   // Terminal streams of this project, and of this machine's other open
   // projects when a peer names one (`rosterTerminal`).
   const terminalStreams = createSyncTerminalStreams<PeerState>({
+    inputOrigin: (peer) => controllerCommandContext(peer, "terminal_input").cliOrigin,
     logger: args.logger,
     peers: () => peers,
     isPeerReceiving: (peer) => peer.authenticated && peer.ws.readyState === WebSocket.OPEN,
@@ -8601,7 +8603,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
                 // Credits an update to the paired device, never the client's claim.
                 ...(payload.action.startsWith("machine.") ? { requester: peer.pairingRecord } : {}),
                 // The pairing decides, as the policy gate above did; never the wire.
-                ...(isInteractiveControllerPeer(peer) ? { controller: true } : {}),
+                ...controllerCommandContext(peer, payload.action),
                 // The machine desktop checks the pairing again and names the device.
                 ...(machineDesktopAction && peer.authenticated
                   ? {

@@ -327,7 +327,7 @@ export function macRailIndex(phase: CloudMacPhase | null | undefined, power: Clo
 
 /** The full-price work kinds, in a person's words. */
 export const FULL_PRICE_WORK_WORDS: Record<string, string> = {
-  cli_session: "CLI session",
+  cli_session: "Agent in plain shell",
   automation: "Automation",
   outside_agent: "Outside agent",
 };

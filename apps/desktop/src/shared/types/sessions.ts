@@ -461,6 +461,15 @@ export type TerminalSessionSummary = {
    * process ends with the brain).
    */
   lastTurnInterrupted?: boolean;
+  /** Live only. A confirmed human CLI turn, without any input or output. Times in epoch ms. */
+  cliAdTurn?: {
+    turnId: string;
+    submittedAt: number;
+    active: boolean;
+    endedAt?: number;
+    stopped?: boolean;
+    origin: "desktop" | "mobile" | "cloud";
+  };
   /**
    * Settled-lifecycle columns (terminal_sessions.settled_at / status_note /
    * attention_requested_at / attention_message / last_turn_failed_at). All

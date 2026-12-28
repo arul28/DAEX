@@ -14,6 +14,7 @@ struct CloudLaneHeaderStateButton: View {
   /// In a terminal's top bar: a message there doesn't wake the computer, and
   /// no state lines show a failed wake or a refusal, so the button does.
   var inTerminal = false
+  var trackedCli = false
   /// This chat's turn runs now, so Sleep asks first. Nil: the caller can't
   /// tell; the computer's status read decides, and with no answer it asks.
   var turnRunning: Bool? = nil
@@ -220,6 +221,7 @@ struct CloudLaneHeaderStateButton: View {
       CloudLaneStatusSheet(
         subject: .lane(fleetKey: fleetKey),
         inTerminal: inTerminal,
+        trackedCli: trackedCli,
         turnRunning: turnRunning,
         problem: shown.problem,
         problemRetry: shown.retry,
@@ -262,6 +264,7 @@ struct CloudLaneHeaderStateButton: View {
       CloudLaneStatusSheet(
         subject: .borrowed(instanceId: runner.id, chatComputer: chatComputer),
         inTerminal: inTerminal,
+        trackedCli: trackedCli,
         turnRunning: turnRunning
       )
     }
