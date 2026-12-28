@@ -806,16 +806,16 @@ function ScheduledWorkRow({
   const blockedTitle = blockedReason ? (availability.blockedTitle ?? blockedReason) : null;
   const detail = scheduledDetail(snapshot);
   const prompt = snapshot.prompt?.trim();
-  // Relative next-fire label for cron/wakeup rows (e.g. "next in 3h · 9:00 AM").
-  // Recomputed on a 30s tick so the countdown stays roughly fresh without churn.
+  const countingDown = !isPaused && snapshot.status === "scheduled"
+    && (snapshot.kind === "cron" || snapshot.kind === "wakeup" || snapshot.kind === "loop");
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    if (snapshot.kind !== "cron" && snapshot.kind !== "wakeup") return;
-    if (isMuted) return;
+    if (!countingDown) return;
+    setNowMs(Date.now());
     const intervalId = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(intervalId);
-  }, [snapshot.kind, isMuted]);
-  const nextFire = isMuted ? null : scheduledNextFireLabel(snapshot, nowMs);
+  }, [countingDown, snapshot.nextRunAt]);
+  const nextFire = countingDown ? scheduledNextFireLabel(snapshot, nowMs) : null;
   const lastRun = snapshot.kind === "cron" ? formatScheduleClock(snapshot.lastRunAt) : null;
   // One complete time beats two cut ones: the next run when there is one,
   // else when it last ran.

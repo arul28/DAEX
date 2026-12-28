@@ -18488,6 +18488,8 @@ export function createAgentChatService(args: {
    * pass must not act on it.
    */
   let scheduledWorkLoaded = false;
+  const scheduleEpoch = Date.now();
+  const scheduleChangedAt = new Map<string, number>();
   const durableScheduleUiStatusById = new Map<string, ChatScheduledWorkStatus>();
   /** Schedules the user cancelled from chat actions; their cancel event names the user. */
   const userCancelledScheduleIds = new Set<string>();
@@ -99307,6 +99309,7 @@ export function createAgentChatService(args: {
     let nextWakePurpose: string | null = null;
     let scheduledWorkPaused = false;
     let scheduledWork: AgentChatScheduledWorkItem[] = [];
+    let scheduledWorkCoverage: AgentChatSessionSummary["scheduledWorkCoverage"];
     try {
       scheduledWorkPaused = scope.projectConfig().effective.ai?.chat?.scheduledWorkPaused === true;
       const sessionSchedules = scheduledWorkScheduler?.list(row.id) ?? [];
@@ -99323,6 +99326,21 @@ export function createAgentChatService(args: {
         .filter((schedule) => schedule.status !== "done" && schedule.status !== "cancelled")
         .filter((schedule) => !isUpdateResumeScheduledWork(schedule))
         .map(toScheduledWorkItem);
+      // An unloaded chat gets no cancellation event. Include the scheduler's
+      // bounded end records, never the prompt or reason of a removed timer.
+      // Absence alone cannot settle a provider event awaiting its first write.
+      if (scheduledWorkLoaded && scheduledWorkScheduler) {
+        const endedAt = Object.fromEntries(sessionSchedules
+          .filter((schedule) => (schedule.status === "done" || schedule.status === "cancelled")
+            && !isUpdateResumeScheduledWork(schedule) && schedule.terminalAt != null)
+          .map((schedule) => [schedule.id, schedule.terminalAt!]));
+        scheduledWorkCoverage = {
+          throughSequence: liveManaged?.eventSequence,
+          complete: true,
+          changedAt: scheduleChangedAt.get(row.id) ?? scheduleEpoch,
+          endedAt,
+        };
+      }
     } catch (error) {
       logger.warn("agent_chat.scheduled_work_summary_failed", {
         sessionId: row.id,
@@ -99620,6 +99638,7 @@ export function createAgentChatService(args: {
             : { runtimeAlive: false }),
       scheduledWorkPaused,
       scheduledWork,
+      ...(scheduledWorkCoverage ? { scheduledWorkCoverage } : {}),
       ...(sessionHasPendingInput ? { awaitingInput: true } : {}),
       ...(pendingInputItemId ? { pendingInputItemId } : {}),
       ...(pendingInputItemId && isUserOnlyPendingInput({ sessionId: row.id, itemId: pendingInputItemId })
@@ -108995,6 +109014,7 @@ export function createAgentChatService(args: {
       teardownRuntime(managed, "ended_session");
       stopAutoSaveSession(trimmedSessionId);
       managedSessions.delete(trimmedSessionId);
+      scheduleChangedAt.delete(trimmedSessionId);
       clearAcceptedStartWatch(trimmedSessionId);
       claudePluginUi.end(trimmedSessionId);
       forgetCursorCloudHydrationState(trimmedSessionId);
@@ -117757,6 +117777,7 @@ ${schedule.prompt}`
       }
     },
     onTransition: async (schedule, status) => {
+      scheduleChangedAt.set(schedule.sessionId, Math.max(Date.now(), (scheduleChangedAt.get(schedule.sessionId) ?? scheduleEpoch) + 1));
       if (schedule.id.startsWith("cron-tool:")) {
         emitTransientChatEnvelope(schedule.sessionId, { type: "session_meta_updated" });
         return;
@@ -117843,12 +117864,12 @@ ${schedule.prompt}`
       });
     },
   });
-  scheduledWorkReady = scheduledWorkScheduler.start().catch((error) => {
+  scheduledWorkReady = scheduledWorkScheduler.start().then(() => {
+    scheduledWorkLoaded = true;
+  }).catch((error) => {
     logger.warn("agent_chat.scheduled_work_start_failed", {
       error: error instanceof Error ? error.message : String(error),
     });
-  }).finally(() => {
-    scheduledWorkLoaded = true;
   });
   // The CTO's memory no longer runs a nightly job. Rows it left behind (ids
   // under this prefix) are cancelled once, when the scheduler first loads.
