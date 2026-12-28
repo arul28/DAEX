@@ -63,6 +63,8 @@ export type AgentChatFallbackStep = {
    * another machine. Absent for `most_room` and for no account rule.
    */
   accountLabel?: string;
+  /** Workspace identity for a named Codex step moved between computers. */
+  accountId?: string;
 };
 
 /** What happens when no step is left: wait for the reset (and auto-resume), or stop and wait for the person. */
@@ -701,15 +703,18 @@ export function parseFallbackChain(value: unknown): AgentChatFallbackChain | nul
     const modelId = readString(raw.modelId);
     const provider = readString(raw.provider);
     if (!modelId || !provider) continue;
-    const account = isProviderInstanceProvider(provider) ? parseAccountRule(raw.account) : null;
+    const rule = isProviderInstanceProvider(provider) ? parseAccountRule(raw.account) : null;
+    const account = provider === "codex" && rule?.kind === "most_room" ? null : rule;
     const reasoningEffort = readString(raw.reasoningEffort);
     const accountLabel = account?.kind === "account" ? readString(raw.accountLabel)?.slice(0, 320) : null;
+    const accountId = provider === "codex" && account?.kind === "account" ? readString(raw.accountId) : null;
     steps.push({
       modelId,
       provider,
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(account ? { account } : {}),
       ...(accountLabel ? { accountLabel } : {}),
+      ...(accountId ? { accountId } : {}),
     });
   }
   if (!steps.length) return null;
@@ -847,7 +852,7 @@ export function isEmptyFallbackChainState(state: AgentChatFallbackChainState | n
  */
 export type AgentChatPortableFallbackPlace = {
   stepIndex: number;
-  origin: Omit<AgentChatFallbackModelRef, "instanceId"> & { accountEmail: string | null };
+  origin: Omit<AgentChatFallbackModelRef, "instanceId"> & { accountEmail: string | null; accountId?: string | null };
   returnAt: string | null;
 };
 
@@ -863,10 +868,11 @@ export function parsePortableFallbackPlace(
   if (!origin) return null;
   const { instanceId: _none, ...rest } = origin;
   const accountEmail = isRecord(value.origin) ? readString(value.origin.accountEmail) : null;
+  const accountId = isRecord(value.origin) ? readString(value.origin.accountId) : null;
   const returnAt = readString(value.returnAt);
   return {
     stepIndex,
-    origin: { ...rest, accountEmail: accountEmail?.includes("@") ? accountEmail : null },
+    origin: { ...rest, accountEmail: accountEmail?.includes("@") ? accountEmail : null, ...(accountId ? { accountId } : {}) },
     returnAt: returnAt && Number.isFinite(Date.parse(returnAt)) ? returnAt : null,
   };
 }
@@ -1023,6 +1029,9 @@ export function normalizeFallbackChainInput(
     let accountLabel: string | null = null;
     if (rule && !isProviderInstanceProvider(provider)) {
       throw new AdeExpectedError(`${position}: ${providerLabel} has one account in ${BRAND.NAME}, so its step takes no account.`, "user");
+    }
+    if (provider === "codex" && rule?.kind === "most_room") {
+      throw new AdeExpectedError(`${position}: Codex does not support automatic account selection.`, "user");
     }
     if (rule?.kind === "most_room") account = { kind: "most_room" };
     else if (rule?.kind === "named") {

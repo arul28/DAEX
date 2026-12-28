@@ -211,7 +211,8 @@ export type ChatFallbackChainDeps<M extends ChatFallbackChainSession> = {
    */
   restartHoldFor: (managed: M, since: string) => string | null;
   providerAccountEmail: (provider: string, instanceId: string | null | undefined) => string | null;
-  localProviderAccountByEmail: (provider: string, email: string) => string | null;
+  providerAccountIdentity: (provider: string, instanceId: string | null | undefined) => { email: string | null; accountId: string | null };
+  localProviderAccountByEmail: (provider: string, email: string | null, accountId?: string | null) => string | null;
   currentDefaultInstanceId: (provider: string) => string | undefined;
   requestedAccountId: (provider: string, requested: string | null | undefined) => string | undefined;
   validateReasoningEffort: (args: { provider: string; effort: string; descriptor: ModelDescriptor }) => string | null;
@@ -578,13 +579,19 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       const live = (id: string) => !fallbackRunSkip({
         provider, instanceId: id, modelKey, limitedKey, limitedModelKey, limited: state.limited, nowMs, failure,
       });
+      const current = sessionRun(managed);
+      const priorCodex = provider === "codex"
+        ? (current.provider === "codex" ? current
+          : state.origin?.provider === "codex" ? state.origin
+          : state.limited.find((run) => run.provider === "codex"))
+        : undefined;
       if (step.account?.kind === "account") {
         const instance = readInstance(step.account.instanceId);
         if (!instance || instance.provider !== provider || !instance.signedIn) {
           return skip("account_signed_out", "that account is signed out or not on this machine");
         }
         instanceId = instance.id;
-      } else if (step.account?.kind === "most_room") {
+      } else if (step.account?.kind === "most_room" && provider !== "codex") {
         const signedIn = store.list(provider).filter((instance) => instance.signedIn && !instance.sameLoginAs && live(instance.id));
         let picked: string | null = null;
         const usage = deps.getAccountUsage();
@@ -612,10 +619,15 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
         if (!picked) return skip("no_account_with_room", `no other ${usageLimitResumeProviderLabel(provider)} account has room`);
         instanceId = picked;
       } else {
-        const defaultId = deps.currentDefaultInstanceId(provider) ?? null;
-        const instance = defaultId ? readInstance(defaultId) : null;
+        // Codex never rotates across accounts automatically: keep the chat's
+        // existing Codex workspace (if any) instead of jumping to the default.
+        const targetId = priorCodex?.instanceId ?? deps.currentDefaultInstanceId(provider) ?? null;
+        const instance = targetId ? readInstance(targetId) : null;
         if (!instance?.signedIn) return skip("account_signed_out", `${usageLimitResumeProviderLabel(provider)} is not signed in on this machine`);
         instanceId = instance.id;
+      }
+      if (priorCodex && priorCodex.instanceId !== instanceId) {
+        return skip("unavailable", "DAEX does not switch Codex accounts automatically");
       }
     }
     const blocked = fallbackRunSkip({ provider, instanceId, modelKey, limitedKey, limitedModelKey, limited: state.limited, nowMs, failure });
@@ -1193,7 +1205,9 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       if (step.account?.kind !== "account") return step;
       const email = portableAccountEmail(step);
       const { accountLabel: _label, ...rest } = step;
-      return email ? { ...rest, accountLabel: email } : rest;
+      const accountId = step.provider === "codex"
+        ? deps.providerAccountIdentity(step.provider, step.account.instanceId).accountId ?? step.accountId : null;
+      return { ...rest, ...(email ? { accountLabel: email } : {}), ...(accountId ? { accountId } : {}) };
     }),
   });
 
@@ -1239,7 +1253,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     const { instanceId, ...origin } = state.origin;
     return {
       stepIndex: state.stepIndex,
-      origin: { ...origin, accountEmail: deps.providerAccountEmail(origin.provider, instanceId) },
+      origin: {
+        ...origin,
+        accountEmail: deps.providerAccountEmail(origin.provider, instanceId),
+        ...(origin.provider === "codex" ? { accountId: deps.providerAccountIdentity(origin.provider, instanceId).accountId } : {}),
+      },
       returnAt: state.returnAt,
     };
   };
@@ -1269,7 +1287,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       steps: chain.steps.map((step) => {
         if (step.account?.kind !== "account") return step;
         const email = step.accountLabel?.includes("@") ? step.accountLabel : null;
-        const local = email ? deps.localProviderAccountByEmail(step.provider, email) : null;
+        const local = email || step.accountId ? deps.localProviderAccountByEmail(step.provider, email, step.accountId) : null;
         const localLabel = local ? accountLabel(step.provider, local) : null;
         return {
           ...step,
@@ -1289,8 +1307,9 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
   const arrivedState = (raw: unknown, chain: AgentChatFallbackChain): AgentChatFallbackChainState | null => {
     const place = parsePortableFallbackPlace(raw, chain);
     if (!place) return null;
-    const { accountEmail, presetId, credentialId, ...origin } = place.origin;
-    const instanceId = accountEmail ? deps.localProviderAccountByEmail(origin.provider, accountEmail) : null;
+    const { accountEmail, accountId, presetId, credentialId, ...origin } = place.origin;
+    const instanceId = accountEmail || accountId ? deps.localProviderAccountByEmail(origin.provider, accountEmail, accountId) : null;
+    if (origin.provider === "codex" && (accountId || accountEmail) && !instanceId) return null;
     // A Custom provider or a stored key is this machine's own: kept only when it is here too.
     const keptPreset = presetId && deps.launchRouteUsableHere(origin.provider, { presetId }) ? presetId : null;
     const keptCredential = !keptPreset && credentialId && deps.launchRouteUsableHere(origin.provider, { credentialId })

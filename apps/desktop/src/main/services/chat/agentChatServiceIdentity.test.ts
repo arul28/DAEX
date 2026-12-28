@@ -34,6 +34,8 @@ import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
 
 beforeEach(() => {
   vi.stubEnv("CODEX_EXECUTABLE", "/ade-test/tools/codex");
+  vi.stubEnv("CODEX_HOME", path.join(tmpRoot, ".codex"));
+  vi.stubEnv("OPENAI_API_KEY", "test-identity-key");
   vi.stubEnv("ANTHROPIC_API_KEY", "test-identity-key");
   vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
   vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");

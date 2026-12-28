@@ -79,7 +79,7 @@ export function UsageLimitChip({
   };
 
   const actions: StatusChipAction[] = [];
-  const alternate = resume.alternateAccount;
+  const alternate = resume.provider === "codex" ? null : resume.alternateAccount;
   if (alternate?.instanceId && alternate.label && resume.state !== "resuming") {
     actions.push({
       label: `Continue on ${alternate.label}`,

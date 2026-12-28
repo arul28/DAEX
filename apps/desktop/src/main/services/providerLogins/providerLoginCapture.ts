@@ -21,7 +21,8 @@ import fs from "node:fs";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
 import { isRecord } from "../shared/utils";
-import { accountIdentityOf, type ProviderLoginLocalState, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
+import { retireCodexCopies } from "./providerLoginCodexAccounts";
+import type { ProviderLoginLocalState, ProviderLoginProvider } from "../../../shared/types/providerLogins";
 import {
   PROVIDER_LOGIN_CARRY,
   carryRow,
@@ -406,7 +407,11 @@ export function createCapture(s: SyncShared) {
       const machine = deps.machine();
       const accountUserId = deps.accountUserId();
       if (vault && machine && accountUserId) {
-        // All off: an own computer's sync down leaves what it wrote as it is.
+        retireCodexCopies(s, accountUserId);
+        // All off: leave other providers alone on an own computer.
+        if (!deps.cloudComputer && (await jobs.loadApplied(accountUserId)).applied.codex) {
+          await jobs.runApply(vault, accountUserId, originId(machine.machineKey), machine.deviceId, new Set(["codex"]), false);
+        }
         if (deps.cloudComputer) {
           await jobs.runApply(vault, accountUserId, originId(machine.machineKey), machine.deviceId, providers, false);
           jobs.checkArmed();
@@ -423,7 +428,7 @@ export function createCapture(s: SyncShared) {
     const origin12 = originId(machine.machineKey);
     // What apply wrote here (a cloud computer's apply, an own computer's sync down) is known before capture looks.
     await jobs.loadApplied(accountUserId);
-    await jobs.codexAccounts?.forgetOthers(accountUserId);
+    retireCodexCopies(s, accountUserId);
     const state = loadState(accountUserId);
     const before = JSON.stringify(state);
     let accountChanged = false;
@@ -570,7 +575,6 @@ export function createCapture(s: SyncShared) {
       pushed.absentPasses += 1;
       if (pushed.absentPasses < 2 || now() - pushed.absentSince < ABSENT_REMOVE_MS) continue;
       const row = rows.get(key);
-      if (row && parsedKey.provider === "codex") jobs.codexAccounts?.keepOut(state, accountIdentityOf("codex", metaFor(vault, row)?.account ?? null));
       if (row && !row.deleted) {
         movePickOffLeavingCopy(vault, row, parsedKey.provider, parsedKey.slot);
         if (vault.remove(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key)) {
@@ -618,7 +622,6 @@ export function createCapture(s: SyncShared) {
     // A cloud computer applies the account's picks; an own computer takes them down where it has no sign-in.
     await jobs.runApply(vault, accountUserId, origin12, machine.deviceId, providers, true);
     jobs.checkArmed();
-    if (!providers || providers.has("codex")) await jobs.codexAccounts?.pass(vault, state, machine);
     await jobs.planRenewals(vault, machine, origin12, state);
     notifyProviderLoginPass({
       accountUserId,

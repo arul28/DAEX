@@ -36,7 +36,7 @@ function SignInOnPicked({ computers, onClick }: { computers: readonly SignInComp
 
 /** One checkmark must mean one account: not a row of several that name nobody, nor a login with nothing to send or switch. */
 export function picksComputers(provider: ProviderLoginProvider, account: Pick<ProviderAccount, "named" | "keys" | "kind">): boolean {
-  if (provider === "claude") return true;
+  if (provider === "claude" || provider === "codex") return true;
   if (provider === "copilot" || provider === "muse") return account.kind !== "key";
   return account.keys.length === 1 || (account.named && account.keys.length > 1);
 }

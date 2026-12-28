@@ -14,9 +14,9 @@ Two words, kept apart:
   `kimi`, `grok`, `copilot`, `devin`, `antigravity`.
 - **Where the model runs**: the harness's own sign-in, or a source DAEX routes
   it to with `--via`: a provider signed in to OpenCode (OpenCode Go, Zen, or
-  any provider connected there), a stored API key, or an eligible Codex,
+  any provider connected there), a stored API key, or an eligible
   Grok, Kimi, Devin or Muse sign-in on this machine through DAEX's proxy.
-  A Claude account is native to Claude Code. Never route it through the proxy.
+  Claude and Codex accounts work only in their own harnesses.
   Claude Code can still run other models with a key or a compatible provider
   through `ANTHROPIC_BASE_URL`.
 
@@ -73,8 +73,8 @@ daex chat create --lane <lane> --provider claude --instance you@example.com --mo
 
 `--via` takes `opencode-go`, `opencode` (Zen), `opencode:<provider>`,
 `key:<provider>[:<credentialId>]`, `account:<claude|codex>:<accountId>` (one
-named account, Claude only with `--provider claude`), or
-`subscription:<codex|grok|kimi|devin|muse>` (that
+named account in the matching harness), or
+`subscription:<grok|kimi|devin|muse>` (that
 provider's sign-in on this machine; the only form for Grok, Kimi, Devin and
 Muse). Model ids in this file are examples; `daex harness routes --text` has
 the current ones.
@@ -135,7 +135,7 @@ OpenCode's **free** Zen models only answer inside OpenCode, so no other
 harness is offered them. An OpenCode sign-in that is a subscription-only login
 (an OpenAI sign-in there is a ChatGPT subscription whose token no outside
 client can use) is not offered either: route it with an OpenAI API key, or
-with your Codex account (`--via account:codex:<id>`).
+in Codex itself with `--via account:codex:<id>`.
 
 Antigravity's sign-in is never lent to the proxy: its CLI stores only a
 long-lived refresh token, and Google has suspended accounts that used it

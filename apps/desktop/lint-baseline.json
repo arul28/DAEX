@@ -656,9 +656,6 @@
     "apps/desktop/src/main/services/usage/usageTrackingService.ts": {
       "ade-ui/no-cross-app-relative-import": 2
     },
-    "apps/desktop/src/main/services/usage/windowAutoStart.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/userBrowser/userBrowserAttachService.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },

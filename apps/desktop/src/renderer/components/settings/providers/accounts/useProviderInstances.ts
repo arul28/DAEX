@@ -303,12 +303,13 @@ export function useSmartBalanceProviders(active = true): ReadonlySet<ProviderIns
       try {
         const results = await Promise.all(
           PROVIDER_INSTANCE_PROVIDERS.map(async (provider) => {
+            if (provider === "codex") return null;
             const settings = await api.getSettings({ provider });
             return settings.smartBalance ? provider : null;
           }),
         );
         if (cancelled) return;
-        setEnabled(results.filter((value): value is ProviderInstanceProvider => value != null));
+        setEnabled(results.filter((value) => value != null));
       } catch {
         // No note is the honest default when the registry cannot be read.
       }

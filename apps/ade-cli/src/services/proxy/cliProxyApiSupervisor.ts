@@ -1,3 +1,4 @@
+import { isRetiredProxyAuth } from "../../../../desktop/src/shared/types/subscriptionProxy";
 import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { randomBytes } from "node:crypto";
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync, type ChildProcess } from "node:child_process";
@@ -578,6 +579,27 @@ export class CliProxyApiSupervisor {
   private async startProcess(): Promise<void> {
     const binaryPath = await this.ensureInstalled();
     const summary = await this.ensureConfig();
+    // The proxy loads and may refresh auth files before management is ready.
+    // Retire legacy subscriptions before every spawn, including crash restarts.
+    const authDir = summary.config["auth-dir"];
+    for (const entry of fs.readdirSync(authDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const file = path.join(authDir, entry.name);
+      if (/^ade-borrow-(codex|claude)-/.test(entry.name)) {
+        fs.rmSync(file, { force: true });
+        continue;
+      }
+      let auth;
+      try {
+        auth = JSON.parse(fs.readFileSync(file, "utf8"));
+      } catch (error) {
+        if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      if (auth && isRetiredProxyAuth(auth) && auth.disabled !== true) {
+        writePrivateFile(file, JSON.stringify({ ...auth, disabled: true }), this.fileSecurity());
+      }
+    }
     const invocation = resolveCliSpawnInvocation(binaryPath, [], process.env, this.platform);
     let child: ChildProcess;
     try {

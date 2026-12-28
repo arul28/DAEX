@@ -41,7 +41,6 @@ import { pinnedToolDownload } from "../../../../../ade-cli/src/services/tools/on
 import type { Logger } from "../logging/logger";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import {
   cliLoginBorrowableAccounts,
   readBorrowedModels,
@@ -219,7 +218,6 @@ export function listHarnessRouteCatalog(deps: { adeHome?: string } = {}): Harnes
 
 /** The registry's models for a lent provider, until the proxy has served its own list. */
 const LENT_REGISTRY_FAMILY: Record<BorrowableProvider, ProviderFamily> = {
-  codex: "openai",
   grok: "xai",
   kimi: "moonshot",
   devin: "devin",
@@ -250,34 +248,13 @@ function registryLabel(id: string): string | null {
 }
 
 /**
- * Every Codex account, and this machine's Grok, Kimi, Devin and Muse
- * logins: each runs in another harness through ADE's proxy on its own login, lent to the proxy
- * (`borrowedLogins.ts`). The editor builds its Codex rows from the
- * accounts it already loads, so it skips the `account` rows here; the CLI's
- * `harness routes` lists them.
+ * This machine's Grok, Kimi, Devin and Muse logins: each runs in another
+ * harness through ADE's proxy on its own login, lent to the proxy
+ * (`borrowedLogins.ts`). Claude and Codex subscriptions stay native only.
  */
 function lentLoginSources(adeHome: string): HarnessRouteSource[] {
   const sources: HarnessRouteSource[] = [];
   const served = readBorrowedModels(path.join(adeHome, "proxy"));
-  let accounts: ReturnType<ReturnType<typeof getMachineProviderInstanceStore>["list"]> = [];
-  try {
-    accounts = getMachineProviderInstanceStore().list();
-  } catch {
-    accounts = [];
-  }
-  for (const account of accounts) {
-    if (account.provider !== "codex") continue;
-    const source = { kind: "account" as const, provider: account.provider, instanceId: account.id };
-    sources.push({
-      key: harnessRouteSourceKey(source),
-      source,
-      label: `Codex · ${account.label}`,
-      detail: "Your sign-in, no extra login",
-      logoProvider: account.provider,
-      endpoints: {},
-      models: lentModels(served[account.provider], account.provider),
-    });
-  }
   for (const login of cliLoginBorrowableAccounts()) {
     const provider = login.provider;
     const source = { kind: "subscription" as const, provider };
@@ -300,15 +277,13 @@ function lentLoginSources(adeHome: string): HarnessRouteSource[] {
 /**
  * Whether a key, OpenCode or subscription source can back a launch on this
  * machine. The machine inventory uses it so a Custom provider built on one
- * reads as usable here, not only account-sourced ones. A Codex
- * subscription runs on the machine's default account, which always exists;
- * Grok's needs this machine's Grok sign-in.
+ * reads as usable here, not only account-sourced ones.
  */
 export function isPresetSourceAvailableLocally(source: HarnessPresetSource): boolean {
   try {
     if (source.kind === "subscription") {
-      return isHarnessPresetSubscriptionProvider(source.provider) && (source.provider === "codex"
-        || cliLoginBorrowableAccounts().some((login) => login.provider === source.provider));
+      return isHarnessPresetSubscriptionProvider(source.provider)
+        && cliLoginBorrowableAccounts().some((login) => login.provider === source.provider);
     }
     if (source.kind === "opencode") {
       const providerId = source.providerId.trim();

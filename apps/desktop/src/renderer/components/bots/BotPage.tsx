@@ -140,7 +140,7 @@ function summaryOf(value: unknown, bot: BotSummary): AgentChatSessionSummary | n
     sessionId,
     identityKey: typeof raw.identityKey === "string" && raw.identityKey ? raw.identityKey : "cto",
     laneId: typeof raw.laneId === "string" ? raw.laneId : "",
-    provider: (raw.provider as AgentChatSessionSummary["provider"]) ?? (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "codex"),
+    provider: (raw.provider as AgentChatSessionSummary["provider"]) ?? (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "grok"),
     model: typeof raw.model === "string" ? raw.model : bot.brain?.modelId ?? "",
     status: (raw.status as AgentChatSessionSummary["status"]) ?? "idle",
     startedAt: typeof raw.startedAt === "string" ? raw.startedAt : typeof raw.createdAt === "string" ? raw.createdAt : bot.createdAt,
@@ -156,9 +156,9 @@ function summaryOf(value: unknown, bot: BotSummary): AgentChatSessionSummary | n
  */
 function registrySummary(bot: BotSummary): AgentChatSessionSummary {
   const modelId = bot.brain?.modelId || defaultUnattendedModelId();
-  // The model's own agent (Codex, Grok, ...); Codex when the id is unknown.
+  // The model's own agent (Grok, Kimi, ...); Grok when the id is unknown.
   const descriptor = modelId ? getModelById(modelId) : null;
-  const provider = (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "codex") as AgentChatSessionSummary["provider"];
+  const provider = (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "grok") as AgentChatSessionSummary["provider"];
   return {
     sessionId: bot.status?.sessionId ?? `bot-pending:${bot.id}`,
     identityKey: "cto",

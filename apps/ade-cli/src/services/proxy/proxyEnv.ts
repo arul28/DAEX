@@ -84,7 +84,7 @@ export function proxyEnvForSubscription(
   const model = `${resolved.prefix}/${resolved.model}`;
 
   if (!isHarnessPresetSubscriptionProvider(providerName)) {
-    throw new Error("A subscription proxy provider must be codex, grok, kimi, devin or muse.");
+    throw new Error("A subscription proxy provider must be grok, kimi, devin or muse.");
   }
   if (harnessName === "claude") {
     return {
