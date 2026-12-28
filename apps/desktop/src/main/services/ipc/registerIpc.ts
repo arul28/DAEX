@@ -975,6 +975,7 @@ import type { createRuntimeDiagnosticsService } from "../lanes/runtimeDiagnostic
 import type { LaneWorktreeLockService } from "../lanes/laneWorktreeLockService";
 import type { createSessionService } from "../sessions/sessionService";
 import type { SessionDeltaService } from "../sessions/sessionDeltaService";
+import { createAuthTerminal } from "./ptyIpc";
 import type { createPtyService } from "../pty/ptyService";
 import {
   computeAppResourceUsageSnapshot,
@@ -12582,6 +12583,8 @@ export function registerIpc({
     return service;
   };
 
+  handle(IPC.ptyCreateAuthTerminal, (_event, args) => createAuthTerminal(requirePtyService(), args));
+  handle(IPC.ptyAuthTerminal, (_event, args) => requirePtyService().authTerminal(args));
   handle(IPC.ptyCreate, async (_event, arg: PtyCreateArgs): Promise<PtyCreateResult> => {
     return await requirePtyService().create(arg, arg.runtimeCliLaunch?.initialPrompt ? { openingSubmit: { origin: "desktop" } } : undefined);
   });

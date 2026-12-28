@@ -43,6 +43,7 @@ struct WorkModelOption: Identifiable, Hashable {
   /// Copilot only: "Retiring", its picker group and price band, as desktop's
   /// picker line says them. Nil for every other provider.
   var copilotFacts: String? = nil
+  var credentialId: String? = nil
 
   init(
     id: String,
@@ -1053,7 +1054,8 @@ func workModelCatalogGroups(cloudCatalog: CloudModelCatalog) -> [WorkModelCatalo
         isDefault: model.id == entry.defaultModelId,
         reasoningEfforts: model.reasoningTiers.map { AgentChatModelReasoningEffort(effort: $0, description: "") },
         defaultReasoningEffort: model.defaultReasoningEffort,
-        serviceTiers: model.fast ? ["fast"] : []
+        serviceTiers: model.fast ? ["fast"] : [],
+        credentialId: model.credentialId
       )
     }
   }
@@ -1344,6 +1346,7 @@ private func workCatalogModelOption(
   option.longContextWindow = model.longContextWindow
   option.copilotAutoTiers = model.copilotAutoTiers ?? []
   option.copilotFacts = workCopilotModelFacts(model)
+  option.credentialId = model.credentialId
   return option
 }
 
@@ -2174,6 +2177,7 @@ private func workDynamicModelOption(
   option.longContextWindow = model.longContextWindow
   option.copilotAutoTiers = model.copilotAutoTiers ?? []
   option.copilotFacts = workCopilotModelFacts(model)
+  option.credentialId = model.credentialId
   return option
 }
 

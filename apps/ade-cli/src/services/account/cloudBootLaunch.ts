@@ -792,7 +792,9 @@ function beginLaunchSignIn(
   report: ReportStages,
   sleep: (ms: number) => Promise<void>,
 ) {
-  const target = request.chat ?? request.cli;
+  // Claude SDK routes use the host's key checks. Only a CLI can prompt for a subscription.
+  const target = request.chat?.provider === "claude" && request.continueChat?.kind !== "cli"
+    ? null : request.chat ?? request.cli;
   const controller = new AbortController();
   let progress = startStages;
   let waiting: CloudLaunchStagesUpdate | null = null;

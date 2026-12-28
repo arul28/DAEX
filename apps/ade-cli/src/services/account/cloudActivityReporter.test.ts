@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CloudComputerActivityReport, CloudComputerResourcesReport } from "../../../../account-directory/src/cloud/contract";
+import { decideCloudBusy } from "../power/cloudKeepAwake";
 import { createCloudActivityReporter, createSystemResourceReader } from "./cloudActivityReporter";
 
 it("charges only raw shell agents and automations at full price, excluding private sign-ins from activity", async () => {
@@ -11,7 +12,10 @@ it("charges only raw shell agents and automations at full price, excluding priva
   const shell = { kind: "shell" as const, state: "running", foreground: "codex", atPrompt: false, lastInputAt: 1, lastOutputAt: 2 };
   const tracked = { ...shell, kind: "agent_cli" as const };
   const idle = { busy: true, idleSince: null, sleepsAt: null, awakeSince: 1 };
-  reporter.noteAgents({ chats: [], terminals: [tracked, { ...tracked, state: "idle" }, { ...shell, authOnly: true }, { ...tracked, authOnly: true }] });
+  const login = { ...shell, authOnly: true, foreground: null };
+  expect(decideCloudBusy({ chats: [], terminals: [login], setupRunning: false, holds: [] }, 10_000))
+    .toMatchObject({ busy: true, reasons: ["provider_sign_in"] });
+  reporter.noteAgents({ chats: [], terminals: [tracked, { ...tracked, state: "idle" }, login, { ...tracked, authOnly: true }] });
   reporter.noteIdle(idle);
   expect(sent[0]).toMatchObject({ runningAgents: 1, openTerminals: 2, fullPriceWork: [] });
   await Promise.resolve();

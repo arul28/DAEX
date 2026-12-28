@@ -155,7 +155,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   keep_awake: { only: ["getSnapshot", ...USER_SETTING_WRITES.keep_awake.actions] },
   // The machine's default shell for the user's own terminals is the user's
   // choice. Agents can read it; only user clients change it.
-  pty: { only: [...USER_SETTING_WRITES.pty.actions] },
+  pty: { only: ["createAuthTerminal", "authTerminal", "releaseSignInHold", ...USER_SETTING_WRITES.pty.actions] },
   // A provider sign-in kept for new cloud machines is the person's; agents
   // read which are kept (never a value) and change none.
   cloud: { only: [...USER_SETTING_WRITES.cloud.actions] },
@@ -427,6 +427,7 @@ const ROLE_ORDER: Record<AdeActionRole, number> = {
  * call them; refused to agent callers by the RPC server and to automations.
  */
 export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly string[]>> = {
+  pty: ["createAuthTerminal", "authTerminal", "releaseSignInHold"],
   ios_simulator: APPLE_USER_ONLY_ACTIONS,
   // The view link drives the phone from a window.
   cloud_phone: CLOUD_PHONE_USER_ONLY_ACTIONS,
@@ -1875,6 +1876,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "writeWorkspaceText",
   ],
   pty: [
+    "createAuthTerminal", "authTerminal",
     "create",
     "dispose",
     "getShellSettings",

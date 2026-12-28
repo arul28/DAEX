@@ -68,7 +68,7 @@ import {
   setSharedAccountRollupFetcher,
 } from "../../desktop/src/main/services/usage/sharedUsageTracking";
 import { consumeCliViaCmdMarker } from "../../desktop/src/main/services/cli/windowsCliLauncher";
-import { isCloudOlderShapeWord } from "../../desktop/src/shared/cloudTiers";
+import { isCloudOlderShapeWord, type CloudSizeId } from "../../desktop/src/shared/cloudTiers";
 import { liveOnlyCallLabel } from "./lib/liveRuntimeActions";
 import {
   LEDGER_HELP,
@@ -1128,7 +1128,7 @@ export type GlobalOptions = {
   /** Verified borrowed DAEX Cloud runner target for this command (set by `ensureCloudRunnerTarget` or `withChatDeviceChoice`). */
   cloudRunner?: {
     os?: "linux" | "mac";
-    size?: "small" | "medium" | "large" | "xlarge" | "auto" | null;
+    size?: CloudSizeId | "auto" | null;
     instanceId?: string;
     machineKey?: string;
     label?: string;
@@ -7967,7 +7967,7 @@ const REQUIRED_VALUE_HINTS: Readonly<Record<string, string>> = {
   sessionId: "a chat or CLI session id (`daex chat list --text` lists them)",
   workSessionId: "a chat, CLI or shell session id (`daex chat list --text` lists chats and CLI sessions; `daex terminal list --text` lists shells)",
   launchProvider: `a provider (--provider ${CHAT_PROVIDER_IDS.join(" | ")}), or shell for a plain terminal`,
-  signInProvider: "the provider to sign in, as the first word (daex providers sign-in claude --remote)",
+  signInProvider: "the provider to sign in, as the first word (daex providers sign-in codex --remote)",
   proxyProvider: "--provider codex",
   chatSessionId: "a chat id (`daex chat list --text` lists them)",
   prId: "a PR number or id (`daex prs list --text` lists them)",

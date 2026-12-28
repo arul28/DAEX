@@ -730,6 +730,7 @@
 		E10000000000000000000046 /* WorkRootScreen+Selection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000046 /* WorkRootScreen+Selection.swift */; };
 		E10000000000000000000049 /* TerminalSessionScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000049 /* TerminalSessionScreen.swift */; };
 		E1000000000000000000004A /* SwiftTermSessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000004A /* SwiftTermSessionView.swift */; };
+		E1000000000000000000A19C /* ClaudeTerminalSignInSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000A19C /* ClaudeTerminalSignInSheet.swift */; };
 		DD20000000000000000000B1 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = DD10000000000000000000B1 /* SwiftTerm */; };
 		A90000000000000000000001 /* ProductAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000000000000000000011 /* ProductAnalytics.swift */; };
 		A90000000000000000000003 /* ProductAnalyticsPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */; };
@@ -1237,6 +1238,7 @@
 		D10000000000000000000046 /* WorkRootScreen+Selection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "WorkRootScreen+Selection.swift"; path = "ADE/Views/Work/WorkRootScreen+Selection.swift"; sourceTree = "<group>"; };
 		D10000000000000000000049 /* TerminalSessionScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = TerminalSessionScreen.swift; path = ADE/Views/Work/TerminalSessionScreen.swift; sourceTree = "<group>"; };
 		D1000000000000000000004A /* SwiftTermSessionView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SwiftTermSessionView.swift; path = ADE/Views/Work/SwiftTermSessionView.swift; sourceTree = "<group>"; };
+		D1000000000000000000A19C /* ClaudeTerminalSignInSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ClaudeTerminalSignInSheet.swift; path = ADE/Views/Work/ClaudeTerminalSignInSheet.swift; sourceTree = "<group>"; };
 		D1000000000000000000003C /* WorkSessionGrouping.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSessionGrouping.swift; path = ADE/Views/Work/WorkSessionGrouping.swift; sourceTree = "<group>"; };
 		D200000000000000000BEE01 /* SessionWorkGroup.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SessionWorkGroup.swift; path = ADE/Models/SessionWorkGroup.swift; sourceTree = "<group>"; };
 		D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkStreamGroupBuckets.swift; path = ADE/Views/Work/WorkStreamGroupBuckets.swift; sourceTree = "<group>"; };
@@ -2216,6 +2218,7 @@
 				D10000000000000000000047 /* ADEInspectable.swift */,
 				D10000000000000000000049 /* TerminalSessionScreen.swift */,
 				D1000000000000000000004A /* SwiftTermSessionView.swift */,
+				D1000000000000000000A19C /* ClaudeTerminalSignInSheet.swift */,
 				D1000000000000000000003C /* WorkSessionGrouping.swift */,
 				D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */,
 				D200000000000000000BEE03 /* WorkStreamGroupUi.swift */,
@@ -3637,6 +3640,7 @@
 				E10000000000000000000046 /* WorkRootScreen+Selection.swift in Sources */,
 				E10000000000000000000049 /* TerminalSessionScreen.swift in Sources */,
 				E1000000000000000000004A /* SwiftTermSessionView.swift in Sources */,
+				E1000000000000000000A19C /* ClaudeTerminalSignInSheet.swift in Sources */,
 				E1000000000000000000003C /* WorkSessionGrouping.swift in Sources */,
 				E200000000000000000BEE01 /* SessionWorkGroup.swift in Sources */,
 				E200000000000000000BEE02 /* WorkStreamGroupBuckets.swift in Sources */,

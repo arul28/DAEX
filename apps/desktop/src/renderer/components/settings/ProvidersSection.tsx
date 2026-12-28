@@ -96,7 +96,7 @@ function toastActionError(title: string, err: unknown): void {
  */
 export function ProvidersSection(props: ProvidersSectionProps = {}) {
   const place = useProvidersPlace();
-  if (place === "ade-cloud") return <AdeCloudProvidersView providerParam={props.providerParam ?? null} onProviderChange={props.onProviderChange} />;
+  if (place === "ade-cloud" && props.providerParam !== "claude") return <AdeCloudProvidersView providerParam={props.providerParam ?? null} onProviderChange={props.onProviderChange} />;
   return <MachineProvidersSection {...props} />;
 }
 

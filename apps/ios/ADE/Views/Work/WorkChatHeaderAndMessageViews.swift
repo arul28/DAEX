@@ -1153,6 +1153,9 @@ func workChipNavigationURL(_ chip: WorkChip) -> URL? {
     case .machine:
       guard let encoded = mention.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
       return URL(string: "ade://machine/\(encoded)")
+    case .cloud:
+      // An offload choice describes an OS and size, with no machine to open.
+      return nil
     case .terminal:
       // No surface navigates to a terminal session from a chat bubble.
       return nil

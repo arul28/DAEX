@@ -313,6 +313,7 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, a
       providerId={providerId}
       providerLabel={providerLabel}
       title={`Sign in to ${providerLabel}`}
+      deferApiKey
       machine={{ pin: null, isThisMachine: false, machineName: name }}
       view={view}
       onClose={onClose}

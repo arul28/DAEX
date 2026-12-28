@@ -1,34 +1,26 @@
 // Grammar + send-time expansion for composer @-mentions of DAEX Cloud.
 //
-// A DAEX Cloud mention lets a user write "run the dev Electron app on <chip>"
-// and choose the OS (Linux or Mac) and size (Auto / Small / Medium / Large /
-// X-Large) inline, so the agent gets exact CLI flags and explicit user intent
-// instead of guessing or asking back-and-forth.
-//
-// Token form (pure text — what drafts, transcripts, copy/paste, and every
-// surface store):
-//
-//   @cloud:linux                  (Linux, agent picks size for the task)
-//   @cloud:linux?size=medium      (Linux, explicit size)
-//   @cloud:mac                    (Mac, single fixed spec)
-//
+// New mentions pin a catalog size. For example, `@cloud:linux?size=large`
+// targets Full · Large and `@cloud:linux?size=c-4x16` a Standard 4 CPU,
+// 16 GB computer. `@cloud:mac` always names the one Mac specification.
+// Older drafts may still contain an unqualified `@cloud:linux`.
+
 // Using `@cloud:<os>` (with a colon) matches `@model:`, `@chat:`, `@lane:`,
 // `@mac:` so review-quote neutralization (`threadComments.ts`) and boundary
 // parsing work uniformly without false-matching plain `@cloud` words in prose.
 
 import { BRAND } from "./brand";
 import { canBorrowCloudRunnerOs } from "./cloudMac";
-import { CLOUD_TIER_IDS, isCloudTierId, type CloudTierId } from "./cloudTiers";
+import { CLOUD_KIND_LABELS, CLOUD_TIER_IDS, cloudRunnerSizeId, cloudShapeOfSizeId, cloudSizeIdOf, isCloudTierId, type CloudSizeId, type CloudTierId } from "./cloudTiers";
 
 export const CLOUD_MENTION_OSES = ["linux", "mac"] as const;
 export type CloudMentionOs = (typeof CLOUD_MENTION_OSES)[number];
 
-export const CLOUD_MENTION_SIZES = ["auto", ...CLOUD_TIER_IDS] as const;
-export type CloudMentionSize = (typeof CLOUD_MENTION_SIZES)[number];
+export type CloudMentionSize = CloudSizeId | "auto";
 
 export type CloudMention = {
   os: CloudMentionOs;
-  /** Linux size choice (`"auto"` or a tier id). Always `null` when `os === "mac"`. */
+  /** Linux tier or shape. "auto" reads old drafts. Always `null` when `os === "mac"`. */
   size: CloudMentionSize | null;
   /** Unrecognized query parameter values (e.g. `?size=huge`) reported in the agent hint rather than silently dropped. */
   ignoredSize?: string | null;
@@ -47,8 +39,7 @@ const OS_LABELS: Record<CloudMentionOs, string> = {
   mac: "Mac",
 };
 
-const SIZE_LABELS: Record<CloudMentionSize, string> = {
-  auto: "Auto",
+const SIZE_LABELS: Record<CloudTierId, string> = {
   small: "Small",
   medium: "Medium",
   large: "Large",
@@ -60,13 +51,12 @@ export function isCloudMentionOs(value: unknown): value is CloudMentionOs {
 }
 
 export function isCloudMentionSize(value: unknown): value is CloudMentionSize {
-  return value === "auto" || isCloudTierId(value);
+  return value === "auto" || cloudSizeIdOf(value) !== null;
 }
 
 export function normalizeCloudMentionSize(value: unknown): CloudMentionSize | null {
   if (typeof value !== "string") return null;
-  const compact = value.trim().toLowerCase().replace(/[\s-]+/g, "");
-  return isCloudMentionSize(compact) ? compact : null;
+  return value.trim().toLowerCase() === "auto" ? "auto" : cloudRunnerSizeId(value);
 }
 
 export function cloudMentionOsLabel(os: CloudMentionOs): string {
@@ -74,8 +64,14 @@ export function cloudMentionOsLabel(os: CloudMentionOs): string {
 }
 
 export function cloudMentionSizeLabel(size: CloudMentionSize | null | undefined): string {
-  if (!size) return SIZE_LABELS.auto;
-  return SIZE_LABELS[size];
+  if (!size || size === "auto") return "Choose size";
+  if (isCloudTierId(size)) return SIZE_LABELS[size];
+  const shape = cloudShapeOfSizeId(size);
+  return `${shape.cpu} CPU · ${shape.memoryGb} GB`;
+}
+
+export function cloudMentionKind(size: CloudMentionSize | null) {
+  return size && size !== "auto" ? cloudShapeOfSizeId(size).type : null;
 }
 
 /** Normalize a cloud mention so Mac never carries a Linux size segment. */
@@ -153,7 +149,7 @@ export function cloudMentionChipLabel(mention: CloudMention): string {
   const normalized = normalizeCloudMention(mention);
   if (normalized.os === "mac") return `${BRAND.CLOUD_NAME} · Mac`;
   const sizePart = normalized.size && normalized.size !== "auto"
-    ? ` · ${cloudMentionSizeLabel(normalized.size)}`
+    ? ` · ${CLOUD_KIND_LABELS[cloudShapeOfSizeId(normalized.size).type]} · ${cloudMentionSizeLabel(normalized.size)}`
     : "";
   return `${BRAND.CLOUD_NAME} · Linux${sizePart}`;
 }
@@ -179,22 +175,23 @@ export function buildCloudMentionDetail(
   const normalized = normalizeCloudMention(mention);
   const hostCloudOs = options?.hostCloudOs ?? null;
   const osFlag = `--os ${normalized.os}`;
-  const explicitSize: CloudTierId | null = normalized.os === "linux" && normalized.size && normalized.size !== "auto"
+  const explicitSize: CloudSizeId | null = normalized.os === "linux" && normalized.size && normalized.size !== "auto"
     ? normalized.size
     : null;
   const sizeFlag = explicitSize ? ` --size ${explicitSize}` : "";
   const runnerFlags = `${osFlag}${sizeFlag}`;
+  const laneSizeFlag = explicitSize && !isCloudTierId(explicitSize) ? ` --shape ${explicitSize}` : sizeFlag;
   const sizeGuidance = normalized.os === "mac"
     ? `Mac uses ${BRAND.CLOUD_NAME} Mac's fixed spec.`
     : explicitSize
       ? `Use exact size \`${explicitSize}\`.`
-      : "Size is Auto: pick the smallest size that fits the job (`small` for light scripts, `medium` for Electron/dev servers, `large` or `xlarge` for Docker, Android, or heavy monorepo builds).";
-  const androidRunsHere = normalized.os === "linux" && (!explicitSize || explicitSize === "large" || explicitSize === "xlarge");
+      : "No size selected. Pick the smallest size that fits the job (`small` for light scripts, `medium` for Electron/dev servers, `large` or `xlarge` for Docker, Android, or heavy monorepo builds).";
+  const androidRunsHere = normalized.os === "linux" && (!explicitSize || cloudShapeOfSizeId(explicitSize).type === "vm");
   const pinExamples = normalized.os === "mac"
     ? `\`${BRAND.CLI} devices use app@cloud --os mac\` (or \`screen@cloud --os mac\`, \`ios@cloud --os mac\`)`
     : androidRunsHere
       ? `\`${BRAND.CLI} devices use app@cloud ${runnerFlags}\` (or \`screen@cloud\`, \`android@cloud\`)`
-      : `\`${BRAND.CLI} devices use app@cloud ${runnerFlags}\` (or \`screen@cloud\`; Android requires \`--size large\` or \`xlarge\`)`;
+      : `\`${BRAND.CLI} devices use app@cloud ${runnerFlags}\` (or \`screen@cloud\`; Android requires Full Linux)`;
   const toolVerbs = normalized.os === "mac"
     ? `\`${BRAND.CLI} app-control\`, \`${BRAND.CLI} screen\`, or \`${BRAND.CLI} apple\``
     : androidRunsHere
@@ -203,11 +200,11 @@ export function buildCloudMentionDetail(
   const ignoredNote = normalized.ignoredSize
     ? normalized.os === "mac"
       ? `Ignored from the chip: size "${normalized.ignoredSize}" (${BRAND.CLOUD_NAME} Mac has one fixed spec).`
-      : `Ignored from the chip: size "${normalized.ignoredSize}" (valid sizes: auto, ${CLOUD_TIER_IDS.join(", ")}); using Auto.`
+      : `Ignored from the chip: size "${normalized.ignoredSize}" (use a catalog shape or ${CLOUD_TIER_IDS.join(", ")}).`
     : null;
   const sameCloudOs = hostCloudOs !== null && !canBorrowCloudRunnerOs(normalized.os, hostCloudOs);
-  const headerLine = `The user explicitly tagged ${BRAND.CLOUD_NAME} (${cloudMentionOsLabel(normalized.os)}${normalized.os === "linux" ? `, size: ${cloudMentionSizeLabel(normalized.size)}` : ""}).`;
-  const separateLaneLine = `- Only if the user explicitly asks to start a whole separate lane/agent on ${BRAND.CLOUD_NAME}: \`${BRAND.CLI} chat create --machine cloud ${runnerFlags} --provider <p> --model <id> --prompt "<task>"\`.`;
+  const headerLine = `The user explicitly tagged ${BRAND.CLOUD_NAME} (${cloudMentionOsLabel(normalized.os)}${explicitSize ? `, ${CLOUD_KIND_LABELS[cloudShapeOfSizeId(explicitSize).type]} · ${cloudMentionSizeLabel(explicitSize)}` : ""}).`;
+  const separateLaneLine = `- Only if the user explicitly asks to start a whole separate lane/agent on ${BRAND.CLOUD_NAME}: \`${BRAND.CLI} chat create --machine cloud ${osFlag}${laneSizeFlag} --provider <p> --model <id> --prompt "<task>"\`.`;
 
   const hintLines = sameCloudOs
     ? [
@@ -215,7 +212,7 @@ export function buildCloudMentionDetail(
         `This chat already runs on a ${BRAND.CLOUD_NAME} ${cloudMentionOsLabel(hostCloudOs)} computer, so do not borrow a second ${cloudMentionOsLabel(hostCloudOs)} runner or pass \`--machine cloud ${osFlag}\`.`,
         `- Run tools, apps, screens, or builds directly here without \`--machine cloud\` (use normal ${toolVerbs} or shell commands on this computer).`,
         explicitSize
-          ? `- If this task needs size \`${explicitSize}\`, ask the person to resize this computer: \`${BRAND.CLI} cloud resize --request --size ${explicitSize} --reason "<why>"\`.`
+          ? `- If this task needs size \`${explicitSize}\`, ask the person to resize this computer: \`${BRAND.CLI} cloud resize --request${laneSizeFlag} --reason "<why>"\`.`
           : null,
         separateLaneLine,
         ignoredNote,

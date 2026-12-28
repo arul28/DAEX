@@ -8102,6 +8102,7 @@ struct AgentChatModelInfo: Codable, Equatable, Identifiable {
   var retiringNote: String? = nil
   /// Who supplies a Copilot custom model ("Contoso · Azure OpenAI").
   var copilotCustomSource: String? = nil
+  var credentialId: String? = nil
 }
 
 /// One Copilot Auto profile as the account's Copilot reports it (desktop
@@ -8649,6 +8650,7 @@ struct ComputerUseArtifactReviewMetadata: Codable, Equatable {
 }
 
 struct TerminalResumeLaunchConfig: Codable, Equatable {
+  var instanceId: String? = nil
   var permissionMode: String?
   var claudePermissionMode: String?
   var codexApprovalPolicy: String?
@@ -8657,6 +8659,7 @@ struct TerminalResumeLaunchConfig: Codable, Equatable {
 }
 
 struct TerminalResumeMetadata: Codable, Equatable {
+  var instanceId: String? = nil
   var provider: String
   var targetKind: String
   var targetId: String?

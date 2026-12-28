@@ -121,7 +121,7 @@ export function MachineSettings({
         <MachineChecksRow machineKey={fact?.colorKey ?? null} name={name} isCloud={isCloud} />
       </ModernRows>
 
-      {/* What it has: AI sign-ins, logins and passkeys, secrets, connected apps (read-only). */}
+      {/* Machine-specific sign-ins and the inventory share this computer’s route. */}
       <MachineOnThisComputer scope={scope} machine={machine} isMac={mac} />
 
       <ModernRows>

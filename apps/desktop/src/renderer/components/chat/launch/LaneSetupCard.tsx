@@ -89,7 +89,7 @@ import {
 } from "./stepCardParts";
 import { CLOUD_COMPUTER_LIMIT_CODE } from "../../../../shared/adeCloud";
 import { openCloudComputerLimitCard } from "../../cloudLane/CloudComputerLimitCard";
-import { CloudSignInStep } from "./CloudSignInStep";
+import { ClaudeSignInReceipt, CloudSignInStep } from "./CloudSignInStep";
 import { BRAND } from "../../../../shared/brand";
 
 /** A launch's own error text without Electron's wrapper; the raw text when the wrapper was all there was. */
@@ -536,7 +536,7 @@ export function LaneSetupCard({
   // A refusal with a page that fixes it (GitHub has no access to the repository): that page, beside Retry.
   const failureFix = failed ? snapshot.cloud?.fix ?? null : null;
   // The new computer waits for the chat's provider sign-in (the server launcher's `waiting_for_sign_in`).
-  const signIn = snapshot.phase === "running" ? snapshot.cloud?.signIn ?? null : null;
+  const signIn = !failed && snapshot.phase !== "cancelled" ? snapshot.cloud?.signIn ?? null : null;
   const textSize = compact ? "text-[11.5px]" : "text-[length:calc(var(--chat-font-size)*12/14)]";
   const metaSize = compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]";
   // In compact failure panels (the corner slide-out), collapse untouched trailing
@@ -649,11 +649,15 @@ export function LaneSetupCard({
         </div>
       ) : null}
 
-      {signIn ? (
+      {snapshot.phase === "running" && snapshot.cloud?.claudeSignedIn && !signIn && (
+        <ClaudeSignInReceipt />
+      )}
+      {signIn && (variant !== "thread" || signIn.provider !== "claude") ? (
         <CloudSignInStep
           signIn={signIn}
           cli={snapshot.kind === "cli"}
           instanceId={snapshot.cloud?.instanceId ?? null}
+          machineKey={snapshot.cloud?.machineKey}
           launchId={snapshot.launchId}
           currentModelId={snapshot.modelId ?? null}
           cloudOs={snapshot.cloud?.os ?? null}

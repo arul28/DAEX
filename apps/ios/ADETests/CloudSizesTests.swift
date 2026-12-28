@@ -408,6 +408,23 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertNil(try session("").workGroup)
   }
 
+  @MainActor
+  func testCloudCLISwitchUsesTheServerSelectionWhileSignInCatchesUp() throws {
+    var entry = AccountCloudLaunchStore.Entry(launchId: "l1", prompt: "", provider: "claude", modelId: "claude-sonnet-5")
+    XCTAssertEqual(entry.shownModelId, "claude-sonnet-5")
+    let json = """
+    {"launchId":"l1","kind":"lane","state":"waiting_for_sign_in",
+     "signIn":{"kind":"terminal","provider":"claude","label":"Claude","needsPastedCode":false},
+     "request":{"cli":{"provider":"codex","modelId":"gpt-5"}}}
+    """
+    let record = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(json.utf8))
+    AccountCloudLaunchStore.take(record, into: &entry)
+    XCTAssertEqual(entry.kind, "cli")
+    XCTAssertEqual(entry.shownProvider, "codex")
+    XCTAssertEqual(entry.shownModelId, "gpt-5")
+    XCTAssertEqual(workCloudLaunchProviderLabel(entry, catalog: nil), "Codex")
+  }
+
   /// A launch whose computer went away: a deleted lane leaves the lists and is no failure; a computer that
   /// nobody deleted stays there as one, with its Retry.
   @MainActor

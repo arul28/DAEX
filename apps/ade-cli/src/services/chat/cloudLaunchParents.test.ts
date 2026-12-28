@@ -152,7 +152,7 @@ it("a chat started on a computer that did not exist yet reports to its parent, a
   expect(kept).toEqual([expect.objectContaining({ childSessionId: LAUNCH, machineKey: "key-cloud", cloud: true })]);
 });
 
-it("links a Cloud CLI without chat arguments and shows its parent the child and a safe sign-in jump", async () => {
+it.each([false, true])("links a Cloud CLI and mirrors only routing data (terminal login: %s)", async (terminal) => {
   const cli = { spawnKind: "subagent", model: "opus", reasoningEffort: "high" } as const;
   const args = { ...launchArgs(), chat: undefined, kind: "cli" as const, provider: "claude", cli: { ...cli, permissionMode: "default" as const } };
   const { here, parents, link } = await linkedPair(args);
@@ -161,14 +161,17 @@ it("links a Cloud CLI without chat arguments and shows its parent the child and 
     parentSessionId: PARENT, childSessionId: LAUNCH, provider: args.provider, ...cli,
   }));
   const launch = { launchId: LAUNCH, kind: "cli", phase: "running", laneName: "Fix", agentStarted: false };
-  parents.launchChanged({ ...launch, cloud: { signIn: { userCode: "PRIVATE-LOGIN-CODE" } } } as never, false);
+  const cloud = { instanceId: "vm", signIn: { provider: terminal ? "claude" : "codex", userCode: "PRIVATE-LOGIN-CODE" } };
+  parents.launchChanged({ ...launch, cloud } as never, false);
+  if (terminal) parents.launchChanged({ ...launch, cloud: { ...cloud, machineKey: "key-cloud" } } as never, false);
   const waiting = here.service.router.collectExternalChildPendingInputs!(PARENT);
-  expect(waiting).toMatchObject([{ request: { providerMetadata: { cliWaitSessionId: LAUNCH } } }]);
+  const providerMetadata = terminal ? { claude_cloud_sign_in: { instanceId: "vm", machineKey: "key-cloud", launchId: LAUNCH } } : { cliWaitSessionId: LAUNCH };
+  expect(waiting).toMatchObject([{ request: { providerMetadata } }]);
   expect(JSON.stringify(waiting)).not.toContain("PRIVATE-LOGIN-CODE");
-  await vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenCalledTimes(terminal ? 3 : 1));
   parents.launchChanged({ ...launch, cloud: { signIn: null } } as never, false);
   expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
-  await vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenCalledTimes(terminal ? 4 : 2));
 });
 
 it("a question on the cloud computer opens in the parent, is answered there, and closes there", async () => {

@@ -1,3 +1,4 @@
+import { mockClaudeCard, mockClaudeChatId, mockClaudePreview, mockClaudeQuestion } from "./browserMockClaudeAuth";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../shared/adeCloud";
 import { AGENT_CARD_METADATA_KEY, attachAgentCard, buildToolApprovalAgentCard, type AgentCardV1 } from "../shared/agentCard";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY } from "../shared/cloudLaneApprovalCard";
@@ -222,6 +223,8 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   "question-multi": { questions: [{ id: "pick", question: "Which checks should I run before I merge?", multiSelect: true, options: [
     option("Unit tests", "unit"), option("Browser tests", "browser", { description: "About 6 minutes." }), option("Type check", "types"),
   ] }] },
+  "claude-cloud-sign-in": mockClaudeQuestion(true),
+  "claude-expired": mockClaudeQuestion(false),
   "cloud-delete": cloudDelete("Checkout version check", "1 saved chat"),
   "cloud-delete-2": cloudDelete("Beta 9 version check", "2 saved chats"),
   "cloud-delete-3": cloudDelete("Search experiment", "4 saved chats", "Not on GitHub, lost if you delete:\n• search-experiment: 3 commits not pushed"),
@@ -354,9 +357,9 @@ const ADDRESS = typeof window === "undefined" ? new URLSearchParams() : new URLS
 
 /** `?mockCard=<kind>[&mockCardChat=<sessionId>]`: raises that card by itself, so a capture tool needs no console. */
 function raiseCardFromAddress(): void {
-  const kind = ADDRESS.get("mockCard");
+  const kind = mockClaudeCard;
   if (!kind) return;
-  const sessionId = ADDRESS.get("mockCardChat") ?? undefined;
+  const sessionId = mockClaudePreview ? mockClaudeChatId : ADDRESS.get("mockCardChat") ?? undefined;
   window.setTimeout(() => {
     (window as unknown as { adeMockCard?: (kind: string, at?: { sessionId?: string }) => string[] }).adeMockCard?.(kind, { sessionId });
   }, 2_500);

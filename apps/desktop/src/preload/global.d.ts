@@ -973,6 +973,7 @@ import type {
   WebCreateGithubRepoResult,
   ProjectFindForRepoResult,
   RecentProjectSummary,
+  AuthTerminalCreateArgs, AuthTerminalRequest, AuthTerminalFrame,
   PtyCreateArgs,
   PtyCreateResult,
   PtyDisposeArgs,
@@ -2196,6 +2197,8 @@ declare global {
         getToolsCache: () => Promise<AgentToolsCacheSnapshot>;
         ensureToolsCache: () => Promise<AgentToolsCacheSnapshot>;
         onToolsCacheEvent: (cb: (snapshot: AgentToolsCacheSnapshot) => void) => () => void;
+        /** Paired web controllers can add a key, never read it back. */
+        addProviderApiKey?: (args: ApiCredentialStoreArgs, pin?: OpenProjectBinding | null) => Promise<void>;
         storeApiKey: (provider: string, key: string, pin?: OpenProjectBinding | null) => Promise<void>;
         deleteApiKey: (provider: string, pin?: OpenProjectBinding | null) => Promise<void>;
         listApiKeys: (pin?: OpenProjectBinding | null) => Promise<string[]>;
@@ -5229,6 +5232,8 @@ declare global {
         ) => Promise<ProviderInstance[]>;
       };
       pty: {
+        createAuthTerminal: (args: AuthTerminalCreateArgs, pin: OpenProjectBinding | null) => Promise<PtyCreateResult>;
+        authTerminal: (args: AuthTerminalRequest, pin: OpenProjectBinding | null) => Promise<AuthTerminalFrame>;
         create: (args: PtyCreateArgs, pin: OpenProjectBinding) => Promise<PtyCreateResult>;
         resumeSession: (
           args: PtyResumeSessionArgs,

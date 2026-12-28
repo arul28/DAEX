@@ -150,6 +150,9 @@ export function createCliCardInputs(deps: CliCardInputsDeps) {
     if (entry.accepting) throw new Error("An answer is already being saved.");
     const decision = args.decision ?? "accept";
     const byPerson = !args.runtimeActor && args.unattributed !== true && delivery?.unattributed !== true;
+    if (entry.request.providerMetadata?.claude_cloud_sign_in && !byPerson) {
+      throw new Error("Only a person can complete Claude sign-in.");
+    }
     if (ACCEPTING_DECISIONS.has(decision) && entry.beforeAccept) {
       entry.accepting = true;
       try {
