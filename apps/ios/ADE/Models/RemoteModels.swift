@@ -5062,6 +5062,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// so `AgentChatEvent.userMessage` does not grow. A scene reads it: only a
   /// message the reader wrote answers a scene.
   var userMessageWrittenByAde: Bool = false
+  /// A child result carries its own turn id. Keep the enclosing wake on the parent too.
+  var userMessageTurnId: String? = nil
   /// True for a `user_message` that DAEX or another agent put in the chat: its
   /// queued form is not the person's (`derivePendingWorkSteers`).
   var userMessageIsAutomatic: Bool = false
@@ -5473,6 +5475,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     isLegacySubagentCompletedFrame = rawEvent?.type == "subagent.completed"
     stopSource = rawEvent?.stopSource
     stopReason = rawEvent?.stopReason
+    userMessageTurnId = rawEvent?.type == "user_message" ? rawEvent?.turnId : nil
     userMessageWrittenByAde = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAdeAuthor == true
     userMessageIsAutomatic = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAutomatic == true
     userMessageFromSideChat = rawEvent?.type == "user_message" && rawEvent?.metadataMarksSideChat == true

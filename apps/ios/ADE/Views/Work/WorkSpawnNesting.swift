@@ -166,10 +166,18 @@ func workFillRosterLineage(
   let parent = workOrchestrationParentId(row, summary: summary)
   guard parent == nil || parent == parentId else { return }
   let kind = workSpawnKind(row, summary: summary)
-  if parent == nil { row.orchestrationParentSessionId = parentId }
-  if kind == nil { row.spawnKind = chat.spawnKind }
-  if (kind ?? chat.spawnKind) == .peer, chat.spawnKind == .peer, row.reportingTakenOver == nil {
-    row.reportingTakenOver = chat.reportingTakenOver
+  if workOrchestrationParentId(row, summary: nil) == nil { row.orchestrationParentSessionId = parentId }
+  if workSpawnKind(row, summary: nil) == nil { row.spawnKind = kind ?? chat.spawnKind }
+  if (kind ?? chat.spawnKind) == .peer, chat.spawnKind == .peer {
+    // A handover can reach any of the three sources first. A stale false
+    // must never hide a chat the person has already taken over.
+    let handedOver = summary?.spawnKind == .peer && summary?.reportingTakenOver == true
+      && nonEmptyTrimmed(summary?.orchestrationParentSessionId) == parentId
+    if handedOver || chat.reportingTakenOver == true {
+      row.reportingTakenOver = true
+    } else if row.reportingTakenOver == nil {
+      row.reportingTakenOver = chat.reportingTakenOver
+    }
   }
 }
 

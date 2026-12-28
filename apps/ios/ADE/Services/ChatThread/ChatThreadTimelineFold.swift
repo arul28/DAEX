@@ -547,7 +547,7 @@ struct ChatThreadTimelineFold {
       turnEndMarkers: turnEnds.markers(sourceCountsByTurn: sourceList.countsByTurn),
       artifacts: artifacts,
       localEchoMessages: localEchoMessages,
-      leadBackgroundTurnIds: isLead ? workLeadBackgroundTurnIds(transcript) : nil
+      isLead: isLead
     )
 
     return makeWorkChatTimelineSnapshot(
@@ -572,8 +572,7 @@ struct ChatThreadTimelineFold {
       sourceList: sourceList,
       taskList: taskList,
       timeline: timeline,
-      isLead: isLead,
-      endedTurnIds: isLead ? workEndedTurnIds(from: sparse) : []
+      leadTurns: isLead ? WorkLeadTurns(transcript) : nil
     )
   }
 

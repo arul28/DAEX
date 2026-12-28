@@ -6,6 +6,8 @@ import SwiftUI
 /// before their spawn metadata. Missing roster rows are appended in
 /// their source order so repeated projections remain stable.
 struct WorkActiveProjectRosterProjection: Equatable {
+  /// CLI stubs have no PTY. Follow them to a Lead without offering a terminal to open.
+  let parentOnlySessions: [TerminalSessionSummary]
   let sessions: [TerminalSessionSummary]
   let lanes: [LaneSummary]
 }
@@ -75,7 +77,13 @@ func overlayActiveProjectRoster(
     sessions.append(rosterChat.asTerminalSessionSummary(laneName: laneName))
   }
 
-  return WorkActiveProjectRosterProjection(sessions: sessions, lanes: lanes)
+  var parentOnly: [TerminalSessionSummary] = []
+  for chat in roster?.chats ?? [] where !chat.isChatTool && chat.orchestrationParentSessionId != nil {
+    guard chat.archived != true, !chat.isIdentityChat, !identitySessionIds.contains(chat.id),
+          sessionIds.insert(chat.id).inserted else { continue }
+    parentOnly.append(chat.asTerminalSessionSummary(laneName: laneNamesById[chat.laneId] ?? chat.laneId))
+  }
+  return WorkActiveProjectRosterProjection(parentOnlySessions: parentOnly, sessions: sessions, lanes: lanes)
 }
 
 /// Mirrors the desktop `WorkSessionListOrganization` union (byLane / byStatus / byTime) so users
@@ -484,6 +492,7 @@ func workListSortedSessions(
 
 func buildWorkRootSessionPresentation(
   sessions: [TerminalSessionSummary],
+  parentOnlySessions: [TerminalSessionSummary] = [],
   optimisticSessions: [String: TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String>,
@@ -529,7 +538,7 @@ func buildWorkRootSessionPresentation(
   )
   let mergedSessions = workListSortedSessions(sessions + draftValues, chatSummaries: chatSummaries)
   let parentage = WorkSessionParents(
-    sessions: mergedSessions,
+    sessions: mergedSessions + parentOnlySessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
     focusedMachineKey: focusedMachineKey,

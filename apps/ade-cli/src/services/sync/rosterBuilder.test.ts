@@ -180,6 +180,9 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     const page = rosterChatsPage([project], { projectId: "p", limit: 1 });
     expect(page.chats.map((chat) => chat.id)).toEqual(["worker", "middle"]);
     expect(page.next?.id).toBe("worker");
+    const stale = { ...project, chats: project.chats.map((chat) =>
+      chat.id === "worker" ? { ...chat, chatSessionId: "removed" } : chat) };
+    expect(rosterChatsPage([stale], { projectId: "p", limit: 1 }).chats.map((chat) => chat.id)).toEqual(["worker", "middle"]);
     const live = pagedRosterProject({ ...project, runningCount: 1, chats: project.chats.map((chat) =>
       chat.id === "worker" ? { ...chat, status: "running" } : chat) });
     expect(live.chats.map((chat) => chat.id)).toEqual(expect.arrayContaining(["lead", "middle", "worker"]));

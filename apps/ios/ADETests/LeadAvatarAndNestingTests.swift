@@ -331,7 +331,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     let lead = makeSession(id: "lead", laneId: "main", lead: createDefaultLeadConfig(seed: "lead"))
     let cli = makeSession(id: "cli", laneId: "L", toolType: "claude", spawnKind: .subagent, parentId: lead.id)
     var worker = makeSession(id: "worker", laneId: "L")
-    let roster = try JSONDecoder().decode(RemoteRosterProject.self, from: Data("""
+    var roster = try JSONDecoder().decode(RemoteRosterProject.self, from: Data("""
       {"projectId":"p","displayName":"P","booted":true,"runningCount":1,"attentionCount":0,"lanes":[],
        "chats":[{"id":"worker","laneId":"L","toolType":"claude-chat","status":"running",
                  "spawnKind":"peer","orchestrationParentSessionId":"cli","reportingTakenOver":false}]}
@@ -342,6 +342,16 @@ final class LeadAvatarAndNestingTests: XCTestCase {
         visibleParentIds: Set(rows.map(\.id))).nestedChildToRootParentId["worker"]
     }
     XCTAssertEqual(owner(cli), lead.id)
+    var summary = try XCTUnwrap(roster.chats[0].rosterChatSummary)
+    func handover(_ cached: Bool, _ incoming: Bool) -> Bool? {
+      summary.reportingTakenOver = cached
+      roster.chats[0].reportingTakenOver = incoming
+      return overlayActiveProjectRoster(
+        localSessions: [worker], localLanes: [], roster: roster, chatSummaries: [worker.id: summary]
+      ).sessions.first?.reportingTakenOver
+    }
+    XCTAssertEqual(handover(false, true), true)
+    XCTAssertEqual(handover(true, false), true)
     var saved = cli
     saved.id = cloudSessionCopyRowId(machineKey: "machine-a", sessionId: cli.id)
     XCTAssertEqual(owner(saved), lead.id)
@@ -353,6 +363,25 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     worker.reportingTakenOver = nil
     worker.orchestrationParentSessionId = "different"
     XCTAssertNil(owner(saved))
+
+    // On first load the CLI may only exist in the roster. It can link the
+    // worker to its Lead but cannot be opened until its terminal arrives.
+    worker.orchestrationParentSessionId = nil
+    roster.chats.append(RemoteRosterChat(
+      id: "cli", laneId: "L", spawnKind: .subagent, orchestrationParentSessionId: lead.id,
+      title: "CLI", provider: "claude", model: nil, toolType: "claude", status: .idle
+    ))
+    let projection = overlayActiveProjectRoster(localSessions: [lead, worker], localLanes: [], roster: roster)
+    func topLevel(_ search: String) -> Set<String> {
+      buildWorkRootSessionPresentation(
+        sessions: projection.sessions, parentOnlySessions: projection.parentOnlySessions,
+        optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+        selectedStatus: .all, selectedLaneId: "all", searchText: search,
+        organization: .byLane, orderedLanes: []
+      ).topLevelDisplaySessionIds
+    }
+    XCTAssertEqual(topLevel(""), [lead.id])
+    XCTAssertEqual(topLevel("Chat"), [lead.id, worker.id])
   }
 
   func testLeadThatAnOlderHostSettledKeepsItsWholeCrew() {

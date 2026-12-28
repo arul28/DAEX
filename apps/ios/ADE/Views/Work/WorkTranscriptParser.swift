@@ -1151,6 +1151,14 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           ),
           turnId: turnId
         )
+      case "generated_media":
+        // Use the live decoder so saved media keeps the same file and tool identity.
+        if let data = try? JSONSerialization.data(withJSONObject: eventDict),
+           let media = try? JSONDecoder().decode(AgentChatEvent.self, from: data) {
+          event = makeWorkChatEvent(from: media)
+        } else {
+          event = .unknown(type: type)
+        }
       case "codex_image_generation", "image_generation":
         event = workCodexImageGenerationEvent(
           itemId: itemId ?? workFallbackItemID(
@@ -1339,6 +1347,7 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         )
       }
       if type == "user_message" {
+        parsed.userMessageTurnId = turnId
         parsed.userMessageReactionKey = workUserMessageReactionKey(
           steerId: eventDict["steerId"] as? String,
           messageId: eventDict["messageId"] as? String,

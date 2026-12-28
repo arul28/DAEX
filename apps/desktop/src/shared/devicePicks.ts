@@ -517,10 +517,14 @@ export function isTypedNo(message: string): boolean {
 export function keepsDevicePickRefusal(message: string): boolean {
   const text = plain(message);
   if (isTypedNo(text)) return true;
-  const prompt = /\b(?:ask(?:ing|ed)?|prompt(?:ing|ed)?|picker|card)\b/;
-  if (!prompt.test(text)) return false;
+  // Only an explicit request to reopen the picker can override a complaint
+  // in the same message. This lets a new card be shown, never answers it.
+  if (/(?:^|[.!?？\n]\s*)(?:(?:please|go ahead and|can you|could you)\s+)?(?:show|open|reopen) (?:me )?(?:the )?(?:picker|card|dialog)\b/.test(text)) return false;
+  const refersToDevice = /\b(?:mac(?:book)?|ipad|iphone|cloud|device|machine|computer|simulator|emulator|android|windows|linux|picker)\b/.test(text);
+  if (refersToDevice && (/\b(?:didnt i|did i not) (?:already )?(?:say|tell you|choose|pick)\b/.test(text)
+    || /\bi already (?:said|told you|chose|picked)\b/.test(text))) return true;
   return /\b(?:stop|quit|dont|do not|never)\s+(?:keep\s+)?(?:ask|prompt|show)(?:ing)?\b/.test(text)
-    || /\b(?:why|how come)\b[^.!?？\n]{0,80}\b(?:ask(?:ing|ed)?|prompt(?:ing|ed)?|picker|card)\b/.test(text)
+    || /\b(?:why|how come)\b[^.!?？\n]{0,80}\b(?:ask(?:ing|ed)?|prompt(?:ing|ed)?|picker|card|pop[ -]?up|dialog)\b/.test(text)
     || /\b(?:asked|prompted|asking|prompting)\s+(?:me\s+)?again\b/.test(text);
 }
 

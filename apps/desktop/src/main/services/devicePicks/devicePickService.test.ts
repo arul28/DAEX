@@ -269,7 +269,10 @@ describe("the person's device pick", () => {
     const declined = at.use("main", "cloud-iphone");
     await (await at.card()).answer(null);
     await expect(declined).resolves.toBe("device_pick_no");
-    for (const message of ["Why are you asking me? Didn't I say use my Mac Studio?", "Why did you ask again?", "Stop asking me"]) {
+    for (const message of [
+      "Why are you asking me? Didn't I say use my Mac Studio?", "Why did you ask again?", "Stop asking me",
+      "Didn't I already tell you to use Mac Studio?", "Why did that popup show up?", "I already said not Cloud iPhone",
+    ]) {
       at.service.host.onPersonMessage("main", message);
       await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     }
@@ -294,7 +297,7 @@ describe("the person's device pick", () => {
     at.automations.add("main");
     await expect(useHere()).rejects.toThrow(/picked Mac Studio.*--machine <name>/);
     at.automations.delete("main");
-    at.service.host.onPersonMessage("main", "Can you show the picker again?");
+    at.service.host.onPersonMessage("main", "Why did you ask? Go ahead and show the picker again.");
     const retry = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Choose again" });
     await (await at.card()).answer(pick(`machine:${STUDIO}`, "chat"));
     await expect(retry).resolves.toMatchObject({ state: "picked" });

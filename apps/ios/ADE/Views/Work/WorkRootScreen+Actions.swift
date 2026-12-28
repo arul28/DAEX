@@ -2289,7 +2289,7 @@ func workPrepareAndBuildRootSessionPresentation(
     localLanes: input.localLanes,
     roster: input.activeRoster,
     identitySessionIds: identitySessionIds,
-    chatSummaries: input.localChatSummaries
+    chatSummaries: knownChatSummaries
   )
   let remoteMerge = workMergeRemoteMachineRows(
     sessions: input.focusedListed ? activeRosterProjection.sessions : [],
@@ -2479,6 +2479,9 @@ func workPrepareAndBuildRootSessionPresentation(
 
   var presentation = buildWorkRootSessionPresentation(
     sessions: sessionsSnapshot,
+    parentOnlySessions: input.focusedListed
+      ? activeRosterProjection.parentOnlySessions.filter { !input.hiddenSessionIds.contains($0.id) }
+      : [],
     optimisticSessions: optimisticSessionsSnapshot,
     chatSummaries: effectiveChatSummaries,
     archivedSessionIds: archivedSessionIdsSnapshot,

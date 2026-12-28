@@ -101,15 +101,26 @@ export const ROSTER_PRIORITY_REST_DELAY_MS = 3_000;
 /** A page request reuses a roster built this recently. */
 export const ROSTER_CHAT_PAGE_REUSE_MS = 1_000;
 
-/** A chat can point to itself in the shell attachment column. In that
- * case its spawn or launch link still needs to bring along its ancestors. */
-function rosterParentId(chat: SyncRosterChat | undefined): string | null {
-  if (!chat) return null;
-  for (const link of [chat.chatSessionId, chat.orchestrationParentSessionId, chat.launchedBySessionId]) {
-    const id = link?.trim();
-    if (id && id !== chat.id) return id;
+/** A chat can point to itself or a deleted row in the shell attachment
+ * column. Follow every surviving link once, even on a cycle. */
+function includeRosterAncestors(
+  ids: Set<string>, byId: ReadonlyMap<string, SyncRosterChat>, alreadySent?: ReadonlySet<string>,
+): SyncRosterChat[] {
+  const parents: SyncRosterChat[] = [];
+  // Set iteration visits newly inserted ancestors too.
+  for (const id of ids) {
+    const chat = byId.get(id);
+    if (!chat) continue;
+    for (const link of [chat.chatSessionId, chat.orchestrationParentSessionId, chat.launchedBySessionId]) {
+      const parentId = link?.trim();
+      if (!parentId || ids.has(parentId) || alreadySent?.has(parentId)) continue;
+      const parent = byId.get(parentId);
+      if (!parent) continue;
+      ids.add(parentId);
+      parents.push(parent);
+    }
   }
-  return null;
+  return parents;
 }
 
 /**
@@ -163,14 +174,7 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
     if (isQuietNestedSubagent(chat)) continue;
     keep.add(chat.id);
   }
-  for (const id of [...keep]) {
-    let parentId = rosterParentId(byId.get(id));
-    // Each step adds a row, so a cycle ends too.
-    while (parentId && byId.has(parentId) && !keep.has(parentId)) {
-      keep.add(parentId);
-      parentId = rosterParentId(byId.get(parentId));
-    }
-  }
+  includeRosterAncestors(keep, byId);
   return { ...project, chats: project.chats.filter((chat) => keep.has(chat.id)) };
 }
 
@@ -240,17 +244,7 @@ export function rosterChatsPage(
   const page = rest.slice(start, start + limit);
   const pageIds = new Set(page.map((chat) => chat.id));
   const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
-  const parents: SyncRosterChat[] = [];
-  for (const chat of page) {
-    let parentId = rosterParentId(chat);
-    while (parentId && !headIds.has(parentId) && !pageIds.has(parentId)) {
-      const parent = byId.get(parentId);
-      if (!parent) break;
-      parents.push(parent);
-      pageIds.add(parentId);
-      parentId = rosterParentId(parent);
-    }
-  }
+  const parents = includeRosterAncestors(pageIds, byId, headIds);
   const hasMore = start + limit < rest.length;
   const last = page.at(-1);
   return {

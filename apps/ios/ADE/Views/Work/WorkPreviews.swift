@@ -851,7 +851,7 @@ func workPreviewThreadModel(
     visibleCount: workTimelinePageSize,
     assistantPreviewCache: WorkAssistantPreviewCache(),
     streamingAssistantMessageId: nil,
-    lead: isLead ? WorkLeadConversation(transcript: transcript, snapshot: snapshot, isStreaming: isStreaming) : nil,
+    lead: isLead ? WorkLeadConversation(snapshot: snapshot, isStreaming: isStreaming) : nil,
     toolActivity: toolActivity
   )
   let pending = snapshot.pendingInputQueue.resolved(hostPendingInputItemId: nil)

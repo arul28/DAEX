@@ -6,9 +6,13 @@ final class LeadThreadTests: XCTestCase {
   func testLeadThreadKeepsConversationAcrossReplayAndLiveWakes() {
     let transcript = parseWorkChatTranscript(leadThreadJSONL)
     func texts(isLead: Bool) -> [String] {
-      buildWorkChatTimelineSnapshot(
+      let snapshot = buildWorkChatTimelineSnapshot(
         transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: isLead
-      ).timeline.map { entry in
+      )
+      let rows = isLead
+        ? WorkLeadConversation(snapshot: snapshot, isStreaming: false).rows(in: snapshot.timeline)
+        : snapshot.timeline
+      return rows.map { entry in
         switch entry.payload {
         case .message(let message): return message.markdown
         case .turnEndMarker(let marker): return "end:\(marker.turnId)"
@@ -21,7 +25,7 @@ final class LeadThreadTests: XCTestCase {
     }
 
     XCTAssertEqual(texts(isLead: true), [
-      "Ship the release", "tool", "On it", "end:t1", "The release is out",
+      "Ship the release", "On it", "end:t1", "The release is out",
     ])
     let plain = texts(isLead: false)
     XCTAssertTrue(plain.contains("crew"), "\(plain)")
@@ -38,6 +42,13 @@ final class LeadThreadTests: XCTestCase {
         transcript: prefix, artifacts: [], localEchoMessages: [], usageLimitTurnId: nil, isLead: true
       )
       XCTAssertEqual(resumed.timeline, full.timeline)
+      XCTAssertEqual(resumed.leadTurns, full.leadTurns)
+      let activity = workTurnToolActivityIndex(from: resumed.timeline)
+      if count == 8 { XCTAssertNotNil(activity.active) }
+      if count == transcript.count {
+        XCTAssertNil(activity.active)
+        XCTAssertEqual(activity.completedByTurnId["t2"]?.members.count, 1)
+      }
       XCTAssertEqual(resumed.signature, full.signature)
     }
   }
@@ -85,6 +96,43 @@ final class LeadThreadTests: XCTestCase {
     }
   }
 
+  func testChildWakeUsesTheLeadTurnWithoutLosingStepsOrAnAction() throws {
+    let events = [
+      #"{"type":"user_message","text":"Ready","turnId":"wake","metadata":{"spawnCompletion":{"childSessionId":"child","childTurnId":"other","childTitle":"Build","status":"completed"}}}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"step","turnId":"wake"}"#,
+      #"{"type":"text","text":"Checking","turnId":"wake","itemId":"interim"}"#,
+      #"{"type":"ade_card","variant":"cross_machine_batch_move_approval","cardId":"move","turnId":"wake","status":"pending"}"#,
+      #"{"type":"generated_media","mediaKind":"video","paths":["clip.mp4"],"itemId":"video","turnId":"wake","status":"completed"}"#,
+      #"{"type":"text","text":"Published","turnId":"wake","itemId":"result"}"#,
+      #"{"type":"done","status":"completed","turnId":"wake"}"#,
+    ]
+    let wire = events.enumerated().map { i, event in
+      #"{"sessionId":"lead","timestamp":"2026-12-24T10:00:0\#(i).000Z","sequence":\#(i + 1),"event":\#(event)}"#
+    }
+    let live = try wire.map { try JSONDecoder().decode(AgentChatEventEnvelope.self, from: Data($0.utf8)) }
+    for transcript in [makeWorkChatTranscript(from: live), parseWorkChatTranscript(wire.joined(separator: "
+"))] {
+      func rows(_ count: Int) -> [String] {
+        let snapshot = buildWorkChatTimelineSnapshot(
+          transcript: Array(transcript.prefix(count)), fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
+        )
+        let activity = workTurnToolActivityIndex(from: snapshot.timeline)
+        let lead = WorkLeadConversation(snapshot: snapshot, isStreaming: true)
+        if count == 3 { XCTAssertNotNil(activity.active) }
+        return lead.rows(in: snapshot.timeline, toolActivity: activity).map { entry in
+          switch entry.payload {
+          case .message(let message): return message.markdown
+          case .adeCard(let card): return card.variant
+          case .toolCard(let card): return card.toolName
+          default: return entry.id
+          }
+        }
+      }
+      XCTAssertEqual(rows(3), [])
+      XCTAssertEqual(rows(events.count), ["cross_machine_batch_move_approval", "generate_video", "Published"])
+    }
+  }
+
   private var leadThreadJSONL: String {
     let events = [
       #"{"type":"user_message","text":"Ship the release","turnId":"t1"}"#,
@@ -93,7 +141,7 @@ final class LeadThreadTests: XCTestCase {
       #"{"type":"subagent_started","taskId":"chat:c1","agentId":"c1","agentType":"subagent","description":"Build","turnId":"t1"}"#,
       #"{"type":"text","text":"On it","turnId":"t1"}"#,
       #"{"type":"done","turnId":"t1","status":"completed"}"#,
-      #"{"type":"user_message","text":"raw child report","turnId":"t2","metadata":{"leadRelay":true,"spawnCompletion":{"childSessionId":"c1","childTitle":"Build","status":"completed"}}}"#,
+      #"{"type":"user_message","text":"raw child report","turnId":"t2","metadata":{"leadRelay":true,"spawnCompletion":{"childSessionId":"c1","childTurnId":"child-7","childTitle":"Build","status":"completed"}}}"#,
       #"{"type":"tool_call","tool":"Bash","args":{"command":"cat log"},"itemId":"i2","turnId":"t2"}"#,
       #"{"type":"tool_result","tool":"Bash","result":"ok","itemId":"i2","turnId":"t2","status":"completed"}"#,
       #"{"type":"text","text":"Checking the build log","turnId":"t2"}"#,
@@ -160,22 +208,27 @@ final class LeadThreadTests: XCTestCase {
     _ = await engine.setOverlays(overlays)
     let echoed = await engine.flush()
     XCTAssertEqual(visible(echoed), expected + ["Any news?"])
-    overlays.localEchoMessages = []
-    _ = await engine.setOverlays(overlays)
     let result = try XCTUnwrap(chatThreadDecodeLiveEvent(envelope(13, [
       "type": "text", "text": "Done", "itemId": "result", "turnId": "check",
     ])))
-    await engine.ingest(.live([result]))
+    let late = try XCTUnwrap(chatThreadDecodeLiveEvent(envelope(14, [
+      "type": "system_notice", "noticeKind": "warning", "turnId": "release", "message": "Release delayed",
+    ])))
+    await engine.ingest(.live([result, late]))
+    let stillPending = await engine.flush()
+    XCTAssertEqual(visible(stillPending), expected + ["Any news?", "warning"])
+    overlays.localEchoMessages = []
+    _ = await engine.setOverlays(overlays)
     let pending = await engine.flush()
-    XCTAssertEqual(visible(pending), expected)
+    XCTAssertEqual(visible(pending), expected + ["warning"])
     // A host can sleep without sending a final done event.
     overlays.summary.isLive = false
     _ = await engine.setOverlays(overlays)
     let idle = await engine.flush()
-    XCTAssertEqual(visible(idle), expected + ["Done"])
+    XCTAssertEqual(visible(idle), expected + ["Done", "warning"])
     overlays.summary.isLive = true
     _ = await engine.setOverlays(overlays)
-    let done = try XCTUnwrap(chatThreadDecodeLiveEvent(envelope(14, [
+    let done = try XCTUnwrap(chatThreadDecodeLiveEvent(envelope(15, [
       "type": "done", "turnId": "check", "status": "completed",
     ])))
     await engine.ingest(.live([done]))
