@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { qwenNativeSystemDefaultsPath } from "../chat/acpHost/acpDialects/qwenSkillDefaults";
 import { qwenConfigHome } from "../shared/providerConfigHomes";
 import {
   asEpochMs,
@@ -88,12 +89,13 @@ export function qwenConversationNeverWritten(id: string, cwd: string, launchEnv?
     path.join(cwd, ".qwen", "settings.json"),
     system,
     path.resolve(cwd, env.QWEN_CODE_SYSTEM_DEFAULTS_PATH || path.join(path.dirname(system), "system-defaults.json")),
+    // DAEX also layers skills over native defaults, trimming overrides and
+    // reading relative files from the host process's cwd before spawning Qwen.
+    path.resolve(qwenNativeSystemDefaultsPath(env)),
   ]);
-  // DAEX's Qwen skill defaults also honor relocated Windows ProgramData.
-  const programData = env.ProgramData || env.PROGRAMDATA;
+  const programData = env.ProgramData?.trim() || env.PROGRAMDATA?.trim();
   if (process.platform === "win32" && programData && !env.QWEN_CODE_SYSTEM_SETTINGS_PATH) {
     files.add(path.join(programData, "qwen-code", "settings.json"));
-    if (!env.QWEN_CODE_SYSTEM_DEFAULTS_PATH) files.add(path.join(programData, "qwen-code", "system-defaults.json"));
   }
 
   for (const file of files) {

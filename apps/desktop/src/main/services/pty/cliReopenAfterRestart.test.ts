@@ -307,10 +307,19 @@ describe("tracked CLI conversations", () => {
     ["user", "qwen/settings.json", "~/custom"],
     ["system", "system.json", "absolute"],
     ["defaults", "defaults.json", "relative"],
+    ["relative defaults override", "native.json", "relative"],
+    ["padded system override", "system-defaults.json", "relative"],
     ["corrupt", "qwen/settings.json", undefined],
     ["non-string", "system.json", null],
-  ] as const)("resumes Qwen when %s settings may point to an existing chat", async (_, file, output) => {
+  ] as const)("resumes Qwen when %s settings may point to an existing chat", async (source, file, output) => {
     const { root, sessionService, makeService, spawn } = await terminal("qwen");
+    const settings = path.join(root, file);
+    if (source === "relative defaults override") {
+      vi.stubEnv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", path.relative(process.cwd(), settings));
+    } else if (source === "padded system override") {
+      vi.stubEnv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "");
+      vi.stubEnv("QWEN_CODE_SYSTEM_SETTINGS_PATH", ` ${path.join(root, "system.json")} `);
+    }
     const service = makeService();
     conversationCleanups.push(() => service.disposeAll());
     const { ptyId, sessionId } = await service.create({
@@ -320,7 +329,6 @@ describe("tracked CLI conversations", () => {
     const id = sessionService.get(sessionId)!.resumeMetadata!.targetId!;
     service.dispose({ ptyId, sessionId });
     const runtimeOutputDir = output === "absolute" ? path.join(root, "absolute") : output;
-    const settings = path.join(root, file);
     fs.mkdirSync(path.dirname(settings), { recursive: true });
     fs.writeFileSync(settings, output === undefined ? "{" : JSON.stringify({ advanced: { runtimeOutputDir } }));
     if (output) {
