@@ -1421,6 +1421,8 @@ describe("web-reachable settings and lane-risk commands", () => {
       }
       for (const action of [
         "providerAccounts.setDefault", "providerAccounts.loginStart", "providerAccounts.loginStatus",
+        "ai.getMachineStatus", "ai.getProviderMachineSettings", "ai.setProviderMachineSettings",
+        "ai.listClaudeApiKeys", "ai.verifyProviderSignIn",
         // An agent CLI's or Antigravity's sign-in from the phone: its status
         // carries the link and device code too.
         "ai.cliLoginStart", "ai.cliLoginStatus", "ai.cliLoginSubmitCode", "ai.cliLoginCancel",
@@ -1432,6 +1434,15 @@ describe("web-reachable settings and lane-risk commands", () => {
         });
       }
       expect(descriptor("providerAccounts.setAccent")).toBeUndefined();
+      expect(descriptor("ai.getProviderContextInventory")).toMatchObject({
+        scope: "project", policy: { viewerAllowed: false, controllerAllowed: true },
+      });
+      await service.execute(makePayload("ai.setProviderMachineSettings", { patch: { claudeAllowOwnWorktrees: true } }));
+      await expect(service.execute(makePayload("ai.getProviderMachineSettings", {})))
+        .resolves.toMatchObject({ settings: { claudeAllowOwnWorktrees: true } });
+      await expect(service.execute(makePayload("ai.setProviderMachineSettings", {
+        patch: { claudeAllowOwnWorktrees: false, piCacheWarmBetweenMessages: true },
+      }))).rejects.toThrow("Claude history or worktree");
 
       const run = (action: string, args: Record<string, unknown>) =>
         service.execute(makePayload(`providerAccounts.${action}`, args)) as Promise<any>;

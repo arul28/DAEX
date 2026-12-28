@@ -34,6 +34,7 @@ import { CustomProvidersSection } from "./harnesses/CustomProvidersSection";
 import { setUsageHeaderVisible, useUsageHeaderPreferences } from "../usage/usageHeaderPreferences";
 import { availableProviderDescriptors, providerDescriptor } from "./providers/descriptors";
 import { useProviderAccountCounts } from "./providers/accounts/useProviderInstances";
+import { MachineFirstProviderPage, MachineProviderBody } from "./providers/MachineFirstProviderPage";
 import { ProviderDetailPage, type ProviderComputerPart } from "./providers/ProviderDetailPage";
 import { ProviderDetailsBody, ProviderSignInControls } from "./providers/ProviderDetails";
 import type { CursorSignInOutcome } from "./providers/ProviderSignInSheet";
@@ -82,7 +83,7 @@ type ProvidersSectionProps = {
 };
 
 /** What another computer's part of a provider's page draws (`ProviderOnComputer`). */
-const PART_VIEW = { details: ProviderDetailsBody, signin: ProviderSignInControls } as const;
+const PART_VIEW = { machine: MachineProviderBody, details: ProviderDetailsBody, signin: ProviderSignInControls } as const;
 
 function toastActionError(title: string, err: unknown): void {
   showToast({ tone: "error", title, message: plainErrorText(err, "That didn't work.") });
@@ -97,6 +98,9 @@ function toastActionError(title: string, err: unknown): void {
 export function ProvidersSection(props: ProvidersSectionProps = {}) {
   const place = useProvidersPlace();
   if (place === "ade-cloud" && props.providerParam !== "claude") return <AdeCloudProvidersView providerParam={props.providerParam ?? null} onProviderChange={props.onProviderChange} />;
+  if (props.providerParam === "claude") {
+    return <MachineFirstProviderPage provider={props.providerParam} OnComputer={ProviderOnComputer} />;
+  }
   return <MachineProvidersSection {...props} />;
 }
 

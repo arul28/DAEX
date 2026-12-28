@@ -194,6 +194,10 @@ function AgentsTabContent() {
     );
   }, [location.pathname, navigate, place, searchParams]);
 
+  if (providerId === "claude") {
+    return <ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />;
+  }
+
   if (accountProviders) {
     return <AccountCloudProvidersPanel />;
   }
@@ -201,7 +205,7 @@ function AgentsTabContent() {
   if (isWebClientMode()) {
     return (
       <WebSettingsSection entryIds={["agents.accounts"]}>
-        <WebAiAccountsPage />
+        <WebAiAccountsPage onClaude={() => handleProviderChange("claude")} />
       </WebSettingsSection>
     );
   }
@@ -451,24 +455,24 @@ function IntegrationsTabContent({
 }
 
 /**
- * The web client's whole Providers tab: the connected machine's Claude and
- * Codex logins. Every other provider control signs in or reads files on that
- * machine, which a browser cannot do, so the tab shows only these two panels.
+ * The web index links to Claude’s machine picker. Codex keeps its account
+ * panel on the connected computer.
  */
-function WebAiAccountsPage() {
+function WebAiAccountsPage({ onClaude }: { onClaude: () => void }) {
   return (
     <SettingsManagerPage
       anchor="ai-accounts"
       title="AI accounts"
-      description="Claude and Codex logins on the connected machine. Switching the default only changes new chats; running chats keep their account."
+      description="Switching the default only changes new chats. Running chats keep their account."
       icon={<UsersThree size={15} weight="duotone" />}
       tone="violet"
     >
-      {([["claude", "Claude"], ["codex", "Codex"]] as const).map(([provider, label]) => (
-        <SettingsSection key={provider} title={label}>
-          <ProviderAccountsPanel provider={provider} providerLabel={label} />
-        </SettingsSection>
-      ))}
+      <SettingsSection title="Claude Code">
+        <button type="button" className="kit-btn" onClick={onClaude}>Manage Claude accounts by computer</button>
+      </SettingsSection>
+      <SettingsSection title="Codex">
+        <ProviderAccountsPanel provider="codex" providerLabel="Codex" />
+      </SettingsSection>
     </SettingsManagerPage>
   );
 }

@@ -2198,6 +2198,7 @@ declare global {
         ensureToolsCache: () => Promise<AgentToolsCacheSnapshot>;
         onToolsCacheEvent: (cb: (snapshot: AgentToolsCacheSnapshot) => void) => () => void;
         /** Paired web controllers can add a key, never read it back. */
+        listClaudeApiKeys?: (pin?: OpenProjectBinding | null) => Promise<ApiCredentialSummary[]>;
         addProviderApiKey?: (args: ApiCredentialStoreArgs, pin?: OpenProjectBinding | null) => Promise<void>;
         storeApiKey: (provider: string, key: string, pin?: OpenProjectBinding | null) => Promise<void>;
         deleteApiKey: (provider: string, pin?: OpenProjectBinding | null) => Promise<void>;

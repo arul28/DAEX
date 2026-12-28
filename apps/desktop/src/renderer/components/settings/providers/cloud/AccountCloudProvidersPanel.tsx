@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { settingsRouteFor } from "../../settingsManifest";
 import type {
   AccountCloudLaunchesBridge,
   CloudAccountSignIn,
@@ -44,6 +46,7 @@ type AccountSignIns = Awaited<ReturnType<AccountCloudLaunchesBridge["signIns"]>>
  * none; one that signs in only in ADE desktop says so.
  */
 export function AccountCloudProvidersPanel() {
+  const navigate = useNavigate();
   const { catalog, error: catalogError, loading, retry } = useCloudModelCatalog(true);
   const [signIns, setSignIns] = useState<AccountSignIns | null>(null);
   const [signInsError, setSignInsError] = useState<string | null>(null);
@@ -266,7 +269,7 @@ export function AccountCloudProvidersPanel() {
                 facts={[{ text: tile.fact }]}
                 accent={brand.neutral ? "var(--color-fg)" : brand.accent}
                 action={action}
-                onOpen={edit}
+                onOpen={descriptor.id === "claude" ? () => navigate(settingsRouteFor("agents.provider.claude", "cloud")) : edit}
                 wrapFacts
               />
             );
