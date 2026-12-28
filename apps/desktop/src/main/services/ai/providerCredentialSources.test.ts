@@ -15,6 +15,8 @@ vi.mock("./cursorSdkAuth", () => ({ getCursorSdkAuthSnapshot: async () => ({ ade
 vi.mock("./museAuth", () => ({ inspectMuseCredentials: () => ({ source: null }) }));
 
 import * as codexRpc from "../usage/codexAppServerRpc";
+import { readCliLaunchSignIn } from "../pty/cliSignInGate";
+import { codexKeyringAccount, probeCodexKeyringLogin } from "./codexKeyringAuth";
 import { buildProviderConnections, savedSignInPresent } from "./providerConnectionStatus";
 import {
   claudeKeychainServiceName,
@@ -147,14 +149,35 @@ describe("per-account credential reads", () => {
     ]);
   });
 
-  it("reads Codex auth from the account's home, outranking CODEX_HOME", async () => {
+  it("checks Codex sign-in in the selected home without starting the CLI and prefers account files over CODEX_HOME", async () => {
+    setPlatform("darwin");
     const keyringHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-marker-"));
     try {
-      fs.writeFileSync(path.join(keyringHome, "config.toml"), 'cli_auth_credentials_store = "keyring"');
       const probe = vi.spyOn(codexRpc, "runCodexAppServerJsonRpc").mockRejectedValue(new Error("unexpected probe"));
-      expect(await savedSignInPresent("codex", { CODEX_HOME: keyringHome })).toBe(true);
+      const env = { CODEX_HOME: keyringHome };
+      for (const [store, exitCode, state] of [
+        ["auto", 44, "signed-out"], ["keyring", 0, "signed-in"], ["keyring", 2, "unknown"],
+      ] as const) {
+        fs.writeFileSync(path.join(keyringHome, "config.toml"), `cli_auth_credentials_store = "${store}"`);
+        mockState.spawn.mockImplementationOnce(() => fakeSecurityChild("", exitCode));
+        await probeCodexKeyringLogin(keyringHome, { fresh: true });
+        expect(await savedSignInPresent("codex", env)).toBe(state === "signed-in");
+        expect(await readCliLaunchSignIn("codex", env)).toBe(state);
+      }
+      expect(mockState.spawn).toHaveBeenCalledWith("/usr/bin/security", [
+        "find-generic-password", "-s", "Codex Auth", "-a", codexKeyringAccount(keyringHome),
+      ], expect.anything());
+      expect(mockState.spawn).toHaveBeenCalledTimes(3);
       expect(probe).not.toHaveBeenCalled();
+      for (const [platform, stdout, code, expected] of [
+        ["linux", "", 1, "absent"], ["linux", "", 0, "absent"], ["linux", "{}", 0, "present"], ["linux", "", 2, "unreadable"],
+        ["win32", "0", 0, "absent"], ["win32", "1", 0, "present"], ["win32", "", 1, "unreadable"],
+      ] as const) {
+        mockState.spawn.mockImplementationOnce(() => fakeSecurityChild(stdout, code));
+        expect(await probeCodexKeyringLogin(keyringHome, { platform, fresh: true })).toBe(expected);
+      }
     } finally {
+      setPlatform(originalPlatform);
       fs.rmSync(keyringHome, { recursive: true, force: true });
     }
     const workHome = path.join(os.tmpdir(), "ade-instance-codex-work");

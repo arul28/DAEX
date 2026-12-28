@@ -126,10 +126,18 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
         for (const store of ["auto", "keyring"]) {
           fs.writeFileSync(config, `cli_auth_credentials_store = "${store}"`);
           expect(unattendedSubscriptionRefusal("codex", { CODEX_HOME: codexHome })).toBe(UNATTENDED_CODEX_NOTICE);
-          probe.mockResolvedValueOnce({ type: "chatgpt" }).mockRejectedValueOnce(new Error("locked"))
-            .mockResolvedValueOnce({ type: "apiKey" });
+          const ambient = { OPENAI_API_KEY: "sk-inherited" };
+          expect(unattendedSubscriptionRefusal("codex", { CODEX_HOME: codexHome, ...ambient })).toBe(UNATTENDED_CODEX_NOTICE);
+          probe.mockResolvedValue({ type: "chatgpt" });
           expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
+          expect(await turn(ambient)).toBe(UNATTENDED_CODEX_NOTICE);
+          probe.mockResolvedValue(null);
           expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
+          expect(await turn(ambient)).toBeNull();
+          probe.mockRejectedValue(new Error("locked"));
+          expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
+          expect(await turn(ambient)).toBe(UNATTENDED_CODEX_NOTICE);
+          probe.mockResolvedValue({ type: "apiKey" });
           expect(await turn()).toBeNull();
         }
       } finally {

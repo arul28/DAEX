@@ -59,11 +59,11 @@ function codexAllows(
         }
       }
     }
-    const explicitRoute = Boolean(env.OPENAI_API_KEY?.trim() || env.ADE_PRESET_OPENAI_API_KEY?.trim()
+    const presetRoute = Boolean(env.ADE_PRESET_OPENAI_API_KEY?.trim()
       || env.ADE_PRESET_API_KEY?.trim() || isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL));
     const store = config.cli_auth_credentials_store;
-    // Only Codex knows whether auto selected a keyring entry or the file fallback.
-    if (store === "auto" || store === "keyring") return explicitRoute || "probe";
+    // A saved Codex login takes precedence over an ambient OPENAI_API_KEY.
+    if (store === "auto" || store === "keyring") return presetRoute || "probe";
     if (store && store !== "file") return false;
     if (authRaw === undefined) return false;
     if (authRaw !== null) {
@@ -78,7 +78,7 @@ function codexAllows(
       if (typeof auth.OPENAI_API_KEY === "string" && auth.OPENAI_API_KEY.trim()) return true;
       if (auth.tokens || auth.auth_mode != null) return false;
     }
-    return explicitRoute;
+    return presetRoute || Boolean(env.OPENAI_API_KEY?.trim());
   } catch {
     return false;
   }
@@ -155,7 +155,9 @@ export async function unattendedSubscriptionTurnRefusal(
       : await fs.promises.readFile(path.join(home, "config.toml"), "utf8").catch(missingFile);
     const allowed = codexAllows(env, auth, config);
     if (allowed !== "probe") return allowed ? null : UNATTENDED_CODEX_NOTICE;
-    const account = await readNativeCodexAccount(home).catch(() => null);
+    const account = await readNativeCodexAccount(home).catch(() => undefined);
+    // Only an explicit null confirms there is no saved login.
+    if (account === null && env.OPENAI_API_KEY?.trim()) return null;
     switch (account?.type) {
       case "apiKey":
       case "bedrockApiKey":

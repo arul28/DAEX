@@ -7,7 +7,7 @@ import {
   probeClaudeKeychainLogin,
   readClaudeFileLogin,
 } from "./providerCredentialSources";
-import { codexLoginInKeyring } from "./codexKeyringAuth";
+import { codexLoginInKeyring, probeCodexKeyringLogin } from "./codexKeyringAuth";
 import {
   resolveProviderAccounts,
   type ProviderAccountIdentity,
@@ -196,15 +196,17 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
   }
 }
 
-/**
- * Whether Claude or Codex has a saved sign-in on this machine, read from disk,
- * the keychain's attributes and the environment (never a probe, which needs
- * the CLI). One answer for the CLI status before ADE's copy is here
- * (`detectCliAuthStatuses`) and for this connection row's own evidence.
- */
+/** A configured keyring can be empty or locked. Keep those outcomes distinct for terminal launches. */
+export async function probeSavedCodexLogin(env: NodeJS.ProcessEnv): Promise<"present" | "absent" | "unreadable"> {
+  if (await codexAuthFilePresent(env)) return "present";
+  const home = codexConfigHome({ env });
+  return codexLoginInKeyring(home) ? probeCodexKeyringLogin(home) : "absent";
+}
+
+/** Check local files, OS credential stores and the environment without starting either provider CLI. */
 export async function savedSignInPresent(provider: "claude" | "codex", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
   if (provider === "codex") {
-    return await codexAuthFilePresent(env) || codexLoginInKeyring(codexConfigHome({ env }));
+    return (await probeSavedCodexLogin(env)) === "present";
   }
   if (CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(env[key]?.trim())) || await readClaudeFileLogin()) return true;
   return process.platform === "darwin" && (await probeClaudeKeychainLogin()) === "present";
