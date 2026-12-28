@@ -657,6 +657,7 @@ export function LaneSetupCard({
           signIn={signIn}
           cli={snapshot.kind === "cli"}
           instanceId={snapshot.cloud?.instanceId ?? null}
+          machineKey={snapshot.cloud?.machineKey}
           launchId={snapshot.launchId}
           currentModelId={snapshot.modelId ?? null}
           cloudOs={snapshot.cloud?.os ?? null}

@@ -94,7 +94,7 @@ import { noteLiveTurn, plannedStopRecordedFor, registerPlannedStopCliSource } fr
 import { trackedCliReopensAfterRestart } from "../../../shared/cliChildSession";
 import { CLI_NOT_REOPENED_NOTICE, isCliRestartMessage } from "../../../shared/chatAutoResume";
 import { createCliTurnRecorder, recordCliSessionsToReopen, resetCliCrashReopenCount, type CliReopenEntry } from "./cliReopenAfterRestart";
-import { createAuthTerminals, denyAuthTerminal } from "./authTerminals";
+import { createAuthTerminals, denyAuthTerminal, newAuthTerminalId } from "./authTerminals";
 import { ensureNodePtySpawnHelperExecutable } from "./nodePtySpawnHelper";
 import { CODEX_LARGE_PASTE_CHARS, codexComposerPasteState } from "./codexPasteSubmit";
 import { remoteWorkLaneIdFor } from "../remoteWork/remoteWorkCopyService";
@@ -10250,7 +10250,6 @@ export function createPtyService({
     async create(
       args: PtyCreateArgs,
       internal: {
-        authOnly?: boolean;
         /**
          * Starting the CLI again after its sign-in (`relaunchCliAfterSignIn`),
          * with no sign-in check. `fresh`: the caller's new launch again, keeping
@@ -10267,7 +10266,18 @@ export function createPtyService({
         authOnly?: boolean;
       } = {},
     ): Promise<PtyCreateResult> {
-      if (internal.authOnly === true) return authTerminals.create(args);
+      // createAuthTerminal always builds a lane-free request. Its pinned Claude
+      // process uses the private exchange, never Work's stream or session map.
+      // An internal Work login for a specific lane retains the untracked PTY
+      // lifecycle, but gets the same RPC protection and no caller-supplied argv.
+      if (internal.authOnly) {
+        if (!args.laneId) return authTerminals.create(args);
+        const { laneId, title, cols, rows, toolType } = args;
+        if (toolType !== "claude" && toolType !== "codex") throw new Error("Unsupported sign-in provider.");
+        if (args.sessionId) throw new Error("A private sign-in needs its own terminal.");
+        args = { laneId, title, cols, rows, toolType, tracked: false,
+          command: toolType, args: toolType === "claude" ? ["auth", "login"] : ["login"] };
+      }
       denyAuthTerminal(args);
       const signInRelaunch = internal.signInRelaunch ?? null;
       const freshSignInRelaunch = signInRelaunch === "fresh";
@@ -10377,7 +10387,6 @@ export function createPtyService({
       if (existingSession && existingSession.laneId !== laneId) {
         throw new Error(`Terminal session '${requestedSessionId}' belongs to lane '${existingSession.laneId}', not '${laneId}'.`);
       }
-      if (internal.authOnly && existingSession) throw new Error("A private sign-in needs its own terminal.");
       if (existingSession && !existingSession.tracked) {
         throw ptySendPreDeliveryError(`Terminal session '${requestedSessionId}' is not tracked and cannot be resumed.`);
       }
@@ -10435,8 +10444,8 @@ export function createPtyService({
         };
       }
 
-      const ptyId = randomUUID();
-      const sessionId = existingSession?.id ?? (requestedSessionId.length ? requestedSessionId : randomUUID());
+      const ptyId = internal.authOnly ? newAuthTerminalId() : randomUUID();
+      const sessionId = internal.authOnly ? newAuthTerminalId() : existingSession?.id ?? (requestedSessionId || randomUUID());
       const startedAt = new Date().toISOString();
       // Sign-in terminals never create tracked transcripts or uploadable CLI copies.
       const tracked = !internal.authOnly && (existingSession?.tracked ?? args.tracked !== false);
@@ -13678,7 +13687,7 @@ export function createPtyService({
     },
 
     write({ ptyId, data, inputOrigin }: { ptyId: string; data: string; inputOrigin?: unknown }): boolean {
-      denyAuthTerminal(ptyId);
+      if (!ptys.get(ptyId)?.authOnly) denyAuthTerminal(ptyId);
       const entry = ptys.get(ptyId);
       if (!entry) return false;
       // Enter in a CLI chat is a message sent: remember which desktop sent it
@@ -14347,7 +14356,7 @@ export function createPtyService({
     },
 
     resize({ ptyId, cols, rows }: { ptyId: string; cols: number; rows: number }): void {
-      denyAuthTerminal(ptyId);
+      if (!ptys.get(ptyId)?.authOnly) denyAuthTerminal(ptyId);
       const entry = ptys.get(ptyId);
       if (!entry) return;
       const safe = clampDims(cols, rows);
@@ -14402,7 +14411,12 @@ export function createPtyService({
      * chat answers for them. Reads `/proc` once per live terminal per check.
      */
     listBusyFacts(): CloudBusyTerminalFacts[] {
-      const facts: CloudBusyTerminalFacts[] = [];
+      // The private exchange expires after 15 minutes, well inside the
+      // keep-awake idle cutoff. No PTY identity, command or input is shared.
+      const facts: CloudBusyTerminalFacts[] = authTerminals.activeStarts().map(startedAt => ({
+        authOnly: true, kind: "shell", state: "running", atPrompt: null,
+        foreground: null, foregroundArgs: null, lastOutputAt: startedAt, lastInputAt: 0,
+      }));
       for (const entry of ptys.values()) {
         if (entry.disposed || (!entry.authOnly && (!entry.tracked || isChatToolType(entry.toolTypeHint)))) continue;
         const runtime = runtimeStates.get(entry.sessionId);
@@ -14950,7 +14964,7 @@ export function createPtyService({
     },
 
     async disposeWithExitReceipt({ ptyId, sessionId }: { ptyId: string; sessionId?: string }): Promise<PtyDisposeResult> {
-      denyAuthTerminal({ ptyId, sessionId });
+      if (!ptys.get(ptyId)?.authOnly) denyAuthTerminal({ ptyId, sessionId });
       const existing = stoppingPtys.get(ptyId);
       if (existing && sessionId && existing.sessionId !== sessionId) {
         return { disposed: false, reason: "session-mismatch", processTreeExited: false };
@@ -14967,7 +14981,7 @@ export function createPtyService({
     },
 
     dispose({ ptyId, sessionId }: { ptyId: string; sessionId?: string }): PtyDisposeResult {
-      denyAuthTerminal({ ptyId, sessionId });
+      if (!ptys.get(ptyId)?.authOnly) denyAuthTerminal({ ptyId, sessionId });
       const entry = ptys.get(ptyId);
       if (!entry) {
         if (!sessionId) return { disposed: false, reason: "missing" };

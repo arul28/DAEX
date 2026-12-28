@@ -138,8 +138,7 @@ async function defaultCodexHome(): Promise<string | null> {
 
 /**
  * Whether a chat's provider can run on this computer, read with no CLI
- * started: the key the account vault put in the environment, a Claude pass
- * of the account (added at each spawn, never in this env), Claude's and
+ * started: the key the account vault put in the environment, Claude's and
  * Codex's saved sign-in on disk, the OpenRouter key for OpenCode and Pi,
  * Cursor's key. For the other CLIs, a status read only guesses "signed in"
  * (it never runs the CLI), so that reads as `unknown`, never `ready`.
@@ -467,7 +466,10 @@ export async function waitForSignIn(
         return { kind: "switched", ...switched };
       }
     }
-    if (await readiness(false) === "ready") {
+    // Several CLIs can detect a saved login without verifying it. Only
+    // Claude's private login must return an explicit confirmation here.
+    const state = await readiness(false);
+    if (provider === "claude" ? state === "ready" : state !== "missing") {
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

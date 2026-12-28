@@ -1,10 +1,14 @@
+import { readRecord } from "../../../../shared/guards";
+import type { PendingInputRequest } from "../../../../shared/types";
 import { ProviderCardFrame } from "../providerCardFrame";
 import { useEffect, type ReactNode, useState, useSyncExternalStore } from "react";
 import { ClaudeTerminalSignInSheet } from "../../settings/providers/ClaudeTerminalSignInSheet";
 import { machineScopePin } from "../../../../shared/machineScope";
-import { useProjectMachines } from "../../../state/projectMachines";
+import { sameMachineKey } from "../../../../shared/machineAddress";
+import { remoteTargetMachineKeyNow, useProjectMachines } from "../../../state/projectMachines";
 import { adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
-import { CheckCircle, Clock } from "@phosphor-icons/react";
+import { BRAND } from "../../../../shared/brand";
+import { CheckCircle, CircleNotch, Clock } from "@phosphor-icons/react";
 import { connectMachine } from "../../../lib/machineConnect";
 import { useStreamerMode } from "../../../lib/streamerMode";
 import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
@@ -37,6 +41,7 @@ export type CloudSignInStepProps = {
   signIn: CloudSignInStepFacts;
   /** The DAEX Cloud computer that waits. */
   instanceId: string | null;
+  machineKey?: string | null;
   /** The server launch, for switching models mid-wait; null for a queued message. */
   launchId: string | null;
   /** Currently selected model on the launch (so the switcher knows what's already active). */
@@ -174,6 +179,7 @@ function CloudSignInStepBody({
   cli = false,
   signIn,
   instanceId,
+  machineKey,
   launchId,
   currentModelId = null,
   cloudOs = null,
@@ -216,10 +222,11 @@ function CloudSignInStepBody({
     return (
       <CloudClaudeSignIn
         instanceId={instanceId}
+        machineKey={machineKey}
         description={[words.timeLeft, words.charge].filter(Boolean).join(" · ")}
         onSignedIn={() => { setSignedIn(true); onChanged?.(); }}
       >
-        {launchId && <CloudSignInModelSwitcher launchId={launchId} currentModelId={currentModelId} onSwitched={onSwitched} />}
+        {launchId && <CloudSignInModelSwitcher cli={cli} launchId={launchId} currentModelId={currentModelId} onSwitched={onSwitched} />}
       </CloudClaudeSignIn>
     );
   }
@@ -415,10 +422,24 @@ export function ClaudeSignInReceipt() {
   );
 }
 
-export function CloudClaudeSignIn({ instanceId, accountId, launchId, expectedEmail, description, children, onSignedIn }: {
+/** Use the same child computer and account routing in Chat and CLI parents. */
+export function claudeCloudSignInTarget(request?: PendingInputRequest | null) {
+  const login = readRecord(request?.providerMetadata?.claude_cloud_sign_in);
+  if (!login || typeof login.instanceId !== "string" || !login.instanceId) return null;
+  return {
+    instanceId: login.instanceId,
+    machineKey: typeof login.machineKey === "string" ? login.machineKey : undefined,
+    launchId: typeof login.launchId === "string" ? login.launchId : undefined,
+    accountId: typeof login.accountId === "string" ? login.accountId : undefined,
+    expectedEmail: typeof login.expectedEmail === "string" ? login.expectedEmail : undefined,
+  };
+}
+
+export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId, launchId, expectedEmail, description, children, onSignedIn }: {
   children?: ReactNode;
   description?: string;
   instanceId: string | null;
+  machineKey?: string | null;
   accountId?: string;
   expectedEmail?: string;
   launchId?: string;
@@ -427,15 +448,20 @@ export function CloudClaudeSignIn({ instanceId, accountId, launchId, expectedEma
   const [verifiedLaunch, setVerifiedLaunch] = useState<string | null>(null);
   const { machines } = useProjectMachines(true);
   const index = useAdeCloudLaneComputers();
-  const machineKey = index.cloudComputers.find(c => c.instanceId === instanceId)?.machineKey;
-  const target = machines.find(machine => !machine.isThisMachine && instanceId && (
-    machine.machineId === machineKey || adeCloudInstanceIdForMachine({
-      hostname: machine.hostname, targetId: machine.machineId, machineKey: machine.machineId,
-    }, index) === instanceId
-  ));
+  const machineKey = launchKey?.trim() || index.cloudComputers.find(c => c.instanceId === instanceId)?.machineKey;
+  const target = machines.find(machine => {
+    if (machine.isThisMachine || !machine.online) return false;
+    // A connected target's runtime id can differ from its account machine key.
+    const pairedKey = remoteTargetMachineKeyNow(machine.machineId);
+    if (machineKey && pairedKey) return sameMachineKey(machineKey, pairedKey);
+    return sameMachineKey(machineKey, machine.machineId) || (instanceId && adeCloudInstanceIdForMachine({
+      hostname: machine.hostname, targetId: machine.machineId, machineKey: pairedKey,
+    }, index) === instanceId);
+  });
   const [open, setOpen] = useState<ReturnType<typeof machineScopePin> | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState(false);
+  const waitingForComputer = connecting || (!target?.online && !machineKey);
   const connect = async () => {
     if (target?.online) {
       setOpen(machineScopePin({ kind: "remote", targetId: target.machineId, name: target.machineName, hostname: target.hostname }));
@@ -455,16 +481,21 @@ export function CloudClaudeSignIn({ instanceId, accountId, launchId, expectedEma
   }
   return (
     <ProviderCardFrame brandId="claude" heading="Sign in to Claude" provider="claude" signInCard
-      testId="claude-cloud-sign-in" tools={null}>
-      <p className="ade-icc-reason">{description || "Sign in on DAEX Cloud to continue."}</p>
+      testId="claude-cloud-sign-in" tools={<span className="ade-psc-place"><span>on {BRAND.CLOUD_NAME}</span></span>}>
+      <p className="ade-icc-reason">{description || "Claude signs in once on each cloud computer."}</p>
       <div className="flex flex-wrap items-center gap-2">
-        <button className="ade-icc-primary ade-icc-primary-brand" type="button" disabled={connecting || (!target?.online && !machineKey)}
+        <button className="ade-icc-primary ade-icc-primary-brand" type="button" disabled={waitingForComputer}
           onClick={() => void connect()}>
           Sign in to Claude
         </button>
         {children}
         {error ? <span role="alert">Couldn’t connect. Try again.</span>
-          : !target?.online && !machineKey || connecting ? <span className="text-xs text-muted-fg">Connecting to the cloud computer…</span> : null}
+          : waitingForComputer ? (
+            <span role="status" className="inline-flex items-center gap-1.5 text-xs text-muted-fg">
+              <CircleNotch size={13} className="animate-spin motion-reduce:animate-none" />
+              Connecting to the cloud computer…
+            </span>
+          ) : null}
       </div>
       {open && <ClaudeTerminalSignInSheet pin={open} instanceId={accountId} expectedEmail={expectedEmail} machineName={open.displayName} onClose={ok => {
         setOpen(null);

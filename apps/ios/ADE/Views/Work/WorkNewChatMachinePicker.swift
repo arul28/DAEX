@@ -800,7 +800,7 @@ struct WorkRunOnSheet: View {
             .frame(width: 24)
           VStack(alignment: .leading, spacing: 2) {
             Text("Offload work to…").font(.body.weight(.medium)).foregroundStyle(ADEColor.textPrimary)
-            Text("Run tasks on DAEX Cloud").font(.footnote).foregroundStyle(ADEColor.textSecondary)
+            Text("Cloud or your computers").font(.footnote).foregroundStyle(ADEColor.textSecondary)
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           Image(systemName: "chevron.right")

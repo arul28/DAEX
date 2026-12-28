@@ -64,11 +64,11 @@ describe("Claude CLI launch sign-in", () => {
     expect(await read.json()).toMatchObject({ state: "failed", signIn: null, endNote: null });
   });
 
-  it("switches the original prompt to a chat on the same computer", async () => {
+  it("keeps the original prompt and CLI session mode when switching providers", async () => {
     const switched = await harness.send(OWNER, "POST", path + "/model", { provider: "codex", modelId: "gpt-5" });
     expect(switched.status).toBe(200);
     expect(await switched.json()).toMatchObject({
-      kind: "chat", request: { chat: { provider: "codex", prompt: launch.prompt, switchedFrom: { provider: "claude" } } },
+      kind: "lane", request: { cli: { provider: "codex", prompt: launch.prompt, switchedFrom: { provider: "claude" } } },
     });
   });
 

@@ -247,12 +247,12 @@ struct TerminalSessionScreen: View {
       if let remoteTerminal {
         guard let remoteConnection else { throw URLError(.notConnectedToInternet) }
         _ = try await remoteConnection.sendCommand(
-          action: "pty.releaseSignInHold", args: args,
+          action: "work.releaseSignInHold", args: args,
           projectId: remoteTerminal.projectId, projectRootPath: remoteTerminal.rootPath
         )
       } else {
         guard let host = signInHost else { throw URLError(.notConnectedToInternet) }
-        _ = try await host.runProviderAccountsCommand("pty.releaseSignInHold", args: args)
+        _ = try await host.runProviderAccountsCommand("work.releaseSignInHold", args: args)
       }
       releaseError = nil
       releasedHold = session.id

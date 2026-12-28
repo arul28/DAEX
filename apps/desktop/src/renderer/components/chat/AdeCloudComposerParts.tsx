@@ -578,10 +578,10 @@ export function ClaudeCloudCliNote({ paused, onCli, onOffload, onSwitchModel }: 
       announce
     >
       <Popover.Root open={explaining} onOpenChange={setExplaining}>
-        <SmartTooltip forceEnabled={!explaining} content={{ label: "Claude on Cloud", description: details }} wrapperClassName="shrink-0">
+        <SmartTooltip forceEnabled={!explaining} content={{ label: "Claude on Cloud", description: details }} wrapperClassName="mr-auto shrink-0">
           <Popover.Trigger asChild>
-            <button type="button" aria-label="Why does Claude run as CLI on Cloud?" className="ade-psi-dismiss">
-              <Question size={14} />
+            <button type="button" aria-label="Why does Claude run as CLI on Cloud?" className="ade-psi-dismiss ade-psi-why">
+              <Question size={13} />
             </button>
           </Popover.Trigger>
         </SmartTooltip>
@@ -596,9 +596,9 @@ export function ClaudeCloudCliNote({ paused, onCli, onOffload, onSwitchModel }: 
         </Popover.Portal>
       </Popover.Root>
       <div className="ade-psi-cloud-actions">
-        {paused && <button type="button" className="kit-btn ade-psi-button" data-size="sm" data-primary onClick={onCli}><TerminalWindow />Switch to CLI</button>}
-        <button type="button" className="kit-btn ade-psi-button" data-size="sm" onClick={onOffload}><Laptop />Run locally + Cloud</button>
-        <button type="button" className="kit-btn ade-psi-button" data-size="sm" onClick={onSwitchModel}><ArrowsLeftRight />Switch model</button>
+        {paused && <button type="button" className="ade-psi-action" data-primary onClick={onCli}><TerminalWindow />Switch to CLI</button>}
+        <button type="button" className="ade-psi-action" onClick={onOffload}><Laptop />Run locally + Cloud</button>
+        <button type="button" className="ade-psi-action" onClick={onSwitchModel}><ArrowsLeftRight />Switch model</button>
       </div>
     </ComposerStrip>
   );

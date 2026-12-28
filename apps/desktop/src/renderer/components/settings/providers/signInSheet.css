@@ -456,21 +456,20 @@
   padding: 7px 11px;
   border: 1px solid var(--sis-rule);
   background: color-mix(in srgb, currentColor 3%, transparent);
-  border-radius: 8px;
+  border-radius: 999px;
   font-weight: 550;
 }
 .ade-sis-claude-actions svg { width: 14px; height: 14px; }
 .ade-sis-claude-actions button:first-child {
-  border-radius: 999px;
-  background: #d97757;
-  border-color: #c96748;
-  color: #19110e;
+  background: var(--sis-fill);
+  color: var(--sis-on-fill);
+  border-color: transparent;
   box-shadow: inset 0 1px 0 #ffffff30, 0 1px 2px #0001;
 }
 .ade-sis-claude-actions button:last-child { margin-left: auto; }
 .ade-sis-claude-actions button:disabled { opacity: .55; }
-.ade-sis-claude-actions button:enabled:hover { border-color: #d97757; }
-.ade-sis-claude-actions button:first-child:enabled:hover { background: #e78b6b; }
+.ade-sis-claude-actions button:not(:first-child):enabled:hover { border-color: var(--sis-fill); }
+.ade-sis-claude-actions button:first-child:enabled:hover { filter: brightness(1.08); }
 .ade-sis-claude-actions button:focus-visible { outline: 2px solid #d97757; outline-offset: 2px; }
 @media (max-width: 440px) {
   .ade-sis-banner[data-provider="claude"] .ade-sis-banner-art {
@@ -488,6 +487,8 @@
   background: #0b0c0e;
 }
 
+.ade-sis-terminal-panel .ade-dialog-body + div { padding: 10px 16px 14px !important; }
+.ade-sis-terminal-panel .ade-sis[data-sheet="true"] > .ade-sis-body { padding-bottom: 4px; mask-image: none; }
 @media (max-width: 640px) {
   .ade-sis-terminal-panel:has(.ade-sis-claude-terminal) {
     height: calc(min(92dvh, 760px) / var(--ade-web-zoom-factor, 1)) !important;
@@ -498,7 +499,7 @@
   .ade-sis-terminal-panel .ade-sis-claude-terminal { flex: 1 1 auto; }
   .ade-sis-terminal-panel .ade-sis-claude-terminal { min-height: 160px; height: auto; padding: 7px; }
   .ade-sis-terminal-panel .ade-dialog-body + div {
-    padding: 4px 10px 10px !important;
+    padding: 4px 8px 10px !important;
     gap: 4px !important;
   }
   .ade-sis-terminal-panel .ade-sis-banner { padding: 7px 10px; gap: 6px; min-height: 48px; }

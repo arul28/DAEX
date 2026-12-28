@@ -2348,6 +2348,10 @@ async function browserMockConnectMachine(machineKey: string): Promise<any> {
   if (machineKey === BROWSER_MOCK_REMOTE_WORK_MACHINE_KEY) {
     return { ok: true, address: { kind: "remote", machineKey, targetId: BROWSER_MOCK_REMOTE_WORK_TARGET_ID, name: "MacBook Pro (97)" } };
   }
+  const lane = mockCloudLaneTargets().find(target => target.pairedMachine.machineKey === machineKey);
+  if (lane) {
+    return { ok: true, address: { kind: "remote", machineKey, targetId: lane.id, name: BRAND.CLOUD_NAME, hostname: lane.hostname } };
+  }
   if (machineKey === "mk_studio_mac") {
     return { ok: true, address: { kind: "remote", machineKey, targetId: "mock-remote", name: "Studio Mac" } };
   }

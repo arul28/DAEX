@@ -111,7 +111,7 @@ func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) ->
     ProviderCloudTile(provider: provider, label: label, state: state, account: account, source: source, signIn: signIn)
   }
   if provider == "claude" {
-    return tile(.perComputer, nil, "Signs in on each cloud computer")
+    return tile(.perComputer, nil, "Not shared. Sign in on each cloud computer")
   }
   if !status.cloud.enabled {
     return tile(.off, nil, "Your sign-ins aren't shared with \(Brand.cloudName)")
@@ -285,11 +285,13 @@ struct ProviderCloudProviderPage: View {
               ADESettingsValueRow(title: "Account", value: account)
             }
             ADESettingsValueRow(title: "Sign-in", value: tile.source)
-            ADESettingsValueRow(
-              title: "Sharing",
-              value: status.cloud.enabled ? "On" : "Off",
-              tone: status.cloud.enabled ? .ok : .neutral
-            )
+            if provider != "claude" {
+              ADESettingsValueRow(
+                title: "Sharing",
+                value: status.cloud.enabled ? "On" : "Off",
+                tone: status.cloud.enabled ? .ok : .neutral
+              )
+            }
           }
         }
         let cards = status.cards(for: provider)

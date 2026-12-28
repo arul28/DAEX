@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { type AgentChatEventEnvelope, claudeSdkCreateSessionCompat, createService } from "./agentChatService.testHarness";
+import { type AgentChatEventEnvelope, claudeSdkCreateSessionCompat, createMockSessionService, createService } from "./agentChatService.testHarness";
 import { createDefaultLeadConfig } from "../../../shared/lead";
 import type { AgentChatSpawnKind } from "../../../shared/types";
 import {
@@ -7,7 +7,8 @@ import {
   setExternalParentRouter,
   type ExternalChildPendingInputEvent,
 } from "./externalChats";
-import { mirroredChildCardItemId } from "./scoutMirroredChildCards";
+import * as loginSources from "../ai/providerCredentialSources";
+import { claudeCloudSignInRequest, mirroredChildCardItemId } from "./scoutMirroredChildCards";
 
 /**
  * A card of any chat under a Lead shows once, at the nearest Lead, and closes
@@ -56,33 +57,79 @@ describe("cards of a Lead's crew", () => {
   }
 
   it("routes a held Cloud CLI to its Lead and only releases it for a person's sign-in", async () => {
-    let announce!: (id: string, need: { provider: string; since: string } | null) => void;
-    const releaseSignInHold = vi.fn(async () => ({ released: true }));
-    const { lead, service, sessionService, cards } = crew({ ptyService: {
-      onSignInHold: (fn: typeof announce) => { announce = fn; },
-      enrichSessions: (rows: unknown[]) => rows,
+    let changed!: (event: { sessionId: string; reason: "meta-updated" }) => void;
+    let need: { provider: string; since: string } | null = null;
+    const announce = (sessionId: string, signIn: typeof need) => {
+      need = signIn;
+      changed({ sessionId, reason: "meta-updated" });
+    };
+    const releaseSignInHold = vi.fn(async ({ sessionId }: { sessionId: string }) => {
+      announce(sessionId, null);
+      return { released: true };
+    });
+    const sessionService = {
+      ...createMockSessionService(),
+      onChanged: (listener: typeof changed) => { changed = listener; return () => {}; },
+      requestAttention: vi.fn(),
+    };
+    const { lead, service, cards } = crew({ sessionService, ptyService: {
+      enrichSessions: (rows: object[]) => rows.map(row => ({ ...row, signInNeeded: need })),
       releaseSignInHold,
     } });
     const top = await lead("Lead");
-    Object.assign(sessionService, { requestAttention: vi.fn() });
     sessionService.create({ sessionId: "held-cli", laneId: "lane-1", toolType: "claude", title: "Worker" });
     Object.assign(sessionService.get("held-cli"), { orchestrationParentSessionId: top, spawnKind: "subagent" });
+    const saved = vi.spyOn(loginSources, "readClaudeCredentials").mockResolvedValue(null);
+    const keychain = vi.spyOn(loginSources, "probeClaudeKeychainLogin").mockResolvedValue("absent");
     vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloud-computer");
     try {
       announce("held-cli", { provider: "claude", since: "first" });
       expect(cards(top)).toMatchObject([{ providerMetadata: { claude_cloud_sign_in: { instanceId: "cloud-computer" } } }]);
       const itemId = cards(top)[0]!.itemId!;
       await expect(service.approveToolUse({ sessionId: top, itemId, decision: "accept" })).rejects.toThrow();
+      await expect(service.respondToInput({ sessionId: top, itemId, decision: "accept" })).rejects.toThrow(/confirmed sign-in/);
       expect(releaseSignInHold).not.toHaveBeenCalled();
+      saved.mockResolvedValue({ accessToken: "test" });
       await service.respondToInput({ sessionId: top, itemId, decision: "accept" });
       expect(releaseSignInHold).toHaveBeenCalledWith({ sessionId: "held-cli", action: "signed-in" });
       expect(cards(top)).toEqual([]);
       announce("held-cli", { provider: "claude", since: "second" });
-      announce("held-cli", null);
-      await vi.waitFor(() => expect(cards(top)).toEqual([]));
+      await expect(service.respondToInput({ sessionId: top, itemId, decision: "accept" })).rejects.toThrow();
+      expect(cards(top)).toHaveLength(1);
+      // A cross-project or remote parent forwards the original id directly
+      // to the child's public handler, with no local mirror prefix.
+      const forwarded = { sessionId: "held-cli", itemId: "cli-login:second", decision: "accept" as const };
+      await expect(service.respondToInput({ ...forwarded, unattributed: true })).rejects.toThrow();
+      await expect(service.respondToInput({ ...forwarded, itemId: "cli-login:first" })).rejects.toThrow();
+      saved.mockResolvedValueOnce(null);
+      await expect(service.respondToInput(forwarded)).rejects.toThrow(/confirmed sign-in/);
       expect(releaseSignInHold).toHaveBeenCalledOnce();
+      await service.respondToInput(forwarded);
+      expect(releaseSignInHold).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(cards(top)).toEqual([]));
     } finally {
+      saved.mockRestore();
+      keychain.mockRestore();
       vi.unstubAllEnvs();
+    }
+  });
+
+  it("replays a remote Claude sign-in on an ordinary parent before and after the first card read", async () => {
+    const { chat, cards } = crew();
+    const parentSessionId = await chat("Manager");
+    const childItemId = "cli-login:held";
+    const itemId = mirroredChildCardItemId("child", childItemId);
+    const request = claudeCloudSignInRequest("vm", { itemId });
+    const restore = setExternalParentRouter({
+      route: () => true,
+      collectExternalChildPendingInputs: id => id === parentSessionId
+        ? [{ parentSessionId, childSessionId: "child", childProjectRoot: "/away", childItemId, request }] : [],
+    });
+    try {
+      expect(cards(parentSessionId)).toEqual([request]);
+      expect(cards(parentSessionId)).toEqual([request]);
+    } finally {
+      restore();
     }
   });
 

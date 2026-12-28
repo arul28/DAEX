@@ -677,10 +677,6 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   // reachable at all — a member that omits it lets JS drop the pin on the floor
   // and serves the call against whichever host this adapter happens to hold.
   const pty: Record<string, unknown> = {
-    releaseSignInHold: async (args: unknown, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("pty.releaseSignInHold", pin, infra);
-      return commands.call("pty.releaseSignInHold", asRecord(args), mutation);
-    },
     createAuthTerminal: async (args: unknown, pin?: RuntimePinArg) => {
       assertWebMachinePinRoutable("pty.createAuthTerminal", pin, client);
       return commands.call("pty.createAuthTerminal", asRecord(args), mutation);

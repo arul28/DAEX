@@ -15,8 +15,9 @@ export function cliChildWaitRequest(childId: string, itemId: string, title: stri
 
 /** Only routing information travels with a child card. The live PTY, its
  * output and the browser link stay between the computer and the person. */
-export function claudeCloudSignInRequest(instanceId: string, launchId?: string, accountId?: string | null) {
-  const itemId = "claude_cloud_sign_in:" + (launchId ?? instanceId);
+export function claudeCloudSignInRequest(instanceId: string, {
+  launchId, accountId, machineKey, itemId = "claude_cloud_sign_in:" + (launchId ?? instanceId),
+}: { launchId?: string; accountId?: string | null; machineKey?: string | null; itemId?: string } = {}) {
   const title = "Sign in to Claude";
   const question = launchId ? "Claude needs a sign-in on the new cloud computer." : "Claude needs you to sign in again on this computer.";
   return {
@@ -24,7 +25,7 @@ export function claudeCloudSignInRequest(instanceId: string, launchId?: string, 
     questions: [{ id: "login", header: title, question, allowsFreeform: false,
       options: [{ label: title, value: "verified" }] }],
     blocking: true, allowsFreeform: false, canProceedWithoutAnswer: false, turnId: null,
-    providerMetadata: { claude_cloud_sign_in: { instanceId, launchId, accountId } },
+    providerMetadata: { claude_cloud_sign_in: { instanceId, launchId, accountId, machineKey } },
   } satisfies PendingInputRequest;
 }
 

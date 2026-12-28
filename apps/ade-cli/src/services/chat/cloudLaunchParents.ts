@@ -57,7 +57,7 @@ export function createCloudLaunchParents(deps: {
   const { chats } = deps;
   /** Ends already reported, by launch and attempt: a finished launch is published more than once. */
   const reported = new Set<string>();
-  const waitingForLogin = new Map<string, string>();
+  const waitingForLogin = new Map<string, { parentSessionId: string; target: string }>();
   /** Ends whose report could not be saved, by child: told again with the next check, unless the launch changes first. */
   const unsavedEnds = new Map<string, { launch: ChatLaunchSnapshot; stoppedByParent: boolean }>();
   /**
@@ -394,15 +394,19 @@ export function createCloudLaunchParents(deps: {
       const login = launch.cloud?.signIn;
       const terminal = login?.provider === "claude" && launch.cloud?.instanceId;
       const waiting = (launch.kind === "cli" || terminal) && launch.phase === "running" && !launch.agentStarted && login;
+      const target = terminal ? JSON.stringify([terminal, launch.cloud?.machineKey]) : "cli";
       const previous = waitingForLogin.get(childId);
-      if (previous && (!waiting || previous !== parentSessionId)) {
+      const changed = previous?.parentSessionId !== parentSessionId || previous.target !== target;
+      if (previous && (!waiting || changed)) {
         waitingForLogin.delete(childId);
-        chats.router?.mirrorChildPendingInput?.({ kind: "resolved", parentSessionId: previous, childSessionId: childId, childItemId, resolution: "cancelled" });
+        chats.router?.mirrorChildPendingInput?.({ kind: "resolved", parentSessionId: previous.parentSessionId, childSessionId: childId, childItemId, resolution: "cancelled" });
       }
-      if (waiting && previous !== parentSessionId) {
-        waitingForLogin.set(childId, parentSessionId);
+      if (waiting && changed) {
+        waitingForLogin.set(childId, { parentSessionId, target });
         const title = terminal ? "Sign in to Claude" : "Sign in needed on DAEX Cloud";
-        const request = terminal ? claudeCloudSignInRequest(terminal, launch.launchId) : cliChildWaitRequest(childId, childItemId, title);
+        const request = terminal
+          ? claudeCloudSignInRequest(terminal, { itemId: childItemId, launchId: launch.launchId, machineKey: launch.cloud?.machineKey })
+          : cliChildWaitRequest(childId, childItemId, title);
         chats.router?.mirrorChildPendingInput?.({
           kind: "open", parentSessionId, childSessionId: childId, childItemId, childProjectRoot: "",
           ...(child.peer ? { fromPeer: true } : {}),

@@ -33,7 +33,10 @@ function setup() {
       events.on("data", listener);
       return { dispose() { events.off("data", listener); } };
     },
-    onExit: vi.fn(),
+    onExit(listener) {
+      events.on("exit", listener);
+      return { dispose() { events.off("exit", listener); } };
+    },
   };
   const spawn = vi.spyOn(loginPty, "spawnLoginPty").mockReturnValue(mockPty);
   const stop = vi.spyOn(loginPty, "stopLoginPty").mockImplementation(() => {});
@@ -45,8 +48,10 @@ it("keeps the output frame when Claude returns truncated status JSON", async () 
   try {
     const { ptyId } = await createAuthTerminal(service, { provider: "claude", cols: 80, rows: 24 });
     events.emit("data", "Waiting for sign-in");
+    events.emit("exit", { exitCode: 0 });
+    expect(service.listBusyFacts()).toEqual([]);
     expect(await service.authTerminal({ ptyId, offset: 0, verify: true })).toMatchObject({
-      output: "Waiting for sign-in", verified: false, email: null, exitCode: null,
+      output: "Waiting for sign-in", verified: false, email: null, exitCode: 0,
     });
     await service.authTerminal({ ptyId, dispose: true });
   } finally {
@@ -92,6 +97,10 @@ it("keeps native Claude login outside Work and refuses both kinds of terminal RP
     expect(await service.authTerminal({ ptyId, offset: 0 })).toMatchObject({ output: "private output" });
     expect(broadcastData).not.toHaveBeenCalled();
     expect(sessionService.create).not.toHaveBeenCalled();
+    expect(service.listBusyFacts()).toEqual([{
+      authOnly: true, kind: "shell", state: "running", atPrompt: null,
+      foreground: null, foregroundArgs: null, lastOutputAt: expect.any(Number), lastInputAt: 0,
+    }]);
     expect(JSON.stringify(service.listTerminals({}))).not.toContain(ptyId);
     const denied = { code: "auth_terminal_forbidden" };
     for (const target of [{ ptyId }, { terminalId: ptyId }]) {
@@ -104,6 +113,7 @@ it("keeps native Claude login outside Work and refuses both kinds of terminal RP
     expect(mockPty.write).not.toHaveBeenCalled();
     await service.authTerminal({ ptyId, dispose: true });
     expect(stop).toHaveBeenCalledOnce();
+    expect(service.listBusyFacts()).toEqual([]);
     expect((await service.authTerminal({ ptyId, offset: 0 })).output).toBe("");
   } finally {
     spawn.mockRestore();

@@ -5374,14 +5374,6 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("pty.createAuthTerminal", privateTerminal, async payload => createAuthTerminal(args.ptyService, payload), "runtime");
   register("pty.authTerminal", privateTerminal, async payload => args.ptyService.authTerminal(payload as AuthTerminalRequest), "runtime");
 
-  register("pty.releaseSignInHold", privateTerminal, async payload => {
-    if (payload.action !== "open-anyway" && payload.action !== "signed-in") throw new Error("Invalid sign-in action.");
-    return args.ptyService.releaseSignInHold({
-      sessionId: requireString(payload.sessionId, "Session id is required."),
-      action: payload.action,
-    });
-  });
-
   // Not queueable: a code block runs when the person confirms it, never later
   // on a reconnect.
   register("work.runShellBlock", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {

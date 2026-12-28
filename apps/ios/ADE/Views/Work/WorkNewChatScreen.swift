@@ -1125,7 +1125,7 @@ struct WorkNewChatScreen: View {
         Button { showClaudeCloudDetails = true } label: {
           Image(systemName: "questionmark.circle").frame(width: 24, height: 24)
         }
-        .foregroundStyle(ADEColor.textPrimary)
+        .foregroundStyle(ADEColor.textSecondary)
         .accessibilityLabel("Why does Claude run as CLI on Cloud?")
         .popover(isPresented: $showClaudeCloudDetails) {
           VStack(alignment: .leading, spacing: 10) {
@@ -1146,7 +1146,8 @@ struct WorkNewChatScreen: View {
       }
       .font(.caption.weight(.medium))
       ViewThatFits(in: .horizontal) {
-        HStack(spacing: 5) { cloudClaudeActions(showIcons: true) }.fixedSize()
+        HStack(spacing: 12) { cloudClaudeActions(showIcons: true) }.fixedSize()
+        HStack(spacing: 8) { cloudClaudeActions(showIcons: true) }.fixedSize()
         HStack(spacing: 4) { cloudClaudeActions(showIcons: false) }.fixedSize()
         VStack(alignment: .leading, spacing: 4) { cloudClaudeActions(showIcons: true) }
       }
@@ -1178,9 +1179,9 @@ struct WorkNewChatScreen: View {
         Text(title)
       }
       .font(.caption2.weight(.semibold))
-      .foregroundStyle(ADEColor.textPrimary)
-      .padding(.horizontal, 6).frame(minHeight: 27)
-      .background(primary ? providerTint("claude").opacity(0.30) : ADEKit.track, in: RoundedRectangle(cornerRadius: 7))
+      .foregroundStyle(primary ? providerTint("claude") : ADEColor.textSecondary)
+      .frame(minHeight: 32)
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
   }

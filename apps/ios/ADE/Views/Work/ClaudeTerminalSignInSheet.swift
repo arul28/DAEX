@@ -137,7 +137,7 @@ struct ClaudeTerminalSignInSheet: View {
       HStack(spacing: 6) {
         WorkProviderLogo(provider: "claude", tint: accent, size: 24)
         Text("Sign in to Claude").font(.subheadline.weight(.semibold)).fixedSize()
-        Text("· \(machineName)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        Text("on \(machineName)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
         Spacer(minLength: 0)
         Button { dismiss() } label: {
           Image(systemName: "xmark").font(.caption.weight(.bold)).frame(width: 30, height: 30)
@@ -165,14 +165,16 @@ struct ClaudeTerminalSignInSheet: View {
         if let expectedEmail, !streamerMode { Text("Use \(expectedEmail)").font(.caption).foregroundStyle(.secondary) }
         HStack(spacing: 8) {
           Link(destination: login.link ?? URL(string: "https://claude.ai")!) {
-            Label("Start sign-in", systemImage: "arrow.up.right.square").fixedSize()
+            Label("Start sign-in", systemImage: "arrow.up.right.square")
+              .fixedSize().frame(height: 20)
+              .foregroundStyle(Color(red: 25 / 255, green: 17 / 255, blue: 14 / 255))
           }
           .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
           .disabled(login.link == nil || !login.ready)
           Button { UIPasteboard.general.string = login.link?.absoluteString } label: {
-            Image(systemName: "doc.on.doc")
+            Image(systemName: "doc.on.doc").frame(height: 20)
           }
-          .accessibilityLabel("Copy link").buttonStyle(.bordered)
+          .accessibilityLabel("Copy link").buttonStyle(.bordered).buttonBorderShape(.capsule)
           .disabled(login.link == nil || !login.ready)
           Spacer(minLength: 0)
           Button("Use API key instead") { addingKey = true }

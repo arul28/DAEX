@@ -1761,6 +1761,7 @@ import {
   reportProviderRuntimeReady,
   type ProviderRuntimeHealthProvider,
 } from "../ai/providerRuntimeHealth";
+import { requireSavedClaudeLogin } from "../providerAccounts/machineProviderLoginRunner";
 import { savedSignInPresent } from "../ai/providerConnectionStatus";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { buildDeeplink, type BuildOptions, type DeeplinkOwnership, type DeeplinkTarget } from "../../../shared/deeplinks";
@@ -23616,7 +23617,7 @@ export function createAgentChatService(args: {
       const managed = managedSessions.get(trimmedId);
       const mirrored = managed
         ? collectMirroredChildPendingInputsForScout(managed)
-        : (isColdCoordinatorMirrorParent(trimmedId, snapshotRow)
+        : (isColdCoordinatorMirrorParent(trimmedId, snapshotRow) || managesCliWait(trimmedId)
           ? collectMirroredChildPendingInputsForParentId(trimmedId, { cacheExternal: false })
           : []);
       if (!mirrored.length) return snap;
@@ -36930,7 +36931,7 @@ export function createAgentChatService(args: {
           signInAttentionRaised.add(managed.session.id);
           const instanceId = (process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim();
           if (instanceId && managed.session.provider === "claude" && childCardRouteOf(managed.session.id)) {
-            const card = claudeCloudSignInRequest(instanceId, undefined, managed.session.instanceId);
+            const card = claudeCloudSignInRequest(instanceId, { accountId: managed.session.instanceId });
             const sequence = managed.lastUserMessageSequence;
             const text = [...managed.recentConversationEntries].reverse().find(entry => entry.role === "user")?.text;
             // Let the failed turn settle before opening an independent child
@@ -36941,9 +36942,7 @@ export function createAgentChatService(args: {
                 chatSessionId: managed.session.id, title: "Sign in to Claude", body: card.description!,
                 questions: card.questions, providerMetadata: card.providerMetadata, allowsFreeform: false,
                 timeoutMs: 15 * 60_000,
-                beforeAccept: async () => {
-                  if (!(await savedSignInPresent("claude"))) throw new Error("Claude hasn’t confirmed sign-in yet.");
-                },
+                beforeAccept: () => requireSavedClaudeLogin(managed.session.instanceId),
               }).then(async answer => {
                 if (answer.decision === "accept" && text && !managed.deleted && !managed.closed
                   && sequence === managed.lastUserMessageSequence && signInAttentionRaised.has(managed.session.id)) {
@@ -70411,7 +70410,7 @@ export function createAgentChatService(args: {
         const instanceId = (process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim();
         const metadata = row.resumeMetadata;
         next.set(key, instanceId && signIn.provider === "claude"
-          ? claudeCloudSignInRequest(instanceId, undefined, metadata?.launch?.instanceId ?? metadata?.instanceId)
+          ? claudeCloudSignInRequest(instanceId, { itemId: key, accountId: metadata?.launch?.instanceId ?? metadata?.instanceId })
           : cliChildWaitRequest(childId, key, "Sign in needed"));
       } else if (row.attentionRequestedAt && (row.attentionSource === "cli_prompt" || row.attentionSource === "agent_explicit")) {
         const key = `cli-wait:${row.attentionRequestedAt}`;
@@ -70744,9 +70743,15 @@ export function createAgentChatService(args: {
       if (childCardRouteOf(childId)?.toId === id) return true;
     }
     for (const entry of externalMirroredChildCards.values()) {
-      if (entry.request.providerMetadata?.cliWaitSessionId && externalCardShownIn(entry) === id) return true;
+      const meta = entry.request.providerMetadata;
+      if ((meta?.cliWaitSessionId || meta?.claude_cloud_sign_in) && externalCardShownIn(entry) === id) return true;
     }
-    return false;
+    // Before the first replay the runtime cache is empty, but the host
+    // router can already hold the child's wait for this ordinary parent.
+    return getExternalParentRouter()?.collectExternalChildPendingInputs?.(id).some(entry => {
+      const meta = entry.request.providerMetadata;
+      return (meta?.cliWaitSessionId || meta?.claude_cloud_sign_in) && externalCardRouteOf(entry)?.toId === id;
+    }) ?? false;
   };
 
   const collectMirroredChildPendingInputsForScout = (parent: ManagedChatSession): PendingInputRequest[] => {
@@ -106407,6 +106412,26 @@ export function createAgentChatService(args: {
     return undefined;
   };
 
+  // A local mirror and a remote parent's forwarded answer end the same
+  // child-side hold. Never send a sign-in answer as input to the CLI.
+  const releaseClaudeCliHold = async (childId: string, itemId: string, answer: AgentChatRespondToInputArgs): Promise<void> => {
+    if (answer.runtimeActor || answer.unattributed || answer.decision !== "accept") {
+      throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
+    }
+    const heldAccount = () => {
+      const row = sessionService.get(childId);
+      const need = row && ptyService?.enrichSessions?.([row])[0]?.signInNeeded;
+      if (!row || need?.provider !== "claude" || itemId !== `cli-login:${need.since}`) throw new ChildCardNotWaitingError();
+      return row.resumeMetadata?.launch?.instanceId ?? row.resumeMetadata?.instanceId;
+    };
+    const accountId = heldAccount();
+    await requireSavedClaudeLogin(accountId);
+    // Verification is asynchronous. A new hold may have replaced this one.
+    if (heldAccount() !== accountId) throw new ChildCardNotWaitingError();
+    const result = await ptyService?.releaseSignInHold?.({ sessionId: childId, action: "signed-in" });
+    if (!result?.released) throw new ChildCardNotWaitingError();
+  };
+
   const respondToInput = async (args: AgentChatRespondToInputArgs, delivery?: { unattributed?: boolean }): Promise<{ implementationSessionId: string } | void> => {
     const trimmedItem = args.itemId.trim();
     const isUnattributed = delivery?.unattributed === true || args.unattributed === true || args.runtimeActor != null;
@@ -106483,12 +106508,8 @@ export function createAgentChatService(args: {
       if (!child && cliChildWaits.get(mirrored.childSessionId)?.has(mirrored.childItemId)
         && childCardReaches(childCardRouteOf(mirrored.childSessionId), answeredIn)) {
         const wait = cliChildWaits.get(mirrored.childSessionId)?.get(mirrored.childItemId);
-        if (wait?.providerMetadata?.claude_cloud_sign_in && args.decision === "accept") {
-          const row = sessionService.get(mirrored.childSessionId);
-          const need = row && ptyService?.enrichSessions?.([row])[0]?.signInNeeded;
-          if (need?.provider !== "claude" || mirrored.childItemId !== `cli-login:${need.since}`) throw new ChildCardNotWaitingError();
-          await ptyService?.releaseSignInHold?.({ sessionId: mirrored.childSessionId, action: "signed-in" });
-          return;
+        if (wait?.providerMetadata?.claude_cloud_sign_in) {
+          return releaseClaudeCliHold(mirrored.childSessionId, mirrored.childItemId, args);
         }
         if (await cliCardInputs.respond({ ...args, sessionId: mirrored.childSessionId, itemId: mirrored.childItemId })) return;
         throw new Error("Open the child session to answer there.");
@@ -119195,6 +119216,8 @@ ${schedule.prompt}`
     respondToInput: async (respondArgs: AgentChatRespondToInputArgs) => {
       const cli = agentCliActions.target(respondArgs?.sessionId, "answer");
       if (!cli || parseMirroredChildCardItemId(respondArgs.itemId?.trim() ?? "")) return await respondToInput(respondArgs);
+      const itemId = respondArgs.itemId?.trim();
+      if (itemId?.startsWith("cli-login:")) return releaseClaudeCliHold(cli.id, itemId, respondArgs);
       if (await cliCardInputs.respond(respondArgs)) return;
       return await agentCliActions.respondToInput(cli, respondArgs);
     },

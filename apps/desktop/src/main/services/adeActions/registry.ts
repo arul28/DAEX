@@ -7734,8 +7734,6 @@ export function getAdeActionDomainServices(
           : args.text;
         return runtime.ptyService.sendToSession({ ...args, text }, undefined, parseSessionInputOrigin(inputOrigin) ? "desktop" : undefined);
       },
-      // Never forward a second positional argument into create's internal options.
-      create: (args: Parameters<typeof runtime.ptyService.create>[0]) => runtime.ptyService.create(args),
       createAuthTerminal: (args: unknown) => createAuthTerminal(runtime.ptyService, args),
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true

@@ -2383,25 +2383,6 @@ extension SyncService {
     return link
   }
 
-  func isClaudeAuthHost(_ host: ProviderAccountsHost, instanceId: String) -> Bool {
-    host.providerAccountsConnected && connectedClaudeHost(instanceId: instanceId) === host
-  }
-
-  func cloudLaunchProject(on host: ProviderAccountsHost, origin: String) -> RemoteRosterProject? {
-    let projects: [RemoteRosterProject]
-    if let link = host as? MachineConnection { projects = link.rosterProjects }
-    else if host === self { projects = rosterProjects }
-    else { return nil }
-    let accountId = accountProject(forLaunchOrigin: origin)?.id
-    let matches = projects.filter { project in
-      guard nonEmptyTrimmed(project.projectId) != nil else { return false }
-      if let accountId, let id = project.accountProjectId { return id == accountId }
-      guard let name = workRepoIdentity(originUrl: origin), let server = workRepoHost(originUrl: origin) else { return false }
-      return workRepoIdentity(originUrl: project.repoOriginUrl) == name && workRepoHost(originUrl: project.repoOriginUrl) == server
-    }
-    return matches.count == 1 ? matches.first : nil
-  }
-
   /// Whether a link's route `address` is the computer `accountMachineKey`:
   /// a relay route names its machine key; a direct route must be an address
   /// that computer published.

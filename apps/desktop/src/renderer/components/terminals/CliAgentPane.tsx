@@ -4,6 +4,7 @@ import type { AdeCardPayload } from "../../../shared/adeCard";
 import { CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
 import { SPONSORED_PICK_CARD_VARIANT } from "../../../shared/sponsoredPick";
 import { TOOL_HANDOFF_CARD_VARIANT } from "../../../shared/types/toolHolds";
+import { claudeCloudSignInTarget, CloudClaudeSignIn } from "../chat/launch/CloudSignInStep";
 import { CloudTierRequestCard } from "../cloudLane/CloudLaneChatCards";
 import { SponsoredPickCard } from "../chat/sponsored/SponsoredPickCard";
 import { ToolHandoffCard } from "../chat/ToolHandoffCard";
@@ -177,7 +178,7 @@ function cardId(request: PendingInputRequest): string {
 
 /** ADE's own cards only: the CLI's permission prompt is answered in its terminal. */
 function isAdeCard(request: PendingInputRequest): boolean {
-  return readNativeInputCard(request) !== null || request.questions.length > 0 || Boolean(request.subagent || request.providerMetadata?.cliCard);
+  return !!claudeCloudSignInTarget(request) || readNativeInputCard(request) !== null || request.questions.length > 0 || Boolean(request.subagent || request.providerMetadata?.cliCard);
 }
 
 function CliActionsStateProvider({
@@ -663,6 +664,16 @@ function CliCard({
   const nativeCard = readNativeInputCard(request);
   const [answerFailed, setAnswerFailed] = useState(false);
   const decline = () => { void onAnswer(request, "decline"); };
+  const login = claudeCloudSignInTarget(request);
+  if (login) {
+    return (
+      <CloudClaudeSignIn {...login} onSignedIn={() => {
+        if (!login.launchId && !responding) void onAnswer(request, "accept", { login: ["verified"] });
+      }}>
+        {error && <span role="alert">{error}</span>}
+      </CloudClaudeSignIn>
+    );
+  }
   const card = request.providerMetadata?.cliCard as AdeCardPayload | undefined;
   if (card?.variant === CLOUD_TIER_REQUEST_CARD_VARIANT) return <CloudTierRequestCard card={card} sessionId={sessionId} />;
   if (card?.variant === SPONSORED_PICK_CARD_VARIANT) return <SponsoredPickCard card={card} />;

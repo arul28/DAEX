@@ -3620,7 +3620,6 @@ export type SyncRemoteCommandAction =
   | "session.clearWokeMarker"
   | "work.runQuickCommand"
   | "pty.createAuthTerminal"
-  | "pty.releaseSignInHold"
   | "pty.authTerminal"
   | "work.runShellBlock"
   | "work.startCliSession"

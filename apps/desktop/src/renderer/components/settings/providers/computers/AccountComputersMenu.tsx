@@ -19,7 +19,7 @@ import { computerLabel, computerWords, signsInOnEach, type ProviderAccount, type
 import { useAccountComputers } from "./useAccountComputers";
 
 /** Why a check can't sign a computer in by itself. */
-const signInOnEachWords = (providerLabel: string) => `${providerLabel} can't be copied, so you sign in once on each computer.`;
+const signInOnEachWords = (providerLabel: string) => `A ${providerLabel} sign-in can't be copied, so you sign in once on each computer.`;
 
 /** "Sign in on 5 computers": their sign-ins open one after another. */
 function SignInOnPicked({ computers, onClick }: { computers: readonly SignInComputer[]; onClick: () => void }) {

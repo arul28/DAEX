@@ -4687,9 +4687,9 @@ describe("ADE Cloud server launcher", () => {
       harness.insert("cloud_sponsored_testers", { user_id: OWNER, added_at: NOW });
       harness.insert("cloud_free_model_consent", { user_id: OWNER, consent: "granted", email_hash: "f".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
     };
-    const opensToday = (count: number) => {
+    const opensToday = (count: number, charged = 0) => {
       for (let index = 0; index < count; index += 1) {
-        harness.insert("cloud_launches", { launch_id: `earlier-${index}`, user_id: OWNER, state: "cancelled", kind: "chat", sign_in_free_at: NOW - HOUR, sign_in_free_opened_at: NOW - HOUR + index, created_at: NOW - HOUR, updated_at: NOW - HOUR, expires_at: NOW + DAY });
+        harness.insert("cloud_launches", { launch_id: `earlier-${index}`, user_id: OWNER, state: index < charged ? "done" : "cancelled", sign_in_charged_at: index < charged ? NOW - 1 : null, kind: "chat", sign_in_free_at: NOW - HOUR, sign_in_free_opened_at: NOW - HOUR + index, created_at: NOW - HOUR, updated_at: NOW - HOUR, expires_at: NOW + DAY });
       }
     };
 
@@ -4763,10 +4763,7 @@ describe("ADE Cloud server launcher", () => {
         at(13);
         await cancel();
       }, milliFor(13)],
-      ["a completed and charged wait leaves the third cancellation free", () => {
-        opensToday(3);
-        harness.exec("update cloud_launches set state = 'done', sign_in_charged_at = ? where launch_id = 'earlier-1'", NOW - 1);
-      }, async () => { at(10); await cancel(); }, 0],
+      ["a completed and charged wait leaves the third cancellation free", () => opensToday(3, 1), async () => { at(10); await cancel(); }, 0],
       ["a fourth wait the same day is charged", () => opensToday(3), async () => { at(10); await cancel(); }, milliFor(10)],
       ...(["use", "activity"] as const).map((route): [string, () => void, () => Promise<void>, number] => [
         `a terminal reported through /${route} charges from that moment`, () => {}, async () => {

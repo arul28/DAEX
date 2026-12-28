@@ -309,7 +309,7 @@ import {
   projectSecretComposerNote,
 } from "../../../shared/projectSecretRequest";
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
-import { CloudClaudeSignIn } from "./launch/CloudSignInStep";
+import { claudeCloudSignInTarget, CloudClaudeSignIn } from "./launch/CloudSignInStep";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ApplePlanComposer } from "./ApplePlanCard";
 import { PublishProjectCard } from "./PublishProjectCard";
@@ -11659,15 +11659,12 @@ function AgentChatComposerImpl({
         </div>
         );
 
-        const login = askQuestionRequest?.providerMetadata?.claude_cloud_sign_in as { instanceId?: string; launchId?: string; accountId?: string; expectedEmail?: string } | undefined;
-        if (askQuestionRequest && typeof login?.instanceId === "string") {
+        const login = claudeCloudSignInTarget(askQuestionRequest);
+        if (askQuestionRequest && login) {
           return (
             <CloudClaudeSignIn
               key={pendingCardKey}
-              instanceId={login.instanceId}
-              accountId={login.accountId}
-              launchId={login.launchId}
-              expectedEmail={login.expectedEmail}
+              {...login}
               onSignedIn={() => {
                 if (!login.launchId) void onApproval("accept", null, { login: ["verified"] }, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId);
               }}

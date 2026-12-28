@@ -9,6 +9,7 @@ import { refreshClaudeTerminalLogin } from "../providerAccounts/machineProviderL
 import { requirePinnedProviderCli } from "./pinnedProviderCli";
 
 const prefix = "auth-pty-";
+export const newAuthTerminalId = () => prefix + randomUUID();
 const maxTerminals = 6;
 const bufferLimit = 128 * 1024;
 
@@ -21,6 +22,7 @@ export function denyAuthTerminal(target: unknown): void {
 
 type PrivateTerminal = {
   pty: LoginPty;
+  startedAt: number;
   output: string;
   offset: number;
   exitCode: number | null;
@@ -55,11 +57,11 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
     delete env.ANTHROPIC_API_KEY;
     delete env.ANTHROPIC_AUTH_TOKEN;
     delete env.CLAUDE_CODE_OAUTH_TOKEN;
-    const ptyId = prefix + randomUUID();
+    const ptyId = newAuthTerminalId();
     const pty = spawnLoginPty(cli.command, ["auth", "login"], env, clamp(args.cols, args.rows));
     let observedSignedOut = false;
     const entry: PrivateTerminal = {
-      pty, output: "", offset: 0, exitCode: null,
+      pty, startedAt: Date.now(), output: "", offset: 0, exitCode: null,
       expiry: setTimeout(() => dispose(ptyId), 15 * 60_000),
       async verify() {
         const { stdout } = await promisify(execFile)(cli.command, ["auth", "status", "--json"], {
@@ -115,5 +117,12 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
     return { output: entry.output.slice(start), offset: entry.offset, exitCode: entry.exitCode, ...status };
   }
 
-  return { create, exchange, disposeAll: () => { for (const id of terminals.keys()) dispose(id); } };
+  return {
+    create,
+    exchange,
+    // Exit frames stay readable until disposal. Only live login processes
+    // keep the machine awake, and only their start times leave this map.
+    activeStarts: () => [...terminals.values()].filter(entry => entry.exitCode === null).map(entry => entry.startedAt),
+    disposeAll: () => { for (const id of terminals.keys()) dispose(id); },
+  };
 }

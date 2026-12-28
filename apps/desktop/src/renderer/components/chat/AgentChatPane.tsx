@@ -29853,7 +29853,9 @@ function AgentChatPaneContent({
                 <CloudSignInStep
                   key={claudeSetup.launchId}
                   launchId={claudeSetup.launchId}
+                  cli={claudeSetup.kind === "cli"}
                   instanceId={claudeSetup.cloud.instanceId}
+                  machineKey={claudeSetup.cloud.machineKey}
                   signIn={claudeSetup.cloud.signIn}
                   cloudOs={claudeSetup.cloud.os}
                   currentModelId={claudeSetup.modelId}

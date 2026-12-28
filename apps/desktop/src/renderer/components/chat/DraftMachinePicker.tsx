@@ -536,7 +536,7 @@ export function DraftMachinePicker({
                       <DropdownMenu.SubTrigger className={cn(MENU_ITEM_CLASS, ROW_CLASS, CLOUD_ROW_CLASS)} onKeyDown={moveAmongRows}>
                         <CloudArrowUp size={14} weight="duotone" className="shrink-0 text-violet-300 [[data-theme=light]_&]:text-violet-700" aria-hidden />
                         <span className="shrink-0 font-medium">Offload work to…</span>
-                        <span className={cn(SECOND_LINE_CLASS, "text-fg/70")}>Run tasks on DAEX Cloud</span>
+                        <span className={cn(SECOND_LINE_CLASS, "text-fg/70")}>Cloud or your computers</span>
                         <CaretRight size={11} weight="bold" className="shrink-0" aria-hidden />
                       </DropdownMenu.SubTrigger>
                       <DropdownMenu.Portal container={portalContainer ?? undefined}>
@@ -555,7 +555,7 @@ export function DraftMachinePicker({
                               return (
                                 <DropdownMenu.Sub key={target.token}>
                                   <DropdownMenu.SubTrigger className={item}>
-                                    <CloudMark size={14} brand bold />{target.name}
+                                    <span className="inline-flex h-[14px] w-[14px] shrink-0 items-center justify-center" aria-hidden><CloudMark size={14} brand bold /></span>{target.name}
                                     <CaretRight className="ml-auto" size={11} weight="bold" />
                                   </DropdownMenu.SubTrigger>
                                   <DropdownMenu.Portal container={portalContainer ?? undefined}>
@@ -594,7 +594,7 @@ export function DraftMachinePicker({
                               <DropdownMenu.Item key={target.token} className={item} onSelect={() => onOffload(target.token, target.name)}>
                                 {target.token === "@cloud:mac" ? (
                                   <>
-                                    <CloudMark size={14} brand bold />
+                                    <span className="inline-flex h-[14px] w-[14px] shrink-0 items-center justify-center" aria-hidden><CloudMark size={14} brand bold /></span>
                                     <span className="flex min-w-0 flex-col">
                                       {target.name}
                                       {offloadCloud?.macDetail && <span className="text-[10px] text-muted-fg">{offloadCloud.macDetail}</span>}
