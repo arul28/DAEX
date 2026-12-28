@@ -81,10 +81,10 @@ in `preload.ts`). A window with no local project borrows a booted brain scope
   unavailable); `Retry-After` and backoff apply per account.
 - **Claude** uses [Claude Code control requests](#claude-credential-hygiene)
   and recent readings from the account's own turns.
-- **Codex**: HTTP success returns at once; app-server RPC runs only for 401
-  recovery or an unrecognized schema. Windows are classified by their advertised
-  duration, position only as a fallback. `spendControlReached` is carried
-  forward and shown as "Codex spending cap reached".
+- **Codex** uses [native app-server RPC](#codex-native-quota) and recent
+  readings from the account's own chats. Windows are classified by their
+  advertised duration, with position as a fallback. The default account's
+  `spendControlReached` drives "Codex spending cap reached".
 - Only provider-authoritative data may create a live limit; local token
   estimates stay history.
 - `usage.refresh.phase` log entries time each phase without credentials or
@@ -396,13 +396,46 @@ the existing live quota read, which does not start sleeping computers.
   The SDK supplies no monthly reset instant, so DAEX estimates it as the next
   UTC month boundary. The spending detail card describes the default account.
 
+## Codex native quota
+
+Codex owns authentication, including keyring access. The meter sends
+`account/read` with `refreshToken: false` and `account/rateLimits/read` to one
+short-lived `codex app-server`. It reads no OAuth tokens and makes no direct
+ChatGPT usage requests. The base login honors a custom shell `CODEX_HOME`.
+Additional logins use their own homes, even when promoted to default, without
+inheriting the base API key. The probe sends no model turn and has a
+ten-second deadline.
+
+The profile supplies email, plan and login type. API keys and cloud providers
+have no subscription meter. An unused login stays absent. A confirmed loss of
+a known login marks that account signed out. A transient failure preserves
+its unexpired readings. Concurrent checks share one probe per account.
+Rate-limited accounts back off independently. Sign-in and auth recovery
+clear the affected throttle.
+
+ChatGPT sessions forward the initial read and sparse
+`account/rateLimits/updated` notifications to `noteLiveCodexRateLimit` for
+the account selected at launch. A keyed preset cannot update a local meter.
+Switching one login stops its old chats from updating that meter. Chats on
+other logins keep reporting. A missing or invalid reset time leaves the
+reported percentage visible without a countdown.
+
+Each window keeps its own read time. Automatic polls reuse unexpired windows
+within the active, normal or idle poll interval. A sparse update alone cannot
+establish a single-window plan. Refresh requests a new reading while honoring
+rate-limit cooldowns.
+
 ## Banked resets
 
 The pinned Claude Code SDK has no reset-credit inventory or claim operation.
 DAEX omits Claude credits, including old cached offers, and refuses local and
 forwarded claims. Manage Claude resets in Claude Code.
 
-Codex still reports full resets through `parseCodexResetCredits`.
+Codex reports full resets in `rateLimitResetCredits` on the same native read.
+`parseCodexResetCredits` uses the summary count because detail rows can be
+capped or omitted. A sparse notification leaves that inventory intact.
+Once the inventory is 15 minutes old, the next eligible automatic or remote
+poll requests a full read even if a busy chat keeps every window fresh.
 `UsageAccount.resetCredits.availableCount` gates spending. The expiry
 accepts Unix seconds or ISO timestamps. The shared contract retains other
 reset kinds for compatibility with older clients.

@@ -880,6 +880,7 @@ vi.mock("../ai/claudeModelUtils", () => ({
 }));
 
 vi.mock("../ai/providerRuntimeHealth", () => ({
+  resetProviderRuntimeHealth: vi.fn(),
   getProviderRuntimeHealth: vi.fn(() => null),
   reportProviderRuntimeAuthFailure: vi.fn(),
   reportProviderRuntimeFailure: vi.fn(),
@@ -918,6 +919,7 @@ vi.mock("./droidModelsDiscovery", () => ({
 }));
 
 vi.mock("../ai/authDetector", () => ({
+  invalidateCliAuthStatusCache: vi.fn(),
   detectAllAuth: vi.fn(async () => []),
   readCopilotSavedLogins: vi.fn(async () => []),
   // The ACP adapter reads this to resolve a binary and to gate the catalog.
