@@ -4268,15 +4268,8 @@ describe("createAgentChatService", () => {
         route: { label: "Codex", account: { email: "same@example.com", accountId: "acct-work" } },
         createdAt: "2026-07-10T12:00:00.000Z",
         source: {
-          machineName: "MacBook",
-          sessionId: "source-session-chain",
-          provider: "codex",
-          model: "openai/gpt-5.5",
-          title: "Chain move",
-          laneName: "Chain lane",
-          branchRef,
-          headSha: HANDOFF_TEST_SHA,
-          originUrl: "https://github.com/example/ade.git",
+          machineName: "MacBook", sessionId: "source-session-chain", provider: "codex", model: "openai/gpt-5.5",
+          title: "Chain move", laneName: "Chain lane", branchRef, headSha: HANDOFF_TEST_SHA, originUrl: "https://github.com/example/ade.git",
         },
         target: { targetModelId: "openai/gpt-5.5" },
         brief: "## Current goal\n- Keep going.",
@@ -4288,9 +4281,7 @@ describe("createAgentChatService", () => {
             { modelId: "anthropic/claude-sonnet-5-5", provider: "claude", account: { kind: "account", instanceId: "claude-2" }, accountLabel: "nobody@example.com" },
             { modelId: "openai/gpt-5.4", provider: "codex", account: { kind: "most_room" } },
           ],
-          end: "stop",
-          returnWhenReset: true,
-          updatedAt: "2026-07-10T11:00:00.000Z",
+          end: "stop", returnWhenReset: true, updatedAt: "2026-07-10T11:00:00.000Z",
         },
       };
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
@@ -4314,14 +4305,9 @@ describe("createAgentChatService", () => {
       const summary = await service.getSessionSummary((await accept()).session.id);
       expect(summary?.instanceId).toBe(work);
       expect(summary?.fallbackChain).toMatchObject({ end: "stop", returnWhenReset: true });
-      // No account with that email here: the step stays named (and skips at a
-      // limit) instead of pointing at whichever login is "claude-2" here.
+      // No account with that email here: the step stays named instead of pointing at whichever login is "claude-2" here.
       expect(summary?.fallbackChain?.steps).toEqual([
-        expect.objectContaining({
-          modelId: "anthropic/claude-sonnet-5-5",
-          account: { kind: "account", instanceId: "missing:nobody@example.com" },
-          accountLabel: "nobody@example.com",
-        }),
+        expect.objectContaining({ modelId: "anthropic/claude-sonnet-5-5", account: { kind: "account", instanceId: "missing:nobody@example.com" }, accountLabel: "nobody@example.com" }),
         { modelId: "openai/gpt-5.4", provider: "codex" },
       ]);
       expect(summary?.fallbackChainState).toBeUndefined();
