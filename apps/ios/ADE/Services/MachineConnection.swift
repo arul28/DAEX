@@ -1520,19 +1520,38 @@ final class MachineConnection {
   /// Fetch chats the head rows leave out, by id. Returns true when any arrived.
   @discardableResult
   func loadRosterChats(projectId: String, ids: [String]) async -> Bool {
+    await loadRosterChats(projectId: projectId, ids: ids, scope: nil) == .loaded
+  }
+
+  /// Missing parents use the same by-id read as a deep link, but only
+  /// while the opening project still owns a partial roster. A real empty
+  /// answer is final. Only a failed read merits a bounded retry.
+  func loadRosterChats(
+    projectId: String, ids: [String], scope: MissingParentReadScope?
+  ) async -> RosterChatsLoadOutcome {
     let wanted = ids.filter { !$0.isEmpty }
-    guard !wanted.isEmpty, presentedLink.showsLive,
-          let project = rosterProjects.first(where: { $0.projectId == projectId }),
-          project.chatTotal != nil,
-          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted, "includeAncestors": true]),
-          page.projectId == projectId,
-          !page.chats.isEmpty
-    else { return false }
+    func current() -> Bool {
+      guard let scope else { return true }
+      return !Task.isCancelled && isCurrentReadScope(scope) && hasMoreOlderRosterChats(projectId: projectId)
+    }
+    guard !wanted.isEmpty, current() else { return .unavailable }
+    // request() waits through a resume on this existing connection.
+    guard presentedLink.showsLive else { return .unavailable }
+    guard let project = rosterProjects.first(where: { $0.projectId == projectId }),
+          project.chatTotal != nil else { return .unavailable }
+    guard let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted, "includeAncestors": true])
+    else { return current() ? .retryable : .unavailable }
+    guard current(), page.projectId == projectId, !page.chats.isEmpty else { return .unavailable }
     RosterChatLiveMetaStore.shared.ingest(page.chats)
     rosterOlderChats[projectId] = (rosterOlderChats[projectId] ?? RosterOlderChats()).adding(page, isIdRequest: true)
     rosterRevision &+= 1
     onChange?()
-    return true
+    return .loaded
+  }
+
+  private func isCurrentReadScope(_ scope: MissingParentReadScope) -> Bool {
+    guard let syncService, scope.isCurrent(in: syncService) else { return false }
+    return syncService.machineFleet?.connection(for: machineKey) === self
   }
 
   /// A chat the roster leaves out, found as `SyncService.findUnlistedChat`
@@ -1579,7 +1598,7 @@ final class MachineConnection {
       guard generation == rosterOlderChatsGeneration,
             accountGeneration == syncService?.accountDataGeneration
       else { return nil }
-      return page
+      return page?.excludingIdentityChats()
     } catch {
       return nil
     }

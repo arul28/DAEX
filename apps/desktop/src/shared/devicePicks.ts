@@ -174,6 +174,8 @@ export type DevicePickHold = {
   state: "no" | "closed";
   /** Epoch ms when a closed hold expires; null for No (until a new choice or retry). */
   until: number | null;
+  /** Explicitly asked to see a new card. Older saved choices stay suspended. */
+  reopen?: true;
   /** Only the identities a person can name again. No price or recommendation. */
   choices?: { place: DevicePlaceId; label: string; paid: boolean }[];
 };
@@ -197,7 +199,7 @@ export function readDevicePickHold(value: unknown): DevicePickHold | null {
     if (!id || id === DEVICE_PLACE_HERE || typeof label !== "string" || !label.trim() || typeof paid !== "boolean") return [];
     return [{ place: id, label: label.trim(), paid }];
   }) : [];
-  return { state: raw.state, until, ...(choices.length ? { choices } : {}) };
+  return { state: raw.state, until, ...(raw.state === "no" && raw.reopen === true ? { reopen: true } : {}), ...(choices.length ? { choices } : {}) };
 }
 
 /** A chat's stored device-pick holds read back: unknown kinds and broken entries are dropped. */
@@ -468,6 +470,29 @@ function ordersPlace(clause: readonly string[], option: TypedPickOption): boolea
   return false;
 }
 
+// A quoted task object after an order is not a quoted instruction. Only
+// disregard a short trailing object for free, explicitly named choices.
+function withoutQuotedTask(message: string): string {
+  return message.replace(/\s+and (?:then )?(?:fix|edit|update|rename|check|change|inspect) (?:the )?(?:"[\w .-]+"|“[\w .-]+”|`[\w .-]+`|'[\w .-]+')[.!]*\s*$/i,
+    (task) => /\b(?:use|run|switch|choose|pick|test|mac|cloud|iphone|device|credits?|instead|or|and)\b/i.test(task.replace(/^\s+and\s+/i, ""))
+      || NEGATIVE.test(plain(task)) || CONDITIONAL_OR_HOLD.test(plain(task)) ? task : "");
+}
+
+/** Limit fresh inventory reads after a No to plausible new orders. The
+ * returned places must still pass the full, unambiguous name check. */
+export function mayNameNewDevice(message: string): boolean {
+  if (message.length > 2_000 || /[?？]/.test(message)) return false;
+  const command = withoutQuotedTask(message);
+  const text = plain(command);
+  if (NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return false;
+  if (readTypedMachineOrder(command)) return true;
+  // A new computer can have any name. Require an order outside the quotes,
+  // then let readTypedDevicePick verify the actual label against the fleet.
+  const request = text.replace(/^(?:(?:ok|okay|please|yes|lets|actually)[, ]+)+/, "");
+  return ORDERS.some((order) => request.startsWith(order.join(" ") + " "))
+    || ORDERS_HERE.some((order) => HERE_WORDS.some(([where]) => request.startsWith(order.join(" ") + " " + where)));
+}
+
 /**
  * The open card's answer in the person's own message, or null when the
  * message doesn't clearly give one. The chat goes on while the card is open,
@@ -481,6 +506,13 @@ export function readTypedDevicePick(
   message: string, options: readonly TypedPickOption[], { requireName = false } = {},
 ): TypedPickAnswer | null {
   if (message.length > 2_000) return null;
+  const command = withoutQuotedTask(message);
+  const answer = readDeviceOrder(command, options, requireName || command !== message);
+  if (command !== message && options.some((option) => option.id === answer?.optionId && option.paid)) return null;
+  return answer;
+}
+
+function readDeviceOrder(message: string, options: readonly TypedPickOption[], requireName: boolean): TypedPickAnswer | null {
   const usable = options.filter((option) => !option.unavailable && option.id !== "check-again");
   // Formatting the name of a free computer is common. Only unwrap the
   // label itself, never a quoted command, price or recommendation.
@@ -505,7 +537,11 @@ function matchDevicePick(message: string, usable: readonly TypedPickOption[], re
   if (/@mac(?:hine)?:/.test(text)) {
     const key = readTypedMachineOrder(message);
     const hit = key ? usable.filter((option) => option.machineKey?.toLowerCase() === key) : [];
-    return hit.length === 1 ? { optionId: hit[0]!.id, scope } : null;
+    if (hit.length !== 1) return null;
+    const parts = text.split(/\b(?:and|but|or)\b|[.,;:!\n]+/).map(words);
+    if (usable.some((option) => option !== hit[0]
+      && parts.some((part) => ordersPlace(part, option) || ordersPlace(["use", ...part], option)))) return null;
+    return { optionId: hit[0]!.id, scope };
   }
   const clauses = text.split(/[.,;:!\n]+/).map(words);
   const ordered = usable.filter((option) => clauses.some((clause) => ordersPlace(clause, option)));
@@ -570,22 +606,27 @@ function discussesDevicePick(message: string): boolean {
     || /\b(?:said|told|says?|declined?|rejected?|refused?|didnt|wasnt|already asked)\b/.test(plain(message));
 }
 
-/** A retry only releases the hold. It cannot approve a place or price. */
-export function requestsDevicePickRetry(message: string): boolean {
-  // Keep quotations intact, but let a new sentence explicitly reopen
-  // the picker after the person explains a previous refusal.
-  if (quotesDevicePick(message)) return false;
+/** Reopening a card is distinct from resuming the work on a saved free computer. */
+export function devicePickRetry(message: string, kind: DevicePickKind, elsewhere: boolean): "reopen" | "resume" | null {
+  if (message.length > 2_000 || quotesDevicePick(message)) return null;
   const text = plain(message).replace(/^i said no[.!]+\s+/, "");
-  if (NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return false;
-  const requests = text.split(/[.!?？\n]+/)
-    .filter((sentence) => !discussesDevicePick(sentence))
-    .flatMap((sentence) => sentence.split(","));
-  return requests.some((part) => {
-    const request = part.trim().replace(/^(?:(?:please|go ahead and|can you|could you|ok|okay|yes|just)\s+)+/, "");
-    return /^(?:show|open|reopen) (?:me )?(?:the )?(?:picker|card|dialog)\b/.test(request)
-      || /^(?:try again|retry|go ahead|proceed)(?: please| now)?$/.test(request)
-      || /^(?:run|build|test|do) (?:it|them|the tests|the app) (?:now|again)\b/.test(request);
-  });
+  if (NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text.replace(/\bask me again\b/g, ""))) return null;
+  // Only the final request can override a refusal. Never cut an attribution
+  // ("you said, ...") or condition away from the quoted instruction.
+  const sentence = text.split(/[.!?？\n]+/).map((part) => part.trim()).filter(Boolean).at(-1) ?? "";
+  const request = sentence.replace(/^(?:i (?:declined|refused|rejected)(?: earlier)?|i changed my mind),\s*/, "")
+    .replace(/^(?:(?:please|go ahead and|can you|could you|ok|okay|yes|just|lets)[, ]+)+/, "");
+  const card = request.match(/^(?:show|open|reopen) (?:me )?(?:the )?(?:(device|iphone|ios|android|mac) )?(picker|card|dialog)(?: again)?(?: please| now)?$/);
+  if (card) {
+    const device = card[1] === "iphone" ? "ios" : card[1];
+    if (device && device !== "device" && device !== kind) return null;
+    return device || (!elsewhere && card[2] === "picker") ? "reopen" : null;
+  }
+  if (elsewhere || discussesDevicePick(sentence)) return null;
+  if (/^ask me again(?: please| now)?$/.test(request)) return "reopen";
+  return /^(?:try again|retry)(?: please| now)?$/.test(request)
+    || /^(?:run|build|test|do) (?:it|them|the tests|the app) (?:now|again)$/.test(request)
+    || /^i asked you to run the tests, (?:can|could) you do it now$/.test(request) ? "resume" : null;
 }
 
 /**
@@ -593,6 +634,7 @@ export function requestsDevicePickRetry(message: string): boolean {
  * person told the agent to use, or null. A question or a "don't" never counts.
  */
 export function readTypedMachineOrder(message: string): string | null {
+  message = withoutQuotedTask(message);
   const text = plain(message);
   if (!text.includes("@mac") || discussesDevicePick(message) || /[?？]/.test(text) || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
   const keys = new Set([...text.matchAll(/@mac(?:hine)?:([0-9a-f]{16,64})/g)].map((match) => match[1]!));

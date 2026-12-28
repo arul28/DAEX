@@ -30,7 +30,7 @@ export function devicePickWaitingMessage(kind: DevicePickKind, told: boolean): s
 }
 
 export function devicePickNoMessage(kind: DevicePickKind): string {
-  return `The person said No to "${DEVICE_PICK_QUESTION[kind]}". Don't do ${DEVICE_PICK_NOUN[kind]} on any computer, and don't ask again until they write to you. Carry on with the rest, and say in one line what you left out.`;
+  return `The person said No to "${DEVICE_PICK_QUESTION[kind]}". Don't do ${DEVICE_PICK_NOUN[kind]} on any computer, and don't ask again until they choose a place or ask to retry. Carry on with the rest, and say in one line what you left out.`;
 }
 
 export function devicePickClosedMessage(kind: DevicePickKind): string {
