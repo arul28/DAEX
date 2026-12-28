@@ -2,6 +2,7 @@ import type {
   AgentChatEvent,
   AgentChatEventEnvelope,
   AgentChatScheduledWorkItem,
+  AgentChatSessionSummary,
   AgentChatScheduledWorkKind,
   AgentChatScheduledWorkOrigin,
   AgentChatScheduledWorkStatus,
@@ -184,11 +185,12 @@ const ACTIVE_DURABLE_STATUSES = new Set<AgentChatScheduledWorkStatus>([
 export function mergeManagedScheduledWorkSnapshots(
   events: AgentChatEventEnvelope[],
   managedWork?: AgentChatScheduledWorkItem[],
-  throughSequence?: number,
+  coverage?: AgentChatSessionSummary["scheduledWorkCoverage"],
 ): ChatScheduledWorkSnapshot[] {
   // A schedule can fire and its replacement arrive before the summary refresh.
   // Replay only newer durable transitions. In particular, a fresh inventory can
   // remove an old timer without a cancellation in the loaded transcript.
+  const throughSequence = coverage?.throughSequence;
   const rows = deriveScheduledWorkSnapshots(events);
   const managed = new Map(managedWork?.map((item) => [item.id, item]));
   // Older hosts lack the position. A delivered one-shot action has a unique
@@ -204,16 +206,21 @@ export function mergeManagedScheduledWorkSnapshots(
       ? row.sequence != null && row.sequence > throughSequence
       : deliveredAt != null && Date.parse(row.updatedAt) >= deliveredAt
   );
-  const hasInventory = managed.size > 0 || (managedWork != null && throughSequence != null);
+  // The scheduler can cancel work while the chat is unloaded, even after
+  // the last persisted event. A later reuse of the same ID starts a new row.
+  const removed = (row: ChatScheduledWorkSnapshot) => {
+    if (!coverage) return managed.size > 0 && !afterInventory(row);
+    const end = coverage.endedAt[row.id];
+    return typeof end === "number" && end >= Date.parse(row.updatedAt);
+  };
   const snapshots = new Map(
     rows
       .filter((snapshot) => !(
-        hasInventory
-        && snapshot.durable === true
+        snapshot.durable === true
         && ACTIVE_DURABLE_STATUSES.has(snapshot.status)
         && !isFiredOneShotWakeup(snapshot)
-        && !afterInventory(snapshot)
         && !managed.has(snapshot.id)
+        && removed(snapshot)
       ))
       .map((snapshot) => [snapshot.id, snapshot]),
   );
@@ -223,6 +230,14 @@ export function mergeManagedScheduledWorkSnapshots(
     const event = snapshots.get(item.id);
     if (event && afterInventory(event)) {
       if (item.timeZone) event.timeZone = item.timeZone;
+      // A status transition omits the management identity. Keep it for
+      // Cancel only on the same schedule, never on a replacement.
+      if (SCHEDULED_WORK_PENDING_STATUSES.has(event.status)
+        && event.kind === item.kind && event.cron === item.cron
+        && (event.kind === "cron" || event.nextRunAt === item.nextRunAt)) {
+        event.createdAt = item.createdAt;
+        event.cancellable = item.cancellable;
+      }
       continue;
     }
     snapshots.set(item.id, {

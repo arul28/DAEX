@@ -481,7 +481,17 @@ export function resolveSavedChatSummary(args: {
     sideChatSessionId: row?.sideChatSessionId ?? undefined,
     sideChatTurnsBehind: row?.sideChatTurnsBehind ?? undefined,
   });
-  fill(saved?.fields ?? {});
+  if (saved) {
+    // The inventory and its transcript position belong to one read. In
+    // particular, never attach a saved position to an older held list.
+    const { scheduledWork, scheduledWorkCoverage, ...other } = saved.fields;
+    fill(other);
+    if (scheduledWork && (next.scheduledWork == null
+      || (scheduledWorkCoverage?.throughSequence ?? -1) > (next.scheduledWorkCoverage?.throughSequence ?? -1))) {
+      next.scheduledWork = scheduledWork;
+      next.scheduledWorkCoverage = scheduledWorkCoverage;
+    }
+  }
   return next;
 }
 

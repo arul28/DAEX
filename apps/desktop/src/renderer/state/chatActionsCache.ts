@@ -21,7 +21,7 @@ import { accountScope, accountScopeGeneration, isAccountReadCurrent, onAccountSc
 const SUMMARY_KEYS = [
   "orchestrationParentSessionId", "orchestrationParentReachable", "spawnKind", "parentIdentityKey", "parentBotId",
   "fallbackChain", "fallbackChainState", "sideChatSessionId", "sideChatTurnsBehind", "instanceId", "credentialId",
-  "codexGoal", "claudeGoal", "chatGoal", "scheduledWork", "scheduledWorkPaused", "scheduledWorkThroughSequence",
+  "codexGoal", "claudeGoal", "chatGoal", "scheduledWork", "scheduledWorkPaused", "scheduledWorkCoverage",
 ] as const satisfies ReadonlyArray<keyof AgentChatSessionSummary>;
 
 export type SavedChatSummary = {
@@ -82,13 +82,23 @@ export function savedSummaryOf(summary: AgentChatSessionSummary): string | null 
   }
   const work = summary.scheduledWork ?? [];
   if (work.length === 0 && Object.keys(fields).length === 0) return null;
-  const rest = JSON.stringify({ fields, ...(goalCut ? { goalCut } : {}) } satisfies Omit<StoredSummary, "work">);
-  if (rest.length > MAX_PART_CHARS) return null;
+  // Keep the end records only if they fit. An omitted timer is never
+  // evidence of cancellation, even when not one active row fits.
+  const header = () => JSON.stringify({ fields, ...(goalCut ? { goalCut } : {}) } satisfies Omit<StoredSummary, "work">);
+  let rest = header();
+  if (rest.length + 10 > MAX_PART_CHARS && summary.scheduledWorkCoverage) {
+    fields.scheduledWorkCoverage = { throughSequence: summary.scheduledWorkCoverage.throughSequence, endedAt: {} };
+    rest = header();
+  }
+  if (rest.length + 10 > MAX_PART_CHARS) return null;
   const texts = textsWithin(fromTheEnd(work), MAX_PART_CHARS - rest.length - 10, (item) => ({
     ...item, title: cutSavedText(item.title), prompt: cutSavedText(item.prompt),
     ...(item.reason ? { reason: cutSavedText(item.reason) } : {}),
     ...(item.outcomeSummary ? { outcomeSummary: cutSavedText(item.outcomeSummary) } : {}),
   })).reverse();
+  // Legacy hosts use a non-empty list as a complete inventory. A prefix
+  // would suppress the rest of the transcript, so fall back to events.
+  if (texts.length < work.length && !summary.scheduledWorkCoverage) texts.length = 0;
   return `{"work":[${texts.join(",")}],${rest.slice(1)}`;
 }
 
@@ -122,7 +132,7 @@ function parsePart<P extends Part>(part: P, text: string): SavedParts[P] {
   const value: unknown = JSON.parse(text);
   if (part !== "summary") return value as SavedParts[P];
   const { work, fields, goalCut } = value as StoredSummary;
-  const hasInventory = work.length > 0 || fields.scheduledWorkThroughSequence != null;
+  const hasInventory = work.length > 0 || fields.scheduledWorkCoverage != null;
   return {
     fields: { ...fields, ...(hasInventory ? { scheduledWork: work } : {}) },
     ...(goalCut ? { goalCut } : {}),

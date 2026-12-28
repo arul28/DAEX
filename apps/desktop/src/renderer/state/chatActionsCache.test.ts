@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mergeManagedScheduledWorkSnapshots } from "../../shared/chatScheduledWork";
 import type { AdeAccountStatus, AgentChatSessionSummary, ComputerUseArtifactView } from "../../shared/types";
 
 /** An IndexedDB with the two stores of the cache. Its transactions run one at a time, as real readwrite ones do. */
@@ -104,6 +105,34 @@ describe("chatActionsCache", () => {
     await first.answered("chat", 600, []);
     await second.answered("chat", 550, [proof("p3")]);
     expect(await second.proofIds("chat")).toBeNull();
+  });
+
+  it("keeps armed transcript timers visible when the saved inventory is clipped", async () => {
+    const cache = await openWindow("user-a");
+    const createdAt = "2026-12-28T15:30:00Z";
+    const work = Array.from({ length: 80 }, (_, index) => ({
+      sessionId: "chat", id: `action:${index}`, kind: "wakeup" as const, status: "scheduled" as const,
+      createdAt, nextRunAt: "2026-12-28T16:30:00Z", title: "Wake", prompt: "a".repeat(500),
+      durable: true, cancellable: true,
+    }));
+    const events = work.map((item, index) => ({
+      sessionId: item.sessionId, timestamp: createdAt, sequence: index + 1,
+      event: { type: "scheduled_work_update" as const, ...item },
+    }));
+    const value = {
+      ...summary("Check the build"), scheduledWork: work,
+      scheduledWorkCoverage: { throughSequence: events.length, endedAt: {} },
+    };
+    await cache.answered("chat", 100, value);
+    const saved = (await cache.readSavedChatPart("user-a", "chat", "summary"))!.fields;
+    expect(saved.scheduledWork!.length).toBeLessThan(work.length);
+    expect(saved.scheduledWork!.length).toBeGreaterThan(0);
+    expect(mergeManagedScheduledWorkSnapshots(events, saved.scheduledWork, saved.scheduledWorkCoverage)).toHaveLength(work.length);
+
+    await cache.answered("chat", 200, { ...value, scheduledWork: [{ ...work[0]!, id: "x".repeat(33_000) }] });
+    const clipped = (await cache.readSavedChatPart("user-a", "chat", "summary"))!.fields;
+    expect(clipped.scheduledWork).toEqual([]);
+    expect(mergeManagedScheduledWorkSnapshots(events, clipped.scheduledWork, clipped.scheduledWorkCoverage)).toHaveLength(work.length);
   });
 
   it("keeps the size limit over the records of every window, oldest use first", async () => {

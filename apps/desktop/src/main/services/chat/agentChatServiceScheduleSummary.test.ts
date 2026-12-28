@@ -4,24 +4,27 @@ import {
   createScheduledWorkDb,
   createService,
   installClaudeResponseFixture,
+  installClaudeWakeupFixture,
   SCHEDULE_TEST_START,
   waitForFakeTimerCondition,
 } from "./agentChatService.testHarness";
 import { isEarlierScheduleItem, mergeManagedScheduledWorkSnapshots, scheduledNextFireLabel } from "../../../shared/chatScheduledWork";
 
 describe("Chat Actions schedule and transcript arriving out of order", () => {
-  async function openChat() {
+  async function openChat(providerWake = false) {
     vi.useFakeTimers();
     vi.setSystemTime(SCHEDULE_TEST_START);
-    installClaudeResponseFixture({ sdkSessionId: "wake-rearm", responseText: "Done." });
+    if (providerWake) installClaudeWakeupFixture({ sdkSessionId: "wake-provider", delaySeconds: 120 });
+    else installClaudeResponseFixture({ sdkSessionId: "wake-rearm", responseText: "Done." });
     const events: AgentChatEventEnvelope[] = [];
+    const { db } = createScheduledWorkDb();
     const { service } = createService({
-      db: createScheduledWorkDb().db,
+      db,
       onEvent: (event: AgentChatEventEnvelope) => events.push(event),
     });
     const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
     const arm = () => service.createScheduledWork({ sessionId, delaySeconds: 720, prompt: "Check the build." });
-    return { service, sessionId, events, arm };
+    return { service, sessionId, events, arm, db };
   }
 
   it("moves the delivered wake into history and shows its replacement before the summary refresh", async () => {
@@ -36,7 +39,7 @@ describe("Chat Actions schedule and transcript arriving out of order", () => {
       ), "the first wake to reach the chat");
       const second = await arm();
       // A saved summary from an older host lacks a transcript position.
-      for (const position of [before?.scheduledWorkThroughSequence, undefined]) {
+      for (const position of [before?.scheduledWorkCoverage, undefined]) {
         const rows = mergeManagedScheduledWorkSnapshots(events, before?.scheduledWork, position);
         const active = rows.filter((row) => !isEarlierScheduleItem(row));
         expect(active.map((row) => row.id)).toEqual([second.item.id]);
@@ -56,10 +59,61 @@ describe("Chat Actions schedule and transcript arriving out of order", () => {
       const first = await arm();
       const before = await service.getSessionSummary(sessionId);
       const second = await arm();
-      const rows = mergeManagedScheduledWorkSnapshots(events, before?.scheduledWork, before?.scheduledWorkThroughSequence);
+      const rows = mergeManagedScheduledWorkSnapshots(events, before?.scheduledWork, before?.scheduledWorkCoverage);
       expect(rows.map((row) => row.id).sort()).toEqual([first.item.id, second.item.id].sort());
     } finally {
       service.forceDisposeAll();
+    }
+  });
+
+  it("keeps Cancel available across a pause before the next summary arrives", async () => {
+    const { service, sessionId, events, arm } = await openChat();
+    try {
+      const { item } = await arm();
+      const before = await service.getSessionSummary(sessionId);
+      await service.setScheduledWorkItemPaused({ sessionId, scheduleId: item.id, paused: true });
+      const rows = mergeManagedScheduledWorkSnapshots(events, before?.scheduledWork, before?.scheduledWorkCoverage);
+      expect(rows).toMatchObject([{ id: item.id, status: "paused", createdAt: item.createdAt, cancellable: true }]);
+    } finally {
+      service.forceDisposeAll();
+    }
+  });
+
+  it("preserves a provider wake if the local mirror fails after an unrelated cancellation", async () => {
+    const { service, sessionId, events, arm, db } = await openChat(true);
+    try {
+      const { item } = await arm();
+      await service.cancelScheduledWork({ sessionId, scheduleId: item.id });
+      const write = db.setJson.getMockImplementation()!;
+      db.setJson.mockImplementation((key, value) => {
+        if (key === "agent-chat:scheduled-work:v1") throw new Error("Storage unavailable");
+        write(key, value);
+      });
+      await service.runSessionTurn({ sessionId, text: "Check again later." });
+      const after = await service.getSessionSummary(sessionId);
+      expect(after?.scheduledWork).toEqual([]);
+      const rows = mergeManagedScheduledWorkSnapshots(events, after?.scheduledWork, after?.scheduledWorkCoverage);
+      expect(rows.filter((row) => !isEarlierScheduleItem(row))).toMatchObject([
+        { kind: "wakeup", status: "scheduled", durable: true },
+      ]);
+    } finally {
+      service.forceDisposeAll();
+    }
+  });
+
+  it("keeps the last timer cancelled even if a different host cancelled it without a transcript update", async () => {
+    const { service, sessionId, events, arm, db } = await openChat();
+    const wake = await arm();
+    service.forceDisposeAll();
+    const restarted = createService({ db }).service;
+    try {
+      await restarted.cancelScheduledWork({ sessionId, scheduleId: wake.item.id });
+      const after = await restarted.getSessionSummary(sessionId);
+      expect(mergeManagedScheduledWorkSnapshots(events).some((row) => row.id === wake.item.id)).toBe(true);
+      const rows = mergeManagedScheduledWorkSnapshots(events, after?.scheduledWork, after?.scheduledWorkCoverage);
+      expect(rows.some((row) => row.id === wake.item.id)).toBe(false);
+    } finally {
+      restarted.forceDisposeAll();
     }
   });
 
@@ -71,7 +125,7 @@ describe("Chat Actions schedule and transcript arriving out of order", () => {
       expect(mergeManagedScheduledWorkSnapshots(lagging).some((row) => row.id === wake.item.id)).toBe(true);
       await service.cancelScheduledWork({ sessionId, scheduleId: wake.item.id });
       const after = await service.getSessionSummary(sessionId);
-      const rows = mergeManagedScheduledWorkSnapshots(lagging, after?.scheduledWork, after?.scheduledWorkThroughSequence);
+      const rows = mergeManagedScheduledWorkSnapshots(lagging, after?.scheduledWork, after?.scheduledWorkCoverage);
       expect(rows.some((row) => row.id === wake.item.id)).toBe(false);
     } finally {
       service.forceDisposeAll();

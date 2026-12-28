@@ -8813,9 +8813,9 @@ function AgentChatPaneContent({
     () => mergeManagedScheduledWorkSnapshots(
       renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
       effectiveSelectedSession?.scheduledWork,
-      effectiveSelectedSession?.scheduledWorkThroughSequence,
+      effectiveSelectedSession?.scheduledWorkCoverage,
     ),
-    [renderedSessionId, selectedSessionId, selectedEvents, effectiveSelectedSession?.scheduledWork, effectiveSelectedSession?.scheduledWorkThroughSequence],
+    [renderedSessionId, selectedSessionId, selectedEvents, effectiveSelectedSession?.scheduledWork, effectiveSelectedSession?.scheduledWorkCoverage],
   );
   // Partition scheduled work into schedule kinds (wakeup/cron/loop/remote_trigger)
   // and background command tasks so the actions pane renders them in distinct
@@ -11760,12 +11760,15 @@ function AgentChatPaneContent({
     setSelectedSessionId(lockSessionId);
     return summary;
   }, [beginListRead, initialSessionSummary, lockSessionId, noteLiveSummary, resetLockedSummaryRetry, scheduleLockedSummaryRetry, setSelectedSessionId, takeSummaryRead]);
-  const refreshLockedSessionSummary = useCallback((options?: { force?: boolean }) => {
+  const refreshLockedSessionSummary = useCallback((options?: { force?: boolean; afterScheduleChange?: boolean }) => {
     if (!lockSessionId || launchAwaitingSessionRef.current) return runLockedSessionSummaryRead(options);
     const pinKey = chatRuntimePinRef.current?.key ?? null;
     const { generation } = listReadRef.current;
     const inFlight = lockedSummaryInFlightRef.current;
-    if (inFlight?.sessionId === lockSessionId && inFlight.pinKey === pinKey && inFlight.generation === generation && (!options?.force || inFlight.forced)) {
+    // Even a forced read started before a schedule notification can describe
+    // the old timer. Start a fresh read and let takeSummaryRead order replies.
+    if (!options?.afterScheduleChange && inFlight?.sessionId === lockSessionId && inFlight.pinKey === pinKey
+      && inFlight.generation === generation && (!options?.force || inFlight.forced)) {
       return inFlight.promise;
     }
     const promise = runLockedSessionSummaryRead(options).finally(() => {
@@ -11788,7 +11791,7 @@ function AgentChatPaneContent({
     };
   }, [lockSessionId, resetLockedSummaryRetry]);
 
-  const refreshSessions = useCallback(async (options?: { force?: boolean }) => {
+  const refreshSessions = useCallback(async (options?: { force?: boolean; afterScheduleChange?: boolean }) => {
     if (lockedSingleSessionMode && lockSessionId) {
       await refreshLockedSessionSummary(options);
       return;
@@ -11831,9 +11834,12 @@ function AgentChatPaneContent({
       chatRuntimePinRef.current,
     );
     const rows = allRows.filter((session) => !session.archivedAt);
-    const openRow = read.tracked ? rows.find((row) => row.sessionId === selectedSessionIdRef.current) : undefined;
-    const openRowIsOld = openRow != null && !takeSummaryRead(openRow.sessionId, read, options?.force === true);
-    if (openRow && !openRowIsOld && options?.force) noteLiveSummary(openRow, read);
+    // Local and remote reads can both finish out of order. Only saving a
+    // copy for an away computer depends on read.tracked.
+    const openId = selectedSessionIdRef.current;
+    const openRow = rows.find((row) => row.sessionId === openId);
+    if (openId && !takeSummaryRead(openId, read, openRow != null && options?.force === true)) return;
+    if (openRow && options?.force) noteLiveSummary(openRow, read);
     const nextArchived = sortSessionSummariesByRecency(
       allRows.filter((session) => Boolean(session.archivedAt)),
       localTouchBySessionRef.current,
@@ -11843,10 +11849,7 @@ function AgentChatPaneContent({
     // pane, composer included.
     setArchivedSessions((prev) => reuseStructurallyEqualArray(nextArchived, prev));
     const nextRows = sortSessionSummariesByRecency(rows, localTouchBySessionRef.current);
-    setSessions((prev) => reuseStructurallyEqualArray(
-      openRowIsOld ? nextRows.map((row) => (row === openRow ? prev.find((held) => held.sessionId === row.sessionId) ?? row : row)) : nextRows,
-      prev,
-    ));
+    setSessions((prev) => reuseStructurallyEqualArray(nextRows, prev));
     const retainedSessionIds = buildRetainedChatSessionIds({
       rows: nextRows,
       selectedSessionId: selectedSessionIdRef.current,
@@ -15111,7 +15114,7 @@ function AgentChatPaneContent({
       refreshSessionsTimerRef.current = null;
       const force = forceScheduleReadRef.current;
       forceScheduleReadRef.current = false;
-      void refreshSessions({ force }).catch(() => {});
+      void refreshSessions({ force, afterScheduleChange: force }).catch(() => {});
     }, 120);
   }, [refreshSessions]);
 

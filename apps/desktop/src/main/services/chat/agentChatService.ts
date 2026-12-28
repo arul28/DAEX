@@ -99302,7 +99302,7 @@ export function createAgentChatService(args: {
     let nextWakePurpose: string | null = null;
     let scheduledWorkPaused = false;
     let scheduledWork: AgentChatScheduledWorkItem[] = [];
-    let scheduledWorkThroughSequence: number | undefined;
+    let scheduledWorkCoverage: AgentChatSessionSummary["scheduledWorkCoverage"];
     try {
       scheduledWorkPaused = scope.projectConfig().effective.ai?.chat?.scheduledWorkPaused === true;
       const sessionSchedules = scheduledWorkScheduler?.list(row.id) ?? [];
@@ -99319,9 +99319,19 @@ export function createAgentChatService(args: {
         .filter((schedule) => schedule.status !== "done" && schedule.status !== "cancelled")
         .filter((schedule) => !isUpdateResumeScheduledWork(schedule))
         .map(toScheduledWorkItem);
-      // Keep the transcript position with the inventory, including a last
-      // cancellation that emptied it. Leave unrelated chats unchanged.
-      if (sessionSchedules.length && liveManaged) scheduledWorkThroughSequence = liveManaged.eventSequence;
+      // An unloaded chat gets no cancellation event. Include the scheduler's
+      // bounded end records, never the prompt or reason of a removed timer.
+      // Absence alone cannot settle a provider event awaiting its first write.
+      if (sessionSchedules.length) {
+        const endedAt = Object.fromEntries(sessionSchedules
+          .filter((schedule) => (schedule.status === "done" || schedule.status === "cancelled")
+            && !isUpdateResumeScheduledWork(schedule) && schedule.terminalAt != null)
+          .map((schedule) => [schedule.id, schedule.terminalAt!]));
+        scheduledWorkCoverage = {
+          throughSequence: liveManaged?.eventSequence ?? persisted?.eventSequence,
+          endedAt,
+        };
+      }
     } catch (error) {
       logger.warn("agent_chat.scheduled_work_summary_failed", {
         sessionId: row.id,
@@ -99619,7 +99629,7 @@ export function createAgentChatService(args: {
             : { runtimeAlive: false }),
       scheduledWorkPaused,
       scheduledWork,
-      ...(scheduledWorkThroughSequence != null ? { scheduledWorkThroughSequence } : {}),
+      ...(scheduledWorkCoverage ? { scheduledWorkCoverage } : {}),
       ...(sessionHasPendingInput ? { awaitingInput: true } : {}),
       ...(pendingInputItemId ? { pendingInputItemId } : {}),
       ...(pendingInputItemId && isUserOnlyPendingInput({ sessionId: row.id, itemId: pendingInputItemId })
