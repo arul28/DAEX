@@ -98,7 +98,6 @@ export const TAKEOVER_GRACE_MS = 60_000;
  * Anthropic login is never carried. Every other carried provider is Fixed.
  */
 export const TAKEOVER_HOW: Partial<Record<ProviderLoginProvider, "renew" | "cli">> = {
-  codex: "renew",
   grok: "renew",
   kimi: "cli",
   pi: "cli",
@@ -814,7 +813,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
     for (const row of vault.list(ACCOUNT_SCOPE_ALL)) {
       if (row.kind !== PROVIDER_LOGIN_VAULT_KIND || row.deleted || !(row.readable || row.withheld)) continue;
       const parsedKey = parseProviderLoginKey(row.key);
-      if (!parsedKey) continue;
+      if (!parsedKey || carryRow(parsedKey.provider).carry === "never") continue;
       const onForCloud = !setting.off.includes(row.key) && (!row.where || whereAllowsMachine(row.where, null, true));
       if (row.withheld) {
         if (!withOffHere) continue;

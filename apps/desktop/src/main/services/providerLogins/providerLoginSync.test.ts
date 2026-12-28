@@ -431,6 +431,9 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
   const codexLogin = (access: string, expiresAt: number, refresh: string, email = "a@example.test") => JSON.stringify({
     tokens: { access_token: jwt({ exp: Math.floor(expiresAt / 1000), n: access }), id_token: jwt({ email }), refresh_token: refresh, account_id: "acct" },
   });
+  const grokLogin = (access: string, expiresAt: number, refresh: string, email = "a@example.test") => JSON.stringify({
+    "https://auth.x.ai": { key: access, refresh_token: refresh, expires_at: new Date(expiresAt).toISOString(), email },
+  });
   const HOUR = 3_600_000;
 
   async function makeComputer(name: string, opts: {
@@ -491,7 +494,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       homeDir: home,
       platform: "linux",
       renewer: {
-        aheadMs: { codex: 24 * HOUR },
+        aheadMs: { grok: 24 * HOUR },
         renew: async (provider) => {
           renewCalls.push(provider);
           return await (opts.renew ?? (async () => true))(provider);
@@ -508,23 +511,26 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       ...(opts.signOutOfOwnLogin ? { signOutOfOwnLogin: opts.signOutOfOwnLogin } : {}),
       ...(opts.removedHere ? {
         ownLogins: {
-          isRemoved: (provider: string, login: { email?: string | null } | null) => provider === "codex" && opts.removedHere!.has(login?.email ?? ""),
-          removedCodes: (provider: string) => (provider === "codex" ? [...opts.removedHere!].map((email) => ownLoginCode("codex", email)) : []),
+          isRemoved: (provider: string, login: { email?: string | null } | null) => provider === "grok" && opts.removedHere!.has(login?.email ?? ""),
+          removedCodes: (provider: string) => (provider === "grok" ? [...opts.removedHere!].map((email) => ownLoginCode("grok", email)) : []),
           restoredCodes: () => [],
           forgetRestored: () => {},
         },
       } : {}),
     });
     const codexPath = path.join(home, ".codex", "auth.json");
-    const writeCodex = (data: string, file = codexPath) => {
+    const grokPath = path.join(home, ".grok", "auth.json");
+    const writeFile = (data: string, file: string) => {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, data);
       // Settled: older than the 2 s a file needs before capture reads it.
       const seconds = (Date.now() - 10_000) / 1000;
       fs.utimesSync(file, seconds, seconds);
     };
+    const writeCodex = (data: string, file = codexPath) => writeFile(data, file);
+    const writeGrok = (data: string, file = grokPath) => writeFile(data, file);
     const codexExtras = () => codexHomes.map(({ configHome }) => path.join(configHome, "auth.json"));
-    return { name, home, adeDir, vault, sync, renewCalls, codexPath, writeCodex, addCodexHome, removeCodexHome, codexExtras };
+    return { name, home, adeDir, vault, sync, renewCalls, codexPath, grokPath, writeCodex, writeGrok, addCodexHome, removeCodexHome, codexExtras };
   }
 
   async function syncPasses(computers: Array<Awaited<ReturnType<typeof makeComputer>>>, passes: number) {
@@ -537,7 +543,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     }
   }
 
-  const keyOf = (rows: Map<string, Row>) => [...rows.values()].find((row) => row.key.startsWith("codex/"))!;
+  const keyOf = (rows: Map<string, Row>) => [...rows.values()].find((row) => row.key.startsWith("grok/"))!;
   const expiryOf = (row: Row) => (JSON.parse(row.value!) as { expiresAt: number }).expiresAt;
 
   // Turning an account off on one computer must never cost the others their
@@ -549,30 +555,30 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const b = await makeComputer("b", { relay, device: "device-b", machineKey: "machine-b", cloud: false });
     const both = (passes: number) => syncPasses([a, b], passes);
     await both(1);
-    a.writeCodex(codexLogin("first", Date.now() + 30 * HOUR, "refresh-1"));
+    a.writeGrok(grokLogin("first", Date.now() + 30 * HOUR, "refresh-1"));
     await both(2);
     const shared = keyOf(relay.rows).key;
 
     // Off from computer b while a is away, and a's CLI renews meanwhile.
     relay.down.add("device-a");
-    a.writeCodex(codexLogin("second", Date.now() + 90 * HOUR, "refresh-2"));
-    const status = await b.sync.setOnComputer({ provider: "codex", key: shared, on: false, machineKey: "machine-a" });
+    a.writeGrok(grokLogin("second", Date.now() + 90 * HOUR, "refresh-2"));
+    const status = await b.sync.setOnComputer({ provider: "grok", key: shared, on: false, machineKey: "machine-a" });
     expect(status.change?.result).toBe("later_offline");
     relay.down.delete("device-a");
     await both(3);
     const copy = () => [...relay.rows.values()].find((row) => row.key === shared)!;
-    expect(fs.existsSync(a.codexPath)).toBe(false);
+    expect(fs.existsSync(a.grokPath)).toBe(false);
     expect(copy().value).toContain("refresh-2");
     expect(copy().refreshOwner).not.toBe("device-a");
-    expect(fs.existsSync(b.codexPath)).toBe(true);
+    expect(fs.existsSync(b.grokPath)).toBe(true);
 
-    a.writeCodex(codexLogin("other", Date.now() + 90 * HOUR, "refresh-other", "other@example.test"));
+    a.writeGrok(grokLogin("other", Date.now() + 90 * HOUR, "refresh-other", "other@example.test"));
     await both(2);
-    expect(fs.readFileSync(a.codexPath, "utf8")).toContain("refresh-other");
+    expect(fs.readFileSync(a.grokPath, "utf8")).toContain("refresh-other");
     expect(copy().value).toContain("refresh-2");
   });
 
-  // "Remove login" on a shared computer: a coworker's Codex login there must
+  // "Remove login" on a shared computer: a coworker's login there must
   // leave the person's DAEX account and every computer it was copied to, and
   // never come back, while the coworker stays signed in on that computer.
   it("takes a removed own login out of the account and its copies, and leaves its file alone", async () => {
@@ -593,72 +599,61 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
         clock += 61_000;
       }
     };
-    const coworker = codexLogin("theirs", Date.now() + 90 * HOUR, "refresh-theirs", "coworker@example.test");
-    server.writeCodex(coworker);
+    const coworker = grokLogin("theirs", Date.now() + 90 * HOUR, "refresh-theirs", "coworker@example.test");
+    server.writeGrok(coworker);
     await both(2);
     const copied = keyOf(relay.rows).key;
-    expect(fs.existsSync(laptop.codexPath)).toBe(true);
+    expect(fs.existsSync(laptop.grokPath)).toBe(true);
 
     removed.add("coworker@example.test");
     await both(3);
     const row = [...relay.rows.values()].find((entry) => entry.key === copied)!;
     expect(row.deleted).toBe(true);
-    expect([...relay.rows.values()].some((entry) => entry.key.startsWith("codex/") && !entry.deleted)).toBe(false);
-    expect(fs.existsSync(laptop.codexPath)).toBe(false);
-    expect(fs.readFileSync(server.codexPath, "utf8")).toBe(coworker);
+    expect([...relay.rows.values()].some((entry) => entry.key.startsWith("grok/") && !entry.deleted)).toBe(false);
+    expect(fs.existsSync(laptop.grokPath)).toBe(false);
+    expect(fs.readFileSync(server.grokPath, "utf8")).toBe(coworker);
     // The account keeps a code for it, never its email.
     expect(JSON.stringify(settings.get("providerLogins.removedOwn"))).not.toContain("coworker");
 
     // The coworker's CLI renews it there: still never copied.
-    server.writeCodex(codexLogin("renewed", Date.now() + 120 * HOUR, "refresh-theirs-2", "coworker@example.test"));
+    server.writeGrok(grokLogin("renewed", Date.now() + 120 * HOUR, "refresh-theirs-2", "coworker@example.test"));
     await both(2);
-    expect([...relay.rows.values()].some((entry) => entry.key.startsWith("codex/") && !entry.deleted)).toBe(false);
+    expect([...relay.rows.values()].some((entry) => entry.key.startsWith("grok/") && !entry.deleted)).toBe(false);
   });
 
-  // Chats run on the account in their home, so no account may replace another's. A copy that came
-  // with a DAEX account leaves with it: the next one signed in there must never get it as its own.
-  it("keeps each Codex account in its own place on every computer, and takes its copies away at sign-out", async () => {
+  // Codex subscription logins are retired from cross-machine carry; saved OPENAI_API_KEY still applies on Cloud.
+  it("never carries Codex subscription logins across computers while still applying saved OpenAI API keys", async () => {
     const relay = makeRelay();
     const a = await makeComputer("a", { relay, device: "device-a", machineKey: "machine-a", cloud: false });
     const b = await makeComputer("b", { relay, device: "device-b", machineKey: "machine-b", cloud: false });
-    const both = (passes: number) => syncPasses([a, b], passes);
+    const cloud = await makeComputer("cloud", { relay, device: "device-cloud", machineKey: "machine-cloud", cloud: true });
     a.writeCodex(codexLogin("base", Date.now() + 90 * HOUR, "refresh-base", "base@example.test"));
-    await both(2);
-    const extra = path.join(a.addCodexHome().configHome, "auth.json");
-    a.writeCodex(codexLogin("second", Date.now() + 90 * HOUR, "refresh-second", "second@example.test"), extra);
-    await both(2);
-    const copy = () => [...relay.rows.values()].find((row) => row.value?.includes("refresh-second"));
-    const onB = () => b.codexExtras().filter((file) => fs.existsSync(file));
-    expect(copy()).toBeTruthy();
-    expect(onB()).toHaveLength(1);
+    a.writeCodex(codexLogin("second", Date.now() + 90 * HOUR, "refresh-second", "second@example.test"), path.join(a.addCodexHome().configHome, "auth.json"));
+    await syncPasses([a, b, cloud], 2);
+    expect([...relay.rows.values()].some((row) => row.key.startsWith("codex/"))).toBe(false);
+    expect([fs.existsSync(b.codexPath), fs.existsSync(cloud.codexPath), b.codexExtras().some((file) => fs.existsSync(file))]).toEqual([false, false, false]);
 
-    // On b, each account turned on goes to a place that is free, and one removed there stays out.
-    const c = await makeComputer("c", { relay, device: "device-c", machineKey: "machine-c", cloud: false });
-    c.writeCodex(codexLogin("fourth", Date.now() + 90 * HOUR, "refresh-fourth", "fourth@example.test"));
-    await syncPasses([c], 1);
-    const [base, fourth] = ["base", "fourth"].map((name) => [...relay.rows.values()].find((row) => row.value?.includes(`refresh-${name}`))!.key);
-    const baseOnB = fs.readFileSync(b.codexPath, "utf8");
-    for (const [key, on] of [[fourth, true], [fourth, false], [fourth, true], [base, false], [base, true]] as Array<[string, boolean]>) {
-      for (const file of onB()) fs.utimesSync(file, 1, 1);
-      const { change } = await b.sync.setOnComputer({ provider: "codex", key, on });
-      expect(change?.result).toBe("done");
-    }
-    expect(fs.readFileSync(b.codexPath, "utf8")).toBe(baseOnB);
-    b.removeCodexHome(path.basename(path.dirname(onB().at(-1)!)));
-    await b.sync.pass();
-    expect(onB()).toHaveLength(1);
+    // Legacy vault rows from older clients are never applied to own or Cloud computers.
+    relay.rows.set("all|provider_login|codex/legacy.base", {
+      scope: "all", kind: "provider_login", key: "codex/legacy.base", updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: "device-a",
+      value: JSON.stringify({
+        v: 1, provider: "codex", slot: "base", class: "renewing",
+        origin: { machineKey: "machine-a", deviceId: "device-a", label: "a", platform: "linux" },
+        account: { email: "base@example.test", id: "acct" }, capturedAt: Date.now(), renewedAt: null, expiresAt: Date.now() + 90 * HOUR,
+        familyHash: "0123456789abcdef", contentHash: "fedcba9876543210",
+        files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data: codexLogin("legacy", Date.now() + 90 * HOUR, "refresh-legacy") }],
+      }),
+    });
+    await syncPasses([b, cloud], 2);
+    expect([fs.existsSync(b.codexPath), fs.existsSync(cloud.codexPath)]).toEqual([false, false]);
 
-    await a.sync.setOnComputer({ provider: "codex", key: copy()!.key, on: false });
-    expect(fs.existsSync(extra)).toBe(false);
-    a.writeCodex(codexLogin("third", Date.now() + 90 * HOUR, "refresh-third", "third@example.test"), extra);
-    await both(2);
-    expect([...relay.rows.values()].some((row) => row.value?.includes("refresh-third"))).toBe(true);
-    expect(copy()).toBeTruthy();
-
-    const copies = onB();
-    expect(copies.length).toBeGreaterThan(0);
-    b.sync.forgetAccount();
-    await vi.waitFor(() => expect(copies.filter((file) => fs.existsSync(file))).toEqual([]));
+    // Saved OPENAI_API_KEY still applies on DAEX Cloud computers.
+    relay.rows.set("all|integration|cloud-key-codex", {
+      scope: "all", kind: "integration", key: "cloud-key-codex", value: JSON.stringify({ v: 1, token: "sk-proj-cloud-key" }),
+      updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: null,
+    });
+    await syncPasses([cloud], 1);
+    expect(JSON.parse(fs.readFileSync(cloud.codexPath, "utf8"))).toMatchObject({ OPENAI_API_KEY: "sk-proj-cloud-key" });
   });
 
   it("keeps the account a computer has when the one it should switch to can't sign in there", async () => {
@@ -696,19 +691,19 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const other = await makeComputer("other", { relay, device: "device-other", machineKey: "machine-owner", cloud: false, storeNow: () => Date.now() - otherClockBehindMs });
     relay.down.add("device-other");
 
-    // The owner: its Codex login expires inside the 24 h Codex renews ahead.
+    // The owner: its Grok login expires inside the 24 h Grok renews ahead.
     const owner = await makeComputer("owner", {
       relay,
       device: "device-owner",
       machineKey: "machine-owner",
       cloud: false,
       renew: async () => {
-        owner.writeCodex(codexLogin("renewed", Date.now() + 240 * HOUR, "refresh-1"));
+        owner.writeGrok(grokLogin("renewed", Date.now() + 240 * HOUR, "refresh-1"));
         renewed();
         return true;
       },
     });
-    owner.writeCodex(codexLogin("first", ownerExpiry, "refresh-1"));
+    owner.writeGrok(grokLogin("first", ownerExpiry, "refresh-1"));
     await owner.sync.pass();
     await owner.vault.sync();
     expect(keyOf(relay.rows).refreshOwner).toBe("device-owner");
@@ -716,12 +711,12 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     // A cloud computer takes the copy, due for renewal, access-only.
     const cloud = await makeComputer("cloud", { relay, device: "device-cloud", machineKey: "machine-cloud", cloud: true });
     await cloud.sync.pass();
-    const accessOnly = () => (JSON.parse(fs.readFileSync(cloud.codexPath, "utf8")) as { tokens: { refresh_token: string } }).tokens.refresh_token;
+    const accessOnly = () => (JSON.parse(fs.readFileSync(cloud.grokPath, "utf8")) as Record<string, { refresh_token?: string }>)["https://auth.x.ai"]?.refresh_token ?? "";
     expect(accessOnly()).toBe("");
 
     // Offline, the other install captures its own copy of the same family, which looks newer
     // (a later expiry, a newer file). The write waits in its queue.
-    other.writeCodex(codexLogin("other", ownerExpiry + 30 * 60_000, "refresh-1"));
+    other.writeGrok(grokLogin("other", ownerExpiry + 30 * 60_000, "refresh-1"));
     await other.sync.pass();
 
     // The owner plans its renewal (its write is taken), renews ahead, and pushes the renewed copy.
@@ -730,7 +725,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     await owner.sync.pass();
     await owner.vault.sync();
     const afterRenewal = keyOf(relay.rows);
-    expect(owner.renewCalls).toEqual(["codex"]);
+    expect(owner.renewCalls).toEqual(["grok"]);
     expect(afterRenewal.writerDeviceId).toBe("device-owner");
     expect(afterRenewal.refreshOwner).toBe("device-owner");
     expect(expiryOf(afterRenewal)).toBeGreaterThan(ownerExpiry + 200 * HOUR);
@@ -745,7 +740,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     await other.vault.sync();
     expect(keyOf(relay.rows)).toEqual(afterRenewal);
     otherClockBehindMs = 0;
-    other.writeCodex(codexLogin("other-later", Date.now() + 300 * HOUR, "refresh-1"));
+    other.writeGrok(grokLogin("other-later", Date.now() + 300 * HOUR, "refresh-1"));
     await other.sync.pass();
     await other.vault.sync();
     expect(keyOf(relay.rows)).toEqual(afterRenewal);
@@ -863,20 +858,20 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
   // A copy that has expired and that the computer getting it can't renew
   // would only make the provider look signed in there: it is never written,
   // and a cloud computer's status says "expired". A cloud computer that can
-  // take a renewing copy's renewal over (Codex, step 3b) still gets it.
+  // take a renewing copy's renewal over (Grok, step 3b) still gets it.
   it.each([
-    { name: "a live Codex copy to a computer with none", provider: "codex", expiresInMs: 240 * HOUR, cloud: false, written: true, state: null },
-    { name: "an expired Codex copy to a computer with none", provider: "codex", expiresInMs: -HOUR, cloud: false, written: false, state: null },
+    { name: "a live Grok copy to a computer with none", provider: "grok", expiresInMs: 240 * HOUR, cloud: false, written: true, state: null },
+    { name: "an expired Grok copy to a computer with none", provider: "grok", expiresInMs: -HOUR, cloud: false, written: false, state: null },
     { name: "an expired Cursor key to a computer with none", provider: "cursor", expiresInMs: -HOUR, cloud: false, written: false, state: null },
-    { name: "an expired Codex copy to a cloud computer, which can take its renewal over", provider: "codex", expiresInMs: -HOUR, cloud: true, written: true, state: "applied" },
+    { name: "an expired Grok copy to a cloud computer, which can take its renewal over", provider: "grok", expiresInMs: -HOUR, cloud: true, written: true, state: "applied" },
     { name: "an expired Cursor key to a cloud computer", provider: "cursor", expiresInMs: -HOUR, cloud: true, written: false, state: "expired" },
   ] as const)("writes $name: $written", async ({ provider, expiresInMs, cloud, written, state }) => {
     const relay = makeRelay();
     const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false });
     const expiresAt = Date.now() + expiresInMs;
     const cursorPath = (home: string) => path.join(home, ".cursor", "sdk", "auth.json");
-    if (provider === "codex") {
-      owner.writeCodex(codexLogin("first", expiresAt, "refresh-1"));
+    if (provider === "grok") {
+      owner.writeGrok(grokLogin("first", expiresAt, "refresh-1"));
     } else {
       const file = cursorPath(owner.home);
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -890,7 +885,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
 
     const other = await makeComputer("other", { relay, device: "device-other", machineKey: "machine-other", cloud });
     await other.sync.pass();
-    expect(fs.existsSync(provider === "codex" ? other.codexPath : cursorPath(other.home))).toBe(written);
+    expect(fs.existsSync(provider === "grok" ? other.grokPath : cursorPath(other.home))).toBe(written);
     if (state) {
       const applied = (await other.sync.status(provider)).applied ?? [];
       expect(applied.find((entry) => entry.place === provider)?.state).toBe(state);
@@ -911,11 +906,11 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       renew: async () => {
         started();
         await held;
-        owner.writeCodex(codexLogin("renewed", Date.now() + 240 * HOUR, "refresh-1"));
+        owner.writeGrok(grokLogin("renewed", Date.now() + 240 * HOUR, "refresh-1"));
         return true;
       },
     });
-    owner.writeCodex(codexLogin("first", Date.now() + 23 * HOUR, "refresh-1"));
+    owner.writeGrok(grokLogin("first", Date.now() + 23 * HOUR, "refresh-1"));
     await owner.sync.pass();
     await owner.vault.sync();
     await Promise.all([owner.sync.pass(), owner.sync.pass(), owner.sync.captureNow()]);
@@ -925,7 +920,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     release();
     await owner.sync.pass();
     await Promise.all([owner.sync.pass(), owner.sync.pass()]);
-    expect(owner.renewCalls).toEqual(["codex"]);
+    expect(owner.renewCalls).toEqual(["grok"]);
   });
 
   // ── step 3b: the takeover and the write-back ──────────────────────────
@@ -999,14 +994,14 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     return box.done!;
   }
 
-  /** The origin made a Codex sign-in that expires in 10 minutes, and goes off. Fake time, a day ahead of the real clock. */
+  /** The origin made a Grok sign-in that expires in 10 minutes, and goes off. Fake time, a day ahead of the real clock. */
   async function originGoesOff() {
     vi.useFakeTimers({ toFake: [...FAKE.toFake] });
     vi.setSystemTime(Date.now() + 24 * HOUR);
     const relay = makeRelay();
     const origin = await makeComputer("origin", { relay, device: "device-origin", machineKey: "machine-origin", cloud: false });
     const expiresAt = Date.now() + 10 * 60_000;
-    origin.writeCodex(codexLogin("first", expiresAt, "refresh-0"));
+    origin.writeGrok(grokLogin("first", expiresAt, "refresh-0"));
     await origin.sync.pass();
     await origin.vault.sync();
     relay.down.add("device-origin");
@@ -1027,7 +1022,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       machineKey: `machine-${name}`,
       cloud: true,
       renew: async () => await (renew ?? (async (me: Computer) => {
-        me.writeCodex(codexLogin(`renewed-${name}`, Date.now() + 240 * HOUR, `refresh-${name}`));
+        me.writeGrok(grokLogin(`renewed-${name}`, Date.now() + 240 * HOUR, `refresh-${name}`));
         return true;
       }))(self),
     });
@@ -1039,15 +1034,15 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     started.push(computer);
   }
 
-  const refreshIn = (file: string) => (JSON.parse(fs.readFileSync(file, "utf8")) as { tokens: { refresh_token: string } }).tokens.refresh_token;
+  const refreshIn = (file: string) => (JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, { refresh_token?: string }>)["https://auth.x.ai"]?.refresh_token ?? "";
 
-  /** A cloud computer that took the Codex renewal over two minutes after expiry, renewed it and pushed it. */
+  /** A cloud computer that took the Grok renewal over two minutes after expiry, renewed it and pushed it. */
   async function takenOver() {
     const world = await originGoesOff();
     const cloud = await cloudComputer("cloud", world.relay);
     startComputer(cloud);
     await elapse(world.expiresAt + 2 * 60_000 - Date.now());
-    const turn = await drive(providerLoginGate("codex")!);
+    const turn = await drive(providerLoginGate("grok")!);
     expect(turn.value).toEqual({ result: "ok", renewedHere: true });
     await cloud.vault.sync();
     expect(keyOf(world.relay.rows).refreshOwner).toBe("device-cloud");
@@ -1069,16 +1064,16 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       cloudAccess: async () => (network.down ? "unreadable" : "ready"),
     });
     const settled: string[] = [];
-    const beforeInstall = providerLoginGate("codex");
+    const beforeInstall = providerLoginGate("grok");
     expect(beforeInstall).not.toBeNull();
     void beforeInstall!.then(() => settled.push("before install"));
     await elapse(1_000);
     startComputer(cloud);
-    const afterInstall = providerLoginGate("codex")!;
+    const afterInstall = providerLoginGate("grok")!;
     void afterInstall.then(() => settled.push("after install"));
     await elapse(3_000);
     expect(settled).toEqual([]);
-    expect(fs.existsSync(cloud.codexPath)).toBe(false);
+    expect(fs.existsSync(cloud.grokPath)).toBe(false);
 
     if (start === "signed_out") {
       // The account signs in (the brain's `onSignedIn` asks the ADE Cloud answer again).
@@ -1091,8 +1086,8 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const done = await drive(Promise.all([beforeInstall!, afterInstall]));
     expect(done.value).toMatchObject([{ result: "ok" }, { result: "ok" }]);
     // The origin's sign-in is written before the turn goes (access-only: the origin renews it).
-    const access = (JSON.parse(fs.readFileSync(cloud.codexPath, "utf8")) as { tokens: { access_token: string } }).tokens.access_token;
-    expect(JSON.parse(Buffer.from(access.split(".")[1]!, "base64url").toString())).toMatchObject({ n: "first" });
+    const access = (JSON.parse(fs.readFileSync(cloud.grokPath, "utf8")) as Record<string, { key?: string }>)["https://auth.x.ai"]?.key;
+    expect(access).toBe("first");
   });
 
   it("takes the renewal over on a cloud computer only past expiry + 60 s, armed by a turn that came too early, and never holds a turn past 45 s", async () => {
@@ -1101,7 +1096,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const held = new Promise<void>((resolve) => { release = resolve; });
     const cloud = await cloudComputer("cloud", relay, async (me) => {
       await held;
-      me.writeCodex(codexLogin("renewed", Date.now() + 240 * HOUR, "refresh-cloud"));
+      me.writeGrok(grokLogin("renewed", Date.now() + 240 * HOUR, "refresh-cloud"));
       return true;
     });
     startComputer(cloud);
@@ -1109,9 +1104,9 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
 
     // 20 s past expiry the owner may still renew: the turn waits, then goes, and nobody claims.
     const lines: string[] = [];
-    const early = await drive(providerLoginGate("codex", { onWait: (line) => lines.push(line) })!);
+    const early = await drive(providerLoginGate("grok", { onWait: (line) => lines.push(line) })!);
     expect(early.value).toMatchObject({ result: "owner_off", ownerLabel: "origin" });
-    expect(lines).toEqual(["Getting a fresh Codex sign-in from origin…"]);
+    expect(lines).toEqual(["Getting a fresh Grok sign-in from origin…"]);
     await cloud.vault.sync();
     expect(keyOf(relay.rows).refreshOwner).toBe("device-origin");
     expect(cloud.renewCalls).toEqual([]);
@@ -1124,17 +1119,17 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     await until(() => keyOf(relay.rows).refreshOwner === "device-cloud");
     expect(Date.now()).toBeLessThan(expiresAt + 65_000);
     await until(() => cloud.renewCalls.length > 0);
-    expect(cloud.renewCalls).toEqual(["codex"]);
+    expect(cloud.renewCalls).toEqual(["grok"]);
 
     // Two minutes past expiry a turn joins the running takeover: it still goes at 45 s.
     await elapse(expiresAt + 2 * 60_000 - Date.now());
     const turnStarted = Date.now();
-    const late = await drive(providerLoginGate("codex")!);
+    const late = await drive(providerLoginGate("grok")!);
     expect(late.value).toMatchObject({ result: "owner_off" });
     expect(late.at - turnStarted).toBeLessThanOrEqual(45_000);
-    expect(cloud.renewCalls).toEqual(["codex"]);
+    expect(cloud.renewCalls).toEqual(["grok"]);
     expect(keyOf(relay.rows).refreshOwner).toBe("device-cloud");
-    expect(refreshIn(cloud.codexPath)).not.toBe("");
+    expect(refreshIn(cloud.grokPath)).not.toBe("");
 
     // The renewal ends after the turn: capture pushes it into the origin's key, this computer the owner.
     release();
@@ -1146,7 +1141,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     expect(payload.origin.deviceId).toBe("device-origin");
     expect(payload.renewedBy).toMatchObject({ label: "cloud", cloud: true });
     expect(payload.expiresAt).toBeGreaterThan(Date.now() + 200 * HOUR);
-    expect(cloud.renewCalls).toEqual(["codex"]);
+    expect(cloud.renewCalls).toEqual(["grok"]);
   });
 
   it("lets only the claim that stands renew when two cloud computers claim at once", async () => {
@@ -1158,21 +1153,21 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     relay.freeze("device-cloudB");
     startComputer(cloudA);
     await step(100);
-    const turnA = providerLoginGate("codex")!;
+    const turnA = providerLoginGate("grok")!;
     await until(() => keyOf(relay.rows).refreshOwner === "device-cloudA");
     startComputer(cloudB);
     await step(100);
-    const turnB = providerLoginGate("codex")!;
+    const turnB = providerLoginGate("grok")!;
     await until(() => keyOf(relay.rows).refreshOwner === "device-cloudB");
     relay.thaw("device-cloudB");
     const both = await drive(Promise.all([turnA, turnB]));
     expect(both.value).toEqual([{ result: "ok" }, { result: "ok", renewedHere: true }]);
-    expect([...cloudA.renewCalls, ...cloudB.renewCalls]).toEqual(["codex"]);
-    expect(cloudB.renewCalls).toEqual(["codex"]);
+    expect([...cloudA.renewCalls, ...cloudB.renewCalls]).toEqual(["grok"]);
+    expect(cloudB.renewCalls).toEqual(["grok"]);
     await cloudB.vault.sync();
     expect(keyOf(relay.rows).refreshOwner).toBe("device-cloudB");
     // The claimant that lost keeps an access-only copy (the winner's renewed one).
-    expect(refreshIn(cloudA.codexPath)).toBe("");
+    expect(refreshIn(cloudA.grokPath)).toBe("");
   });
 
   it("writes the newer copy back on the origin after a takeover of any length, never echoes it, and claims the renewal back after the grace", async () => {
@@ -1180,28 +1175,28 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     // The cloud computer renews 20 more times (each a new family): past the lineage's 16, the item still names the origin's family.
     for (let renewal = 0; renewal < 20; renewal += 1) {
       await elapse(3_000);
-      cloud.writeCodex(codexLogin(`renewed-${renewal}`, Date.now() + (241 + renewal) * HOUR, `refresh-cloud-${renewal}`));
+      cloud.writeGrok(grokLogin(`renewed-${renewal}`, Date.now() + (241 + renewal) * HOUR, `refresh-cloud-${renewal}`));
       await cloud.sync.pass();
       await cloud.vault.sync();
     }
     expect((JSON.parse(keyOf(relay.rows).value!) as { lineage: string[] }).lineage).toHaveLength(16);
-    const modeBefore = fs.statSync(origin.codexPath).mode & 0o777;
+    const modeBefore = fs.statSync(origin.grokPath).mode & 0o777;
     // A second install with the origin's machine key (another device id) never writes it.
     const twin = await makeComputer("twin", { relay, device: "device-twin", machineKey: "machine-origin", cloud: false });
-    twin.writeCodex(fs.readFileSync(origin.codexPath, "utf8"));
-    const twinBefore = fs.readFileSync(twin.codexPath, "utf8");
+    twin.writeGrok(fs.readFileSync(origin.grokPath, "utf8"));
+    const twinBefore = fs.readFileSync(twin.grokPath, "utf8");
     await twin.vault.sync();
     await twin.sync.pass();
-    expect(fs.readFileSync(twin.codexPath, "utf8")).toBe(twinBefore);
+    expect(fs.readFileSync(twin.grokPath, "utf8")).toBe(twinBefore);
 
     // The origin wakes: the account holds a newer copy of its own sign-in; the file here is unchanged since capture.
     relay.down.delete("device-origin");
     await origin.vault.sync();
     await origin.sync.pass();
     const accountCopy = (JSON.parse(keyOf(relay.rows).value!) as { files: Array<{ data: string }> }).files[0]!.data;
-    expect(fs.readFileSync(origin.codexPath, "utf8")).toBe(accountCopy);
-    expect(fs.statSync(origin.codexPath).mode & 0o777).toBe(modeBefore);
-    const local = (await origin.sync.status("codex")).providers.find((entry) => entry.provider === "codex")!.local;
+    expect(fs.readFileSync(origin.grokPath, "utf8")).toBe(accountCopy);
+    expect(fs.statSync(origin.grokPath).mode & 0o777).toBe(modeBefore);
+    const local = (await origin.sync.status("grok")).providers.find((entry) => entry.provider === "grok")!.local;
     expect(local).toMatchObject({ state: "written_back", writtenBack: { renewedBy: "cloud" } });
 
     // No echo: later passes read the written copy back and push nothing.
@@ -1227,13 +1222,13 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     relay.down.delete("device-cloud");
     await cloud.vault.sync();
     await cloud.sync.pass();
-    expect(refreshIn(cloud.codexPath)).toBe("");
+    expect(refreshIn(cloud.grokPath)).toBe("");
   });
 
   it("never brings back a sign-in the person signed out of on the origin during a takeover", async () => {
     const { relay, origin, cloud } = await takenOver();
     // A file that stays unreadable (the CLI half way through a rewrite) is not a sign-out: the sign-in stays.
-    origin.writeCodex("{\"tokens\": {");
+    origin.writeGrok("{\"https://auth.x.ai\": {");
     relay.down.delete("device-origin");
     await origin.vault.sync();
     await origin.sync.pass();
@@ -1244,7 +1239,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     await origin.vault.sync();
     expect(keyOf(relay.rows).deleted).toBeFalsy();
     // The person signs out on the origin: the file goes. Two passes 60 s apart remove the sign-in from the account.
-    fs.rmSync(origin.codexPath);
+    fs.rmSync(origin.grokPath);
     await origin.vault.sync();
     await origin.sync.pass();
     await elapse(61_000);
@@ -1253,22 +1248,22 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     expect(keyOf(relay.rows).deleted).toBe(true);
 
     // The cloud computer's CLI renews its full copy again: it is never pushed back, and the copy leaves.
-    cloud.writeCodex(codexLogin("renewed-again", Date.now() + 300 * HOUR, "refresh-again"));
+    cloud.writeGrok(grokLogin("renewed-again", Date.now() + 300 * HOUR, "refresh-again"));
     await cloud.vault.sync();
     await cloud.sync.pass();
     await cloud.vault.sync();
     expect(keyOf(relay.rows).deleted).toBe(true);
-    expect(fs.existsSync(cloud.codexPath)).toBe(false);
+    expect(fs.existsSync(cloud.grokPath)).toBe(false);
 
     // A cloud write that crossed the removal lands after it: the origin removes it again, and writes nothing.
     await elapse(2_000);
     const row = keyOf(relay.rows);
-    relay.rows.set(`${row.scope}|${row.kind}|${row.key}`, { ...row, value: JSON.stringify({ v: 1, provider: "codex", slot: "base", class: "renewing", origin: { machineKey: "machine-origin", deviceId: "device-origin", label: "origin", platform: "linux" }, account: null, capturedAt: 1, renewedAt: 2, renewedBy: { machineKey: "machine-cloud", label: "cloud", cloud: true }, expiresAt: Date.now() + 300 * HOUR, familyHash: "0123456789abcdef", contentHash: "fedcba9876543210", files: [] }), deleted: false, updatedAt: new Date().toISOString(), writerDeviceId: "device-cloud", refreshOwner: "device-cloud" });
+    relay.rows.set(`${row.scope}|${row.kind}|${row.key}`, { ...row, value: JSON.stringify({ v: 1, provider: "grok", slot: "base", class: "renewing", origin: { machineKey: "machine-origin", deviceId: "device-origin", label: "origin", platform: "linux" }, account: null, capturedAt: 1, renewedAt: 2, renewedBy: { machineKey: "machine-cloud", label: "cloud", cloud: true }, expiresAt: Date.now() + 300 * HOUR, familyHash: "0123456789abcdef", contentHash: "fedcba9876543210", files: [] }), deleted: false, updatedAt: new Date().toISOString(), writerDeviceId: "device-cloud", refreshOwner: "device-cloud" });
     await origin.vault.sync();
     await origin.sync.pass();
     await origin.vault.sync();
     expect(keyOf(relay.rows).deleted).toBe(true);
-    expect(fs.existsSync(origin.codexPath)).toBe(false);
+    expect(fs.existsSync(origin.grokPath)).toBe(false);
   });
 
   it("keeps from_account keyed on own computers and prevents passive older-account renewals from hijacking DAEX Cloud", async () => {
@@ -1293,15 +1288,15 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     // vault key in `local.state === "from_account"` (never `null`).
     const relay = makeRelay();
     const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false });
-    owner.writeCodex(codexLogin("live", Date.now() + 240 * HOUR, "refresh-1", "new@example.test"));
+    owner.writeGrok(grokLogin("live", Date.now() + 240 * HOUR, "refresh-1", "new@example.test"));
     await owner.sync.pass();
     await owner.vault.sync();
-    const ownerKey = [...relay.rows.values()].find((row) => row.key.startsWith("codex/"))?.key ?? null;
+    const ownerKey = [...relay.rows.values()].find((row) => row.key.startsWith("grok/"))?.key ?? null;
     expect(ownerKey).toBeTruthy();
 
     const follower = await makeComputer("follower", { relay, device: "device-follower", machineKey: "machine-follower", cloud: false });
     await follower.sync.pass();
-    const followerRow = (await follower.sync.status("codex")).providers.find((entry) => entry.provider === "codex");
+    const followerRow = (await follower.sync.status("grok")).providers.find((entry) => entry.provider === "grok");
     expect(followerRow?.local.state).toBe("from_account");
     expect(followerRow?.local.key).toBe(ownerKey);
   });

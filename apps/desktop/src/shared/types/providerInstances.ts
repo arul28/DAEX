@@ -217,12 +217,10 @@ export type ProviderInstanceSettings = {
 };
 
 /**
- * Codex is the only provider that offers Auto-start. A saved switch from
- * older builds can never enable another provider in windowAutoStart.ts.
+ * No provider currently offers Auto-start. A saved switch from older builds
+ * can never enable any provider in windowAutoStart.ts.
  */
-export const AUTOSTART_WINDOW_TYPE = {
-  codex: "five_hour",
-} as const satisfies Partial<Record<ProviderInstanceProvider, UsageWindowType>>;
+export const AUTOSTART_WINDOW_TYPE = {} as const satisfies Partial<Record<ProviderInstanceProvider, UsageWindowType>>;
 
 export type AutoStartProvider = keyof typeof AUTOSTART_WINDOW_TYPE;
 

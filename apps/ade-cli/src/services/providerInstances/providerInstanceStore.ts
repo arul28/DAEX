@@ -1099,9 +1099,13 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
 
   /** A provider's settings as every reader sees them: defaults, saved values, and the read-only removal flag. */
   function settingsOf(provider: ProviderInstanceProvider, file: RegistryFile): ProviderInstanceSettings {
+    const saved = file.settings[provider] ?? {};
     return {
       ...DEFAULT_PROVIDER_INSTANCE_SETTINGS,
-      ...(file.settings[provider] ?? {}),
+      ...saved,
+      // OpenAI Terms §3.1: never auto-balance Codex chats; Auto-start is retired.
+      ...(provider === "codex" ? { smartBalance: false } : {}),
+      autoStartWindows: false,
       ...(ownLoginRemovedIn(provider, file) ? { ownLoginRemoved: true } : {}),
     };
   }
@@ -1164,9 +1168,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     const file = readFile();
     const current = { ...DEFAULT_PROVIDER_INSTANCE_SETTINGS, ...(file.settings[resolved] ?? {}) };
     const next: ProviderInstanceSettings = {
-      smartBalance: typeof settings?.smartBalance === "boolean" ? settings.smartBalance : current.smartBalance,
-      autoStartWindows:
-        typeof settings?.autoStartWindows === "boolean" ? settings.autoStartWindows : current.autoStartWindows,
+      smartBalance: resolved === "codex"
+        ? false
+        : (typeof settings?.smartBalance === "boolean" ? settings.smartBalance : current.smartBalance),
+      autoStartWindows: false,
     };
     file.settings[resolved] = next;
     writeFile(file);

@@ -709,7 +709,7 @@ describe("a cloud chat launch's model", () => {
     // A Custom provider (or route) says where the model runs; the launch still names the model.
     ["a preset with no model", {
       model: "",
-      presetId: encodeRoutePresetId({ harness: "codex", source: { kind: "subscription", provider: "codex" }, model: "openai/gpt-6-luna" }),
+      presetId: encodeRoutePresetId({ harness: "codex", source: { kind: "subscription", provider: "grok" }, model: "xai/grok-4-6" }),
     }],
   ])("refuses %s: ADE never picks one", async (_label, create) => {
     await expect(savedModel(create)).rejects.toThrow(/Send model/);

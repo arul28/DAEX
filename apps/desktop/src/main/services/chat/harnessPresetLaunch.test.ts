@@ -312,12 +312,12 @@ describe("buildKeySourceLaunch", () => {
     expect(result).toMatchObject({ status: "unsupported", unsupported: expect.stringMatching(/Unable to secure Windows path/) });
 
     const subscriptionResult = resolveHarnessPresetPlan(
-      preset({ harness: "codex", source: { kind: "subscription", provider: "codex" } }),
+      preset({ harness: "codex", source: { kind: "subscription", provider: "grok" } }),
       deps({
         platform: "win32",
         currentWindowsUser: "ADEBOX\\arul",
         aclRunner: () => ({ status: 1, stderr: "access denied" }),
-        readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "oai" }),
+        readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }),
       }),
     );
     expect(subscriptionResult).toMatchObject({ status: "unsupported", unsupported: expect.stringMatching(/Unable to secure Windows path/) });
@@ -361,9 +361,9 @@ describe("resolveCredentialForLaunch — a key with no preset", () => {
         readPresets: () => [preset({
           id: "hp_subscription",
           harness: "codex",
-          source: { kind: "subscription", provider: "codex" },
+          source: { kind: "subscription", provider: "grok" },
         })],
-        readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "oai" }),
+        readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }),
       }),
     );
     expect(subscriptionPreview.status).toBe("ready");
@@ -475,6 +475,16 @@ describe("resolveHarnessPresetPlan — unsupported sources", () => {
         readProxyConnection: liveProxy,
       },
       /only works in Claude Code/],
+    ["a stale Codex subscription even with a working proxy",
+      { harness: "claude", source: { kind: "subscription", provider: "codex" } as never },
+      { readProxyConnection: liveProxy }, /only works in Codex/],
+    ["a Codex account in another harness",
+      { harness: "claude", source: { kind: "account", provider: "codex", instanceId: "work" } },
+      {
+        resolveInstance: () => ({ id: "work", provider: "codex", configHome: "/tmp/codex" }),
+        readProxyConnection: liveProxy,
+      },
+      /only works in Codex/],
     ["a removed account",
       { source: { kind: "account", provider: "claude", instanceId: "gone" } },
       { resolveInstance: () => null },
@@ -503,10 +513,9 @@ describe("resolveHarnessPresetPlan — unsupported sources", () => {
 describe("resolveHarnessPresetPlan — subscription source", () => {
 
   it.each([
-    ["grok", "grok-4"],
     ["droid", "deepseek/deepseek-r1"],
     ["qwen", "qwen3-coder-plus"],
-  ] as const)("routes a Codex subscription through the proxy in %s", (harness, model) => {
+  ] as const)("routes a Grok subscription through the proxy in %s", (harness, model) => {
     const proxyDir = path.join(adeHome, "proxy");
     fs.mkdirSync(proxyDir, { recursive: true });
     fs.writeFileSync(path.join(proxyDir, "state.json"), JSON.stringify({
@@ -518,41 +527,41 @@ describe("resolveHarnessPresetPlan — subscription source", () => {
     }));
     fs.writeFileSync(path.join(proxyDir, "config.yaml"),
       `api-keys:\n  - k\nauth-dir: ${path.join(proxyDir, "auth")}\n`);
-    const readProxyConnection = () => ({ port: 8123, apiKey: "k", prefix: "oai" });
+    const readProxyConnection = () => ({ port: 8123, apiKey: "k", prefix: "xai" });
     const plan = resolveHarnessPresetPlan(
-      preset({ harness, model, source: { kind: "subscription", provider: "codex" } }),
+      preset({ harness, model, source: { kind: "subscription", provider: "grok" } }),
       deps({ readProxyConnection, writeConfig: false }),
     );
 
     expect(plan.status).toBe("ready");
     if (plan.status !== "ready") throw new Error("expected a ready subscription route");
     expect(plan.route?.kind).toBe("proxy");
-    expect(plan.model).toContain("oai/");
+    expect(plan.model).toContain("xai/");
     expect(plan.model).toContain(model);
   });
 
   it("builds Claude's gateway env from the proxy connection", () => {
     const plan = resolveHarnessPresetPlan(
-      preset({ model: "gpt-5", source: { kind: "subscription", provider: "codex" } }),
-      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "oai" }) }),
+      preset({ model: "grok-4.6", source: { kind: "subscription", provider: "grok" } }),
+      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }) }),
     );
     if (plan.status !== "ready") throw new Error("expected ready");
     expect(plan.env.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:8123");
     expect(plan.env.ANTHROPIC_AUTH_TOKEN).toBe("proxy-key");
     // The proxy routes by a prefixed id, so the launch model is the proxy's
     // spelling, not the preset's raw one.
-    expect(plan.model).toBe("oai/gpt-5");
-    expect(plan.env.ANTHROPIC_MODEL).toBe("oai/gpt-5");
+    expect(plan.model).toBe("xai/grok-4.6");
+    expect(plan.env.ANTHROPIC_MODEL).toBe("xai/grok-4.6");
   });
 
   it("writes Codex's proxy provider into a preset-owned CODEX_HOME", () => {
     const plan = resolveHarnessPresetPlan(
       preset({
         harness: "codex",
-        model: "gpt-5.3-codex",
-        source: { kind: "subscription", provider: "codex" },
+        model: "grok-4.6",
+        source: { kind: "subscription", provider: "grok" },
       }),
-      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "oai" }) }),
+      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }) }),
     );
     if (plan.status !== "ready") throw new Error("expected ready");
     const home = presetConfigHome(adeHome, "hp_1");
@@ -568,15 +577,15 @@ describe("resolveHarnessPresetPlan — subscription source", () => {
     const plan = resolveHarnessPresetPlan(
       preset({
         harness: "opencode",
-        model: "gpt-5",
-        source: { kind: "subscription", provider: "codex" },
+        model: "grok-4.6",
+        source: { kind: "subscription", provider: "grok" },
       }),
-      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "oai" }) }),
+      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }) }),
     );
     if (plan.status !== "ready") throw new Error("expected ready");
     expect(plan.openCodeProvider?.id).toBe("ade-proxy");
     expect(plan.openCodeProvider?.block.options.baseURL).toBe("http://127.0.0.1:8123/v1");
-    expect(Object.keys(plan.openCodeProvider?.block.models ?? {})).toEqual(["oai/gpt-5"]);
+    expect(Object.keys(plan.openCodeProvider?.block.models ?? {})).toEqual(["xai/grok-4.6"]);
     expect(plan.env.OPENCODE_CONFIG).toBe(path.join(adeHome, "provider-homes", "preset", "hp_1", "opencode.json"));
     expect(JSON.parse(fs.readFileSync(plan.env.OPENCODE_CONFIG!, "utf8"))).toMatchObject({
       provider: { "ade-proxy": { options: { apiKey: "proxy-key" } } },
@@ -603,20 +612,21 @@ describe("defaultReadProxyConnection", () => {
     fs.writeFileSync(path.join(adeHome, "proxy", "auth", name), JSON.stringify(file));
   }
 
-  it("refuses a stale enabled Claude subscription file", () => {
+  it("refuses stale enabled Claude and Codex subscription files", () => {
     writeProxyState({ port: 9000, pid: process.pid, startedAt: Date.now(), healthyAt: Date.now() });
     writeProxyConfig();
-    writeAuthFile("a.json", { id: "a", provider: "codex", prefix: "oai" });
+    writeAuthFile("a.json", { id: "a", provider: "codex", prefix: "oai", disabled: false });
     writeAuthFile("b.json", { id: "b", provider: "claude", prefix: "anth", disabled: false });
     expect(defaultReadProxyConnection(adeHome)("claude" as never)).toEqual({ reason: "login-not-lent" });
+    expect(defaultReadProxyConnection(adeHome)("codex" as never)).toEqual({ reason: "login-not-lent" });
   });
 
   it("does not follow an auth-dir outside the ADE-owned proxy tree", () => {
     const outsideAuthDir = path.join(adeHome, "outside-auth");
     fs.mkdirSync(outsideAuthDir, { recursive: true });
     fs.writeFileSync(
-      path.join(outsideAuthDir, "codex.json"),
-      JSON.stringify({ id: "outside", provider: "codex", prefix: "stolen" }),
+      path.join(outsideAuthDir, "grok.json"),
+      JSON.stringify({ id: "outside", ade_provider: "grok", prefix: "stolen" }),
     );
     writeProxyState({ port: 9000, pid: process.pid, startedAt: Date.now(), healthyAt: Date.now() });
     fs.mkdirSync(path.join(adeHome, "proxy"), { recursive: true });
@@ -626,17 +636,17 @@ describe("defaultReadProxyConnection", () => {
     );
 
     // The login outside ADE's tree is never read, so nothing is lent.
-    expect(defaultReadProxyConnection(adeHome)("codex")).toEqual({ reason: "login-not-lent" });
+    expect(defaultReadProxyConnection(adeHome)("grok")).toEqual({ reason: "login-not-lent" });
   });
 
   it("reads the port, key and prefix off disk without touching the network", () => {
     writeProxyState({ port: 9000, pid: process.pid, startedAt: Date.now(), healthyAt: Date.now() });
     writeProxyConfig();
-    writeAuthFile("a.json", { id: "a", provider: "codex", prefix: "anth" });
-    expect(defaultReadProxyConnection(adeHome)("codex")).toEqual({
+    writeAuthFile("a.json", { id: "a", ade_provider: "grok", prefix: "xai" });
+    expect(defaultReadProxyConnection(adeHome)("grok")).toEqual({
       port: 9000,
       apiKey: "k",
-      prefix: "anth",
+      prefix: "xai",
     });
   });
 
@@ -645,9 +655,9 @@ describe("defaultReadProxyConnection", () => {
     writeProxyConfig();
     fs.mkdirSync(path.join(adeHome, "proxy", "auth"), { recursive: true });
     fs.writeFileSync(path.join(adeHome, "proxy", "auth", "broken.json"), "{not json");
-    writeAuthFile("good.json", { id: "a", provider: "codex", prefix: "anth" });
-    const result = defaultReadProxyConnection(adeHome)("codex");
-    expect(result && "prefix" in result ? result.prefix : null).toBe("anth");
+    writeAuthFile("good.json", { id: "a", ade_provider: "grok", prefix: "xai" });
+    const result = defaultReadProxyConnection(adeHome)("grok");
+    expect(result && "prefix" in result ? result.prefix : null).toBe("xai");
   });
 
   it.each<[string, Record<string, unknown> | null]>([
@@ -662,8 +672,8 @@ describe("defaultReadProxyConnection", () => {
   ])("reports %s as stopped", (_label, state) => {
     if (state) writeProxyState(state);
     writeProxyConfig();
-    writeAuthFile("a.json", { id: "a", provider: "codex", prefix: "anth" });
-    expect(defaultReadProxyConnection(adeHome)("codex")).toEqual({ reason: "proxy-stopped" });
+    writeAuthFile("a.json", { id: "a", ade_provider: "grok", prefix: "xai" });
+    expect(defaultReadProxyConnection(adeHome)("grok")).toEqual({ reason: "proxy-stopped" });
   });
 
   it("uses the bounded loopback probe and refreshes a stale health stamp", async () => {
@@ -688,12 +698,12 @@ describe("defaultReadProxyConnection", () => {
         healthyAt: staleHealthyAt,
       });
       writeProxyConfig();
-      writeAuthFile("a.json", { id: "a", provider: "codex", prefix: "anth" });
+      writeAuthFile("a.json", { id: "a", ade_provider: "grok", prefix: "xai" });
 
-      expect(defaultReadProxyConnection(adeHome)("codex")).toEqual({
+      expect(defaultReadProxyConnection(adeHome)("grok")).toEqual({
         port,
         apiKey: "k",
-        prefix: "anth",
+        prefix: "xai",
       });
       const refreshed = JSON.parse(fs.readFileSync(path.join(adeHome, "proxy", "state.json"), "utf8")) as {
         healthyAt?: number;

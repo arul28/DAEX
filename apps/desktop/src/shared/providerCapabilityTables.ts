@@ -210,7 +210,7 @@ export const PROVIDER_RATE_LIMIT_RECOVERY: Readonly<Record<ProviderId, Support>>
     via: "Copilot SDK `onAutoModeSwitchRequest` with `autoModeRecovery` (the running turn continues on Auto) where the runtime acknowledges `capabilities.ui.autoModeRecovery`, else the older switch for the next messages. DAEX never answers `yes_always`, which would set Copilot's own `continueOnAutoMode`.",
   },
   devin: NO_RATE_LIMIT_RECOVERY,
-  // Account moves are Claude and Codex only (`readUsageLimitAlternate`), and
+  // Account moves are Claude only (`readUsageLimitAlternate`), and
   // Google does not support automated account rotation on consumer plans
   // (antigravity.google/docs/faq), so this one says so.
   antigravity: none("Has no switch to another model when a request hits a rate limit; the turn ends with the limit. DAEX never moves an Antigravity chat to another account."),

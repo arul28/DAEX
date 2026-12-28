@@ -28,7 +28,7 @@ import { isCodexAccountKey } from "./providerLoginCodexAccounts";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
 import { readBackLoginHashes, removeLocalLogins, restoreLocalLoginFiles, snapshotLocalLoginFiles, type LocalLoginFileBackup } from "./providerLoginApply";
 import { countProviderLoginInUse, notifyProviderLoginPass, notifyProviderLoginsChanged } from "./providerLoginHooks";
-import { PROVIDER_LOGIN_VAULT_KIND, carriedFileBytes, parseProviderLoginKey, readProviderLoginPayload, shortHash, type ProviderLoginMachine } from "./providerLoginPayload";
+import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, readProviderLoginPayload, shortHash, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
 import { OFF_MESSAGES, PROVIDER_NAMES, STABLE_AGE_MS, clearLocalSlotsForPlace, delay, type ProviderLoginVault, type SyncShared } from "./providerLoginSyncShared";
 import { STUCK_MESSAGES, loginRows, type TurnedOn, type WhereParts } from "./providerLoginWhere";
@@ -460,11 +460,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
 
   /** How to end one copy's login at its provider; null when DAEX can't (another provider, an unreadable copy). */
   function loginToEnd(provider: ProviderLoginProvider, copy: ReturnType<typeof readProviderLoginPayload>): { id: string; end: () => Promise<boolean> } | null {
-    if (provider === "codex") {
-      const file = copy?.files.find((entry) => entry.rel === "auth.json");
-      const bytes = file ? carriedFileBytes(file) : null;
-      return bytes && deps.endCodexLogin ? { id: shortHash(bytes), end: () => deps.endCodexLogin!(bytes) } : null;
-    }
     if (provider === "opencode") {
       const row = copy?.parts?.openCodeCredential;
       const value = isRecord(row) && isRecord(row.value) ? row.value : null;
@@ -616,24 +611,9 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       return await answer(change);
     },
 
-    /** "Sign out" of one Codex account here (`signOutOfSharedLogin`). */
-    async signOutHere(instanceId: string): Promise<boolean> {
-      if (deps.cloudComputer || deps.staticOff) return false;
-      const at = await ready("codex");
-      if ("result" in at) {
-        // Not known now whether others have a copy: a logout could end theirs.
-        const off = await captureOffReason();
-        if (off === "ade_cloud_unknown" || off === "vault_unavailable" || !off) throw new Error(at.message);
-        return false;
-      }
-      const { vault, state } = at;
-      const key = [...presentKeys(state)].find((entry) => entry.startsWith("codex/")
-        && (jobs.codexAccounts?.instanceOf(state, new Set([entry])) ?? "codex") === instanceId);
-      const keys = key ? keysOfAccount(vault, state, "codex", key) : [];
-      if (!keys.length) return false;
-      const change = await turnOff(at, "codex", keys, true);
-      if (change.result === "failed") throw new Error(change.message);
-      return true;
+    /** Codex logins are never shared across computers, so local logout owns sign-out. */
+    async signOutHere(_instanceId: string): Promise<boolean> {
+      return false;
     },
 
     /** "Use it on", before a sign-in here. */

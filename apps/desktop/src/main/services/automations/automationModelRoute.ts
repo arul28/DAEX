@@ -16,7 +16,7 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
   const presetId = config.presetId?.trim();
   // A provider-card row is named <harness>:<credential id>:<model>.
   // Older drafts retained that row id but dropped the picker selection.
-  const legacy = !presetId && !config.credentialId ? /^claude:([^:]+):(.+)$/.exec(modelId) : null;
+  const legacy = !presetId && !config.credentialId ? /^(?:claude|codex):([^:]+):(.+)$/.exec(modelId) : null;
   const credentialId = config.credentialId?.trim() || legacy?.[1];
   if (!presetId && !credentialId) return null;
   if (presetId && credentialId) throw new AdeExpectedError("Choose either a custom provider or an API key.", "user");

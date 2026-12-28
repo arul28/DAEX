@@ -1,4 +1,5 @@
-export type SubscriptionProxyProvider = "codex";
+/** Direct proxy sign-in is retired for Claude and Codex; kept as string for legacy wire compatibility. */
+export type SubscriptionProxyProvider = string;
 
 export type SubscriptionProxyLogin = {
   loginId: string;

@@ -585,37 +585,57 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
         }
         instanceId = instance.id;
       } else if (step.account?.kind === "most_room") {
-        const signedIn = store.list(provider).filter((instance) => instance.signedIn && !instance.sameLoginAs && live(instance.id));
-        let picked: string | null = null;
-        const usage = deps.getAccountUsage();
-        if (usage && signedIn.length > 1) {
-          const snapshot = usage.getUsageSnapshot();
-          const windowsByAccountId = new Map<string, UsageWindow[]>();
-          for (const window of snapshot.windows ?? []) {
-            if (window.provider !== provider || !window.accountId) continue;
-            windowsByAccountId.set(window.accountId, [...(windowsByAccountId.get(window.accountId) ?? []), window]);
+        // OpenAI Terms §3.1 prohibit rotating Codex accounts to bypass usage limits:
+        // a legacy `most_room` Codex step stays on the default account only.
+        if (provider === "codex") {
+          const defaultId = deps.currentDefaultInstanceId(provider) ?? null;
+          const instance = defaultId ? readInstance(defaultId) : null;
+          if (!instance?.signedIn) return skip("account_signed_out", `${usageLimitResumeProviderLabel(provider)} is not signed in on this machine`);
+          instanceId = instance.id;
+        } else {
+          const signedIn = store.list(provider).filter((instance) => instance.signedIn && !instance.sameLoginAs && live(instance.id));
+          let picked: string | null = null;
+          const usage = deps.getAccountUsage();
+          if (usage && signedIn.length > 1) {
+            const snapshot = usage.getUsageSnapshot();
+            const windowsByAccountId = new Map<string, UsageWindow[]>();
+            for (const window of snapshot.windows ?? []) {
+              if (window.provider !== provider || !window.accountId) continue;
+              windowsByAccountId.set(window.accountId, [...(windowsByAccountId.get(window.accountId) ?? []), window]);
+            }
+            picked = pickAlternateInstanceForLimitedChat({
+              provider,
+              // Blocks nothing: the limited account is already filtered out.
+              currentInstanceId: "\u0000none",
+              instances: signedIn,
+              accounts: (snapshot.accounts ?? []).filter((account) => account.provider === provider),
+              windowsByAccountId,
+              nowMs,
+              loadByInstanceId: usage.getAccountBalanceLoad(provider),
+            })?.instanceId ?? null;
           }
-          picked = pickAlternateInstanceForLimitedChat({
-            provider,
-            // Blocks nothing: the limited account is already filtered out.
-            currentInstanceId: "\u0000none",
-            instances: signedIn,
-            accounts: (snapshot.accounts ?? []).filter((account) => account.provider === provider),
-            windowsByAccountId,
-            nowMs,
-            loadByInstanceId: usage.getAccountBalanceLoad(provider),
-          })?.instanceId ?? null;
+          // No reading to rank by: the default account when it is free, else any free one.
+          const defaultId = deps.currentDefaultInstanceId(provider);
+          picked ??= signedIn.find((instance) => instance.id === defaultId)?.id ?? signedIn[0]?.id ?? null;
+          if (!picked) return skip("no_account_with_room", `no other ${usageLimitResumeProviderLabel(provider)} account has room`);
+          instanceId = picked;
         }
-        // No reading to rank by: the default account when it is free, else any free one.
-        const defaultId = deps.currentDefaultInstanceId(provider);
-        picked ??= signedIn.find((instance) => instance.id === defaultId)?.id ?? signedIn[0]?.id ?? null;
-        if (!picked) return skip("no_account_with_room", `no other ${usageLimitResumeProviderLabel(provider)} account has room`);
-        instanceId = picked;
       } else {
         const defaultId = deps.currentDefaultInstanceId(provider) ?? null;
         const instance = defaultId ? readInstance(defaultId) : null;
         if (!instance?.signedIn) return skip("account_signed_out", `${usageLimitResumeProviderLabel(provider)} is not signed in on this machine`);
         instanceId = instance.id;
+      }
+      // OpenAI Terms §3.1: never rotate a limited Codex chat onto a different Codex account.
+      if (
+        provider === "codex"
+        && managed.session.provider === "codex"
+        && failure === null
+      ) {
+        const currentId = managed.session.instanceId ?? deps.currentDefaultInstanceId("codex") ?? null;
+        if (currentId && instanceId && instanceId !== currentId) {
+          return skip("unavailable", "DAEX does not automatically rotate Codex chats between accounts on usage limits");
+        }
       }
     }
     const blocked = fallbackRunSkip({ provider, instanceId, modelKey, limitedKey, limitedModelKey, limited: state.limited, nowMs, failure });

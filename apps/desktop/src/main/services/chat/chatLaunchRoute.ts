@@ -128,6 +128,8 @@ export function crossMachineRouteFor(args: {
     instanceId?: string | null;
     /** The signed-in email of `instanceId` on the source machine, when known. */
     accountEmail?: string | null;
+    /** The provider-level account/workspace id of `instanceId` on the source machine, when known. */
+    accountId?: string | null;
   };
   targetProvider: string;
   targetModelId: string;
@@ -153,8 +155,11 @@ export function crossMachineRouteFor(args: {
   }
   if (instanceId && (source.provider === "claude" || source.provider === "codex")) {
     const email = source.accountEmail?.trim() || null;
+    const accountId = source.accountId?.trim() || null;
     const label = `${source.provider === "claude" ? "Claude" : "Codex"} account · ${email ?? instanceId}`;
-    return sameProvider ? { label, account: { email } } : { label, dropped: true };
+    return sameProvider
+      ? { label, account: { email, ...(accountId ? { accountId } : {}) } }
+      : { label, dropped: true };
   }
   return null;
 }
@@ -170,8 +175,12 @@ export function readCrossMachineRoute(value: unknown): AgentChatCrossMachineRout
   const presetId = text(raw.presetId, 2_000);
   const snapshot = presetId ? normalizeHarnessPreset(raw.presetSnapshot) : null;
   const credentialId = text(raw.credentialId, 200);
-  const account = raw.account && typeof raw.account === "object"
-    ? { email: text((raw.account as Record<string, unknown>).email, 320) ?? null }
+  const rawAccount = raw.account && typeof raw.account === "object"
+    ? raw.account as Record<string, unknown>
+    : null;
+  const accountId = rawAccount ? text(rawAccount.accountId, 200) : undefined;
+  const account = rawAccount
+    ? { email: text(rawAccount.email, 320) ?? null, ...(accountId ? { accountId } : {}) }
     : null;
   return {
     label,

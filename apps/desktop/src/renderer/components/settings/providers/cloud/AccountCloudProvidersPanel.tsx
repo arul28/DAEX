@@ -25,7 +25,7 @@ import { BRAND } from "../../../../../shared/brand";
 import "../../ProvidersSection.css";
 
 /** These logins stay on the computer they were made on, so one made here would not reach the next chat. */
-const STAYS_ON_ITS_COMPUTER: ReadonlySet<string> = new Set(["copilot", "muse"]);
+const STAYS_ON_ITS_COMPUTER: ReadonlySet<string> = new Set(["claude", "codex", "copilot", "muse"]);
 /** After a sign-in, when to read the account again: the computer saves the login there within a minute. */
 const SAVED_READS_MS = [3_000, 12_000, 30_000, 60_000];
 const SAVED_WINDOW_MS = SAVED_READS_MS[SAVED_READS_MS.length - 1]!;
@@ -315,9 +315,19 @@ function accountTile(
   facts: { signIn: CloudAccountSignIn | null; carried: boolean; signedInOn: string | null; read: boolean; vaultUnknown: boolean; sharingOff: boolean },
 ): AccountTile {
   const kind = provider.remoteSignIn;
-  const key = kind === "api_key";
+  const key = kind === "api_key" || provider.provider === "codex";
   if (facts.signIn?.saved && (key || !facts.sharingOff)) {
     return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
+  }
+  if (provider.provider === "codex") {
+    return {
+      state: "unknown",
+      chipLabel: null,
+      chipTone: undefined,
+      fact: "Signs in on each cloud computer, or save an OpenAI API key",
+      key: true,
+      signsIn: false,
+    };
   }
   if (facts.carried) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: "Sign-in saved to your account", key, signsIn: false };
   if (facts.signedInOn && !facts.sharingOff) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: `Signed in on ${facts.signedInOn}`, key, signsIn: false };

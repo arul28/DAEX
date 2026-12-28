@@ -148,12 +148,18 @@ export const CLAUDE_PASS_VAULT_KIND = "provider_login";
 export const LEGACY_CLAUDE_SIGN_IN_KEY = "cloud-claude-token";
 
 export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Sign in to Claude Code on each computer.";
+export const CODEX_LOGIN_CARRY_RETIRED = "Codex logins are no longer shared across computers. Sign in to Codex on each computer.";
 
 /** Only sign-in records are retired. An API key or unrelated secret may also be named claude. */
 export function isRetiredClaudeSignIn(kind: string, key: string): boolean {
   if (kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("claude/")) return true;
   return (kind === CLAUDE_PASS_VAULT_KIND || kind === CLOUD_SIGN_IN_KEY_KIND)
     && (key.startsWith(CLAUDE_PASS_KEY_PREFIX) || key === LEGACY_CLAUDE_SIGN_IN_KEY || key === "claude");
+}
+
+/** Codex/ChatGPT subscription logins (`provider_login` `codex/...`) are retired. Saved OpenAI API keys (`integration`/`provider_api_key`) remain supported. */
+export function isRetiredCodexSignIn(kind: string, key: string): boolean {
+  return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("codex/");
 }
 
 /** The old Claude key remains addressable for removal. */

@@ -3,16 +3,20 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentChatEvent, AgentChatSession } from "../../../shared/types";
-import { UNATTENDED_CLAUDE_NOTICE } from "../../../shared/unattendedModel";
+import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
 import { createChatSpendCapGate, type RefusedSend } from "./chatSpendCapGate";
 
-describe("unattended Claude turns without a spend cap", () => {
+describe("unattended Claude and Codex turns without a spend cap", () => {
   function setup(env: NodeJS.ProcessEnv = {}, launchEnv?: NodeJS.ProcessEnv, laneWorktreePath?: string) {
     const events: AgentChatEvent[] = [];
     const gate = createChatSpendCapGate({
       check: null,
       logger: { info: vi.fn(), warn: vi.fn() },
-      env: { CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), "absent-claude-config"), ...env },
+      env: {
+        CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), "absent-claude-config"),
+        CODEX_HOME: path.join(os.tmpdir(), "absent-codex-home"),
+        ...env,
+      },
       resolveLaunchPlan: () => launchEnv ? { env: launchEnv } : null,
       lookupInstance: () => null,
       emitEvent: (_, event) => events.push(event),
@@ -32,19 +36,66 @@ describe("unattended Claude turns without a spend cap", () => {
       expect(await turn(fields)).toBe(UNATTENDED_CLAUDE_NOTICE);
       expect(events.at(-1)).toMatchObject({ type: "done", status: "failed" });
     }
+    for (const fields of [
+      { provider: "codex", surface: "automation" },
+      { provider: "codex", surface: "work", automationRunId: "run" },
+      { provider: "codex", identityKey: "cto" },
+    ] as const) {
+      expect(await turn(fields)).toBe(UNATTENDED_CODEX_NOTICE);
+      expect(events.at(-1)).toMatchObject({ type: "done", status: "failed" });
+    }
     expect(await turn({ surface: "work" })).toBeNull();
-    expect(await turn({ identityKey: "cto", provider: "codex" })).toBeNull();
+    expect(await turn({ provider: "codex", surface: "work" })).toBeNull();
+    expect(await turn({ identityKey: "cto", provider: "grok" })).toBeNull();
   });
 
-  it("leaves a normal chat and its own waits, loops and cron turns on native Claude", async () => {
+  it("leaves a normal chat and its own waits, loops and cron turns on native Claude and Codex", async () => {
     const { turn, events } = setup();
-    for (const kind of ["wakeup", "loop", "cron"] as const) {
-      expect(await turn({ surface: "work" }, {
-        text: "Continue",
-        metadata: { scheduledWake: { scheduleId: "schedule", kind, firedAt: new Date().toISOString() } },
-      })).toBeNull();
+    for (const provider of ["claude", "codex"] as const) {
+      for (const kind of ["wakeup", "loop", "cron"] as const) {
+        expect(await turn({ provider, surface: "work" }, {
+          text: "Continue",
+          metadata: { scheduledWake: { scheduleId: "schedule", kind, firedAt: new Date().toISOString() } },
+        })).toBeNull();
+      }
     }
     expect(events).toEqual([]);
+  });
+
+  it("allows Codex unattended turns with API keys or non-OpenAI base URLs and refuses ChatGPT OAuth", async () => {
+    for (const env of [
+      { OPENAI_API_KEY: "sk-proj-test" },
+      { ADE_PRESET_OPENAI_API_KEY: "sk-proj-preset" },
+      { ADE_PRESET_API_KEY: "sk-openrouter-preset" },
+      { OPENAI_BASE_URL: "https://openrouter.ai/api/v1" },
+    ]) {
+      expect(await setup(env).turn({ provider: "codex", identityKey: "cto" })).toBeNull();
+    }
+    expect(await setup({ OPENAI_BASE_URL: "https://api.openai.com/v1" }).turn({ provider: "codex", surface: "automation" }))
+      .toBe(UNATTENDED_CODEX_NOTICE);
+    expect(await setup({ OPENAI_BASE_URL: "https://chatgpt.com/backend-api/codex" }).turn({ provider: "codex", surface: "automation" }))
+      .toBe(UNATTENDED_CODEX_NOTICE);
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-auth-"));
+    try {
+      const codexHome = path.join(root, ".codex");
+      fs.mkdirSync(codexHome);
+      fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-key-only" }));
+      expect(await setup({ CODEX_HOME: codexHome }).turn({ provider: "codex", identityKey: "cto" })).toBeNull();
+
+      // OAuth tokens in auth.json without an API key are refused even if OPENAI_API_KEY is empty.
+      fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({
+        OPENAI_API_KEY: "",
+        tokens: { access_token: "oauth-token", refresh_token: "oauth-refresh" },
+      }));
+      expect(await setup({ CODEX_HOME: codexHome }).turn({ provider: "codex", identityKey: "cto" })).toBe(UNATTENDED_CODEX_NOTICE);
+
+      // A custom non-OpenAI base_url in config.toml allows unattended runs.
+      fs.writeFileSync(path.join(codexHome, "config.toml"), 'model_provider = "custom"\nbase_url = "https://gateway.example.org/v1"\n');
+      expect(await setup({ CODEX_HOME: codexHome }).turn({ provider: "codex", surface: "automation" })).toBeNull();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("uses the executing lane and launch config for Claude key helpers without running them or allowing explicit OAuth", async () => {

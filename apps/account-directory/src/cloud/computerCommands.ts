@@ -489,13 +489,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             names.join()
             code = proc.wait()
             served["code"] = max(served["code"], code if code >= 0 else 128 - code)
-        # Claude signs in separately on each computer. Limit these globs to
-        # the config root so even projects/-repo-credentials keeps its history.
-        # The root .claude.json can advertise an oauthAccount without credentials.
-        # Managed provider homes go only through pack_history's explicit list.
+        # Claude and Codex sign in separately on each computer. Limit these globs
+        # to their config roots so projects/-repo-credentials and .codex/sessions/
+        # (and archived_sessions/) keep their history. The root .claude.json can
+        # advertise an oauthAccount without credentials. Managed provider homes
+        # go only through pack_history's explicit list.
         send_tar(EXCLUDE, ["."], [
             "--anchored", "--no-wildcards-match-slash",
             "--exclude=./.claude.json", "--exclude=./.claude/.credentials.json", "--exclude=./.claude/*credentials*", "--exclude=./.claude/*oauth*",
+            "--exclude=./.codex/auth.json", "--exclude=./.codex/*auth*", "--exclude=./.codex/*credentials*",
             "--no-anchored", "--wildcards-match-slash",
         ])
         for data in ("./.ade/project-data", "./.daex/project-data"):

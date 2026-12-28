@@ -43,11 +43,11 @@ function makeFile(overrides: Partial<CliProxyApiAuthFile> = {}): CliProxyApiAuth
 }
 
 const connection: ProxySubscriptionProviderConnection = {
-  provider: "codex",
+  provider: "grok",
   port: 43123,
   apiKey: "proxy-api-key",
   prefix: "sub-ab12cd34",
-  model: "gpt-5",
+  model: "grok-4.6",
 };
 
 /**
@@ -81,9 +81,11 @@ describe("proxy action handlers", () => {
     });
   });
 
-  it("uses the mocked management client for status, OAuth, logout, and disable", async () => {
-    let clock = 0;
-    let files: CliProxyApiAuthFile[] = [];
+  it("disables legacy Claude/Codex logins on start, refuses proxy sign-in/re-enable, and keeps logout", async () => {
+    const files: CliProxyApiAuthFile[] = [
+      makeFile({ id: "codex-old", provider: "codex", disabled: false }),
+      makeFile({ id: "claude-old", provider: "claude", disabled: false }),
+    ];
     const status = makeStatus();
     const supervisor = {
       getStatus: vi.fn(() => status),
@@ -92,54 +94,38 @@ describe("proxy action handlers", () => {
     };
     const management = {
       listAuthFiles: vi.fn(async () => files),
-      getAuthUrl: vi.fn(async () => ({
-        status: "ok",
-        url: "https://login.example.test/codex",
-        state: "oauth-state",
-      })),
-      getAuthStatus: vi.fn()
-        .mockResolvedValueOnce({ status: "wait" })
-        .mockResolvedValueOnce({ status: "ok" }),
+      getAuthUrl: vi.fn(async () => ({ status: "error", error: "retired" })),
+      getAuthStatus: vi.fn(async () => ({ status: "ok" })),
       deleteAuthFile: vi.fn(async () => ({ status: "ok" })),
       patchAuthFileFields: vi.fn(async () => ({ status: "ok" })),
-      setAuthFileStatus: vi.fn(async () => ({ status: "ok" })),
+      setAuthFileStatus: vi.fn(async ({ name, disabled }: { name: string; disabled: boolean }) => {
+        const hit = files.find((f) => f.id === name);
+        if (hit) hit.disabled = disabled;
+        return { status: "ok" };
+      }),
     };
-    const openedUrls: string[] = [];
     const service = createProxyService({
       supervisor,
       managementClientFactory: () => management,
-      openExternal: (url) => { openedUrls.push(url); },
-      now: () => clock,
-      sleep: async () => { clock += 1_000; },
     });
     const actions = createProxyActionDomainService(service);
 
-    expect(await actions.status()).toMatchObject({
+    expect(await actions.ensureRunning()).toMatchObject({
       installed: true,
       running: true,
       port: 43123,
       version: "7.3.7",
-      logins: [],
     });
+    expect(management.setAuthFileStatus).toHaveBeenCalledWith({ name: "codex-old", disabled: true });
+    expect(management.setAuthFileStatus).toHaveBeenCalledWith({ name: "claude-old", disabled: true });
 
-    expect(() => actions.signIn({ provider: "claude" } as never)).toThrow();
-    const signedIn = makeFile({ id: "codex-new" });
-    files = [signedIn];
-    const login = await actions.signIn({ provider: "codex" });
-    expect(login.status).toBe("ok");
-    expect(login.login?.prefix).toMatch(/^sub-[0-9a-f]{8}$/);
-    expect(openedUrls).toEqual(["https://login.example.test/codex"]);
-    expect(management.patchAuthFileFields).toHaveBeenCalledWith({
-      name: "codex-new",
-      prefix: login.login?.prefix,
-    });
+    expect(() => actions.signIn({ provider: "claude" } as never)).toThrow(/retired/i);
+    expect(() => actions.signIn({ provider: "codex" } as never)).toThrow(/retired/i);
+    await expect(actions.setDisabled({ loginId: "codex-old", disabled: false })).rejects.toThrow(/Sign in to Codex/i);
+    await expect(actions.setDisabled({ loginId: "claude-old", disabled: false })).rejects.toThrow(/Sign in to Claude Code/i);
 
-    const disabled = await actions.setDisabled({ loginId: "codex-new", disabled: true });
-    expect(disabled).toMatchObject({ ok: true, login: { loginId: "codex-new", disabled: true } });
-    expect(management.setAuthFileStatus).toHaveBeenCalledWith({ name: "codex-new", disabled: true });
-
-    await expect(actions.signOut({ loginId: "codex-new" })).resolves.toEqual({ ok: true });
-    expect(management.deleteAuthFile).toHaveBeenCalledWith("codex-new");
+    await expect(actions.signOut({ loginId: "codex-old" })).resolves.toEqual({ ok: true });
+    expect(management.deleteAuthFile).toHaveBeenCalledWith("codex-old");
     expect(supervisor.ensureRunning).toHaveBeenCalled();
 
     await expect(actions.stop()).resolves.toEqual({ ok: true });
@@ -184,20 +170,20 @@ describe("CLIProxyAPI release pin", () => {
 describe("proxyEnvForSubscription", () => {
   it("builds Claude gateway environment with a prefixed model", () => {
     expect(proxyEnvForSubscription(connection, "claude")).toEqual({
-      model: "sub-ab12cd34/gpt-5",
+      model: "sub-ab12cd34/grok-4.6",
       env: {
         ANTHROPIC_BASE_URL: "http://127.0.0.1:43123",
         ANTHROPIC_AUTH_TOKEN: "proxy-api-key",
         CLAUDE_CODE_OAUTH_TOKEN: "",
         CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
-        ANTHROPIC_MODEL: "sub-ab12cd34/gpt-5",
+        ANTHROPIC_MODEL: "sub-ab12cd34/grok-4.6",
       },
     });
   });
 
   it("builds the Codex responses provider fragment", () => {
     const result = proxyEnvForSubscription(connection, "codex");
-    expect(result.model).toBe("sub-ab12cd34/gpt-5");
+    expect(result.model).toBe("sub-ab12cd34/grok-4.6");
     expect(result.codexConfigToml).toContain("[model_providers.ade-proxy]");
     expect(result.codexConfigToml).toContain('base_url = "http://127.0.0.1:43123/v1"');
     expect(result.codexConfigToml).toContain('wire_api = "responses"');
@@ -207,11 +193,11 @@ describe("proxyEnvForSubscription", () => {
 
   it("builds the OpenCode provider block", () => {
     expect(proxyEnvForSubscription(connection, "opencode")).toMatchObject({
-      model: "sub-ab12cd34/gpt-5",
+      model: "sub-ab12cd34/grok-4.6",
       opencodeProvider: {
         baseURL: "http://127.0.0.1:43123/v1",
         apiKey: "proxy-api-key",
-        model: "sub-ab12cd34/gpt-5",
+        model: "sub-ab12cd34/grok-4.6",
       },
     });
   });
@@ -224,56 +210,31 @@ describe("proxyEnvForSubscription", () => {
  */
 describe("lent logins", () => {
   const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "ade-lent-"));
-  const jwt = (claims: Record<string, unknown>) =>
-    `h.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.s`;
-  const writeCodexLogin = (home: string, accessToken: string) => {
-    fs.mkdirSync(home, { recursive: true });
-    fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ tokens: { access_token: accessToken } }));
-  };
 
-  it("always removes borrowed Claude logins and keeps Codex when the account list is unavailable", async () => {
+  it("always removes borrowed Claude and Codex logins while keeping non-borrowed proxy files", async () => {
     const authDir = scratch();
     const lentClaude = path.join(authDir, "ade-borrow-claude-claude.json");
-    const lentCodex = path.join(authDir, borrowedLoginFileName("codex", "codex"));
+    const lentCodex = path.join(authDir, "ade-borrow-codex-codex.json");
+    const lentCodexWork = path.join(authDir, "ade-borrow-codex-work.json");
     const lentGrok = path.join(authDir, borrowedLoginFileName("grok", "grok"));
     const proxyOwnLogin = path.join(authDir, "claude-user@example.test.json");
-    for (const file of [lentClaude, lentCodex, lentGrok, proxyOwnLogin]) fs.writeFileSync(file, "{}");
+    for (const file of [lentClaude, lentCodex, lentCodexWork, lentGrok, proxyOwnLogin]) fs.writeFileSync(file, "{}");
 
-    // No accounts: the registry read failed, and no Grok login is on disk.
-    const outcomes = await syncBorrowedLogins({ authDir, accounts: [{ id: "work", provider: "claude", configHome: authDir, isDefault: false } as never], renew: false });
+    const outcomes = await syncBorrowedLogins({
+      authDir,
+      accounts: [
+        { id: "work", provider: "claude", configHome: authDir, isDefault: false } as never,
+        { id: "codex", provider: "codex", configHome: authDir, isDefault: true } as never,
+      ],
+      renew: false,
+    });
 
     expect(outcomes).toEqual([]);
     expect(fs.existsSync(lentClaude)).toBe(false);
-    expect(fs.existsSync(lentCodex)).toBe(true);
+    expect(fs.existsSync(lentCodex)).toBe(false);
+    expect(fs.existsSync(lentCodexWork)).toBe(false);
     expect(fs.existsSync(lentGrok)).toBe(false);
     expect(fs.existsSync(proxyOwnLogin)).toBe(true);
-  });
-
-  it("lends each Codex account its own login, whichever one the user made the default", async () => {
-    const root = scratch();
-    const authDir = path.join(root, "auth");
-    const baseHome = path.join(root, "codex-base");
-    const workHome = path.join(root, "codex-work");
-    const exp = Math.floor(Date.now() / 1000) + 3_600;
-    writeCodexLogin(baseHome, jwt({ exp, who: "base" }));
-    writeCodexLogin(workHome, jwt({ exp, who: "work" }));
-
-    await syncBorrowedLogins({
-      authDir,
-      renew: false,
-      env: { ...process.env, CODEX_HOME: baseHome },
-      accounts: [
-        // "work" is the user's default for new chats; "codex" is the machine's own login.
-        { id: "codex", provider: "codex", configHome: path.join(root, "unused"), isDefault: false },
-        { id: "work", provider: "codex", configHome: workHome, isDefault: true },
-      ],
-    });
-
-    const lent = (id: string) =>
-      JSON.parse(fs.readFileSync(path.join(authDir, borrowedLoginFileName("codex", id)), "utf8")) as { access_token: string };
-    expect(lent("work").access_token).toBe(jwt({ exp, who: "work" }));
-    expect(lent("codex").access_token).toBe(jwt({ exp, who: "base" }));
-    expect(lent("work").access_token).not.toBe(lent("codex").access_token);
   });
 
   it("backs off a login whose renewal keeps failing without missing another login's renew window", async () => {
@@ -283,13 +244,13 @@ describe("lent logins", () => {
       const authDir = path.join(root, "auth");
       fs.mkdirSync(authDir);
       const now = Date.now();
-      const lend = (provider: "codex" | "grok", expiresInMs: number) =>
+      const lend = (id: string, expiresInMs: number) =>
         fs.writeFileSync(
-          path.join(authDir, borrowedLoginFileName(provider, provider)),
-          JSON.stringify({ ade_provider: provider, expired: new Date(now + expiresInMs).toISOString() }),
+          path.join(authDir, borrowedLoginFileName("grok", id)),
+          JSON.stringify({ ade_provider: "grok", expired: new Date(now + expiresInMs).toISOString() }),
         );
-      lend("codex", 60 * 60_000); // inside Codex's day-long renew window: overdue, and its renewal fails
-      lend("grok", 245_000); // Grok's renew time is 200 s before expiry: 45 s from now
+      lend("overdue", 100_000); // inside Grok's 200 s renew window: overdue, and its renewal fails
+      lend("upcoming", 245_000); // Grok's renew time is 200 s before expiry: 45 s from now
       const syncLogins = vi.fn(async () => []);
       const service = createProxyService({
         supervisor: {
@@ -309,7 +270,7 @@ describe("lent logins", () => {
       // A failing renewal is retried on a backoff, not every few seconds.
       expect(syncLogins).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(21_000);
-      // The retry at 30 s, then Grok's own renew time at 45 s, despite the backoff.
+      // The retry at 30 s, then the upcoming Grok login's renew time at 45 s, despite the backoff.
       expect(syncLogins).toHaveBeenCalledTimes(3);
       await service.dispose();
     } finally {

@@ -24,6 +24,7 @@ import {
   type RotatingRenewalVerdict,
 } from "../account/rotatingCredentialOwner";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
+import { carryRow } from "./providerLoginCarry";
 import { appliedEntryState, hasAppliedTargets, writeBackSignIn, type AppliedEntry } from "./providerLoginApply";
 import {
   PROVIDER_LOGIN_VAULT_KIND,
@@ -201,6 +202,7 @@ export function createTakeover(s: SyncShared) {
       deps.logger.info("provider_login.takeover", { provider, step, result, ms: now() - started });
       return result;
     };
+    if (carryRow(provider).carry !== "carried") return finish("none", "unsupported");
     if (!vault || !machine || !rotating || !how) return finish("none", "unsupported");
     if (how === "renew" && !deps.renewer?.aheadMs[provider]) return finish("none", "unsupported");
     const signIn = signInsFromVault(vault, originId(machine.machineKey), cloudSetting(), machine.deviceId).find((entry) => entry.key === key);
@@ -309,6 +311,7 @@ export function createTakeover(s: SyncShared) {
       return false;
     };
     if (deps.cloudComputer || !row || !payload || !parsedKey) return refused("no_item");
+    if (carryRow(provider).carry !== "carried") return refused("not_carried");
     if (!isOriginOf(parsedKey.origin12, originId(machine.machineKey)) || payload.origin.deviceId !== machine.deviceId) return refused("not_origin");
     if (payload.provider !== provider || payload.slot !== memo.slot || payload.class !== "renewing" || memo.class !== "renewing") return refused("not_renewing");
     if (provider === "pi" && memo.slot === "anthropic") return refused("not_carried");
@@ -402,6 +405,7 @@ export function createTakeover(s: SyncShared) {
     const pending = new Set(vault.pendingKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);
     const targets: OwnerRenewTarget[] = [];
     for (const signIn of signInsFromVault(vault, origin12, cloudSetting(), machine.deviceId)) {
+      if (carryRow(signIn.provider).carry !== "carried") continue;
       if (signIn.class !== "renewing" || !signIn.onForCloud || !signIn.inUseOnCloud) continue;
       const row = rows.get(signIn.key);
       if (!row || pending.has(signIn.key)) continue;

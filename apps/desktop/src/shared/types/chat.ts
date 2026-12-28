@@ -6188,10 +6188,11 @@ export type AgentChatCrossMachineRoute = {
   credentialId?: string;
   /**
    * A Claude or Codex account. Account ids are per machine ("claude-2" can be
-   * another login elsewhere), so it travels as its signed-in email; null when
-   * the source never read it.
+   * another login elsewhere), so it travels as its signed-in email plus
+   * provider-level workspace/account id (when available) so two workspaces
+   * sharing one email never collide; null when the source never read it.
    */
-  account?: { email: string | null };
+  account?: { email: string | null; accountId?: string | null };
 };
 
 /** What a batch item's capsule says about its batch (`capsule.batchMove`). */

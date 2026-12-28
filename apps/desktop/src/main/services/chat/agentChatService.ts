@@ -16812,22 +16812,46 @@ export function createAgentChatService(args: {
    * the email of `instanceId` here (source side), and the signed-in account
    * here with that email (destination side). Null when there is none.
    */
-  const providerAccountEmail = (provider: string, instanceId: string | null | undefined): string | null => {
-    if (!instanceId?.trim() || !isProviderInstanceProvider(provider)) return null;
+  const providerAccountIdentity = (
+    provider: string,
+    instanceId: string | null | undefined,
+  ): { email: string | null; accountId: string | null } => {
+    if (!instanceId?.trim() || !isProviderInstanceProvider(provider)) return { email: null, accountId: null };
     try {
       const found = getMachineProviderInstanceStore().resolve(provider, instanceId.trim());
-      return found.fellBack ? null : found.instance.account?.email?.trim() || null;
+      if (found.fellBack) return { email: null, accountId: null };
+      return {
+        email: found.instance.account?.email?.trim() || null,
+        accountId: found.instance.account?.id?.trim() || null,
+      };
     } catch (error) {
       logger.warn("agent_chat.cross_machine_account_resolve_failed", { provider, error: getErrorMessage(error) });
-      return null;
+      return { email: null, accountId: null };
     }
   };
-  const localProviderAccountByEmail = (provider: string, email: string): string | null => {
+  const providerAccountEmail = (provider: string, instanceId: string | null | undefined): string | null =>
+    providerAccountIdentity(provider, instanceId).email;
+  const localProviderAccountByEmail = (
+    provider: string,
+    email: string | null | undefined,
+    accountId?: string | null,
+  ): string | null => {
     if (!isProviderInstanceProvider(provider)) return null;
     try {
-      const wanted = email.trim().toLowerCase();
-      return getMachineProviderInstanceStore().list(provider)
-        .find((instance) => instance.signedIn && instance.account?.email?.trim().toLowerCase() === wanted)?.id ?? null;
+      const signedIn = getMachineProviderInstanceStore().list(provider).filter((instance) => instance.signedIn);
+      const wantedId = accountId?.trim() || null;
+      if (wantedId) {
+        const exact = signedIn.find((instance) => instance.account?.id?.trim() === wantedId);
+        if (exact) return exact.id;
+      }
+      const wantedEmail = email?.trim().toLowerCase() || null;
+      if (!wantedEmail) return null;
+      // When an explicit workspace/accountId was provided, only fall back to email
+      // for accounts whose workspace id was not read, so Work never matches Personal.
+      return signedIn.find((instance) =>
+        instance.account?.email?.trim().toLowerCase() === wantedEmail
+        && (!wantedId || !instance.account?.id?.trim()),
+      )?.id ?? null;
     } catch (error) {
       logger.warn("agent_chat.cross_machine_account_resolve_failed", { provider, error: getErrorMessage(error) });
       return null;
@@ -33796,9 +33820,8 @@ export function createAgentChatService(args: {
   ): (AgentChatUsageLimitAlternateAccount & { autoContinue: boolean }) | null => {
     if (managed.session.spawnKind === "subagent") return null;
     const rawProvider = managed.session.provider;
-    let provider: "claude" | "codex" | null = null;
-    if (rawProvider === "claude") provider = "claude";
-    else if (rawProvider === "codex") provider = "codex";
+    // OpenAI Terms §3.1: never auto-move or suggest alternate Codex accounts on a limit.
+    const provider: "claude" | null = rawProvider === "claude" ? "claude" : null;
     if (!provider) return null;
     try {
       const store = getMachineProviderInstanceStore();
@@ -75865,8 +75888,9 @@ export function createAgentChatService(args: {
       ? args.cursorModeId
       : managed.session.cursorModeId;
     // The chat's own sign-in route travels when the moved chat can keep it.
+    const sourceAccount = providerAccountIdentity(managed.session.provider, managed.session.instanceId);
     const route = crossMachineRouteFor({
-      source: { ...managed.session, accountEmail: providerAccountEmail(managed.session.provider, managed.session.instanceId) },
+      source: { ...managed.session, accountEmail: sourceAccount.email, accountId: sourceAccount.accountId },
       targetProvider,
       targetModelId: targetDescriptor.id,
       adeHome: resolveMachineAdeDir(),
@@ -77941,7 +77965,9 @@ export function createAgentChatService(args: {
       // account is kept only when the same login (its email) is signed in here.
       const carriedRoute = readCrossMachineRoute(capsule.route);
       const route = carriedRoute && !carriedRoute.dropped ? carriedRoute : null;
-      const keptInstanceId = route?.account?.email ? localProviderAccountByEmail(targetProvider, route.account.email) : null;
+      const keptInstanceId = route?.account && (route.account.accountId || route.account.email)
+        ? localProviderAccountByEmail(targetProvider, route.account.email, route.account.accountId)
+        : null;
       const session = await createSessionInternal({
         laneId: destinationLane.id,
         provider: targetProvider,

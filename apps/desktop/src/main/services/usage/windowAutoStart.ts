@@ -8,7 +8,7 @@ import type {
 } from "../../../shared/types/providerInstances";
 import {
   AUTOSTART_PROVIDERS,
-  AUTOSTART_WINDOW_TYPE,
+  autoStartWindowType,
   isBaseProviderInstance,
   type AutoStartProvider,
 } from "../../../shared/types/providerInstances";
@@ -18,15 +18,8 @@ import {
   providerInstanceEnvPatch,
 } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { resolveCodexExecutable } from "../ai/codexExecutable";
-import { codexPersonReviewerArgs } from "../ai/codexPersonReviewer";
 import { resolveCliSpawnInvocation, terminateProcessTree } from "../shared/processExecution";
-import {
-  BACKGROUND_UTILITY_CODEX_CLI_MODEL,
-  BACKGROUND_UTILITY_CODEX_REASONING_EFFORT,
-  codexStandardSpeedFlags,
-} from "../../../shared/backgroundUtilityModel";
 import { usageAccountId } from "./usageAccountId";
-import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
 import { extractCodexExecUsage, type CliTokenUsage } from "../ai/cliUsage";
 
 const AUTOSTART_DELAY_MS = 5_000;
@@ -112,7 +105,8 @@ function findAutoStartWindow(
   provider: AutoStartProvider,
   instanceId: string,
 ): UsageWindow | undefined {
-  const windowType = AUTOSTART_WINDOW_TYPE[provider];
+  const windowType = autoStartWindowType(provider);
+  if (!windowType) return undefined;
   return accountWindows(snapshot, provider, instanceId).find((window) => window.windowType === windowType);
 }
 
@@ -152,20 +146,10 @@ export function createWindowAutoStartScheduler({
   listInstances = (provider) => getMachineProviderInstanceStore().list(provider),
   getProviderSettings = (provider) => getMachineProviderInstanceStore().getProviderSettings(provider),
   spawn: spawnProcess = (command, args, options) => spawn(command, args, options ?? {}),
-  resolveCodexExecutable: resolveCodexExecutableFn = resolveCodexExecutable,
+  resolveCodexExecutable: _resolveCodexExecutableFn = resolveCodexExecutable,
   requestQuotaRefresh,
 }: WindowAutoStartDependencies) {
-  const openers: Record<AutoStartProvider, WindowOpener> = {
-    codex: {
-      model: BACKGROUND_UTILITY_CODEX_CLI_MODEL,
-      resolveExecutable: (env) => resolveCodexExecutableFn({ env }),
-      // MCP off: a one-word ping must not boot the user's configured servers.
-      // `--json` prints the JSONL events whose `turn.completed` carries usage.
-      args: (model, env, cwd) => ["exec", "-m", model, "-c", `model_reasoning_effort=${BACKGROUND_UTILITY_CODEX_REASONING_EFFORT}`,
-        ...codexStandardSpeedFlags(), ...codexDisableConfiguredMcpArgs(env, cwd), ...codexPersonReviewerArgs(env),
-        "--ephemeral", "--skip-git-repo-check", "--json", "Reply with OK."],
-    },
-  };
+  const openers: Partial<Record<AutoStartProvider, WindowOpener>> = {};
   const timers = new Map<string, AutoStartTimer>();
   const lastEarlyStartAtMs = new Map<string, number>();
   let latestSnapshot: UsageSnapshot | null = null;
@@ -303,7 +287,8 @@ export function createWindowAutoStartScheduler({
     }
     if (state.early) lastEarlyStartAtMs.set(key, now);
 
-    const opener = openers[state.provider];
+    const opener = (openers as Record<string, WindowOpener | undefined>)[state.provider];
+    if (!opener) return;
     const startedAt = nowMs();
     const runState = instance.configHome === state.configHome
       ? state

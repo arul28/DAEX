@@ -33,6 +33,7 @@ import path from "node:path";
 
 import {
   CLAUDE_NATIVE_ONLY,
+  CODEX_NATIVE_ONLY,
   isHarnessPresetSubscriptionProvider,
   harnessBodyLabel,
   harnessSubagentInheritNote,
@@ -76,8 +77,6 @@ import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore"
 import { noteLentLoginUse } from "../tools/agentToolDemand";
 import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { isBaseProviderInstance } from "../../../shared/types/providerInstances";
-import { codexConfigHome as defaultCodexHome } from "../shared/providerConfigHomes";
-import { codexLoginInKeyring } from "../ai/codexKeyringAuth";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import {
   isProxySubscriptionHarness,
@@ -489,7 +488,12 @@ export function resolveHarnessPresetPlan(
     ? accountInstance.provider
     : preset.source.kind === "subscription" ? preset.source.provider : null;
   if (proxyProvider && !isHarnessPresetSubscriptionProvider(proxyProvider)) {
-    return { status: "unsupported", presetId: preset.id, provider: harness, unsupported: CLAUDE_NATIVE_ONLY };
+    return {
+      status: "unsupported",
+      presetId: preset.id,
+      provider: harness,
+      unsupported: proxyProvider === "claude" ? CLAUDE_NATIVE_ONLY : CODEX_NATIVE_ONLY,
+    };
   }
 
   if (accountInstance && !proxyProvider) {
@@ -528,19 +532,8 @@ export function resolveHarnessPresetPlan(
   if (proxyProvider) {
     const subscriptionProvider = proxyProvider;
     const borrowedInstanceId = accountInstance?.id ?? null;
-    // macOS only: elsewhere ADE reads Codex's keyring copy (codexKeyringAuth.ts).
-    const codexKeyringBlocksLending = (): boolean => {
-      if (subscriptionProvider !== "codex" || process.platform !== "darwin") return false;
-      const home = accountInstance && !isBaseProviderInstance(accountInstance)
-        ? accountInstance.configHome
-        : defaultCodexHome();
-      return codexLoginInKeyring(home);
-    };
     const unavailableMessage = (connection: ProxySubscriptionConnectionUnavailable | null): string => {
       if (connection?.reason === "proxy-stopped") return `${BRAND.NAME}'s proxy is stopped; start it and try again.`;
-      if (codexKeyringBlocksLending()) {
-        return `Codex keeps this login in the macOS Keychain, where only Codex can read it, so ${BRAND.NAME} cannot lend it to another harness. Set \`cli_auth_credentials_store = "file"\` in Codex's config.toml and sign in to Codex again.`;
-      }
       return borrowFailureMessage(subscriptionProvider);
     };
     const loginUnavailable = (

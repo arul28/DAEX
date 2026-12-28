@@ -37,7 +37,6 @@ import {
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 import { openExternalUrl } from "../../lib/externalLinks";
-import { getMachineProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import {
   captureFeatureUsedAnalytics,
   type FeatureAnalytics,
@@ -130,11 +129,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function requireProvider(value: unknown): SubscriptionProxyProvider {
-  if (value !== "codex") {
-    throw new Error('Proxy provider must be "codex".');
-  }
-  return value;
+function requireProvider(_value: unknown): never {
+  throw new Error("Direct proxy sign-in is retired. Sign in to Claude Code or Codex natively on this computer instead.");
 }
 
 function requireNonEmptyString(value: unknown, field: string): string {
@@ -190,30 +186,7 @@ function errorMessage(value: unknown, fallback: string): string {
 }
 
 function defaultBorrowableAccounts(): BorrowableAccount[] {
-  return [...providerInstanceAccounts(), ...cliLoginBorrowableAccounts()];
-}
-
-/**
- * The Codex accounts, or nothing when the registry cannot be read:
- * the lend pass then keeps those providers' lent files as they are rather than
- * sweeping them as gone (`syncBorrowedLogins` only sweeps providers it was given).
- */
-function providerInstanceAccounts(): BorrowableAccount[] {
-  try {
-    return getMachineProviderInstanceStore()
-      .list()
-      .filter((instance): instance is typeof instance & { provider: "codex" } =>
-        instance.provider === "codex" && Boolean(instance.configHome?.trim()))
-      .map((instance) => ({
-        id: instance.id,
-        provider: instance.provider,
-        configHome: instance.configHome,
-        isDefault: instance.isDefault,
-      }));
-  } catch (error) {
-    captureError(error, { tags: { feature: "proxy", stage: "borrow_list_accounts" }, fingerprint: ["proxy.borrow_list_accounts"] });
-    return [];
-  }
+  return cliLoginBorrowableAccounts();
 }
 
 async function fetchProxyModels(port: number, apiKey: string): Promise<Array<{ id?: unknown; owned_by?: unknown }>> {
@@ -397,10 +370,10 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
     const after = await supervisor.ensureRunning();
     if (!before.running && after.running) captureProxy("start", "completed");
     if (after.running) {
-      // Older builds also supported separate Claude logins in the proxy.
+      // Older builds also supported separate Claude and Codex logins in the proxy.
       // Disable those, retaining the person's ability to list and sign out.
       for (const file of await clientFor(after).listAuthFiles()) {
-        if (file.provider === "claude" && !file.disabled) {
+        if ((file.provider === "claude" || file.provider === "codex") && !file.disabled) {
           await clientFor(after).setAuthFileStatus({ name: file.id, disabled: true });
         }
       }
@@ -531,6 +504,7 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
       const status = await ensureRunningStatus();
       const { client, file } = await findLogin(status, loginId);
       if (!disabled && file.provider === "claude") throw new Error("Sign in to Claude Code on this computer instead.");
+      if (!disabled && file.provider === "codex") throw new Error("Sign in to Codex on this computer instead.");
       await client.setAuthFileStatus({ name: loginId, disabled });
       return { ok: true, login: summarizeLogin({ ...file, disabled }) };
     },
