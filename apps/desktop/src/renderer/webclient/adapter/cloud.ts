@@ -960,7 +960,7 @@ export function createWebCloudNamespace(
     freeModelsSeen: async (input) => {
       const api = webAccountCloudApi(accountClient);
       if (!api) return false;
-      return api.freeModelsSeen(input).then(() => true, () => false);
+      return api.freeModelsSeen(input).then((answer) => answer.ok === true, () => false);
     },
     setPhoneProvider: (provider) => billing.setPhoneProvider(provider),
     pickPlanCleanup: (input) => billing.pickPlanCleanup(input),
