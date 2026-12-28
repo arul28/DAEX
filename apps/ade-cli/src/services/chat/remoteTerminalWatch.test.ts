@@ -544,7 +544,7 @@ describe("cross-machine terminal watch", () => {
         machineKey: "mk-peer", machineName: "Peer", wakeToken: "tok-2", grantId: "grant-2",
       };
       const dataListeners: Array<(e: { sessionId: string; data: string }) => void> = [];
-      const exitListeners: Array<(e: { sessionId: string; exitCode: number }) => void> = [];
+      const exitListeners: Array<(e: { sessionId: string; exitCode: number; relaunching?: boolean }) => void> = [];
       const deliveredPayloads: Array<{ seq: number; bytesSinceWake: number; excerpt: string | null }> = [];
       const enqueuedFinals: Array<{ payload: { finalReason: string | null; exitCode: number | null; excerpt: string | null } }> = [];
       let releaseFirstDelivery!: () => void;
@@ -607,8 +607,13 @@ describe("cross-machine terminal watch", () => {
       // Backoff is 2_000ms for deliveryFailures=1, so 5 bursts over 150ms must trigger 0 extra attempts.
       expect(deliverRemoteWake).toHaveBeenCalledTimes(3);
 
+      for (const listener of exitListeners) listener({ sessionId: "shell-2", exitCode: 0, relaunching: true });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(enqueuedFinals).toHaveLength(0);
+      expect(svc.listWatches()).toHaveLength(1);
       for (const listener of exitListeners) listener({ sessionId: "shell-2", exitCode: 3 });
       await vi.advanceTimersByTimeAsync(300);
+      expect(svc.listWatches()).toHaveLength(0);
       expect(enqueuedFinals).toHaveLength(1);
       expect(enqueuedFinals[0].payload.finalReason).toBe("terminal_exited");
       expect(enqueuedFinals[0].payload.exitCode).toBe(3);
