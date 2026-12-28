@@ -16,6 +16,7 @@ import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/serv
 import { getAdeActionDomainServices } from "../adeActions/registry";
 import { scopeAutomationAdeActionArgs } from "../automations/automationService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import { qwenProjectSlugForCwd } from "../externalSessions/discoverQwen";
 import { createSessionService } from "../sessions/sessionService";
 import { cliHookConversationSummary } from "./cliTurnSignals";
 import { readCliLaunchSignIn } from "./cliSignInGate";
@@ -201,7 +202,10 @@ describe("tracked CLI conversations", () => {
     conversationCleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
     for (const key of ["HOME", "USERPROFILE", "ADE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(key, path.join(root, "home"));
     vi.stubEnv("KIMI_CODE_HOME", path.join(root, "kimi"));
-    vi.stubEnv("QWEN_RUNTIME_DIR", path.join(root, "qwen"));
+    vi.stubEnv("QWEN_RUNTIME_DIR", "");
+    vi.stubEnv("QWEN_HOME", path.join(root, "qwen"));
+    vi.stubEnv("QWEN_CODE_SYSTEM_SETTINGS_PATH", path.join(root, "system.json"));
+    vi.stubEnv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", path.join(root, "defaults.json"));
     const db = await openFreshKvDb(path.join(root, "ade.db"), quietLogger as never);
     conversationCleanups.push(() => db.close());
     const now = new Date().toISOString();
@@ -249,6 +253,9 @@ describe("tracked CLI conversations", () => {
 
   it.each(["codex", "qwen", "kimi"] as const)("restores a held %s launch and its first prompt", async (provider) => {
     const { root, sessionService, makeService, latestPty } = await terminal(provider);
+    if (provider === "qwen") {
+      fs.writeFileSync(path.join(root, "system.json"), '{ /* no chats yet */ "advanced": { "runtimeOutputDir": "empty" } }');
+    }
     const service = makeService();
     vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out").mockResolvedValueOnce("signed-out");
     const { sessionId } = await service.create({
@@ -296,6 +303,47 @@ describe("tracked CLI conversations", () => {
       vi.useRealTimers();
       next.disposeAll();
     }
+  });
+
+  it.each([
+    ["workspace", ".qwen/settings.json", "relative"],
+    ["user", "qwen/settings.json", "~/custom"],
+    ["system", "system.json", "absolute"],
+    ["defaults", "defaults.json", "relative"],
+    ["relative defaults override", "native.json", "relative"],
+    ["padded system override", "system-defaults.json", "relative"],
+    ["corrupt", "qwen/settings.json", undefined],
+    ["non-string", "system.json", null],
+  ] as const)("resumes Qwen when %s settings may point to an existing chat", async (source, file, output) => {
+    const { root, sessionService, makeService, spawn } = await terminal("qwen");
+    const settings = path.join(root, file);
+    if (source === "relative defaults override") {
+      vi.stubEnv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", path.relative(process.cwd(), settings));
+    } else if (source === "padded system override") {
+      vi.stubEnv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "");
+      vi.stubEnv("QWEN_CODE_SYSTEM_SETTINGS_PATH", ` ${path.join(root, "system.json")} `);
+    }
+    const service = makeService();
+    conversationCleanups.push(() => service.disposeAll());
+    const { ptyId, sessionId } = await service.create({
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "qwen",
+      runtimeCliLaunch: { provider: "qwen", permissionMode: "default" },
+    });
+    const id = sessionService.get(sessionId)!.resumeMetadata!.targetId!;
+    service.dispose({ ptyId, sessionId });
+    const runtimeOutputDir = output === "absolute" ? path.join(root, "absolute") : output;
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    fs.writeFileSync(settings, output === undefined ? "{" : JSON.stringify({ advanced: { runtimeOutputDir } }));
+    if (output) {
+      const dir = path.join(root, output === "~/custom" ? "home/custom" : output, "projects", qwenProjectSlugForCwd(root), "chats");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `${id}.jsonl`), "{}\n");
+    }
+    await service.resumeSession({ sessionId });
+    const line = JSON.stringify(spawn.mock.calls.at(-1)!.slice(0, 2));
+    expect(line).toContain("--resume");
+    expect(line).toContain(id);
+    expect(line).not.toContain("--session-id");
   });
 
   it.each(["launch", "refusal"])("leaves the Cloud queue as sole retry owner after a %s hold", async (mode) => {
