@@ -364,6 +364,10 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
       isOpenBlocked: () => false,
       getIfBooted: (projectId) => projectId !== project.record.projectId ? null : Promise.resolve({
         runtime: {
+          ptyService: {
+            hasLivePty: (id) => id === "cli-child",
+            getSignInNeed: () => ({ since: "2026-12-09T11:59:00.000Z" }),
+          },
           agentChatService: {
             listSessions: async () => [],
             listRosterLiveSessions: async () => [
@@ -441,6 +445,7 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     expect(byId.get("chat-sidecar")?.reportingTakenOver).toBe(true);
     expect(byId.get("chat-coord")).not.toHaveProperty("reportingTakenOver");
 
+    expect(byId.get("cli-child")).toMatchObject({ status: "awaiting", attentionMessage: "Sign in needed" });
     expect(byId.get("cli-child")?.startedAt).toBe("2026-12-09T09:20:00.000Z");
     expect(byId.get("cli-child")?.launchedBySessionId).toBe("chat-coord");
   });

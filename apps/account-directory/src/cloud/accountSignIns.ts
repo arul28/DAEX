@@ -311,6 +311,15 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       for (const key of keys) if (!await deleteItem(env, authorization, PASS_KIND, key)) return unavailable();
       if (!await deleteItem(env, authorization, KEY_KIND, LEGACY_CLAUDE_SIGN_IN_KEY)) return unavailable();
     } else {
+      if (id === "codex") {
+        const listed = await readVaultKeyList(env, authorization, SCOPE, PROVIDER_LOGIN_KIND);
+        const items = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization) : null;
+        if (!items) return unavailable();
+        for (const item of items) {
+          if (item.kind === PROVIDER_LOGIN_KIND && typeof item.key === "string" && item.key.startsWith("codex/")
+            && !await deleteItem(env, authorization, PROVIDER_LOGIN_KIND, item.key)) return unavailable();
+        }
+      }
       const held = await heldKeyOf(env, authorization, id);
       if (held === undefined) return unavailable();
       // A copy left in the one store would still sign cloud computers in. It goes

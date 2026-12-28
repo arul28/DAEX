@@ -578,6 +578,7 @@ async function restoreBoardMoveSnapshot(
  * it without a cast at every call site.
  */
 export type BoardMoveChatService = {
+  listPendingInputs?(args: { sessionId: string }): { requests: { blocking?: boolean }[] } | Promise<{ requests: { blocking?: boolean }[] }>;
   messageSession?(args: {
     sessionId: string;
     text: string;
@@ -784,7 +785,12 @@ export function createSessionBoardMoveActions(deps: {
       //
       // With no chat service (or an older one with no summary reader) there is
       // nothing to ask, and the move proceeds as it did before.
-      if (to !== "needs_you" && chatSummary?.awaitingInput === true) {
+      const agentCli = Boolean(rawRow.tracked && isTrackedAgentCliToolType(rawRow.toolType));
+      const cliBlocked = agentCli && to !== "needs_you" && (
+        rawRow.attentionSource === "sign_in"
+        || (await deps.agentChatService?.listPendingInputs?.({ sessionId }))?.requests.some((request) => request.blocking !== false)
+      );
+      if (to !== "needs_you" && (chatSummary?.awaitingInput === true || cliBlocked)) {
         return {
           ok: false,
           sessionId,
@@ -874,7 +880,6 @@ export function createSessionBoardMoveActions(deps: {
       // agent to tell. Without this a CLI or shell row reached `messageSession`,
       // which refuses non-chat rows, and the card snapped back five seconds
       // after the toast said it had moved.
-      const agentCli = Boolean(rawRow.tracked && isTrackedAgentCliToolType(rawRow.toolType));
       const chatService = deps.agentChatService;
       // A T3 Code copy has no agent to tell; its status still moves.
       const canTellAgent = isLiveChatToolType(rawRow.toolType)

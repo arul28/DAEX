@@ -1104,8 +1104,8 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    provider's settings, compaction, API keys and the starting context, about
    one of the person's own computers (never DAEX Cloud; its page is
    `machine=ade-cloud&provider=X`, opened from its chip). For Claude and Codex
-   it starts with that computer's account choice: **New chats use**, **Smart
-   balance** and, for Codex only, **Auto-start 5-hour windows**
+   it starts with that computer's account choice: **New chats use** and,
+   for Claude only, **Smart balance**
    (`ComputerAccountSettings.tsx`).
    This computer's Details use the page's scope; another computer's run under
    that computer's scope (`ProviderOnComputer`, `MachineRouted`, its pin,
@@ -1175,6 +1175,10 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   required", "No access token available", a 401) flips the provider to "Sign
   in needed" on that machine at once, also when the agent ends the turn
   normally and only its log says so (Kimi).
+- **Codex accounts** use the workspace ID when available, so two workspaces
+  under one email retain separate quotas. For a keyring login, DAEX asks
+  Codex for the profile through `account/read` in that account’s home
+  (`providerAccountIdentity.ts` and `codexAppServerRpc.ts`).
 - **Plan names** are the vendor's: Claude's comes from the `planDisplayName`
   Claude Code saves in `.claude.json` (shown `Claude <name>`, as Claude Code
   does), falling back to the subscription slug

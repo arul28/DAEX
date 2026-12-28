@@ -5,11 +5,10 @@ import { baseClaudeLoginHome } from "../shared/providerConfigHomes";
 import { droidSavedLoginVerdict, type CliAuthStatus } from "./authDetector";
 import { checkKimiWindowsPrerequisites, type CopilotSdkRuntimeResolution } from "./acpExecutables";
 import {
-  isCodexTokenStale,
   probeClaudeKeychainLogin,
   readClaudeFileLogin,
-  readCodexCredentials,
 } from "./providerCredentialSources";
+import { codexLoginInKeyring, probeCodexKeyringLogin } from "./codexKeyringAuth";
 import {
   resolveProviderAccounts,
   type ProviderAccountIdentity,
@@ -193,10 +192,7 @@ export function claudeAuthEnvPresent(env: NodeJS.ProcessEnv): boolean {
 }
 
 /**
- * Codex keeps every kind of login (a ChatGPT sign-in or an API key) in
- * `auth.json`. `readCodexCredentials` parses only the ChatGPT kind, so a
- * non-empty file is the sign-in evidence for the rest. Size only; the file
- * is not read.
+ * File presence is only a hint. The native CLI verifies keyring and file logins.
  */
 async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
   try {
@@ -207,14 +203,16 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
   }
 }
 
-/**
- * Whether Claude or Codex has a saved sign-in on this machine, read from disk,
- * the keychain's attributes and the environment (never a probe, which needs
- * the CLI). One answer for the CLI status before ADE's copy is here
- * (`detectCliAuthStatuses`) and for this connection row's own evidence.
- */
+/** A configured keyring can be empty or locked. Keep those outcomes distinct for terminal launches. */
+export async function probeSavedCodexLogin(env: NodeJS.ProcessEnv): Promise<"present" | "absent" | "unreadable"> {
+  if (await codexAuthFilePresent(env)) return "present";
+  const home = codexConfigHome({ env });
+  return codexLoginInKeyring(home) ? probeCodexKeyringLogin(home) : "absent";
+}
+
+/** Check local files, OS credential stores and the environment without starting either provider CLI. */
 export async function savedSignInPresent(provider: "claude" | "codex", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
-  if (provider === "codex") return Boolean(await readCodexCredentials(codexConfigHome({ env }))) || await codexAuthFilePresent(env);
+  if (provider === "codex") return (await probeSavedCodexLogin(env)) === "present";
   const home = baseClaudeLoginHome(env);
   if (claudeAuthEnvPresent(env) || await readClaudeFileLogin(home)) return true;
   return process.platform === "darwin" && (await probeClaudeKeychainLogin(home)) === "present";
@@ -257,9 +255,8 @@ export async function buildProviderConnections(
   const checkedAt = nowIso();
   const claudeCli = cliStatuses.find((entry) => entry.cli === "claude") ?? null;
   const codexCli = cliStatuses.find((entry) => entry.cli === "codex") ?? null;
-  const [claudeLocalCreds, codexLocalCreds, accountIdentities, codexAuthFile, claudeApiKeyHelper] = await Promise.all([
+  const [claudeLocalCreds, accountIdentities, codexAuthFile, claudeApiKeyHelper] = await Promise.all([
     readClaudeFileLogin(baseClaudeLoginHome()),
-    readCodexCredentials(),
     // The same reader the usage poller uses, so Settings > Providers and the
     // Limits cards can never name two different accounts for one provider. It
     // is total by construction, so there is no catch here.
@@ -273,7 +270,11 @@ export async function buildProviderConnections(
     ? new Set([...(options?.brokenDefaultProviders ?? []), ...removedDefault])
     : options?.brokenDefaultProviders ?? null;
   const claudeDefaultCreds = brokenDefaultProviders?.has("claude") ? null : claudeLocalCreds;
-  const codexDefaultCreds = brokenDefaultProviders?.has("codex") ? null : codexLocalCreds;
+  const codexDefaultCreds = codexAuthFile && !brokenDefaultProviders?.has("codex") ? { source: "codex-auth-file" as const } : null;
+  const codexHome = codexConfigHome();
+  const codexKeyring = !codexAuthFile && !brokenDefaultProviders?.has("codex") && codexLoginInKeyring(codexHome)
+    ? await probeCodexKeyringLogin(codexHome)
+    : null;
   // A Keychain-only login needs just an attribute check. Ignore a known broken default.
   const claudeKeychain = !claudeDefaultCreds && !brokenDefaultProviders?.has("claude") && process.platform === "darwin"
     ? await probeClaudeKeychainLogin(baseClaudeLoginHome())
@@ -290,7 +291,9 @@ export async function buildProviderConnections(
   const ignoreBaseLogin = (provider: string) => provider === "codex"
     ? brokenDefaultProviders?.has(provider)
     : removedDefault?.has(provider);
-  const codexDiskEvidence = (codexAuthFile && !ignoreBaseLogin("codex")) || signedInAccounts?.has("codex") === true;
+  const codexIdentity = !accountIdentities.unreadable.codex && accountIdentities.identities.codex;
+  const codexLoginEvidence = ((codexAuthFile || codexKeyring === "present" || !!codexIdentity) && !ignoreBaseLogin("codex"))
+    || signedInAccounts?.has("codex") === true;
   const claudeRuntimeHealth = getProviderRuntimeHealth("claude");
   const codexRuntimeHealth = getProviderRuntimeHealth("codex");
   const cursorRuntimeHealth = getProviderRuntimeHealth("cursor");
@@ -323,8 +326,8 @@ export async function buildProviderConnections(
   };
 
   const claudeFlags = deriveProviderFlags("claude", claudeCli, claudeLocalSource, claudeDiskEvidence);
-  const codexFlags = deriveProviderFlags("codex", codexCli, codexDefaultCreds, codexDiskEvidence);
-  const codexUsageAvailable = Boolean(codexDefaultCreds && !isCodexTokenStale(codexDefaultCreds));
+  const codexFlags = deriveProviderFlags("codex", codexCli, codexDefaultCreds, codexLoginEvidence);
+  const codexUsageAvailable = codexFlags.runtimeAvailable;
 
   function resolveBlocker(
     provider: "claude" | "codex",
@@ -420,7 +423,11 @@ export async function buildProviderConnections(
     status.signInState = args.provider === "claude" && claudeHelperOnly
       && !args.flags.cliAuthenticated && !args.flags.cliExplicitlyUnauthenticated
       ? "unknown"
-      : signInStateFromFlags(args.flags, args.provider === "claude" && claudeKeychain === "unreadable");
+      : signInStateFromFlags(
+        args.flags,
+        (args.provider === "claude" && claudeKeychain === "unreadable")
+          || (args.provider === "codex" && codexKeyring === "unreadable"),
+      );
     // Plain read: `resolveProviderAccounts` already carries the last-known
     // account across a config that exists but could not be read, and already
     // clears it on a real sign-out, so Settings > Providers and the Limits
@@ -447,19 +454,14 @@ export async function buildProviderConnections(
     health: claudeRuntimeHealth,
   });
 
-  const codexTokenStale = Boolean(codexDefaultCreds && isCodexTokenStale(codexDefaultCreds));
   const codex = buildStatus({
     provider: "codex",
     flags: codexFlags,
     usageAvailable: codexUsageAvailable,
     cli: codexCli,
     localCreds: codexDefaultCreds,
-    credentialExtras: { stale: codexTokenStale },
     label: "Codex",
     loginHint: "codex login",
-    extraBlocker: codexTokenStale
-      ? "Codex local auth exists, but the stored token looks stale for usage polling."
-      : null,
     health: codexRuntimeHealth,
   });
 

@@ -1,5 +1,7 @@
 import { createCrossScopeChats } from "../../../../../ade-cli/src/services/chat/crossScopeChats";
 import { createDefaultLeadConfig } from "../../../shared/lead";
+import * as publicHttps from "../net/publicHttpsPost";
+import { createSessionBoardMoveActions } from "../adeActions/sessionBoardMove";
 import { createCliChildReports } from "./cliChildReports";
 import { configureExternalChatStore, setExternalParentRouter } from "./externalChats";
 import {
@@ -181,8 +183,8 @@ describe("createAgentChatService", () => {
         events,
         ptyService,
         hasExitListener: () => exitListener != null,
-        fireExit: (sessionId: string, exitCode: number | null) =>
-          exitListener?.({ sessionId, exitCode, ptyId: "pty-cli", laneId: "lane-1", projectRoot: tmpRoot }),
+        fireExit: (sessionId: string, exitCode: number | null, relaunching = false) =>
+          exitListener?.({ sessionId, exitCode, relaunching, ptyId: "pty-cli", laneId: "lane-1", projectRoot: tmpRoot }),
         fireTurnEnded: (sessionId: string, at: string) =>
           turnEndedListener?.({ sessionId, laneId: "lane-1", turnStartedAt: at, endedAt: at, outcome: "done", source: "codex-osc" }),
       };
@@ -259,12 +261,14 @@ describe("createAgentChatService", () => {
 
     it("reopens a completed CLI child card without adding another spawn chip", async () => {
       mockIdleClaudeParent("sdk-cli-parent-resume");
-      const { service, sessionService, events, fireExit } = createCliHarness();
+      const { service, sessionService, events, fireExit, ptyService } = createCliHarness();
       const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
       const row = seedCliChild(sessionService, { id: "cli-child-resume", parentId: parent.id });
       service.notifyParentOfCliChildSpawn(row.id);
 
       endCliChild(row, "completed", 0);
+      fireExit(row.id, null, true);
+      expect(ptyService.waitForResumeTargetBackfill).not.toHaveBeenCalled();
       fireExit(row.id, 0);
       await vi.waitFor(() => {
         expect(parentEventsFor(events, parent.id, row.id).some((entry) => entry.event.type === "subagent_result")).toBe(true);
@@ -664,6 +668,118 @@ describe("createAgentChatService", () => {
       await service.respondToInput({ sessionId: waiting.id, itemId: card!.requestId, decision: "decline" });
       await question;
       await service.disposeAll();
+    });
+
+    it("collects a webhook turn even if the CLI finishes during dispatch, and returns a sign-in block immediately", async () => {
+      const { service, sessionService, ptyService, fireTurnEnded } = createCliHarness({ runtimeState: "idle" });
+      const row = seedCliChild(sessionService, { id: "cli-webhook" });
+      ptyService.canTakeTypedMessage.mockReturnValue(true);
+      ptyService.canAcceptScheduledTurn.mockReturnValue(true);
+      let emitOutput: (data: string) => void;
+      Object.assign(ptyService, {
+        onCliTurnOutput: (_sessionId: string, listener: (ptyId: string, data: string) => void) => {
+          emitOutput = (data) => listener("pty-cli", data);
+          return () => {};
+        },
+      });
+      ptyService.sendToSession.mockImplementation(async () => {
+        emitOutput("Build succeeded");
+        fireTurnEnded(row.id, new Date().toISOString());
+        return { sessionId: row.id, resumed: false };
+      });
+      const metadata = { automationRun: { automationId: "rule", name: "Webhook" } };
+      const args = { sessionId: row.id, text: "Check build", timeoutMs: 1000, metadata };
+      const turn = service.runSessionTurn(args);
+      fireTurnEnded(row.id, new Date().toISOString()); // prior turn finishes during message preparation
+      await expect(turn).resolves.toMatchObject({ status: "completed", provider: "codex", outputText: "Build succeeded" });
+      expect(ptyService.sendToSession).toHaveBeenCalledWith({ sessionId: row.id, text: args.text }, metadata);
+      expect((await service.getTurnStatus(row.id))?.cliSession).toMatchObject({ provider: "codex", model: "gpt-5.6-sol" });
+      row.attentionSource = "sign_in";
+      row.attentionRequestedAt = CLI_ENDED_AT;
+      await expect(service.getTurnStatus(row.id)).resolves.toMatchObject({ phase: "blocked", pendingInputUserOnly: true });
+      await expect(service.waitForCliTurn(args)).resolves.toMatchObject({ status: "needs_input" });
+      await expect(service.steer({ sessionId: row.id, text: "Stop", dispatchMode: "interrupt" })).rejects.toThrow(/sign in/i);
+      await expect(service.runSessionTurn(args)).resolves.toMatchObject({ status: "failed" });
+      expect(ptyService.sendToSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("interrupts a bound CLI only after its configured inactivity limit", async () => {
+      const { service, sessionService, ptyService } = createCliHarness({ runtimeState: "idle" });
+      const { id: sessionId } = seedCliChild(sessionService, { id: "cli-timeout" });
+      ptyService.canTakeTypedMessage.mockReturnValue(true);
+      ptyService.sendToSession.mockResolvedValue({ sessionId, resumed: false });
+      const interruptAgentCli = vi.fn();
+      Object.assign(ptyService, { interruptAgentCli });
+      vi.useFakeTimers();
+      try {
+        const turn = service.runSessionTurn({ sessionId, text: "Check build", timeoutMs: null, idleTimeoutMs: 60_000 });
+        await vi.advanceTimersByTimeAsync(59_999);
+        expect(interruptAgentCli).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(turn).resolves.toMatchObject({ status: "failed" });
+        expect(interruptAgentCli).toHaveBeenCalledWith(sessionId);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps an open CLI card unique and refuses board changes until answered", async () => {
+      const { service, sessionService, ptyService } = createCliHarness();
+      const row = seedCliChild(sessionService, { id: "cli-card" });
+      const sessionId = row.id;
+      row.runtimeState = "waiting-input";
+      Object.assign(sessionService, { requestAttention: (_id: string, message: string, source: string) => {
+        Object.assign(row, { attentionSource: source, attentionMessage: message, attentionRequestedAt: CLI_ENDED_AT });
+        return true;
+      } });
+      const answer = service.requestChatInput({ chatSessionId: sessionId, title: "Release", body: "Ship?" });
+      const { requests } = service.listPendingInputs({ sessionId });
+      expect(requests).toMatchObject([{ title: "Release" }]);
+      ptyService.getRuntimeState.mockReturnValueOnce("waiting-input");
+      expect(service.listPendingInputs({ sessionId }).requests).toMatchObject([requests[0], { itemId: "cli-prompt" }]);
+      const board = createSessionBoardMoveActions({ sessionService, agentChatService: service, logger: { warn: vi.fn() } });
+      await expect(board.moveOnBoard({ sessionId, to: "done" })).resolves.toMatchObject({ changed: false, reason: "pending_input" });
+      await service.respondToInput({ sessionId, itemId: requests[0]!.requestId, decision: "cancel" });
+      await answer;
+    });
+
+    it("posts a tracked CLI's idle and failed transitions after arming its webhook", async () => {
+      const post = vi.spyOn(publicHttps, "postToPublicHttps").mockResolvedValue({ status: 204 });
+      const { service, sessionService, fireTurnEnded, fireExit } = createCliHarness({ runtimeState: "idle" });
+      const row = seedCliChild(sessionService, { id: "cli-notify" });
+      vi.useFakeTimers();
+      try {
+        await service.armWebhook({ sessionId: row.id, url: "https://hooks.example.com/cli" });
+        await vi.advanceTimersByTimeAsync(300);
+        expect(post).not.toHaveBeenCalled();
+        fireTurnEnded(row.id, CLI_ENDED_AT);
+        await vi.advanceTimersByTimeAsync(300);
+        endCliChild(row, "failed", 1);
+        fireExit(row.id, 1);
+        await vi.advanceTimersByTimeAsync(300);
+        expect(post.mock.calls.map(([, , body]) => JSON.parse(body))).toMatchObject([
+          { event: "chat.idle", sessionId: row.id, laneId: row.laneId },
+          { event: "chat.failed", sessionId: row.id },
+        ]);
+      } finally {
+        vi.useRealTimers();
+        post.mockRestore();
+      }
+    });
+
+    it("refuses another provider's model before a CLI restart", async () => {
+      const { service, sessionService, ptyService } = createCliHarness();
+      const { id: sessionId } = seedCliChild(sessionService, { id: "cli-model" });
+      const restartAgentCli = vi.fn().mockResolvedValue({ sessionId });
+      Object.assign(ptyService, { restartAgentCli });
+      await expect(service.updateAgentCliSession({ sessionId, modelId: "anthropic/claude-sonnet-5" })).rejects.toThrow(/codex/i);
+      expect(restartAgentCli).not.toHaveBeenCalled();
+      await service.updateAgentCliSession({ sessionId, modelId: "next-native-preview" });
+      expect(restartAgentCli).toHaveBeenCalledWith(expect.objectContaining({ model: "next-native-preview" }), {});
+      mockState.sessions.get(sessionId).resumeMetadata.provider = "opencode";
+      const native = "anthropic/claude-sonnet-5-6";
+      await service.updateAgentCliSession({ sessionId, modelId: native });
+      expect(restartAgentCli).toHaveBeenLastCalledWith(expect.objectContaining({ model: native }), {});
     });
 
     it("answers status, list, and read for a CLI child id", async () => {

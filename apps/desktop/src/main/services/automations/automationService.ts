@@ -115,10 +115,10 @@ import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
 import { defaultUnattendedModelId, usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
-import { automationLaunchProblem, resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
+import { automationChatAction, resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
 import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
 import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
-import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
 import { cursorPermissionFromMisfiledOpenCode } from "../../../shared/cursorModes";
@@ -1001,6 +1001,18 @@ export function scopeAutomationAdeActionArgs(
       Object.assign(input, origin);
       if (isRecord(input.runtimeCliLaunch)) Object.assign(input.runtimeCliLaunch, origin);
     }
+  }
+  const chat = automationChatAction(domain, action ?? "", resolvedArgs);
+  if (chat) {
+    delete chat.create.lead;
+    if (chat.cli && chat.launch !== chat.create) chat.launch.cli = chat.create;
+    for (const target of new Set([chat.create, chat.launch])) {
+      target.automationId = ruleId;
+      target.surface = "automation";
+      if (runId) target.automationRunId = runId;
+      else delete target.automationRunId;
+    }
+    if (chat.cloud) chat.create.inheritedUnattended = true;
   }
   if (domain === "chat" || domain === "cloud") {
     // An automation's own step makes no Lead: the args of a new chat, alone, with a message or in a launch.
@@ -4170,10 +4182,15 @@ export function createAutomationService({
     try {
       const personSaved = findRule(ruleId)?.savedBy !== "agent";
       scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved, runId);
-      const problem = automationLaunchProblem(domain, actionName, resolvedArgs,
-        (laneId) => laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
-        { automationId: ruleId, automationRunId: runId }, automationSource);
-      if (problem) return { status: "failed", output: problem, retryable: false };
+      const chat = automationChatAction(domain, actionName, resolvedArgs, automationSource);
+      if (chat) {
+        // A Cloud launch uses the executing computer's key store and turn gate.
+        if (!chat.cloud) {
+          const route = resolveAutomationModelRoute(chat.config);
+          const descriptor = route?.descriptor ?? getModelById(chat.config.modelId) ?? resolveModelAlias(chat.config.modelId);
+          await checkAutomationRoute(descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider, route, chat.laneId || null, chat.instanceId);
+        }
+      }
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
         // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
         const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
@@ -4426,7 +4443,7 @@ export function createAutomationService({
         if ((mode === "brief" || handoffNote) && (usesClaudeCode(targetModelId) || usesCodex(targetModelId))) {
           const laneId = targetLaneId || automationSource(sourceSessionId)?.laneId
             || (await agentChatServiceRef.getSessionSummary(sourceSessionId))?.laneId;
-          const refusal = unattendedSubscriptionModelRefusal(targetModelId, laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot);
+          const refusal = await unattendedSubscriptionModelRefusal(targetModelId, laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot);
           if (refusal) throw new AdeExpectedError(refusal, "user");
         }
         const result = await agentChatServiceRef.handoffSession({
@@ -5046,11 +5063,12 @@ export function createAutomationService({
     provider: string,
     route: ReturnType<typeof resolveAutomationModelRoute>,
     laneId: string | null,
+    instanceId?: string,
   ) => {
     if (provider !== "claude" && provider !== "codex") return;
     const refusal = await unattendedSubscriptionTurnRefusal(
       provider,
-      harnessPreflightEnv(provider, route?.env),
+      harnessPreflightEnv(provider, route?.env, instanceId),
       laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
       { codexConfigToml: route?.codexConfigToml },
     );
@@ -5211,11 +5229,14 @@ export function createAutomationService({
       let capProvider: string = resolvedChat?.provider ?? budgetProvider;
       if (boundChatId) {
         capModel = undefined;
+        // An unreadable route must still match provider-specific caps.
+        capProvider = "any";
         try {
           const chat = await chatService.getSessionSummary(boundChatId);
-          const chatModel = chat?.modelId ?? chat?.model ?? "";
-          capModel = chatModel ? getModelDescriptorForPermissionMode(chatModel) : undefined;
-          if (chat?.provider) capProvider = chat.provider;
+          const cli = chat ? null : (await chatService.getTurnStatus(boundChatId))?.cliSession;
+          const model = chat?.modelId ?? chat?.model ?? cli?.model;
+          capModel = model ? getModelDescriptorForPermissionMode(model) : undefined;
+          capProvider = chat?.provider || cli?.provider || "any";
         } catch (error) {
           logger.warn("automations.spend_cap_chat_read_failed", {
             automationId: args.rule.id,

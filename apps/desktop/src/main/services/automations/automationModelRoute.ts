@@ -1,5 +1,5 @@
-import { readRecord } from "../../../shared/guards";
 import { AUTOMATION_AGENT_LAUNCHES } from "../adeActions/actionPolicy";
+import { isRecord } from "../shared/utils";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isHarnessPresetBody } from "../../../shared/harnessPresets";
 import { getModelById, resolveModelAlias, resolveProviderGroupForModel, type ModelDescriptor } from "../../../shared/modelRegistry";
@@ -7,13 +7,13 @@ import type { ModelConfig } from "../../../shared/types";
 import { createCredentialModelDescriptorBase } from "../chat/harnessPresetCredentialCatalog";
 import { harnessPreflightEnv, resolveLaunchBrain } from "../chat/harnessPresetLaunch";
 import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
-import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
+import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 
 /** Drafts and handoffs identify their target by model before a session exists. */
-export function unattendedSubscriptionModelRefusal(modelId: string | undefined, projectRoot?: string): string | null {
+export async function unattendedSubscriptionModelRefusal(modelId: string | undefined, projectRoot?: string): Promise<string | null> {
   if (!modelId) return null;
-  if (usesClaudeCode(modelId)) return unattendedSubscriptionRefusal("claude", process.env, projectRoot);
-  if (usesCodex(modelId)) return unattendedSubscriptionRefusal("codex", harnessPreflightEnv("codex"), projectRoot);
+  if (usesClaudeCode(modelId)) return unattendedSubscriptionTurnRefusal("claude", process.env, projectRoot);
+  if (usesCodex(modelId)) return unattendedSubscriptionTurnRefusal("codex", harnessPreflightEnv("codex"), projectRoot);
   return null;
 }
 
@@ -52,46 +52,39 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
 
 export type AutomationSourceLookup = (sessionId: string) => { laneId: string; toolType: string | null } | null;
 
-/** Read the same launch shape before save and again after resolving trigger placeholders. */
-export function automationLaunchProblem(
-  domain: string, action: string, args: unknown,
-  root: (laneId?: string) => string,
-  stamp?: { automationId: string; automationRunId: string },
-  lookup?: AutomationSourceLookup,
-): string | null {
-  if (!AUTOMATION_AGENT_LAUNCHES.has(`${domain}.${action}`)) return null;
-  const input = readRecord(Array.isArray(args) ? args[0] : args);
-  if (!input) return null;
-  const nested = action === "startLaunch";
-  if (nested && input.kind === "lane") return null;
-  const cli = action === "launchCli" || (nested && input.kind === "cli");
-  const route = nested ? cli ? readRecord(input.cli) ?? {} : readRecord(readRecord(input.chat)?.create) : input;
-  if (!route) return null;
-  if (stamp) {
-    if (nested && cli) input.cli = route;
-    Object.assign(route, stamp, { surface: "automation" });
-    if (nested) Object.assign(input, stamp, { surface: "automation" });
-  }
+/** Locate the actual create payload, including positional actions and nested Cloud launches. */
+export function automationChatAction(domain: string, action: string, args: unknown, lookup?: AutomationSourceLookup) {
+  const input = Array.isArray(args) ? args[0] : args;
+  if (!isRecord(input)) return null;
+  const name = domain + "." + action;
+  if (!AUTOMATION_AGENT_LAUNCHES.has(name)) return null;
+  const cloud = name === "cloud.lane_launch";
+  const launch = cloud && isRecord(input.launch) ? input.launch : input;
+  const nested = cloud || name === "chat.startLaunch";
+  if (nested && launch.kind === "lane") return null;
+  const handoff = name === "chat.handoffSession";
+  const cli = name === "chat.launchCli" || (nested && launch.kind === "cli");
+  const create = name === "chat.createSessionAndSend" ? input.create
+    : !nested ? input
+    : cli ? launch.cli ?? {}
+    : isRecord(launch.chat) ? launch.chat.create : null;
+  if (!isRecord(create)) return null;
   const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
-  const model = text(action === "handoffSession" ? input.targetModelId : route.modelId ?? route.model ?? input.modelId);
-  const handoff = action === "handoffSession";
-  const sourceId = handoff ? text(input.sourceSessionId) : "";
+  const sourceId = handoff ? text(create.sourceSessionId) : "";
   const source = sourceId && !sourceId.includes("{{") ? lookup?.(sourceId) : null;
-  // An unnamed CLI handoff inherits its agent. The runtime checks the resolved model too.
-  const provider = handoff
-    ? (!model ? source?.toolType?.split("-")[0] : "")
-    : text(nested && cli ? input.provider : route.provider ?? input.provider);
-  const harness = provider === "claude" || usesClaudeCode(model) ? "claude"
-    : provider === "codex" || usesCodex(model) ? "codex" : null;
-  if (!harness) return null;
-  const lane = handoff ? text(input.targetLaneId) || source?.laneId || "" : text(input.laneId);
-  const cwd = root(nested || lane.includes("{{") ? undefined : lane);
-  const plan = action === "handoffSession" ? null : resolveLaunchBrain({
-    provider: harness, presetId: text(route.presetId), credentialId: text(route.credentialId),
-  }, { writeConfig: false });
-  if (plan?.status === "unsupported") return plan.unsupported;
-  const selected = plan?.provider === harness ? plan : null;
-  return unattendedSubscriptionRefusal(harness, harnessPreflightEnv(harness, selected?.env), cwd, {
-    codexConfigToml: selected?.codexConfigToml,
-  });
+  const modelId = handoff ? text(create.targetModelId) : text(create.modelId) || text(create.model) || text(launch.modelId);
+  const provider = handoff ? (!modelId && source?.toolType?.split("-")[0]) || ""
+    : text(create.provider) || text(launch.provider);
+  const config: ModelConfig = {
+    modelId,
+    ...(provider ? { provider } : {}),
+    ...(!handoff && text(create.credentialId) ? { credentialId: text(create.credentialId) } : {}),
+    ...(!handoff && text(create.presetId) ? { presetId: text(create.presetId) } : {}),
+  };
+  return {
+    create, config, cloud, cli, launch: nested ? launch : create,
+    provider,
+    instanceId: handoff ? undefined : text(create.instanceId) || undefined,
+    laneId: handoff ? text(create.targetLaneId) || source?.laneId || "" : text(create.laneId) || text(launch.laneId),
+  };
 }

@@ -8,10 +8,9 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { CodexAppServerExitError, runCodexAppServerJsonRpc } from "./codexAppServerRpc";
 import os from "node:os";
-import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { StringDecoder } from "node:string_decoder";
 import { NOOP_LOGGER } from "../logging/machineLogger";
 import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
@@ -77,6 +76,7 @@ import {
 import {
   readClaudeAccount,
   formatCodexPlan,
+  codexWorkspaceId,
   normalizeEmail,
   resolveProviderAccounts,
   type ProviderAccountIdentity,
@@ -87,7 +87,7 @@ import {
   factoryConfigHome,
 } from "../shared/providerConfigHomes";
 import {
-  PROVIDER_INSTANCE_ENV_KEY,
+  providerLoginKey,
   PROVIDER_INSTANCE_PROVIDERS,
   defaultProviderInstanceId,
   isBaseProviderInstance,
@@ -108,18 +108,11 @@ import {
   type AccountBalanceResult,
   type ProviderAccountChatLoad,
 } from "./accountBalance";
-import { stripInheritedProviderHomeEnv } from "../../../shared/parentAgentEnv";
-import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { normalizeResetsAtMs } from "../../../shared/claudeSessionQuota";
 import { probeClaudeSdkUsage } from "./claudeSdkUsageProbe";
 import { listLinkedLaneWorktreeRoots } from "../projects/worktreeParent";
 import { isClaudeRuntimeAuthError } from "../ai/claudeRuntimeProbe";
 import { resetClaudeCliProbeBackoff, captureClaudeCliUsage, parseClaudeCliUsage, resetClaudeCliUsageProbesForTest } from "./claudeCliUsageProbe";
-import { resolveCodexExecutable } from "../ai/codexExecutable";
-import { requireInstalledPinnedProviderExecutable } from "../ai/pinnedProviderTools";
-import { CODEX_APP_SERVER_STARTUP_ARGS } from "../../../shared/pinnedToolSpawnEnv";
-import { resolveCliSpawnInvocation, terminateProcessTree } from "../shared/processExecution";
-import { offThreadSpawnEnabled, OffThreadChild, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
 import {
   dynamicTokenPricingUpdatedAt,
   isZeroTokenPrice,
@@ -245,6 +238,7 @@ import {
 } from "./githubActivityStats";
 import {
   computeResetsInMs,
+  invalidCodexReset,
   parseCodexRateLimitSnapshot,
   parseCodexRateLimitWindows,
   parseCodexResetCredits,
@@ -289,7 +283,6 @@ const FIRST_AUTOMATIC_POLL_DELAY_MS = 20_000;
 const COST_CACHE_TTL_MS = 60 * 60_000;        // 1 hour; history scans are intentionally low priority
 const COST_REFRESH_RETRY_BASE_MS = 60_000;
 const COST_REFRESH_RETRY_MAX_MS = 15 * 60_000;
-const CODEX_CLI_RPC_TIMEOUT_MS = 10_000;
 const QUOTA_REFRESH_RESPONSE_TIMEOUT_MS = 20_000;
 /**
  * A peer spend includes the claim and the quota re-read, with room for the hop.
@@ -336,12 +329,6 @@ const GITHUB_STATS_CACHE_TTL_MS = 10 * 60_000;
 const GITHUB_STATS_FAST_RESPONSE_TIMEOUT_MS = 2_500;
 let usageSnapshotCacheWriteTail: Promise<void> = Promise.resolve();
 let usageSnapshotCacheWriteSequence = 0;
-
-function isBenignStdinCloseError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const code = (error as { code?: unknown }).code;
-  return code === "EPIPE" || code === "ERR_STREAM_DESTROYED";
-}
 
 function shouldUseSnapshotCache(): boolean {
   return process.env.VITEST !== "true" && process.env.NODE_ENV !== "test";
@@ -672,6 +659,7 @@ const accountLogins = new Map<string, UsageAccountLogin>();
 // Never let a delayed probe overrule a newer turn or sign-in on this machine.
 const accountAuthRevision = new Map<string, number>();
 function advanceAuthRevision(accountId: string): void {
+  recentAfterLoginReads.delete(accountId);
   codexProbes.get(accountId)?.controller.abort();
   codexMetadata.delete(accountId);
   accountAuthRevision.set(accountId, (accountAuthRevision.get(accountId) ?? 0) + 1);
@@ -776,7 +764,7 @@ export async function recheckSignedOutLogins(
     if (accountRateLimitNextAttemptAtMs(id)) return;
     if (!wanted && !args.afterLogin && (quotaBackoff.get(id)?.nextAttemptAtMs ?? 0) > Date.now()) return;
     const reading = await readNativeQuota(provider, instance);
-    if (args.afterLogin && reading?.login === "ok") recentAfterLoginReads.set(id, reading);
+    if (args.afterLogin && reading?.login === "ok") recentAfterLoginReads.set(id, { reading, until: Date.now() + 60_000 });
     if (reading?.login === "ok" && instance.loginBroken) restored.push(instance.id);
   }));
   return restored;
@@ -1091,9 +1079,12 @@ async function pollQuotaInstances(
 ): Promise<UsageProviderPollResult> {
   const explicitRefresh = isExplicitRefresh(context);
   let skippedForRateLimit = 0;
+  let retryAt = Infinity;
   const entries = await Promise.all(instances.map(async (instance) => {
     const accountId = usageAccountId({ provider, instanceId: instance.id });
-    if (accountRateLimitNextAttemptAtMs(accountId) > 0
+    const deadline = accountRateLimitNextAttemptAtMs(accountId);
+    if (deadline > 0) retryAt = Math.min(retryAt, deadline);
+    if (deadline > 0
       || (!explicitRefresh && (quotaBackoff.get(accountId)?.nextAttemptAtMs ?? 0) > Date.now())) {
       skippedForRateLimit += 1;
       return { instance, result: null };
@@ -1102,7 +1093,8 @@ async function pollQuotaInstances(
     return { instance, result };
   }));
   if (skippedForRateLimit > 0 && entries.every((entry) => entry.result === null)) {
-    return { disposition: "preserve_previous", windows: [], errors: [], source: "cli" };
+    return { disposition: "preserve_previous", windows: [], errors: [], source: "cli",
+      ...(explicitRefresh && Number.isFinite(retryAt) ? { accountRetryAtMs: retryAt } : {}) };
   }
   const primary = entries.find(entry => entry.instance.isDefault);
   const diskEmail = provider === "claude" && context.previousSnapshot?.extraUsage.some(extra => extra.provider === "claude")
@@ -1128,7 +1120,11 @@ type CodexMetadata = {
   singleWindow?: UsageWindow["windowType"] | null;
 };
 const codexMetadata = new Map<string, CodexMetadata>();
-const recentAfterLoginReads = new Map<string, NativeUsageReading>();
+const recentAfterLoginReads = new Map<string, { reading: NativeUsageReading; until: number }>();
+
+export function clearAfterLoginRead(provider: ProviderInstanceProvider, instanceId: string): void {
+  recentAfterLoginReads.delete(usageAccountId({ provider, instanceId }));
+}
 type QuotaBackoffEntry = AccountRateLimitEntry & { rateLimited?: boolean };
 const quotaInFlight = new Map<string, Promise<NativeUsageReading | null>>();
 const quotaReads = new Map<string, { at: number; reading: NativeUsageReading }>();
@@ -1145,10 +1141,13 @@ function mergeQuotaWindows(previous: UsageWindow[], updates: UsageWindow[]): Usa
   const windows = new Map(previous.map((window) => [window.windowType, window]));
   for (const update of updates) {
     const old = windows.get(update.windowType);
-    const samePeriod = old && (!update.resetsAt || Date.parse(old.resetsAt) === Date.parse(update.resetsAt));
+    const compatible = old && !(invalidCodexReset in update) && (!update.windowDurationMs || !old.windowDurationMs || old.windowDurationMs === update.windowDurationMs);
+    const resetsAt = update.resetsAt || (compatible && Date.parse(old.resetsAt) > Date.now() ? old.resetsAt : "");
+    const samePeriod = compatible && Date.parse(old.resetsAt) === Date.parse(resetsAt);
+    const { [invalidCodexReset]: _invalidReset, ...cleanUpdate } = update as UsageWindow & { [invalidCodexReset]?: true };
     windows.set(update.windowType, {
-      ...update,
-      resetsAt: update.resetsAt || (old && Date.parse(old.resetsAt) > Date.now() ? old.resetsAt : ""),
+      ...cleanUpdate,
+      resetsAt, resetsInMs: computeResetsInMs(resetsAt),
       ...(samePeriod && old.modelBreakdown
         ? { modelBreakdown: { ...old.modelBreakdown, ...update.modelBreakdown } } : {}),
     });
@@ -1435,7 +1434,13 @@ async function pollNativeInstance(
   const isFresh = (window: UsageWindow) =>
     Date.parse(window.readAt ?? "") > since && !(Date.parse(window.resetsAt) <= Date.now());
   const freshLive = () => (liveQuotaWindows.get(id) ?? []).filter(window => receivedAt(window) > since && !(Date.parse(window.resetsAt) <= Date.now()));
-  const liveResult = (updates: UsageWindow[]): FreshUsageProviderPollResult => {
+  const prior = provider === "claude" && instance.isDefault
+    ? context.previousSnapshot?.extraUsage.find(extra => extra.provider === "claude") : undefined;
+  const revision = accountAuthRevision.get(id);
+  // A native probe can replace a cached reading with an email-less CLI
+  // fallback. Check the reading being merged on each side of that probe.
+  const needsDiskEmail = () => prior && !quotaReads.get(id)?.reading.accountEmail?.trim();
+  const liveResult = (updates: UsageWindow[], diskEmail?: string): FreshUsageProviderPollResult => {
     const reading = quotaReads.get(id)?.reading;
     const windows = mergeQuotaWindows(reading?.windows ?? previous, liveQuotaWindows.get(id) ?? updates);
     if (provider === "codex") {
@@ -1445,12 +1450,12 @@ async function pollNativeInstance(
         spendControlReached: codexMetadata.get(id)?.spendControlReached,
       };
     }
-    const extraUsage = reading?.extraUsage ?? (sameClaudeDefault(context.previousSnapshot, instance, reading?.accountEmail)
-      ? context.previousSnapshot?.extraUsage.find((extra) => extra.provider === "claude") : undefined);
+    const accountEmail = reading?.accountEmail?.trim() || diskEmail;
+    const extraUsage = reading?.extraUsage ?? (sameClaudeDefault(context.previousSnapshot, instance, accountEmail) ? prior : undefined);
     const overage = windows.find((window) => window.windowType === "monthly");
     return {
       source: "cli", errors: [], windows, freshWindowCount: updates.length,
-      accountEmail: reading?.accountEmail,
+      accountEmail,
       extraUsage: overage && extraUsage ? { ...extraUsage, utilization: overage.percentUsed } : extraUsage,
     };
   };
@@ -1458,7 +1463,9 @@ async function pollNativeInstance(
     // A busy chat may report only one limit forever. Both Smart Balance
     // windows must have been measured within this account's poll interval.
     const live = freshLive();
-    const candidate = live.length ? liveResult(live) : cached?.reading;
+    const diskEmail = live.length && needsDiskEmail() ? await currentClaudeEmail(instance) : undefined;
+    if (revision !== accountAuthRevision.get(id)) return null;
+    const candidate = live.length ? liveResult(live, diskEmail) : cached?.reading;
     // A full Codex read may advertise just one window. A sparse push by
     // itself cannot establish that the other window is unavailable.
     if (candidate?.windows.length) {
@@ -1483,7 +1490,10 @@ async function pollNativeInstance(
     provider, phase: provider === "codex" ? "account/rateLimits/read" : "get_usage", reason: context.reason,
   }, () => readNativeQuota(provider, instance, logger, knownLogin, context.signal, explicitRefresh));
   const newer = freshLive();
-  if (newer.length && (!result || result.login === "ok")) return liveResult(newer);
+  if (newer.length && (!result || result.login === "ok")) {
+    const diskEmail = needsDiskEmail() ? await currentClaudeEmail(instance) : undefined;
+    return revision === accountAuthRevision.get(id) ? liveResult(newer, diskEmail) : null;
+  }
   if (!result) return { disposition: "preserve_previous", windows: [], errors: [], source: "cli" };
   if (result.noPlan || (result.login === "signed_out" && !knownLogin)) {
     return { disposition: "not_signed_in", windows: [], errors: [] };
@@ -1509,244 +1519,6 @@ async function pollCodexUsage(
   instances: readonly QuotaInstance[] = listQuotaInstances("codex"),
 ): Promise<UsageProviderPollResult> {
   return await pollQuotaInstances(logger, "codex", context, instances);
-}
-
-/**
- * The app-server started and then exited non-zero.
- *
- * Distinguished from a spawn failure or a timeout because the quota poll
- * reports it with its own sentence — the CLI ran and refused, which is a
- * different fact for the user than "Codex could not be reached".
- */
-class CodexAppServerExitError extends Error {
-  constructor(readonly exitCode: number | null) {
-    super("codex CLI RPC exited with non-zero code");
-    this.name = "CodexAppServerExitError";
-  }
-}
-
-type CodexAppServerRpcRequest = {
-  id: number;
-  method: string;
-  params?: unknown;
-};
-
-/**
- * Run one short-lived `codex app-server` and collect the JSON-RPC results.
- *
- * The quota meter and reset-credit claims share the same launch settings.
- * Use a read-only sandbox, never-ask approvals and a per-call environment
- * pointing `CODEX_HOME` at ONE account, and a hard timeout that kills the
- * process tree. `process.env` is never mutated; this poller shares a process
- * with every chat and PTY launch, and a mutation here would move their config
- * home too.
- *
- * Throws on a missing binary, a spawn failure, a non-zero exit, or the timeout.
- * Callers decide what an unavailable app-server means for them — a poll
- * degrades, a credit spend fails loudly.
- *
- * stdin stays open until every requested response id has arrived (or the
- * timeout kills the tree). The app-server aborts an in-flight request the
- * instant it sees stdin EOF, and a rate-limit read is a network round-trip —
- * closing stdin right after the write returned only the `initialize` reply and
- * silently dropped the read.
- */
-/** What runCodexAppServerJsonRpc needs from a child; ChildProcess and OffThreadChild both fit. */
-type CodexRpcChild = {
-  stdout: { on(event: "data", listener: (chunk: Buffer) => void): unknown } | null;
-  stderr: { on(event: "data", listener: (chunk: Buffer) => void): unknown } | null;
-  stdin: {
-    on(event: "error", listener: (error: Error) => void): unknown;
-    write(text: string): boolean;
-    end(): unknown;
-  } | null;
-  on(event: "error", listener: (error: Error) => void): unknown;
-  on(event: "close", listener: (code: number | null) => void): unknown;
-};
-
-async function runCodexAppServerJsonRpc(args: {
-  logger: Logger;
-  configHome?: string;
-  requests: readonly CodexAppServerRpcRequest[];
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}): Promise<Map<number, { result?: Record<string, unknown>; error?: unknown }>> {
-  const { logger, configHome, requests, signal } = args;
-  signal?.throwIfAborted();
-  const timeoutMs = args.timeoutMs ?? CODEX_CLI_RPC_TIMEOUT_MS;
-  // ADE's pinned Codex when it is here. A usage read never downloads it.
-  const codexPath = requireInstalledPinnedProviderExecutable("codex", () => resolveCodexExecutable()).path;
-  const lines = [
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: 0,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-06-18",
-        capabilities: { elicitation: {} },
-        clientInfo: {
-          name: "ade-codex-rpc-client",
-          title: "Codex",
-          version: "0.47.0",
-        },
-      },
-    }),
-    JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }),
-    ...requests.map((request) => JSON.stringify({
-      jsonrpc: "2.0",
-      id: request.id,
-      method: request.method,
-      params: request.params ?? {},
-    })),
-  ];
-  const combined = `${lines.join("\n")}\n`;
-
-  const env = userProcessEnv();
-  stripInheritedProviderHomeEnv(env);
-  if (configHome) {
-    // Shell API settings are for the base account only. A second account
-    // keeps its own credentials and endpoint, even after promotion.
-    for (const key of Object.keys(env)) {
-      if (/^(?:OPENAI_API_KEY|CODEX_API_KEY|OPENAI_BASE_URL|CODEX_HOME|OPENAI_ORG_ID|OPENAI_PROJECT_ID)$/i.test(key)) delete env[key];
-    }
-    env[PROVIDER_INSTANCE_ENV_KEY.codex] = configHome;
-  } else {
-    const codexHomeKey = Object.keys(env).find((key) => key.toLowerCase() === "codex_home");
-    if (codexHomeKey && env[codexHomeKey]) {
-      const resolved = codexConfigHome({ env: { CODEX_HOME: env[codexHomeKey] } });
-      delete env[codexHomeKey];
-      env[PROVIDER_INSTANCE_ENV_KEY.codex] = resolved;
-    }
-  }
-  const invocation = resolveCliSpawnInvocation(
-    codexPath,
-    [...CODEX_APP_SERVER_STARTUP_ARGS, "-s", "read-only", "-a", "never", "app-server"],
-    env,
-  );
-
-  const responses = new Map<number, { result?: Record<string, unknown>; error?: unknown }>();
-  const exitCode = await new Promise<number | null>(
-    (resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (callback: () => void) => {
-        if (settled) return;
-        settled = true;
-        signal?.removeEventListener("abort", abort);
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        callback();
-      };
-      // On Windows a process start runs on the calling thread, and this one
-      // (often during a project open) held the brain ~500 ms there, so both
-      // native codex.exe and .cmd shims start on the off-thread spawner.
-      const child: CodexRpcChild = offThreadSpawnEnabled()
-        ? spawnOffThread(invocation.command, invocation.args, {
-          env,
-          cwd: os.homedir(),
-          detached: process.platform !== "win32",
-          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-          keepStdinOpen: true,
-        })
-        : spawn(invocation.command, invocation.args, {
-          stdio: ["pipe", "pipe", "pipe"],
-          cwd: os.homedir(),
-          detached: process.platform !== "win32",
-          env,
-          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-          windowsHide: true,
-        });
-
-      const fail = (error: Error) => finish(() => {
-        if (child instanceof OffThreadChild) terminateOffThreadChildTree(child, "SIGKILL");
-        else terminateProcessTree(child as ChildProcess, "SIGKILL");
-        reject(error);
-      });
-      const abort = () => fail(new Error("Codex quota probe aborted"));
-      signal?.addEventListener("abort", abort, { once: true });
-      const decoder = new StringDecoder("utf8");
-      let received = 0;
-      const maxStdout = 512_000;
-
-      // Every requested response id must arrive before stdin closes. The
-      // app-server interleaves notifications (configWarning,
-      // remoteControl/status/changed, account/updated) between replies; they
-      // carry no numeric id and are ignored here.
-      const pendingResponseIds = new Set<number>(requests.map((request) => request.id));
-      let stdinClosed = false;
-      let stdoutCarry = "";
-      const closeStdinOnceRepliesArrive = () => {
-        if (stdinClosed || pendingResponseIds.size > 0) return;
-        stdinClosed = true;
-        try {
-          child.stdin?.end();
-        } catch (err) {
-          if (!isBenignStdinCloseError(err)) fail(new Error("Codex stdin close failed"));
-        }
-      };
-      const consumeStdoutLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed.length) return;
-        const parsed = safeJsonParse<Record<string, unknown>>(trimmed, {});
-        if (!isRecord(parsed) || typeof parsed.id !== "number" || !pendingResponseIds.has(parsed.id)) return;
-        if (isRecord(parsed.result)) responses.set(parsed.id, { result: parsed.result });
-        else if (parsed.error) responses.set(parsed.id, { error: parsed.error });
-        else if (!("result" in parsed)) return;
-        pendingResponseIds.delete(parsed.id);
-      };
-      child.stdout?.on("data", (chunk: Buffer) => {
-        if (settled) return;
-        received += chunk.length;
-        if (received > maxStdout) return fail(new Error("Codex response exceeded limit"));
-        stdoutCarry += decoder.write(chunk);
-        const lines = stdoutCarry.split("\n");
-        stdoutCarry = lines.pop() ?? "";
-        for (const line of lines) consumeStdoutLine(line);
-        closeStdinOnceRepliesArrive();
-      });
-      // Drain diagnostics without retaining or logging provider output.
-      child.stderr?.on("data", () => {});
-      timer = setTimeout(() => {
-        logger.warn("usage.poll.codex_cli_rpc_timeout", { timeoutMs });
-        fail(new Error("Codex CLI RPC timed out"));
-      }, timeoutMs);
-      timer.unref?.();
-
-      child.on("error", (error) => {
-        logger.warn("usage.poll.codex_cli_rpc_spawn_failed", {});
-        fail(error);
-      });
-      child.on("close", (code) => {
-        const tail = stdoutCarry + decoder.end();
-        stdoutCarry = "";
-        if (tail.trim()) consumeStdoutLine(tail);
-        finish(() => resolve(code));
-      });
-      const stdinFailed = (error: unknown) => {
-        if (settled || (stdinClosed && isBenignStdinCloseError(error))) return;
-        logger.warn("usage.poll.codex_cli_rpc_stdin_failed", {});
-        fail(new Error("Codex stdin write failed"));
-      };
-      child.stdin?.on("error", stdinFailed);
-      try {
-        child.stdin?.write(combined);
-      } catch (error) {
-        stdinFailed(error);
-        return;
-      }
-      // With no requests there is nothing to wait for; otherwise the stdout
-      // handler closes stdin once every reply is in.
-      closeStdinOnceRepliesArrive();
-    },
-  );
-
-  if (exitCode !== 0) {
-    logger.warn("usage.poll.codex_cli_rpc_non_zero_exit", { exitCode });
-    throw new CodexAppServerExitError(exitCode);
-  }
-  return responses;
 }
 
 /** Classify native refusals without forwarding raw errors or command lines. */
@@ -1807,7 +1579,7 @@ async function pollCodexViaCliRpc(
     const limits = (isRecord(byId?.codex) ? byId.codex : null) ?? (isRecord(data.rateLimits) ? data.rateLimits : null);
     const plan = formatCodexPlan(account?.planType ?? limits?.planType ?? limits?.plan_type);
     return {
-      ...snapshot, source: "cli",
+      ...snapshot, source: "cli", workspaceId: codexWorkspaceId(account, profile?.workspaceRouting),
       ...(email ? { accountEmail: email } : {}),
       ...(plan ? { accountPlan: plan } : {}),
       ...(credits ? { resetCredits: credits } : {}),
@@ -3325,12 +3097,13 @@ async function stampProviderAccounts(
       const identity = native?.accountEmail || native?.accountPlan
         ? { email: native.accountEmail ?? localIdentity.email, plan: native.accountPlan ?? localIdentity.plan }
         : localIdentity;
+      const workspace = native?.workspaceId ?? localIdentity.id;
       if (instance.isDefault) defaultIdentity = identity;
       if (key === "claude" && identity.email && instance.account?.email
         && identity.email.trim().toLowerCase() !== instance.account.email.trim().toLowerCase()) {
         registryStale = true;
       }
-      const known = Boolean(identity.email || identity.plan);
+      const known = Boolean(identity.email || identity.plan || (key === "codex" && workspace));
       const signedIn = instance.signedIn === true;
       if (!instance.isDefault && !known && !signedIn && !activeAccountIds.has(id)) continue;
       const resetCredits = codexMetadata.get(id)?.creditRead?.summary;
@@ -3339,6 +3112,7 @@ async function stampProviderAccounts(
         provider: key,
         ...(identity.email ? { email: identity.email } : {}),
         ...(identity.plan ? { plan: identity.plan } : {}),
+        ...(key === "codex" && workspace ? { accountId: workspace } : {}),
         instanceId: instance.id,
         label: instance.label,
         ...(instance.accentColor ? { accentColor: instance.accentColor } : {}),
@@ -3409,17 +3183,17 @@ function stampAccountReadTimes(accounts: UsageAccount[], windows: readonly Usage
  * browser is still on the first account's claude.ai session does exactly that.
  * They are one quota, so the snapshot shows the login once and balance never
  * counts it twice. The owner is the registry's (`sameLoginOwner`), read
- * against the emails this pass actually read.
+ * against the workspace ids and emails this pass actually read.
  */
 function sameLoginDuplicates(accounts: readonly UsageAccount[], defaultAccountId: string): string[] {
-  const holdersByEmail = new Map<string, UsageAccount[]>();
+  const holdersByLogin = new Map<string, UsageAccount[]>();
   for (const account of accounts) {
-    const email = account.email?.trim().toLowerCase();
-    if (!email || !account.instanceId) continue;
-    holdersByEmail.set(email, [...(holdersByEmail.get(email) ?? []), account]);
+    const login = providerLoginKey(account.provider, { email: account.email, id: account.accountId });
+    if (!login || !account.instanceId) continue;
+    holdersByLogin.set(login, [...(holdersByLogin.get(login) ?? []), account]);
   }
   const duplicates: string[] = [];
-  for (const holders of holdersByEmail.values()) {
+  for (const holders of holdersByLogin.values()) {
     const owner = sameLoginOwner(holders, defaultAccountId, (id) => accountLogins.get(id) === "signed_out");
     for (const holder of holders) if (holder !== owner) duplicates.push(holder.id);
   }
@@ -5071,7 +4845,7 @@ export function createUsageTrackingService({
 
   // A turn may arrive while another provider or the ledger is still polling.
   // Apply it again just before publication so a delayed snapshot cannot undo it.
-  function withLiveTurn(snapshot: UsageSnapshot, id: string, since: number): UsageSnapshot {
+  function withLiveTurn(snapshot: UsageSnapshot, id: string, since: number, diskEmail?: string | null): UsageSnapshot {
     const provider = id.startsWith("codex:") ? "codex" : "claude";
     const instance = readQuotaInstances(provider).find((candidate) => usageAccountId({ provider, instanceId: candidate.id }) === id);
     if (!instance) return snapshot;
@@ -5092,10 +4866,12 @@ export function createUsageTrackingService({
     if (!account) {
       // A turn can beat the very first poll. Only the local registry can
       // introduce an account, and never resurrect a removed or duplicate row.
-      if (instance.account?.email && accounts.some((other) =>
-        other.provider === provider && other.email?.toLowerCase() === instance.account?.email?.toLowerCase())) return snapshot;
+      const login = providerLoginKey(provider, instance.account);
+      if (login && accounts.some((other) => other.provider === provider
+        && providerLoginKey(provider, { id: other.accountId, email: other.email }) === login)) return snapshot;
       account = {
         id, instanceId: instance.id, provider, label: instance.label,
+        ...(provider === "codex" && instance.account?.id ? { accountId: instance.account.id } : {}),
         email: instance.account?.email, plan: instance.account?.plan, login: "ok",
         machines: [{ label: readLocalMachineIdentity()?.label ?? localMachineLabel() }],
       };
@@ -5113,10 +4889,13 @@ export function createUsageTrackingService({
     // A turn reports utilization, but only get_usage supplies monetary amounts.
     // Keep the provider-wide card tied to the default account.
     const overage = updates.find((window) => window.windowType === "monthly");
-    const extraUsage = provider === "claude" && overage && sameClaudeDefault(snapshot, instance, quotaReads.get(id)?.reading.accountEmail)
-      ? snapshot.extraUsage.map((extra) => extra.provider === "claude"
-        ? { ...extra, utilization: overage.percentUsed } : extra)
-      : snapshot.extraUsage;
+    let extraUsage = snapshot.extraUsage;
+    if (provider === "claude" && instance.isDefault && overage) {
+      const email = quotaReads.get(id)?.reading.accountEmail?.trim() || diskEmail;
+      extraUsage = sameClaudeDefault(snapshot, instance, email)
+        ? extraUsage.map(extra => extra.provider === "claude" ? { ...extra, utilization: overage.percentUsed } : extra)
+        : extraUsage.filter(extra => extra.provider !== "claude");
+    }
     const previous = snapshot.providerStatus?.[provider];
     const updatedAt = nowIso();
     providerLastSuccess[provider] = updatedAt;
@@ -5143,8 +4922,25 @@ export function createUsageTrackingService({
       providerFailureCount[provider] = 0;
       providerNextRetryAtMs[provider] = 0;
     }
-    const updated = withLiveTurn(lastSnapshot, id, Date.now() - nextPollDelayMs());
-    if (updated !== lastSnapshot) publishSnapshot(updated);
+    const apply = (email?: string) => {
+      const updated = withLiveTurn(lastSnapshot, id, Date.now() - nextPollDelayMs(), email);
+      if (updated !== lastSnapshot) publishSnapshot(updated);
+    };
+    // A live turn can beat the first native read after restart. Only the
+    // default account's monetary card needs an identity check on disk.
+    const live = liveQuotaWindows.get(id);
+    if (provider === "claude" && !quotaReads.get(id)?.reading.accountEmail?.trim()
+      && live?.some(window => window.windowType === "monthly")
+      && lastSnapshot.extraUsage.some(extra => extra.provider === "claude")) {
+      const primary = readQuotaInstances("claude").find(instance => instance.isDefault);
+      if (primary && usageAccountId({ provider, instanceId: primary.id }) === id) {
+        void currentClaudeEmail(primary).then(email => {
+          if (!disposed && liveQuotaWindows.get(id) === live && !providersOff().has(provider)) apply(email);
+        });
+        return;
+      }
+    }
+    apply();
   };
   liveQuotaListeners.add(onLiveQuota);
 
@@ -5674,7 +5470,7 @@ export function createUsageTrackingService({
               return {
                 provider: strategy.provider,
                 skipped: true as const,
-                backoffSkipped: false,
+                backoffSkipped: result.disposition === "preserve_previous" && !!result.accountRetryAtMs,
                 absent: result.disposition === "not_signed_in",
                 result,
               };
@@ -5746,31 +5542,6 @@ export function createUsageTrackingService({
             && !absentAccounts?.some((account) => window.accountId
               ? account.accountId === window.accountId : account.isDefault));
           if (skipped) {
-            /*
-             * A user asked for this refresh and the provider was skipped because
-             * its own `Retry-After` has not elapsed.
-             *
-             * The backoff is honoured rather than bypassed: the only reason we
-             * are here is that the provider told us to wait, and hammering a
-             * 429 lengthens the lockout for the surface the user is trying to
-             * unblock. But "skipped" must not look like "nothing happened" — the
-             * status used to be carried forward byte-identically, so the Retry
-             * button produced an identical snapshot and the UI could not move.
-             * Recording the attempt (and republishing the deadline) is what lets
-             * it say "tried, still blocked" and count down honestly.
-             */
-            if (backoffSkipped && previousStatus) {
-              const retryAtMs = providerNextRetryAtMs[provider] ?? 0;
-              providerStatus[provider] = {
-                ...previousStatus,
-                lastAttemptAt: polledAt,
-                ...(retryAtMs > Date.now()
-                  ? { nextRetryAt: new Date(retryAtMs).toISOString() }
-                  : {}),
-              };
-              mergedRaw.push(...filterUnexpiredCarriedWindows(prevWindows, polledAt));
-              continue;
-            }
             const carriedWindows = filterUnexpiredCarriedWindows(prevWindows, polledAt);
             mergedRaw.push(...carriedWindows);
             const hasLegacyNonInteractiveCredentialError = provider === "claude"
@@ -5781,7 +5552,7 @@ export function createUsageTrackingService({
               && (previousStatus.state !== "ok" || carriedWindows.length > 0)
             ) {
               providerStatus[provider] = previousStatus;
-            } else if (previousStatus?.lastSuccessAt) {
+            } else if (previousStatus && (previousStatus.lastSuccessAt || backoffSkipped)) {
               providerStatus[provider] = {
                 state: "stale",
                 lastSuccessAt: previousStatus.lastSuccessAt,
@@ -5790,6 +5561,18 @@ export function createUsageTrackingService({
                 ...(carriedWindows.length === 0
                   ? { message: `${USAGE_PROVIDER_LABEL[provider]} usage window expired` }
                   : {}),
+              };
+            }
+            // Stamp a skipped explicit retry after expiring carried windows, so a
+            // cooldown cannot keep an empty reading in the "ok" state.
+            if (backoffSkipped && previousStatus) {
+              const retryAtMs = "accountRetryAtMs" in result && result.accountRetryAtMs
+                ? result.accountRetryAtMs : providerNextRetryAtMs[provider] ?? 0;
+              providerStatus[provider] = {
+                ...previousStatus,
+                ...providerStatus[provider],
+                lastAttemptAt: polledAt,
+                ...(retryAtMs > Date.now() ? { nextRetryAt: new Date(retryAtMs).toISOString() } : {}),
               };
             }
             continue;
@@ -5842,6 +5625,7 @@ export function createUsageTrackingService({
         const pacingByProvider = calculatePacingByProvider(allWindows);
         const extraUsage: ExtraUsage[] = [];
         const claudePoll: UsageProviderPollResult | undefined = claudePollEntry?.result;
+        let claudeEmail = claudeResult.accountEmail?.trim();
         if (claudeResult.extraUsage) extraUsage.push(claudeResult.extraUsage);
         else if (
           !claudePollEntry?.absent && !claudePoll?.absentAccounts?.some((account) => account.isDefault)
@@ -5850,8 +5634,8 @@ export function createUsageTrackingService({
           const previousClaudeExtra = lastSnapshot.extraUsage.find((extra) => extra.provider === "claude");
           if (previousClaudeExtra) {
             const primary = readQuotaInstances("claude").find(instance => instance.isDefault);
-            const email = claudeResult.accountEmail ?? await currentClaudeEmail(primary);
-            if (sameClaudeDefault(lastSnapshot, primary, email)) extraUsage.push(previousClaudeExtra);
+            claudeEmail ||= await currentClaudeEmail(primary);
+            if (sameClaudeDefault(lastSnapshot, primary, claudeEmail)) extraUsage.push(previousClaudeExtra);
           }
         }
         const costsLastPolledAt = lastSnapshot.costsLastPolledAt;
@@ -5931,9 +5715,14 @@ export function createUsageTrackingService({
           errors,
         };
 
+        const defaultId = snapshot.claudeDefaultAccountId;
+        if (!claudeEmail && defaultId && extraUsage.some(extra => extra.provider === "claude")
+          && liveQuotaWindows.get(defaultId)?.some(window => window.windowType === "monthly" && receivedAt(window) >= refreshStartedAt)) {
+          claudeEmail = await currentClaudeEmail(readQuotaInstances("claude").find(instance => instance.isDefault));
+        }
         let latest = snapshot;
         for (const id of liveQuotaWindows.keys()) {
-          if (!off.has(id.startsWith("codex:") ? "codex" : "claude")) latest = withLiveTurn(latest, id, refreshStartedAt);
+          if (!off.has(id.startsWith("codex:") ? "codex" : "claude")) latest = withLiveTurn(latest, id, refreshStartedAt, claudeEmail);
         }
         if (disposed) return lastSnapshot;
         const published = publishSnapshot(latest);
@@ -6018,7 +5807,8 @@ export function createUsageTrackingService({
           if (!id.startsWith(provider + ":")) continue;
           const instance = instances.get(id);
           const reading = quotaReads.get(id)?.reading;
-          const justRechecked = reading != null && recentAfterLoginReads.get(id) === reading;
+          const recent = recentAfterLoginReads.get(id);
+          const justRechecked = recent && recent.until > Date.now() && recent.reading === reading;
           recentAfterLoginReads.delete(id);
           if (provider === "codex" && justRechecked) continue;
           if (provider === "claude") {

@@ -196,7 +196,11 @@ export function buildReachableGroups(harness: HarnessPresetBody, inputs: Harness
   if (harness === "claude" || harness === "codex") {
     for (const account of inputs.accounts) {
       if (account.provider !== harness) continue;
-      const source: HarnessPresetSource = { kind: "account", provider: harness, instanceId: account.instanceId };
+      const source: HarnessPresetSource = {
+        kind: "account", provider: harness, instanceId: account.instanceId,
+        ...(account.email ? { accountEmail: account.email } : {}),
+        ...(account.accountId ? { accountId: account.accountId } : {}),
+      };
       const key = `account:${account.instanceId}`;
       // The label is already the email ("Not signed in" before sign-in); the
       // storage id is never shown.

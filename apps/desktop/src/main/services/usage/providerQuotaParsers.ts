@@ -527,6 +527,10 @@ export function parseClaudeWindows(data: ClaudeLimits): { windows: UsageWindow[]
   return { windows, extraUsage };
 }
 
+// An omitted reset can inherit the prior period. An explicit malformed one clears it.
+// Symbols travel with live window spreads but never enter snapshot JSON.
+export const invalidCodexReset = Symbol("invalidCodexReset");
+
 export type CodexRateLimitSnapshot = {
   windows: UsageWindow[];
   spendControlReached?: boolean;
@@ -561,6 +565,7 @@ export function parseCodexRateLimitSnapshot(data: Record<string, unknown>): Code
       provider: "codex",
       windowType,
       percentUsed,
+      ...(reset != null && !resetsAt ? { [invalidCodexReset]: true } : {}),
       resetsAt,
       resetsInMs: computeResetsInMs(resetsAt),
       ...(windowDurationMs ? { windowDurationMs } : {}),

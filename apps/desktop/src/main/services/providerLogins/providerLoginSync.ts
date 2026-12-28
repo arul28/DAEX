@@ -1,3 +1,4 @@
+import { retireCodexCopies } from "./providerLoginCodexAccounts";
 /**
  * The sign-in sync service in the brain (P5). It carries the person's
  * provider sign-ins between their computers through the account vault:
@@ -49,7 +50,7 @@ import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
 import { setCopilotCarriedToken } from "./providerLoginCopilotEnv";
 import { createGate } from "./providerLoginGate";
 import { installProviderLoginGate, installSharedSignOut, notifyProviderLoginPass } from "./providerLoginHooks";
-import { removeProviderLoginState } from "./providerLoginState";
+import { clearProviderLoginState } from "./providerLoginState";
 import { createStatus } from "./providerLoginStatus";
 import { OFF_MESSAGES, SHORT_WAIT_GATE_LIMIT_MS, createSyncShared, isSavedKeySource, type ProviderLoginSyncDeps, type SyncJobs } from "./providerLoginSyncShared";
 import { createTakeover } from "./providerLoginTakeover";
@@ -137,10 +138,14 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     /**
      * Hear sign-ins on this computer and check the account's ADE Cloud answer
      * once. The vault and settings ticks are joined only while that answer is
-     * "ready" (`refreshAccess`). Does nothing when capture can never run here.
+     * "ready" (`refreshAccess`). Local retirement still runs with capture off.
      */
     start(): void {
-      if (deps.staticOff || releases.length) return;
+      if (deps.staticOff) {
+        void pass();
+        return;
+      }
+      if (releases.length) return;
       releases.push(onProviderLoginChanged((provider) => {
         if (!ticks.length) return;
         const row = PROVIDER_LOGIN_CARRY.find((entry) => entry.provider === provider);
@@ -223,6 +228,7 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     forgetAccount(): void {
       // An apply in flight for this account stops before its next write, and
       // on a cloud computer the account's sign-ins leave with the account.
+      const remaining = retireCodexCopies(s, true);
       apply.forgetApplied();
       bundleMemos.clear();
       localStates.clear();
@@ -238,7 +244,7 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
         captureOff: "signed_out",
       });
       try {
-        removeProviderLoginState(deps.adeDir);
+        clearProviderLoginState(deps.adeDir, remaining);
       } catch (error) {
         // Nothing secret is in it; the next account's load starts it over anyway.
         deps.logger.warn("provider_login.state_remove_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });

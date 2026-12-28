@@ -235,27 +235,10 @@ extension MachineConnection: TerminalStreamTransport {
   // MARK: Terminal frames
 
   func handleTerminalData(_ payload: Any) {
-    guard let dict = payload as? [String: Any],
-          let sessionId = dict["sessionId"] as? String,
-          let chunk = dict["data"] as? String,
-          terminalStream.subscribed.contains(sessionId) else { return }
-    if chunk.isEmpty, let turn = TerminalCliTurn.decode(dict) {
-      terminalStream.handlers[sessionId]?(.cliTurn(turn))
-      return
-    }
-    let endOffset = (dict["offset"] as? NSNumber)?.intValue
-    guard let deliverable = terminalStream.orderedChunk(
-      sessionId: sessionId,
-      chunk: chunk,
-      endOffset: endOffset
-    ), !deliverable.isEmpty else { return }
-    terminalStream.handlers[sessionId]?(.chunk(text: deliverable, endOffset: endOffset))
+    if let dict = payload as? [String: Any] { terminalStream.handleData(dict) }
   }
 
   func handleTerminalExit(_ payload: Any) {
-    guard let dict = payload as? [String: Any],
-          let sessionId = dict["sessionId"] as? String,
-          terminalStream.subscribed.contains(sessionId) else { return }
-    terminalStream.handlers[sessionId]?(.exit(code: (dict["exitCode"] as? NSNumber)?.intValue))
+    if let dict = payload as? [String: Any] { terminalStream.handleExit(dict) }
   }
 }

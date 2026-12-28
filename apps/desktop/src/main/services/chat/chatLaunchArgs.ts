@@ -291,6 +291,7 @@ function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
     // run identity to enforce unattended sign-in rules on every turn.
     ...(automationId ? { automationId, ...(rawCreate.surface === "automation" ? { surface: "automation" as const } : {}) } : {}),
     ...(automationRunId ? { automationRunId } : {}),
+    ...(rawCreate.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
     // A title the caller chose for the chat (`daex chat launch --title`); the
     // chat keeps it instead of an AI title. The launch's own `title` is only its label.
     ...(asTrimmedString(rawCreate.title) ? { title: asTrimmedString(rawCreate.title)! } : {}),

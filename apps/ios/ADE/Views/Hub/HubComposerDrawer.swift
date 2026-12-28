@@ -1564,6 +1564,10 @@ struct HubInlineComposer: View {
     let opener = workChatOutgoingText(rawOpener, attachmentCount: files.count)
     guard canStart, !opener.isEmpty, !modelId.isEmpty else { return false }
     errorIsGitHubHold = false
+    guard !cloudClaude || sessionMode == .cli else {
+      errorMessage = "Switch to CLI or pick another model to use Chat on \(Brand.cloudName)."
+      return false
+    }
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
@@ -1590,6 +1594,7 @@ struct HubInlineComposer: View {
         copilotAutoTier: copilotAutoTier,
         modelOption: selectedModelOption,
         presetId: nil,
+        credentialId: cloudCredentialId,
         accountId: nil,
         issues: issues,
         rawText: rawText,

@@ -35,7 +35,7 @@ import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPort
 import type { ModelId, UpdateChatContinueHold } from "./core";
 import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
 import type { FileDiff } from "./git";
-import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink } from "./lanes";
+import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink, SessionGitHubIssueLink, SessionJiraIssueLink } from "./lanes";
 import type { LaneJiraIssue } from "./jira";
 import type { AdeRecoveryErrorCode } from "./recovery";
 import type { SessionBackgroundWork } from "../sessionCanonicalState";
@@ -4109,6 +4109,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  /** A child or handoff of an unattended session, even after the parent is gone. */
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -5465,6 +5467,7 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   openInUi?: boolean;
@@ -6065,6 +6068,12 @@ export type AgentChatCrossMachineHandoffCapsule = {
     commands: string[];
     errors: string[];
   };
+  /** Full session links for destination launches. Older hosts carry only the brief below. */
+  issueLinks?: {
+    linear: SessionLinearIssueLink[];
+    jira: SessionJiraIssueLink[];
+    github: SessionGitHubIssueLink[];
+  };
   linearIssues: Array<{
     identifier: string;
     title: string;
@@ -6245,6 +6254,8 @@ export type AgentChatCrossMachineArrival = {
   originSessionId: string;
   /** Local sequence before destination work starts, used to package only its transcript suffix. */
   localSequenceAtArrival: number;
+  /** Links carried from the origin. A return sends only additions made here. */
+  importedIssueKeys?: string[];
 };
 
 /** How the agent that asked for a move is related to the chat being moved. */
@@ -6532,6 +6543,8 @@ export type AgentChatCrossMachineDestinationPreflightResult = {
    * source refuses a CLI move unless this is 1.
    */
   cliMoveSupport?: 1;
+  /** Imports structured issue links and PR settings before launch. */
+  issueLinkSupport?: 1;
   /**
    * This destination queues `capsule.heldMessages` on the moved chat. Absent
    * on older destinations, which would drop them, so the source refuses a

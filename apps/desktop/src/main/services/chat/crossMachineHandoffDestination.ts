@@ -216,6 +216,7 @@ export type CrossMachineHandoffDestinationDeps<TManaged extends { session: Agent
   /** The scheduler once it has loaded; null when this host has none. */
   scheduledWork: () => Promise<Pick<ChatScheduledWorkScheduler, "upsert" | "list"> | null>;
   chat: {
+    restoreHandoffIssues?: (capsule: AgentChatCrossMachineHandoffCapsule, sessionId: string) => void;
     /** The chat's session row, when it is an ADE chat of this project. */
     readChatRow: (sessionId: string) => { laneId: string; archivedAt?: string | null } | null;
     tryManaged: (sessionId: string) => TManaged | null;
@@ -1093,6 +1094,7 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
             ? move
             : null;
         };
+        deps.chat.restoreHandoffIssues?.(capsule, address.sessionId);
         await recreateScheduledWork(capsule, address.sessionId, { reopens: lockingMove() !== null });
         const move = lockingMove();
         if (move) {

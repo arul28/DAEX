@@ -9751,9 +9751,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       clearChatSnapshotWatchdogState(sessionId: sessionId)
     }
     for sessionId in terminals where terminalStream.handlers[sessionId] == nil {
-      terminalStream.desired.remove(sessionId)
-      terminalStream.subscribed.remove(sessionId)
-      terminalStream.hydrated.remove(sessionId)
+      terminalStream.dropSubscription(sessionId: sessionId)
       terminalStream.endOffsets.removeValue(forKey: sessionId)
       terminalBuffers.removeValue(forKey: sessionId)
       terminalBufferRevisionsBySessionId.removeValue(forKey: sessionId)
@@ -20960,14 +20958,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return try decode(raw, as: TerminalHistorySlice.self)
   }
 
-  /// Applies a live `terminal_data` chunk with offset-based ordering. `endOffset`
-  /// is the transcript END byte offset after this chunk (nil on older hosts).
-  private func handleTerminalDataChunk(sessionId: String, chunk: String, endOffset: Int?) {
-    let deliverableChunk = terminalStream.orderedChunk(sessionId: sessionId, chunk: chunk, endOffset: endOffset)
-    guard let deliverableChunk, !deliverableChunk.isEmpty else { return }
-    appendTerminalBuffer(sessionId: sessionId, deliverableChunk)
-    markTerminalBufferChanged(sessionId: sessionId)
-    terminalStream.handlers[sessionId]?(.chunk(text: deliverableChunk, endOffset: endOffset))
+  private func handleTerminalData(_ payload: [String: Any]) {
+    terminalStream.handleData(payload) { sessionId, text in
+      appendTerminalBuffer(sessionId: sessionId, text)
+      markTerminalBufferChanged(sessionId: sessionId)
+    }
   }
 
   /// Writes an accepted snapshot into the transcript buffer. The client calls
@@ -31159,8 +31154,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   func handleTerminalDataChunkForTesting(sessionId: String, chunk: String, endOffset: Int?) {
-    guard terminalStream.subscribed.contains(sessionId) else { return }
-    handleTerminalDataChunk(sessionId: sessionId, chunk: chunk, endOffset: endOffset)
+    handleTerminalData(["sessionId": sessionId, "data": chunk, "offset": endOffset as Any])
   }
 
   func hasTerminalInputTimeoutForTesting(sessionId: String) -> Bool {
@@ -32706,25 +32700,17 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         )
       }
     case "terminal_data":
-      if let dict = payload as? [String: Any], let sessionId = dict["sessionId"] as? String, let chunk = dict["data"] as? String {
-        guard terminalStream.subscribed.contains(sessionId) else { break }
-        if chunk.isEmpty, let turn = TerminalCliTurn.decode(dict) {
-          terminalStream.handlers[sessionId]?(.cliTurn(turn))
-          break
-        }
-        handleTerminalDataChunk(sessionId: sessionId, chunk: chunk, endOffset: (dict["offset"] as? NSNumber)?.intValue)
-      }
+      if let dict = payload as? [String: Any] { handleTerminalData(dict) }
     case "terminal_input_ack":
       if let dict = payload as? [String: Any] {
         terminalStream.handleAcknowledgement(dict)
       }
     case "terminal_exit":
-      if let dict = payload as? [String: Any], let sessionId = dict["sessionId"] as? String {
-        guard terminalStream.subscribed.contains(sessionId) else { break }
-        let exitCode = dict["exitCode"] as? Int
-        appendTerminalBuffer(sessionId: sessionId, "\n\n[process exited\(exitCode.map { " with \($0)" } ?? "")]")
-        markTerminalBufferChanged(sessionId: sessionId, immediate: true)
-        terminalStream.handlers[sessionId]?(.exit(code: exitCode))
+      if let dict = payload as? [String: Any] {
+        terminalStream.handleExit(dict) { sessionId, exitCode in
+          appendTerminalBuffer(sessionId: sessionId, "\n\n[process exited\(exitCode.map { " with \($0)" } ?? "")]")
+          markTerminalBufferChanged(sessionId: sessionId, immediate: true)
+        }
       }
     case "roster_snapshot":
       if case let .rosterSnapshot(snapshot) = pre.decodedHotPayload {

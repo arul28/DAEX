@@ -420,6 +420,17 @@ export function createChatWebhookRegistry(deps: {
           changedHere.add(hook.id);
         }
       }
+      // A tracked terminal may first report its turn when it ends. Keep
+      // the initial idle suppression for a newly armed CLI at its prompt,
+      // but count a real turn or process exit even without a start signal.
+      if (event?.type === "cli_turn_end" || event?.type === "cli_exit") {
+        for (const hook of mine) {
+          hook.seenRunning = true;
+          if (event.type === "cli_turn_end") hook.lastTurnFailed = event.status === "failed";
+          else if (event.status === "failed") hook.lastTurnFailed = true;
+          changedHere.add(hook.id);
+        }
+      }
       const failedEnd = (event?.type === "done" && event.status === "failed") || (event?.type === "status" && event.turnStatus === "failed");
       if (failedEnd) {
         for (const hook of mine) {

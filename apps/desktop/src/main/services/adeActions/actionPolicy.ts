@@ -2252,5 +2252,5 @@ export function isAutomationAllowedAdeAction(
 
 /** Actions that create an unattended agent session, including a new lane's agent stage. */
 export const AUTOMATION_AGENT_LAUNCHES = new Set([
-  "chat.createSession", "chat.launchHeadless", "chat.launchCli", "chat.startLaunch", "chat.handoffSession",
+  "chat.createSession", "chat.createSessionAndSend", "chat.launchHeadless", "chat.launchCli", "chat.startLaunch", "chat.handoffSession", "cloud.lane_launch",
 ]);

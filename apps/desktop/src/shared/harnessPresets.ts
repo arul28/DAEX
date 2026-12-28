@@ -118,13 +118,22 @@ export function isHarnessPresetAccountProvider(value: unknown): value is Harness
  *   that runs the lane.
  */
 export type HarnessPresetSource =
-  | { kind: "account"; provider: HarnessPresetAccountProvider; instanceId: string }
+  | { kind: "account"; provider: HarnessPresetAccountProvider; instanceId: string; accountEmail?: string; accountId?: string }
   | { kind: "key"; provider: string; credentialId: string; label: string }
   | { kind: "subscription"; provider: HarnessPresetSubscriptionProvider }
   | { kind: "opencode"; providerId: string };
 
 export function isClaudeSubscriptionSource(source: HarnessPresetSource | null | undefined): boolean {
   return (source?.kind === "account" || source?.kind === "subscription") && source.provider === "claude";
+}
+
+/** A local instance id alone is meaningful only on the computer that saved it. */
+export function matchesPresetAccount(
+  source: Extract<HarnessPresetSource, { kind: "account" }>,
+  account?: { email?: string | null; id?: string | null } | null,
+): boolean {
+  return (!source.accountId || source.accountId === account?.id?.trim())
+    && (!source.accountEmail || source.accountEmail.toLowerCase() === account?.email?.trim().toLowerCase());
 }
 
 export type HarnessPresetSourceKind = HarnessPresetSource["kind"];
@@ -589,6 +598,8 @@ function normalizeSource(value: unknown): HarnessPresetSource | null {
       kind: "account",
       provider: raw.provider as HarnessPresetAccountProvider,
       instanceId: String(raw.instanceId).trim(),
+      ...(isNonEmptyString(raw.accountEmail) ? { accountEmail: raw.accountEmail.trim() } : {}),
+      ...(raw.provider === "codex" && isNonEmptyString(raw.accountId) ? { accountId: raw.accountId.trim() } : {}),
     };
   }
   if (raw.kind === "key") {
