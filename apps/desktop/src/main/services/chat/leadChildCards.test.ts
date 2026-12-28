@@ -85,6 +85,75 @@ describe("cards of a Lead's crew", () => {
     expect(told(deep, itemId).filter((step) => step !== "open")).toEqual(["accepted"]);
   });
 
+  it("keeps a tracked CLI child's approval under its nearest Lead and never turns a late answer into a terminal key", async () => {
+    const { service, sessionService, lead, chat, cards, ask } = crew();
+    const top = await lead("Lead");
+    const middle = await chat("Middle", top);
+    const id = "terminal-worker";
+    sessionService.create({ sessionId: id, laneId: "lane-1", toolType: "codex", title: "Worker" });
+    Object.assign(sessionService.get(id)!, { orchestrationParentSessionId: middle, spawnKind: "subagent" });
+    Object.assign(sessionService, { requestAttention: () => true });
+    const { itemId, answer } = await ask(id);
+    const mirrored = mirroredChildCardItemId(id, itemId);
+    expect(cards(top)).toMatchObject([{ itemId: mirrored, subagent: { key: id } }]);
+    expect(cards(middle)).toEqual([]);
+    await expect(service.approveToolUse({ sessionId: top, itemId: mirrored, decision: "accept" })).rejects.toThrow(/person|user/i);
+    await service.respondToInput({ sessionId: top, itemId: mirrored, decision: "accept", answers: { target: "prod" } });
+    expect(await answer).toMatchObject({ decision: "accept", answers: { target: ["prod"] } });
+    expect([cards(top), cards(id)]).toEqual([[], []]);
+    await expect(service.respondToInput({ sessionId: id, itemId, decision: "accept" })).rejects.toThrow(/closed/);
+  });
+
+  it.each(["chat", "cli"])("lets a person answer a %s child's blocking question from its CLI manager", async (kind) => {
+    const { service, sessionService, chat, cards, ask, told } = crew();
+    const parent = "terminal-manager";
+    sessionService.create({ sessionId: parent, laneId: "lane-1", toolType: "codex" });
+    const child = kind === "chat" ? await chat("Worker", parent) : "terminal-worker";
+    if (kind === "cli") {
+      sessionService.create({ sessionId: child, laneId: "lane-1", toolType: "claude" });
+      Object.assign(sessionService.get(child)!, { orchestrationParentSessionId: parent, spawnKind: "subagent" });
+      Object.assign(sessionService, { requestAttention: () => true });
+    }
+    const { itemId, answer } = await ask(child);
+    const mirrored = mirroredChildCardItemId(child, itemId);
+    expect(cards(parent)).toMatchObject([{ itemId: mirrored, subagent: { key: child } }]);
+    expect(told(parent, mirrored)).toEqual(["open"]);
+    const response = { sessionId: parent, itemId: mirrored, decision: "accept", answers: { target: "dev" } } as const;
+    await expect(service.approveToolUse(response)).rejects.toThrow(/person|user/i);
+    await expect(service.respondToInput({ ...response, runtimeActor: { kind: "cto" } })).rejects.toThrow(/person|user/i);
+    await service.respondToInput(response);
+    expect(await answer).toMatchObject({ answers: { target: ["dev"] } });
+    expect([cards(parent), cards(child)]).toEqual([[], []]);
+    // A chat can replay the receipt. A closed CLI card has no waiter.
+    if (kind === "cli") await expect(service.respondToInput(response)).rejects.toThrow(/no longer waiting/);
+    else {
+      await service.respondToInput(response);
+      expect(told(child, itemId).filter((step) => step === "accepted")).toEqual(["accepted"]);
+    }
+  });
+
+  it("restores a terminal wait in its manager without an update and only answers in the child's PTY", async () => {
+    const { sessionService, service } = crew();
+    const parent = "cli-manager";
+    const child = "waiting-cli";
+    for (const sessionId of [parent, child]) sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex" });
+    Object.assign(sessionService.get(child)!, {
+      orchestrationParentSessionId: parent, spawnKind: "subagent",
+      attentionRequestedAt: new Date().toISOString(), attentionSource: "cli_prompt",
+    });
+    service.forceDisposeAll();
+    const writeBySessionId = vi.fn(() => true);
+    const restored = createService({ sessionService, ptyService: { writeBySessionId, enrichSessions: (rows: unknown[]) => rows } }).service;
+    const [jump] = restored.listPendingInputs({ sessionId: parent }).requests;
+    expect(jump?.providerMetadata?.cliWaitSessionId).toBe(child);
+    await expect(restored.respondToInput({ sessionId: parent, itemId: jump!.itemId!, decision: "accept" })).rejects.toThrow(/Open the child/);
+    expect(writeBySessionId).not.toHaveBeenCalled();
+    // Legacy callers omit the item id to answer the current terminal prompt.
+    await restored.respondToInput({ sessionId: child, decision: "accept" } as Parameters<typeof restored.respondToInput>[0]);
+    expect(writeBySessionId.mock.calls).toMatchObject([[child, "y", "host"]]);
+    restored.forceDisposeAll();
+  });
+
   it("moves an open card with the nearest Lead, and takes it down with the chat that asks", async () => {
     const { service, chat, lead, setLead, cards, ask, told } = crew();
     const top = await lead("Lead");

@@ -274,7 +274,11 @@ it("runs a Claude CLI's own wakes only in the conversation that made them, and n
 
   openConversation("conversation-a");
   await vi.advanceTimersByTimeAsync(600_000);
-  expect(sendToSession.mock.calls).toEqual([[{ sessionId: "cli-cleared", text: "Second wake." }]]);
+  expect(sendToSession).toHaveBeenCalledTimes(1);
+  expect(sendToSession).toHaveBeenCalledWith(
+    { sessionId: "cli-cleared", text: "Second wake." },
+    { scheduledWake: expect.objectContaining({ kind: "wakeup", scheduleId: "cli-claude:pty-1:wakeup:wake-2" }) },
+  );
   service.forceDisposeAll();
   vi.unstubAllEnvs();
 });

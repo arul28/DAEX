@@ -181,6 +181,19 @@ const FILTER_SUPPORT: Partial<Record<RegistryProvider, { allow: boolean; deny: b
   devin: { allow: false, deny: true },
 };
 
+/** Reasons safe to show in Work. Never expose a server's arguments or environment. */
+export function trackedCliMcpGap(provider: string, server: CallerMcpServers[string], cliPath?: string): string | null {
+  const filters = FILTER_SUPPORT[provider as RegistryProvider];
+  if ((server.disallowedTools?.length && !filters?.deny) || (server.allowedTools?.length && !filters?.allow)) {
+    return "unsupported tool filter";
+  }
+  if (server.type === "stdio" && (provider === "muse" || provider === "codex")) {
+    if (provider === "muse" && Object.keys(server.env ?? {}).length) return "requires environment values";
+    if (codexEntryCarriesSecret(codexOverlayServer(server), resolveDaexCliCommand(cliPath))) return "requires private launch values";
+  }
+  return null;
+}
+
 function trackedCliRegistryServers(args: {
   provider: RegistryProvider;
   cwd: string;
@@ -203,9 +216,8 @@ function trackedCliRegistryServers(args: {
   // The shared resolver omits incomplete definitions. Native suppression
   // uses that same readiness decision for collisions with provider files.
   const complete: CallerMcpServers = {};
-  const filters = FILTER_SUPPORT[args.provider] ?? { allow: false, deny: false };
   for (const [name, server] of Object.entries(registry.servers)) {
-    if ((server.disallowedTools?.length && !filters.deny) || (server.allowedTools?.length && !filters.allow)) continue;
+    if (trackedCliMcpGap(args.provider, server, args.env.ADE_CLI_PATH)) continue;
     complete[name] = server;
   }
   if (!Object.keys(complete).length) return {};

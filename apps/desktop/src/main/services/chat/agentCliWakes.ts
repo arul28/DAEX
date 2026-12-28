@@ -75,6 +75,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     sessionId: string,
     text: string,
     beforeTyping?: () => void,
+    metadata?: AgentChatMessageSessionArgs["metadata"],
   ): Promise<"delivered" | "deferred"> => {
     if (sessionService.get(sessionId)?.archivedAt) {
       throw new Error(`Terminal session '${sessionId}' is archived, so it cannot be woken.`);
@@ -85,7 +86,9 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     if (!ptyService || ptyService.canTakeTypedMessage(sessionId) !== true) return "deferred";
     beforeTyping?.();
     try {
-      const sent = await ptyService.sendToSession({ sessionId, text });
+      const sent = metadata?.prWatchWake || metadata?.scheduledWake || metadata?.hostContinuation
+        ? await ptyService.sendToSession({ sessionId, text }, metadata)
+        : await ptyService.sendToSession({ sessionId, text });
       // sendToSession relaunches an ended CLI, as for scheduled work; its own
       // parent's card closed when that process exited and reopens here.
       if (sent.resumed) {
@@ -122,11 +125,12 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     sessionId: string,
     text: string,
     beforeTyping?: () => void,
+    metadata?: AgentChatMessageSessionArgs["metadata"],
   ): Promise<"delivered" | "deferred"> => {
     const previous = cliWakeFlights.get(sessionId) ?? Promise.resolve("delivered" as const);
     const flight = previous
       .catch(() => "deferred" as const)
-      .then(() => typeWakeIntoAgentCli(sessionId, text, beforeTyping));
+      .then(() => typeWakeIntoAgentCli(sessionId, text, beforeTyping, metadata));
     cliWakeFlights.set(sessionId, flight);
     try {
       return await flight;
@@ -151,7 +155,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
       await deps.messageSession(args, options);
       return "delivered";
     }
-    return await typeWakeInTurn(sessionId, args.text);
+    return await typeWakeInTurn(sessionId, args.text, undefined, args.metadata);
   };
 
   /**

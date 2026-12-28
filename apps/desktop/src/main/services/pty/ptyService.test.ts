@@ -5397,22 +5397,16 @@ describe("ptyService", () => {
     ] as const)("sendToSession writes to a live %s PTY without spawning another runtime", async (toolType, endKey, typed) => {
       const { service, mockPty, loadPty } = createHarness();
       const created = await service.create({
-        sessionId: "session-live-send",
-        allowNewSessionId: true,
-        laneId: "lane-1",
+        sessionId: "session-live-send", allowNewSessionId: true, laneId: "lane-1", tracked: true,
         title: `${toolType} CLI`,
-        cols: 80,
-        rows: 24,
-        toolType,
-        startupCommand: toolType,
+        cols: 80, rows: 24, toolType, startupCommand: toolType,
       });
       (mockPty.write as unknown as { mockClear(): void }).mockClear();
       loadPty.mockClear();
 
-      const result = await service.sendToSession({
-        sessionId: created.sessionId,
-        text: "keep going",
-      });
+      const submitted: string[] = [];
+      service.onTrackedCliPersonSubmit((id) => submitted.push(id));
+      const result = await service.sendToSession({ sessionId: created.sessionId, text: "keep going" });
 
       expect(result).toEqual(expect.objectContaining({
         sessionId: "session-live-send",
@@ -5425,6 +5419,12 @@ describe("ptyService", () => {
       expect(mockPty.write).toHaveBeenNthCalledWith(3, typed);
       expect(mockPty.write).toHaveBeenNthCalledWith(4, "\r");
       expect(loadPty).not.toHaveBeenCalled();
+      expect(submitted).toEqual([]);
+      service.write({ ptyId: created.ptyId, data: "draft" });
+      expect(submitted).toEqual([]);
+      service.write({ ptyId: created.ptyId, data: "\r" });
+      service.writeBySessionId(created.sessionId, "web\r");
+      expect(submitted).toEqual([created.sessionId, created.sessionId]);
     });
 
     it("accepts scheduled CLI turns only at a visible provider composer boundary", async () => {
@@ -5692,19 +5692,14 @@ describe("ptyService", () => {
     it("sendToSession resumes an ended tracked CLI session with the message in the launch command", async () => {
       const { service, sessionService, mockPty, loadPty } = createHarness();
       sessionService.create({
-        sessionId: "session-ended-send",
-        laneId: "lane-1",
-        ptyId: null,
-        tracked: true,
+        sessionId: "session-ended-send", laneId: "lane-1", ptyId: null, tracked: true,
         title: "Codex CLI",
         startedAt: "2026-04-09T12:00:00.000Z",
         transcriptPath: "/tmp/transcripts/session-ended-send.log",
         toolType: "codex",
         resumeCommand: "codex resume thread-ended",
         resumeMetadata: {
-          provider: "codex",
-          targetKind: "thread",
-          targetId: "thread-ended",
+          provider: "codex", targetKind: "thread", targetId: "thread-ended",
           launch: { permissionMode: "plan" },
         },
       });
@@ -5718,6 +5713,7 @@ describe("ptyService", () => {
         settledAt: "2026-04-09T12:31:00.000Z",
       });
 
+      const wake = { scheduledWake: { scheduleId: "job", kind: "wakeup" as const, firedAt: new Date().toISOString() } };
       const pending = service.sendToSession({
         sessionId: "session-ended-send",
         text: "fix failing tests",
@@ -5730,9 +5726,9 @@ describe("ptyService", () => {
         codexApprovalPolicy: "on-request",
         codexSandbox: "danger-full-access",
         codexConfigSource: "flags",
-      });
-      await Promise.resolve();
+      }, wake);
       const result = await pending;
+      expect(service.cliReportOrigin(result.sessionId)).toEqual(wake);
 
       expect(result).toEqual(expect.objectContaining({
         sessionId: "session-ended-send",

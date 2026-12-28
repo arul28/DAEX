@@ -1,4 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { AdeCardPayload } from "../../../shared/adeCard";
+import { CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
+import { SPONSORED_PICK_CARD_VARIANT } from "../../../shared/sponsoredPick";
+import { TOOL_HANDOFF_CARD_VARIANT } from "../../../shared/types/toolHolds";
+import { CloudTierRequestCard } from "../cloudLane/CloudLaneChatCards";
+import { SponsoredPickCard } from "../chat/sponsored/SponsoredPickCard";
+import { ToolHandoffCard } from "../chat/ToolHandoffCard";
+import { McpRefreshChip } from "../chat/McpRefreshChip";
 import { TreeStructure } from "@phosphor-icons/react";
 import type {
   ComputerUseOwnerSnapshot,
@@ -15,7 +23,7 @@ import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { ChatSubagentsPanel } from "../chat/ChatSubagentsPanel";
 import { ChatComputerUsePanel } from "../chat/ChatComputerUsePanel";
 import { ChatActionsDrawerPanel } from "../chat/ChatActionsDrawerPanel";
-import { AskQuestionComposer, keepAnswersUntilSent } from "../chat/AskQuestionComposer";
+import { AskQuestionComposer, keepAnswersUntilSent, OpenChildSessionCard } from "../chat/AskQuestionComposer";
 import type { AskQuestionDraftState } from "../chat/closingPendingInputs";
 import {
   ProjectSecretRequestComposer,
@@ -155,7 +163,7 @@ function cardId(request: PendingInputRequest): string {
 
 /** ADE's own cards only: the CLI's permission prompt is answered in its terminal. */
 function isAdeCard(request: PendingInputRequest): boolean {
-  return request.questions.length > 0;
+  return request.questions.length > 0 || Boolean(request.subagent || request.providerMetadata?.cliCard);
 }
 
 function CliActionsStateProvider({
@@ -208,6 +216,14 @@ function CliActionsStateProvider({
         });
       });
   }, [sessionId, settleRead]);
+  useEffect(() => {
+    const pin = pinRef.current;
+    if (!pin || session.status !== "running") return;
+    return window.ade.agentChat.onEvent(({ event }) => {
+      if (event.type === "ade_card" || event.type === "session_meta_updated" || event.type === "approval_request"
+        || event.type === "structured_question" || event.type === "pending_input_resolved") readCards();
+    }, pin, { sessionIds: [sessionId] });
+  }, [pinKey, readCards, session.status, sessionId]);
   const readCardsRef = useRef(readCards);
   readCardsRef.current = readCards;
   // A card raises the row's hand and lowers it when it closes; those row
@@ -489,12 +505,16 @@ export function CliPromptSlot({ children }: { children?: ReactNode }) {
       </div>
     </div>
   ) : null;
-  if (!state || state.cards.length === 0) return <>{banner}{children}</>;
+  const mcp = state ? <McpRefreshChip cli sessionId={state.sessionId} runtimePin={state.runtimePin}
+    turnActive={state.account?.busy ?? false} pendingInputItemId={state.cards[0]?.itemId ?? null} /> : null;
+  const input = state && children ? <div className="contents" data-cli-draft-session={state.sessionId}>{children}</div> : children;
+  if (!state || state.cards.length === 0) return <>{banner}{mcp}{input}</>;
   const { cards, provider, respondingIds, answer, sessionId } = state;
   return (
     <>
     {banner}
-    <div className="shrink-0 bg-[color:var(--chat-canvas-bg)] px-3 pb-3 pt-2" data-testid="cli-cards-dock">
+    {mcp}
+    <div className="max-h-[45%] overflow-y-auto shrink-0 bg-[color:var(--chat-canvas-bg)] px-3 pb-3 pt-2" data-testid="cli-cards-dock">
       <div className="mx-auto w-full max-w-[var(--chat-column,46rem)] space-y-2">
         {cards.map((request) => (
           <CliCard
@@ -508,6 +528,7 @@ export function CliPromptSlot({ children }: { children?: ReactNode }) {
         ))}
       </div>
     </div>
+    {cards.every((request) => request.blocking === false) ? input : null}
     </>
   );
 }
@@ -532,6 +553,11 @@ function CliCard({
   const nativeCard = readNativeInputCard(request);
   const [answerFailed, setAnswerFailed] = useState(false);
   const decline = () => { void onAnswer(request, "decline"); };
+  const card = request.providerMetadata?.cliCard as AdeCardPayload | undefined;
+  if (card?.variant === CLOUD_TIER_REQUEST_CARD_VARIANT) return <CloudTierRequestCard card={card} sessionId={sessionId} />;
+  if (card?.variant === SPONSORED_PICK_CARD_VARIANT) return <SponsoredPickCard card={card} />;
+  if (card?.toolHold || card?.variant === TOOL_HANDOFF_CARD_VARIANT) return <ToolHandoffCard card={card} sessionId={sessionId} />;
+  if (card) return <div className="text-sm">{card.fallbackText}</div>;
   if (nativeCard?.kind === "secret") {
     const card = nativeCard.card;
     return (
@@ -648,6 +674,10 @@ function CliCard({
         {...(nativeCard.card.where ? { onClose: () => { void onAnswer(request, "cancel"); } } : {})}
       />
     );
+  }
+  // A provider approval without a form needs the child's own controls.
+  if (request.subagent && !request.questions.length) {
+    return <OpenChildSessionCard child={request.subagent} reason={request.title || request.description || "Needs you"} />;
   }
   const sendAnswer = (decision: "accept" | "decline", answers?: Record<string, string | string[]>, picked?: AskQuestionDraftState) => {
     setAnswerFailed(false);

@@ -349,7 +349,13 @@ describe("createAgentChatService", () => {
       const row = { id: "cli", toolType: "codex", status: "running", startedAt: CLI_ENDED_AT, exitCode: null } as any;
       let message: string | null = "Old answer.";
       const delivered: Array<[string, boolean]> = [];
+      let alert = true;
       const reports = createCliChildReports({
+        prepareReportRequest: () => () => {
+          if (!alert) return null;
+          alert = false;
+          return { alert: "Blocked" };
+        },
         logger: { info: vi.fn(), warn: vi.fn() },
         isClosed: () => false,
         readTrackedCliRow: () => ({ row, lineage: { parentSessionId: "lead", spawnKind: "subagent", provider: "codex", model: null, reasoningEffort: null } }),
@@ -375,7 +381,7 @@ describe("createAgentChatService", () => {
       await ended("codex-osc");
       message = "New answer.";
       await ended("heuristic");
-      expect(delivered.splice(0)).toEqual([["Old answer.", false], ["New answer.", false]]);
+      expect(delivered.splice(0)).toEqual([["Blocked\n\nOld answer.", false], ["New answer.", false]]);
       // Closed before any turn here, with no answer to read: quiet. A crash still speaks.
       for (const [status, quiet] of [["disposed", true], ["failed", false]] as const) {
         message = null;
@@ -618,6 +624,31 @@ describe("createAgentChatService", () => {
       expect(hasExitListener()).toBe(true);
       await service.disposeAll();
       expect(hasExitListener()).toBe(false);
+    });
+
+    it("delivers child turns to a CLI parent once and keeps explicit progress quiet across the outbox", async () => {
+      const { service, sessionService, ptyService, fireTurnEnded } = createCliHarness();
+      const parent = seedCliChild(sessionService, { id: "cli-manager" });
+      const child = seedCliChild(sessionService, { id: "cli-worker", parentId: parent.id });
+      ptyService.canTakeTypedMessage.mockReturnValue(true);
+      ptyService.canAcceptScheduledTurn.mockReturnValue(true);
+      ptyService.sendToSession.mockResolvedValue({ sessionId: parent.id, resumed: false });
+      fireTurnEnded(child.id, CLI_ENDED_AT);
+      await vi.waitFor(() => expect(ptyService.sendToSession).toHaveBeenCalledWith({
+        sessionId: parent.id, text: expect.stringContaining("All 12 tests passed."),
+      }));
+      const report = {
+        parentSessionId: parent.id, childSessionId: "chat-worker", childTitle: "Chat", childProvider: "claude",
+        spawnKind: "subagent", resultStatus: "completed", summary: "Checked", wakeText: "Checked",
+        spawnCompletion: { childSessionId: "chat-worker", childTitle: "Chat", spawnKind: "subagent", status: "completed", childTurnId: "turn-1" },
+      } as const;
+      expect(await service.deliverExternalChildCompletion({
+        ...report, routeQuietly: true, spawnCompletion: { ...report.spawnCompletion, quietProgress: true },
+      })).toBe("delivered");
+      expect(ptyService.sendToSession).toHaveBeenCalledTimes(1);
+      expect(await service.deliverExternalChildCompletion(report)).toBe("delivered");
+      expect(ptyService.sendToSession).toHaveBeenLastCalledWith({ sessionId: parent.id, text: "Checked" });
+      await service.disposeAll();
     });
 
     it("answers status, list, and read for a CLI child id", async () => {
