@@ -1829,6 +1829,103 @@ prepare() {
     mv -T "$tx" "$upload"
     sync -f .
   }
+  inode() {
+    if exists "$1"; then stat -c %i "$1"; else echo absent; fi
+  }
+  probe() {
+    ADE_RUNTIME_ROOT="$1" ADE_VERIFY_RUNTIME_DEPS=1 bin/ade --version 9<&-
+  }
+  preserve_replaced() {
+    # An installer that does not know our journal can supersede the pair.
+    # Never accept just a replaced binary alongside our half-promoted tree.
+    root=runtime/$arch
+    test -f bin/ade
+    test -x bin/ade
+    test ! -L bin/ade
+    test -d "$root"
+    test ! -L "$root"
+    test -d "$root/node_modules"
+    test ! -L "$root/node_modules"
+    for member in bin/ade "$root"; do
+      test "$(stat -c %d "$member")" = "$journal_dev"
+      if exists "$tx/$member.inode"; then
+        test "$(inode "$member")" != "$(cat "$tx/$member.inode")"
+      fi
+    done
+    identity() { stat -c '%d:%i:%s:%y:%z' bin/ade "$root" "$root/node_modules"; }
+    before=$(identity)
+    version=$(probe "$PWD/$root")
+    version=$(printf '%s\\n' "$version" | sed -E 's/^(ade|daex) +//i')
+    echo "$version" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+([-+][a-zA-Z0-9.+-]+)?$'
+    test "$version" != 0.0.0
+    if exists "$root/.ade-version"; then
+      for marker in "$root/.ade-version" bin/ade.version bin/ade.sha256; do
+        test -f "$marker"
+        test ! -L "$marker"
+      done
+      test "$(cat "$root/.ade-version")" = "$version"
+      test "$(cat bin/ade.version)" = "$version"
+      digest=$( ${remoteSha256Expr("bin/ade")})
+      test -n "$digest"
+      test "$(cat bin/ade.sha256)" = "$digest"
+    else
+      # Standalone replaces both members without refreshing desktop markers.
+      # Require proof the binary actually checks dependencies. Old binaries
+      # ignore the opt-in and succeed even on a deliberately invalid root.
+      for member in bin/ade "$root"; do
+        test -f "$tx/$member.prev"
+        test "$(inode "$member")" != "$(cat "$tx/$member.prev")"
+      done
+      test -f "$root/manifest.json"
+      test ! -L "$root/manifest.json"
+      grep -Fq "\\"target\\": \\"$arch\\"" "$root/manifest.json"
+      if probe "$PWD/bin/ade" >/dev/null 2>&1; then exit 1; else test "$?" = 78; fi
+    fi
+    test "$before" = "$(identity)"
+    # Keep the whole journal and backups permanently outside the sweep.
+    upload=".preserved-$upload"
+    if exists "$upload"; then exit 1; fi
+  }
+  recover() {
+    # Preflight ALL members. A conflict at the last rename must not cause
+    # earlier members to be rolled back beneath a foreign installation.
+    journal_dev=$(stat -c %d "$tx")
+    replaced=no
+    for f in $files; do
+      test -f "$tx/$f.inode"
+      test ! -L "$tx/$f.inode"
+      staged_inode=$(cat "$tx/$f.inode")
+      case "$staged_inode" in ''|*[!0-9]*) exit 1;; esac
+      if exists "$tx/$f"; then
+        test "$(stat -c %d:%i "$tx/$f")" = "$journal_dev:$staged_inode"
+        if exists "$tx/old/$f"; then
+          if exists "$f"; then replaced=yes; fi
+        elif exists "$tx/$f.prev"; then
+          test "$(inode "$f")" = "$(cat "$tx/$f.prev")" || replaced=yes
+        fi
+      else
+        test "$(stat -c %d:%i "$f")" = "$journal_dev:$staged_inode" || replaced=yes
+      fi
+    done
+    if test "$mode" = deps && exists "$tx/bin/ade.prev"; then
+      test "$(inode bin/ade)" = "$(cat "$tx/bin/ade.prev")" || replaced=yes
+    fi
+    if test "$replaced" = yes; then
+      preserve_replaced
+      return
+    fi
+    for f in $files; do
+      if ! exists "$tx/$f"; then
+        # A reboot can renumber devices. Compare both paths on this boot.
+        test "$(stat -c %d:%i "$f")" = "$journal_dev:$(cat "$tx/$f.inode")"
+        mv -T "$f" "$tx/$f"
+      fi
+      if exists "$tx/old/$f"; then
+        if exists "$f"; then exit 1; fi
+        mv -T "$tx/old/$f" "$f"
+      fi
+    done
+  }
   # An unrecognized older lock cannot safely identify its backups.
   if exists .runtime-promote; then exit 1; fi
   if exists "$tx"; then
@@ -1841,57 +1938,33 @@ prepare() {
     if exists "$upload"; then exit 1; fi
     test -d "$tx/old"
     test ! -L "$tx/old"
-    select_files "$(cat "$tx/arch")" "$(cat "$tx/mode")"
+    arch=$(cat "$tx/arch")
+    mode=$(cat "$tx/mode")
+    select_files "$arch" "$mode"
     sync -f .
-    for f in $files; do
-      if ! exists "$tx/$f"; then
-        # A reboot can renumber devices. Compare both paths on this boot.
-        journal_dev=$(stat -c %d "$tx")
-        staged_inode=$(cat "$tx/$f.inode")
-        test "$(stat -c %d:%i "$f")" = "$journal_dev:$staged_inode"
-        mv -T "$f" "$tx/$f"
-      fi
-      if exists "$tx/old/$f"; then
-        if exists "$f"; then exit 1; fi
-        mv -T "$tx/old/$f" "$f"
-      fi
-    done
+    recover
     retire
   fi
-  # Only marked uploads qualify. Even a long, idle transfer holds its flock.
+  # A session channel cannot stay open during SFTP on MaxSessions 1.
+  # Respect existing flock leases, the SSH connection process, and recent
+  # writes (including nested temp files on hosts without visible /proc).
   for d in .runtime-upload-*.tmp; do
     owned "$d" "$d" && valid_name "$d" || continue
-    test -n "$(find "$d" -maxdepth 0 -mmin +10 -print)" || continue
-    (flock -n 8 && rm -rf -- "$d") 8<"$d" || true
+    if exists "$d/.lease"; then
+      test -f "$d/.lease" && ! test -L "$d/.lease" || continue
+      read -r pid token < "$d/.lease" || continue
+      case "$pid" in ''|*[!0-9]*) continue;; esac
+      if test -n "$token" && test "$token" = "$(stat -c %i "/proc/$pid" 2>/dev/null)"; then continue; fi
+    fi
+    (
+      flock -n 8 || exit 1
+      recent=$(find "$d" -maxdepth 2 ! -name .daex-upload ! -mmin +10 -print -quit) || exit 1
+      test -n "$recent" || rm -rf -- "$d"
+    ) 8<"$d" || true
   done
 }
 ${readOnly ? `if test -d "${layout.homeDirExpr}"; then prepare; fi` : "prepare"}
 ${action}`)}`;
-}
-
-// Keep a lease across SFTP, streaming fallback and extraction. SSH EOF releases
-// it on disconnect. The home lock separately protects the journal during moves.
-function holdLinuxUpload(client: Client, stage: string): Promise<() => void> {
-  return new Promise((resolve, reject) => {
-    client.exec(`flock -n "${stage}" sh -c 'echo ready; cat >/dev/null'`, (error, stream) => {
-      if (error) return reject(error);
-      const fail = () => {
-        clearTimeout(timer);
-        reject(new Error("Could not lock the Linux runtime upload."));
-      };
-      const timer = setTimeout(() => { fail(); stream.close(); }, 10_000);
-      stream.once("error", fail);
-      stream.once("close", fail);
-      stream.stderr.resume();
-      let pending = "";
-      stream.on("data", (chunk: Buffer) => {
-        pending = (pending + chunk.toString()).slice(-128);
-        if (!pending.endsWith("ready\n")) return;
-        clearTimeout(timer);
-        resolve(() => stream.end());
-      });
-    });
-  });
 }
 
 async function installLinuxRuntime(
@@ -1903,7 +1976,8 @@ async function installLinuxRuntime(
   arch: string,
   version: string,
   archive: string,
-  binary: { path: string; sha256: string } | null,
+  expected: { path: string; sha256: string },
+  binary: boolean,
 ): Promise<void> {
   const name = `.runtime-${remoteUploadTempSuffix()}`;
   const stage = `${layout.homeDirExpr}/${name}`;
@@ -1920,24 +1994,30 @@ async function installLinuxRuntime(
     `mkdir -p ${layout.binDirExpr} ${layout.runtimeDirExpr}`,
     `mkdir -m 700 ${stage}`,
     `echo ${name} > ${stage}/.daex-upload`,
+    `echo "$PPID" "$(stat -c %i /proc/$PPID 2>/dev/null)" > ${stage}/.lease`,
   ].join(" && "), failure);
-  let release: (() => void) | undefined;
   try {
-    release = await holdLinuxUpload(client, stage);
     if (binary) {
-      await uploadRuntimeBinary(client, target, route, config, staged, binary.path, version, binary.sha256);
+      await uploadRuntimeBinary(client, target, route, config, staged, expected.path, version, expected.sha256);
     }
     await uploadNativeDepsBundle(client, target, route, config, staged, arch, archive, version);
     await execSshOrThrow(client, linuxRuntimeTransaction(layout, `
 upload=${name}
 owned "$upload" "$upload"
 select_files "${arch}" "${binary ? "pair" : "deps"}"
+${binary ? "" : `test -f bin/ade
+test ! -L bin/ade
+${remoteFileMatchesCommand("bin/ade", fileSizeBytes(expected.path), expected.sha256)} || exit 1
+probe "$PWD/$upload/runtime/${arch}" >/dev/null
+mkdir "$upload/bin"
+inode bin/ade > "$upload/bin/ade.prev"`}
 mkdir "$upload/old" "$upload/old/bin" "$upload/old/runtime"
 echo ${arch} > "$upload/arch"
 echo ${binary ? "pair" : "deps"} > "$upload/mode"
 for f in $files; do
   test -e "$upload/$f"
   case "$f" in bin/*) test ! -d "$f";; esac
+  inode "$f" > "$upload/$f.prev"
   stat -c %i "$upload/$f" > "$upload/$f.inode"
 done
 test "$(stat -c %d "$upload")" = "$(stat -c %d bin)"
@@ -1951,7 +2031,6 @@ for f in $files; do
 done
 retire`), failure);
   } finally {
-    release?.();
     // Recover ordinary failures immediately. A lost connection leaves the
     // journal intact for the next identity read. Never clean a live journal.
     await execSsh(client, linuxRuntimeTransaction(layout,
@@ -3170,8 +3249,9 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       const binary = shouldUploadRuntime && localBinary && localBinarySha256
         ? { path: localBinary, sha256: localBinarySha256 } : null;
       if (arch.platform === "linux" && shouldUploadNativeDeps && nativeDepsBundle) {
+        if (!localBinary || !localBinarySha256) throw new Error("Missing Linux runtime binary identity.");
         await installLinuxRuntime(ssh, args.target, connectedRoute, uploadConnectionConfig, layout,
-          arch.label, args.appVersion, nativeDepsBundle, binary);
+          arch.label, args.appVersion, nativeDepsBundle, { path: localBinary, sha256: localBinarySha256 }, shouldUploadRuntime);
       } else {
         if (binary) {
           await uploadRuntimeBinary(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, binary.path, args.appVersion, binary.sha256, arch.platform === "linux");
