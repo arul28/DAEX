@@ -1428,6 +1428,7 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     AccountSessionEdits().save()
     AccountCloudLaunchStore.shared.reset()
     AccountCloudStore.shared.reset()
+    ApiConnectionsStore.shared.reset()
     CloudAtRestStore.shared.reset()
     AccountLinearCache.shared.reset()
     BotsStore.shared.reset()

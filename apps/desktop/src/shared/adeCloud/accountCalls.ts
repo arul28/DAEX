@@ -58,7 +58,10 @@ import { parseCloudAlwaysAllowRulesStrict } from "../adeCloud";
 import { BRAND } from "../brand";
 import { isBotId } from "../types/bots";
 
+import type { ApiConnectionOperation, ApiConnectionResult } from "../apiConnections";
+
 export type AdeCloudAccountCall =
+  | { call: "apiConnections"; operation: ApiConnectionOperation }
   | { call: "account" }
   | { call: "signIns" }
   | { call: "automations"; origin?: string | null }
@@ -119,6 +122,7 @@ export type AdeCloudAccountCall =
 /** What each call answers. Null: an older server without the route (keep today's behavior). */
 export type AdeCloudAccountResults = {
   account: CloudAccountState;
+  apiConnections: ApiConnectionResult;
   signIns: CloudAccountSignInsWithCarried;
   automations: CloudAutomationSummary[];
   automationRuns: CloudAutomationRun[];
@@ -285,6 +289,8 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       return await api.upstreamGithubDisconnect();
     case "upstreamStart":
       return await api.upstreamStart({ ...upstreamIssueOf(call), launchId: id(call.launchId, "launch") });
+    case "apiConnections":
+      return await api.apiConnections(record(call.operation) as ApiConnectionOperation);
     case "signIns":
       return await api.accountSignIns();
     case "automations":

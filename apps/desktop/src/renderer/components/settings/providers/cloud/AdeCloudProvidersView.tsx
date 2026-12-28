@@ -16,7 +16,7 @@ import { Banner } from "../../../ui/notice";
 import { confirmDialog } from "../../../ui/dialog/confirm";
 import { availableProviderDescriptors } from "../descriptors";
 import { providerBrand } from "../providerBrand";
-import { ProviderTileView, type ProviderTileAction } from "../ProviderTileView";
+import { ProviderTileView, withApiKeysTile, type ProviderTileAction } from "../ProviderTileView";
 import type { ProviderDescriptor } from "../types";
 import {
   ADE_CLOUD_OFF_BANNER,
@@ -286,7 +286,7 @@ export function AdeCloudProvidersView({
           )}
         </header>
         <div className="ade-pvl-grid">
-          {tiles.map(({ descriptor, tile }) => {
+          {withApiKeysTile(tiles.map(({ descriptor, tile }) => {
             const brand = providerBrand(descriptor.id);
             const claudeOnly = descriptor.id === "claude";
             const perComputer = claudeOnly || (descriptor.id === "codex" && tile.state !== "connected");
@@ -305,7 +305,7 @@ export function AdeCloudProvidersView({
                 onOpen={onProviderChange ? () => onProviderChange(descriptor.id) : undefined}
               />
             );
-          })}
+          }))}
         </div>
       </section>
     </div>

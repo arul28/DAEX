@@ -20,10 +20,12 @@ import {
   ZAI,
 } from "../../lib/lobeIcons";
 import {
+  decodeOpenCodeRegistryId,
   parseDynamicCursorModelRef,
   parseDynamicDroidModelRef,
   type ProviderFamily,
 } from "../../../shared/modelRegistry";
+import { isOpenCodeApiConnectionProviderId } from "../../../shared/apiConnections";
 import { ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelById } from "../../../shared/adeFreeModels";
 import { isOneInkProviderIcon, lobeProviderIconSrc } from "../../lib/lobeProviderIconSrc";
 import { cn } from "../ui/cn";
@@ -410,6 +412,16 @@ export function ModelRowLogo({
   // so each row is visually distinguishable inside the OpenCode rail.
   if (fam === "opencode" && openCodeProviderId) {
     const sub = openCodeProviderId.trim().toLowerCase();
+    if (isOpenCodeApiConnectionProviderId(sub)) {
+      // Connection IDs are opaque. Use the upstream model name for known
+      // makers and the OpenCode mark for aliases we cannot identify.
+      const id = (modelId && decodeOpenCodeRegistryId(modelId)?.openCodeModelId) || providerModelId || modelId || "";
+      const name = id.split("/").pop()?.toLowerCase() ?? "";
+      const maker = /^(gemini|claude|gpt|o[134]|deepseek|qwen|kimi|grok|mistral|llama)(?:[-.:_\d]|$)/.exec(name)?.[1];
+      if (maker === "claude") return <Claude.Avatar size={size} className={c} />;
+      if (maker === "gpt" || maker?.startsWith("o")) return <OpenAI size={size} className={c} />;
+      return <ProviderLogo family={maker === "llama" ? "meta" : maker ?? "opencode"} size={size} className={className} />;
+    }
     // A DAEX Free Model wears its maker's mark; the DAEX mark stays on their tab.
     const adeFree = sub === ADE_FREE_OPENCODE_PROVIDER_ID ? adeFreeModelById(modelId) : null;
     if (adeFree) {

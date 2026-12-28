@@ -597,6 +597,8 @@ function ensureCloudTurnSignIn(vault: AccountVaultStore | null): (
     })) !== "missing") return;
     const pull = (async () => {
       await vault?.sync();
+      const { syncOpenCodeApiConnections } = await import("../../desktop/src/main/services/opencode/openCodeApiConnections");
+      await syncOpenCodeApiConnections({ pullVault: false });
       const { providerLoginSync } = await import("../../desktop/src/main/services/providerLogins/providerLoginSync");
       await providerLoginSync()?.pass(null);
     })();
@@ -2803,6 +2805,7 @@ export async function createAdeRuntime(args: {
               : machinePlace(target.machineKey),
             targetLabel: target.ownRunner ? undefined : target.machineName,
             why: devicePickReasonOfAction(target.action),
+            peerAction: target.action,
             approved: target.ownRunner,
             alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
           });

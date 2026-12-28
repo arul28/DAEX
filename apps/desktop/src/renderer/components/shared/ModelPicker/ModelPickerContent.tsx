@@ -74,6 +74,7 @@ import { FreeModelsEmptyState } from "./FreeModelsEmptyState";
 import { familyToolProvider, ProviderToolGate } from "./ProviderToolGate";
 import { useFreeModelsStatus } from "./useFreeModelsStatus";
 import { freeModelEntry, freeModelSourceLabel, isFreeModel } from "../../../../shared/freeModels";
+import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import {
   ADE_FREE_MODEL_MAKER_LABELS,
   ADE_FREE_MODELS_SOURCE_ID,
@@ -556,6 +557,14 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     () => allowRegistryExpansion || Boolean(onSwitchToChat) || expandedModels.some(isFreeModel),
     [allowRegistryExpansion, expandedModels, onSwitchToChat],
   );
+  // Only the current target's catalog can offer a tested key. A favorite or
+  // a previously selected model can remain in the list after access is lost.
+  const apiKeyModels = useMemo(() => {
+    if (opencodeMissing || familyRuntimeMissing("opencode") || unsupportedProviderReason?.("opencode")) return [];
+    return expandedModels.filter(m => m.apiKeyTested && isOpenCodeApiConnectionProviderId(m.openCodeProviderId)
+      && isAvailable(m.id) && !modelRequiresConfiguration(m));
+  }, [expandedModels, familyRuntimeMissing, isAvailable, opencodeMissing, unsupportedProviderReason]);
+  const showsApiKeys = apiKeyModels.length > 0;
   const railEntries = useMemo<RailEntry[]>(() => {
     // Free models come first, so they are the first thing a person sees.
     const out: RailEntry[] = [
@@ -566,9 +575,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     ];
     for (const family of providersPresent) {
       out.push({ kind: "provider", family, label: providerLabel(family) });
+      if (family === "github-copilot" && showsApiKeys) out.push({ kind: "apiKeys" });
     }
     return out;
-  }, [listsHarnessPresets, providersPresent, showsFreeEntry]);
+  }, [listsHarnessPresets, providersPresent, showsApiKeys, showsFreeEntry]);
 
   const resolveOpenTargetRail = useCallback((target: ModelPickerOpenTarget): { rail: RailSelection; awaitingAuth: boolean } => {
     if (target.kind === "provider") {
@@ -603,7 +613,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       const activeModel = expandedModels.find((m) => m.id === (value || openAtValue));
       // With nothing signed in, the free models are the ones that work, so
       // the picker opens on them.
-      if (freeModels?.nothingSignedIn && showsFreeEntry) {
+      if (activeModel && apiKeyModels.includes(activeModel)) {
+        initialSelectionRef.current = "apiKeys";
+      } else if (freeModels?.nothingSignedIn && showsFreeEntry) {
         initialSelectionRef.current = "free";
       } else if (recents.length > 0) {
         initialSelectionRef.current = "recents";
@@ -619,6 +631,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     }
   }
   const [selection, setSelection] = useState<RailSelection>(initialSelectionRef.current);
+  useEffect(() => {
+    if (selection === "apiKeys" && !showsApiKeys) setSelection("provider:opencode");
+  }, [selection, showsApiKeys]);
 
   // Focus after the first paint, not in a layout effect: focusing forces a
   // style and layout pass, and on mount the popover has not been placed yet,
@@ -698,6 +713,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       if (!matchesCursorAvailabilityMode(m)) return false;
       // A free model needs no sign-in, so "Only models I can use" keeps it.
       if (!authOnly || isFreeModel(m)) return true;
+      if (m.apiKeyTested) return isAvailable(m.id);
       if (modelRequiresConfiguration(m)) return false;
       // Prefer auth-derived gate; fall back to caller-provided `isAvailable` if no auth signal exists.
       if (Object.keys(effectiveAuth).length > 0) {
@@ -738,7 +754,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   const toSearchItem = useCallback(
     (m: ModelDescriptor) => ({
       name: m.displayName,
-      shortName: m.shortId,
+      shortName: m.apiConnectionName ? m.openCodeModelId ?? m.shortId : m.shortId,
       // "free" finds every free model from any page.
       aliases: isFreeModel(m) ? [...(m.aliases ?? []), "free"] : m.aliases,
       subProvider: subProviderLabel(m) ?? undefined,
@@ -763,6 +779,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         .filter(filterAvailable)
         .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
       return pool;
+    } else if (selection === "apiKeys") {
+      pool = apiKeyModels;
     } else if (selection === "free") {
       // Free models need no sign-in, so "Only models I can use" never hides
       // them; only a missing OpenCode does.
@@ -795,6 +813,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     return sorted;
   }, [
     harnessesActive,
+    apiKeyModels,
     searchActive,
     selection,
     expandedModels,
@@ -808,6 +827,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   ]);
 
   const activeProviderFamily = searchActive ? null : railSelectionFamily(selection);
+  const tabFamily = !searchActive && selection === "apiKeys" ? "opencode" : activeProviderFamily;
   const freeActive = !searchActive && selection === "free";
   const showChatSwitch = freeActive && onSwitchToChat != null;
   // The family whose catalog the open page shows: the provider page's own,
@@ -866,11 +886,11 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       // offers them; otherwise their tab is absent and the order is unchanged.
       return [...bySource.values()].sort((a, b) => Number(b.key === ADE_FREE_TAB_KEY) - Number(a.key === ADE_FREE_TAB_KEY));
     }
-    if (!activeProviderFamily) return [];
+    if (!tabFamily) return [];
     const byKey = new Map<string, { key: string; label: string; models: ModelDescriptor[]; hasAvailable: boolean }>();
     for (const model of candidateModels) {
       const key = subProviderKey(model);
-      const label = subProviderLabel(model) || providerLabel(activeProviderFamily);
+      const label = subProviderLabel(model) || providerLabel(tabFamily);
       const existing = byKey.get(key);
       if (existing) {
         existing.models.push(model);
@@ -880,7 +900,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       }
     }
     return [...byKey.values()];
-  }, [activeProviderFamily, candidateModels, freeActive, isAvailable]);
+  }, [tabFamily, candidateModels, freeActive, isAvailable]);
 
   const [activeProviderTabKey, setActiveProviderTabKey] = useState<string | null>(null);
   useEffect(() => {
@@ -891,13 +911,13 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     setActiveProviderTabKey((current) => {
       if (current && providerTabs.some((tab) => tab.key === current)) return current;
       const activeModel = expandedModels.find((model) => model.id === (value || openAtValue));
-      const activeKey = activeModel && activeProviderFamily === pickerFamilyForModel(activeModel)
+      const activeKey = activeModel && tabFamily === pickerFamilyForModel(activeModel)
         ? subProviderKey(activeModel)
         : null;
       if (activeKey && providerTabs.some((tab) => tab.key === activeKey)) return activeKey;
       return providerTabs.find((tab) => tab.hasAvailable)?.key ?? providerTabs[0]?.key ?? null;
     });
-  }, [activeProviderFamily, expandedModels, openAtValue, providerTabs, value]);
+  }, [tabFamily, expandedModels, openAtValue, providerTabs, value]);
 
   const visibleModels = useMemo<ModelDescriptor[]>(() => {
     if (providerTabs.length <= 1 || !activeProviderTabKey) return candidateModels;
@@ -993,7 +1013,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   const modelNeedsSignIn = useCallback(
     (m: ModelDescriptor): boolean => {
       // A free model needs no account (`shared/freeModels.ts`).
-      if (isFreeModel(m)) return false;
+      if (isFreeModel(m) || m.apiKeyTested) return false;
       if (Object.keys(effectiveAuth).length === 0) return false;
       const family = pickerFamilyForModel(m);
       return !familyIsReady(family) && !familyRuntimeMissing(family);
@@ -1009,6 +1029,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     (m: ModelDescriptor): boolean => {
       // A free model needs only OpenCode on the machine, no sign-in.
       if (isFreeModel(m)) return !opencodeMissing;
+      if (m.apiKeyTested) return !opencodeMissing && isAvailable(m.id);
       if (!matchesCursorAvailabilityMode(m)) return false;
       // A configuration-gated model is never directly selectable — the row
       // dims and its click routes to the connect affordance instead. This
@@ -1859,6 +1880,11 @@ export const ModelPickerContent = memo(function ModelPickerContent({
             )}
           </div>
           <div className="shrink-0 px-1.5 pb-1.5">
+            <MenuSettingsFooter
+              entryId="agents.api-connections"
+              label="Connect API provider…"
+              onBeforeNavigate={onRequestClose}
+            />
             <MenuSettingsFooter
               entryId="agents.providers"
               label="Providers & accounts…"

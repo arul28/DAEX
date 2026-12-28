@@ -384,10 +384,16 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
   let free: CloudCatalogFree?
 
   var credentialId: String? = nil
+  /// The saved API connection that serves the model; `displayName` may be a nickname.
+  var apiConnectionName: String? = nil
+  /// That connection's key passed its test.
+  var apiKeyTested = false
 
-  private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free, credentialId }
+  private enum CodingKeys: String, CodingKey {
+    case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free, credentialId, apiConnectionName, apiKeyTested
+  }
 
-  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?, credentialId: String? = nil) {
+  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?, credentialId: String? = nil, apiConnectionName: String? = nil, apiKeyTested: Bool = false) {
     self.id = id
     self.displayName = displayName
     self.reasoningTiers = reasoningTiers
@@ -395,6 +401,8 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
     self.fast = fast
     self.free = free
     self.credentialId = credentialId
+    self.apiConnectionName = apiConnectionName
+    self.apiKeyTested = apiKeyTested
   }
 
   init(from decoder: Decoder) throws {
@@ -406,6 +414,8 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
     fast = c.lenient(Bool.self, forKey: .fast) ?? false
     free = c.lenient(CloudCatalogFree.self, forKey: .free)
     credentialId = nonEmptyTrimmed(c.lenient(String.self, forKey: .credentialId))
+    apiConnectionName = nonEmptyTrimmed(c.lenient(String.self, forKey: .apiConnectionName))
+    apiKeyTested = c.lenient(Bool.self, forKey: .apiKeyTested) ?? false
   }
 }
 

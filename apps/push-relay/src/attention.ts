@@ -5416,7 +5416,9 @@ async function handleAuthorizedAttentionAccountRequest(
   // The vault is a sibling, never a section of settings: it holds ciphertext
   // this Worker cannot read, and keeping the two routers apart is what keeps a
   // credential from ever being returned by a settings query.
-  const vault = await handleAccountVaultRoute(request, env, url, userId, route);
+  const connectionAdmin = route[0] === "vault" && route[1] === "api-connections"
+    && !request.headers.has("origin") && "ok" in assertDirectoryProvenance(request, env);
+  const vault = await handleAccountVaultRoute(request, env, url, userId, route, connectionAdmin);
   if (vault) return vault;
   // Passwords: sealed items and the wrapped vault key; also its own module,
   // for the same reason as the vault.

@@ -1,24 +1,25 @@
 import React, { useCallback, useEffect, useRef } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { UsersThree } from "@phosphor-icons/react";
 import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
-import { SettingsManagerPage } from "./primitives/SettingsManagerPage";
-import { SettingsSection } from "./primitives/SettingsRows";
+import { Banner } from "../ui/notice";
 import { isSettingsProviderId } from "./providers/providerLabels";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
 import {
   MachineRouted,
   MachineUnavailableNotice,
+  machineRouteNeedsUpdate,
   machineSectionAvailable,
+  routedPageFor,
   type MachineSectionKind,
   type PickableSectionKind,
   type SettingsMachinePage,
 } from "./SettingsMachinesNav";
 import type { MachineScopeLaterDomain } from "../../../shared/machineScope";
-import { WebSettingsSection } from "./WebScopePill";
+import { SettingsScopePill, WebSettingsSection } from "./WebScopePill";
+import { settingsRouteFor } from "./settingsManifest";
 import type { IntegrationsPageId } from "./integrations/IntegrationsHome";
 import { useComposioConnections } from "./integrations/useComposioConnections";
 import { useAllMacApps } from "./integrations/useAllMacApps";
@@ -49,7 +50,9 @@ const CloudSection = React.lazy(() => import("./CloudSection").then((m) => ({ de
 const NotificationsPage = React.lazy(() => import("./notifications/NotificationsPage").then((m) => ({ default: m.NotificationsPage })));
 const McpServersSection = React.lazy(() => import("./mcp/McpServersSection").then((m) => ({ default: m.McpServersSection })));
 const ProvidersSection = React.lazy(() => import("./ProvidersSection").then((m) => ({ default: m.ProvidersSection })));
+const UnreachableProviderGrid = React.lazy(() => import("./providers/ProviderList").then((m) => ({ default: m.UnreachableProviderGrid })));
 const AccountCloudProvidersPanel = React.lazy(() => import("./providers/cloud/AccountCloudProvidersPanel").then((m) => ({ default: m.AccountCloudProvidersPanel })));
+const AccountApiConnections = React.lazy(() => import("./providers/connections/AccountApiConnections").then(m => ({ default: m.AccountApiConnections })));
 const WebMcpServersCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebMcpServersCard })));
 const WebSignInSharingCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebSignInSharingCard })));
 const ProviderAccountsPanel = React.lazy(() => import("./providers/accounts/ProviderAccountsPanel").then((m) => ({ default: m.ProviderAccountsPanel })));
@@ -119,12 +122,9 @@ export function providerIdFromHash(hash: string): string | null {
   return raw.slice(PROVIDER_ANCHOR_PREFIX.length) || null;
 }
 
-/**
- * Settings › ADE Cloud. In ADE Web with no computer of the person's own, the
- * providers' ADE Cloud sign-ins and saved keys show here too: that person has
- * no machine whose Providers page could hold them.
- */
+/** Cloud links to the account-wide Providers page even before the first computer exists. */
 function AdeCloudSettingsPage() {
+  const navigate = useNavigate();
   const ownOnline = useOwnComputerOnline();
   const computed = useAccountProvidersInSettings() && !ownOnline;
   const hasActiveSignIn = useHasActiveSignIn();
@@ -137,8 +137,9 @@ function AdeCloudSettingsPage() {
       <CloudSection />
       {accountProviders ? (
         <div className="mt-8">
-          <h2 className="m-0 mb-1 text-[15px] font-semibold">Providers on {ADE_CLOUD_NAME}</h2>
-          <AccountCloudProvidersPanel />
+          <button className="kit-btn" type="button" onClick={() => navigate(settingsRouteFor("agents.api-connections"))}>
+            Manage providers and API keys
+          </button>
         </div>
       ) : null}
       {accountProviders ? (
@@ -159,7 +160,7 @@ function AdeCloudSettingsPage() {
  * list is not part of the provider you drilled into. Dictation lives
  * on the chat tab; scheduled work lives on notifications.
  */
-function AgentsTabContent() {
+function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) {
   const accountProviders = useAccountProvidersInSettings();
   const place = useProvidersPlace();
   const location = useLocation();
@@ -194,40 +195,81 @@ function AgentsTabContent() {
     );
   }, [location.pathname, navigate, place, searchParams]);
 
-  if (providerId === "claude") {
-    return <ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />;
+  const hasActiveSignIn = useHasActiveSignIn();
+  const machineId = machine?.machineId ?? null;
+  const machineOnline = Boolean(machine?.online);
+  const mountedOnlineMachineIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (machineOnline && machineId) mountedOnlineMachineIdRef.current = machineId;
+    else if (!machineId) mountedOnlineMachineIdRef.current = null;
+  }, [machineId, machineOnline]);
+  // One computer's providers are its "AI tools" everywhere else.
+  const titles = [place === "computer" ? "AI tools" : "Providers"];
+  const onMachine = (content: React.ReactNode) => {
+    if (!machine) return content;
+    const held = !machineOnline && hasActiveSignIn && mountedOnlineMachineIdRef.current === machineId;
+    const reachable = machineSectionAvailable(AGENTS_TAB_KIND, machine) && (hasActiveSignIn || routedPageFor(machine) !== null);
+    if (held || reachable) {
+      return <MachineRouted page={machine} titles={titles} holdWhileActiveSignIn={hasActiveSignIn}>{content}</MachineRouted>;
+    }
+    return (
+      <>
+        <MachineUnavailableNotice machine={machine} unavailableTitles={titles} needsUpdate={machineRouteNeedsUpdate(machine)} />
+        {providerId ? null : <UnreachableProviderGrid offline={!machineOnline} onOpen={handleProviderChange} />}
+      </>
+    );
+  };
+
+  // The account editor stays mounted across reconnects and opens directly
+  // from both the provider tile and the model picker's Settings shortcut.
+  if (decodeSettingsHash(location.hash) === "api-connections") {
+    return <ModernPage><AccountApiConnections /></ModernPage>;
   }
 
-  if (accountProviders) {
-    return <AccountCloudProvidersPanel />;
+  if (providerId === "claude") {
+    return onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />);
   }
 
   if (isWebClientMode()) {
+    // One page whether or not a computer is connected. Only the URL picks what
+    // it shows, so a reconnect can't swap out an open editor or sign-in.
+    const codexOpen = providerId === "codex";
     return (
-      <WebSettingsSection entryIds={["agents.accounts"]}>
-        <WebAiAccountsPage onClaude={() => handleProviderChange("claude")} />
-      </WebSettingsSection>
+      <ModernPage>
+        {codexOpen ? (
+          <WebCodexAccounts connected={!accountProviders} onBack={() => handleProviderChange(null)} />
+        ) : (
+          <div id="ai-accounts" data-settings-anchor="ai-accounts">
+            <AccountCloudProvidersPanel
+              onOpenAccounts={accountProviders ? undefined : handleProviderChange}
+              openCodeOnly={providerId === "opencode"}
+              onOpenCode={() => handleProviderChange("opencode")}
+            />
+          </div>
+        )}
+      </ModernPage>
     );
   }
 
   if (providerId) {
     return (
-      <WebSettingsSection entryIds={[`agents.provider.${providerId}`]}>
-        <ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />
-      </WebSettingsSection>
+      <>
+        {providerId === "opencode" && <button className="kit-btn mb-4" type="button" onClick={() => navigate(settingsRouteFor("agents.api-connections"))}>Manage API keys</button>}
+        {onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />)}
+      </>
     );
   }
 
   return (
     <ModernPage>
-      <WebSettingsSection entryIds={["agents.providers"]}>
+      {onMachine(
         <ProvidersSection
           providerParam={null}
           onProviderChange={handleProviderChange}
           // `#ai-harnesses` deeplinks scroll to the Custom section of this page.
           harnessesParam={harnessesOpen}
-        />
-      </WebSettingsSection>
+        />,
+      )}
     </ModernPage>
   );
 }
@@ -454,26 +496,28 @@ function IntegrationsTabContent({
   );
 }
 
-/**
- * The web index links to Claude’s machine picker. Codex keeps its account
- * panel on the connected computer.
- */
-function WebAiAccountsPage({ onClaude }: { onClaude: () => void }) {
+/** Codex's accounts on the web: the connected computer's own, with the way back when none is connected. */
+function WebCodexAccounts({ connected, onBack }: { connected: boolean; onBack: () => void }) {
   return (
-    <SettingsManagerPage
-      anchor="ai-accounts"
-      title="AI accounts"
-      description="Switching the default only changes new chats. Running chats keep their account."
-      icon={<UsersThree size={15} weight="duotone" />}
-      tone="violet"
-    >
-      <SettingsSection title="Claude Code">
-        <button type="button" className="kit-btn" onClick={onClaude}>Manage Claude accounts by computer</button>
-      </SettingsSection>
-      <SettingsSection title="Codex">
-        <ProviderAccountsPanel provider="codex" providerLabel="Codex" />
-      </SettingsSection>
-    </SettingsManagerPage>
+    <div id="ai-provider-codex" data-settings-anchor="ai-provider-codex">
+      {connected ? (
+        <>
+          <SettingsScopePill scope="machine" />
+          <ProviderAccountsPanel provider="codex" providerLabel="Codex" />
+        </>
+      ) : (
+        <Banner
+          layout="inline"
+          model={{
+            id: "web-codex-accounts-no-computer",
+            tone: "neutral",
+            title: "Connect to a project on your computer to manage its Codex accounts",
+            detail: `For ${ADE_CLOUD_NAME} chats, add an OpenAI API key from all providers.`,
+            actions: [{ label: "All providers", onClick: onBack }],
+          }}
+        />
+      )}
+    </div>
   );
 }
 
@@ -650,9 +694,8 @@ function standaloneSection(section: TabSection): boolean {
 export const STANDALONE_TAB_IDS: ReadonlySet<SettingsTabId> = new Set(
   SETTINGS_TAB_IDS.filter((tab) => {
     const sections = TAB_SECTIONS[tab];
-    // Providers is a sub-view router, not a section list; it is routed.
-    if (!sections) return tab !== "agents";
-    return sections.some(standaloneSection);
+    // A sub-view router (Providers, Your computers): the account's and the computers' own.
+    return !sections || sections.some(standaloneSection);
   }),
 );
 
@@ -735,44 +778,23 @@ function MachineTabContent({
   machine: SettingsMachinePage | null;
   standalone: boolean;
 }) {
-  const hasActiveSignIn = useHasActiveSignIn();
-  const machineId = machine?.machineId ?? null;
-  const machineOnline = Boolean(machine?.online);
-  const mountedOnlineMachineIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (machineOnline && machineId) mountedOnlineMachineIdRef.current = machineId;
-    else if (!machineId) mountedOnlineMachineIdRef.current = null;
-  }, [machineId, machineOnline]);
-  const holdProvidersForActiveSignIn = tab === "agents"
-    && Boolean(machineId)
-    && !machineOnline
-    && hasActiveSignIn
-    && mountedOnlineMachineIdRef.current === machineId;
-  // One computer's providers are its "AI tools" everywhere else.
-  const agentsTitles = [useProvidersPlace() === "computer" ? "AI tools" : "Providers"];
   // A machine's own page lists every machine, offline ones included, and says
   // so itself.
   if (tab === "machines") return <SettingsColumn wide><MachinesPage machine={machine} /></SettingsColumn>;
   // Integrations is account-wide and routes between its home and one app's
   // page off `?integration=`. It never waits on a machine picker.
   if (tab === "integrations") return <IntegrationsTabContent standalone={standalone} />;
-  if (machine && !machine.online && !holdProvidersForActiveSignIn) {
-    return <MachineUnavailableNotice machine={machine} />;
-  }
   // Providers is the one tab that is not a list of sections: it routes between
-  // the grid and one provider's page off `?provider=`.
+  // the grid and one provider's page off `?provider=`, and it says itself when
+  // its computer can't be reached.
   if (tab === "agents") {
-    const content = (
+    return (
       <SettingsColumn wide>
-        <AgentsTabContent />
+        <AgentsTabContent machine={machine} />
       </SettingsColumn>
     );
-    if (!machine) return content;
-    if (!machineSectionAvailable(AGENTS_TAB_KIND, machine) && !holdProvidersForActiveSignIn) {
-      return <MachineUnavailableNotice machine={machine} unavailableTitles={agentsTitles} />;
-    }
-    return <MachineRouted page={machine} titles={agentsTitles} holdWhileActiveSignIn={hasActiveSignIn}>{content}</MachineRouted>;
   }
+  if (machine && !machine.online) return <MachineUnavailableNotice machine={machine} />;
   const sections = TAB_SECTIONS[tab];
   if (!sections) return null;
   const shown = (machine

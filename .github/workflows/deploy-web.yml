@@ -221,6 +221,8 @@ jobs:
               - "apps/desktop/src/shared/brand.ts"
               - "apps/desktop/src/shared/cloudSignIns.ts"
               - "apps/desktop/src/shared/types/providerLogins.ts"
+              - "apps/desktop/src/shared/apiConnections.ts"
+              - "apps/desktop/src/shared/whereScope.ts"
               - "package-lock.json"
             password-key-service:
               - "apps/password-key-service/**"

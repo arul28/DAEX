@@ -917,6 +917,8 @@ final class ProviderAccountsMachine: ObservableObject, Identifiable {
 final class ProviderAccountsMachineDirectory: ObservableObject {
   private var machines: [String: ProviderAccountsMachine] = [:]
 
+  func lastKnown(id: String) -> ProviderAccountsMachine? { machines[id] }
+
   func machine(id: String, name: String, host: ProviderAccountsHost) -> ProviderAccountsMachine {
     if let existing = machines[id], existing.host === host {
       if existing.name != name { existing.name = name }

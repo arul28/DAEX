@@ -2358,10 +2358,11 @@ extension SyncService {
   /// Pin the login to the launch computer even if the phone is driving another machine.
   func claudeAuthHost(instanceId: String, origin: String? = nil) async -> ProviderAccountsHost? {
     _ = await connectLaunchedCloudComputer(instanceId: instanceId, chatId: nil, origin: origin)
-    return connectedClaudeHost(instanceId: instanceId)
+    return connectedProviderHost(instanceId: instanceId)
   }
 
-  private func connectedClaudeHost(instanceId: String) -> ProviderAccountsHost? {
+  /// Reuse a verified live route. Reading Settings never requests a wake.
+  func connectedProviderHost(instanceId: String) -> ProviderAccountsHost? {
     guard let key = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else { return nil }
     let fleetKey = cloudFleetKey(accountMachineKey: key)
     if workspaceMachineKey == fleetKey, routeReaches(currentAddress, accountMachineKey: key) { return self }

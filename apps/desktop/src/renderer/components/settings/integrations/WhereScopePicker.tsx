@@ -279,6 +279,7 @@ export function WhereScopePicker({
       return hasCloud ? `Includes ${BRAND.CLOUD_NAME} & new computers` : "All current & future computers";
     }
     if (draftMode === "only") {
+      if (draftMachineSet.has(DAEX_CLOUD_WHERE_KEY)) return `${listedCount} selected · includes future Cloud computers`;
       return listedCount === 0
         ? "New computers won't get it"
         : `${listedCount} selected · new ones excluded`;

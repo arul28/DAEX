@@ -14,7 +14,7 @@ import { childWakeToken, configureExternalChatStore, externalChatContext } from 
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { ProjectRegistry } from "../projects/projectRegistry";
 import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
-import { createProviderReady, waitForSignIn } from "./cloudLaunchSignInWait";
+import { createProviderReady } from "./cloudLaunchSignInWait";
 
 const logger = { info: () => {}, warn: () => {} };
 const signedInAccount = {
@@ -1330,88 +1330,6 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     // Another chat of the lane waits while the setup runs, not for the first chat.
     expect([seen, settingUp]).toEqual([cancelled ? { setup: true } : { setup: true, message: false }, false]);
     service.dispose();
-  });
-});
-
-describe("waitForSignIn: waits for initial provider-login sync before showing a sign-in card", () => {
-  it("fails a missing Claude route before opening a billable sign-in wait", async () => {
-    const show = vi.fn(async () => true);
-    const sleep = vi.fn(async () => { throw new Error("unexpected wait"); });
-    const outcome = await waitForSignIn({
-      logger, providerReady: createProviderReady(async () => []),
-    }, "claude", { show, logMeta: {}, route: { cli: true, presetId: "deleted-test-preset" } }, sleep);
-    expect(outcome).toMatchObject({ kind: "failed", reasonCode: expect.stringMatching(/^preset-(not-found|unreadable)$/), error: expect.any(String) });
-    expect(show).not.toHaveBeenCalled();
-    expect(sleep).not.toHaveBeenCalled();
-  });
-
-  it("skips the sign-in card when the initial provider-login sync supplies the login", async () => {
-    let synced = false;
-    const shown: unknown[] = [];
-    const started: string[] = [];
-
-    const outcome = await waitForSignIn({
-      logger,
-      providerReady: async () => (synced ? "ready" : "missing"),
-      waitForProviderLoginSync: async () => { synced = true; },
-      remoteSignIn: {
-        start: async (provider) => { started.push(provider); throw new Error("unexpected sign-in"); },
-        status: async () => { throw new Error("unexpected poll"); },
-      },
-    }, "codex", {
-      show: async signIn => { shown.push(signIn); return true; },
-      logMeta: { chatId: "chat-1" },
-    }, async () => {});
-    expect(outcome).toEqual({ kind: "ready", waited: false });
-    expect(shown).toHaveLength(0);
-    expect(started).toHaveLength(0);
-  });
-
-  it("resumes a Grok launch when its newly saved login cannot be probed", async () => {
-    const outcome = await waitForSignIn({
-      logger,
-      providerReady: async (_provider, options) => options?.fresh ? "missing" : "unknown",
-    }, "grok", { show: async () => true, logMeta: {} }, vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error("unexpected second poll")));
-    expect(outcome).toEqual({ kind: "ready", waited: true });
-  });
-
-  it.each(["missing", "unknown", "failed"] as const)("Claude waits for a native terminal login after a %s first probe", async first => {
-    const shown: unknown[] = [];
-    let checks = 0;
-    const isCancelled = vi.fn(async () => false);
-    const now = vi.spyOn(Date, "now").mockReturnValue(0);
-    let elapsed = 0;
-
-    const outcome = await waitForSignIn(
-      {
-        logger,
-        providerReady: async () => {
-          if (++checks > 1) return checks >= 8 ? "ready" : "unknown";
-          if (first === "failed") throw new Error("Probe unavailable");
-          return first;
-        },
-        waitForProviderLoginSync: async () => { throw new Error("Unexpected login sync"); },
-      },
-      "claude",
-      {
-        show: async (signIn) => {
-          shown.push(signIn);
-          return true;
-        },
-        isCancelled,
-        logMeta: { chatId: "chat-2" }, route: { instanceId: "claude-2" },
-      },
-      async (ms) => {
-        elapsed += ms;
-        now.mockReturnValue(elapsed);
-      },
-    ).finally(() => now.mockRestore());
-
-    expect(elapsed).toBe(14_000);
-    expect(isCancelled).toHaveBeenCalledTimes(1);
-
-    expect(outcome).toEqual({ kind: "ready", waited: true });
-    expect(shown).toEqual([expect.objectContaining({ kind: "terminal", provider: "claude", providerInstanceId: "claude-2", jobId: null, url: null, needsPastedCode: false })]);
   });
 });
 

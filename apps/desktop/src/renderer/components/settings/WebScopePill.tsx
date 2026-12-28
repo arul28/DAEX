@@ -42,7 +42,7 @@ const SCOPE_COPY: Record<Exclude<SettingWebScope, "hidden">, ScopeCopy> = {
   },
 };
 
-function SettingsScopePill({ scope }: { scope: Exclude<SettingWebScope, "hidden"> }) {
+export function SettingsScopePill({ scope }: { scope: Exclude<SettingWebScope, "hidden"> }) {
   const { runtimeName } = useRemoteRuntimeContext();
   const copy = SCOPE_COPY[scope];
   const Icon = copy.icon;

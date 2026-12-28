@@ -7,6 +7,7 @@ import { cloudAppleCall, cloudMachineAppleCommand } from "./cliCloudIphone";
 import { extractMachineTargeting } from "./cliMachineTargeting";
 import { describe, expect, it, vi } from "vitest";
 import {
+  applePlanExitCode,
   extractApplePlanSubArgs,
   isApplePlanCommand,
   parseApplePlanArgs,
@@ -17,6 +18,7 @@ import { applePlanProjectFor } from "./cliFastPath";
 
 describe("cliApplePlan", () => {
   it("detects apple plan and expo plan commands and strips --machine so planning never wakes a box", () => {
+    expect(applePlanExitCode({ result: { mode: "wait", chosen: null } })).toBe(3);
     expect(isApplePlanCommand(["apple", "plan", "preview", "--ask"])).toBe(true);
     expect(isApplePlanCommand(["expo", "plan", "ship", "--ask"])).toBe(true);
     expect(isApplePlanCommand(["apple", "--lane", "lane-1", "plan", "test"])).toBe(true);

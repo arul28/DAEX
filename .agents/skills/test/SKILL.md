@@ -227,13 +227,21 @@ the matrix.
 **Another machine before "unverified".** This machine's OS is not a reason to
 leave a host unproven. Before you record a host as unverified, external proof
 or waiting on the owner, list the account's machines and devices (`daex
-machines list --projects --text`, `daex devices --text`). If a suitable one is
-online, ask the person once (`daex chat ask`, naming the machine and why) and
-run the check there yourself with `--machine` (skills
-**daex-cli-control-plane**, **daex-computer-use**). Leave for the person only
-what needs their hands (a keypress no DAEX surface can make, such as a global
-shortcut on a Mac; a permission or password prompt; a clean-host install), as
-a short concrete list. The evidence rules below apply to that run unchanged.
+machines list --projects --capabilities --text`, `daex devices --text`). On a
+`healthy` own computer that has this project and `checks: auto`, run a normal
+`--machine` shell check directly and say what ran where; ask first (`daex chat
+ask`, naming the machine and why) only when a shell check hits a
+`busy`/low-resource machine, `checks: ask`, `--clone`, heavy work, or opens
+windows there (skills **daex-cli-control-plane**, **daex-computer-use**). For
+iPhone/Android device checks, use DAEX's device commands (`daex apple`, `daex
+android`) and keep the person's saved computer: when load alone blocks a saved
+device (`device_pick_cooling` / `answerWait.state = cooling`), do **not**
+re-ask, reopen a picker, or switch on your own — tell the person once that you
+will wait and continue other work while DAEX wakes the chat. Leave for the
+person only what needs their hands (a keypress no DAEX surface can make, such
+as a global shortcut on a Mac; a permission or password prompt; a clean-host
+install), as a short concrete list. The evidence rules below apply to that run
+unchanged.
 
 **Windows parity gate (applies to every run).** Windows parity is a default
 requirement for all new code, so **Windows starts as applicable** and only a
@@ -432,17 +440,21 @@ Coordinate docs, iOS, CLI, published SDK packages and DAEX MCP with the
 reviewed change. Defer commit-bound proof until all dependent edits are
 in. Collect it during Verification or refresh it there if the commit changed.
 
-**Triage first. The number of agents is not fixed.** Map the changed paths (`git diff "$TEST_REVIEW_BASE" --name-only` plus untracked files) to the surfaces each pass owns, using the trigger paths in each pass below:
+**Triage first. The number of agents is not fixed.** Map the changed paths (`git diff "$TEST_REVIEW_BASE" --name-only` plus untracked files) to the surfaces each pass owns, using the trigger paths in each pass below (except Pass 5, which follows the shared-flow rule below):
 
-- **No trigger path changed** → skip the pass. Record "not applicable — <reason>" in the summary.
-- **A small or obvious check** (one README line, one type field, one renamed flag) → do it yourself in the main loop. Do not start an agent.
+- **No trigger path changed (Passes 4, 6, 7, 8)** → skip the pass. Record "not applicable — <reason>" in the summary.
+- **A small or obvious check (Passes 4, 6, 7, 8)** (one README line, one type field, one renamed flag) → do it yourself in the main loop. Do not start an agent.
 - **Real parity work** → use the relevant brief below. Assign reviewers by
   affected contracts and risk. Combine overlapping passes.
 
-**Pass 5 is never skipped as "small" when a shared flow changed.** When
-`/quality`'s **Shared-flow parity** table has a row whose iPhone or web column
-is **changed**, or the diff touches `apps/ios/` or
-`apps/desktop/src/renderer/webclient/`, Pass 5 runs with its proof step, by an
+**Pass 5 is never skipped as "no trigger path changed", "small", or "already
+equal" when a shared flow changed.** Whenever `/quality`'s **Shared-flow
+parity** applies (including any change to shared navigation, identity, status,
+or entry points — even with **zero** `apps/ios/` or
+`apps/desktop/src/renderer/webclient/` files and even when a client column says
+**already equal**), or whenever the diff touches `apps/ios/` or
+`apps/desktop/src/renderer/webclient/`, Pass 5 runs with its parity review and
+fresh same-state proof across desktop, hosted Web, and native iPhone, by an
 agent or by you.
 
 Use the following prompts as briefs for yourself or a delegated pass.
@@ -508,33 +520,49 @@ Report what docs were updated and what was changed.
 
 ---
 
-## Pass 5: MOBILE parity
+## Pass 5: Shared-flow & MOBILE parity
 
 Review brief for this pass
 
 ```
-You are the mobile parity reviewer for the DAEX project.
+You are the shared-flow and mobile parity reviewer for the DAEX project.
 
-Analyze all work on the current branch vs the resolved direct review base, including changes that are
-already under review and any simplifications made during `/finalize`. Determine
-whether the iOS companion app under `apps/ios/` needs matching updates.
+Analyze all work on the current branch vs the resolved direct review base, including changes
+already under review and any fixes made during `/quality`. Verify parity across desktop,
+hosted Web, and native iPhone (`apps/ios/`) — even when the diff has zero `apps/ios/` or
+`apps/desktop/src/renderer/webclient/` files and even when `/quality` marked a client
+`already equal`.
 
 Step 1: Get branch context
   git diff "$TEST_REVIEW_BASE" --name-only
   git diff "$TEST_REVIEW_BASE" --stat | tail -30
   git log "$TEST_REVIEW_BASE"..HEAD --oneline
 
-Step 2: Identify cross-platform changes
+Step 2: Identify cross-platform and shared-flow changes
+- Shared navigation, identity, status, and entry points: settings hierarchy/tabs/
+  deeplinks, computer/machine selection and identity, provider/account sign-in
+  and status surfaces, and shared entry points across desktop, hosted Web, and
+  native iPhone — even with zero Swift or `webclient/` edits.
 - Shared contracts: apps/desktop/src/shared/**, preload IPC types, sync payloads,
   PR mobile snapshots, chat/session models, lane summaries, config schemas.
-- Desktop behavior with a mobile surface: PR workflows, lanes, Work chat,
-  files, sync/multi-device, settings exposed on iOS, model/session controls.
-- Renderer-only desktop preferences are only mobile-applicable when the iOS app
-  has the same user-facing concept and a native implementation path.
+- Desktop behavior with a Web or mobile surface: PR workflows, lanes, Work chat,
+  files, sync/multi-device, settings exposed on Web/iOS, model/session controls,
+  DAEX Cloud computers.
+- Pure desktop-only preferences (e.g. window chrome) are exempt only when no
+  shared flow, navigation, identity, status, or entry point is affected.
 
-Step 3: Inspect iOS equivalents
-- Search `apps/ios/ADE` and `apps/ios/ADETests` for the affected model, view,
-  service, or workflow names.
+Step 3: Inspect desktop, hosted Web, and iOS equivalents
+- Search `apps/ios/ADE` and `apps/ios/ADETests`, plus shared renderer code and
+  `apps/desktop/src/renderer/webclient`, for the affected navigation, model,
+  view, adapter, service, or workflow names.
+- Distinguish **underlying runtime/auth** (sign-in/credential/account/daemon
+  truth) from **reachability/UI** (connection state, discovery/loading, route
+  resolution, and rendered controls) on every client. Never treat unreachable,
+  offline, loading, or no-computer UI as "signed out", and never treat shared
+  runtime/auth code as proof that reachability/UI parity holds.
+- Check **connected**, **no computer**, and **offline / reconnect / sleep
+  (including no-wake)** states where relevant (e.g., passive inspection of a
+  sleeping computer must not silently trigger wake).
 - If the branch adds or changes a host/mobile contract, update Swift Codable
   models and iOS tests as needed.
 - If the branch touches sync hello features, remote command descriptors, host
@@ -542,19 +570,21 @@ Step 3: Inspect iOS equivalents
   contract: new iOS builds must still connect to older brains in limited mode,
   missing `features.mobileCompatibility` must not fail the handshake, and
   unsupported actions must be gated locally before queue/send.
-- If the branch changes user-facing behavior that iOS already exposes, update
-  the SwiftUI view using native iOS controls and existing DAEX design patterns.
-- If the change is not applicable to iOS, explain why in the report.
+- If the branch changes user-facing behavior that hosted Web or iOS exposes,
+  update the client to match using native controls and existing DAEX patterns.
+- If the change is truly single-client (not a shared flow, navigation, identity,
+  status, or entry point), explain why in the report.
 
-Step 4: Apply required iOS updates
-- Keep edits scoped to `apps/ios/` unless a shared contract fix is required.
+Step 4: Apply required iOS and hosted Web parity updates
+- Keep edits scoped to `apps/ios/` and `apps/desktop/src/renderer/webclient/`
+  (or the shared contract when required).
 - Prefer existing SwiftUI patterns and native controls.
 - Preserve Dynamic Type, VoiceOver labels, and 44x44 tap targets.
 - Add or update targeted tests in `apps/ios/ADETests` ONLY for genuine host/mobile wire-decoding, sync/CRR, auth/pairing, or backward-compatibility contracts — never add SwiftUI presentation, layout, badge, or copy-pinning tests.
 - For mobile-host compatibility, include tests for both a legacy host that omits
   `mobileCompatibility` and a host/action path that is explicitly unsupported.
 
-Step 5: Validate what you touched (REQUIRED — GitHub PR CI does NOT build or test iOS)
+Step 5: Validate what you touched (REQUIRED whenever `apps/ios/` changed — GitHub PR CI does NOT build or test iOS)
 - GitHub Actions PR CI has zero iOS jobs (only `ios-testflight.yml` archives
   asynchronously after desktop betas). Green PR CI proves nothing about Swift
   changes, and `xcrun swiftc -parse` is syntax-only and NEVER counts as
@@ -572,52 +602,78 @@ Step 5: Validate what you touched (REQUIRED — GitHub PR CI does NOT build or t
   If changed logic spans multiple areas or no narrower suite can be reliably
   identified, run the full `ADETests` target and note any uncovered area in the
   report.
-- On Windows or Linux, follow **Another machine before "unverified"**: list
-  machines (`daex machines list --projects --text`), ask once (`daex chat ask`,
-  naming the Mac and why), and run the Xcode build and relevant `ADETests`
-  there with `--machine`. If no Mac is reachable, report Mobile validation as
-  `blocked — iOS changes not compiled on a Mac`, never PASS.
+- On Windows or Linux, follow **Another machine before "unverified"**: use
+  `daex apple` (keeping the saved Mac and waiting on `device_pick_cooling` /
+  `answerWait.state = cooling` rather than re-asking or switching on load) or
+  run `--machine` directly on a `healthy` `checks: auto` Mac; only ask when
+  shell approval is required or no saved device exists. If no Mac is reachable,
+  report Mobile validation as `blocked — iOS changes not compiled on a Mac`,
+  never PASS.
 
-Step 6: Judge the screen, then prove it (required for every new or changed
-iPhone screen, sheet, menu, card or dialog on this branch)
-- Read the `frontend-design` and `iphone-duo-design-review` skills first.
-- Compare each one with the desktop screen that does the same job. The phone
-  must show the same facts and offer the same choices (sizes, prices, states,
-  actions), in native controls. List anything desktop shows that the phone
-  does not, with the reason (no data source, no flow) or fix it.
+Step 6: Judge the screen, then prove it (required across desktop, hosted Web,
+and native iPhone for every affected shared flow — including shared navigation,
+identity, status, and entry points — even with zero `apps/ios/` or `webclient/`
+files and even when marked `already equal`, plus any changed iPhone or Web screen)
+- Read `docs/design/visual-language.md`, `docs/design/notices.md`, and the
+  `daex-proof-artifacts` skill first (plus
+  `docs/features/onboarding-and-settings/settings-map.md` for settings).
+- Compare desktop, hosted Web, and native iPhone in the **same state**. Each
+  client must show the same facts, identity, status, navigation, and choices
+  (sizes, prices, states, actions) in native controls. List anything desktop
+  shows that Web or iPhone does not, with the reason (no data source, no flow)
+  or fix it.
 - Judge the craft, not only the function: the product's logos and icons where
   desktop has them, a clear selected state, motion that responds, short copy
   (a label and a value, not a sentence; no paragraph in a dialog), nothing
-  cut at phone width or at a large text size, nothing in the Duo fold.
-- Run it on the lane's simulator with `daex apple` (skill `daex-apple`), on
-  debug fixtures or test data; never a real account's computers. Take a
-  screenshot of each changed screen and attach it to the proof drawer
-  (`daex proof attach`). Look at each image yourself before you attach it and
-  fix what is wrong.
-- Do the same for a changed web-client screen with the `ade-web` and
-  `daex-browser` skills.
-- A screen you could not reach is reported as NOT PROVEN with the reason. It
-  is never reported as done.
+  clipped at phone width, large text sizes, or safe areas.
+- **Use real navigation** on every client (actual tabs, menus, entry points,
+  computer pickers, or deep links as a person reaches them — never a bypassed
+  direct route or isolated preview harness that skips navigation, identity
+  selection, or entry points).
+- Capture **fresh same-state proof** bound to the current commit on debug
+  fixtures or test data (never a real account's computers or real keys),
+  covering **connected**, **no computer**, and **offline / reconnect / sleep
+  (including no-wake)** where relevant, and distinguishing **underlying
+  runtime/auth** from **reachability/UI**:
+  - **Desktop:** `daex app-control` (skill `daex-app-control`).
+  - **Hosted Web:** `ade-web` + `daex-browser` (or hosted webclient via
+    `daex-browser`).
+  - **Native iPhone:** `daex apple` on the lane's simulator (skill `daex-apple`;
+    keep the saved Mac and wait on load instead of re-asking).
+- Attach every capture to the proof drawer (`daex proof attach` or surface
+  `proof` command), inspect each image (`daex proof review`), and fix what is
+  wrong before attaching final proof.
+- Any required client or screen you could not reach is reported as
+  `NOT PROVEN — <reason>`. It is never reported as done or waived as
+  `already equal`.
 
 Report:
-- iOS files changed, or "No iOS changes required"
-- Why each desktop/shared change was applicable or not applicable to mobile
-- Per changed screen: the proof id of its screenshot, what desktop shows that
-  the phone does not (with the reason), or "NOT PROVEN — <reason>"
+- iOS and hosted Web files changed, or "No iOS/Web code changes required"
+- Why each desktop/shared change was applicable or not applicable across
+  desktop, hosted Web, and native iPhone (separating runtime/auth from
+  reachability/UI, and listing states checked)
+- Per affected shared flow/screen: proof IDs for desktop, hosted Web, and
+  native iPhone (with navigation path and states proved), any parity gaps
+  (with reason), or `NOT PROVEN — <reason>`
 - Validation run and any environment limitations
 ```
 
-**Proof & Mac-build gate.** `/test` does not report Mobile as PASS while:
+**Proof & Mac-build gate.** `/test` does not report Mobile / Shared-flow parity
+as PASS while:
 - any `apps/ios/` edit has not passed an Xcode build on a Mac (plus passing
   `ADETests` suites covering any changed non-UI logic, falling back to full
   `ADETests` when no narrower suite can be identified) — GitHub PR CI does not
   build or test iOS; or
-- a changed iPhone or web screen has no screenshot in the proof drawer.
+- any affected shared flow (including shared navigation, identity, status, or
+  entry points — even with zero `apps/ios/` or `webclient/` files and even when
+  marked `already equal`) or any changed iPhone or Web screen lacks fresh
+  same-state proof in the proof drawer across **desktop, hosted Web, and native
+  iPhone**.
 
 Uncompiled `apps/ios/` changes and failing required `ADETests` stay **blocked**
-and `/ship` never merges over them. "NOT PROVEN" screens also go to the summary
-as **blocked**, and `/ship` does not merge over them unless the user accepts
-each one by name.
+and `/ship` never merges over them. Missing or `NOT PROVEN` client screens also
+go to the summary as **blocked**, and `/ship` does not merge over them unless
+the user explicitly accepts each one by name.
 
 ---
 
@@ -987,7 +1043,7 @@ Parity:
 - Logging/PostHog: <instrumentation/docs/dashboard changes, or explicit not-applicable reason> — privacy + cost gate PASS / blocked
 - Docs: <files updated, or "none required"> — validation PASS / blocked
 - Mobile: <iOS files changed, or "none required"> — validation PASS / blocked
-- Mobile and web screens: <screen — proof id> per changed screen, or "none changed"; NOT PROVEN: <screen — reason> — PASS / blocked
+- Shared-flow screens (desktop, hosted Web, iPhone): <flow/state — desktop proof id, web proof id, iPhone proof id> per affected shared flow/screen (real navigation; runtime/auth vs reachability/UI), or "not applicable — <reason>"; NOT PROVEN: <client/screen — reason> — PASS / blocked
 - CLI: <apps/ade-cli files changed, or "none required"> — typecheck + tests PASS / blocked
 - DAEX MCP: <typed tools / views / routing / budget changes, or "nothing needed — <reason>"> — PASS / listed for user
 - SDK: <packages/sdk + packages/chat-ui files changed + version bump, or "no mirrored surface touched", with any "not mirrored — out of SDK scope" items listed> — typecheck + tests + preflight PASS / blocked
@@ -1029,6 +1085,8 @@ Mark **completed** only if all of:
    alone does not make behavior unknown when the local contracts passed
    and all other required local proof is present.
 10. The affected local checks passed, including applicable injectable Windows
-    contracts. The reviewed and tested tree matches the final local result.
-    Missing required local proof or a stale binding blocks publication.
+    contracts and Pass 5's Mac build/`ADETests` and fresh same-state per-client
+    proof (desktop, hosted Web, native iPhone) for every applicable shared flow.
+    The reviewed and tested tree matches the final local result. Missing
+    required local or per-client proof, or a stale binding, blocks publication.
     Hand off pending native CI to `/ship` with the files it must verify.

@@ -56,7 +56,7 @@ import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
 
 /**
- * Create or edit a Custom provider, on one page.
+ * Create or edit a Agent preset, on one page.
  *
  * Top to bottom it is the order of the decision: which harness runs it, which
  * model it thinks with (the same grouped list the composer's picker shows, so
@@ -208,7 +208,7 @@ export function CustomProviderDialog({
     const browsed = browsedSourceKey ? groups.find((group) => group.key === browsedSourceKey) : undefined;
     // With nothing picked yet, open on another provider's models: the
     // harness's own account is what its built-in picker already offers, and
-    // a new custom provider is usually about mixing the two.
+    // a new agent preset is usually about mixing the two.
     return browsed
       ?? selected?.group
       ?? groups.find((group) => group.kind === "subscription" && group.source.kind === "account" && !group.signedOut && group.models.length > 0)
@@ -475,7 +475,7 @@ export function CustomProviderDialog({
         onOpenChange={(next) => {
           if (!next) onClose();
         }}
-        title={editingPresetId ? `Edit ${initialDraft.name || "custom provider"}` : "New custom provider"}
+        title={editingPresetId ? `Edit ${initialDraft.name || "agent preset"}` : "New agent preset"}
         hideHeader
         width={800}
         maxHeight="min(820px, calc(100vh - 40px))"
@@ -561,7 +561,7 @@ export function CustomProviderDialog({
           <CustomHero color={draft.accentColor} label="Preview">
             <CustomHeroMark logo={draft.logo} />
             <div className="ade-cp-hero-id">
-              <span className="ade-cp-hero-eyebrow">{editingPresetId ? "Custom provider" : "New custom provider"}</span>
+              <span className="ade-cp-hero-eyebrow">{editingPresetId ? "Agent preset" : "New agent preset"}</span>
               <input
                 id="custom-provider-name"
                 className="ade-cp-name"

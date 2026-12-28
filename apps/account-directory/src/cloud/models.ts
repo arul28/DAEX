@@ -13,6 +13,7 @@ import {
   type ModelDescriptor,
 } from "../../../desktop/src/shared/modelRegistry";
 import { readNewestSnapshot } from "../modelRegistry";
+import { cloudConnectionModels } from "./apiConnections";
 import { CLOUD_KNOWN_FREE_MODELS_QUERY, CLOUD_MODELS_FREE_QUERY, CLOUD_REMOTE_SIGN_IN, type CloudCatalogModel, type CloudCatalogProvider, type CloudModelCatalog } from "./contract";
 import { offeredFreeModels } from "./freeModels";
 import { readFreeConsent, yesNamesOtherProviders } from "./freeModelsConsent";
@@ -63,7 +64,10 @@ function modelOf(descriptor: ModelDescriptor, marksFree: boolean): CloudCatalogM
 
 /** A short stable tag of the list, so a client can tell it changed. */
 function versionOf(providers: CloudCatalogProvider[]): string {
-  const text = JSON.stringify(providers);
+  return versionTag(JSON.stringify(providers));
+}
+
+function versionTag(text: string): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < text.length; index += 1) {
     hash ^= text.charCodeAt(index);
@@ -229,8 +233,18 @@ export async function handleCloudModels(request: Request, env: GravityEnv, userI
   if (request.method !== "GET") return fail("not_found", "DAEX Cloud has no such route.", 404);
   const query = new URL(request.url).searchParams;
   const knowsFree = query.get(CLOUD_MODELS_FREE_QUERY) === "1";
-  const { freeRows, offered } = knowsFree ? await freeRowsFor(env, userId) : { freeRows: "none" as const, offered: NONE_OFFERED };
-  return json(withKnownFreeModels(await cloudModelCatalog(env, freeRows), query.get(CLOUD_KNOWN_FREE_MODELS_QUERY), offered));
+  const [options, custom] = await Promise.all([
+    knowsFree ? freeRowsFor(env, userId) : { freeRows: "none" as const, offered: NONE_OFFERED },
+    cloudConnectionModels(request, env),
+  ]);
+  const catalog = withKnownFreeModels(await cloudModelCatalog(env, options.freeRows), query.get(CLOUD_KNOWN_FREE_MODELS_QUERY), options.offered);
+  if (!custom.length) return json(catalog);
+  // Never mutate the catalog cached across accounts.
+  const providers = catalog.providers.map(entry => entry.provider === "opencode"
+    ? { ...entry, models: [...custom, ...entry.models] }
+    : entry);
+  const version = versionTag(catalog.version + JSON.stringify(custom.map(m => [m.id, m.displayName])));
+  return json({ providers, version });
 }
 
 const NONE_OFFERED: ReadonlySet<string> = new Set();

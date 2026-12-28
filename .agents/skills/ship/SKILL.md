@@ -123,8 +123,12 @@ is not achievable. All three need the author.
   stop with `blocked`. Do not merge and mention them afterwards.
 - If `/quality` was never run on this lane, or its final gate result is not
   available in the lane handoff, stop with `blocked`; unknown is not empty.
-- A rebase, conflict resolution or Phase 3b edit clears
-  all three quality binding fields. Base movement without a conflict does not. In stack mode,
+- A rebase, merge from base, conflict resolution or Phase 3b edit clears
+  all three quality binding fields. Ordinary base movement without a conflict
+  does not — except when the moved base touched the same shared flow
+  (navigation, identity, status, entry points, or shared client surfaces), in
+  which case reassess shared-flow parity against the moved base and refresh
+  affected per-client proof before landing. In stack mode,
   this lane's own Phase 3b edit clears them and is rebound by revalidation on
   the head it then pushes; external movement of the parent, base, or head
   instead clears the complete stack binding and returns
@@ -207,39 +211,71 @@ entry cannot reach `ready-stacked` while any of them is required at its position
 and still uncaptured — record it as `blocked` with the scenario id, or defer it
 to a named higher layer in `deferredProofScenarios`.
 Before you record any platform proof as external or uncaptured, list the
-account's machines and devices (`daex machines list --projects --text`, `daex
-devices --text`). If a suitable one is online, capture the proof there
-yourself with `--machine` (skills **daex-cli-control-plane**,
-**daex-computer-use**); you need the person's yes for that machine once
-(`daex chat ask`, naming it and why), and while it is unanswered the scenario
-stays `blocked` with that question as its next step. Leave for the person
-only what needs their hands (a keypress no DAEX surface can make, such as a
-global shortcut on a Mac; a permission or password prompt; a clean-host
-install), as a short concrete list in the blocked summary.
+account's machines and devices (`daex machines list --projects --capabilities
+--text`, `daex devices --text`). On a `healthy` own machine that has this
+project and `checks: auto`, run a normal `--machine` shell check directly and
+say what ran where; ask first (`daex chat ask`, naming it and why) only when
+shell approval is needed (`busy`/low-resource, `checks: ask`, `--clone`, heavy
+work, or opens windows there — skills **daex-cli-control-plane**,
+**daex-computer-use**), and while an asked question is unanswered the scenario
+stays `blocked` with that question as its next step. For iPhone/Android device
+proofs, use DAEX's device commands (`daex apple`, `daex android`) and keep the
+person's saved computer: when load alone blocks a saved device
+(`device_pick_cooling` / `answerWait.state = cooling`), do **not** re-ask,
+reopen a picker, or switch targets — note once that you are waiting and continue
+other work while DAEX wakes the chat. Leave for the person only what needs their
+hands (a keypress no DAEX surface can make, such as a global shortcut on a Mac;
+a permission or password prompt; a clean-host install), as a short concrete list
+in the blocked summary.
 
 **iOS local-Mac validation gate.** `.github/workflows/ci.yml` does **not**
 compile, build, or run `ADETests` for `apps/ios/` (only `ios-testflight.yml`
 archives asynchronously after desktop betas). Never treat green GitHub PR CI as
 iOS verification. Whenever the branch diff touches `apps/ios/`, require a
-passing Xcode build on a Mac (locally or via `--machine` on an online Mac),
-passing `ADETests` suites covering any changed non-UI logic (`Models/`,
-`Services/`, sync, auth, decoding — falling back to full `ADETests` when no
-narrower suite can be identified), and simulator screenshots for changed
-screens (unless the user explicitly accepts a `NOT PROVEN` screen by name) —
-bound to the exact pushed head (re-run if `/ship` mutates `apps/ios/`). If no Mac is available to compile/test `apps/ios/` edits or any
-required `ADETests` suite fails, stop with `blocked` rather than landing
+passing Xcode build on a Mac (locally, via `daex apple` keeping the saved Mac,
+or via `--machine` on an online Mac), passing `ADETests` suites covering any
+changed non-UI logic (`Models/`, `Services/`, sync, auth, decoding — falling
+back to full `ADETests` when no narrower suite can be identified), and fresh
+simulator screenshots for changed screens (unless the user explicitly accepts a
+`NOT PROVEN` screen by name) — bound to the exact pushed head (re-run if `/ship`
+mutates `apps/ios/`). If no Mac is available to compile/test `apps/ios/` edits
+or any required `ADETests` suite fails, stop with `blocked` rather than landing
 uncompiled or failing Swift.
+
+**Shared-flow parity proof gate.** Whenever `/quality`'s **Shared-flow parity**
+applies — including any change to shared navigation, identity, status, or entry
+points, **even when the diff has zero `apps/ios/` or
+`apps/desktop/src/renderer/webclient/` files and even when a client is marked
+`already equal`** — require fresh, same-state per-client proof for **desktop**,
+**hosted Web**, and **native iPhone** bound to the exact pushed head
+(`qualityValidatedSha` / `testEvidenceSha`). Every proof must be reached via
+**real navigation**, distinguish **underlying runtime/auth** from
+**reachability/UI**, and cover **connected**, **no computer**, and **offline /
+reconnect / sleep (including no-wake)** where relevant. Cite and publish the
+per-client proof in the PR Brief (`daex prs create` / `daex prs body` / `daex
+proof publish --pr <n>`) and record the per-client proof IDs in the handoff (and
+in `requiredProofScenarioIds` / `proofLinks` in stack mode). Missing, stale, or
+unaccepted `NOT PROVEN` client evidence stops with `blocked` — never merge or
+declare `ready-stacked` over it. **Reassess after merge:** merging base into the
+branch (Phase 3a or local merge) invalidates prior shared-flow proof and
+requires parity reassessment and fresh per-client proof on the merged head;
+before landing, if `origin/<base>` advanced in the same shared flow, reassess
+before merging; after landing (Phase 3c.5), if the merge parent moved past
+`qualityValidatedBaseSha` in the same shared flow, reassess shared-flow parity
+on the merged tree rather than silently declaring `done-clean`.
 
 **Demo proof gate.** Before the merge, ask: would this change make a good
 demo? A new feature or a visible improvement someone would want to see in
-action does. A small bug fix, a refactor or an internal change does not. If
-it does, the PR must carry at least one clean showcase image or video of it,
-posted with `daex proof publish`: before/after for a visible fix, a demo video
-or images for a new feature, as many as the change has things worth showing.
-The bar is "could be posted to Twitter as is". If it is missing or is scratch
-quality (banners, junk, a tiny subject, cut-off captions), record it properly,
-delete the stale proof, and publish only the final set. Do not merge until it
-is there.
+action does. A small bug fix, a refactor or an internal change does not. This
+showcase bar never waives the **Shared-flow parity proof gate** above: a small
+bug fix in a shared flow still requires fresh per-client proof even when it does
+not need a public demo. If it does warrant a demo, the PR must carry at least
+one clean showcase image or video of it, posted with `daex proof publish`:
+before/after for a visible fix, a demo video or images for a new feature, as
+many as the change has things worth showing. The bar is "could be posted to
+Twitter as is". If it is missing or is scratch quality (banners, junk, a tiny
+subject, cut-off captions), record it properly, delete the stale proof, and
+publish only the final set. Do not merge until it is there.
 
 ---
 
@@ -303,10 +339,12 @@ checking required statuses, findings and open threads. Never schedule a
 wake for an optional bot to start or regain quota.
 
 **Rebase to resolve a conflict.** Ordinary base movement alone requires
-no push. If the branch is behind, check for conflicts and respect branch
-protection. In stack mode, external movement invalidates dependent
-bindings and returns `stack-coordinator-sync-required`. Only the
-coordinator may restack or change a base.
+no push, except when the moved base touched the same shared flow and parity
+reassessment finds drift or stale per-client proof. If the branch is behind,
+check for conflicts and respect branch protection. In stack mode, external
+movement invalidates dependent bindings and returns
+`stack-coordinator-sync-required`. Only the coordinator may restack or change a
+base.
 
 **Bot pings by iteration.** Never ping GitHub Copilot and never ping `@codex` —
 neither is an expected review signal here, and Copilot quota exhaustion

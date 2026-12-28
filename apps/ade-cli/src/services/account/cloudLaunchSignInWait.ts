@@ -176,6 +176,15 @@ export function createProviderReady(
       if (!plan.instanceId) return "ready";
       instanceId = plan.instanceId;
       options.onResolvedInstance?.(instanceId);
+    } else if (provider === "opencode" && /^(?:opencode\/)?daex-/.test(options?.model ?? "")) {
+      const { apiConnectionModel, openCodeApiConnectionReadiness } = await import(
+        "../../../../desktop/src/main/services/opencode/openCodeApiConnections"
+      );
+      if (apiConnectionModel(options?.model)) {
+        // `unknown` on a new computer: the account's connections are bound when the
+        // project opens, after this check. The chat's own start checks again.
+        return await openCodeApiConnectionReadiness(options?.model);
+      }
     } else if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
@@ -216,7 +225,7 @@ export function createProviderReady(
       if (status) return !status.authenticated ? "missing" : status.verified ? "ready" : "unknown";
     }
     const auth = await detectAuth({ force: options?.fresh === true, skipCliAuthProbe: true });
-    // OpenCode and Pi read an OpenRouter key, other model keys, or carried on-disk logins.
+    // The standard OpenCode and Pi routes can also use a carried login.
     if (row?.accountSignIn === "openrouter") {
       if (auth.some((entry) => entry.type === "api-key" || entry.type === "openrouter")) return "ready";
       if (provider === "opencode" && (await hasCarriedOpenCodeSignIn(env, logger))) return "ready";
@@ -428,6 +437,12 @@ export async function waitForSignIn(
     if (ready(state)) return { kind: "ready", waited: false };
   }
   const row = cloudRemoteSignInOf(provider);
+  if (provider === "opencode" && /^(?:opencode\/)?daex-/.test(model ?? "")) {
+    const { apiConnectionModel } = await import("../../../../desktop/src/main/services/opencode/openCodeApiConnections");
+    if (apiConnectionModel(model)) {
+      return { kind: "failed", error: "This model is unavailable on DAEX Cloud. Check the model and computer access in Settings → Providers → API connections." };
+    }
+  }
   const remoteSignIn = row && cloudRemoteSignInRuns(row) ? deps.remoteSignIn : undefined;
   // One deadline from the start, shown on the step, so the person knows how long they have.
   const deadline = hooks.deadline ?? Date.now() + (hooks.waitMs ?? SIGN_IN_WAIT_MS);
