@@ -109,6 +109,7 @@ export function AccountCard({
     setMenuView("main");
   }, []);
   const signedOut = state.kind === "signedOut";
+  const signInLabel = signedOut && (!machineFirst || !providerInstanceHasAccount(instance)) ? "Sign in" : "Sign in again";
   const isCopy = state.kind === "copy";
   const inUse = badge !== null;
   // The registry's copy of the email, else the one the usage poll read.
@@ -309,7 +310,7 @@ export function AccountCard({
             onClick={() => onSignIn(instance)}
             style={outlineButton({ height: 26, padding: "0 10px", fontSize: 12 })}
           >
-            {machineFirst && providerInstanceHasAccount(instance) ? "Sign in again" : "Sign in"}
+            {signInLabel}
           </button>
         ) : selectable && !inUse && (machineFirst || hovered || focusWithin) ? (
           // Machine-first cards keep the action visible even without a pointer.
@@ -368,7 +369,7 @@ export function AccountCard({
             {menuView === "main" ? (
               <>
                 {onRename ? menuButton("rename", "Rename", onRename) : null}
-                {item("signIn", signedOut && !machineFirst ? "Sign in" : "Sign in again")}
+                {item("signIn", signInLabel)}
                 {compactionControl || onSetClaudeSetting ? <div style={menuRuleStyle} /> : null}
                 {compactionControl ? subviewRow("compaction", "Auto-compact", instance.compaction ? "Custom" : "Default") : null}
                 {onSetClaudeSetting ? subviewRow("mainCache", "Main chat cache", mainPromptCache === "1h" ? "1 hour" : mainPromptCache === "5m" ? "5 minutes" : "Automatic") : null}

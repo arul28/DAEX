@@ -15,8 +15,8 @@ import { Link } from "react-router-dom";
 import { COLORS, SANS_FONT, outlineButton } from "../../lanes/laneDesignTokens";
 import { settingsRouteFor } from "../settingsManifest";
 import { CopyReportButton, PathLine, ProviderErrorRow, normalizeProviderVersion, providerStatusColor } from "./providerUi";
-import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "./providerSignInView";
-import type { AiClaudeAvailability, AiProviderSignInCheck } from "../../../../shared/types";
+import { computerStatus, NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL, type MachineAccounts } from "./providerSignInView";
+import type { AiProviderSignInCheck } from "../../../../shared/types";
 import { ProviderContextPanel } from "./ProviderContextPanel";
 import { providerStatusFor } from "./descriptors";
 import { ComputerAccountSettings } from "./accounts/ComputerAccountSettings";
@@ -324,21 +324,6 @@ export function ProviderSignInControls({ descriptor, ctx }: { descriptor: Provid
   );
 }
 
-type MachineAccounts = { signedIn: number; broken: number; hasApiKey: boolean };
-
-/** The account registry doesn't include API keys, environment credentials or cloud roles. */
-function computerStatus(reported: ProviderStatusView, accounts: MachineAccounts | null, auth?: AiClaudeAvailability["auth"]): ProviderStatusView {
-  const status = { ...reported, account: undefined };
-  if (!accounts || (status.state !== "connected" && status.state !== "sign-in")) return status;
-  const count = accounts.signedIn;
-  if (count > 0) return { ...status, state: "connected", label: `Signed in · ${count} ${count === 1 ? "account" : "accounts"}` };
-  if (status.state === "connected" && accounts.hasApiKey) return { ...status, label: "Connected · API key" };
-  if (accounts.broken && status.state === "connected" && auth?.mode === "oauth") {
-    return { ...status, state: "sign-in", label: NOT_SIGNED_IN_LABEL, message: "Sign in again to use this account." };
-  }
-  return status;
-}
-
 /**
  * Everything about the provider on the scope's computer: for Claude and Codex
  * how it picks among its accounts, the provider's own sign-in when it is not
@@ -436,6 +421,9 @@ export function ProviderDetailsBody({
     </section>
   ) : null;
 
+  const refreshClaudeKeys = descriptor.id === "claude" ? async () => {
+    await refreshStatus({ force: true, silent: true, refreshProvider: "claude" });
+  } : undefined;
   const keys = (
     <ProviderApiKeysPanel
       provider={descriptor.id}
@@ -456,8 +444,9 @@ export function ProviderDetailsBody({
               );
               await ctx.actions.refreshStatus({ force: true, refreshOpenCodeInventory: true });
             }
-          : undefined
+          : refreshClaudeKeys
       }
+      onAfterRemove={refreshClaudeKeys}
     />
   );
   const context = machineFirst && !ctx.projectPin ? null : (
@@ -504,6 +493,8 @@ export function ProviderDetailsBody({
                   {status.message}
                 </div>
               ) : null}
+              {/* A runtime rejection can arrive before the account cards see it. */}
+              {status.state === "sign-in" && (machineAccounts?.signedIn ?? 0) > 0 && AuthActions ? <AuthActions ctx={ctx} /> : null}
 
               <PinnedToolStatusRow handle={pinnedTool} runtimeReady={runtimeReady} machineName={machineWords} />
 

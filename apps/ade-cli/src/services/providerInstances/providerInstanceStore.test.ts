@@ -422,6 +422,30 @@ describe("providerInstanceStore", () => {
     expect(refreshed.find((instance) => instance.id === "claude")?.label).toBe("Not signed in");
   });
 
+  it("distinguishes a signed-out secondary Claude account from a cancelled add across restarts", async () => {
+    let signedIn = true;
+    const readAccount = async () => signedIn ? { email: "work@example.com" } : {};
+    const { store, adeDir, homeDir } = makeStore({ readAccount });
+    const work = store.create({ provider: "claude" }).instance;
+    await store.refreshAccounts("claude");
+    store.setProviderSettings("claude", { nickname: "Work" }, work.id);
+    const unused = store.create({ provider: "claude" }).instance;
+    signedIn = false;
+    await store.refreshAccounts("claude");
+
+    const reopened = createProviderInstanceStore({ adeDir, homeDir, env: {}, readAccount });
+    const cleared = reopened.get(work.id);
+    expect(cleared).toMatchObject({ signedIn: false, previouslySignedIn: true });
+    expect(cleared?.account).toBeUndefined();
+    expect(cleared?.nickname).toBeUndefined();
+    expect(reopened.get(unused.id)?.previouslySignedIn).toBeUndefined();
+    expect(reopened.get("claude")?.previouslySignedIn).toBeUndefined();
+    signedIn = true;
+    await reopened.refreshAccounts("claude");
+    expect(reopened.get(work.id)?.previouslySignedIn).toBeUndefined();
+    expect(reopened.get(work.id)?.signedIn).toBe(true);
+  });
+
   it("preserves a known account when its config is malformed", async () => {
     let malformed = false;
     const { store, changes } = makeStore({

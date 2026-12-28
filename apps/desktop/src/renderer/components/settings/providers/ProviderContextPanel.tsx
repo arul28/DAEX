@@ -148,6 +148,20 @@ function itemTokens(item: ProviderContextItem): number {
   return item.timing === "on-demand" ? 0 : item.tokens ?? 0;
 }
 
+function contextFileCount(inventory: ProviderContextInventory): number {
+  const paths = new Set<string>();
+  const visit = (item: ProviderContextItem) => {
+    // Instructions are files even when they import other files. Skill, rule
+    // and agent groups and Claude's plugin installs point to directories.
+    const directory = item.kind === "skills" || (inventory.provider === "claude" && item.kind === "plugin")
+      || (item.kind !== "instructions" && item.children?.length);
+    if (item.path && !directory) paths.add(item.path);
+    item.children?.forEach(visit);
+  };
+  inventory.items.forEach(visit);
+  return paths.size;
+}
+
 function ContextRow({ item, canReveal, child = false }: { item: ProviderContextItem; canReveal: boolean; child?: boolean }) {
   const [open, setOpen] = useState(false);
   const children = item.children ?? [];
@@ -261,6 +275,7 @@ export function ProviderContextPanel({
       .filter((group) => group.items.length > 0);
   }, [inventory]);
 
+  const fileCount = useMemo(() => collapsible && inventory ? contextFileCount(inventory) : 0, [collapsible, inventory]);
   if (inventory === null && !loadError) return null;
 
   const listed = inventory?.listedTokens ?? 0;
@@ -269,8 +284,6 @@ export function ProviderContextPanel({
   const whole = Math.max(total, listed);
   const itemCount = inventory?.items.length ?? 0;
 
-  const fileCount = new Set(inventory?.items.flatMap((item) => [item, ...(item.children ?? [])])
-    .flatMap((item) => item.path ? [item.path] : [])).size;
   const heading = collapsible ? (
     <button className="kit-card-head ade-pv-context-heading" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
       <Stack size={14} /> Starting context

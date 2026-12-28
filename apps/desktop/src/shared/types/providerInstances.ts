@@ -77,6 +77,8 @@ export type ProviderInstance = {
    * the usage poller has not found its saved login broken.
    */
   signedIn: boolean;
+  /** A secondary Claude account whose login was cleared. Keep its card distinct from an unused config home. */
+  previouslySignedIn?: true;
   /**
    * The config home names an account, but its saved login no longer works
    * (the provider CLI cleared it). `signedIn` is false; the account needs a

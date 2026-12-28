@@ -80,6 +80,7 @@ const DEFAULT_INSTANCE_CREATED_AT = new Date(0).toISOString();
 
 type StoredInstance = {
   nickname?: string;
+  previouslySignedIn?: true;
   compaction?: ProviderCompactionSettings;
   subagentPromptCacheTtl?: "1h";
   mainPromptCacheTtl?: ClaudePromptCacheTtl;
@@ -345,6 +346,7 @@ function decodeStoredInstance(value: unknown): StoredInstance | null {
     ...(accentColor ? { accentColor } : {}),
     ...(isRecord(value.compaction) ? { compaction: normalizeCompactionSettings(value.compaction) } : {}),
     ...(nickname ? { nickname } : {}),
+    ...(provider === "claude" && id !== provider && !account && value.previouslySignedIn === true ? { previouslySignedIn: true } : {}),
     ...(provider === "claude" && value.subagentPromptCacheTtl === "1h" ? { subagentPromptCacheTtl: "1h" as const } : {}),
     ...(provider === "claude" && isClaudePromptCacheTtl(value.mainPromptCacheTtl) ? { mainPromptCacheTtl: value.mainPromptCacheTtl } : {}),
     ...(provider === "claude" && value.onExtraUsage === "stop" ? { onExtraUsage: "stop" as const } : {}),
@@ -695,6 +697,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     return {
       id: stored.id,
       ...(stored.nickname ? { nickname: stored.nickname } : {}),
+      ...(stored.previouslySignedIn ? { previouslySignedIn: true } : {}),
       ...(stored.compaction ? { compaction: stored.compaction } : {}),
       ...(stored.subagentPromptCacheTtl ? { subagentPromptCacheTtl: stored.subagentPromptCacheTtl } : {}),
       ...(stored.mainPromptCacheTtl ? { mainPromptCacheTtl: stored.mainPromptCacheTtl } : {}),
@@ -1289,7 +1292,13 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       };
       delete updated.ownLoginRemoved;
       if (!hasAccount || (previous?.email && !sameEmail(previous.email, next.email))) delete updated.nickname;
-      if (!hasAccount) delete updated.account;
+      if (!hasAccount) {
+        delete updated.account;
+        // Keep a cleared secondary card manageable without retaining the old identity.
+        if (record.provider === "claude" && record.id !== record.provider && previous) updated.previouslySignedIn = true;
+      } else {
+        delete updated.previouslySignedIn;
+      }
       // Another login, or none: the old login's end date no longer applies.
       delete updated.claudeLoginEndsAt;
       // A different email in the same config home means a sign-in elsewhere

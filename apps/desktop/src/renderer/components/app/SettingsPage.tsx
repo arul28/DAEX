@@ -484,11 +484,12 @@ export function SettingsPage({
       : oneMachine ? "only" : machineNamed ? "computer" : "everywhere";
   // The machines are still being read: the page waits for the one it names,
   // and for the first list, so "one computer" is never a guess.
-  const machinePending = webClaude
-    ? !legacyCloudClaude && providerComputer !== "cloud" && !machinesListed
+  const cloudClaude = openProvider === "claude" && (legacyCloudClaude || providerComputer === "cloud");
+  const machinePending = !cloudClaude && (webClaude
+    ? !machinesListed
     : machinesEnabled && !adeCloudPlace && isMachineSelectableSettingsTab(section)
       && ((section === "agents" && oneMachine && !machinesListed)
-        || (!machinesSettled && pageMachineParam != null && pageMachineParam !== ADE_CLOUD_PLACE_ID && !machineNamed));
+        || (!machinesSettled && pageMachineParam != null && pageMachineParam !== ADE_CLOUD_PLACE_ID && !machineNamed)));
 
   // An older link to one computer's page of a provider (`?machine=Y&provider=X`,
   // from other screens and saved routes) opens the provider's one page with Y
@@ -769,16 +770,14 @@ export function SettingsPage({
         <SettingsHeaderSlotContext.Provider value={headerSlot}>
         <SettingsMachinesContext.Provider value={machinesValue}>
         <div style={{ display: "flex", flexDirection: "column", gap: 32 }}>
-          {pageScope ? (
+          {machinePending ? null : pageScope ? (
             // Keyed by machine so nothing one machine loaded can linger into,
             // or be saved onto, the next machine's page.
             <SettingsMachineScopeProvider key={pageScope.machineId} scope={pageScope}>
               <ProvidersPlaceProvider place={providersPlace}>
-                {machinePending ? null : (
-                  <React.Suspense fallback={<div className="h-32 w-full animate-pulse rounded-lg bg-muted/20" />}>
-                    <TabContent tab={section} machine={pageScope} standalone={standalone} />
-                  </React.Suspense>
-                )}
+                <React.Suspense fallback={<div className="h-32 w-full animate-pulse rounded-lg bg-muted/20" />}>
+                  <TabContent tab={section} machine={pageScope} standalone={standalone} />
+                </React.Suspense>
               </ProvidersPlaceProvider>
             </SettingsMachineScopeProvider>
           ) : (

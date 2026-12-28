@@ -71,6 +71,11 @@ function accountPhrase(instance: ProviderInstance, startsSentence = false): stri
 const CARD_MIN_WIDTH = 290;
 const CARD_GAP = 10;
 
+/** Only an unused slot (for example, a cancelled add) can be reused for Add account. */
+function hasAccountCard(instance: ProviderInstance): boolean {
+  return providerInstanceHasAccount(instance) || instance.previouslySignedIn === true || Boolean(instance.nickname);
+}
+
 /**
  * How many card columns the grid uses. As many as fit, then evened out over
  * the rows: four cards that fit three across go two by two instead of three
@@ -197,10 +202,8 @@ export function ProviderAccountsView({
 
   // A copy of another account's login is a card, not an account: it adds no
   // quota, so it does not count in the header.
-  // An unused config home (including a cancelled add) is a slot for the next
-  // sign-in, not another account or a prompt to fix this computer.
-  const cards = machineFirst ? instances.filter(providerInstanceHasAccount) : instances;
-  const loginCount = countProviderLogins(cards);
+  const cards = machineFirst ? instances.filter(hasAccountCard) : instances;
+  const loginCount = countProviderLogins(machineFirst ? cards.filter(providerInstanceHasAccount) : cards);
   const shown = routingSwitchesShown(provider, instances, settings, snapshot);
   const nextPickId = snapshot?.balanceNext?.find((entry) => entry.provider === provider)?.instanceId ?? null;
   /** A checked computer signs in right here when the login can't be copied to it. */
@@ -220,7 +223,7 @@ export function ProviderAccountsView({
   const addOn = (computerId: string | null) => {
     const computer = computerId && computerId !== where?.computerId ? where?.computers.find((entry) => entry.id === computerId) : null;
     if (computer) signInOn(null)([computer]);
-    else openSheet({ existing: machineFirst ? instances.find((entry) => !providerInstanceHasAccount(entry)) ?? null : null });
+    else openSheet({ existing: machineFirst ? instances.find((entry) => !hasAccountCard(entry)) ?? null : null });
   };
   const addOnRef = useRef(addOn);
   addOnRef.current = addOn;
@@ -642,7 +645,12 @@ export function ProviderAccountsView({
                 }}
                 highlighted={highlighted?.kind === "instance" && highlighted.id === instance.id}
                 machineFirst={machineFirst}
-                compactionControl={cards.length > 1 ? <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => { await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin); await reload(); }} /> : null}
+                compactionControl={cards.length > 1 || Boolean(instance.compaction) ? (
+                  <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => {
+                    await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin);
+                    await reload();
+                  }} />
+                ) : null}
                 onRename={machineFirst && provider === "claude" ? () => void rename(instance) : undefined}
                 onSetClaudeSetting={provider === "claude" ? setClaudeSetting : undefined}
                 limitRow={accountLimitRow(snapshot, provider, instance, nowMs)}

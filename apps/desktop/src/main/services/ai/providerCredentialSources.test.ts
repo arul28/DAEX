@@ -15,6 +15,8 @@ vi.mock("./cursorSdkAuth", () => ({ getCursorSdkAuthSnapshot: async () => ({ ade
 vi.mock("./museAuth", () => ({ inspectMuseCredentials: () => ({ source: null }) }));
 
 import { buildProviderConnections } from "./providerConnectionStatus";
+import { reportProviderRuntimeAuthFailure, reportProviderRuntimeReady, resetProviderRuntimeHealth } from "./providerRuntimeHealth";
+import { computerStatus, signInStatusView } from "../../../renderer/components/settings/providers/providerSignInView";
 import {
   claudeKeychainServiceName,
   probeClaudeKeychainLogin,
@@ -144,6 +146,28 @@ describe("per-account credential reads", () => {
     expect(mockState.spawn.mock.calls[0]?.[1]).toEqual([
       "find-generic-password", "-a", expect.any(String), "-s", "Claude Code-credentials",
     ]);
+  });
+
+  it("keeps a runtime-rejected Claude login signed out until the runtime accepts it again", async () => {
+    fileReader({});
+    const status = async () => {
+      const { claude } = await buildProviderConnections(
+        [{ cli: "claude", installed: true, path: "/bin/claude", authenticated: false, verified: false }],
+        { signedInAccountProviders: new Set(["claude"]), brokenDefaultProviders: new Set(["claude"]) },
+      );
+      const reported = signInStatusView({
+        connection: claude, connected: claude.runtimeAvailable, runtimeDetected: claude.runtimeDetected, message: claude.blocker ?? "",
+      });
+      return computerStatus(reported, { signedIn: 2, broken: 0, hasApiKey: false });
+    };
+    try {
+      reportProviderRuntimeAuthFailure("claude", "Login rejected");
+      expect(await status()).toMatchObject({ state: "sign-in", message: "Login rejected" });
+      reportProviderRuntimeReady("claude");
+      expect(await status()).toMatchObject({ state: "connected", label: "Signed in · 2 accounts" });
+    } finally {
+      resetProviderRuntimeHealth("claude");
+    }
   });
 
   it("reads Codex auth from the account's home, outranking CODEX_HOME", async () => {
