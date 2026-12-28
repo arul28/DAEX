@@ -2382,6 +2382,13 @@ func workPrepareAndBuildRootSessionPresentation(
       } else if session.nextWakeAt == nil, let value = nonEmptyTrimmed(liveSummary?.nextWakeAt) {
         session.nextWakeAt = value
       }
+      if let value = nonEmptyTrimmed(rosterChat.nextWakePurpose) {
+        session.nextWakePurpose = value
+      } else if rosterChat.status == .ended || session.nextWakeAt == nil {
+        session.nextWakePurpose = nil
+      } else if session.nextWakePurpose == nil, let value = nonEmptyTrimmed(liveSummary?.nextWakePurpose) {
+        session.nextWakePurpose = value
+      }
       if let value = nonEmptyTrimmed(rosterChat.awaitingOwnWorkAt) {
         session.awaitingOwnWorkAt = value
       } else if rosterChat.status != .idle {
@@ -2424,6 +2431,7 @@ func workPrepareAndBuildRootSessionPresentation(
           reconciledSummary.launchedBySessionId = launchedBy
         }
         reconciledSummary.nextWakeAt = session.nextWakeAt
+        reconciledSummary.nextWakePurpose = session.nextWakePurpose
         reconciledSummary.awaitingOwnWorkAt = session.awaitingOwnWorkAt
         reconciledSummary.currentTurnStartedAt = session.currentTurnStartedAt
         reconciledSummary.turnOpenWorkCount = session.turnOpenWorkCount
@@ -2440,6 +2448,9 @@ func workPrepareAndBuildRootSessionPresentation(
     } else if let liveSummary {
       if session.nextWakeAt == nil, let value = nonEmptyTrimmed(liveSummary.nextWakeAt) {
         session.nextWakeAt = value
+      }
+      if session.nextWakePurpose == nil, let value = nonEmptyTrimmed(liveSummary.nextWakePurpose) {
+        session.nextWakePurpose = value
       }
       if session.awaitingOwnWorkAt == nil, let value = nonEmptyTrimmed(liveSummary.awaitingOwnWorkAt) {
         session.awaitingOwnWorkAt = value

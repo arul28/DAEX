@@ -4931,8 +4931,34 @@ struct WorkSessionDestinationContent: View {
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
     if chatView.leadConfig != nil {
+      let now = Date()
+      let canonical = workCanonicalSessionState(session: session, summary: composerChatSummary, now: now)
+      let interrupted = session.lastTurnInterrupted == true || composerChatSummary?.lastTurnInterrupted == true
+      let leadOwnFailed = canonical.phase == .failed && !interrupted
+      let leadRecoveryAt: Date? = (!leadOwnFailed && !interrupted)
+        ? workParsedDate(composerChatSummary?.idleSinceAt ?? session.chatIdleSinceAt)
+        : nil
+      let unresolvedFailedHelpers = workChatInfoSubagents(subagentSnapshots).filter { helper in
+        guard helper.status == .failed else { return false }
+        if let leadRecoveryAt, let updatedAt = workParsedDate(helper.updatedAt), leadRecoveryAt > updatedAt {
+          return false
+        }
+        return true
+      }
       chatView.leadStatusNote = session.statusNote
-      chatView.leadWaitsLine = workSessionWaitsLine(session: session, summary: composerChatSummary, now: Date())
+      chatView.leadWaitsLine = workSessionWaitsLine(session: session, summary: composerChatSummary, now: now)
+      chatView.leadFailureLine = leadOwnFailed
+        ? "Last turn failed"
+        : unresolvedFailedHelpers.count == 1
+          ? "\(workSubagentMeaningfulName(unresolvedFailedHelpers[0])) failed"
+          : unresolvedFailedHelpers.count > 1
+            ? "\(unresolvedFailedHelpers.count) helpers failed"
+            : nil
+      chatView.leadFailureShortTag = unresolvedFailedHelpers.count > 0
+        ? "\(unresolvedFailedHelpers.count) failed"
+        : leadOwnFailed
+          ? "last turn failed"
+          : nil
       chatView.leadComputerAway = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
     }
     chatView.leadPromotion = leadPromotion

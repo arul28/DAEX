@@ -197,6 +197,8 @@ export type CanonicalSessionInputs = {
   lastOutputPreview?: string | null;
   /** ISO timestamp of most recent output/activity (drives stale). */
   lastActivityAt?: string | null;
+  /** ISO timestamp when a chat last transitioned to idle after a turn finished. */
+  chatIdleSinceAt?: string | null;
   exitCode?: number | null;
   /**
    * Declared settle. Only two writers exist: the user (desktop row/bulk
@@ -431,7 +433,11 @@ export function canonicalSessionState(args: CanonicalSessionInputs): CanonicalSe
     // is live: a brain restart detaches every resting chat, the watch survives
     // it, and its next wake brings the chat back.
     if (chat) {
-      if (args.lastTurnFailedAt && !chatTurnLive) {
+      if (
+        args.lastTurnFailedAt
+        && !chatTurnLive
+        && isPersistedTurnFailureCurrent({ lastTurnFailedAt: args.lastTurnFailedAt, lastActivityAt: args.chatIdleSinceAt })
+      ) {
         return { phase: "failed", badge: BADGE_BY_KIND.failed, liveness: null };
       }
       if (args.status === "detached" && !args.prWatchActive) {
@@ -449,8 +455,15 @@ export function canonicalSessionState(args: CanonicalSessionInputs): CanonicalSe
   // Chat rows keep status "running" even when a turn dies — surface the
   // persisted failure marker ahead of the calm running/ready states. A live
   // turn is exempt: the marker describes the turn that ENDED, and this one has
-  // not.
-  if (chat && args.lastTurnFailedAt && !chatTurnLive) {
+  // not. Compare against `chatIdleSinceAt` (never `lastActivityAt`), so same-
+  // turn `done` commits and idle bookkeeping cannot clear a real failure, while
+  // a later completed turn supersedes any stale persisted failure marker.
+  if (
+    chat
+    && args.lastTurnFailedAt
+    && !chatTurnLive
+    && isPersistedTurnFailureCurrent({ lastTurnFailedAt: args.lastTurnFailedAt, lastActivityAt: args.chatIdleSinceAt })
+  ) {
     return { phase: "failed", badge: BADGE_BY_KIND.failed, liveness: null };
   }
   // A live agent CLI whose own turn signal said the turn ended on an error
@@ -525,6 +538,7 @@ export function canonicalStateFromSummary(
     attentionSource: summary.attentionSource ?? null,
     lastOutputPreview: summary.lastOutputPreview,
     lastActivityAt: summary.lastActivityAt ?? null,
+    chatIdleSinceAt: summary.chatIdleSinceAt ?? null,
     exitCode: summary.exitCode ?? null,
     settledAt: summary.lead ? null : summary.settledAt ?? null,
     settleOverride: summary.lead ? null : summary.settleOverride ?? null,

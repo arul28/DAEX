@@ -4465,6 +4465,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   sideChatAsksMain?: boolean;
   /** Earliest armed, unpaused schedule for this chat. */
   nextWakeAt: string | null;
+  /** Short human-readable purpose of the earliest armed, unpaused schedule, when known. */
+  nextWakePurpose?: string | null;
   /**
    * The chat's live PR watches, from the machine that runs them. Absent when no
    * watch is live, or from an older host; such a row reads as it did before.

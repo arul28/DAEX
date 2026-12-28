@@ -38282,6 +38282,7 @@ extension SyncService {
         wokeAt: session.wokeAt,
         wokeReason: session.wokeReason,
         nextWakeAt: session.nextWakeAt ?? (status == .ended ? nil : summary?.nextWakeAt),
+        nextWakePurpose: session.nextWakePurpose ?? (status == .ended ? nil : summary?.nextWakePurpose),
         currentTurnStartedAt: session.currentTurnStartedAt ?? (liveTurn ? summary?.currentTurnStartedAt : nil),
         startedAt: session.startedAt.isEmpty ? summary?.startedAt : session.startedAt,
         launchedBySessionId: session.launchedBySessionId ?? summary?.launchedBySessionId,

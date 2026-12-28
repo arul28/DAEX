@@ -1637,6 +1637,10 @@ struct WorkChatSessionView: View, Equatable {
   var leadStatusNote: String? = nil
   /// What the Lead waits for on its own (`workSessionWaitsLine`).
   var leadWaitsLine: String? = nil
+  /// Genuine unresolved failure line for the Lead or its helpers; outranks pure passive waits.
+  var leadFailureLine: String? = nil
+  /// Compact unresolved failure tag shown alongside active work when needed.
+  var leadFailureShortTag: String? = nil
   /// The Lead's computer sleeps or is gone: nothing here says what it does now.
   var leadComputerAway = false
   /// Set when this chat runs enough threads to be offered to become a Lead.
@@ -3706,19 +3710,19 @@ struct WorkChatSessionView: View, Equatable {
     subagentSnapshots.filter { $0.needsInput && !$0.hasOpenCard && workChatInfoChildSessionId($0) != nil }
   }
 
-  /// What a Lead at rest with a crew or a watch waits for. Mirrors the
-  /// desktop's `showsLeadWaiting` and `summarizeLeadCrew`.
+  /// What a Lead at rest with a real watch or waiting helper waits for. Returns
+  /// nil when truly idle so the thread follows ordinary post-message behavior
+  /// with no custom Done or "Waiting for your next message" footer.
   private var leadRestingLine: String? {
     guard !leadComputerAway else { return nil }
     if let leadWaitsLine { return leadWaitsLine }
     let threads = subagentSnapshots.filter { workChatInfoChildSessionId($0) != nil }
     let waits = threads.compactMap(\.childWaitsLine)
-    if waits.count > 1 { return "Waiting for \(waits.count) chats" }
+    if waits.count > 1 { return "Waiting on \(waits.count) helpers" }
     if let only = waits.first {
-      return only == workNextCheckWaitsLine ? "Waiting for a chat's next check" : only
+      return only == workNextCheckWaitsLine ? "Waiting for a helper's next check" : only
     }
-    guard !threads.isEmpty, !threads.contains(where: { $0.status == .failed }) else { return nil }
-    return "Waiting for your next message"
+    return nil
   }
 
   /// One quiet line above the composer while the Lead or its crew works, and at
@@ -3734,7 +3738,8 @@ struct WorkChatSessionView: View, Equatable {
         statusNote: leadStatusNote,
         crew: leadActiveCrew
       )
-      if let status = waiting.first.map(workSubagentMeaningfulName) ?? working ?? leadRestingLine {
+      let failureWhenIdle = waiting.isEmpty && working == nil ? leadFailureLine : nil
+      if let status = waiting.first.map(workSubagentMeaningfulName) ?? working ?? failureWhenIdle ?? leadRestingLine {
         let tap = leadFooterTap(waiting: waiting)
         WorkLeadWorkingFooter(
           lead: leadConfig,
@@ -3742,7 +3747,9 @@ struct WorkChatSessionView: View, Equatable {
           status: status,
           waitingCount: waiting.count,
           asks: waiting.first?.childAsk,
-          atRest: working == nil,
+          atRest: working == nil && failureWhenIdle == nil,
+          failed: failureWhenIdle != nil,
+          failureTag: working != nil ? leadFailureShortTag : nil,
           hint: tap.hint,
           onOpen: tap.action
         )

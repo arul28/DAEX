@@ -726,7 +726,9 @@ func workNestedSubagentMarks(
     var worst = WorkNestedStatus.none
     var statusCount = 0
     var runningCount = 0
+    var waitingCount = 0
     var needsYouCount = 0
+    var latestFailedAt: Date? = nil
     for child in children {
       let row = workSessionRowPresentation(
         session: child,
@@ -743,10 +745,23 @@ func workNestedSubagentMarks(
         status = .none
       }
       if status == .running {
-        // A child that only watches a pull request is not at work.
-        if !row.restingOnPrWatch { runningCount += 1 }
+        // A child that only watches a pull request is passively waiting, not at work.
+        if row.restingOnPrWatch {
+          waitingCount += 1
+        } else {
+          runningCount += 1
+        }
       } else if status == .needsYou {
         needsYouCount += 1
+      } else if status == .failed {
+        let failedAt = workParsedDate(child.lastTurnFailedAt)
+          ?? workParsedDate(child.endedAt)
+          ?? workParsedDate(child.lastActivityAt)
+        if let failedAt, latestFailedAt == nil || failedAt > latestFailedAt! {
+          latestFailedAt = failedAt
+        }
+      } else if workScheduledWakeIsPending(workEffectiveNextWakeAt(session: child, summary: chatSummaries[child.id]), now: now) {
+        waitingCount += 1
       }
       if status > worst {
         worst = status
@@ -763,7 +778,9 @@ func workNestedSubagentMarks(
       status: worst,
       statusCount: statusCount,
       runningCount: runningCount,
-      needsYouCount: needsYouCount
+      waitingCount: waitingCount,
+      needsYouCount: needsYouCount,
+      latestFailedAt: latestFailedAt
     )
   }
   return marks
@@ -836,21 +853,30 @@ struct WorkNestedSubagentMark: Hashable {
   let statusCount: Int
   /// Active running children count, even when another child is `.needsYou` or `.failed`.
   let runningCount: Int
+  /// Passively waiting children (PR watch or pending scheduled wake), separated from `runningCount`.
+  let waitingCount: Int
   /// Children waiting on user input, even when another child is `.failed`.
   let needsYouCount: Int
+  /// Latest failure timestamp among `.failed` children, used to ignore historical child failures
+  /// superseded by a later clean Lead turn completion.
+  let latestFailedAt: Date?
 
   init(
     count: Int,
     status: WorkNestedStatus,
     statusCount: Int,
     runningCount: Int,
-    needsYouCount: Int
+    waitingCount: Int = 0,
+    needsYouCount: Int,
+    latestFailedAt: Date? = nil
   ) {
     self.count = count
     self.status = status
     self.statusCount = statusCount
     self.runningCount = runningCount
+    self.waitingCount = waitingCount
     self.needsYouCount = needsYouCount
+    self.latestFailedAt = latestFailedAt
   }
 
   /// "2 subagents, 1 needs you". Mirrors desktop `nestedSubagentMarkLabel`.

@@ -209,7 +209,7 @@ private struct WorkLeadShelfTile: View {
     let status: String
     switch appearance.state {
     case .blocked: status = urgency == .failed ? "Failed" : "Needs you"
-    case .working: status = "Working"
+    case .working: status = leadStatus.hasUnresolvedFailure ? "Working, unresolved failure" : "Working"
     case .waiting: status = "Waiting"
     case .idle: status = appearance.mood == .happy ? "Done" : "Idle"
     }
@@ -245,7 +245,7 @@ private struct WorkLeadShelfBadge: View {
     case .working where crewCount > 0:
       crewRing
     case .working:
-      symbol("circle.dashed", tint: ADEColor.workingText)
+      symbol("circle.dashed", tint: status.hasUnresolvedFailure ? ADEColor.danger : ADEColor.workingText)
     case .waiting:
       symbol("alarm", tint: ADEColor.textMuted)
     case .idle where status.appearance.mood == .happy:
@@ -272,16 +272,17 @@ private struct WorkLeadShelfBadge: View {
     let text = crewCount > 99 ? "99+" : "\(crewCount)"
     let diameter: CGFloat = 18
     let dash = diameter * .pi / 8
+    let workingTint = status.hasUnresolvedFailure ? ADEColor.danger : ADEColor.workingText
     return Circle()
       .stroke(
-        ADEColor.workingText,
+        workingTint,
         style: StrokeStyle(lineWidth: 1.7, lineCap: .round, dash: [dash * 0.44, dash * 0.56], dashPhase: dash * 0.22)
       )
       .frame(width: diameter, height: diameter)
       .overlay {
         Text(text)
           .font(.system(size: text.count == 1 ? 11 : text.count == 2 ? 9 : 7, weight: .bold).monospacedDigit())
-          .foregroundStyle(ADEColor.workingText)
+          .foregroundStyle(workingTint)
           .fixedSize()
       }
       .padding(Self.cutout + 0.85)

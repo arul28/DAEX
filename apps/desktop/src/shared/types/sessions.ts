@@ -529,6 +529,8 @@ export type TerminalSessionSummary = {
   chatPromptCache?: ClaudePromptCache | null;
   /** Earliest armed, unpaused scheduled wake for chat-backed sessions. */
   nextWakeAt?: string | null;
+  /** Short human-readable purpose of the earliest armed, unpaused wake, when known. */
+  nextWakePurpose?: string | null;
   /** The chat's live PR watches, projected from the chat summary. Absent when none. */
   activePrWatch?: SessionActivePrWatch;
   /** The chat's `awaitingOwnWorkAt`: its last reply said it waits on its own work. */

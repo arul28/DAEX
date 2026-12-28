@@ -50226,13 +50226,21 @@ function formatTextOutput(
       return formatLedgerCliOutput(formatter, value);
     case "action-result":
     default:
-      if (isRecord(value))
+      if (isRecord(value)) {
+        const allEntries = Object.entries(value);
+        const entries = allEntries.slice(0, 24);
+        for (const extraKey of ["cite", "cites", "link"]) {
+          if (extraKey in value && !entries.some(([k]) => k === extraKey)) {
+            entries.push([extraKey, value[extraKey]]);
+          }
+        }
         return renderKeyValues(
           `${BRAND.NAME} result`,
-          Object.entries(value).slice(0, 24),
-          // A session's deeplink is copied, not read: never clip it.
-          ["link"],
+          entries,
+          // Deeplinks and proof citations are copied, not read: never clip them.
+          ["link", "cite", "cites"],
         );
+      }
       return JSON.stringify(value, null, 2);
   }
 }
