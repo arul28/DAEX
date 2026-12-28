@@ -1,6 +1,6 @@
 import type { CloudSponsoredFormat } from "./contract";
 import { ALL, INDEX_REPORT_URL, PLACEMENTS, PLATFORM_URL, SPLIT_ARMS, type GravityEnv } from "./gravity";
-import { TURN_TTL_MS } from "./sponsoredTurns";
+import { IS_PREFETCHED_SQL, TURN_TTL_MS, UNSHOWN_AD_TTL_MS } from "./sponsoredTurns";
 import { utcDay } from "./plans";
 import { readCloudSettings } from "./settings";
 import { reportCloudFailure } from "./store";
@@ -34,6 +34,7 @@ export async function pruneSponsored(env: GravityEnv, scheduledTime: number): Pr
   const now = scheduledTime;
   await env.DB.batch([
     env.DB.prepare("delete from cloud_sponsored_turns where created_at < ?").bind(now - TURN_TTL_MS),
+    env.DB.prepare(`delete from cloud_sponsored_turns where ad_json is not null and ${IS_PREFETCHED_SQL} and shown_by = '' and hidden_at is null and created_at < ?`).bind(now - UNSHOWN_AD_TTL_MS),
     env.DB.prepare("delete from cloud_sponsored_viewers where seen_at < ?").bind(now - TURN_TTL_MS),
     // ADE Free Models (`freeModels.ts`): where a person watched a chat from, after a day; a chat served, after a week.
     env.DB.prepare("delete from cloud_free_model_viewers where seen_at < ?").bind(now - TURN_TTL_MS),
