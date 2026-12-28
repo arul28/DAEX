@@ -27418,6 +27418,10 @@ export function createAgentChatService(args: {
     }
   };
 
+  function openCodeResumeId(managed: ManagedChatSession, savedId?: string | null) {
+    return managed.runtimeInvalidated ? undefined : managed.seededProviderSessionId ?? savedId ?? undefined;
+  }
+
   const startOpenCodeSessionRuntime = async (managed: ManagedChatSession): Promise<"handled" | "fallthrough"> => {
     const modelId = managed.session.modelId;
     if (!modelId) return "fallthrough";
@@ -27553,7 +27557,7 @@ export function createAgentChatService(args: {
         model,
         permissions: openCodeSessionRulesFor(permMode, { images: providerMakesImages("opencode") }),
         title: manualSessionTitleForRuntime(managed),
-        sessionId: persisted?.providerSessionId,
+        sessionId: openCodeResumeId(managed, persisted?.providerSessionId),
         instructions,
         // The same shell environment every other provider's agent gets, so `ade`
         // resolves and knows which chat, lane, and workspace it acts for.
@@ -27653,6 +27657,7 @@ export function createAgentChatService(args: {
     managed.runtime = runtime;
     managed.runtimeInvalidated = false;
     managed.session.provider = "opencode";
+    delete managed.seededProviderSessionId;
     // A replacement session has no messages from the previous one.
     managed.rewindPointIds = handle.resumed
       ? managed.rewindPointIds ?? persisted?.rewindPointIds ?? {}
@@ -115386,11 +115391,21 @@ export function createAgentChatService(args: {
     }
     const { client, sessionId: openCodeSessionId } = runtime.handle;
     const forgetPoints = (removed: Set<string>) => {
-      if (managed.runtime !== runtime) return;
+      // Restart can detach or replace the runtime without changing the conversation.
+      if (managed.deleted || managed.session.provider !== "opencode") return;
+      const current = managed.runtime;
+      if (current && current.kind !== "opencode") return;
+      const sessionId = current
+        ? current.handle.sessionId
+        : openCodeResumeId(managed, readPersistedState(managed.session.id)?.providerSessionId);
+      if (sessionId !== openCodeSessionId) return;
       const remaining = { ...rewindPointIdsOf(managed) };
       for (const id of removed) delete remaining[id];
-      for (const admission of runtime.pendingPromptAdmissions) {
-        if (removed.has(admission.turnId)) runtime.pendingPromptAdmissions.delete(admission);
+      // Only the attached runtime can still record prompt replies.
+      if (current) {
+        for (const admission of current.pendingPromptAdmissions) {
+          if (removed.has(admission.turnId)) current.pendingPromptAdmissions.delete(admission);
+        }
       }
       managed.rewindPointIds = remaining;
       persistChatState(managed);
@@ -115414,12 +115429,14 @@ export function createAgentChatService(args: {
       const fill = await planVendorRewindFill(managed, messageId, diff.map((file) => file.file), { measure: true });
       return withVendorRewindFill({ canRewind: true, filesChanged: [], ...total(diff), dryRun, conversationRollback: true }, fill);
     }
+    // A resumed runtime may start new turns while the provider processes the revert.
+    const removed = revertedOpenCodeTurns(managed, turnId);
     const staged = await client.session.revert.stage({
       sessionID: openCodeSessionId, messageID: openCodeMessageId, files: true,
     }).catch(onLookupError);
     await client.session.revert.commit({ sessionID: openCodeSessionId });
     // Committed provider history stays gone even if restoring additional Git files fails.
-    forgetPoints(revertedOpenCodeTurns(managed, turnId));
+    forgetPoints(removed);
     const files = staged?.files ?? [];
     const { restored, skippedFiles } = await restoreVendorRewindGap(managed, messageId, files.map((file) => file.file));
     emitRewindDoneNotice(managed, "OpenCode", restored);

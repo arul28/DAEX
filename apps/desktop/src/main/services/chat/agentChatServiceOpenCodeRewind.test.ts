@@ -244,6 +244,51 @@ describe("OpenCode rewind points", () => {
     });
   });
 
+  it.each(["detached", "resumed", "replaced"] as const)(
+    "applies a late commit only to its original session after restart (%s)",
+    async (mode) => {
+      await withChat(["oc-1", "oc-2", "oc-3"], async (chat) => {
+        const [earlier, target, later] = chat.turns as [Turn, Turn, Turn];
+        const entered = deferred<void>();
+        const finish = deferred<void>();
+        chat.rewind.commit.mockImplementationOnce(async () => {
+          entered.resolve();
+          await finish.promise;
+          return {};
+        });
+        const applying = rewind(chat, target.messageId);
+        await entered.promise;
+        await chat.service.restartSession({ sessionId: chat.sessionId });
+        const expected: Record<string, string> = {};
+        if (mode === "replaced") mockState.openCodeMissingSessionIds.add(chat.providerSessionId);
+        else expected[earlier.turnId] = "oc-1";
+        if (mode !== "detached") {
+          const fresh = await sendTurn(chat, "New turn after restart", "oc-new");
+          expected[fresh.turnId] = "oc-new";
+          const resumed = readPersistedChatState(chat.sessionId).providerSessionId;
+          expect(resumed === chat.providerSessionId).toBe(mode === "resumed");
+        }
+        const pending = mode === "resumed" ? await beginDeferredTurn(chat, "New pending turn") : null;
+        if (pending) {
+          publishSucceeded(pending.sessionID);
+          await pending.done;
+        }
+        finish.resolve();
+        expect(await applying).toMatchObject({ canRewind: true });
+        if (pending) {
+          pending.prompt.resolve({ id: "oc-pending" });
+          await pending.send;
+          expected[pending.turn.turnId] = "oc-pending";
+        }
+        expect(await persistedRewindPoints(chat)).toEqual(expected);
+        for (const turn of [target, later]) {
+          expect(await rewind(chat, turn.messageId, true)).toMatchObject({ canRewind: false });
+        }
+        expect(chat.rewind.diff).not.toHaveBeenCalled();
+      });
+    },
+  );
+
   it("refuses stale points when a missing session is replaced on startup without provider calls", async () => {
     await withChat(["oc-msg-stale"], async (chat) => {
       const [stale] = chat.turns as [Turn];
@@ -294,6 +339,24 @@ describe("OpenCode rewind points", () => {
       });
     },
   );
+
+  it.each(["diff", "stage"] as const)("forgets a confirmed missing message across restart during %s", async (phase) => {
+    await withChat(["oc-1", "oc-2"], async (chat) => {
+      const [earlier, target] = chat.turns as [Turn, Turn];
+      const missing = missingMessageError(chat.providerSessionId, "oc-2");
+      chat.rewind[phase].mockImplementationOnce(async () => {
+        await chat.service.restartSession({ sessionId: chat.sessionId });
+        if (phase === "stage") {
+          expect(await rewind(chat, earlier.messageId, true)).toMatchObject({ canRewind: true });
+        }
+        throw missing;
+      });
+      await expect(rewind(chat, target.messageId, phase === "diff")).rejects.toBe(missing);
+      expect(chat.rewind.commit).not.toHaveBeenCalled();
+      expect(await persistedRewindPoints(chat)).toEqual({ [earlier.turnId]: "oc-1" });
+      expect(await rewind(chat, earlier.messageId, true)).toMatchObject({ canRewind: true });
+    });
+  });
 
   it("leaves every point intact for mismatched or unrelated failures and a failed commit", async () => {
     await withChat(["oc-msg-target", "oc-msg-later"], async (chat) => {
