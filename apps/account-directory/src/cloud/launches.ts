@@ -88,11 +88,11 @@ import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedTe
 export { githubOriginOf, launchOriginOf };
 import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
 import { LEGACY_SIZE_MESSAGE, WAKE_PORT, askedSize, cloudSizeFor, cloudSizeForTier, isLegacySize, isRestingStatus, launchSizeFields, launchSizeOf, sizeFactsOf, sizeKeyOf, sizeOfKey, type CloudSize } from "./plans";
-import { proofIds } from "./adProof";
+import { type FirstMessageProof, proofIds } from "./adProof";
 import { CloudProviderError, TRY_AGAIN_CODE, isNoRoomError, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
 import { noteComputerJoin, smallUsesNoHours } from "./sponsoredSmall";
-import { freeSmallWayOut, releaseFirstProof } from "./adPrice";
+import { adCopyPlace, freeSmallWayOut, releaseFirstProof } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { ACCOUNT_BLOCKED_MESSAGE } from "./blocks";
 import { freePlanGithubOf } from "./freePlanGithub";
@@ -431,6 +431,12 @@ function newComputerSizeOf(body: Record<string, unknown>): CloudSize | null {
   return size && size.type !== "mac" && !isLegacySize(size) ? size : null;
 }
 
+// Preserve CLI parentage on both lane and runner launches. An agent start
+// can route a card to its parent, but never claims a person's first proof.
+function launchAgentOf(agent: unknown) {
+  return agent === "chat" || agent === "cli" || agent === "automation" || agent === "mcp" ? agent : null;
+}
+
 export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchRequest | string {
   const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
   if (!UUID.test(launchId)) return "A launch needs a launch id (a UUID).";
@@ -493,7 +499,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     };
   }
   const madeByRaw = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
-  const agent = madeByRaw?.agent === "chat" || madeByRaw?.agent === "cli" || madeByRaw?.agent === "automation" || madeByRaw?.agent === "mcp" ? madeByRaw.agent : null;
+  const agent = launchAgentOf(madeByRaw?.agent);
   const madeBy: CloudServerLaunchRequest["madeBy"] = madeByRaw?.kind === "automation"
     ? { kind: "automation", ruleId: shortString(madeByRaw.ruleId, 120) }
     : madeByRaw?.kind === "agent" && agent
@@ -1563,9 +1569,16 @@ export async function startServerLaunch(
   // (`adProof.ts`), under the launch id or the saved chat or CLI's own id on continuation.
   // The app's later `/sent` of the same message is a repeat.
   const person = !parsed.madeBy || parsed.madeBy.kind === "person";
-  const adProof = opening && person && options.request && (opening.prompt.trim() || opening.attachments?.length)
-    ? { request: options.request, chatId: parsed.continueChat?.chatId ?? launchId, messageId: opening.messageId }
-    : undefined;
+  let adProof: FirstMessageProof | undefined;
+  if (opening && person && options.request && (opening.prompt.trim() || opening.attachments?.length)) {
+    // A continuation moves to a new computer. Check the saved kind across
+    // machines, allowing an upload still in flight, never a known shell.
+    const continued = parsed.continueChat;
+    const copy = continued?.kind === "cli" ? await adCopyPlace(env, userId, continued.chatId, null) : null;
+    if (!copy || copy.place === "unsaved" || (copy.place === "here" && copy.cli)) {
+      adProof = { request: options.request, chatId: continued?.chatId ?? launchId, messageId: opening.messageId };
+    }
+  }
   const createStartedAt = Date.now();
   const isMac = parsed.os === "mac";
   const targets = await readUpdateTargets(env);
@@ -2291,10 +2304,7 @@ async function handleRunnerStart(
   // Null for a Mac, never for Linux: the claim below tells the two apart by it.
   const sizeKey = isMac ? null : sizeKeyOf(size);
   const rawMadeBy = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
-  const madeByAgent = rawMadeBy?.kind === "agent"
-    && (rawMadeBy.agent === "chat" || rawMadeBy.agent === "mcp" || rawMadeBy.agent === "automation")
-    ? rawMadeBy.agent
-    : null;
+  const madeByAgent = rawMadeBy?.kind === "agent" ? launchAgentOf(rawMadeBy.agent) : null;
   const madeByChat = rawMadeBy?.kind === "agent"
     && typeof rawMadeBy.chatSessionId === "string"
     && ROW_ID.test(rawMadeBy.chatSessionId.trim())

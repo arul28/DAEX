@@ -30,6 +30,8 @@ type WorkStartSurfaceProps = {
   lanes: LaneSummary[];
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
   onLaunchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
+  /** Switch this draft to a chat, keeping its prompt for Chat-only Free Models. */
+  onShowChatDraft?: () => void;
   onImportedSession?: (
     summary: ExternalSessionSummary,
     result: ExternalSessionImportResult,
@@ -68,6 +70,7 @@ function WorkStartSurfaceUnmemoized({
   lanes,
   onOpenChatSession,
   onLaunchPtySession,
+  onShowChatDraft,
   onImportedSession,
   onOpenExistingImportedSession,
   onDraftLaneChange,
@@ -254,6 +257,7 @@ function WorkStartSurfaceUnmemoized({
           onInitialLinearIssueContextConsumed={onInitialLinearIssueContextConsumed}
           onSessionCreated={onOpenChatSession}
           onLaunchCliSession={onLaunchPtySession}
+          onShowChatDraft={onShowChatDraft}
           onImportedSession={onImportedSession}
           onOpenExistingImportedSession={onOpenExistingImportedSession}
           onOpenShellSession={popupHost ? undefined : launchShell}

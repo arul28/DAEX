@@ -14326,7 +14326,7 @@ export function createPtyService({
      * (e.g. iOS attached after the host process exited — the caller should
      * surface a "session inactive" hint and skip the write).
      */
-    writeBySessionId(sessionId: string, data: string, inputSource: "programmatic" | CliHumanOrigin = "programmatic"): boolean {
+    writeBySessionId(sessionId: string, data: string, source: "host" | CliHumanOrigin = "host"): boolean {
       if (!sessionId || typeof data !== "string") return false;
       const live = liveEntryBySessionId(sessionId);
       if (!live) return false;
@@ -14338,10 +14338,10 @@ export function createPtyService({
           entry.pty.write(data);
           return true;
         }
-        markPtyUserInput(entry, data, inputSource);
+        markPtyUserInput(entry, data, source === "host" ? "programmatic" : source);
         claimAgentShellForUser(entry, data);
         entry.pty.write(data);
-        clearCommittedCliActivity(entry, data, inputSource !== "programmatic");
+        clearCommittedCliActivity(entry, data, source !== "host");
         tryCliUserTitleFromWrite(entry, data);
         setRuntimeState(entry.sessionId, "running");
         scheduleIdleTransition(entry.sessionId);

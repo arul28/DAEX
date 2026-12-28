@@ -1374,6 +1374,7 @@ type ParkedDraftLayerProps = {
   onGoToLane?: (laneId: string) => void;
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
   onLaunchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
+  showChatDraft: () => void;
   onImportedSession?: (
     summary: ExternalSessionSummary,
     result: ExternalSessionImportResult,
@@ -1413,6 +1414,7 @@ const ParkedDraftLayer = memo(
       onGoToLane,
       onOpenChatSession,
       onLaunchPtySession,
+      showChatDraft,
       onImportedSession,
       onOpenExistingImportedSession,
       onDraftLaneChange,
@@ -1462,6 +1464,7 @@ const ParkedDraftLayer = memo(
               lanes={lanes}
               onOpenChatSession={onOpenChatSession}
               onLaunchPtySession={onLaunchPtySession}
+              onShowChatDraft={showChatDraft}
               onImportedSession={onImportedSession}
               onOpenExistingImportedSession={onOpenExistingImportedSession}
               onDraftLaneChange={onDraftLaneChange}
@@ -1645,6 +1648,8 @@ function WorkViewAreaUnmemoized({
   // 27k-line `AgentChatPane` + `AgentChatComposer` trees.
   const hasMountedDraftRef = useRef(false);
   const parkedSingleChatRef = useRef<TerminalSessionSummary | null>(null);
+  // Stable, so the draft pane's launch callback keeps its identity across renders.
+  const showChatDraft = useCallback(() => onShowDraftKind("chat"), [onShowDraftKind]);
   const pickStartMode = useCallback((kind: StartDraftMode) => {
     setLeadDraftMode(projectKey, kind === "lead");
     onShowDraftKind(kind === "lead" ? "chat" : kind);
@@ -1832,6 +1837,7 @@ function WorkViewAreaUnmemoized({
       onGoToLane={onGoToLane}
       onOpenChatSession={onOpenChatSession}
       onLaunchPtySession={onLaunchPtySession}
+      showChatDraft={showChatDraft}
       onImportedSession={onImportedSession}
       onOpenExistingImportedSession={onOpenExistingImportedSession}
       onDraftLaneChange={onDraftLaneChange}

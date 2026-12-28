@@ -5669,6 +5669,7 @@ function AgentChatPaneContent({
   workDraftKind = "chat",
   draftIsLead = false,
   onLaunchCliSession,
+  onShowChatDraft,
   onOpenShellSession,
   onImportedSession,
   onOpenExistingImportedSession,
@@ -5778,6 +5779,7 @@ function AgentChatPaneContent({
   workDraftKind?: "chat" | "cli";
   draftIsLead?: boolean;
   onLaunchCliSession?: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
+  onShowChatDraft?: () => void;
   onOpenShellSession?: (
     laneId: string,
     pin?: OpenProjectBinding | null,

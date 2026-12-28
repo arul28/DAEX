@@ -1195,7 +1195,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     };
 
     const saveSession = async (runtime: AdeRuntime, projectId: string, row: TerminalSessionSummary, deadline: number) => {
-      if (row.authOnly || runtime.ptyService.isAuthOnlyTerminal?.(row.id)) return;
+      if (row.authOnly || runtime.ptyService?.isAuthOnlyTerminal?.(row.id)) return;
       try {
         const isCli = isTrackedAgentCliToolType(row.toolType);
         const window = runtime.ptyService.getTranscriptWindow(row.id);
@@ -1324,7 +1324,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
         const deleted = () => {
           const current = runtime.sessionService.get(row.id);
-          return !current || current.authOnly || runtime.ptyService.isAuthOnlyTerminal?.(row.id);
+          return !current || current.authOnly || runtime.ptyService?.isAuthOnlyTerminal?.(row.id);
         };
         if (deleted()) return;
         await api.putSessionCopy(machineKey, row.id, { instanceId, row: rowInput, format, text, lineCount });
@@ -1360,7 +1360,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       pendingClis.delete(key);
       const row = runtime.sessionService.get(sessionId);
       // Private authentication terminals are always untracked with no transcript.
-      if (!row?.tracked || row.authOnly || runtime.ptyService.isAuthOnlyTerminal?.(row.id) || row.archivedAt || !row.transcriptPath || !isTrackedAgentCliToolType(row.toolType)) return;
+      if (!row?.tracked || row.authOnly || runtime.ptyService?.isAuthOnlyTerminal?.(row.id) || row.archivedAt || !row.transcriptPath || !isTrackedAgentCliToolType(row.toolType)) return;
       const machineKey = deps.machineKey();
       if (!machineKey || !instanceId) return;
       const state = readState(machineKey);

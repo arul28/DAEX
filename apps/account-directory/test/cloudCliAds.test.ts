@@ -3,7 +3,7 @@ import { CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, type CloudAccountState } f
 import { handleCloudRequest } from "../src/cloud/routes";
 import { sponsoredAbReport } from "../src/cloud/sponsoredReport";
 import {
-  buildCloudHarness, computer, DAY, HOUR, INSTANCE, NOW, OWNER, provide, SECOND, seedAccount, seedComputer,
+  buildCloudHarness, computer, DAY, HOUR, INSTANCE, NOW, OWNER, provide, providerCalls, SECOND, seedAccount, seedComputer,
   type Harness, type Row,
 } from "./cloudAccountHarness";
 import { memoryBucket } from "./memoryBucket";
@@ -128,13 +128,65 @@ describe("Pricing v3 for tracked CLI copies", () => {
     }
   });
 
-  it("recognizes a person-started CLI launch before its copy arrives", async () => {
-    seedComputer(harness, { multiplier_milli: 500 });
-    harness.insert("cloud_launches", {
-      launch_id: "cli-launch", user_id: OWNER, state: "running", kind: "cli", instance_id: INSTANCE, session_id: "new-cli",
-      request_json: "{}", created_at: clock, updated_at: clock, expires_at: clock + DAY,
+  const launchId = "0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10";
+  const launch = (overrides: Row = {}) => {
+    harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
+    setting("template_version", "ade@3");
+    setting("free_github_gate", "open");
+    return request("POST", "/cloud/launches", {
+      launchId, kind: "cli", sizeId: "small", project: { origin: "https://github.com/Acme/Widgets.git" },
+      lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix" },
+      cli: { provider: "codex", modelId: "gpt-5", prompt: "Fix it.", messageId: "first-1" },
+      ...overrides,
     });
-    expect((await ask({ chatId: "new-cli", phase: "reply", format: "cli_top", messages: [] })).ad).toMatchObject({ brand: "Neon" });
+  };
+
+  it("backs a person's CLI launch before upload, without a second proof for the opening send", async () => {
+    expect((await launch()).status).toBe(201);
+    const { instance_id } = harness.rows("select instance_id from cloud_computers")[0]!;
+    expect(await sent({ instanceId: instance_id, chatId: launchId, messageId: "first-1" })).toEqual({ counted: false, reason: "repeat" });
+    expect((await ask({ instanceId: instance_id, chatId: launchId, phase: "reply", format: "cli_top", messages: [] })).ad).toMatchObject({ brand: "Neon" });
+    expect(gravity[0]).not.toContain("Fix it.");
+  });
+
+  it("retains the launching CLI parent without treating its child launch as a human send", async () => {
+    setting("gravity_routed_cards", "all");
+    const madeBy = { kind: "agent", agent: "cli", chatSessionId: "parent-cli" };
+    const response = await launch({ madeBy });
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({ request: { madeBy } });
+    expect(harness.rows("select chat_id from cloud_ad_proofs")).toEqual([]);
+    const account = await (await request("GET", "/cloud/account")).json() as CloudAccountState;
+    expect(account.sponsoredCards?.routed?.parentChats).toContain("parent-cli");
+  });
+
+  it("keeps a CLI agent's borrowed runner at full price even with an opening proof", async () => {
+    const response = await launch({
+      kind: "runner", cli: undefined, chatSessionId: "parent-cli",
+      madeBy: { kind: "agent", agent: "cli", chatSessionId: "parent-cli" },
+      adProof: { chatId: "parent-cli", messageId: "agent-open" },
+    });
+    expect(response.status).toBe(201);
+    expect(providerCalls(harness, /POST .*\/instances$/)[0]?.body?.metadata).toMatchObject({
+      ade_made_by_agent: "cli", ade_made_by_chat: "parent-cli",
+    });
+    expect(harness.rows("select chat_id from cloud_ad_proofs")).toEqual([]);
+    expect(harness.rows("select multiplier_milli, ad_full_milli from cloud_computers")).toEqual([{ multiplier_milli: 500, ad_full_milli: null }]);
+  });
+
+  it.each(["cli", "shell", "chat"])("verifies a continued CLI against a saved %s before Free Small at zero credits", async (kind) => {
+    if (kind === "chat") saveChat("saved");
+    else saveTerminal("saved", INSTANCE, kind);
+    harness.exec("update cloud_accounts set used_milli = included_milli where user_id = ?", OWNER);
+    const response = await launch({
+      kind: "chat", cli: undefined,
+      continueChat: { kind: "cli", machineKey: kind === "chat" ? "mk" : `mk-${INSTANCE}`, chatId: "saved" },
+      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Go on.", messageId: "resume-1" },
+    });
+    expect(response.status).toBe(kind === "cli" ? 201 : 402);
+    expect(harness.rows("select chat_id, turn_id from cloud_ad_proofs")).toEqual(
+      kind === "cli" ? [{ chat_id: "saved", turn_id: "msg:resume-1" }] : [],
+    );
   });
 
   it("CLI sends, timed cards and replies share proofs and slots without sharing terminal text or chat format counts", async () => {

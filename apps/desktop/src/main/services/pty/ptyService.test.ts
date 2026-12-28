@@ -1,5 +1,3 @@
-import { createAgentCliWakes } from "../chat/agentCliWakes";
-import { createAgentCliTyping } from "../chat/agentCliTyping";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";

@@ -76,14 +76,15 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     if (!chatWaits) throw new Error("Queued sends are not available yet; try again in a moment.");
     // A wait on the CLI itself: it types the text at the CLI's next free
     // prompt, survives a brain restart, and gives up after a day.
-    return await chatWaits.arm({
+    const wait = {
       targetSessionIds: [args.sessionId],
-      mode: "all",
-      waitFor: "idle",
+      mode: "all" as const,
+      waitFor: "idle" as const,
       sendToSessionId: args.sessionId,
       text: args.text,
       ...(args.metadata ? { sendMetadata: args.metadata } : {}),
-    }, cliOrigin);
+    };
+    return cliOrigin ? chatWaits.arm(wait, cliOrigin) : chatWaits.arm(wait);
   };
 
   /**
