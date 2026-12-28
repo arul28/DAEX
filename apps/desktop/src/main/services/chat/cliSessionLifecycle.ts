@@ -242,20 +242,24 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     deps.ptyService.dispose({ ptyId, sessionId: row.id });
   };
 
-  /**
-   * The conversation id a stopped CLI left behind. Some CLIs (Codex, Droid,
-   * OpenCode) only name it in their output, which ADE reads as the process
-   * ends; this waits a moment for that read instead of losing the resume.
-   */
-  const settleResumeTarget = async (sessionId: string): Promise<TerminalSessionSummary | null> => {
+  // Codex, Droid and OpenCode may first name their conversation on exit.
+  // A whole lane shares one deadline and one batch of provider lookups.
+  const settleCliResumeTargets = async (sessionIds: string[]): Promise<void> => {
     const pty = deps.ptyService;
-    if (pty?.waitForResumeTargetBackfill || pty?.ensureResumeTargets) {
-      await withTimeout((async () => {
-        await pty.waitForResumeTargetBackfill?.(sessionId);
-        const row = sessionService.get(sessionId);
-        if (row && !row.resumeMetadata?.targetId) await pty.ensureResumeTargets?.([sessionId]);
-      })(), RESUME_TARGET_WAIT_MS);
-    }
+    if (!sessionIds.length || !pty) return;
+    await withTimeout((async () => {
+      await Promise.allSettled(sessionIds.map((id) => pty.waitForResumeTargetBackfill?.(id)));
+      if (!pty.ensureResumeTargets) return;
+      const missing = sessionIds.filter((id) => {
+        const row = sessionService.get(id);
+        return row && !row.resumeMetadata?.targetId;
+      });
+      if (missing.length) await pty.ensureResumeTargets(missing);
+    })(), RESUME_TARGET_WAIT_MS);
+  };
+
+  const settleResumeTarget = async (sessionId: string): Promise<TerminalSessionSummary | null> => {
+    await settleCliResumeTargets([sessionId]);
     return sessionService.get(sessionId);
   };
 
@@ -667,7 +671,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     return { mode: "fresh", notice: null };
   };
 
-  return { deleteCli, archiveCli, stopArchivedAfterTurn, unarchiveCli, reopenCli, readTerminalTail, withResumeTarget, handoffContext, stopForMove, launchMovedCli };
+  return { deleteCli, settleCliResumeTargets, archiveCli, stopArchivedAfterTurn, unarchiveCli, reopenCli, readTerminalTail, withResumeTarget, handoffContext, stopForMove, launchMovedCli };
 }
 
 export type CliSessionLifecycle = ReturnType<typeof createCliSessionLifecycle>;

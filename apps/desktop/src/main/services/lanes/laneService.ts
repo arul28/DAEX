@@ -1716,6 +1716,7 @@ export type LaneDeleteTeardownDeps = {
     sessionIdentityKeyNow?: (sessionId: string) => string | null;
     /** Writes the lane's live chats to their record files (each one's own agent session) before a stop. */
     persistChatRecordsForLane?: (laneId: string) => number;
+    settleCliResumeTargets?: (sessionIds: string[]) => Promise<void>;
     /** `deleting`: the lane is going, so each closed chat writes nothing after its close. */
     disposeForLane: (laneId: string, options?: { deleting?: boolean }) => Promise<number>;
     /**
@@ -6631,8 +6632,18 @@ export function createLaneService({
         const svc = teardownDeps?.ptyService;
         if (!svc) return { detail: "no service" };
         const before = svc.countActiveForLane(laneId);
+        const disposed = before ? svc.disposeForLane(laneId) : 0;
+        // Even the last PTY may already have exited with its transcript
+        // still draining. Read its conversation id before removing the folder.
+        const settle = teardownDeps?.agentChatService?.settleCliResumeTargets;
+        if (settle) {
+          const rows = db.all<{ id: string; toolType: TerminalToolType | null }>(
+            "select id, tool_type as toolType from terminal_sessions where lane_id = ? and tracked = 1",
+            [laneId],
+          );
+          await settle(rows.filter((row) => isTrackedAgentCliToolType(row.toolType)).map((row) => row.id));
+        }
         if (before === 0) return { detail: "none active" };
-        const disposed = svc.disposeForLane(laneId);
         return { detail: `closed ${disposed} ${disposed === 1 ? "session" : "sessions"}` };
       });
 

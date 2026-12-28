@@ -68738,6 +68738,7 @@ export function createAgentChatService(args: {
   };
 
   const agentCliActions = createAgentCliSessionActions({
+    hasCliCard: cliCardInputs.has,
     hasBlockingCliCard,
     logger,
     resolveAttachment: (row, attachment) => {
@@ -119145,6 +119146,7 @@ ${schedule.prompt}`
     hasRunningTurnForLane,
     listArchivedWorkingChats,
     persistChatRecordsForLane,
+    settleCliResumeTargets: cliLifecycle.settleCliResumeTargets,
     disposeForLane,
     releaseDeletingChats,
     getChatTranscript,

@@ -655,7 +655,12 @@ describe("createAgentChatService", () => {
       expect(ptyService.sendToSession).toHaveBeenLastCalledWith({ sessionId: parent.id, text: "Checked" });
       await service.steer({ sessionId: parent.id, text: "Keep working" });
       expect(ptyService.sendToSession).toHaveBeenLastCalledWith({ sessionId: parent.id, text: "Keep working" });
+      await expect(service.steer({ sessionId: waiting.id, text: "Skip it" })).rejects.toThrow(/pending card/i);
+      await expect(service.messageSession({ sessionId: waiting.id, text: "Skip it" })).rejects.toThrow(/pending card/i);
       const [card] = service.listPendingInputs({ sessionId: waiting.id }).requests;
+      // A prompt detected independently in the PTY is still answerable alongside the card.
+      ptyService.getRuntimeState.mockReturnValueOnce("waiting-input");
+      expect(service.listPendingInputs({ sessionId: waiting.id }).requests).toMatchObject([card, { itemId: "cli-prompt" }]);
       await service.respondToInput({ sessionId: waiting.id, itemId: card!.requestId, decision: "decline" });
       await question;
       await service.disposeAll();

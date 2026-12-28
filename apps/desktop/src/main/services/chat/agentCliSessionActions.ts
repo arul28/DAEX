@@ -102,6 +102,7 @@ export type AgentCliSessionActionDeps = {
       & Partial<Pick<PtyService, "hasLivePty" | "getRuntimeState" | "getCliPromptKind" | "interruptAgentCli" | "restartAgentCli" | "regenerateAgentCliTitle" | "writeBySessionId">>)
     | null;
   isTrackedAgentCliSession: (sessionId: string) => boolean;
+  hasCliCard: (sessionId: string) => boolean;
   hasBlockingCliCard: (sessionId: string) => boolean;
   agentCliOwnedByAnotherRuntime: (sessionId: string) => boolean;
   /** Types the text at the CLI's prompt, or answers "deferred" while it cannot take it (`agentCliWakes.ts`). */
@@ -193,8 +194,10 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     if (!isLive(row)) return false;
     const runtimeState = deps.ptyService?.getRuntimeState?.(row.id, row.status) ?? row.runtimeState;
     if (runtimeState === "waiting-input") return true;
+    // An open DAEX card sets provider_structured itself. Its attention
+    // marker alone must never offer a second answer through terminal keys.
     return Boolean(row.attentionRequestedAt)
-      && (row.attentionSource === "cli_prompt" || row.attentionSource === "provider_structured");
+      && (row.attentionSource === "cli_prompt" || (row.attentionSource === "provider_structured" && !deps.hasCliCard(row.id)));
   };
 
   // Files are staged on this machine by the chat upload API. Resolve project
@@ -252,8 +255,12 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     assertRunsHere(sessionId, "message");
     const kind: AgentChatMessageSessionKind = args.kind ?? "auto";
     const statusBefore = statusOf(row);
-    const awaitingInputBefore = awaitingPrompt(row);
-    if (awaitingInputBefore && kind !== "queue" && kind !== "wake") throw pendingPromptError(sessionId);
+    const terminalPrompt = awaitingPrompt(row);
+    const awaitingInputBefore = terminalPrompt || deps.hasBlockingCliCard(sessionId);
+    if (awaitingInputBefore && kind !== "queue" && kind !== "wake") {
+      if (terminalPrompt) throw pendingPromptError(sessionId);
+      throw new AdeExpectedError("Respond to the pending card or use --queue to send after it closes.", "user");
+    }
     const text = await promptText(row, args);
     const base = { sessionId, kind, statusBefore, awaitingInputBefore };
     const queue = async (): Promise<AgentChatMessageSessionResult> => {
@@ -284,15 +291,17 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const steer = async (row: TerminalSessionSummary, args: AgentChatSteerArgs): Promise<AgentChatSteerResult> => {
     const sessionId = row.id;
     assertRunsHere(sessionId, "steer");
-    if (awaitingPrompt(row)) throw pendingPromptError(sessionId);
+    const checkInput = (current: TerminalSessionSummary | null) => {
+      if (current && awaitingPrompt(current)) throw pendingPromptError(sessionId);
+      if (deps.hasBlockingCliCard(sessionId)) throw new AdeExpectedError("Respond to the pending card before steering.", "user");
+    };
+    checkInput(row);
     const text = await promptText(row, args);
     if (args.dispatchMode === "interrupt" && isBusy(row)) {
       await requirePty().interruptAgentCli?.(sessionId);
       await waitUntilReady(sessionId, CLI_INTERRUPT_SEND_READY_WAIT_MS);
     }
-    const current = sessionService.get(sessionId);
-    if (current && awaitingPrompt(current)) throw pendingPromptError(sessionId);
-    if (deps.hasBlockingCliCard(sessionId)) throw new AdeExpectedError("Respond to the pending card before steering.", "user");
+    checkInput(sessionService.get(sessionId));
     const sent = await requirePty().sendToSession({ sessionId, text });
     notifyResumed(sent.sessionId, sent.resumed);
     return { steerId: randomUUID(), queued: false };
