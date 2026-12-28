@@ -3,7 +3,10 @@ import type { OpenProjectBinding } from "../../shared/types/core";
 import { useAppStore } from "../state/appStore";
 import { effectiveRuntimeBinding } from "./chatMachineRouting";
 import { heldAttachmentImageDataUrl, isHeldAttachmentPath } from "../components/chat/heldChatAttachments";
+import { draftAttachmentSource } from "../components/chat/draftAttachmentSources";
+import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../shared/types/chat";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
+import { bytesToBase64 } from "./base64";
 
 /**
  * Read a chat attachment image as a data URL on the machine that owns it.
@@ -22,6 +25,9 @@ import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
  *   machine, and on this computer it is missing or, worse, a different file.
  * - A file kept on this device while its chat's computer rests (an `ade-held:`
  *   stand-in, `heldChatAttachments.ts`) is read from here, never from a machine.
+ * - A picture this window attached itself is drawn from the bytes it still has
+ *   (`draftAttachmentSources.ts`). The composer comes back after a reconnect
+ *   before its machine answers, and the picture must not go blank meanwhile.
  */
 function imageDataUrlCacheKey(
   path: string,
@@ -81,15 +87,36 @@ export async function readAttachmentImageDataUrl(
   if (isHeldAttachmentPath(path)) return heldAttachmentImageDataUrl(path);
   const reader = options?.reader;
   const key = imageDataUrlCacheKey(path, pin, options);
+  // A path with a version is rewritten in place, so bytes kept from before may be old.
+  const ownImage = async () => (options?.version ? null : await draftSourceImageDataUrl(path));
   // The pin names the machine a personal chat lives on: the same path on two
   // machines is two files.
-  if (reader) return cachedRead(key, () => reader(path));
+  if (reader) return cachedRead(key, async () => await ownImage() ?? await reader(path));
   const owner = effectiveRuntimeBinding(pin, useAppStore.getState().projectBinding);
   // One read per owner and path serves every chip that shows the attachment.
   // A virtualized transcript remounts a thumbnail each time its row scrolls
   // back into view, and each uncached read is a multi-megabyte base64 reply on
   // the runtime socket that holds up the transcript pages queued behind it.
-  return cachedRead(key, () => readUncached(path, pin, owner?.kind !== "remote"));
+  return cachedRead(key, async () => await ownImage() ?? await readUncached(path, pin, owner?.kind !== "remote"));
+}
+
+/** Formats every client's renderer draws. The rest (TIFF, HEIC) need the host's decoder. */
+const DRAWABLE_IMAGE_MIME = /^image\/(?:png|jpeg|gif|webp|bmp|svg\+xml)$/i;
+
+/** The picture from the bytes this window attached, or null when it has none it can draw. */
+async function draftSourceImageDataUrl(path: string): Promise<{ dataUrl: string } | null> {
+  const source = draftAttachmentSource(path);
+  if (!source || source.kind === "local") return null;
+  const extension = source.filename.match(/\.[^./\\]+$/)?.[0]?.toLowerCase() ?? "";
+  const mimeType = (source.kind === "browser" && source.file.type) || IMAGE_ATTACHMENT_MEDIA_TYPES[extension] || "";
+  if (!DRAWABLE_IMAGE_MIME.test(mimeType)) return null;
+  if (source.kind === "bytes") return { dataUrl: `data:${mimeType};base64,${source.data}` };
+  try {
+    return { dataUrl: `data:${mimeType};base64,${bytesToBase64(new Uint8Array(await source.file.arrayBuffer()))}` };
+  } catch {
+    // The file changed or went away on disk since it was picked: the machine has its copy.
+    return null;
+  }
 }
 
 function cachedRead(key: string, read: () => Promise<{ dataUrl: string }>): Promise<{ dataUrl: string }> {
@@ -164,6 +191,11 @@ async function readUncached(
 
 /** A runtime answer about the file itself, which this computer's reader would repeat. */
 const FINAL_FILE_ANSWER = /Path does not exist|not an image|not a file|or smaller\./i;
+
+/** Whether a failed image read would only fail again: the answer was about the file, not the way to it. */
+export function isFinalImageReadError(path: string, error: unknown): boolean {
+  return isHeldAttachmentPath(path) || FINAL_FILE_ANSWER.test(errorText(error));
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

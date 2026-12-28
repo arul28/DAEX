@@ -94,6 +94,38 @@ describe("files held on this device for a resting DAEX Cloud chat", () => {
     await expect(afterReload.heldAttachmentImageDataUrl(path)).rejects.toThrow(gone);
   });
 
+  it("on DAEX Web, a held file survives a reload for its own account, and never comes back for another or after a sign-out", async () => {
+    const fake = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    let userId: string | null = "user_a";
+    const web = window as unknown as { __adeWebClient?: boolean; ade?: unknown };
+    const previousAde = web.ade;
+    web.__adeWebClient = true;
+    web.ade = { account: { status: async () => ({ signedIn: userId !== null, userId }) } };
+    try {
+      const before = await freshHeldModule();
+      const path = before.holdAttachmentBytes({ data: "UElDVFVSRQ==", filename: "screen.png", mimeType: "image/png" })!;
+      await vi.waitFor(() => expect(fake.stores.bytes.has(path)).toBe(true));
+
+      const afterReload = await freshHeldModule();
+      await afterReload.hydrateHeldAttachments([{ path, type: "image" }]);
+      expect(afterReload.hasHeldAttachmentBytesInMemory(path)).toBe(true);
+
+      // The account changed while no tab was open to drop the copy.
+      const stored = { bytes: new Map(fake.stores.bytes), meta: new Map(fake.stores.meta) };
+      for (const next of ["user_b", null]) {
+        for (const store of ["bytes", "meta"] as const) stored[store].forEach((row, key) => fake.stores[store]!.set(key, row));
+        userId = next;
+        const other = await freshHeldModule();
+        await expect(other.heldAttachmentImageDataUrl(path)).rejects.toThrow(/kept on this device/);
+        await vi.waitFor(() => expect(fake.stores.bytes.has(path)).toBe(false));
+      }
+    } finally {
+      web.ade = previousAde;
+      delete web.__adeWebClient;
+    }
+  });
+
   it("previews the held bytes, copies each to the chat's machine once per machine, and sends the machine path in its place", async () => {
     const held = await freshHeldModule();
     const path = held.holdAttachmentBytes({ data: "UElDVFVSRQ==", filename: "C:\\shots\\screen.png", mimeType: "image/png" });

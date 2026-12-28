@@ -108,6 +108,10 @@ html[data-scene="image"][data-theme-backdrop]::after {
 /* The new-chat wordmark is the column's flexible row; cap it so freed space
    goes to breathing room, not a giant logo above the composer. */
 .ade-draft-wordmark { max-height: 132px; }
+/* No room for it above the composer (`DraftComposerFit`). */
+[data-draft-fit="compact"] .ade-draft-wordmark,
+[data-draft-fit="scroll"] .ade-draft-wordmark { display: none; }
+[data-draft-fit="scroll"] { overflow-y: auto; }
 
 /* Chats and the Browser tab's dock sit on the same picture as the home page
    (`ChatSceneBackdrop`). Without one they keep the plain page background; with

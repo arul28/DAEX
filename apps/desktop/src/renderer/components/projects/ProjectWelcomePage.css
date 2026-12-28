@@ -1003,6 +1003,14 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
   box-sizing: border-box;
 }
 
+/* A long prompt scrolls inside its box in a short window, so the box's toolbar
+   stays on screen. 330px: the logo, the greeting, and the box's pictures,
+   toolbar and shelf (`COMPOSER_EDITOR_CAP_VAR`, `DraftComposerFit.tsx`). */
+.ade-home-chat-stage,
+.ade-home-hybrid-prompt {
+  --composer-editor-cap: clamp(64px, calc(100cqh - 330px), 200px);
+}
+
 .ade-home-chat-stage {
   flex: 1 1 auto;
   min-height: 0;
