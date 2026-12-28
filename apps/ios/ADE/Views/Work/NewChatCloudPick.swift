@@ -137,9 +137,8 @@ extension NewChatCloudPick {
   /// free default can pick one before the person answered): the one-time
   /// sheet asks now, through the screen's `workCloudFreeModelsAsk`. A yes is
   /// saved before the send; a no is saved and the message goes on OpenCode
-  /// Zen's free model; closing it sends nothing. Only while they run for this
-  /// person here (listed, not locked); otherwise the send goes on as it is.
-  /// The server keeps the answer and refuses a send without one.
+  /// Zen's free model. Keep the draft if the sheet closes or the account
+  /// cannot confirm access to the selected model.
   static func askFreeModelsIfNeeded(
     modelId: String,
     modelName: String,
@@ -147,11 +146,27 @@ extension NewChatCloudPick {
     cloudLaunches: AccountCloudLaunchStore,
     into ask: Binding<WorkCloudFreeModelsAsk?>
   ) async -> FreeModelsAnswer {
-    let trackingOff = CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized
-    guard workAdeFreeModel(modelId: modelId) != nil, let free = cloudStore.account?.freeModels,
-          free.available, free.locked == nil, (!free.granted || trackingOff) else { return .send }
-    switch await workAskCloudFreeModels(modelId: modelId, modelName: modelName, into: ask) {
+    guard workIsAdeFreeModel(modelId) else { return .send }
+    let generation = cloudStore.generation
+    // The picker can predate a change to consent on another device.
+    guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient(),
+          generation == cloudStore.generation,
+          let account = await cloudStore.readAccountForPage(client),
+          generation == cloudStore.generation else {
+      return .stop("Couldn't check Free Models access. Check your account and try again.")
+    }
+    guard let free = account.freeModels, free.lists(modelId) else {
+      return .stop("This model is unavailable. Pick another model to send your message.")
+    }
+    if free.locked == nil, free.granted, CloudSponsoredStore.shared.tracking == CloudSponsoredTracking.authorized {
+      return .send
+    }
+    let answer = await workAskCloudFreeModels(modelId: modelId, modelName: modelName, into: ask)
+    guard generation == cloudStore.generation else { return .stop("You signed in to another account. Try again.") }
+    switch answer {
     case CloudSponsoredState.granted?:
+      guard let current = cloudStore.account?.freeModels, current.lists(modelId), current.locked == nil,
+            current.granted else { return .stop("Couldn't confirm Free Models access. Try again.") }
       return .send
     case CloudSponsoredState.declined?:
       guard let zen = workZenFreeDefaultModelId(listedModelIds: openCodeModelIds(cloudLaunches) ?? []) else {
