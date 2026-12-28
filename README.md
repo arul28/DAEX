@@ -103,7 +103,7 @@ Go to **Settings → AI Providers**.
 - **Click Verify, then pick a default model.** You can switch models in any chat.
 - **Mix them.** Under **Advanced**, add any OpenAI- or Anthropic-compatible provider, so you can run, say, DeepSeek inside Claude Code.
 
-You don't need to install the agents. DAEX downloads them the first time a machine needs one. Model calls go straight from the machine that runs the agent to the provider, not through DAEX. Your API keys, Passwords, and supported provider sign-ins follow your account to every machine, DAEX Cloud too (Claude Code and Codex sign in separately per computer).
+You don't need to install the agents. DAEX downloads them the first time a machine needs one. With your own plans and API keys, model calls go straight from the machine running the agent to the provider, not through DAEX (DAEX Free Models route through DAEX's server to Gravity or OpenRouter; see the [Privacy Policy](https://daex.dev/privacy#sponsored)). Your API keys, Passwords, and supported provider sign-ins follow your account to every machine, DAEX Cloud too (Claude Code and Codex sign in separately per computer).
 
 More: [AI providers](https://daex.dev/docs/configuration/ai-providers).
 
