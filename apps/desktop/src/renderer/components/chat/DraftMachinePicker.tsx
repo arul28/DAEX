@@ -1,7 +1,8 @@
-import { ArrowSquareOut, CaretDown, Check, CircleNotch, CloudArrowUp, DesktopTower, Scales } from "@phosphor-icons/react";
+import { CaretDown, CaretRight, Check, CircleNotch, CloudArrowUp, DesktopTower, Scales } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
+import { publicAssetUrl } from "../../lib/publicAssetUrl";
 import { DevinLogo } from "../shared/ProviderLogos";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
@@ -63,6 +64,57 @@ function fallbackLine(option: DraftMachineOption): string {
 
 const ROW_CLASS = "min-h-[30px] w-full items-center gap-2 text-left text-[11px]";
 const SECOND_LINE_CLASS = "min-w-0 flex-1 truncate text-right text-[10px] tabular-nums";
+
+const CLOUD_ROW_CLASS = "min-h-[34px] rounded-none text-fg/90 focus-visible:rounded-[7px] focus-visible:-outline-offset-2! data-[highlighted]:bg-fg/[0.10] data-[state=open]:bg-fg/[0.10]";
+
+function MachineItem({ machine, active, featured = false }: {
+  machine: DraftMachineOption;
+  active: boolean;
+  featured?: boolean;
+}) {
+  const reason = machine.unavailableReason?.trim() || null;
+  // A row that can't be picked says why on its right, not only on hover.
+  const secondLine = reason ?? (machine.detail?.trim() || null);
+  return (
+    <SmartTooltip
+      forceEnabled={Boolean(reason)}
+      wrapperStyle={{ display: "flex", width: "100%" }}
+      content={{ label: machine.name, description: reason ?? "" }}
+    >
+      <DropdownMenu.RadioItem
+        asChild
+        value={machine.id}
+        disabled={Boolean(reason)}
+        className={cn(
+          MENU_ITEM_CLASS,
+          ROW_CLASS,
+          featured ? CLOUD_ROW_CLASS : active ? "text-fg/90" : "text-fg/70",
+        )}
+      >
+        <button
+          type="button"
+          disabled={Boolean(reason)}
+          onKeyDown={moveAmongRows}
+        >
+          <span className="flex shrink-0">{machineIcon(machine)}</span>
+          <span className="min-w-0 max-w-[48%] shrink-0 truncate font-medium">{machine.name}</span>
+          <span
+            className={cn(SECOND_LINE_CLASS, reason ? "text-[var(--kit-warn)]" : featured ? "text-fg/70" : "text-muted-fg/60")}
+            title={secondLine ?? undefined}
+          >
+            {machine.detailPending && !secondLine ? "\u00a0" : secondLine ?? fallbackLine(machine)}
+          </span>
+          {/* The check keeps its place when not shown, so names never shift. */}
+          <span className="flex w-[11px] shrink-0 justify-end">
+            <DropdownMenu.ItemIndicator>
+              <Check size={11} weight="bold" className="shrink-0" aria-hidden />
+            </DropdownMenu.ItemIndicator>
+          </span>
+        </button>
+      </DropdownMenu.RadioItem>
+    </SmartTooltip>
+  );
+}
 
 /**
  * A computer of the account that is online but not connected here. Picking it
@@ -209,9 +261,9 @@ export function DraftMachinePicker({
    * the person works (the prompt box); without it focus stays where it is.
    */
   onPointerClose?: () => void;
-  /** A "Manage computers…" row at the foot of the menu. Off where Settings cannot open over the host. */
   offloadTargets?: readonly { name: string; token: string }[];
   onOffload?: (token: string, name: string) => void;
+  /** A "Manage computers…" row at the foot of the menu. Off where Settings cannot open over the host. */
   showSettingsFooter?: boolean;
   /**
    * Also list the account's computers that are online but not connected here
@@ -253,6 +305,7 @@ export function DraftMachinePicker({
   useEffect(() => () => onConnectingChange?.(null), [onConnectingChange]);
   const selected = machines.find((machine) => machine.id === selectedMachineId) ?? null;
   const displayed = selected ?? machines[0];
+  const showOffload = onOffload && offloadTargets.length > 0;
   const selectionUnavailable = selectedMachineId != null && selected == null;
   // One row and nothing else to show: hidden, unless the surface asks to name
   // it. Then it stays a real menu (its one row and "Manage computers…"),
@@ -261,6 +314,7 @@ export function DraftMachinePicker({
     machines.length + connectRows.length < 2
     && !selectionUnavailable
     && !selected?.unavailableReason?.trim()
+    && !showOffload
     && !showWhenSingle
   ) {
     return null;
@@ -280,17 +334,19 @@ export function DraftMachinePicker({
     onOpen?.();
     if (connectAccountMachines) connectable.refresh();
   };
-  // The computers that connect when picked sit under the connected ones,
-  // above the cloud rows.
-  const firstCloudIndex = machines.findIndex((machine) => machine.kind === "cloud");
-  const connectRowsAt = firstCloudIndex < 0 ? machines.length : firstCloudIndex;
-  const renderConnectRows = () => connectRows.map((row) => (
-    <ConnectableMachineItem key={`connect:${row.machineKey}`} row={row} onConnect={connectable.connect} />
-  ));
-  const hasCloudOption = machines.some((machine) => machine.kind === "cloud");
+  const computers = machines.filter(machine => machine.kind !== "cloud");
+  const daexCloud = machines.find(machine => machine.kind === "cloud" && machine.cloudProvider === "cloud");
+  const otherClouds = machines.filter(machine => machine.kind === "cloud" && machine.cloudProvider !== "cloud");
+  const hasCloudOption = daexCloud != null || otherClouds.length > 0;
+  const renderMachine = (machine: DraftMachineOption) => (
+    <div key={machine.id} className="contents">
+      {machine.separatorBefore ? <DropdownMenu.Separator className="my-1 h-px bg-fg/[0.06]" /> : null}
+      <MachineItem machine={machine} active={machine.id === selectedMachineId} />
+    </div>
+  );
   const adeCloudSelected = selected?.kind === "cloud" && selected.cloudProvider === "cloud";
   const cloudNames = [
-    ...(machines.some((machine) => machine.kind === "cloud" && machine.cloudProvider === "cloud") ? [BRAND.CLOUD_NAME] : []),
+    ...(daexCloud ? [BRAND.CLOUD_NAME] : []),
     ...(machines.some((machine) => machine.kind === "cloud" && machine.cloudProvider === "cursor") ? ["Cursor Cloud"] : []),
     ...(machines.some((machine) => machine.kind === "cloud" && machine.cloudProvider === "devin") ? ["Devin Cloud"] : []),
   ];
@@ -457,92 +513,48 @@ export function DraftMachinePicker({
               if (machineId !== selectedMachineId) onChange(machineId);
             }}
           >
-            {machines.map((machine, index) => {
-              const active = machine.id === selectedMachineId;
-              const reason = machine.unavailableReason?.trim() || null;
-              // A row that can't be picked says why on its right, not only on hover.
-              const secondLine = reason ?? (machine.detail?.trim() || null);
-              const row = (
-                <DropdownMenu.RadioItem
-                  asChild
-                  value={machine.id}
-                  disabled={Boolean(reason)}
-                  className={cn(
-                    MENU_ITEM_CLASS,
-                    // One line per row: the name, then its status on the right (B14-14).
-                    ROW_CLASS,
-                    active ? "text-fg/90" : "text-fg/70",
+            {computers.map(renderMachine)}
+            {connectRows.map(row => (
+              <ConnectableMachineItem key={`connect:${row.machineKey}`} row={row} onConnect={connectable.connect} />
+            ))}
+            {daexCloud || showOffload ? (
+              <div
+                className="my-1 overflow-hidden rounded-lg border border-fg/[0.11] bg-cover bg-center bg-clip-padding shadow-sm"
+                style={{ backgroundImage: `url("${publicAssetUrl("scenes/thumbs/twilight-sky.webp")}")` }}
+              >
+                <div className="bg-gradient-to-br from-[#100e1c]/[0.68] to-[#131022]/[0.84] [[data-theme=light]_&]:from-[#faf8ff]/80 [[data-theme=light]_&]:to-[#fffaf6]/90">
+                  {daexCloud && <MachineItem machine={daexCloud} active={adeCloudSelected} featured />}
+                  {daexCloud && showOffload && <DropdownMenu.Separator className="h-px bg-white/[0.09] [[data-theme=light]_&]:bg-black/[0.09]" />}
+                  {showOffload && (
+                    <DropdownMenu.Sub>
+                      <DropdownMenu.SubTrigger className={cn(MENU_ITEM_CLASS, ROW_CLASS, CLOUD_ROW_CLASS)} onKeyDown={moveAmongRows}>
+                        <CloudArrowUp size={14} weight="duotone" className="shrink-0 text-violet-300 [[data-theme=light]_&]:text-violet-700" aria-hidden />
+                        <span className="shrink-0 font-medium">Offload work to…</span>
+                        <span className={cn(SECOND_LINE_CLASS, "text-fg/70")}>Run tasks elsewhere</span>
+                        <CaretRight size={11} weight="bold" className="shrink-0" aria-hidden />
+                      </DropdownMenu.SubTrigger>
+                      <DropdownMenu.Portal container={portalContainer ?? undefined}>
+                        <DropdownMenu.SubContent
+                          sideOffset={6}
+                          collisionPadding={8}
+                          style={{ zIndex: portalContainer ? Z_LAYERS.dialogPopover : Z_LAYERS.popover }}
+                          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "min-w-48 p-1 font-sans text-[11px] text-fg/82")}
+                        >
+                          {offloadTargets.map(target => (
+                            <DropdownMenu.Item key={target.token} className={cn(MENU_ITEM_CLASS, ROW_CLASS)}
+                              onSelect={() => onOffload(target.token, target.name)}>
+                              {target.name}
+                            </DropdownMenu.Item>
+                          ))}
+                        </DropdownMenu.SubContent>
+                      </DropdownMenu.Portal>
+                    </DropdownMenu.Sub>
                   )}
-                >
-                  <button
-                    type="button"
-                    disabled={Boolean(reason)}
-                    onKeyDown={moveAmongRows}
-                  >
-                    <span className="flex shrink-0">{machineIcon(machine)}</span>
-                    <span className="min-w-0 max-w-[48%] shrink-0 truncate font-medium">{machine.name}</span>
-                    <span
-                      className={cn(SECOND_LINE_CLASS, reason ? "text-[var(--kit-warn)]" : "text-muted-fg/60")}
-                      title={secondLine ?? undefined}
-                    >
-                      {machine.detailPending && !secondLine ? "\u00a0" : secondLine ?? fallbackLine(machine)}
-                    </span>
-                    {/* The check keeps its place when not shown, so names never shift. */}
-                    <span className="flex w-[11px] shrink-0 justify-end">
-                      <DropdownMenu.ItemIndicator>
-                        <Check size={11} weight="bold" className="shrink-0" aria-hidden />
-                      </DropdownMenu.ItemIndicator>
-                    </span>
-                  </button>
-                </DropdownMenu.RadioItem>
-              );
-              // Every row keeps the same wrapper whether or not it has a
-              // reason: swapping the element type remounted the row (and
-              // dropped keyboard focus) each time a reason came or went.
-              return (
-                <div key={machine.id} className="contents">
-                  {index === connectRowsAt ? renderConnectRows() : null}
-                  {machine.separatorBefore ? <DropdownMenu.Separator className="my-1 h-px bg-fg/[0.06]" /> : null}
-                  <SmartTooltip
-                    forceEnabled={Boolean(reason)}
-                    wrapperStyle={{ display: "flex", width: "100%" }}
-                    content={{ label: machine.name, description: reason ?? "" }}
-                  >
-                    {row}
-                  </SmartTooltip>
                 </div>
-              );
-            })}
-            {connectRowsAt === machines.length ? renderConnectRows() : null}
+              </div>
+            ) : null}
+            {otherClouds.map(renderMachine)}
           </DropdownMenu.RadioGroup>
-          {onOffload && offloadTargets.length > 0 && (
-            <DropdownMenu.Sub>
-              <DropdownMenu.Separator className="my-1 h-px bg-fg/[0.06]" />
-              <DropdownMenu.SubTrigger className={cn(MENU_ITEM_CLASS, ROW_CLASS, "py-1.5")}>
-                <ArrowSquareOut size={12} className="shrink-0 text-muted-fg" aria-hidden />
-                <span className="flex flex-1 flex-col">
-                  Offload work to…
-                  <span className="text-[10px] text-muted-fg">Keep chat here, run tasks elsewhere</span>
-                </span>
-                <span aria-hidden="true">›</span>
-              </DropdownMenu.SubTrigger>
-              <DropdownMenu.Portal container={portalContainer ?? undefined}>
-                <DropdownMenu.SubContent
-                  sideOffset={6}
-                  collisionPadding={8}
-                  style={{ zIndex: portalContainer ? Z_LAYERS.dialogPopover : Z_LAYERS.popover }}
-                  className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "min-w-48 p-1 font-sans text-[11px] text-fg/82")}
-                >
-                  {offloadTargets.map(target => (
-                    <DropdownMenu.Item key={target.token} className={cn(MENU_ITEM_CLASS, ROW_CLASS)}
-                      onSelect={() => onOffload(target.token, target.name)}>
-                      {target.name}
-                    </DropdownMenu.Item>
-                  ))}
-                </DropdownMenu.SubContent>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Sub>
-          )}
           {showSettingsFooter ? (
             <MenuSettingsFooter variant="dropdown" entryId="machines.list" label="Manage computers…" />
           ) : null}

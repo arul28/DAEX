@@ -5,8 +5,6 @@
  * page's machine.
  */
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ShieldCheck } from "@phosphor-icons/react";
-import { Banner } from "../../ui/notice/Banner";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { isUnsupportedAdeActionError } from "../../../../shared/codedError";
 import { isProviderLoginLive, type OpenProjectBinding } from "../../../../shared/types";
@@ -309,7 +307,10 @@ function AccountSignInSheet({
   const expectedAccount = existingInstance?.account?.email?.trim() || expectedEmail?.trim() || null;
   const signedInEmail = signedInAs?.trim() || null;
   const wrongAccount = phase === "success" && signInAccountMismatch(expectedAccount, signedInEmail);
-  const title = resuming ? `Sign in to ${existingName ?? providerLabel}` : `Add a ${providerLabel} account`;
+  // The header already names the target computer on a remote sign-in.
+  const title = phase === "form"
+    ? isThisMachine ? "Add a new account to this computer" : "Add a new account"
+    : resuming ? `Sign in to ${existingName ?? providerLabel}` : `Add a ${providerLabel} account`;
   const host = linkHost(login?.url ?? null);
 
   const stage: SignInStage = phase === "form"
@@ -359,31 +360,24 @@ function AccountSignInSheet({
           ) : null,
         }
       : null,
-    form: (
-      <>
-      {useOn ? (
-        <UseItOn
-          computers={useOn}
-          off={notOn}
-          onToggle={(id) => setNotOn((current) => {
-            const next = new Set(current);
-            if (!next.delete(id)) next.add(id);
-            return next;
-          })}
-        />
-      ) : null}
-      <Banner
-        layout="inline"
-        model={{
-          id: "account-sign-in-hint",
-          tone: "neutral",
-          icon: <ShieldCheck size={15} />,
-          title: "Your other accounts stay signed in",
-          detail: `Next, ${providerLabel} opens its sign-in page in your browser. Pick ${expectedEmail ?? "the account you want"} there before you approve. The account shows as its email once signed in, and its login is saved for it only.`,
-        }}
-      />
-      </>
+    accountNote: (
+      <p className="m-0 text-[12px] leading-[17px] text-muted-fg [overflow-wrap:anywhere] text-pretty">
+        {expectedAccount
+          ? <>Pick <span data-ph-mask="">{expectedAccount}</span> when {providerLabel} opens.</>
+          : `${providerLabel} opens in your browser so you can pick an account.`}
+      </p>
     ),
+    form: useOn ? (
+      <UseItOn
+        computers={useOn}
+        off={notOn}
+        onToggle={(id) => setNotOn((current) => {
+          const next = new Set(current);
+          if (!next.delete(id)) next.add(id);
+          return next;
+        })}
+      />
+    ) : null,
   };
 
   if (terminalId) return (

@@ -3024,7 +3024,7 @@ struct WorkNewChatScreen: View {
       }
     }
     let second = folders?.second ?? []
-    let machines = (options.filter(\.isCloud) + options.filter { !$0.isCloud }).flatMap { option in
+    let machines = options.flatMap { option in
       let isSelected = option.machineKey == selectedMachineKey && copyFirst == nil
       let detail: String? = if let refusal = option.refusal {
         refusal

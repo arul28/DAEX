@@ -78,6 +78,8 @@ export type SignInSheetView = {
   error?: string | null;
   /** The link to the machine is temporarily reconnecting while the sign-in stays alive. */
   reconnecting?: boolean;
+  /** Replaces the default account reminder for flows with their own guidance. */
+  accountNote?: React.ReactNode;
   /** The question asked before the sign-in starts. */
   form?: React.ReactNode;
 };
@@ -219,7 +221,7 @@ export function SignInSheetFrame({
       ) : null}
       {view.stage === "form" ? view.form : null}
       {view.stage === "form" || running ? (
-        <SignInAccountNote providerLabel={providerLabel} expectedAccount={view.expectedAccount} />
+        view.accountNote ?? <SignInAccountNote providerLabel={providerLabel} expectedAccount={view.expectedAccount} />
       ) : null}
       {running || view.stage === "done" ? (
         <SignInSteps stage={view.stage} approveLabel={view.approveLabel} startHint={view.startHint}>

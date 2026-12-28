@@ -179,12 +179,14 @@ struct ProviderAccountSignInSheet: View {
 
   private var login: ProviderAccountLogin? { controller.login }
   private var account: ProviderAccount { controller.account }
+  private var machineName: String? {
+    (authHost as? MachineConnection)?.hostName ?? (authHost as? SyncService)?.hostName
+  }
 
   @ViewBuilder var body: some View {
     if account.provider == "claude" {
       if let authHost {
-        let machineName = (authHost as? MachineConnection)?.hostName ?? (authHost as? SyncService)?.hostName ?? "This computer"
-        ClaudeTerminalSignInSheet(host: authHost, machineName: machineName, instanceId: account.id,
+        ClaudeTerminalSignInSheet(host: authHost, machineName: machineName ?? "This computer", instanceId: account.id,
                                   expectedEmail: account.account?.email, onSignedIn: onDone)
       } else {
         Text("Connect to this computer to sign in.")
@@ -252,21 +254,32 @@ struct ProviderAccountSignInSheet: View {
 
   // MARK: Pieces
 
+  private var addingAccount: Bool { !account.isMachineLogin && !account.hasLogin && account.email == nil }
+
+  private var accountTitle: String {
+    if addingAccount {
+      if let machineName, !streamerMode { return "Add a new account on \(machineName)" }
+      return "Add a new account to this computer"
+    }
+    return streamerMode ? StreamerMode.hidden : account.displayName
+  }
+
   private var header: some View {
-    VStack(spacing: 10) {
-      VStack(spacing: 6) {
-        Text(streamerMode ? StreamerMode.hidden : account.displayName)
-          .font(.title3.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-        HStack(spacing: 5) {
-          WorkProviderBareLogo(provider: account.provider, fallbackSymbol: "sparkles", tint: ADEColor.textSecondary, size: 12)
-          Text(controller.provider.title)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-        }
+    VStack(spacing: 6) {
+      Text(accountTitle)
+        .multilineTextAlignment(.center)
+        .font(.title3.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+      HStack(spacing: 5) {
+        WorkProviderBareLogo(provider: account.provider, fallbackSymbol: "sparkles", tint: ADEColor.textSecondary, size: 12)
+        Text(controller.provider.title)
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
       }
-      Text(controller.provider.signInSubtitle)
-        .font(.footnote)
+      Text(addingAccount || account.email != nil
+        ? providerSignInAccountNote(provider: account.provider, expected: streamerMode ? nil : account.email)
+        : controller.provider.signInSubtitle)
+        .font(.caption)
         .foregroundStyle(ADEColor.textSecondary)
         .multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)

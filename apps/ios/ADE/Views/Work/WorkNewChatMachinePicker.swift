@@ -619,9 +619,7 @@ struct WorkRunOnRow: Identifiable, Equatable {
   var staysOpen = false
 }
 
-/// Where the chat runs: DAEX Cloud, with the new computer's size inside its
-/// row, then every computer, one under the other with a check on the one in
-/// use. The arrow after the sizes opens the full list (Linux or Mac, X-Large).
+/// Offloading inserts a mention and leaves the selected computer alone.
 struct WorkOffloadTarget: Identifiable {
   let name: String
   let token: String
@@ -637,45 +635,22 @@ struct WorkRunOnSheet: View {
   var onOffload: (WorkOffloadTarget) -> Void = { _ in }
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var colorScheme
   @State private var contentHeight: CGFloat = 320
   @State private var showsAllSizes = false
 
   var body: some View {
     NavigationStack {
       ScrollView {
-        ADESettingsRows {
-          ForEach(rows) { row in
-            VStack(alignment: .leading, spacing: 0) {
-              rowButton(row)
-              if row.isCloud, row.isSelected, let computer {
-                CloudSizeChips(choice: computer, onShowAll: { showsAllSizes = true })
-                  .padding(.leading, ADEKit.inset + 36)
-                  .padding(.trailing, ADEKit.inset)
-                  .padding(.bottom, 12)
-              }
+        VStack(spacing: 10) {
+          if offloadTargets.isEmpty {
+            ADESettingsRows { ForEach(rows) { machineRow($0) } }
+          } else {
+            let computers = rows.filter { !$0.isCloud }
+            if !computers.isEmpty {
+              ADESettingsRows { ForEach(computers) { machineRow($0) } }
             }
-            .background(row.isSelected ? ADEColor.accent.opacity(0.10) : Color.clear)
-          }
-          if !offloadTargets.isEmpty {
-            Menu {
-              ForEach(offloadTargets) { target in
-                Button(target.name) {
-                  onOffload(target)
-                  dismiss()
-                }
-              }
-            } label: {
-              HStack(spacing: 12) {
-                Image(systemName: "arrow.up.forward.square")
-                VStack(alignment: .leading, spacing: 2) {
-                  Text("Offload work to…").font(.subheadline.weight(.medium))
-                  Text("Keep chat here, run tasks elsewhere").font(.caption).foregroundStyle(ADEColor.textSecondary)
-                }
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption)
-              }
-              .padding(.horizontal, ADEKit.inset).padding(.vertical, 10)
-            }
+            cloudSection
           }
         }
         .padding(.horizontal, 16)
@@ -711,6 +686,69 @@ struct WorkRunOnSheet: View {
     .adeInspectable("Work.RunOn")
   }
 
+  private func machineRow(_ row: WorkRunOnRow) -> some View {
+    VStack(alignment: .leading, spacing: 0) {
+      rowButton(row)
+      if row.isCloud, row.isSelected, let computer {
+        CloudSizeChips(choice: computer, onShowAll: { showsAllSizes = true })
+          .padding(.leading, ADEKit.inset + 36)
+          .padding(.trailing, ADEKit.inset)
+          .padding(.bottom, 12)
+      }
+    }
+    .background(row.isSelected ? ADEColor.accent.opacity(0.10) : Color.clear)
+  }
+
+  private var cloudSection: some View {
+    VStack(spacing: 0) {
+      if let cloud = rows.first(where: \.isCloud) {
+        machineRow(cloud)
+        ADESettingsHairline()
+      }
+      Menu {
+        ForEach(offloadTargets) { target in
+          Button(target.name) {
+            onOffload(target)
+            dismiss()
+          }
+        }
+      } label: {
+        HStack(spacing: 12) {
+          Image(systemName: "icloud.and.arrow.up")
+            .font(.system(size: 17))
+            .foregroundStyle(ADEColor.accentText)
+            .frame(width: 24)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Offload work to…").font(.body.weight(.medium)).foregroundStyle(ADEColor.textPrimary)
+            Text("Run tasks elsewhere").font(.footnote).foregroundStyle(ADEColor.textSecondary)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          Image(systemName: "chevron.right")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 10)
+        .frame(minHeight: 54)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+    }
+    .background {
+      TextingSky(image: "TextingSkyStrip")
+        .overlay {
+          LinearGradient(
+            colors: colorScheme == .dark
+              ? [settingsProviderHexColor(0x100E1C).opacity(0.68), settingsProviderHexColor(0x131022).opacity(0.84)]
+              : [Color.white.opacity(0.80), Color.white.opacity(0.90)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+          )
+        }
+        .allowsHitTesting(false)
+    }
+    .adeKitCard(padding: nil)
+  }
+
   private func rowButton(_ row: WorkRunOnRow) -> some View {
     Button {
       onPick(row)
@@ -723,7 +761,7 @@ struct WorkRunOnSheet: View {
           .frame(width: 24)
         VStack(alignment: .leading, spacing: 2) {
           Text(row.name)
-            .font(.body.weight(row.isSelected ? .semibold : .regular))
+            .font(.body.weight(row.isSelected ? .semibold : row.isCloud ? .medium : .regular))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(1)
           if let computer, row.isCloud, row.isSelected, row.detail == nil {
