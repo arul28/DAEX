@@ -511,7 +511,7 @@ jobs:
             function runUpload(file) {
               return new Promise((resolve) => {
                 const child = spawn("gh", ["release", "upload", tag, file, "--repo", repo, "--clobber"], {
-                  stdio: ["ignore", "pipe", "pipe"],
+                  stdio: ["ignore", "ignore", "pipe"],
                 });
                 let stderr = "";
                 child.stderr.on("data", (chunk) => { stderr += chunk; });

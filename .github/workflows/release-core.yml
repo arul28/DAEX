@@ -335,6 +335,7 @@ jobs:
       # of holding up macOS/Windows/Linux builds on the critical path.
       - name: Upload JS source maps for async upload
         if: ${{ !inputs.windows_proof }}
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: ade-js-sourcemaps-${{ inputs.release_tag }}
@@ -355,6 +356,7 @@ jobs:
       - build-js-layers
     if: ${{ !inputs.windows_proof }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
