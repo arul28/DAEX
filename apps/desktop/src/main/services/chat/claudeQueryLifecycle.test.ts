@@ -145,7 +145,7 @@ import * as claudeAgentSdk from "@anthropic-ai/claude-agent-sdk";
 import * as sentry from "../../../shared/sentry/capture";
 import { getProviderRuntimeHealth, resetProviderRuntimeHealth } from "../ai/providerRuntimeHealth";
 import { registerComposioAppsWarm } from "../composio/composioAppsCache";
-import { mcpOAuthVaultKey, type McpRegistryServer } from "../../../shared/mcpRegistry";
+import { mcpOAuthVaultKey, mcpSecretVaultKey, type McpRegistryServer } from "../../../shared/mcpRegistry";
 import { createAgentChatService } from "./agentChatService";
 import type { ClaudeSubprocessReaper } from "./claudeSubprocessReaper";
 import type { AgentChatStopMode } from "../../../shared/chatStopModes";
@@ -701,6 +701,9 @@ describe("Claude query lifecycle", () => {
     const docs: McpRegistryServer = {
       name: "docs", connectionId: "conn_docs", transport: "http", url, envNames: [], headerNames: [], enabled: true,
     };
+    const keyed: McpRegistryServer = {
+      name: "keyed", connectionId: "conn_keyed", transport: "http", url: "https://keyed.example/mcp", envNames: [], headerNames: ["X-API-Key"], enabled: true,
+    };
     const blockedNative: McpRegistryServer = {
       name: "scoped", transport: "http", url: "https://scoped.example/mcp", envNames: [], headerNames: [], enabled: true,
       projects: { mode: "only", projects: ["repo:github.com/acme/other"], personalChats: false },
@@ -714,7 +717,7 @@ describe("Claude query lifecycle", () => {
     );
     fs.writeFileSync(path.join(machineAdeHome, "account-settings.json"), JSON.stringify({
       accountUserId: "user_a",
-      settings: { "all\u0000mcp.servers": { value: [docs, blockedNative] } },
+      settings: { "all\u0000mcp.servers": { value: [docs, keyed, blockedNative] } },
     }));
     const vault = new Map<string, string>();
     const token = (accessToken: string, signedInAt: string, expiresAt = "2099-01-01T00:00:00.000Z") => JSON.stringify({
@@ -723,7 +726,9 @@ describe("Claude query lifecycle", () => {
       resource: url, signedInAt,
     });
     const tokenKey = mcpOAuthVaultKey(docs);
+    const apiKeyVault = mcpSecretVaultKey(keyed, "header", "X-API-Key");
     vault.set(tokenKey, token("access-1", "2026-12-01T00:00:00.000Z"));
+    vault.set(apiKeyVault, "secret-1");
     const startCount = () => vi.mocked(claudeAgentSdk.query).mock.calls.length + vi.mocked(claudeAgentSdk.startup).mock.calls.length;
     // The process stays open between turns, as a live one does.
     claudeSdk.holdOpen = true;
@@ -765,6 +770,13 @@ describe("Claude query lifecycle", () => {
     vault.set(tokenKey, token("access-3", "2026-12-02T00:00:00.000Z"));
     expect(service.mcpRegistryChatStatus(id)).toMatchObject({
       missing: ["docs"], changed: ["docs"], removed: [], needsSignIn: [],
+    });
+
+    // Deleting a server's required secret genuinely removes it from the chat
+    // so the refresh chip and pre-turn restart revoke the old credential.
+    vault.delete(apiKeyVault);
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject({
+      missing: ["docs"], changed: ["docs"], removed: ["keyed"], needsSignIn: [],
     });
   });
 

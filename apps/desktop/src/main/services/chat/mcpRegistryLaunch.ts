@@ -335,15 +335,14 @@ export type McpRegistryLaunch = {
    */
   ownKeyed: string[];
   /**
-   * Registry servers switched on for this chat's scope, before credential or
-   * transport filtering. Null when the registry cache could not be read (a
-   * transient settings blip): a chat then must not mistake an omitted server
-   * for a removed one.
+   * False when the registry cache could not be read (a transient settings
+   * blip): a chat then must not mistake an omitted server for a removed one
+   * or a previously-blocked native server for a newly-enabled one.
    */
-  enabled: string[] | null;
+  registryReadable: boolean;
 };
 
-const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [], ownKeyed: [], enabled: null };
+const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [], ownKeyed: [], registryReadable: false };
 
 /**
  * The stable identity of the OAuth sign-in `mcpRegistryToCallerServers` injects
@@ -391,21 +390,19 @@ export function resolveMcpRegistryForLaunch(args: {
   };
   const registryReadable = Boolean(cached && off);
   if (!cached?.servers.length || !off) {
-    const enabled = registryReadable ? [] : null;
-    if (!includeDaexApps) return { ...NONE, enabled };
+    if (!includeDaexApps) return { ...NONE, registryReadable };
     return {
       servers: { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(args.cliCommand, bridgeScope) },
       missing: [],
       unsupported: [],
       withheld: [],
       ownKeyed: [],
-      enabled,
+      registryReadable,
     };
   }
   const { servers: all } = cached;
   const blockedTransports: readonly string[] = support.unsupportedTransports;
   const active = all.filter((server) => mcpRegistryState(server, off, launchScope) === "on");
-  const enabled = active.map((server) => server.name);
   const unsupported = active.filter((server) => blockedTransports.includes(server.transport)).map((server) => server.name);
   const deliverable = active.filter((server) => !blockedTransports.includes(server.transport));
   const now = Date.now();
@@ -425,7 +422,7 @@ export function resolveMcpRegistryForLaunch(args: {
       });
     }
   }
-  return { servers, bindings, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed, enabled };
+  return { servers, bindings, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed, registryReadable };
 }
 
 /**

@@ -16118,8 +16118,8 @@ export function createAgentChatService(args: {
   const registryMcpServersForChat = (managed: ManagedChatSession): {
     servers: CallerMcpServers; gaps: string[]; withheld: string[]; ownKeyed: string[];
     bindings?: McpRegistryLaunch["bindings"];
-    /** Null when the registry cache could not be read; never report removals then. */
-    enabled: string[] | null;
+    /** False when the registry cache could not be read; never report removals or native-block diffs then. */
+    registryReadable: boolean;
   } | null => {
     const adeHome = args.machineAdeHome?.trim();
     if (!adeHome) return null;
@@ -16138,7 +16138,7 @@ export function createAgentChatService(args: {
         gaps: [],
         withheld: [],
         ownKeyed: [],
-        enabled: [],
+        registryReadable: true,
       };
     }
     // The real vault reader: a server held back for a missing sign-in must
@@ -16157,7 +16157,7 @@ export function createAgentChatService(args: {
       gaps: mcpRegistryLaunchNotices(registry),
       withheld: registry.withheld.map((entry) => entry.server),
       ownKeyed: registry.ownKeyed,
-      enabled: registry.enabled,
+      registryReadable: registry.registryReadable,
     };
   };
 
@@ -16267,13 +16267,14 @@ export function createAgentChatService(args: {
       }).map(([name]) => name),
     ])].filter((name) => !callerOwns(name)).sort();
     const target = chatMcpTarget(managed);
-    // A server still switched on for this chat that is absent from `current`
-    // was withheld (its sign-in ran out, or the vault couldn't answer for a
-    // moment), not removed. An unreadable registry cache says nothing either,
-    // including for previously-blocked provider-native servers.
-    const enabledServers = registry?.enabled ? new Set(registry.enabled) : null;
+    // An unreadable registry cache proves nothing — suppress both removals and
+    // native-block diffs. A server withheld for browser sign-in is surfaced via
+    // `needsSignIn`, not `removed`; missing secrets, unsupported transports, or
+    // disabled/deleted servers genuinely leave the chat and still report removed.
+    const registryReadable = registry?.registryReadable === true;
+    const withheldServers = new Set(registry?.withheld ?? []);
     // Nothing off now or at launch — or unreadable registry cache: no config file to diff.
-    const native = enabledServers !== null && (target.blocked || launched.blocked.size)
+    const native = registryReadable && (target.blocked || launched.blocked.size)
       ? chatUserMcp.nativeServers(target)
       : [];
     // A server the person turned off in the provider's own config runs in
@@ -16283,7 +16284,7 @@ export function createAgentChatService(args: {
     const removed = [...new Set([
       ...[...launched.passed].filter((name) => {
         if (Object.hasOwn(current, name)) return false;
-        return enabledServers !== null && !enabledServers.has(name);
+        return registryReadable && !withheldServers.has(name);
       }),
       ...switchedOff,
     ])].filter((name) => !callerOwns(name)).sort();
