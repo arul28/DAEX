@@ -137,15 +137,10 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
     const shownElsewhere = prefetched || isDeferredSend;
     return { answer: noFill, state: "answer", claimedAt, ...prefetchMeta, ...deferredMeta, ...(shownElsewhere ? { shownElsewhere: true as const } : {}) };
   }
-  // An unshown saved ad older than Gravity's 1-hour impression window would have its impression rejected.
-  // - Prefetched / server-saved cards (`prefetched`: zero proofs/marks written yet) signal `expired_unshown`
-  //   so the caller atomically discards the row and fetches a fresh ad from Gravity.
-  // - Unshown `send` cards (`!prefetched`: turn's single already-counted request and target binding) stay in D1
-  //   for dedup/timed-turn/stopped-turn checks, and suppress the stale ad (`no_fill`) without re-asking Gravity.
-  if (row.shown_by === "" && now - row.created_at > UNSHOWN_AD_TTL_MS) {
-    return prefetched
-      ? { answer: noFill, state: "expired_unshown", claimedAt }
-      : { answer: noFill, state: "answer", claimedAt, ...deferredMeta };
+  // An unshown prefetched ad older than Gravity's 1-hour impression window would have its impression rejected.
+  // Signal `expired_unshown` regardless of format so the caller atomically discards the row and fetches a fresh ad.
+  if (prefetched && row.shown_by === "" && now - row.created_at > UNSHOWN_AD_TTL_MS) {
+    return { answer: noFill, state: "expired_unshown", claimedAt };
   }
   const rowFormat = (row.format ?? "below_reply") as CloudSponsoredFormat;
   const sameFormat = rowFormat === format;
@@ -165,6 +160,12 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
     } else if (elsewhere) {
       return { answer: noFill, state: "answer", claimedAt, ...nonOwnerDeferredElsewhere };
     }
+  }
+  // Unshown `send` cards (`!prefetched`: turn's single already-counted request and target binding) stay in D1
+  // for dedup/timed-turn/stopped-turn checks, and suppress the stale ad (`no_fill`) without re-asking Gravity.
+  // Checked after the incompatible-placement ownership checks above so non-owning placements keep `shownElsewhere`.
+  if (unshown && now - row.created_at > UNSHOWN_AD_TTL_MS) {
+    return { answer: noFill, state: "answer", claimedAt, ...deferredMeta };
   }
   let ad: CloudSponsoredAd;
   try {

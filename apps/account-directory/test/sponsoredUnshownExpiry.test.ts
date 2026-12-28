@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "../src/cloud/contract";
+import { CLOUD_FREE_MODELS_TERMS_VERSION, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "../src/cloud/contract";
 import { askFreeModelCoverage } from "../src/cloud/gravity";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { readCloudSettings } from "../src/cloud/settings";
@@ -161,6 +161,25 @@ describe("unshown saved-ad 55-minute expiry (Gravity 1-hour impression limit)", 
     expect((await ask({ turnId: "t-send" })).ad).toBeNull();
     expect(gravityCalls).toBe(afterSeed);
     expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ? and turn_id = 't-send'", OWNER)).toHaveLength(1);
+
+    // Expired deferred-target Send card read by an incompatible placement (`inline`) preserves `shownElsewhere`
+    // so the non-owning placement does not consume the turn's single billing proof before the owning surface reads it.
+    Object.assign(harness.env, { GRAVITY_INFERENCE_KEY: "gr_inf_test", GRAVITY_INFERENCE: "all" });
+    setting("gravity_inference", "testers");
+    harness.insert("cloud_sponsored_testers", { user_id: OWNER, added_at: t0 });
+    harness.insert("cloud_free_model_consent", { user_id: OWNER, consent: "granted", email_hash: "f".repeat(64), decided_at: t0, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
+    harness.insert("cloud_free_model_chats", { user_id: OWNER, chat_id: "chat-fm-deferred", first_at: clock, last_at: clock, requests: 1 });
+    harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-fm-deferred", instance_id: INSTANCE, r2_key: "chats/fm", updated_at: clock });
+    harness.insert("cloud_sponsored_turns", {
+      user_id: OWNER, chat_id: "chat-fm-deferred", turn_id: "t-deferred-send",
+      ad_json: JSON.stringify({ brand: "Neon", title: "Neon", body: "Postgres", clickUrl: "https://api.trygravity.ai/click/d", impUrl: "https://api.trygravity.ai/imp/d", url: "https://neon.tech" }),
+      reason: "send_deferred_targets", created_at: t0, format: "below_reply", placement_id: "ade-desktop-below", shown_by: "", hidden_at: null,
+    });
+    expect(await ask({ chatId: "chat-fm-deferred", turnId: "t-deferred-send", format: "inline", instanceId: null, freeModels: true })).toEqual({ ad: null, reason: "no_fill" });
+    expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ? and turn_id = 't-deferred-send'", OWNER)).toEqual([]);
+    expect(await ask({ chatId: "chat-fm-deferred", turnId: "t-deferred-send", format: "below_reply", freeModels: true })).toEqual({ ad: null, reason: "no_fill" });
+    expect(harness.rows("select turn_id, instance_id from cloud_ad_proofs where user_id = ? and turn_id = 't-deferred-send'", OWNER))
+      .toEqual([{ turn_id: "t-deferred-send", instance_id: INSTANCE }]);
 
     const pruneAt = new Date(t0 + 2 * HOUR);
     pruneAt.setUTCMinutes(23, 0, 0);
