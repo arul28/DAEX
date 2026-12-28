@@ -408,9 +408,9 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
           const saved = await deps.chatRoute(where.projectId, chatId).catch(() => null);
           const provider = message.provider ?? saved?.provider;
           if (!provider) return { kind: "failed", error: "This chat is not on its computer any more. Send the message again." };
-          // As at boot, a Claude SDK chat must pass the host's API route check.
+          // As at boot, Claude and Codex SDK chats must pass the host's API route check.
           // Signing in to a subscription can never unblock that chat.
-          if (!deps.signIn || provider === "claude") return { kind: "go" };
+          if (!deps.signIn || provider === "claude" || provider === "codex") return { kind: "go" };
           const modelId = message.modelId ?? saved?.modelId ?? null;
           const waited = await holdFor("chat_message_sign_in", SIGN_IN_WAIT_MS + 10 * 60_000, () => waitForSignIn(deps.signIn!, provider, {
             route: saved?.provider === provider ? {

@@ -40,7 +40,7 @@ import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
 import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
-import { routeAccountSignIns } from "./accountSignIns";
+import { hasSavedCloudSignInKey, routeAccountSignIns } from "./accountSignIns";
 import { apiConnectionPath, routeApiConnections } from "./apiConnections";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
@@ -3665,6 +3665,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
       const account = await loadAccount(env, userId, ctx.now);
       return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
     },
+    hasSavedCodexKey: async () => hasSavedCloudSignInKey(env, request.headers.get("authorization"), "codex"),
     wakeComputer: provider
       ? async (computer, options) => {
         const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {

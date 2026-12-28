@@ -393,11 +393,17 @@ func settingsMachineCanManageAccounts(
 /// then flat sections with hairlines (Screen, Updates, Projects, System, Memory,
 /// AI accounts, Details). Disconnect and destructive actions live in the toolbar
 /// management menu. Shared by live pages and DEBUG previews.
+private struct MachineTerminalSignInItem: Identifiable {
+  let id = UUID()
+  let provider: String
+  let host: ProviderAccountsHost
+}
+
 struct SettingsMachinePageContent<Screens: View>: View {
   let machine: SettingsMachine
   var isCloud = false
   var syncService: SyncService? = nil
-  @State private var terminalSignInProvider: String? = nil
+  @State private var terminalSignIn: MachineTerminalSignInItem? = nil
 
   private var claudeHost: ProviderAccountsHost? {
     guard let key = machine.machineKey else { return nil }
@@ -472,18 +478,10 @@ struct SettingsMachinePageContent<Screens: View>: View {
               WorkProviderLogo(provider: signInProvider, tint: providerTint(signInProvider), size: 22)
               Text(signInProvider == "codex" ? "Codex" : "Claude")
               Spacer()
-              Button(signedIn ? "Sign in again" : "Sign in") { terminalSignInProvider = signInProvider }
-                .buttonStyle(ADEKitButtonStyle())
-            }
-          }
-          .sheet(isPresented: Binding(
-            get: { terminalSignInProvider != nil },
-            set: { if !$0 { terminalSignInProvider = nil } }
-          )) {
-            if let signInProvider = terminalSignInProvider {
-              ClaudeTerminalSignInSheet(provider: signInProvider, host: claudeHost, machineName: machine.title) { _ in
-                Task { await onRefresh?() }
+              Button(signedIn ? "Sign in again" : "Sign in") {
+                terminalSignIn = MachineTerminalSignInItem(provider: signInProvider, host: claudeHost)
               }
+              .buttonStyle(ADEKitButtonStyle())
             }
           }
         }
@@ -531,6 +529,11 @@ struct SettingsMachinePageContent<Screens: View>: View {
     }
     .refreshable {
       if let onRefresh { await onRefresh() }
+    }
+    .sheet(item: $terminalSignIn) { item in
+      ClaudeTerminalSignInSheet(provider: item.provider, host: item.host, machineName: machine.title) { _ in
+        Task { await onRefresh?() }
+      }
     }
     .onChange(of: machine.id) { _, _ in
       showsMachineDetails = false

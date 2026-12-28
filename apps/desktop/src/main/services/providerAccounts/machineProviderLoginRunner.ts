@@ -21,7 +21,7 @@ export function claudeTerminalConfigHome(id?: string | null): string | undefined
 
 export function codexTerminalConfigHome(id?: string | null): string {
   const store = getMachineProviderInstanceStore();
-  if (id == null || id === "codex") return store.getDefault("codex").configHome;
+  if (id == null) return store.getDefault("codex").configHome;
   const instance = store.get(id);
   if (!instance || instance.provider !== "codex" || instance.id !== id) {
     throw new Error("This Codex account is no longer available.");
@@ -60,10 +60,11 @@ export async function refreshClaudeTerminalLogin(configHome?: string): Promise<v
 
 export async function refreshCodexTerminalLogin(configHome?: string): Promise<void> {
   const store = getMachineProviderInstanceStore();
-  const defaultHome = store.getDefault("codex").configHome;
-  const instanceId = configHome && !pathsEqual(configHome, defaultHome)
-    ? store.list("codex").find(item => pathsEqual(item.configHome, configHome))?.id
-    : "codex";
+  const matched = configHome
+    ? store.list("codex").find(item => pathsEqual(item.configHome, configHome))
+    : store.getDefault("codex");
+  const base = store.get("codex");
+  const instanceId = matched?.id ?? (configHome && base && pathsEqual(configHome, base.configHome) ? "codex" : undefined);
   if (!instanceId) return;
   await recheckSignedOutLogins({ provider: "codex", instanceId, afterLogin: true }).catch(() => []);
   await store.refreshAccounts("codex", instanceId);

@@ -17,6 +17,7 @@
  */
 import { useCallback, useRef, useState } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary, TerminalSignInNeed } from "../../../shared/types";
+import { isClaudePassAccountId } from "../../../shared/types/providerLogins";
 import { machineIdForBinding, THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import { LAUNCH_PROFILE_TITLE } from "../../../shared/cliLaunch";
@@ -27,6 +28,7 @@ import { plainErrorText } from "../../lib/plainError";
 import { ProviderSignInCardHolder, ProviderSignInStrip } from "../chat/ProviderSignInSlot";
 import { ChatSignInCard } from "../chat/ProviderLoginRecoveryCards";
 import { providerSettingsEntryId } from "../chat/ProviderSignInCard";
+import { ProviderTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
 import { Banner } from "../ui/notice/Banner";
 import { BRAND } from "../../../shared/brand";
 
@@ -52,6 +54,7 @@ export function CliSignInSlot({
   const sessionId = session.id;
   // Per wait: a new wait (another reason, a new launch) starts from its own state.
   const [openedKey, setOpenedKey] = useState<string | null>(null);
+  const [terminalSheetKey, setTerminalSheetKey] = useState<string | null>(null);
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
@@ -87,7 +90,11 @@ export function CliSignInSlot({
   const secondary = need.reason === "no-login"
     ? { label: "Open anyway", onClick: () => void release(key, "open-anyway"), disabled: busy }
     : { label: `Continue in ${label}`, onClick: () => void release(key, "open-anyway"), disabled: busy };
-  const instanceId = session.resumeMetadata?.launch?.instanceId?.trim() || session.resumeMetadata?.instanceId?.trim() || null;
+  const rawInstanceId = session.resumeMetadata?.launch?.instanceId?.trim() || session.resumeMetadata?.instanceId?.trim() || null;
+  const sessionMatchesNeed = !session.resumeMetadata?.provider || session.resumeMetadata.provider === need.provider;
+  const instanceId = sessionMatchesNeed && !isClaudePassAccountId(rawInstanceId) ? rawInstanceId : null;
+  const directTerminalSignIn = !runsHere && (need.provider === "claude" || need.provider === "codex");
+  const terminalProvider = need.provider === "codex" ? "codex" : "claude";
 
   return (
     <div className="shrink-0 bg-[color:var(--chat-canvas-bg)] px-3 pb-3 pt-2" data-testid="cli-sign-in-slot" data-reason={need.reason}>
@@ -127,8 +134,24 @@ export function CliSignInSlot({
             provider={need.provider}
             machineName={machineName}
             runsHere={runsHere}
-            onSignIn={() => setOpenedKey(key)}
+            onSignIn={() => {
+              if (directTerminalSignIn) setTerminalSheetKey(key);
+              else setOpenedKey(key);
+            }}
             secondaryAction={secondary}
+          />
+        )}
+        {directTerminalSignIn && terminalSheetKey === key && (
+          <ProviderTerminalSignInSheet
+            provider={terminalProvider}
+            pin={binding}
+            machineName={machineName}
+            instanceId={instanceId}
+            fallbackToDefaultAccount
+            onClose={(ok) => {
+              setTerminalSheetKey(null);
+              if (ok) void release(key, "signed-in");
+            }}
           />
         )}
       </div>

@@ -5120,6 +5120,13 @@ export const CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY = "computer";
  */
 export const CLOUD_LAUNCH_ZEN_QUERY = "zenFreeModel";
 /**
+ * The query field a client sends on `/cloud/launches` calls when it can render
+ * the private terminal sign-in sheet for Codex (`?codexTerminal=1`). Without
+ * it, older clients receive `kind: "desktop"` instead of `kind: "terminal"`
+ * for Codex so they never show a hardcoded Claude sign-in sheet.
+ */
+export const CLOUD_LAUNCH_CODEX_TERMINAL_QUERY = "codexTerminal";
+/**
  * The reason a launch's own cleanup sends with its computer delete (every
  * desktop and CLI brain since server launches). The server refuses that delete
  * for a computer a cancel or a Retry kept (its `request_id` cleared): an app

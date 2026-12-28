@@ -1,7 +1,17 @@
-import { describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { runCloudBootLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
 import { createProviderReady, waitForSignIn } from "./cloudLaunchSignInWait";
 
-const logger = { info: () => {}, warn: () => {} };
+const LAUNCH = "8a1b2c3d-4e5f-4a6b-9c7d-0e1f2a3b4c5d";
+const logger = { info: vi.fn(), warn: vi.fn() };
+const signedInAccount = {
+  isSignedIn: () => true,
+  getStatus: async () => ({ signedIn: true, email: "a@b.test" }),
+} as unknown as CloudBootLaunchDeps["account"];
 
 describe("waitForSignIn: waits for initial provider-login sync before showing a sign-in card", () => {
   it("fails a missing Claude route before opening a billable sign-in wait", async () => {
@@ -94,5 +104,146 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
 
     expect(outcome).toEqual({ kind: "ready", waited: true });
     expect(shown).toEqual([expect.objectContaining({ kind: "terminal", provider, providerInstanceId: `${provider}-2`, jobId: null, url: null, needsPastedCode: false })]);
+  });
+});
+
+describe("Codex Cloud boot sign-in wait contracts", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-wait-"));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("isolates named secondary Codex accounts from ambient OPENAI_API_KEY", async () => {
+    const ready = createProviderReady(async () => [], {
+      HOME: dir,
+      ADE_HOME: path.join(dir, ".ade"),
+      CODEX_HOME: path.join(dir, ".codex"),
+      OPENAI_API_KEY: "sk-ambient-base-only",
+    });
+    expect(await ready("codex", { instanceId: "codex" })).toBe("ready");
+    expect(await ready("codex", { instanceId: "codex-2" })).toBe("missing");
+  });
+
+  it("awaits waitForProviderLoginSync('codex') on Codex SDK chat launches and passes synced storedKey", async () => {
+    let synced = false;
+    const syncCalls: string[] = [];
+    const started: Array<Record<string, any>> = [];
+    const reports: Array<Record<string, any>> = [];
+    const request = {
+      launchId: LAUNCH,
+      kind: "chat",
+      sizeId: "small",
+      project: { origin: "https://github.com/acme/app" },
+      lane: { id: "lane-codex-1", name: "Fix" },
+      chat: { provider: "codex", modelId: "openai/gpt-5.4", permissions: "default", prompt: "Fix it", messageId: "msg_1" },
+      launch: { kind: "chat", chat: { create: {}, message: { text: "Fix it" } } },
+    };
+    const api = {
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      reportLaunchStages: async (_id: string, body: Record<string, any>) => {
+        reports.push(body);
+        return {};
+      },
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "codexsdk01",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: signedInAccount,
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "proj-1", rootPath: dir }),
+      launches: async () => ({
+        start: async (args, beforeAgent) => {
+          const finalArgs = beforeAgent ? await beforeAgent(new AbortController().signal) : args;
+          started.push(finalArgs as Record<string, any>);
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      providerReady: async (_provider, opts) => {
+        if (!synced) return "missing";
+        opts?.useStoredKey?.("default");
+        return "ready";
+      },
+      waitForProviderLoginSync: async (provider) => {
+        syncCalls.push(provider);
+        synced = true;
+      },
+      sleep: async () => {},
+    });
+
+    expect(syncCalls).toEqual(["codex"]);
+    expect(reports.some((entry) => entry.state === "waiting_for_sign_in")).toBe(false);
+    expect(started[0]?.chat?.create?.credentialId).toBe("default");
+  });
+
+  it("refuses an unready mid-wait switch to Codex chat without reporting joined", async () => {
+    const reports: Array<Record<string, any>> = [];
+    let pollCount = 0;
+    const baseRequest = {
+      launchId: LAUNCH,
+      kind: "chat",
+      sizeId: "small",
+      project: { origin: "https://github.com/acme/app" },
+      lane: { id: "lane-codex-2", name: "Fix" },
+      chat: { provider: "cursor", modelId: "cursor/composer-2", permissions: "default", prompt: "Fix it", messageId: "msg_2" },
+      launch: { kind: "chat", chat: { create: {}, message: { text: "Fix it" } } },
+    };
+    let currentClock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => currentClock);
+    const api = {
+      launchStatus: async () => {
+        pollCount += 1;
+        return {
+          launchId: LAUNCH,
+          kind: "chat",
+          state: pollCount === 1 ? "joined" : "waiting_for_sign_in",
+          request: pollCount >= 3
+            ? { ...baseRequest, chat: { ...baseRequest.chat, provider: "codex", modelId: "openai/gpt-5.4" } }
+            : baseRequest,
+          stages: [],
+        };
+      },
+      reportLaunchStages: async (_id: string, body: Record<string, any>) => {
+        reports.push(body);
+        return {};
+      },
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "codexsw001",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: signedInAccount,
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "proj-1", rootPath: dir }),
+      launches: async () => ({
+        start: async (args, beforeAgent) => {
+          if (beforeAgent) await beforeAgent(new AbortController().signal);
+          throw new Error("should not start");
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      providerReady: async () => "missing",
+      sleep: async (ms) => { currentClock += Math.max(ms, 31_000); },
+    });
+
+    const waitIndex = reports.findIndex((entry) => entry.state === "waiting_for_sign_in");
+    expect(waitIndex).toBeGreaterThanOrEqual(0);
+    expect(reports.slice(waitIndex + 1).some((entry) => entry.state === "joined")).toBe(false);
+    expect(reports.some((entry) => entry.state === "failed" && /CLI session/i.test(String(entry.error ?? "")))).toBe(true);
   });
 });

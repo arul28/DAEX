@@ -42,7 +42,13 @@ import { providerBrand } from "../settings/providers/providerBrand";
 import { pinnedProviderInstances } from "../settings/providers/accounts/useProviderInstances";
 import { formatSignInFailureReport } from "../settings/providers/providerDiagnosticsReport";
 import { providerActionMessage } from "../settings/providers/providerErrorMessage";
-import { retryTransientSignInCall, useSignInPoll } from "../settings/providers/signInTransport";
+import {
+  ensureCloudSignInComputerAwake,
+  isCloudComputerAsleepOrBackoffError,
+  isCloudPinSleeping,
+  retryTransientSignInCall,
+  useSignInPoll,
+} from "../settings/providers/signInTransport";
 import {
   SignInAccountNote,
   SignInCodePanel,
@@ -235,6 +241,7 @@ function useProviderSignInFlow(args: {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [waking, setWaking] = useState(false);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const aliveRef = useRef(true);
@@ -347,15 +354,17 @@ function useProviderSignInFlow(args: {
     attemptOpenRef.current = true;
     setSubmitError(null);
     setReconnecting(false);
+    setWaking(false);
     setFlow({ ...IDLE, phase: "starting" });
-    const p = pinRef.current;
+    let activePin = pinRef.current;
     const fail = (err: unknown) => {
       if (seq !== seqRef.current || !aliveRef.current) return;
       loginRef.current = null;
+      setWaking(false);
       failureReasonRef.current = isUnsupportedAdeActionError(err) ? "unsupported" : "start_failed";
       setFlow({ ...IDLE, phase: "failed", message: startFailure(err, machineName) });
     };
-    void (async () => {
+    const runStart = async (p: OpenProjectBinding | null) => {
       if (kind === "account") {
         const api = pinnedProviderInstances(p);
         if (!api?.loginStart) throw new Error(`${BRAND.NAME} on ${machineName} cannot sign in from a chat. Update ${BRAND.NAME} there.`);
@@ -411,6 +420,31 @@ function useProviderSignInFlow(args: {
         setFlow(verified && !verified.ok
           ? { ...IDLE, phase: "failed", message: verified.message || "Cursor did not accept that sign-in." }
           : { ...IDLE, phase: "done", email: result.email ?? null });
+      }
+    };
+    void (async () => {
+      let woke = false;
+      if (isCloudPinSleeping(activePin)) {
+        woke = true;
+        setWaking(true);
+        activePin = await ensureCloudSignInComputerAwake(activePin, { forceWake: true });
+        if (seq !== seqRef.current || !aliveRef.current) return;
+        pinRef.current = activePin;
+        setWaking(false);
+      }
+      try {
+        await runStart(activePin);
+      } catch (err) {
+        if (!woke && isCloudComputerAsleepOrBackoffError(err)) {
+          setWaking(true);
+          activePin = await ensureCloudSignInComputerAwake(activePin, { forceWake: true });
+          if (seq !== seqRef.current || !aliveRef.current) return;
+          pinRef.current = activePin;
+          setWaking(false);
+          await runStart(activePin);
+          return;
+        }
+        throw err;
       }
     })().catch(fail);
   }, [applyAntigravity, applyHost, instanceId, kind, machineName, provider, runsHere, stopOnHost]);
@@ -520,7 +554,7 @@ function useProviderSignInFlow(args: {
     setFlow(IDLE);
   }, [endAttempt, stopOnHost]);
 
-  return { flow, submitError, submitting, reconnecting, start, submitCode, cancel };
+  return { flow, submitError, submitting, reconnecting, waking, start, submitCode, cancel };
 }
 
 /** The provider's flat mark: its brand logo where it has one, else ADE's. */
@@ -577,7 +611,7 @@ export function ProviderSignInComposer({
   // The machine inside a sentence or the chip: "this computer" for the local
   // one (never its stored "This computer"), else its own name.
   const where = signInMachineWords(runsHere || machineName === THIS_MACHINE_NAME, machineName);
-  const { flow, submitError, submitting, reconnecting, start, submitCode, cancel } = useProviderSignInFlow({
+  const { flow, submitError, submitting, reconnecting, waking, start, submitCode, cancel } = useProviderSignInFlow({
     provider: need.provider,
     kind: spec.kind,
     pin,
@@ -585,6 +619,8 @@ export function ProviderSignInComposer({
     machineName: where,
     instanceId,
   });
+  const useRemoteTerminalSheet = (need.provider === "claude" || need.provider === "codex") && !browserOnHost(runsHere);
+  const terminalProvider = need.provider === "codex" ? "codex" : "claude";
   const [keySaved, setKeySaved] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [region, setRegion] = useState<KimiLoginRegion>("global");
@@ -628,6 +664,10 @@ export function ProviderSignInComposer({
   }, [flow.phase, readBack, wrongAccount]);
 
   const begin = useCallback(() => {
+    if (useRemoteTerminalSheet) {
+      setTerminalOpen(true);
+      return;
+    }
     if (spec.kind === "settings") {
       onOpenSettings();
       return;
@@ -635,7 +675,7 @@ export function ProviderSignInComposer({
     setReadBack(null);
     setCode("");
     start(need.provider === "kimi" ? { kimiRegion: region } : undefined);
-  }, [need.provider, onOpenSettings, region, spec.kind, start]);
+  }, [need.provider, onOpenSettings, region, spec.kind, start, useRemoteTerminalSheet]);
 
   const submit = useCallback(() => {
     const value = code;
@@ -647,7 +687,7 @@ export function ProviderSignInComposer({
   // Enter opens the sign-in page (and copies the code) while the card waits.
   useEnterOpensSignInPage(rootRef, flow.phase === "waiting" ? flow.url : null, flow.deviceCode, openExternalUrl);
 
-  const onKeyDown = cardEscapeHandler({ signingIn, cancelSignIn: cancel, responding: false, onDecline: onDismiss });
+  const onKeyDown = cardEscapeHandler({ signingIn: signingIn || terminalOpen, cancelSignIn: cancel, responding: terminalOpen, onDecline: onDismiss });
   // Not now stops a running sign-in first, so one that finishes later saves
   // nothing for a card the person closed.
   const close = () => {
@@ -662,18 +702,17 @@ export function ProviderSignInComposer({
   // A failed turn is also what a computer that was never signed in reports.
   const heading = target ? `Sign in to ${target} again` : `Sign in to ${spec.label}`;
   const startLabel = spec.via ? `Continue with ${spec.via}` : `Sign in to ${spec.label}`;
-  const reason = target
-    ? `${spec.label}'s sign-in to ${target} expired or was revoked on ${where}. Sign in to ${target} again in ${spec.label}'s settings, then send your message again.`
-    : need.reason === "failed-turn"
-    ? need.ownerLabel
-      ? `${need.ownerLabel} didn't renew the ${spec.label} sign-in in time. Sign in on ${where}, or pick another model. Your message sends again as soon as you're back in.`
-      : `${spec.label} isn't signed in on ${where}. Your message sends as soon as you sign in.`
-    : spec.kind === "settings"
-      ? `${spec.label} has no sign-in on ${where} yet. Set it up there, then send.`
-      : `${spec.label} isn't signed in on ${where} yet.`;
-  const codexDeviceHint = need.provider === "codex" && !browserOnHost(runsHere) && flow.phase === "failed"
-    ? " If ChatGPT refused the code, turn on device code sign-in in ChatGPT's security settings, then try again."
-    : "";
+  const reason = keySaved
+    ? "API key saved. Select it in the model picker to use it, or sign in to continue with this subscription."
+    : target
+      ? `${spec.label}'s sign-in to ${target} expired or was revoked on ${where}. Sign in to ${target} again in ${spec.label}'s settings, then send your message again.`
+      : need.reason === "failed-turn"
+        ? need.ownerLabel
+          ? `${need.ownerLabel} didn't renew the ${spec.label} sign-in in time. Sign in on ${where}, or pick another model. Your message sends again as soon as you're back in.`
+          : `${spec.label} isn't signed in on ${where}. Your message sends as soon as you sign in.`
+        : spec.kind === "settings"
+          ? `${spec.label} has no sign-in on ${where} yet. Set it up there, then send.`
+          : `${spec.label} isn't signed in on ${where} yet.`;
   const stage: SignInStage = flow.phase === "idle"
     ? "form"
     : flow.phase === "done"
@@ -682,7 +721,7 @@ export function ProviderSignInComposer({
         ? "starting"
         : flow.phase;
   const failureTitle = flow.message || readBackRefused ? "Sign-in did not complete." : "The sign-in was stopped.";
-  const failureDetail = readBackRefused ?? (flow.message ? `${flow.message}${codexDeviceHint}` : null);
+  const failureDetail = readBackRefused ?? (flow.message ?? null);
   const report = useMemo(() => (flow.phase === "failed" && flow.message
     ? formatSignInFailureReport({
         provider: need.provider,
@@ -704,26 +743,6 @@ export function ProviderSignInComposer({
       ? `${pageName} shows a code once you approve. Paste it below.`
       : `${host ?? "The sign-in page"} opens in your browser. Approve there.`;
 
-  if ((need.provider === "claude" || need.provider === "codex") && !browserOnHost(runsHere)) {
-    const terminalProvider = need.provider;
-    const terminalLabel = terminalProvider === "codex" ? "Codex" : "Claude";
-    return (
-      <ProviderCardFrame brandId={terminalProvider} heading={`Sign in to ${terminalLabel}`} provider={terminalProvider} signInCard
-        testId={`${terminalProvider}-terminal-recovery`} onKeyDown={cardEscapeHandler({ responding: terminalOpen, onDecline: onDismiss })}
-        tools={<button type="button" className="ade-icc-close" aria-label="Not now" onClick={onDismiss}><X size={13} /></button>}>
-        <p className="ade-icc-reason">{keySaved ? "API key saved. Select it in the model picker to use it, or sign in to continue with this subscription." : `Sign in on ${where} to continue.`}</p>
-        <div className="ade-psc-footer">
-          <button type="button" autoFocus className="ade-icc-primary ade-icc-primary-brand" onClick={() => setTerminalOpen(true)}>Sign in to {terminalLabel}</button>
-        </div>
-        {terminalOpen && <ProviderTerminalSignInSheet provider={terminalProvider} pin={pin} machineName={machineName} instanceId={instanceId}
-          expectedEmail={accountEmail} onClose={(ok, savedKey) => {
-            setTerminalOpen(false);
-            if (savedKey) setKeySaved(true);
-            if (ok) onSignedIn();
-          }} />}
-      </ProviderCardFrame>
-    );
-  }
   return (
     <ProviderCardFrame
       rootRef={rootRef}
@@ -862,17 +881,34 @@ export function ProviderSignInComposer({
           <div className="ade-psc-footer">
             <span className="ade-sis-footer-status" role="status">
               <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" />
-              {reconnecting
-                ? `Reconnecting to ${where}\u2026`
-                : stage === "starting"
-                  ? "Starting the sign-in\u2026"
-                  : stage === "verifying"
-                    ? "Checking the sign-in\u2026"
-                    : host ? `Waiting for ${host}\u2026` : "Waiting for the browser\u2026"}
+              {waking
+                ? `Waking ${BRAND.CLOUD_NAME}\u2026`
+                : reconnecting
+                  ? `Reconnecting to ${where}\u2026`
+                  : stage === "starting"
+                    ? "Starting the sign-in\u2026"
+                    : stage === "verifying"
+                      ? "Checking the sign-in\u2026"
+                      : host ? `Waiting for ${host}\u2026` : "Waiting for the browser\u2026"}
             </span>
             <button type="button" className="ade-psc-ghost" data-edge="end" onClick={cancel}>Cancel</button>
           </div>
         ) : null}
+        {useRemoteTerminalSheet && terminalOpen && (
+          <ProviderTerminalSignInSheet
+            provider={terminalProvider}
+            pin={pin}
+            machineName={machineName}
+            instanceId={instanceId}
+            expectedEmail={accountEmail}
+            fallbackToDefaultAccount
+            onClose={(ok, savedKey) => {
+              setTerminalOpen(false);
+              if (savedKey) setKeySaved(true);
+              if (ok) onSignedIn();
+            }}
+          />
+        )}
       </div>
     </ProviderCardFrame>
   );

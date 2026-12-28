@@ -334,6 +334,7 @@ struct HubInlineComposer: View {
 
   var canStart: Bool {
     !busy
+      && !cloudCliBlocked
       && !pickedProjectId.isEmpty
       && (isAutoCreateLane || !selectedLaneId.isEmpty)
       && !modelId.isEmpty
@@ -540,6 +541,15 @@ struct HubInlineComposer: View {
         }
         .padding(10)
         .background(ADEColor.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      }
+      if cloudClaude {
+        WorkCloudCliNoteView(
+          provider: provider == "codex" ? "codex" : "claude",
+          paused: cloudCliBlocked,
+          onSwitchToCli: { sessionMode = .cli },
+          onSwitchModel: { modelPickerPresented = true }
+        )
+        .padding(.horizontal, 6)
       }
       composerCard
     }
@@ -1452,7 +1462,9 @@ struct HubInlineComposer: View {
             enabled: canSend && !isSending,
             sending: isSending,
             accessibilityLabelText: "Start chat",
-            disabledAccessibilityLabel: "Enter a message to start"
+            disabledAccessibilityLabel: cloudCliBlocked
+              ? "\(provider == "codex" ? "Codex" : "Claude") can only run as CLI on \(Brand.cloudName). Switch to CLI or pick another model to use Chat."
+              : "Enter a message to start"
           ) {
             dispatch()
           }
@@ -1873,8 +1885,21 @@ struct HubInlineComposer: View {
     return workLaunchCredential(modelId, option: selectedModelOption, catalog: entry)
   }
 
+  private var hasSavedCloudCodexKey: Bool {
+    cloudLaunches.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) == true
+  }
+
   var cloudClaude: Bool {
-    workCloudClaudeRequiresCli(onCloud: pickedMachineIsCloud, provider: provider, credentialId: cloudCredentialId)
+    workCloudClaudeRequiresCli(
+      onCloud: pickedMachineIsCloud,
+      provider: provider,
+      credentialId: cloudCredentialId,
+      hasSavedCloudCodexKey: hasSavedCloudCodexKey
+    )
+  }
+
+  private var cloudCliBlocked: Bool {
+    cloudClaude && sessionMode != .cli
   }
 
   private var cloudCliProvider: String? {

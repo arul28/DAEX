@@ -191,19 +191,21 @@ export function createProviderReady(
     if (provider === "claude" || provider === "codex") {
       const { savedSignInPresent } = await import("../../../../desktop/src/main/services/ai/providerConnectionStatus");
       let loginEnv = env;
-      if (instanceId && instanceId !== provider) {
-        const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
-        const instance = getMachineProviderInstanceStore(env).get(instanceId);
-        if (instance?.provider !== provider || instance.id !== instanceId) return "missing";
-        if (provider === "claude") {
+      if (provider === "claude") {
+        if (instanceId && instanceId !== "claude") {
+          const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
+          const instance = getMachineProviderInstanceStore(env).get(instanceId);
+          if (instance?.provider !== "claude" || instance.id !== instanceId) return "missing";
           const { readClaudeFileLogin, probeClaudeKeychainLogin } = await import("../../../../desktop/src/main/services/ai/providerCredentialSources");
           return await readClaudeFileLogin(instance.configHome)
             || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present") ? "ready" : "missing";
         }
-        loginEnv = { ...env, CODEX_HOME: instance.configHome };
-      } else if (provider === "codex") {
+      } else {
         const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
-        loginEnv = { ...env, CODEX_HOME: getMachineProviderInstanceStore(env).getDefault("codex").configHome };
+        const store = getMachineProviderInstanceStore(env);
+        const instance = instanceId ? store.get(instanceId) : store.getDefault("codex");
+        if (instanceId && (instance?.provider !== "codex" || instance.id !== instanceId)) return "missing";
+        loginEnv = { ...env, CODEX_HOME: (instance ?? store.getDefault("codex")).configHome };
       }
       if (await savedSignInPresent(provider, loginEnv)) return "ready";
     }
@@ -216,7 +218,7 @@ export function createProviderReady(
         return "ready";
       }
     }
-    if (spec && env[spec.env]?.trim()) return "ready";
+    if (spec && (!instanceId || instanceId === provider) && env[spec.env]?.trim()) return "ready";
     if (provider === "claude" || provider === "codex") return "missing";
     // An agent CLI not downloaded yet: its sign-in on disk (a shared one, a saved key) still reads.
     // Signed in, a guess is `unknown` (the chat goes on); nothing at all is `missing` (the step shows).
@@ -457,7 +459,9 @@ export async function waitForSignIn(
     startFailed = false;
     if (!remoteSignIn) {
       const step = signInOf(provider, null, null, deadline);
-      if (terminalProvider && accountId && accountId !== provider) step.providerInstanceId = accountId;
+      if (terminalProvider && accountId && (provider === "codex" || accountId !== "claude")) {
+        step.providerInstanceId = accountId;
+      }
       return step;
     }
     try {

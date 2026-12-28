@@ -3,7 +3,6 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
-import { Banner } from "../ui/notice";
 import { isSettingsProviderId } from "./providers/providerLabels";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
@@ -18,7 +17,7 @@ import {
   type SettingsMachinePage,
 } from "./SettingsMachinesNav";
 import type { MachineScopeLaterDomain } from "../../../shared/machineScope";
-import { SettingsScopePill, WebSettingsSection } from "./WebScopePill";
+import { WebSettingsSection } from "./WebScopePill";
 import { settingsRouteFor } from "./settingsManifest";
 import type { IntegrationsPageId } from "./integrations/IntegrationsHome";
 import { useComposioConnections } from "./integrations/useComposioConnections";
@@ -55,7 +54,6 @@ const AccountCloudProvidersPanel = React.lazy(() => import("./providers/cloud/Ac
 const AccountApiConnections = React.lazy(() => import("./providers/connections/AccountApiConnections").then(m => ({ default: m.AccountApiConnections })));
 const WebMcpServersCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebMcpServersCard })));
 const WebSignInSharingCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebSignInSharingCard })));
-const ProviderAccountsPanel = React.lazy(() => import("./providers/accounts/ProviderAccountsPanel").then((m) => ({ default: m.ProviderAccountsPanel })));
 const PasswordsSection = React.lazy(() => import("./passwords/PasswordsSection").then((m) => ({ default: m.PasswordsSection })));
 const MachinesPage = React.lazy(() => import("./machines/MachinesPage").then((m) => ({ default: m.MachinesPage })));
 const DeletedArchivedPage = React.lazy(() => import("./lanes/DeletedArchivedPage").then((m) => ({ default: m.DeletedArchivedPage })));
@@ -226,27 +224,22 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
     return <ModernPage><AccountApiConnections /></ModernPage>;
   }
 
-  if (providerId === "claude") {
+  if (providerId === "claude" || providerId === "codex") {
     return onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />);
   }
 
   if (isWebClientMode()) {
     // One page whether or not a computer is connected. Only the URL picks what
     // it shows, so a reconnect can't swap out an open editor or sign-in.
-    const codexOpen = providerId === "codex";
     return (
       <ModernPage>
-        {codexOpen ? (
-          <WebCodexAccounts connected={!accountProviders} onBack={() => handleProviderChange(null)} />
-        ) : (
-          <div id="ai-accounts" data-settings-anchor="ai-accounts">
-            <AccountCloudProvidersPanel
-              onOpenAccounts={accountProviders ? undefined : handleProviderChange}
-              openCodeOnly={providerId === "opencode"}
-              onOpenCode={() => handleProviderChange("opencode")}
-            />
-          </div>
-        )}
+        <div id="ai-accounts" data-settings-anchor="ai-accounts">
+          <AccountCloudProvidersPanel
+            onOpenAccounts={accountProviders ? undefined : handleProviderChange}
+            openCodeOnly={providerId === "opencode"}
+            onOpenCode={() => handleProviderChange("opencode")}
+          />
+        </div>
       </ModernPage>
     );
   }
@@ -493,31 +486,6 @@ function IntegrationsTabContent({
         onOpen={open}
       />
     </SettingsColumn>
-  );
-}
-
-/** Codex's accounts on the web: the connected computer's own, with the way back when none is connected. */
-function WebCodexAccounts({ connected, onBack }: { connected: boolean; onBack: () => void }) {
-  return (
-    <div id="ai-provider-codex" data-settings-anchor="ai-provider-codex">
-      {connected ? (
-        <>
-          <SettingsScopePill scope="machine" />
-          <ProviderAccountsPanel provider="codex" providerLabel="Codex" />
-        </>
-      ) : (
-        <Banner
-          layout="inline"
-          model={{
-            id: "web-codex-accounts-no-computer",
-            tone: "neutral",
-            title: "Connect to a project on your computer to manage its Codex accounts",
-            detail: `For ${ADE_CLOUD_NAME} chats, add an OpenAI API key from all providers.`,
-            actions: [{ label: "All providers", onClick: onBack }],
-          }}
-        />
-      )}
-    </div>
   );
 }
 

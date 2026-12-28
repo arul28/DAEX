@@ -1547,7 +1547,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "agents",
     anchor: "ai-provider-codex",
     scope: "machine",
-    web: "hidden",
+    web: "machine",
     group: "Connections",
   },
   {

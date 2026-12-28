@@ -1422,7 +1422,7 @@ describe("web-reachable settings and lane-risk commands", () => {
       for (const action of [
         "providerAccounts.setDefault", "providerAccounts.loginStart", "providerAccounts.loginStatus",
         "ai.getMachineStatus", "ai.getProviderMachineSettings", "ai.setProviderMachineSettings",
-        "ai.listClaudeApiKeys", "ai.verifyProviderSignIn",
+        "ai.listClaudeApiKeys", "ai.listProviderApiKeys", "ai.verifyProviderSignIn",
         // An agent CLI's or Antigravity's sign-in from the phone: its status
         // carries the link and device code too.
         "ai.cliLoginStart", "ai.cliLoginStatus", "ai.cliLoginSubmitCode", "ai.cliLoginCancel",
@@ -1458,6 +1458,9 @@ describe("web-reachable settings and lane-risk commands", () => {
       await run("setDefault", { id: "claude" });
       await expect(run("remove", { id: created.instance.id })).resolves.toMatchObject({ removed: true });
       expect((await run("list", { provider: "claude" })).instances.map((instance: any) => instance.id)).toEqual(["claude"]);
+      await expect(service.execute(makePayload("ai.listProviderApiKeys", { provider: "openai" }))).rejects.toThrow("API key store not initialized");
+      await expect(service.execute(makePayload("ai.verifyProviderSignIn", { provider: "codex" }))).rejects.toThrow("AI integration service not available.");
+      await expect(service.execute(makePayload("ai.getProviderContextInventory", { provider: "codex" }))).rejects.toThrow("project root");
       await expect(run("loginStatus", { loginId: "no-such-login" })).rejects.toThrow();
     } finally {
       for (const [key, value] of Object.entries(previous)) {

@@ -391,7 +391,7 @@ final class AccountCloudLaunchStore: ObservableObject {
 
   /// The model the picker starts on: the last one used, when the list still
   /// has it, else the first provider that signs in on the computer.
-  func defaultModel(cli: Bool = false) -> (provider: String, modelId: String)? {
+  func defaultModel(cli: Bool = false, allowTerminal: Bool = true) -> (provider: String, modelId: String)? {
     guard let catalog else { return nil }
     func allowed(_ id: String) -> Bool { !cli || !workIsAdeFreeModel(id) }
     if let saved = UserDefaults.standard.dictionary(forKey: Self.lastModelKey) as? [String: String],
@@ -400,7 +400,9 @@ final class AccountCloudLaunchStore: ObservableObject {
       return (provider, modelId)
     }
     let providers = catalog.providers.filter { $0.models.contains { allowed($0.id) } }
-    let first = providers.first { $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" } ?? providers.first
+    let first = providers.first {
+      $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" || ((cli || allowTerminal) && $0.remoteSignIn == "terminal")
+    } ?? providers.first
     guard let first else { return nil }
     let modelId = first.models.contains(where: { allowed($0.id) && $0.id == first.defaultModelId }) ? first.defaultModelId : first.models.first(where: { allowed($0.id) })?.id
     return modelId.map { (first.provider, $0) }

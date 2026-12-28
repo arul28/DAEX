@@ -3993,6 +3993,7 @@ export type SyncRemoteCommandAction =
   | "ai.verifyProviderSignIn"
   | "ai.getProviderContextInventory"
   | "ai.listClaudeApiKeys"
+  | "ai.listProviderApiKeys"
   | "ai.addProviderApiKey"
   | "ai.cliLoginStart"
   | "ai.cliLoginStatus"

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { SpinnerGap, Terminal, X } from "@phosphor-icons/react";
 import type { AuthTerminalProvider, OpenProjectBinding } from "../../../shared/types";
+import { isClaudePassAccountId } from "../../../shared/types/providerLogins";
 import { ProviderTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
 import { cn } from "../ui/cn";
 
@@ -111,11 +112,17 @@ export function ClaudeLoginPromptButton({
           </button>
         ) : null}
       </div>
-      {opening && <ProviderTerminalSignInSheet provider={provider} pin={runtimePin} instanceId={instanceId}
-        machineName={runtimePin?.displayName || "this computer"} onClose={(ok, savedKey) => {
+      {opening && <ProviderTerminalSignInSheet
+        provider={provider}
+        pin={runtimePin}
+        instanceId={isClaudePassAccountId(instanceId) ? null : instanceId}
+        fallbackToDefaultAccount
+        machineName={runtimePin?.displayName || "this computer"}
+        onClose={(ok, savedKey) => {
           setOpening(false);
           if (ok || savedKey) dismiss();
-        }} />}
+        }}
+      />}
     </div>
   );
 }

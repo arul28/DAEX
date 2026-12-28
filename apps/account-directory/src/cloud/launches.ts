@@ -26,6 +26,7 @@ import {
   snapshotInfoFor,
   type CloudLaunchSnapshotInfo,
   CLOUD_KNOWN_FREE_MODELS_QUERY,
+  CLOUD_LAUNCH_CODEX_TERMINAL_QUERY,
   CLOUD_LAUNCH_ZEN_QUERY,
   CLOUD_LAUNCH_JOIN_TTL_MS,
   CLOUD_MAC_QUEUE_JOIN_GRACE_MS,
@@ -276,6 +277,15 @@ export type LaunchRouteDeps = {
    * or nothing, and the move never goes to Zen.
    */
   zenFreeModel?: boolean;
+  /**
+   * The caller knows Codex's private terminal sign-in sheet
+   * (`CLOUD_LAUNCH_CODEX_TERMINAL_QUERY`, set by `routeLaunches`). Left out
+   * (an older app): a Codex `kind: "terminal"` sign-in is returned as
+   * `kind: "desktop"` so older apps never open a hardcoded Claude sheet.
+   */
+  codexTerminal?: boolean;
+  /** Whether the account currently has a saved Cloud OpenAI API key (for non-CLI chat model switch to Codex). */
+  hasSavedCodexKey?: () => Promise<boolean>;
   /** The request's own `waitUntil`, for the step's events. */
   waitUntil?: CloudWaitUntil;
   /**
@@ -789,6 +799,21 @@ function canSwitchToFreeModel(row: LaunchRow, request: CloudServerLaunchRequest 
     && !isFreeModelId(request.chat.modelId);
 }
 
+const CODEX_TERMINAL_UPGRADE_REASON = "Update DAEX to sign in to Codex on DAEX Cloud, or add an OpenAI API key in Settings.";
+
+function adaptSignInForClient(signIn: CloudLaunchSignIn, codexTerminal: boolean): CloudLaunchSignIn {
+  if (codexTerminal || signIn.provider !== "codex" || signIn.kind !== "terminal") return signIn;
+  return {
+    ...signIn,
+    kind: "desktop",
+    jobId: null,
+    url: null,
+    userCode: null,
+    needsPastedCode: false,
+    reason: CODEX_TERMINAL_UPGRADE_REASON,
+  };
+}
+
 /**
  * Adds the server's facts to a waiting launch's sign-in: the cost line (from
  * its computer), the free-model way out and the own-computer line (from the
@@ -797,7 +822,7 @@ function canSwitchToFreeModel(row: LaunchRow, request: CloudServerLaunchRequest 
 async function withSignInFacts<T extends { machineKey?: string | null; signIn?: CloudLaunchSignIn | null; state?: string; endNote?: string | null }>(
   env: CloudEnv,
   rows: Array<{ row: LaunchRow; answer: T }>,
-  deps: Pick<LaunchRouteDeps, "signInExtras" | "zenFreeModel">,
+  deps: Pick<LaunchRouteDeps, "signInExtras" | "zenFreeModel" | "codexTerminal">,
 ): Promise<void> {
   // An ended wait that had no free window: its note reads the computer's rate (a deleted computer's row stays).
   for (const { row, answer } of rows) {
@@ -828,12 +853,12 @@ async function withSignInFacts<T extends { machineKey?: string | null; signIn?: 
     const computer = row.instance_id ? await ownedComputer(env, row.user_id, row.instance_id).catch(() => null) : null;
     const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
     if (computer?.machine_key) answer.machineKey = computer.machine_key;
-    answer.signIn = {
+    answer.signIn = adaptSignInForClient({
       ...answer.signIn!,
       freeModel: offered && canSwitchToFreeModel(row, request) ? offered : null,
       ownComputer: extras?.ownComputer ?? false,
       charge: signInChargeOf(row, computer),
-    };
+    }, deps.codexTerminal === true);
   }
 }
 
@@ -2646,7 +2671,8 @@ export function parseSignIn(value: unknown): CloudLaunchSignIn | null | undefine
     label: row.label,
     kind,
     ...(isTerminalProvider && typeof record.providerInstanceId === "string"
-      && /^[A-Za-z0-9_-]{1,128}$/.test(record.providerInstanceId) && record.providerInstanceId !== row.provider
+      && /^[A-Za-z0-9_-]{1,128}$/.test(record.providerInstanceId)
+      && (row.provider === "codex" || record.providerInstanceId !== "claude")
       ? { providerInstanceId: record.providerInstanceId } : {}),
     jobId: kind === "terminal" ? null : jobId,
     url: kind === "terminal" ? null : url,
@@ -3275,6 +3301,9 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (!stored.cli && nextProvider === "claude") {
     return fail("invalid_model", "Claude on DAEX Cloud runs as a CLI session. Start a new Claude CLI session or choose another model.", 400);
   }
+  if (!stored.cli && nextProvider === "codex" && !(await deps.hasSavedCodexKey?.().catch(() => false))) {
+    return fail("invalid_model", "ChatGPT and Codex subscriptions on DAEX Cloud run as a CLI session. Start a new Codex CLI session, save an OpenAI API key, or choose another model.", 400);
+  }
   if (stored.cli && isAdeFreeModelId(nextModelId)) return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
   if (chat.provider === nextProvider && chat.modelId === nextModelId) {
     const record = recordOf(row, deps.now);
@@ -3334,7 +3363,12 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
 export async function routeLaunches(request: Request, path: string, env: CloudEnv, userId: string, routeDeps: LaunchRouteDeps): Promise<Response> {
   const url = new URL(request.url);
   // Only a client that says it knows Zen's free model at the sign-in step gets it offered (`CLOUD_LAUNCH_ZEN_QUERY`).
-  const deps: LaunchRouteDeps = { ...routeDeps, zenFreeModel: url.searchParams.get(CLOUD_LAUNCH_ZEN_QUERY) === "1" };
+  // Only a client that sends `CLOUD_LAUNCH_CODEX_TERMINAL_QUERY=1` receives Codex `kind: "terminal"` sign-ins.
+  const deps: LaunchRouteDeps = {
+    ...routeDeps,
+    zenFreeModel: url.searchParams.get(CLOUD_LAUNCH_ZEN_QUERY) === "1",
+    codexTerminal: url.searchParams.get(CLOUD_LAUNCH_CODEX_TERMINAL_QUERY) === "1",
+  };
   if (path === CLOUD_PATHS.launches) {
     if (request.method === "POST") return handleStart(request, env, userId, deps);
     if (request.method === "GET" && url.searchParams.get("active") === "1") return handleActiveList(env, userId, deps, url.searchParams.get("botId"));
@@ -3411,7 +3445,7 @@ const LIVE_BOT_STATES: ReadonlySet<string> = new Set(["making", "joining", "need
 async function handleActiveList(
   env: CloudEnv,
   userId: string,
-  deps: Pick<LaunchRouteDeps, "now" | "signInExtras" | "zenFreeModel">,
+  deps: Pick<LaunchRouteDeps, "now" | "signInExtras" | "zenFreeModel" | "codexTerminal">,
   botIdParam?: string | null,
 ): Promise<Response> {
   const now = deps.now;

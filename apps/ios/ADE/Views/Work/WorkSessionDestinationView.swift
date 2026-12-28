@@ -5002,7 +5002,14 @@ struct WorkSessionDestinationContent: View {
       providerSignInAllowed: providerSignInAllowed,
       providerSignInHost: providerSignInHost,
       providerSignInMachineName: providerSignInMachineName,
-      providerSignInInstanceId: composerChatSummary?.instanceId,
+      providerSignInInstanceId: {
+        guard let summary = composerChatSummary,
+              summary.provider == session.provider,
+              let id = summary.instanceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !id.isEmpty,
+              !id.hasPrefix("claude-pass-") else { return nil }
+        return id
+      }(),
       threadComments: threadCommentsForView,
       threadCommentSaveStates: syncService.threadCommentSaveStates(sessionId: session.id),
       duoPane: duoPane,

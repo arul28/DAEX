@@ -155,4 +155,18 @@ final class TerminalStreamRecoveryTests: XCTestCase {
     session.output("new", offset: 6)
     XCTAssertFalse(session.controller.hasExited)
   }
+
+  func testCodexTerminalSignInErrorAndCliHelpers() {
+    let legacyErr = NSError(domain: "ADE", code: 1, userInfo: [NSLocalizedDescriptionKey: "Choose a Claude account on this computer."])
+    XCTAssertTrue(translateAuthTerminalStartError(provider: "codex", error: legacyErr, fallback: "fail").contains("older"))
+    XCTAssertEqual(
+      lastMeaningfulCliErrorLine(in: "\u{1B}[31mError: Device code auth is disabled for your workspace\u{1B}[0m\r\n"),
+      "Error: Device code auth is disabled for your workspace"
+    )
+    XCTAssertTrue(isCodexDeviceSettingsHintRelevant(failureKind: "cli-exit", message: "Error: 403 Forbidden"))
+    XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "host-error", message: "The computer is asleep."))
+    XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "host-error", message: "That computer runs an older DAEX"))
+    XCTAssertTrue(workCloudClaudeRequiresCli(onCloud: true, provider: "codex", credentialId: nil, hasSavedCloudCodexKey: false))
+    XCTAssertFalse(workCloudClaudeRequiresCli(onCloud: true, provider: "codex", credentialId: nil, hasSavedCloudCodexKey: true))
+  }
 }

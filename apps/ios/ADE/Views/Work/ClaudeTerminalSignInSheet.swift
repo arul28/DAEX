@@ -88,6 +88,58 @@ func codexDeviceAuthPrompt(in output: String) -> (url: URL?, code: String?) {
   return (foundURL, foundCode)
 }
 
+func isStaleProviderAccountError(_ error: Error) -> Bool {
+  error.localizedDescription.range(
+    of: #"This (?:Claude|Codex) account is no longer available\."#,
+    options: [.regularExpression, .caseInsensitive]
+  ) != nil
+}
+
+func translateAuthTerminalStartError(provider: String, error: Error, fallback: String) -> String {
+  let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+  let nsError = error as NSError
+  let code = nsError.userInfo["ADEErrorCode"] as? String
+  let unsupported = code == "unsupported_action"
+    || message.range(of: #"Choose a Claude account on this computer\."#, options: [.regularExpression, .caseInsensitive]) != nil
+    || message.range(of: #"cannot do this from the phone yet|unknown action"#, options: [.regularExpression, .caseInsensitive]) != nil
+  if provider == "codex", unsupported {
+    return "That computer runs an older \(Brand.name) that can’t sign in to Codex here. Update \(Brand.name) on it, then try again."
+  }
+  return message.isEmpty ? fallback : message
+}
+
+func lastMeaningfulCliErrorLine(in output: String) -> String? {
+  let clean = output
+    .replacingOccurrences(of: #"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"#, with: "", options: .regularExpression)
+    .replacingOccurrences(of: #"\x1b\[[0-?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
+    .replacingOccurrences(of: "\r\n", with: "\n")
+    .replacingOccurrences(of: "\r", with: "\n")
+  let noisePattern = #"^(?:[─━═│┃┌┐└┘├┤┬┴┼╭╮╰╯•·▪▫▸▹▻►⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+|https?://\S+|[A-Z0-9]{4}-[A-Z0-9]{4,6}|follow these steps.*|1\.\s*open.*|2\.\s*enter.*|enter this one-time code.*|device codes are a common phishing target.*|never share this code.*|waiting for.*|press enter.*)$"#
+  for rawLine in clean.components(separatedBy: "\n").reversed() {
+    let line = rawLine
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+    if line.count < 4 { continue }
+    if line.range(of: noisePattern, options: [.regularExpression, .caseInsensitive]) != nil { continue }
+    return line.count > 220 ? String(line.prefix(219)) + "…" : line
+  }
+  return nil
+}
+
+func isCodexDeviceSettingsHintRelevant(failureKind: String, message: String) -> Bool {
+  if message.range(
+    of: #"asleep|offline|reconnect|couldn['’]t connect|older (?:DAEX|ADE)|no longer available|close another sign-in window|update (?:DAEX|ADE)"#,
+    options: [.regularExpression, .caseInsensitive]
+  ) != nil {
+    return false
+  }
+  if failureKind == "cli-exit" { return true }
+  return message.range(
+    of: #"device.?code|device.?auth|403|forbidden|disabled|security settings|not enabled|not allowed|refused|didn['’]t finish signing in|sign-in ended"#,
+    options: [.regularExpression, .caseInsensitive]
+  ) != nil
+}
+
 /// This controller lives for one sheet and never creates a Work session.
 @MainActor
 private final class ClaudeLoginTerminal: ObservableObject {
@@ -95,6 +147,8 @@ private final class ClaudeLoginTerminal: ObservableObject {
   @Published var link: URL?
   @Published var deviceCode: String?
   @Published var status = "Starting Claude…"
+  @Published var failed = false
+  @Published var failureKind = "host-error"
   @Published var signedIn = false
   @Published var email: String?
   @Published var ready = false
@@ -122,9 +176,11 @@ private final class ClaudeLoginTerminal: ObservableObject {
     }
   }
 
-  func run(provider: String, host: ProviderAccountsHost, instanceId: String?) async {
+  func run(provider: String, host: ProviderAccountsHost, instanceId: String?, fallbackToDefaultAccount: Bool = false) async {
     self.provider = provider
     ready = false
+    failed = false
+    failureKind = "host-error"
     signedIn = false
     email = nil
     output = ""
@@ -139,9 +195,25 @@ private final class ClaudeLoginTerminal: ObservableObject {
                            output: { [weak self] in self?.append($0) })
     let id: String
     do {
-      id = try await host.createAuthTerminal(provider: provider, instanceId: instanceId, cols: 56, rows: 24)
+      do {
+        id = try await host.createAuthTerminal(provider: provider, instanceId: instanceId, cols: 56, rows: 24)
+      } catch {
+        if fallbackToDefaultAccount, instanceId != nil, isStaleProviderAccountError(error) {
+          id = try await host.createAuthTerminal(provider: provider, instanceId: nil, cols: 56, rows: 24)
+        } else {
+          throw error
+        }
+      }
     } catch {
-      if !Task.isCancelled { status = "Couldn’t start \(label). Reconnect and tap Restart." }
+      if !Task.isCancelled {
+        failed = true
+        failureKind = "host-error"
+        status = translateAuthTerminalStartError(
+          provider: provider,
+          error: error,
+          fallback: "Couldn’t start \(label). Reconnect and tap Restart."
+        )
+      }
       return
     }
     defer { Task { try? await host.authTerminal(id, ["dispose": true]) } }
@@ -180,7 +252,9 @@ private final class ClaudeLoginTerminal: ObservableObject {
           exitChecks += 1
           if code != 0 || exitChecks >= 3 {
             ready = false
-            status = "Sign-in ended. Tap Restart for a new link."
+            failed = true
+            failureKind = "cli-exit"
+            status = lastMeaningfulCliErrorLine(in: output) ?? "\(label) didn’t finish signing in. Tap Restart for a new link."
             return
           }
         }
@@ -199,6 +273,10 @@ struct ClaudeTerminalSignInSheet: View {
   let machineName: String
   var instanceId: String? = nil
   var expectedEmail: String? = nil
+  /// False on subscription-only `cli-login:` parent cards where saving an API key cannot release the held CLI.
+  var allowApiKey: Bool = true
+  /// True for chat/strip/launch recovery so a stale account id falls back once to the machine's default account.
+  var fallbackToDefaultAccount: Bool = false
   var onKeySaved: (() -> Void)? = nil
   let onSignedIn: (String?) -> Void
   @Environment(\.dismiss) private var dismiss
@@ -235,6 +313,7 @@ struct ClaudeTerminalSignInSheet: View {
   }
 
   var body: some View {
+    let terminalVisible = login.ready && (!isCodex || (showCodexTerminal && !streamerMode))
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 6) {
         WorkProviderLogo(provider: provider, tint: accent, size: 24)
@@ -263,11 +342,44 @@ struct ClaudeTerminalSignInSheet: View {
             }
         }
         Spacer()
+      } else if login.failed {
+        VStack(alignment: .leading, spacing: 10) {
+          Text(login.status)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.dangerText)
+            .fixedSize(horizontal: false, vertical: true)
+          if isCodex && isCodexDeviceSettingsHintRelevant(failureKind: login.failureKind, message: login.status) {
+            Text("If device code login is disabled, turn it on in [ChatGPT security settings](https://chatgpt.com/#settings/Security) (workspace admins manage this on Business/Enterprise), then tap Restart.")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          HStack(spacing: 12) {
+            Button("Restart sign-in") { attempt += 1 }
+              .buttonStyle(.borderedProminent)
+            if allowApiKey {
+              Button("Use API key instead") { addingKey = true }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
+        .padding(.top, 8)
+        Spacer(minLength: 0)
+      } else if !login.ready {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text(login.status)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.top, 12)
+        Spacer(minLength: 0)
       } else {
         if let expectedEmail, !streamerMode { Text("Use \(expectedEmail)").font(.caption).foregroundStyle(.secondary) }
         HStack(spacing: 8) {
           Link(destination: login.link ?? URL(string: isCodex ? "https://auth.openai.com/codex/device" : "https://claude.ai")!) {
-            Label(isCodex ? "Open sign-in" : "Start sign-in", systemImage: "arrow.up.right.square")
+            Label("Start sign-in", systemImage: "arrow.up.right.square")
               .fixedSize().frame(height: 20)
               .foregroundStyle(isCodex ? .white : Color(red: 25 / 255, green: 17 / 255, blue: 14 / 255))
           }
@@ -279,8 +391,10 @@ struct ClaudeTerminalSignInSheet: View {
           .accessibilityLabel("Copy link").buttonStyle(.bordered).buttonBorderShape(.capsule)
           .disabled(login.link == nil || !login.ready)
           Spacer(minLength: 0)
-          Button("Use API key instead") { addingKey = true }
-            .font(.caption).foregroundStyle(.secondary)
+          if allowApiKey {
+            Button("Use API key instead") { addingKey = true }
+              .font(.caption).foregroundStyle(.secondary)
+          }
         }
         .font(.subheadline.weight(.medium)).controlSize(.small)
         if isCodex {
@@ -316,7 +430,7 @@ struct ClaudeTerminalSignInSheet: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
 
-          HStack {
+          if !streamerMode {
             Button {
               withAnimation(.easeInOut(duration: 0.15)) { showCodexTerminal.toggle() }
             } label: {
@@ -326,12 +440,9 @@ struct ClaudeTerminalSignInSheet: View {
                 .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            Spacer(minLength: 0)
-            Button("Restart") { attempt += 1 }
-              .font(.caption.weight(.medium))
           }
         }
-        if !isCodex || showCodexTerminal {
+        if terminalVisible {
           SwiftTermSessionView(controller: login.terminal)
             .id(ObjectIdentifier(login.terminal))
             .adeReplayMasked()
@@ -346,8 +457,8 @@ struct ClaudeTerminalSignInSheet: View {
     .padding(.horizontal, 12)
     .padding(.top, 12)
     .safeAreaInset(edge: .bottom) {
-      if !login.signedIn {
-        if !isCodex || showCodexTerminal {
+      if !login.signedIn && !login.failed && login.ready {
+        if terminalVisible {
           TerminalSessionKeyBar(controller: login.terminal, pasteboardHasStrings: hasStrings,
                                 status: login.status, ready: login.ready, pasteTint: accent, restart: { attempt += 1 })
         } else {
@@ -375,7 +486,14 @@ struct ClaudeTerminalSignInSheet: View {
     }
     .onDisappear { if login.signedIn { finish(close: false) } }
     .task(id: addingKey ? nil : attempt) {
-      if !addingKey { await login.run(provider: provider, host: host, instanceId: instanceId) }
+      if !addingKey {
+        await login.run(
+          provider: provider,
+          host: host,
+          instanceId: instanceId,
+          fallbackToDefaultAccount: fallbackToDefaultAccount
+        )
+      }
     }
   }
 }

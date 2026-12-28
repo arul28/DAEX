@@ -2605,7 +2605,10 @@ import {
   foldLegacyCursorFastConfigValue,
   legacyPermissionModeToCursorModeId,
 } from "../../../shared/cursorModes";
-import { getApiKey } from "../ai/apiKeyStore";
+import { getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
+import { probeSavedCodexLogin } from "../ai/providerConnectionStatus";
+import { readNativeCodexAccount } from "../usage/providerAccountIdentity";
 import {
   CALLER_MCP_CAPABLE_PROVIDERS,
   callerMcpServersToCodexConfig,
@@ -17502,10 +17505,43 @@ export function createAgentChatService(args: {
       : ADE_FREE_MODELS_PARENT_MESSAGE_REFUSED;
   };
 
-  const cloudSubscriptionRefusal = (provider: string, presetId: string, credentialId: string, instanceId?: string | null): string | null => {
+  const cloudSubscriptionRefusalMessage = (provider: string): string =>
+    provider === "codex"
+      ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
+      : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
+
+  const resolveCloudStoredOpenAiCredential = async (instanceId?: string | null): Promise<string | null> => {
+    if (!isAdeCloudComputer()) return null;
+    const store = getMachineProviderInstanceStore();
+    const trimmedInstance = instanceId?.trim();
+    const target = trimmedInstance ? store.get(trimmedInstance) : store.getDefault("codex");
+    if (!target || target.provider !== "codex" || (trimmedInstance && target.id !== trimmedInstance)) return null;
+    if (trimmedInstance && target.id !== defaultProviderInstanceId("codex")) return null;
+    let savedKey: ReturnType<typeof getApiCredentialSummary>;
+    try {
+      savedKey = getApiCredentialSummary("openai", DEFAULT_API_CREDENTIAL_ID);
+    } catch {
+      return null;
+    }
+    if (savedKey?.source !== "store") return null;
+    // A saved ChatGPT subscription on this Codex home takes precedence over the default key.
+    const probe = await probeSavedCodexLogin({ CODEX_HOME: target.configHome }).catch(() => "unreadable" as const);
+    if (probe !== "absent") {
+      const nativeAccount = await readNativeCodexAccount(target.configHome).catch(() => undefined);
+      if (nativeAccount === undefined || nativeAccount?.type === "chatgpt") return null;
+    }
+    const keyPlan = resolveLaunchBrain(
+      { provider: "codex", credentialId: DEFAULT_API_CREDENTIAL_ID },
+      { writeConfig: false },
+    );
+    if (keyPlan?.status === "ready" && keyPlan.provider === "codex" && !keyPlan.instanceId) {
+      return DEFAULT_API_CREDENTIAL_ID;
+    }
+    return null;
+  };
+
+  const cloudSubscriptionRefusalSync = (provider: string, presetId: string, credentialId: string, instanceId?: string | null): string | null => {
     if ((provider !== "claude" && provider !== "codex") || !isAdeCloudComputer()) return null;
-    // Resolve on this host. An account preset still uses a subscription, and a
-    // credential id alone is not evidence that an API key will be used.
     if (presetId || credentialId) {
       const source = presetId ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
       if (!presetId || (source && !isProviderSubscriptionSource(provider, source))) {
@@ -17515,20 +17551,41 @@ export function createAgentChatService(args: {
           return null;
         }
       }
-    } else if (!instanceId?.trim() || instanceId.trim() === defaultProviderInstanceId(provider)) {
-      if (provider === "claude") {
+      return cloudSubscriptionRefusalMessage(provider);
+    }
+    if (provider === "claude") {
+      const trimmedInstance = instanceId?.trim();
+      if (!trimmedInstance || trimmedInstance === defaultProviderInstanceId("claude")) {
         const enabled = (value?: string) => /^(1|true|yes|on)$/i.test(value?.trim() ?? "");
         if (enabled(process.env.CLAUDE_CODE_USE_BEDROCK) || enabled(process.env.CLAUDE_CODE_USE_VERTEX)) return null;
         const key = process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim();
         if (key && !hasClaudeOAuthToken(process.env)) return null;
-      } else {
-        const codexHome = getMachineProviderInstanceStore().getDefault("codex").configHome;
-        if (!unattendedSubscriptionRefusal("codex", { ...process.env, CODEX_HOME: codexHome })) return null;
       }
     }
-    return provider === "codex"
-      ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
-      : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
+    return cloudSubscriptionRefusalMessage(provider);
+  };
+
+  const cloudSubscriptionRefusal = async (provider: string, presetId: string, credentialId: string, instanceId?: string | null): Promise<string | null> => {
+    if ((provider !== "claude" && provider !== "codex") || !isAdeCloudComputer()) return null;
+    // Resolve on this host. An account preset still uses a subscription, and a
+    // credential id alone is not evidence that an API key will be used.
+    if (presetId || credentialId || provider === "claude") {
+      return cloudSubscriptionRefusalSync(provider, presetId, credentialId, instanceId);
+    }
+    const store = getMachineProviderInstanceStore();
+    const trimmedInstance = instanceId?.trim();
+    const target = trimmedInstance ? store.get(trimmedInstance) : store.getDefault("codex");
+    if (target && target.provider === "codex" && (!trimmedInstance || target.id === trimmedInstance)) {
+      const isBaseCodex = target.id === defaultProviderInstanceId("codex");
+      const checkEnv: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: target.configHome };
+      if (!isBaseCodex) {
+        delete checkEnv.OPENAI_API_KEY;
+        delete checkEnv.CODEX_API_KEY;
+      }
+      if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return null;
+      if (await resolveCloudStoredOpenAiCredential(trimmedInstance)) return null;
+    }
+    return cloudSubscriptionRefusalMessage(provider);
   };
 
   /**
@@ -17539,7 +17596,7 @@ export function createAgentChatService(args: {
    * account on the wrong model, and the user only finds out afterwards. A chat
    * on an ADE Free Model runs only where `adeFreeModelBlockReason` allows.
    */
-  const launchRouteBlockReason = (
+  const launchRouteBlockReasonSync = (
     managed: ManagedChatSession,
     metadata?: AgentChatSendArgs["metadata"],
   ): string | null => {
@@ -17547,7 +17604,34 @@ export function createAgentChatService(args: {
     if (freeModelBlock) return freeModelBlock;
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
-    const refusal = cloudSubscriptionRefusal(managed.session.provider, presetId, credentialId, managed.session.instanceId);
+    const refusal = cloudSubscriptionRefusalSync(managed.session.provider, presetId, credentialId, managed.session.instanceId);
+    if (refusal) return refusal;
+    if (!presetId && !credentialId) return null;
+    if (resolveSessionLaunchPlan(managed)) return null;
+    const reason = launchPlanBlockBySession.get(managed.session.id);
+    if (!reason) return null;
+    return presetId
+      ? `This chat's custom provider could not be used, so the message was not sent. ${reason}`
+      : `This chat's saved key could not be used, so the message was not sent. ${reason}`;
+  };
+
+  const launchRouteBlockReason = async (
+    managed: ManagedChatSession,
+    metadata?: AgentChatSendArgs["metadata"],
+  ): Promise<string | null> => {
+    const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
+    if (freeModelBlock) return freeModelBlock;
+    const presetId = managed.session.presetId?.trim() ?? "";
+    let credentialId = managed.session.credentialId?.trim() ?? "";
+    if (!presetId && !credentialId && managed.session.provider === "codex" && isAdeCloudComputer()) {
+      const storedCredentialId = await resolveCloudStoredOpenAiCredential(managed.session.instanceId);
+      if (storedCredentialId) {
+        credentialId = storedCredentialId;
+        managed.session.credentialId = storedCredentialId;
+        persistChatState(managed);
+      }
+    }
+    const refusal = await cloudSubscriptionRefusal(managed.session.provider, presetId, credentialId, managed.session.instanceId);
     if (refusal) return refusal;
     if (!presetId && !credentialId) return null;
     if (resolveSessionLaunchPlan(managed)) return null;
@@ -67013,7 +67097,7 @@ export function createAgentChatService(args: {
     if (!runtime || runtime.kind !== "claude") return;
     if (runtime.query || runtime.warmQuery || runtime.warmupDone) return;
     // A warm query built now would carry the harness's own sign-in.
-    if (launchRouteBlockReason(managed)) return;
+    if (launchRouteBlockReasonSync(managed)) return;
 
     runtime.warmupCancelled = false;
     const warmupStartedAt = Date.now();
@@ -73114,7 +73198,12 @@ export function createAgentChatService(args: {
       );
     }
 
-    const cloudRefusal = cloudSubscriptionRefusal(effectiveProvider, trimmedPresetId, requestedCredentialId?.trim() ?? "", requestedInstanceId);
+    let effectiveCredentialId = requestedCredentialId?.trim() ?? "";
+    if (!trimmedPresetId && !effectiveCredentialId && effectiveProvider === "codex" && isAdeCloudComputer()) {
+      const storedCredentialId = await resolveCloudStoredOpenAiCredential(requestedInstanceId);
+      if (storedCredentialId) effectiveCredentialId = storedCredentialId;
+    }
+    const cloudRefusal = await cloudSubscriptionRefusal(effectiveProvider, trimmedPresetId, effectiveCredentialId, requestedInstanceId);
     if (cloudRefusal) throw new AdeExpectedError(cloudRefusal, "user");
 
     // Enforce the same live-redirect eligibility rule as `ensureIdentitySession`
@@ -73605,8 +73694,8 @@ export function createAgentChatService(args: {
         // because the resolver, not this call site, is what decides whether the
         // pairing is launchable and what to say when it is not.
         ...(requestedPresetId?.trim() ? { presetId: requestedPresetId.trim() } : {}),
-        ...(!requestedPresetId?.trim() && requestedCredentialId?.trim()
-          ? { credentialId: requestedCredentialId.trim() }
+        ...(!requestedPresetId?.trim() && effectiveCredentialId
+          ? { credentialId: effectiveCredentialId }
           : {}),
         ...(effectiveProvider === "pi" && (requestedPiProfileId ?? resolvedDescriptor?.piProfileId)
           ? { piProfileId: requestedPiProfileId ?? resolvedDescriptor?.piProfileId }
@@ -87711,7 +87800,7 @@ export function createAgentChatService(args: {
       // A dormant chat must not resume under the default account if its
       // original route is missing or its local proxy has not started yet.
       await prepareSessionLaunch(managed);
-      const blocked = launchRouteBlockReason(managed);
+      const blocked = await launchRouteBlockReason(managed);
       if (blocked) throw new AdeExpectedError(blocked, "user");
     }
     const runtime = await ensureCopilotRuntime(managed).catch((error: unknown) => {
@@ -91424,7 +91513,7 @@ export function createAgentChatService(args: {
         return;
       }
       if (routeActiveToSteer && canRouteActiveSendToSteer(managed)) {
-        const blocked = launchRouteBlockReason(managed, args.metadata);
+        const blocked = await launchRouteBlockReason(managed, args.metadata);
         if (blocked) {
           // A card's hidden answer gets no failed row: its card stays open instead.
           if (args.metadata?.pendingInputAnswer) throw new Error(blocked);
@@ -91442,7 +91531,7 @@ export function createAgentChatService(args: {
         if ((routeActiveToSteer || isCodex) && !callerTurnStart && !ownTurnStartSlot.handle) {
           ownTurnStartSlot.handle = claimPendingTurnStartHandle(managed.session.id);
         }
-        const blocked = launchRouteBlockReason(managed, args.metadata);
+        const blocked = await launchRouteBlockReason(managed, args.metadata);
         // Whatever was built while the route could not be resolved carries the
         // harness's own sign-in; it never serves a turn.
         if (managed.launchRouteFellBack && managed.runtime) {

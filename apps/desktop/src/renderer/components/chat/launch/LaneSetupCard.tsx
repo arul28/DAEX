@@ -649,10 +649,10 @@ export function LaneSetupCard({
         </div>
       ) : null}
 
-      {snapshot.phase === "running" && snapshot.cloud?.claudeSignedIn && !signIn && (
-        <ClaudeSignInReceipt />
+      {snapshot.phase === "running" && (snapshot.cloud?.signedInProvider || snapshot.cloud?.claudeSignedIn) && !signIn && (
+        <ClaudeSignInReceipt provider={snapshot.cloud.signedInProvider ?? "claude"} />
       )}
-      {signIn && (variant !== "thread" || signIn.provider !== "claude") ? (
+      {signIn && (variant !== "thread" || (signIn.provider !== "claude" && signIn.provider !== "codex" && signIn.kind !== "terminal")) ? (
         <CloudSignInStep
           signIn={signIn}
           cli={snapshot.kind === "cli"}

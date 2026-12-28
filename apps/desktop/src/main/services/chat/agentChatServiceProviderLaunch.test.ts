@@ -1292,3 +1292,48 @@ describe("a new chat's warm start", () => {
     }
   });
 });
+
+describe("cloudSubscriptionRefusal for Codex on DAEX Cloud", () => {
+  it("refuses non-base default codex-2 even with ambient OPENAI_API_KEY, and allows auto/keyring apiKey routes", async () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-codex-refusal-"));
+    const baseCodex = path.join(adeHome, ".codex");
+    fs.mkdirSync(baseCodex, { recursive: true });
+    vi.stubEnv("ADE_HOME", adeHome);
+    vi.stubEnv("CODEX_HOME", baseCodex);
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+    vi.stubEnv("OPENAI_API_KEY", "sk-ambient-base-key");
+    const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = await import(
+      "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore"
+    );
+    const providerIdentity = await import("../usage/providerAccountIdentity");
+    resetSharedProviderInstanceStoresForTests();
+    const readNative = vi.spyOn(providerIdentity, "readNativeCodexAccount");
+    const { service } = createService();
+    try {
+      const store = getMachineProviderInstanceStore();
+      const { instance: secondary } = store.create({ provider: "codex", label: "Work" });
+      store.setDefault(secondary.id);
+      fs.mkdirSync(secondary.configHome, { recursive: true });
+      fs.writeFileSync(path.join(secondary.configHome, "auth.json"), JSON.stringify({ tokens: { refresh_token: "sub-tok" } }), "utf8");
+      // Default is secondary (codex-2): ambient OPENAI_API_KEY must NOT satisfy secondary subscription account.
+      await expect(service.createSession({
+        laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4",
+      })).rejects.toThrow(/CLI session/i);
+
+      // Base codex configured with auto/keyring whose native account is apiKey must be allowed!
+      store.setDefault("codex");
+      fs.writeFileSync(path.join(baseCodex, "config.toml"), 'cli_auth_credentials_store = "auto"\n', "utf8");
+      readNative.mockResolvedValueOnce({ type: "apiKey" });
+      const created = await service.createSession({
+        laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4",
+      });
+      expect(created.provider).toBe("codex");
+    } finally {
+      service.forceDisposeAll();
+      readNative.mockRestore();
+      resetSharedProviderInstanceStoresForTests();
+      vi.unstubAllEnvs();
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    }
+  });
+});

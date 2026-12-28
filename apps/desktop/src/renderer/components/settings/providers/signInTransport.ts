@@ -20,7 +20,15 @@
  */
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { stripAnsiSequences } from "../../../../shared/ansiStrip";
+import { sameMachineKey } from "../../../../shared/machineAddress";
+import { machineScopePin } from "../../../../shared/machineScope";
+import type { AuthTerminalProvider, OpenProjectBinding } from "../../../../shared/types";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
+import { plainErrorText } from "../../../lib/plainError";
+import { connectMachine } from "../../../lib/machineConnect";
+import { adeCloudLaneComputersNow } from "../../../state/adeCloudLaneIndex";
+import { adeCloudLaneMachineKey } from "../../../state/adeCloudLaneWake";
+import { rootAppStoreApi } from "../../../state/appStore";
 import {
   isMachineNeedsUpdateError,
   isTurnInFlightError,
@@ -474,4 +482,94 @@ export function codexDeviceAuthPrompt(output: string): { url: string | null; cod
   }
 
   return { url, code };
+}
+
+const CLOUD_ASLEEP_OR_BACKOFF_PATTERN = /REMOTE_CONNECT_BACKOFF|the computer is asleep|service connection failed recently/i;
+const STALE_PROVIDER_ACCOUNT_PATTERN = /This (?:Claude|Codex) account is no longer available\./i;
+const LEGACY_CLAUDE_ACCOUNT_ERROR_PATTERN = /Choose a Claude account on this computer\./i;
+const CODEX_SETTINGS_HINT_EXCLUSION_PATTERN = /asleep|offline|reconnect|couldn['’]t connect|older DAEX|no longer available|close another sign-in window|update DAEX/i;
+const CODEX_SETTINGS_HINT_SIGNAL_PATTERN = /device.?code|device.?auth|403|forbidden|disabled|security settings|not enabled|not allowed|refused|didn['’]t finish signing in/i;
+const CLI_NOISE_LINE_PATTERN = /^(?:[─━═│┃┌┐└┘├┤┬┴┼╭╮╰╯•·▪▫▸▹▻►⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+|https?:\/\/\S+|[A-Z0-9]{4}-[A-Z0-9]{4,6}|follow these steps.*|1\.\s*open.*|2\.\s*enter.*|enter this one-time code.*|device codes are a common phishing target.*|never share this code.*|waiting for.*|press enter.*)$/i;
+
+export function isCloudComputerAsleepOrBackoffError(error: unknown): boolean {
+  if (!error) return false;
+  const code = typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
+  if (code === "REMOTE_CONNECT_BACKOFF") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return CLOUD_ASLEEP_OR_BACKOFF_PATTERN.test(message);
+}
+
+/** True when `pin` targets a DAEX Cloud computer that is currently asleep/offline. */
+export function isCloudPinSleeping(pin: OpenProjectBinding | null | undefined): boolean {
+  if (pin?.kind !== "remote") return false;
+  const machineKey = adeCloudLaneMachineKey(pin);
+  if (!machineKey) return false;
+  const entry = rootAppStoreApi.getState().crossMachineLanesByMachineId[pin.targetId];
+  if (entry?.online === true) return false;
+  const computer = adeCloudLaneComputersNow().find((item) => sameMachineKey(item.machineKey, machineKey));
+  if (computer) return computer.state !== "running";
+  return entry?.online === false;
+}
+
+/**
+ * Wake a sleeping DAEX Cloud computer before starting an explicit user-triggered
+ * sign-in, returning an updated remote pin once connected. No-op for local or
+ * non-Cloud computers, and never called passively.
+ */
+export async function ensureCloudSignInComputerAwake(
+  pin: OpenProjectBinding | null | undefined,
+  options?: { forceWake?: boolean },
+): Promise<OpenProjectBinding | null> {
+  if (!pin || pin.kind !== "remote") return pin ?? null;
+  const machineKey = adeCloudLaneMachineKey(pin);
+  if (!machineKey) return pin;
+  if (!options?.forceWake && !isCloudPinSleeping(pin)) return pin;
+  const address = await connectMachine(machineKey);
+  if (address.kind !== "remote") return pin;
+  return machineScopePin(address);
+}
+
+export function isStaleProviderAccountError(error: unknown): boolean {
+  if (!error) return false;
+  const message = error instanceof Error ? error.message : String(error);
+  return STALE_PROVIDER_ACCOUNT_PATTERN.test(message);
+}
+
+export function translateAuthTerminalStartError(
+  provider: AuthTerminalProvider,
+  error: unknown,
+  fallback: string,
+): string {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (provider === "codex" && (LEGACY_CLAUDE_ACCOUNT_ERROR_PATTERN.test(message) || isUnsupportedAdeActionError(error))) {
+    return "That computer runs an older DAEX that can’t sign in to Codex here. Update DAEX on it, then try again.";
+  }
+  return plainErrorText(error, fallback);
+}
+
+/** Extract the last meaningful diagnostic line from ANSI terminal output on failure. */
+export function lastMeaningfulCliErrorLine(output: string): string | null {
+  const text = stripAnsiSequences(output).replace(/\r\n?/g, "\n");
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!.trim().replace(/\s+/g, " ");
+    if (!line || line.length < 4) continue;
+    if (CLI_NOISE_LINE_PATTERN.test(line)) continue;
+    return line.length > 220 ? `${line.slice(0, 219)}…` : line;
+  }
+  return null;
+}
+
+/**
+ * Show the ChatGPT security settings link on Codex failures ONLY when the
+ * failure came from the Codex CLI / device-code refusal — never on unrelated
+ * sleep, connection, older-DAEX, or stale-account errors.
+ */
+export function isCodexDeviceSettingsHintRelevant(
+  failureKind: "cli-exit" | "host-error",
+  message: string,
+): boolean {
+  if (CODEX_SETTINGS_HINT_EXCLUSION_PATTERN.test(message)) return false;
+  if (failureKind === "cli-exit") return true;
+  return CODEX_SETTINGS_HINT_SIGNAL_PATTERN.test(message);
 }

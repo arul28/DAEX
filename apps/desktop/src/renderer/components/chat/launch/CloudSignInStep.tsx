@@ -521,14 +521,23 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
               </span>
             ) : null}
         </div>
-        {open && <ProviderTerminalSignInSheet provider={provider} pin={open} instanceId={accountId} expectedEmail={expectedEmail} machineName={open.displayName} onClose={(ok, savedKey) => {
-          setOpen(null);
-          if (savedKey) onKeySaved?.();
-          if (ok) {
-            if (launchId) setVerifiedLaunch(launchId);
-            onSignedIn();
-          }
-        }} />}
+        {open && <ProviderTerminalSignInSheet
+          provider={provider}
+          pin={open}
+          instanceId={accountId}
+          expectedEmail={expectedEmail}
+          machineName={open.displayName}
+          allowApiKey={Boolean(launchId)}
+          fallbackToDefaultAccount
+          onClose={(ok, savedKey) => {
+            setOpen(null);
+            if (savedKey) onKeySaved?.();
+            if (ok) {
+              if (launchId) setVerifiedLaunch(launchId);
+              onSignedIn();
+            }
+          }}
+        />}
       </ProviderCardFrame>
     </div>
   );

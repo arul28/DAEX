@@ -148,6 +148,7 @@ import {
   CLOUD_MENTIONS_PART_QUERY,
   CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY,
   CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER,
+  CLOUD_LAUNCH_CODEX_TERMINAL_QUERY,
   CLOUD_LAUNCH_ZEN_QUERY,
   cloudBotCopyPath,
   cloudInstanceEventWakesPath,
@@ -516,7 +517,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
    * (`CLOUD_LAUNCH_ZEN_QUERY`); the server offers it only then. It also
    * names the DAEX Free Models this client runs: a computer is handed only those.
    */
-  const launchUrl = (path: string, ...query: string[]) => `${path}?${[...query, `${CLOUD_LAUNCH_ZEN_QUERY}=1`, knownFreeModels].join("&")}`;
+  const launchUrl = (path: string, ...query: string[]) => `${path}?${[...query, `${CLOUD_LAUNCH_ZEN_QUERY}=1`, `${CLOUD_LAUNCH_CODEX_TERMINAL_QUERY}=1`, knownFreeModels].join("&")}`;
   const instancePath = (instanceId: string) => `${CLOUD_PATHS.instances}/${encodeURIComponent(instanceId)}`;
   const automationPath = (ruleId: string) => `${CLOUD_PATHS.automations}/${encodeURIComponent(ruleId)}`;
 

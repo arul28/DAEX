@@ -8,6 +8,7 @@ import {
   CLAUDE_PASS_RETIRED,
   isRetiredClaudeSignIn,
   cleanCloudCloudKey,
+  cloudKeyApiStoreRows,
   cloudSignInVaultKey,
   encodeCloudSignIn,
   mirrorCloudKeyToApiStore,
@@ -265,6 +266,20 @@ function apiStoreOf(env: RelayEnv, authorization: string): CloudKeyApiStore {
 async function heldKeyOf(env: RelayEnv, authorization: string, id: CloudSignInId): Promise<string | null | undefined> {
   const raw = await readOneValue(env, authorization, KEY_KIND, cloudSignInVaultKey(id));
   return raw === undefined ? undefined : parseCloudSignIn(raw)?.token ?? null;
+}
+
+/** Whether the account currently has a saved Cloud sign-in API key for `id`. */
+export async function hasSavedCloudSignInKey(env: RelayEnv, authorization: string | null, id: CloudSignInId): Promise<boolean> {
+  if (!authorization) return false;
+  const key = await heldKeyOf(env, authorization, id);
+  if (typeof key === "string" && key.trim().length > 0) return true;
+  const rows = cloudKeyApiStoreRows(id);
+  if (!rows) return false;
+  const store = apiStoreOf(env, authorization);
+  const cloudCopy = await store.read(rows.cloud);
+  if (typeof cloudCopy === "string" && cloudCopy.trim().length > 0) return true;
+  const ownCopy = await store.read(rows.own);
+  return typeof ownCopy === "string" && ownCopy.trim().length > 0;
 }
 
 function signInIdOf(raw: string | undefined): CloudAccountSignInId | null {

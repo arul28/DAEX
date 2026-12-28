@@ -2184,7 +2184,11 @@ struct ModelPickerContentPane: View {
           skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
           barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
           suppressAdSupportedBadge: cheapestFirst,
-          cloudCliOnly: cloudChat && model.credentialId == nil && (providerFamilyKey(model.provider) == "claude" || providerFamilyKey(model.provider) == "codex")
+          cloudCliOnly: cloudChat && model.credentialId == nil && (
+            providerFamilyKey(model.provider) == "claude"
+            || (providerFamilyKey(model.provider) == "codex"
+              && AccountCloudLaunchStore.shared.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) != true)
+          )
         )
       }
       .adeKitCard(padding: nil)

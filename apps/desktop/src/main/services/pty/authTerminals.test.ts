@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { createAuthTerminal } from "../ipc/ptyIpc";
 import * as loginRunner from "../providerAccounts/machineProviderLoginRunner";
@@ -137,11 +140,15 @@ it("keeps native Claude login outside Work and refuses both kinds of terminal RP
   }
 });
 
-it("spawns pinned Codex device-auth in a private terminal, strips API env, and verifies via native account/read", async () => {
+it("stages Codex device-auth in a private temp CODEX_HOME, preserves existing auth on cancel, skips empty-staging RPC, and commits atomically on verify", async () => {
   const { service, events, spawn, stop, broadcastData, sessionService } = setup();
+  const realHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-real-"));
+  const originalAuth = JSON.stringify({ tokens: { refresh_token: "live-existing-token" } });
+  fs.writeFileSync(path.join(realHome, "auth.json"), originalAuth, "utf8");
+  fs.writeFileSync(path.join(realHome, "config.toml"), 'model = "gpt-5.4"\ncli_auth_credentials_store = "file"\n', "utf8");
+  const resolveHome = vi.spyOn(loginRunner, "codexTerminalConfigHome").mockReturnValue(realHome);
   const readAccount = vi.spyOn(nativeAccounts, "readNativeCodexAccount")
-    .mockResolvedValueOnce(null)
-    .mockResolvedValueOnce({ type: "chatgpt", email: "codex@example.com" });
+    .mockResolvedValue({ type: "chatgpt", email: "codex@example.com" });
   const refresh = vi.spyOn(loginRunner, "refreshCodexTerminalLogin").mockResolvedValue(undefined);
   vi.stubEnv("OPENAI_API_KEY", "sk-ambient");
   vi.stubEnv("openai_base_url", "https://proxy.example");
@@ -149,34 +156,79 @@ it("spawns pinned Codex device-auth in a private terminal, strips API env, and v
   vi.stubEnv("OPENAI_ORG_ID", "org-1");
   vi.stubEnv("OPENAI_PROJECT_ID", "proj-1");
   try {
-    const { ptyId } = await createAuthTerminal(service, {
+    // 1. Cancelling before approval leaves realHome/auth.json untouched and cleans up stagingHome.
+    const cancelled = await createAuthTerminal(service, {
       provider: "codex", cols: 80, rows: 24, env: { CODEX_HOME: "/untrusted/override" },
     });
-    expect(spawn).toHaveBeenCalledWith(
+    const firstEnv = spawn.mock.calls[0]![2] as Record<string, string | undefined>;
+    const firstStaging = firstEnv.CODEX_HOME!;
+    expect(firstStaging).not.toBe("/untrusted/override");
+    expect(firstStaging).not.toBe(realHome);
+    expect(fs.existsSync(path.join(firstStaging, "auth.json"))).toBe(false);
+    expect(fs.readFileSync(path.join(firstStaging, "config.toml"), "utf8")).toContain('cli_auth_credentials_store = "file"');
+    for (const key of ["OPENAI_API_KEY", "openai_base_url", "CODEX_API_KEY", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"]) {
+      expect(firstEnv[key]).toBeUndefined();
+    }
+    // Before staged auth.json exists, verify skips readNativeCodexAccount completely.
+    expect(await service.authTerminal({ ptyId: cancelled.ptyId, offset: 0, verify: true })).toMatchObject({ verified: false, email: null });
+    expect(readAccount).not.toHaveBeenCalled();
+    await service.authTerminal({ ptyId: cancelled.ptyId, dispose: true });
+    expect(fs.existsSync(firstStaging)).toBe(false);
+    expect(fs.readFileSync(path.join(realHome, "auth.json"), "utf8")).toBe(originalAuth);
+
+    // 2. Completing sign-in atomically copies staged auth.json to realHome and refreshes realHome.
+    const { ptyId } = await createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 });
+    expect(spawn).toHaveBeenLastCalledWith(
       "/ade-test/tools/codex/codex",
       ["-c", "check_for_update_on_startup=false", "login", "--device-auth"],
       expect.objectContaining({ TERM: "xterm-256color", BROWSER: "true", CODEX_HOME: expect.any(String) }),
       { cols: 80, rows: 24 },
     );
-    const spawnedEnv = spawn.mock.calls[0]![2] as Record<string, string | undefined>;
-    expect(spawnedEnv.CODEX_HOME).not.toBe("/untrusted/override");
-    for (const key of ["OPENAI_API_KEY", "openai_base_url", "CODEX_API_KEY", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"]) {
-      expect(spawnedEnv[key]).toBeUndefined();
-    }
+    const secondStaging = (spawn.mock.calls[1]![2] as Record<string, string>).CODEX_HOME!;
     events.emit("data", "https://auth.openai.com/codex/device\r\n\r\nABCD-12345\r\n");
     expect(broadcastData).not.toHaveBeenCalled();
     expect(sessionService.create).not.toHaveBeenCalled();
-    expect(await service.authTerminal({ ptyId, offset: 0, verify: true })).toMatchObject({ verified: false, email: null });
+    const newAuth = JSON.stringify({ tokens: { refresh_token: "fresh-chatgpt-token" } });
+    fs.writeFileSync(path.join(secondStaging, "auth.json"), newAuth, "utf8");
     expect(await service.authTerminal({ ptyId, offset: 0, verify: true })).toMatchObject({ verified: true, email: "codex@example.com" });
-    expect(refresh).toHaveBeenCalledWith(spawnedEnv.CODEX_HOME);
+    expect(readAccount).toHaveBeenCalledWith(secondStaging);
+    expect(fs.readFileSync(path.join(realHome, "auth.json"), "utf8")).toBe(newAuth);
+    expect(refresh).toHaveBeenCalledWith(realHome);
+    expect(fs.existsSync(secondStaging)).toBe(false);
     await expect(service.readTerminal({ ptyId })).rejects.toMatchObject({ code: "auth_terminal_forbidden" });
     await service.authTerminal({ ptyId, dispose: true });
   } finally {
     vi.unstubAllEnvs();
+    resolveHome.mockRestore();
     readAccount.mockRestore();
     refresh.mockRestore();
     spawn.mockRestore();
     stop.mockRestore();
+    fs.rmSync(realHome, { recursive: true, force: true });
+  }
+});
+
+it("resolves explicit base codex vs default codex-2 cleanly in codexTerminalConfigHome", async () => {
+  const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-inst-"));
+  const baseCodex = path.join(adeHome, ".codex");
+  vi.stubEnv("ADE_HOME", adeHome);
+  vi.stubEnv("CODEX_HOME", baseCodex);
+  const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = await import(
+    "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore"
+  );
+  resetSharedProviderInstanceStoresForTests();
+  try {
+    const store = getMachineProviderInstanceStore();
+    const { instance: created } = store.create({ provider: "codex", label: "Work" });
+    store.setDefault(created.id);
+    expect(loginRunner.codexTerminalConfigHome(undefined)).toBe(created.configHome);
+    expect(loginRunner.codexTerminalConfigHome("codex")).toBe(store.get("codex")!.configHome);
+    expect(loginRunner.codexTerminalConfigHome(created.id)).toBe(created.configHome);
+    expect(loginRunner.codexTerminalConfigHome("codex")).not.toBe(created.configHome);
+  } finally {
+    resetSharedProviderInstanceStoresForTests();
+    vi.unstubAllEnvs();
+    fs.rmSync(adeHome, { recursive: true, force: true });
   }
 });
 

@@ -556,6 +556,8 @@ extension CloudServerClient {
 
   /// The query field `CLOUD_LAUNCH_ZEN_QUERY` in the server's contract.
   static let cloudLaunchZenQuery = "zenFreeModel"
+  /// The query field `CLOUD_LAUNCH_CODEX_TERMINAL_QUERY` in the server's contract.
+  static let cloudLaunchCodexTerminalQuery = "codexTerminal"
 
   /// The query field `CLOUD_KNOWN_FREE_MODELS_QUERY` in the server's contract:
   /// the DAEX Free Models this app knows. The server leaves any other out.
@@ -564,10 +566,15 @@ extension CloudServerClient {
   }
 
   /// A launch call's query: every launch call says this app knows OpenCode
-  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), so the
-  /// server may offer it there, and names the DAEX Free Models it knows.
+  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), knows
+  /// Codex's private terminal sign-in sheet (`cloudLaunchCodexTerminalQuery`),
+  /// and names the DAEX Free Models it knows.
   private static func launchQuery(_ extra: URLQueryItem...) -> [URLQueryItem] {
-    extra + [URLQueryItem(name: cloudLaunchZenQuery, value: "1"), knownFreeModels]
+    extra + [
+      URLQueryItem(name: cloudLaunchZenQuery, value: "1"),
+      URLQueryItem(name: cloudLaunchCodexTerminalQuery, value: "1"),
+      knownFreeModels,
+    ]
   }
 
   func modelCatalog() async throws -> CloudModelCatalog {

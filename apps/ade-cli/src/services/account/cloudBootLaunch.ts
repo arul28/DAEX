@@ -89,7 +89,8 @@ import type { ProjectRegistry } from "../projects/projectRegistry";
 import type { AccountAuthService, AccountAuthStatus } from "./accountAuthService";
 import type { HeadlessApprovalResult } from "./cloudHeadlessApproval";
 import { deliverQueuedMessagesWithRetry, isFinalRefusal } from "./cloudLaunchMessages";
-import { SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady, type SignInWait } from "./cloudLaunchSignInWait";
+import { INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady, type SignInWait } from "./cloudLaunchSignInWait";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { applyPickedChatSettings, type ApplyChatSettings } from "../cloudChats/queuedChatSettings";
 import type { HoldCloudWork } from "../power/cloudKeepAwake";
@@ -802,19 +803,23 @@ function beginLaunchSignIn(
   report: ReportStages,
   sleep: (ms: number) => Promise<void>,
 ) {
-  // Claude and Codex SDK routes use the host's key checks. Only a CLI can prompt for a subscription.
-  const target = (request.chat?.provider === "claude" || request.chat?.provider === "codex") && request.continueChat?.kind !== "cli"
+  // Claude SDK chats use the host's key checks and never prompt for a subscription.
+  // Codex SDK chats also never prompt for a terminal subscription sign-in, but
+  // they still await bounded `waitForProviderLoginSync("codex")` so a saved
+  // Cloud `OPENAI_API_KEY` finishes syncing before chat creation.
+  const isCodexSdkChat = request.chat?.provider === "codex" && request.continueChat?.kind !== "cli";
+  const target = request.chat?.provider === "claude" && request.continueChat?.kind !== "cli"
     ? null : request.chat ?? request.cli;
   const controller = new AbortController();
   let progress = startStages;
   let storedKey: string | undefined;
-  let waiting: CloudLaunchStagesUpdate | null = existing && target && deps.providerReady ? {
+  let waiting: CloudLaunchStagesUpdate | null = existing && target && !isCodexSdkChat && deps.providerReady ? {
     state: "waiting_for_sign_in", signIn: existing,
     stages: [{ id: SIGN_IN_STAGE, status: "running", detail: existing.label }],
   } : null;
   let reports = Promise.resolve(true);
   let attempt = new AbortController();
-  let checking = Boolean(target && deps.providerReady);
+  let checking = Boolean(target && !isCodexSdkChat && deps.providerReady);
   const send = (update: CloudLaunchStagesUpdate, reporter = report) => {
     reports = reports.then(() => reporter(update));
     return reports;
@@ -838,7 +843,40 @@ function beginLaunchSignIn(
   const check = async (current: AbortController, expiresAt?: number | null): Promise<void> => {
     const deadline = Math.min(expiresAt ?? Infinity, Date.now() + cloudSignInWaitMsFor(request));
     const signal = AbortSignal.any([controller.signal, current.signal]);
-    if (!target || !deps.providerReady) return;
+    if (!target) return;
+    if (isCodexSdkChat) {
+      const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
+      const controls = launch?.chat?.create;
+      const route = {
+        cli: false,
+        presetId: controls?.presetId,
+        credentialId: controls?.credentialId,
+        instanceId: controls?.instanceId,
+        useStoredKey: request.continueChat ? undefined : (credentialId: string) => {
+          if (!signal.aborted) storedKey = credentialId;
+        },
+      };
+      const initial = deps.providerReady
+        ? await deps.providerReady("codex", { ...route, fresh: true, model: target.modelId }).catch(() => "missing" as const)
+        : "missing";
+      if (initial !== "ready" && deps.waitForProviderLoginSync && !signal.aborted) {
+        const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
+        await withTimeout(
+          deps.waitForProviderLoginSync("codex").catch((error: unknown) => {
+            deps.logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", {
+              launchId: deps.launchId, provider: "codex", error: errorText(error),
+            });
+          }),
+          syncWaitMs,
+        );
+        if (!signal.aborted && deps.providerReady) {
+          await deps.providerReady("codex", { ...route, fresh: true, model: target.modelId }).catch(() => "missing" as const);
+        }
+      }
+      return;
+    }
+    const providerReady = deps.providerReady;
+    if (!providerReady) return;
     const signInReport: ReportStages = (update) => {
       if (signal.aborted) return Promise.resolve(false);
       waiting = update.state === "waiting_for_sign_in" ? update : null;
@@ -876,8 +914,36 @@ function beginLaunchSignIn(
           request.chat.effort = null;
           request.chat.fast = false;
           if (request.continueChat?.kind !== "cli" && (target.provider === "claude" || target.provider === "codex")) {
-            await signInReport({ state: "joined", stages: [doneStage(SIGN_IN_STAGE, target.provider)] });
-            return;
+            storedKey = undefined;
+            if (target.provider === "codex" && deps.waitForProviderLoginSync) {
+              const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
+              await withTimeout(
+                deps.waitForProviderLoginSync("codex").catch((error: unknown) => {
+                  deps.logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", {
+                    launchId: deps.launchId, provider: "codex", error: errorText(error),
+                  });
+                }),
+                syncWaitMs,
+              );
+            }
+            const nextState = await providerReady(target.provider, {
+              fresh: true,
+              cli: false,
+              model: target.modelId,
+              useStoredKey: (credentialId) => {
+                if (!signal.aborted) storedKey = credentialId;
+              },
+            }).catch(() => "missing" as const);
+            if (nextState === "ready") {
+              await signInReport({ state: "joined", stages: [doneStage(SIGN_IN_STAGE, target.provider)] });
+              return;
+            }
+            const refusal = typeof nextState === "object"
+              ? nextState.error
+              : target.provider === "codex"
+                ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
+                : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
+            throw new Error(refusal);
           }
         }
       }

@@ -1,10 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowSquareOut, CaretRight, Check, ClipboardText, Copy } from "@phosphor-icons/react";
+import { ArrowSquareOut, CaretRight, Check, ClipboardText, Copy, SpinnerGap } from "@phosphor-icons/react";
 import type { Terminal } from "@xterm/xterm";
-import { claudeLoginUrl, codexDeviceAuthPrompt } from "./signInTransport";
+import {
+  claudeLoginUrl,
+  codexDeviceAuthPrompt,
+  ensureCloudSignInComputerAwake,
+  isCloudComputerAsleepOrBackoffError,
+  isCloudPinSleeping,
+  isCodexDeviceSettingsHintRelevant,
+  isStaleProviderAccountError,
+  lastMeaningfulCliErrorLine,
+  translateAuthTerminalStartError,
+} from "./signInTransport";
 import type { AuthTerminalProvider, AuthTerminalRequest, OpenProjectBinding } from "../../../../shared/types";
+import { BRAND } from "../../../../shared/brand";
 import { openExternalUrl } from "../../../lib/openExternal";
-import { plainErrorText } from "../../../lib/plainError";
 import { useStreamerMode } from "../../../lib/streamerMode";
 import { useMachineSlotHold } from "../../../lib/machineSlotHolds";
 import { SignInMismatch, SignInSheetDialog, SignInSuccess, signInAccountMismatch } from "./signInSheetParts";
@@ -22,10 +32,23 @@ type Props = {
   machineName: string;
   instanceId?: string | null;
   expectedEmail?: string | null;
+  /** False on subscription-only `cli-login:` parent cards where saving an API key cannot release the held CLI. */
+  allowApiKey?: boolean;
+  /** True for chat/strip/launch recovery so a stale account id falls back once to the machine's default account. */
+  fallbackToDefaultAccount?: boolean;
   onClose: (verified: boolean, savedKey?: boolean) => void;
 };
 
-export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineName, instanceId, expectedEmail, onClose }: Props) {
+export function ProviderTerminalSignInSheet({
+  provider = "claude",
+  pin,
+  machineName,
+  instanceId,
+  expectedEmail,
+  allowApiKey = true,
+  fallbackToDefaultAccount = false,
+  onClose,
+}: Props) {
   const isCodex = provider === "codex";
   const providerLabel = isCodex ? "Codex" : "Claude";
   const streamerMode = useStreamerMode();
@@ -33,14 +56,15 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
     invalidateAiDiscoveryCache();
     onClose(false, true);
   });
-  const addingKey = !!key.sheet;
+  const addingKey = allowApiKey && !!key.sheet;
   const [attempt, setAttempt] = useState(0);
+  const [waking, setWaking] = useState(false);
   const [ready, setReady] = useState(false);
   const [url, setUrl] = useState<string | null>(null);
   const [deviceCode, setDeviceCode] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [showTerminal, setShowTerminal] = useState(!isCodex);
-  const [failure, setFailure] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ message: string; kind: "cli-exit" | "host-error" } | null>(null);
   const [notice, setNotice] = useState("");
   const [reconnecting, setReconnecting] = useState(false);
   const [success, setSuccess] = useState<{ email: string | null } | null>(null);
@@ -64,7 +88,8 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
 
   useEffect(() => {
     if (addingKey) return;
-    const at = target.current;
+    let activePin = target.current;
+    let activeInstanceId = instanceId ?? null;
     let cancelled = false;
     let id: string | null = null;
     let offset = 0;
@@ -78,6 +103,7 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
     setUrl(null);
     setDeviceCode(null);
     setCopiedCode(false);
+    setWaking(false);
     setReady(false);
     setNotice("");
     setFailure(null);
@@ -86,26 +112,28 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
     const dispose = () => {
       const ptyId = id;
       id = null;
-      if (ptyId) void window.ade.pty.authTerminal({ ptyId, dispose: true }, at).catch(() => {});
+      if (ptyId) void window.ade.pty.authTerminal({ ptyId, dispose: true }, activePin).catch(() => {});
     };
-    const fail = (message: string) => {
+    const fail = (message: string, kind: "cli-exit" | "host-error" = "host-error") => {
       finished = true;
-      setFailure(message);
+      setWaking(false);
+      setFailure({ message, kind });
       dispose();
     };
     const verify = async () => {
       if (!id || verifying || finished) return;
       verifying = true;
       try {
-        const result = await window.ade.pty.authTerminal({ ptyId: id, verify: true }, at);
+        const result = await window.ade.pty.authTerminal({ ptyId: id, verify: true }, activePin);
         if (cancelled || finished) return;
         if (result.verified) {
           finished = true;
           dispose();
           setSuccess({ email: result.email ?? null });
-          void window.ade.providerInstances.refresh({ provider, instanceId: instanceId ?? undefined }, at).catch(() => {});
+          void window.ade.providerInstances.refresh({ provider, instanceId: activeInstanceId ?? undefined }, activePin).catch(() => {});
         } else if (result.exitCode != null && (result.exitCode !== 0 || ++failedChecks >= 3)) {
-          fail(`${providerLabel} didn’t finish signing in. Restart to get a new link.`);
+          const cliLine = lastMeaningfulCliErrorLine(raw.current);
+          fail(cliLine ?? `${providerLabel} didn’t finish signing in. Restart to get a new link.`, "cli-exit");
         }
       } catch {
         if (!cancelled) setReconnecting(true);
@@ -115,7 +143,7 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
       if (!id || reading || finished || exited) return;
       reading = true;
       try {
-        const frame = await window.ade.pty.authTerminal({ ptyId: id, offset }, at);
+        const frame = await window.ade.pty.authTerminal({ ptyId: id, offset }, activePin);
         if (cancelled || finished) return;
         setReconnecting(false);
         offset = frame.offset;
@@ -141,7 +169,7 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
     input.current = request => {
       writes = writes.then(async () => {
         if (!id || cancelled || finished) return;
-        await window.ade.pty.authTerminal({ ...request, ptyId: id }, at);
+        await window.ade.pty.authTerminal({ ...request, ptyId: id }, activePin);
         void read();
       }).catch(() => { if (!cancelled) setNotice(`Couldn’t send to ${providerLabel}. Try again.`); });
     };
@@ -149,16 +177,56 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
       fail(`Update DAEX on this computer to open the ${providerLabel} sign-in terminal.`);
       return;
     }
-    void window.ade.pty.createAuthTerminal({ provider, authProvider: provider, instanceId, cols: 92, rows: 24 }, at)
-      .then(created => {
-        id = created.ptyId;
-        if (cancelled) return dispose();
-        setReady(true);
-        void read();
-        void verify();
-      }).catch(error => {
-        if (!cancelled) fail(plainErrorText(error, `Couldn’t start ${providerLabel} on this computer.`));
-      });
+    const startTerminal = async () => {
+      let woke = false;
+      if (isCloudPinSleeping(activePin)) {
+        woke = true;
+        setWaking(true);
+        activePin = await ensureCloudSignInComputerAwake(activePin, { forceWake: true });
+        if (cancelled) return;
+        setWaking(false);
+      }
+      const launch = (useInstanceId: string | null) =>
+        window.ade.pty.createAuthTerminal({ provider, authProvider: provider, instanceId: useInstanceId, cols: 92, rows: 24 }, activePin);
+      let created;
+      try {
+        created = await launch(activeInstanceId);
+      } catch (error) {
+        if (cancelled) return;
+        if (!woke && isCloudComputerAsleepOrBackoffError(error)) {
+          woke = true;
+          setWaking(true);
+          activePin = await ensureCloudSignInComputerAwake(activePin, { forceWake: true });
+          if (cancelled) return;
+          setWaking(false);
+          try {
+            created = await launch(activeInstanceId);
+          } catch (retryError) {
+            if (!cancelled && fallbackToDefaultAccount && activeInstanceId && isStaleProviderAccountError(retryError)) {
+              activeInstanceId = null;
+              created = await launch(null);
+            } else {
+              throw retryError;
+            }
+          }
+        } else if (fallbackToDefaultAccount && activeInstanceId && isStaleProviderAccountError(error)) {
+          activeInstanceId = null;
+          created = await launch(null);
+        } else {
+          throw error;
+        }
+      }
+      id = created.ptyId;
+      if (cancelled) return dispose();
+      setReady(true);
+      void read();
+      void verify();
+    };
+    void startTerminal().catch(error => {
+      if (!cancelled) {
+        fail(translateAuthTerminalStartError(provider, error, `Couldn’t start ${providerLabel} on this computer.`), "host-error");
+      }
+    });
     const focus = () => { term.current?.focus(); void read(); void verify(); };
     window.addEventListener("focus", focus);
     const poll = window.setInterval(verify, 2000);
@@ -171,7 +239,7 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
       input.current = () => {};
       dispose();
     };
-  }, [addingKey, attempt, instanceId, isCodex, pin?.key, provider, providerLabel]);
+  }, [addingKey, attempt, fallbackToDefaultAccount, instanceId, isCodex, pin?.key, provider, providerLabel]);
 
   const restart = () => setAttempt(n => n + 1);
   const dismiss = () => onClose(!!success && !mismatch);
@@ -199,7 +267,10 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
     } catch { setNotice("Focus the terminal and paste with your keyboard."); }
   };
 
-  if (key.sheet) return key.sheet;
+  if (allowApiKey && key.sheet) return key.sheet;
+  const terminalVisible = ready && showTerminal && !(isCodex && streamerMode);
+  const showSecuritySettingsHintOnFailure = isCodex && failure != null
+    && isCodexDeviceSettingsHintRelevant(failure.kind, failure.message);
   return (
     <SignInSheetDialog
       terminal
@@ -212,14 +283,37 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
       running={!failure && !success}
       onClose={dismiss}
       closeLabel={`Close ${providerLabel} sign-in`}
-      footerStatus={failure || success ? null : reconnecting ? "Reconnecting…" : !ready ? `Starting ${providerLabel}…` : notice || `Waiting for ${providerLabel}…`}
-      actions={success ? [] : [...key.actions,
-        ...(isCodex && !failure ? [{ label: "Restart", onClick: restart }] : []),
+      footerStatus={failure || success ? null : waking ? `Waking ${BRAND.CLOUD_NAME}…` : reconnecting ? "Reconnecting…" : !ready ? `Starting ${providerLabel}…` : notice || `Waiting for ${providerLabel}…`}
+      actions={success ? [] : [...(allowApiKey ? key.actions : []),
+        ...(isCodex && !failure && ready ? [{ label: "Restart", onClick: restart }] : []),
         ...(failure ? [{ label: "Restart sign-in", variant: "solid" as const, onClick: restart }] : [])]}
     >
       {mismatch ? <SignInMismatch expected={expectedEmail!} actual={success!.email!} onTryAgain={restart} onKeep={finish} />
         : success ? <SignInSuccess providerLabel={providerLabel} account={success.email} />
-        : failure ? <p role="alert">{failure}</p> : (
+        : failure ? (
+          <>
+            <p role="alert">{failure.message}</p>
+            {showSecuritySettingsHintOnFailure && (
+              <p className="ade-sis-hint">
+                If device code login is disabled, turn it on in{" "}
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-0.5 underline underline-offset-2 hover:text-fg"
+                  onClick={() => openExternalUrl(CHATGPT_SECURITY_SETTINGS_URL)}
+                >
+                  ChatGPT security settings
+                  <ArrowSquareOut size={12} aria-hidden />
+                </button>{" "}
+                (workspace admins manage this on Business/Enterprise), then restart sign-in.
+              </p>
+            )}
+          </>
+        ) : !ready ? (
+          <div className="flex items-center gap-2 py-3 text-xs text-muted-fg" role="status">
+            <SpinnerGap size={14} className="animate-spin motion-reduce:animate-none" aria-hidden />
+            <span>{waking ? `Waking ${BRAND.CLOUD_NAME}…` : `Starting ${providerLabel}…`}</span>
+          </div>
+        ) : (
           <>
             {expectedEmail && <p className="ade-sis-hint" data-ph-mask="">Use {expectedEmail} when {providerLabel} asks.</p>}
             <div className="ade-sis-claude-actions">
@@ -246,27 +340,30 @@ export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineN
                   Device code login must be turned on in{" "}
                   <button
                     type="button"
-                    className="underline underline-offset-2 hover:text-fg"
+                    className="inline-flex items-center gap-0.5 underline underline-offset-2 hover:text-fg"
                     onClick={() => openExternalUrl(CHATGPT_SECURITY_SETTINGS_URL)}
                   >
                     ChatGPT security settings
+                    <ArrowSquareOut size={12} aria-hidden />
                   </button>{" "}
                   (workspace admins manage this on Business/Enterprise).
                 </p>
-                <button
-                  type="button"
-                  className="ade-sis-output-toggle"
-                  aria-expanded={showTerminal}
-                  onClick={() => setShowTerminal(open => !open)}
-                >
-                  <CaretRight size={12} aria-hidden />
-                  {showTerminal ? "Hide terminal" : "Show terminal"}
-                </button>
+                {!streamerMode && (
+                  <button
+                    type="button"
+                    className="ade-sis-output-toggle"
+                    aria-expanded={showTerminal}
+                    onClick={() => setShowTerminal(open => !open)}
+                  >
+                    <CaretRight size={12} aria-hidden />
+                    {showTerminal ? "Hide terminal" : "Show terminal"}
+                  </button>
+                )}
               </>
             )}
-            {showTerminal && (
+            {terminalVisible && (
               <React.Suspense fallback={<div className="ade-sis-claude-terminal" />}>
-                {ready ? <TerminalView key={attempt} bind={bind} send={send} resize={resize} /> : <div className="ade-sis-claude-terminal" />}
+                <TerminalView key={attempt} bind={bind} send={send} resize={resize} />
               </React.Suspense>
             )}
           </>

@@ -1595,11 +1595,12 @@ struct WorkStructuredQuestionCard: View {
             .font(.footnote).foregroundStyle(.green)
         } else {
           ClaudeSignInCard(provider: signInProvider, machineName: metadata["machineName"] ?? Brand.cloudName) {
-            Button(connectingClaude ? "Connecting…" : "Sign in to \(signInLabel)") {
+            let needsWake = metadata["launchId"] == nil
+            Button(connectingClaude ? (needsWake ? "Waking \(Brand.cloudName)…" : "Connecting…") : "Sign in to \(signInLabel)") {
               claudeConnectionFailed = false
               connectingClaude = true
               Task {
-                signInHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: instanceId)
+                signInHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: instanceId, wake: needsWake)
                 connectingClaude = false
                 claudeConnectionFailed = signInHost == nil
                 showClaudeLogin = signInHost != nil
@@ -1614,11 +1615,20 @@ struct WorkStructuredQuestionCard: View {
           }
           .sheet(isPresented: $showClaudeLogin) {
             if let signInHost {
-              ClaudeTerminalSignInSheet(provider: signInProvider, host: signInHost, machineName: metadata["machineName"] ?? Brand.cloudName, instanceId: metadata["accountId"], expectedEmail: metadata["expectedEmail"], onKeySaved: {
-                if let launchId = metadata["launchId"] {
-                  Task { await AccountCloudLaunchStore.shared.refresh(launchId, using: SyncMenuSafePublisher.shared.service) }
+              ClaudeTerminalSignInSheet(
+                provider: signInProvider,
+                host: signInHost,
+                machineName: metadata["machineName"] ?? Brand.cloudName,
+                instanceId: metadata["accountId"],
+                expectedEmail: metadata["expectedEmail"],
+                allowApiKey: metadata["launchId"] != nil,
+                fallbackToDefaultAccount: true,
+                onKeySaved: {
+                  if let launchId = metadata["launchId"] {
+                    Task { await AccountCloudLaunchStore.shared.refresh(launchId, using: SyncMenuSafePublisher.shared.service) }
+                  }
                 }
-              }) { _ in
+              ) { _ in
                 if let launchId = metadata["launchId"] {
                   verifiedClaudeLaunch = launchId
                 } else if let option = activeQuestion.options.first {

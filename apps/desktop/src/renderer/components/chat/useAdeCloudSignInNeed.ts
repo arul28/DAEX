@@ -82,12 +82,15 @@ export function useAdeCloudSignInNeed({
   openSignIn: () => void;
   /** The account has nothing a DAEX Cloud computer could run a chat with; null while not known. */
   accountNothingSignedIn: boolean | null;
+  /** Whether the account has a saved DAEX Cloud OpenAI API key for Codex. */
+  codexSavedKeyStatus: "loading" | "saved" | "absent";
 } {
   // The need holds Send only for a model that needs a sign-in; the read runs
   // for any draft bound for DAEX Cloud (the free default reads it too).
   const active = enabled && provider !== "claude" && Boolean(provider) && !isFreeModelId(modelId);
   const scope = useAccountScope();
   const [state, setState] = useState<AdeCloudSignInParts | null>(null);
+  const [readDone, setReadDone] = useState(false);
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
@@ -98,6 +101,7 @@ export function useAdeCloudSignInNeed({
   // Another account, or no draft bound for DAEX Cloud: the last answer is not this one's.
   useEffect(() => {
     setState(null);
+    setReadDone(false);
   }, [enabled, scope]);
 
   useEffect(() => {
@@ -106,9 +110,13 @@ export function useAdeCloudSignInNeed({
     const stamp = accountReadStamp();
     void readAdeCloudSignInParts().then(
       (next) => {
-        if (!cancelled && isAccountReadCurrent(stamp)) setState(next);
+        if (!cancelled && isAccountReadCurrent(stamp)) {
+          setState(next);
+          setReadDone(true);
+        }
       },
       (error: unknown) => {
+        if (!cancelled) setReadDone(true);
         console.warn("[chat] reading the account's ADE Cloud sign-ins failed", error);
       },
     );
@@ -151,5 +159,12 @@ export function useAdeCloudSignInNeed({
     () => (state?.account.state === "ok" ? cloudNothingSignedIn(cloudSignInFactsOfAccount(state.account.status, state.saved)) : null),
     [state],
   );
-  return { need, recheck, blockReason, openSignIn, accountNothingSignedIn };
+  const codexSavedKeyStatus: "loading" | "saved" | "absent" = !enabled
+    ? "absent"
+    : !readDone
+      ? "loading"
+      : state?.saved?.some((entry) => entry.id === "codex" && entry.saved)
+        ? "saved"
+        : "absent";
+  return { need, recheck, blockReason, openSignIn, accountNothingSignedIn, codexSavedKeyStatus };
 }

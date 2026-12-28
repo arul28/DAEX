@@ -79,30 +79,64 @@ describe("Claude CLI launch sign-in", () => {
     }
   });
 
-  it("treats Codex CLI sign-in waits as terminal while keeping optional codex signInId", async () => {
+  it("treats Codex CLI sign-in waits as terminal for codexTerminal=1 clients and falls back to desktop for older clients", async () => {
     const waiting = await harness.send(OWNER, "PUT", path + "/stages", {
       state: "waiting_for_sign_in",
       signIn: {
-        provider: "codex", kind: "device", providerInstanceId: "codex-2", jobId: "job-bbbbbbbb",
+        provider: "codex", kind: "device", providerInstanceId: "codex", jobId: "job-bbbbbbbb",
         url: "https://auth.openai.com/codex/device", userCode: "ABCD-12345",
         reason: "Private login output", needsPastedCode: false, expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS,
       },
       stages: [{ id: "clone", status: "running" }, { id: "sign_in", status: "running", detail: "Codex" }],
     });
     expect(waiting.status).toBe(200);
-    const read = await harness.send(OWNER, "GET", path);
-    expect(await read.json()).toMatchObject({
+    // Older client without ?codexTerminal=1 receives kind: "desktop" instead of a Claude terminal sheet.
+    const legacyRead = await harness.send(OWNER, "GET", path);
+    expect(await legacyRead.json()).toMatchObject({
       signIn: {
-        provider: "codex", kind: "terminal", providerInstanceId: "codex-2", signInId: "codex",
+        provider: "codex", kind: "desktop", providerInstanceId: "codex", signInId: "codex",
+        url: null, jobId: null, userCode: null, needsPastedCode: false,
+        reason: "Update DAEX to sign in to Codex on DAEX Cloud, or add an OpenAI API key in Settings.",
+      },
+    });
+    // Updated client sending ?codexTerminal=1 receives kind: "terminal".
+    const modernRead = await harness.send(OWNER, "GET", path + "?codexTerminal=1");
+    expect(await modernRead.json()).toMatchObject({
+      signIn: {
+        provider: "codex", kind: "terminal", providerInstanceId: "codex", signInId: "codex",
         url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false,
       },
     });
     clock += CLOUD_SIGN_IN_WAIT_MS;
     const ended = await harness.send(OWNER, "PUT", path + "/stages", { state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT });
     expect(ended.status).toBe(200);
-    expect(await (await harness.send(OWNER, "GET", path)).json()).toMatchObject({
+    expect(await (await harness.send(OWNER, "GET", path + "?codexTerminal=1")).json()).toMatchObject({
       state: "failed", error: expect.stringMatching(/^Codex sign-in timed out after 15 minutes\./),
     });
+  });
+
+  it("refuses switching a non-CLI chat launch to codex unless a Cloud OpenAI API key is saved", async () => {
+    const chatId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
+    const chatPath = "/cloud/launches/" + chatId;
+    const made = { id: "chatbox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+    harness.net.instances.set(made.id, made);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
+    const start = await harness.send(OWNER, "POST", "/cloud/launches", {
+      launchId: chatId, kind: "chat", sizeId: "medium",
+      project: { origin: "https://github.com/Acme/Widgets.git" },
+      lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "Chat test" },
+      chat: { provider: "cursor", modelId: "cursor/composer-2", permissions: "default", prompt: "Hi" },
+    });
+    expect(start.status).toBe(201);
+    const waiting = await harness.send(OWNER, "PUT", chatPath + "/stages", {
+      state: "waiting_for_sign_in",
+      signIn: { provider: "cursor", kind: "api_key", expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
+      stages: [{ id: "sign_in", status: "running", detail: "Cursor" }],
+    });
+    expect(waiting.status).toBe(200);
+    const refused = await harness.send(OWNER, "POST", chatPath + "/model", { provider: "codex", modelId: "gpt-5.4" });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ error: { code: "invalid_model" } });
   });
 
   it("switches Claude models on a lane CLI without ending its terminal wait", async () => {
