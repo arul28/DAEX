@@ -99012,6 +99012,7 @@ export function createAgentChatService(args: {
     let nextWakePurpose: string | null = null;
     let scheduledWorkPaused = false;
     let scheduledWork: AgentChatScheduledWorkItem[] = [];
+    let scheduledWorkThroughSequence: number | undefined;
     try {
       scheduledWorkPaused = scope.projectConfig().effective.ai?.chat?.scheduledWorkPaused === true;
       const sessionSchedules = scheduledWorkScheduler?.list(row.id) ?? [];
@@ -99028,6 +99029,9 @@ export function createAgentChatService(args: {
         .filter((schedule) => schedule.status !== "done" && schedule.status !== "cancelled")
         .filter((schedule) => !isUpdateResumeScheduledWork(schedule))
         .map(toScheduledWorkItem);
+      // Keep the transcript position with the inventory, including a last
+      // cancellation that emptied it. Leave unrelated chats unchanged.
+      if (sessionSchedules.length && liveManaged) scheduledWorkThroughSequence = liveManaged.eventSequence;
     } catch (error) {
       logger.warn("agent_chat.scheduled_work_summary_failed", {
         sessionId: row.id,
@@ -99325,6 +99329,7 @@ export function createAgentChatService(args: {
             : { runtimeAlive: false }),
       scheduledWorkPaused,
       scheduledWork,
+      ...(scheduledWorkThroughSequence != null ? { scheduledWorkThroughSequence } : {}),
       ...(sessionHasPendingInput ? { awaitingInput: true } : {}),
       ...(pendingInputItemId ? { pendingInputItemId } : {}),
       ...(pendingInputItemId && isUserOnlyPendingInput({ sessionId: row.id, itemId: pendingInputItemId })

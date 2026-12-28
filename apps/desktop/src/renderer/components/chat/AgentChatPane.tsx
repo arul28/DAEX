@@ -504,6 +504,7 @@ import type { RewindFilesConfirmDialogState } from "./RewindFilesConfirmDialog";
 import { buildRewindPreviewFiles, deriveRewindDiffSummaries } from "./rewindFilesPreview";
 import { getLaneAccent } from "../lanes/laneColorPalette";
 import { readWorkflowToolCallPlan, type ChatWorkflowScriptPlan } from "../../../shared/chatWorkflowScript";
+import { isBareSessionMetaNudge } from "../../../shared/sessionMetaEvents";
 import { attachedShellNestParentId } from "../../../shared/sessionSpawnNesting";
 import { deriveChatSubagentSnapshotsIncremental, deriveTurnDiffSummaries, mergeManagedScheduledWorkSnapshots, sameTurnDiffSummaries, type ChatSubagentDerivation } from "./chatExecutionSummary";
 import { chatTaskListProgress, deriveChatTaskList } from "../../../shared/chatTaskList";
@@ -8808,8 +8809,12 @@ function AgentChatPaneContent({
     return map;
   }, [sessions, archivedSessions]), sameMapContents);
   const selectedScheduledWorkSnapshots = useMemo(
-    () => mergeManagedScheduledWorkSnapshots(selectedEvents, effectiveSelectedSession?.scheduledWork),
-    [selectedEvents, effectiveSelectedSession?.scheduledWork],
+    () => mergeManagedScheduledWorkSnapshots(
+      renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
+      effectiveSelectedSession?.scheduledWork,
+      effectiveSelectedSession?.scheduledWorkThroughSequence,
+    ),
+    [renderedSessionId, selectedSessionId, selectedEvents, effectiveSelectedSession?.scheduledWork, effectiveSelectedSession?.scheduledWorkThroughSequence],
   );
   // Partition scheduled work into schedule kinds (wakeup/cron/loop/remote_trigger)
   // and background command tasks so the actions pane renders them in distinct
@@ -15096,11 +15101,16 @@ function AgentChatPaneContent({
     eventFlushFrameRef.current = window.requestAnimationFrame(flush);
   }, [cancelQueuedEventFlush, flushQueuedEvents]);
 
+  // Upgrade an already queued refresh too. The session list cache can still
+  // describe the previous timer when the new one is armed in the same turn.
+  const forceScheduleReadRef = useRef(false);
   const scheduleSessionsRefresh = useCallback(() => {
     if (refreshSessionsTimerRef.current != null) return;
     refreshSessionsTimerRef.current = window.setTimeout(() => {
       refreshSessionsTimerRef.current = null;
-      void refreshSessions().catch(() => {});
+      const force = forceScheduleReadRef.current;
+      forceScheduleReadRef.current = false;
+      void refreshSessions({ force }).catch(() => {});
     }, 120);
   }, [refreshSessions]);
 
@@ -15303,6 +15313,10 @@ function AgentChatPaneContent({
       // chat event since it doesn't represent transcript content.
       if (envelope.event.type === "session_meta_updated") {
         const meta = envelope.event;
+        if (isBareSessionMetaNudge(meta) && envelope.sessionId === selectedSessionIdRef.current) {
+          forceScheduleReadRef.current = true;
+          scheduleSessionsRefresh();
+        }
         if (Array.isArray(meta.threadComments)) setThreadComments(envelope.sessionId, meta.threadComments);
         if (meta.takenBackMessageIds?.length) dropTakenBackMessages(envelope.sessionId, meta.takenBackMessageIds);
         if (meta.historyInvalidated === true) {
@@ -15580,6 +15594,9 @@ function AgentChatPaneContent({
       }
 
       if (shouldRefreshSessionListForChatEvent(envelope)) {
+        if (envelope.event.type === "scheduled_work_update" && envelope.sessionId === selectedSessionIdRef.current) {
+          forceScheduleReadRef.current = true;
+        }
         if (heldForOpen) deferredSessionsRefreshRef.current = true;
         else scheduleSessionsRefresh();
       }

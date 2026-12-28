@@ -36,6 +36,7 @@ export type ChatScheduledWorkSnapshot = {
   error?: string;
   createdAt: string;
   updatedAt: string;
+  sequence?: number;
 };
 
 type ScheduledWorkUpdateEvent = Extract<AgentChatEvent, { type: "scheduled_work_update" }>;
@@ -144,17 +145,18 @@ export function deriveScheduledWorkSnapshots(events: AgentChatEventEnvelope[]): 
     if (isRestartResumeScheduleId(event.id)) continue;
     const existing = snapshots.get(event.id);
     const deliveredNotCancelled = cancelRecordsDelivery(existing, event, envelope.timestamp);
+    const status = deliveredNotCancelled ? "completed" : event.status;
     snapshots.set(event.id, {
       id: event.id,
       kind: event.kind,
-      status: deliveredNotCancelled ? "completed" : event.status,
+      status,
       origin: event.origin ?? existing?.origin,
       title: event.title?.trim() || existing?.title || defaultScheduledWorkTitle(event.kind),
       summary: event.summary?.trim() || existing?.summary || null,
       prompt: event.prompt ?? existing?.prompt,
       reason: event.reason ?? existing?.reason,
       cron: event.cron ?? existing?.cron,
-      nextRunAt: event.nextRunAt ?? existing?.nextRunAt,
+      nextRunAt: SCHEDULED_WORK_PENDING_STATUSES.has(status) ? event.nextRunAt ?? existing?.nextRunAt : undefined,
       lastRunAt: event.lastRunAt ?? existing?.lastRunAt,
       firedAt: event.firedAt ?? existing?.firedAt ?? (deliveredNotCancelled ? existing?.nextRunAt : undefined),
       late: event.late ?? existing?.late,
@@ -166,6 +168,7 @@ export function deriveScheduledWorkSnapshots(events: AgentChatEventEnvelope[]): 
       error: event.error ?? existing?.error,
       createdAt: existing?.createdAt ?? envelope.timestamp,
       updatedAt: envelope.timestamp,
+      sequence: envelope.sequence,
     });
   }
   return [...snapshots.values()].sort((left, right) => compareIsoDesc(left.updatedAt, right.updatedAt));
@@ -181,22 +184,47 @@ const ACTIVE_DURABLE_STATUSES = new Set<AgentChatScheduledWorkStatus>([
 export function mergeManagedScheduledWorkSnapshots(
   events: AgentChatEventEnvelope[],
   managedWork?: AgentChatScheduledWorkItem[],
+  throughSequence?: number,
 ): ChatScheduledWorkSnapshot[] {
-  const managedIds = new Set(managedWork?.map((item) => item.id) ?? []);
-  const hasManagedRows = Boolean(managedWork?.length);
+  // A schedule can fire and its replacement arrive before the summary refresh.
+  // Replay only newer durable transitions. In particular, a fresh inventory can
+  // remove an old timer without a cancellation in the loaded transcript.
+  const rows = deriveScheduledWorkSnapshots(events);
+  const managed = new Map(managedWork?.map((item) => [item.id, item]));
+  // Older hosts lack the position. A delivered one-shot action has a unique
+  // ID, so an inventory still waiting for that action predates its delivery.
+  // Provider timers and crons can reuse IDs and cannot prove that ordering.
+  const delivery = throughSequence == null && managed.size > 0
+    ? rows.find((row) => row.durable && row.origin === "action" && isFiredOneShotWakeup(row)
+      && managed.get(row.id)?.status === "scheduled")
+    : undefined;
+  const deliveredAt = delivery ? Date.parse(delivery.firedAt ?? delivery.lastRunAt ?? delivery.updatedAt) : null;
+  const afterInventory = (row: ChatScheduledWorkSnapshot) => row.durable === true && (
+    throughSequence != null
+      ? row.sequence != null && row.sequence > throughSequence
+      : deliveredAt != null && Date.parse(row.updatedAt) >= deliveredAt
+  );
+  const hasInventory = managed.size > 0 || (managedWork != null && throughSequence != null);
   const snapshots = new Map(
-    deriveScheduledWorkSnapshots(events)
+    rows
       .filter((snapshot) => !(
-        hasManagedRows
+        hasInventory
         && snapshot.durable === true
         && ACTIVE_DURABLE_STATUSES.has(snapshot.status)
-        && !managedIds.has(snapshot.id)
+        && !isFiredOneShotWakeup(snapshot)
+        && !afterInventory(snapshot)
+        && !managed.has(snapshot.id)
       ))
       .map((snapshot) => [snapshot.id, snapshot]),
   );
 
-  for (const item of managedWork ?? []) {
+  for (const item of managed.values()) {
     if (isRestartResumeScheduleId(item.id)) continue;
+    const event = snapshots.get(item.id);
+    if (event && afterInventory(event)) {
+      if (item.timeZone) event.timeZone = item.timeZone;
+      continue;
+    }
     snapshots.set(item.id, {
       id: item.id,
       kind: item.kind,
@@ -207,7 +235,8 @@ export function mergeManagedScheduledWorkSnapshots(
       prompt: item.prompt,
       ...(item.reason ? { reason: item.reason } : {}),
       ...(item.cron ? { cron: item.cron } : {}),
-      ...(item.nextRunAt ? { nextRunAt: item.nextRunAt } : {}),
+      ...(item.timeZone ? { timeZone: item.timeZone } : {}),
+      ...(item.nextRunAt && SCHEDULED_WORK_PENDING_STATUSES.has(item.status) ? { nextRunAt: item.nextRunAt } : {}),
       ...(item.lastRunAt ? { lastRunAt: item.lastRunAt } : {}),
       ...(item.late ? { late: true } : {}),
       recurring: item.kind === "cron",
@@ -588,6 +617,7 @@ export function scheduledNextFireLabel(
 ): string | null {
   if (
     (snapshot.kind !== "cron" && snapshot.kind !== "wakeup" && snapshot.kind !== "loop")
+    || snapshot.status !== "scheduled"
     || !Number.isFinite(nowMs)
   ) return null;
 
@@ -603,5 +633,8 @@ export function scheduledNextFireLabel(
     hour: "numeric",
     minute: "2-digit",
   }).format(new Date(nextFireAt));
-  return `next in ${compactRelativeDuration(Math.max(0, nextFireAt - nowMs))} · ${clock}`;
+  if (nextFireAt <= nowMs) {
+    return nowMs - nextFireAt <= SCHEDULED_WAKE_FIRE_TOLERANCE_MS ? "due now" : `was due at ${clock}`;
+  }
+  return `next in ${compactRelativeDuration(nextFireAt - nowMs)} · ${clock}`;
 }

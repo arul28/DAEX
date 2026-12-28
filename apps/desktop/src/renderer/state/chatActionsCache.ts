@@ -21,7 +21,7 @@ import { accountScope, accountScopeGeneration, isAccountReadCurrent, onAccountSc
 const SUMMARY_KEYS = [
   "orchestrationParentSessionId", "orchestrationParentReachable", "spawnKind", "parentIdentityKey", "parentBotId",
   "fallbackChain", "fallbackChainState", "sideChatSessionId", "sideChatTurnsBehind", "instanceId", "credentialId",
-  "codexGoal", "claudeGoal", "chatGoal", "scheduledWork", "scheduledWorkPaused",
+  "codexGoal", "claudeGoal", "chatGoal", "scheduledWork", "scheduledWorkPaused", "scheduledWorkThroughSequence",
 ] as const satisfies ReadonlyArray<keyof AgentChatSessionSummary>;
 
 export type SavedChatSummary = {
@@ -122,7 +122,11 @@ function parsePart<P extends Part>(part: P, text: string): SavedParts[P] {
   const value: unknown = JSON.parse(text);
   if (part !== "summary") return value as SavedParts[P];
   const { work, fields, goalCut } = value as StoredSummary;
-  return { fields: { ...fields, ...(work.length > 0 ? { scheduledWork: work } : {}) }, ...(goalCut ? { goalCut } : {}) } as SavedParts[P];
+  const hasInventory = work.length > 0 || fields.scheduledWorkThroughSequence != null;
+  return {
+    fields: { ...fields, ...(hasInventory ? { scheduledWork: work } : {}) },
+    ...(goalCut ? { goalCut } : {}),
+  } as SavedParts[P];
 }
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
