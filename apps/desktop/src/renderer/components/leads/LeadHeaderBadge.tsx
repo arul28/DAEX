@@ -158,13 +158,22 @@ export function useChatLeadStatus(args: {
 
   // Brief handoff grace when the last active helper completes so child-complete
   // → Lead-wake does not flash idle in between. Never holds after an explicit Stop.
+  // Managed via a ref timer so unrelated re-renders while the grace is active
+  // cannot cancel the timeout and leave `handingOff` stuck at true.
   const [handingOff, setHandingOff] = useState(false);
+  const handoffTimerRef = useRef<number | null>(null);
   const prevActiveCrewRef = useRef<{ sessionId: string | null; count: number }>({
     sessionId: sessionId ?? null,
     count: 0,
   });
   const interrupted = sessionSummary?.lastTurnInterrupted === true || sessionSummary?.status === "disposed";
   useEffect(() => {
+    const clearHandoffTimer = () => {
+      if (handoffTimerRef.current != null) {
+        window.clearTimeout(handoffTimerRef.current);
+        handoffTimerRef.current = null;
+      }
+    };
     const currentId = sessionId ?? null;
     const prev = prevActiveCrewRef.current;
     const sameSession = prev.sessionId === currentId;
@@ -172,13 +181,17 @@ export function useChatLeadStatus(args: {
     prevActiveCrewRef.current = { sessionId: currentId, count: summary.activeCrewCount };
 
     if (!sameSession || !lead || summary.isLeadRunning || summary.activeCrewCount > 0 || summary.needsYou || summary.hasFailed || interrupted) {
+      clearHandoffTimer();
       setHandingOff(false);
-      return undefined;
+      return;
     }
-    if (!droppedToZero) return undefined;
+    if (!droppedToZero) return;
+    clearHandoffTimer();
     setHandingOff(true);
-    const timer = window.setTimeout(() => setHandingOff(false), CHILD_TO_LEAD_HANDOFF_GRACE_MS);
-    return () => window.clearTimeout(timer);
+    handoffTimerRef.current = window.setTimeout(() => {
+      handoffTimerRef.current = null;
+      setHandingOff(false);
+    }, CHILD_TO_LEAD_HANDOFF_GRACE_MS);
   }, [
     interrupted,
     lead,
@@ -188,6 +201,12 @@ export function useChatLeadStatus(args: {
     summary.isLeadRunning,
     summary.needsYou,
   ]);
+  useEffect(() => () => {
+    if (handoffTimerRef.current != null) {
+      window.clearTimeout(handoffTimerRef.current);
+      handoffTimerRef.current = null;
+    }
+  }, []);
 
   return useMemo<LeadHeaderStatus>(() => {
     const resolveBinding = (targetId: string | null): OpenProjectBinding | null => {

@@ -53,14 +53,28 @@ enum WorkLeadUrgency: Equatable, Hashable, Sendable {
 struct WorkLeadStatus: Equatable, Hashable, Sendable {
   let appearance: LeadAvatarAppearance
   let urgency: WorkLeadUrgency
+  /// True whenever the Lead or an unresolved child has a genuine red failure,
+  /// even alongside active work, so badges can stay tinted without hiding work.
+  let hasUnresolvedFailure: Bool
+
+  init(
+    appearance: LeadAvatarAppearance,
+    urgency: WorkLeadUrgency,
+    hasUnresolvedFailure: Bool = false
+  ) {
+    self.appearance = appearance
+    self.urgency = urgency
+    self.hasUnresolvedFailure = hasUnresolvedFailure
+  }
 
   static let resting = WorkLeadStatus(appearance: .resting, urgency: .none)
 }
 
 /// Derives both avatar appearance and urgency for a Lead and its crew in one
 /// pass. Applies Lead precedence (`needsYou > running > failed`) from
-/// `crew.needsYouCount` and `crew.runningCount` without altering global
-/// `WorkNestedStatus` rank for non-Lead rows or shell drawers.
+/// `crew.needsYouCount` and `crew.runningCount` while ignoring historical child
+/// failures superseded by a later clean Lead completion and keeping genuine
+/// unresolved failures surfaced via `hasUnresolvedFailure` even beside work.
 func workLeadStatus(
   session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?,
@@ -77,7 +91,24 @@ func workLeadStatus(
   let activeCrewCount = crew?.runningCount ?? 0
   let atWork = isLeadRunning || activeCrewCount > 0
   let needsYou = phase == .needsYou || (crew?.needsYouCount ?? 0) > 0
-  let hasFailed = ((phase == .failed && !interrupted) || crew?.status == .failed) && !needsYou && !atWork
+  let leadOwnFailed = phase == .failed && !interrupted
+  // Clean recovery timestamp: while a Lead turn is still running, never treat
+  // its in-progress `lastActivityAt` as a clean completion — only `idleSinceAt`.
+  let leadCleanRecoveryAt: Date? = {
+    guard !leadOwnFailed && !interrupted else { return nil }
+    let idleAt = workParsedDate(summary?.idleSinceAt ?? session.chatIdleSinceAt)
+    if isLeadRunning { return idleAt }
+    let activityAt = workParsedDate(summary?.lastActivityAt ?? session.lastActivityAt)
+    if let idleAt, let activityAt { return max(idleAt, activityAt) }
+    return idleAt ?? activityAt
+  }()
+  let childFailedSuperseded: Bool = {
+    guard let recovery = leadCleanRecoveryAt, let childFail = crew?.latestFailedAt else { return false }
+    return recovery > childFail
+  }()
+  let unresolvedChildFailed = crew?.status == .failed && !childFailedSuperseded
+  let hasUnresolvedFailure = leadOwnFailed || unresolvedChildFailed
+  let hasFailed = hasUnresolvedFailure && !needsYou && !atWork
   let isWaiting = !atWork && !needsYou && !hasFailed && (
     canonical.restingOnPrWatch
       // A thread that only waits is not at work, and the Lead waits for it.
@@ -101,7 +132,11 @@ func workLeadStatus(
   } else {
     urgency = .none
   }
-  return WorkLeadStatus(appearance: appearance, urgency: urgency)
+  return WorkLeadStatus(
+    appearance: appearance,
+    urgency: urgency,
+    hasUnresolvedFailure: hasUnresolvedFailure && !needsYou
+  )
 }
 
 // MARK: - What a Lead at rest says
@@ -129,11 +164,11 @@ func workSessionWaitsLine(
   let rawNextWakeAt = workEffectiveNextWakeAt(session: session, summary: summary)
   guard workScheduledWakeIsPending(rawNextWakeAt, now: now),
         let wakeAt = workParsedDate(rawNextWakeAt) else { return nil }
-  let purpose = workNormalizeWakePurpose(
-    summary?.nextWakePurpose
-      ?? session.nextWakePurpose
-      ?? summary?.scheduledWork?.first(where: { $0.status == "scheduled" && $0.paused != true })?.reason
-  )
+  let activeSchedule = summary?.scheduledWork?.first(where: { $0.status == "scheduled" && $0.paused != true })
+  let purpose = workNormalizeWakePurpose(summary?.nextWakePurpose)
+    ?? workNormalizeWakePurpose(session.nextWakePurpose)
+    ?? workNormalizeWakePurpose(activeSchedule?.reason)
+    ?? workNormalizeWakePurpose(activeSchedule?.title)
   let timeText = wakeAt > now ? workLeadClockTime(wakeAt, now: now) : nil
   let atClause = timeText.map { $0.hasPrefix("tomorrow ") ? $0 : "at \($0)" }
   if let purpose, let atClause { return "\(purpose) \(atClause)" }

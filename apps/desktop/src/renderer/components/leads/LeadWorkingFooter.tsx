@@ -144,6 +144,9 @@ function formatHelpersTooltip(
     lines.push(helper.activity ? `• ${helper.name} (${helper.activity})` : `• ${helper.name}`);
   }
   if (helpers.length > 8) lines.push(`• and ${helpers.length - 8} more`);
+  if (failure?.ownFailed) {
+    lines.push("Lead's last turn failed");
+  }
   if (failure && failure.failedCount > 0) {
     lines.push(
       failure.failedCount === 1 && failure.firstThreadTitle
@@ -252,7 +255,11 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
     const workingSuffix = ownTurnActive || activeCrewCount > 0
       ? (activeCrewCount > 0 ? ` · ${activeCrewCount} working` : " · working")
       : null;
-    const failedSuffix = failure && failure.failedCount > 0 ? ` · ${failure.failedCount} failed` : null;
+    const failedSuffix = failure && failure.failedCount > 0
+      ? ` · ${failure.failedCount} failed`
+      : failure?.ownFailed
+        ? " · last turn failed"
+        : null;
     return (
       <>
         <button
@@ -378,6 +385,14 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
     const detail = crewActivityLine?.detail ?? null;
     const waitingSuffix = crewActivityLine?.waitingSuffix ?? null;
     const failedCount = failure?.failedCount ?? 0;
+    const hasOwnFailure = failure?.ownFailed === true;
+    const showFailureChip = hasOwnFailure || failedCount > 0;
+    const failureChipLabel = failedCount > 0 ? `${failedCount} failed` : "Last turn failed";
+    const failureChipTitle = hasOwnFailure && failedCount === 0
+      ? "Lead's last turn failed — click to open Managing"
+      : failedCount === 1 && failure?.firstThreadTitle
+        ? `${failure.firstThreadTitle} failed — click to open`
+        : `${failedCount} helpers failed — click to open Managing`;
     const tooltip = crewActivityLine
       ? formatHelpersTooltip(activeHelpers, crewActivityLine, failure)
       : `${head}\nClick to open Managing`;
@@ -420,22 +435,18 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
             ) : null}
           </span>
         </button>
-        {failedCount > 0 ? (
+        {showFailureChip ? (
           <button
             type="button"
-            onClick={failedCount === 1 && failure?.onOpenFirst ? failure.onOpenFirst : onOpenManaging}
-            title={
-              failedCount === 1 && failure?.firstThreadTitle
-                ? `${failure.firstThreadTitle} failed — click to open`
-                : `${failedCount} helpers failed — click to open Managing`
-            }
+            onClick={!hasOwnFailure && failedCount === 1 && failure?.onOpenFirst ? failure.onOpenFirst : onOpenManaging}
+            title={failureChipTitle}
             className={cn(
               "inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[length:calc(var(--chat-font-size)*12/14)] font-medium outline-none transition-colors hover:bg-fg/[0.06] focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]",
               SESSION_TONE_TEXT_CLASS.red,
             )}
           >
             <XCircle size={13} weight="fill" aria-hidden />
-            <span>{failedCount} failed</span>
+            <span>{failureChipLabel}</span>
           </button>
         ) : null}
       </div>

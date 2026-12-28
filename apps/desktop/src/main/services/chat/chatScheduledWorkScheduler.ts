@@ -5,6 +5,7 @@ import {
   UPDATE_RESUME_SCHEDULED_WORK_SOURCE,
 } from "../../../shared/chatAutoResume";
 import { BRAND } from "../../../shared/brand";
+import { normalizeWakePurpose } from "../../../shared/leadOperationalState";
 import { MADE_ELSEWHERE_OUTCOME_SUMMARY, type TimersStartedHere } from "./timersStartedHere";
 import { readRecord } from "../../../shared/guards";
 
@@ -2157,8 +2158,10 @@ export function createChatScheduledWorkScheduler(
         const wakeAt = wakeTimeOf(schedule, skip);
         if (wakeAt == null) continue;
         if (!best || wakeAt < best.wakeAt) {
-          const reason = schedule.reason?.trim() || null;
-          best = { wakeAt, purpose: reason };
+          const rawPrompt = schedule.prompt?.trim();
+          const promptFallback = rawPrompt && !rawPrompt.startsWith("/") ? normalizeWakePurpose(rawPrompt) : null;
+          const purpose = normalizeWakePurpose(schedule.reason) ?? promptFallback;
+          best = { wakeAt, purpose };
         }
       }
       return best;

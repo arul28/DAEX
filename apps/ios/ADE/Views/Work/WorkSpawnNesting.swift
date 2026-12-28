@@ -727,6 +727,7 @@ func workNestedSubagentMarks(
     var statusCount = 0
     var runningCount = 0
     var needsYouCount = 0
+    var latestFailedAt: Date? = nil
     for child in children {
       let row = workSessionRowPresentation(
         session: child,
@@ -747,6 +748,13 @@ func workNestedSubagentMarks(
         if !row.restingOnPrWatch { runningCount += 1 }
       } else if status == .needsYou {
         needsYouCount += 1
+      } else if status == .failed {
+        let failedAt = workParsedDate(child.lastTurnFailedAt)
+          ?? workParsedDate(child.endedAt)
+          ?? workParsedDate(child.lastActivityAt)
+        if let failedAt, latestFailedAt == nil || failedAt > latestFailedAt! {
+          latestFailedAt = failedAt
+        }
       }
       if status > worst {
         worst = status
@@ -763,7 +771,8 @@ func workNestedSubagentMarks(
       status: worst,
       statusCount: statusCount,
       runningCount: runningCount,
-      needsYouCount: needsYouCount
+      needsYouCount: needsYouCount,
+      latestFailedAt: latestFailedAt
     )
   }
   return marks
@@ -838,19 +847,24 @@ struct WorkNestedSubagentMark: Hashable {
   let runningCount: Int
   /// Children waiting on user input, even when another child is `.failed`.
   let needsYouCount: Int
+  /// Latest failure timestamp among `.failed` children, used to ignore historical child failures
+  /// superseded by a later clean Lead turn completion.
+  let latestFailedAt: Date?
 
   init(
     count: Int,
     status: WorkNestedStatus,
     statusCount: Int,
     runningCount: Int,
-    needsYouCount: Int
+    needsYouCount: Int,
+    latestFailedAt: Date? = nil
   ) {
     self.count = count
     self.status = status
     self.statusCount = statusCount
     self.runningCount = runningCount
     self.needsYouCount = needsYouCount
+    self.latestFailedAt = latestFailedAt
   }
 
   /// "2 subagents, 1 needs you". Mirrors desktop `nestedSubagentMarkLabel`.

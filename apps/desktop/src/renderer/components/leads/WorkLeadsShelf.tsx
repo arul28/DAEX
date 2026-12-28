@@ -76,8 +76,11 @@ function LeadShelfBadge({ item }: { item: WorkLeadShelfItem }) {
     mark = <span className="m-0.5 h-2.5 w-2.5 rounded-full bg-current" />;
   } else if (item.activeCrewCount > 0) {
     // Keep genuine unresolved failures visible even alongside active helpers.
+    const failureDetail = item.unresolvedFailedThreads.length > 0
+      ? `${item.unresolvedFailedThreads.length} failed`
+      : "last turn failed";
     label = item.hasFailed
-      ? `Working, ${item.activeCrewCount} active, ${item.unresolvedFailedThreads.length} failed`
+      ? `Working, ${item.activeCrewCount} active, ${failureDetail}`
       : `Working, ${item.activeCrewCount} active`;
     tone = item.hasFailed ? "text-rose-400" : "text-sky-400";
     mark = <CrewCountRing count={item.activeCrewCount} />;

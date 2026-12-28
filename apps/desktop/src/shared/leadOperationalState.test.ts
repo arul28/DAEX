@@ -177,6 +177,25 @@ describe("deriveLeadOperationalState", () => {
     expect(alongsideState.unresolvedFailedThreads.map((t) => t.id)).toEqual(["child-new-fail"]);
     expect(leadSidebarStatusLine(alongsideState)).toBe("iOS build · testing · 1 failed");
 
+    // In-progress Lead turn activity must NOT clear a child failure newer than the Lead's previous idle completion:
+    const runningLead = makeSession({
+      id: "lead-ok",
+      lead: createDefaultLeadConfig({ seed: "lead-ok" }),
+      runtimeState: "running",
+      currentTurnStartedAt: "2026-12-27T12:07:00.000Z",
+      chatIdleSinceAt: "2026-12-27T12:00:00.000Z",
+      lastActivityAt: "2026-12-27T12:09:00.000Z",
+    });
+    const activeTurnState = deriveLeadOperationalState(runningLead, [newChildFailure], NOW_MS);
+    expect(activeTurnState.hasFailed).toBe(true);
+    expect(activeTurnState.unresolvedFailedThreads.map((t) => t.id)).toEqual(["child-new-fail"]);
+
+    // Own Lead failure remains visible in sidebar/state alongside active helpers:
+    const ownFailedWithHelper = deriveLeadOperationalState(leadWithGenuineFailure, [activeHelper], NOW_MS);
+    expect(ownFailedWithHelper.hasFailed).toBe(true);
+    expect(ownFailedWithHelper.leadOwnFailed).toBe(true);
+    expect(leadSidebarStatusLine(ownFailedWithHelper)).toBe("iOS build · testing · last turn failed");
+
     // Usage-limit resume countdown on a child is NOT a red failure:
     const rateLimitedChild = makeSession({
       id: "child-rate-limit",

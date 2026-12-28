@@ -457,8 +457,14 @@ function sessionFailureInstantMs(session: TerminalSessionSummary): number | null
     ?? parseIsoMs(session.lastActivityAt);
 }
 
-function leadCleanRecoveryInstantMs(lead: TerminalSessionSummary): number | null {
+function leadCleanRecoveryInstantMs(
+  lead: TerminalSessionSummary,
+  isLeadTurnRunning: boolean,
+): number | null {
   const idleMs = parseIsoMs(lead.chatIdleSinceAt);
+  // While a Lead turn is still running, its in-progress `lastActivityAt` is NOT
+  // a completed clean recovery point — only the previous idle completion counts.
+  if (isLeadTurnRunning) return idleMs;
   const activityMs = parseIsoMs(lead.lastActivityAt);
   if (idleMs != null && activityMs != null) return Math.max(idleMs, activityMs);
   return idleMs ?? activityMs;
@@ -648,9 +654,9 @@ export function deriveLeadOperationalState(
     && sessionHasGenuineRedFailure(lead, nowMs, phase ?? undefined),
   );
   // If the Lead itself is neither failed nor explicitly interrupted, its last
-  // clean activity supersedes historical child failures from earlier turns.
+  // clean completed turn supersedes historical child failures from earlier turns.
   const leadRecoveryMs = lead && !leadOwnFailed && lead.lastTurnInterrupted !== true
-    ? leadCleanRecoveryInstantMs(lead)
+    ? leadCleanRecoveryInstantMs(lead, isLeadTurnRunning)
     : null;
 
   const seenChildIds = new Set<string>();
@@ -836,6 +842,12 @@ export function leadSidebarStatusLine(
     }
     return "Needs you";
   }
+  const failureSummary = state.unresolvedFailedThreads.length > 0
+    ? `${state.unresolvedFailedThreads.length} failed`
+    : state.leadOwnFailed
+      ? "last turn failed"
+      : null;
+
   if (state.isLeadRunning) {
     const own = state.isLeadTurnRunning
       ? leadTurnPhaseLabel(resolveLeadTurnPhase({ detectedBucket: state.leadActivityBucket }))
@@ -846,16 +858,14 @@ export function leadSidebarStatusLine(
     if (state.activeCrewCount > 0) {
       extras.push(`${state.activeCrewCount} ${state.activeCrewCount === 1 ? "helper" : "helpers"}`);
     }
-    if (state.unresolvedFailedThreads.length > 0) {
-      extras.push(`${state.unresolvedFailedThreads.length} failed`);
+    if (failureSummary) {
+      extras.push(failureSummary);
     }
     return extras.length > 0 ? `${own} · ${extras.join(" · ")}` : own;
   }
   if (state.activeCrewCount > 0) {
     const base = state.crewActivityLine?.full ?? `${state.activeCrewCount} working`;
-    const failed = state.unresolvedFailedThreads.length > 0
-      ? ` · ${state.unresolvedFailedThreads.length} failed`
-      : "";
+    const failed = failureSummary ? ` · ${failureSummary}` : "";
     return `${base}${failed}${prs}`;
   }
   if (state.hasFailed) {
