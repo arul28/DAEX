@@ -13,7 +13,7 @@ You pay Anthropic for Claude as you do today. DAEX does not resell Claude, and i
 
 - A DAEX account. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or in the [iPhone app](/devices/iphone-app).
 - A project on DAEX or GitHub. You can start a new project privately on DAEX with no GitHub account, or pick a GitHub repository. Cloud computers start from the branch you pushed.
-- A Claude subscription. The cloud sign-in for Claude needs one.
+- A Claude subscription (for a CLI session or **Run locally + Cloud**) or an Anthropic API key (for cloud chats).
 
 No Claude subscription? DAEX [Free Models](/agents/free-models) run with no AI account.
 
@@ -23,14 +23,11 @@ No Claude subscription? DAEX [Free Models](/agents/free-models) run with no AI a
   <Step title="Sign in and add a project">
     Open [app.ade-app.dev](https://app.ade-app.dev) and sign in. Under **Get started with DAEX**, click **Add a project** to start a new project on DAEX or pick a GitHub repository (connect GitHub first for private repositories).
   </Step>
-  <Step title="Start a chat on DAEX Cloud">
-    Start a new chat. In the **Run on** menu, pick **DAEX Cloud** and leave the size on **Small**. Pick a Claude model.
+  <Step title="Connect Claude for DAEX Cloud">
+    Add an Anthropic API key in **Settings > Providers > Claude Code** to run Claude chats directly on DAEX Cloud. To use a Claude Pro or Max subscription on DAEX Cloud, start a **CLI session** on a cloud lane (from the desktop app) and run `claude auth login` in its private terminal, or choose **Run locally + Cloud** to keep the chat on your computer and offload work to the cloud computer.
   </Step>
-  <Step title="Send the task">
-    Write what you want done and send it. DAEX makes a computer for this task, clones the repository and starts Claude Code there. The chat shows each step.
-  </Step>
-  <Step title="Sign in to Claude once">
-    The first time, a card asks you to sign in to Claude. Open the link, approve, and paste the code it shows back into the card. You have 30 minutes. Later cloud chats reuse this sign-in.
+  <Step title="Start a lane on DAEX Cloud">
+    Start a new chat or CLI session. In the **Run on** menu, pick **DAEX Cloud** and leave the size on **Small**. Pick a Claude model and send the task. DAEX makes a computer for it, clones the repository and starts Claude Code there.
   </Step>
 </Steps>
 
@@ -53,7 +50,7 @@ If Claude stops to ask for approval, it waits for you. Before you leave, pick a 
 As of December 2026:
 
 - **Small computers** (2 CPUs, 4 GB) have no time limit. On a paid plan they never use credits.
-- **On the Free plan**, Small is free while DAEX shows an ad under each reply. With ads off, or where ads are not shown, it uses 5 credits an hour from your 500 monthly credits.
+- **On the Free plan**, Small is free while DAEX shows a sponsored card in your cloud chat or tracked interactive CLI session. With ads off, or where ads are not shown, it uses 5 credits an hour from your 500 monthly credits.
 - **You can have 2 cloud computers** on Free. Each cloud lane uses one, and so does each computer a chat borrows. Paid plans start at $5 a month for 3.
 - **Bigger sizes** use credits only while awake.
 - **No GitHub or card needed.** A free DAEX account is enough to start. One free plan per computer and per GitHub account.
@@ -62,7 +59,7 @@ Ads are on by default in the US, except California. In California, Canada, the U
 
 ## Chat or CLI
 
-A chat shows Claude's work as a transcript with tool calls and approval cards, on desktop, web and phone. A CLI session runs the real `claude` program in a terminal. A CLI session on a new cloud lane starts from the desktop app. Both use the same sign-in.
+A chat shows Claude's work as a transcript with tool calls and approval cards, on desktop, web and phone (on DAEX Cloud, Claude chats use an Anthropic API key, or use **Run locally + Cloud** from your own computer). A CLI session runs the real `claude` program in a terminal, where you sign in with a Claude subscription via `claude auth login` on that computer. A CLI session on a new cloud lane starts from the desktop app.
 
 <CardGroup cols={2}>
   <Card title="Cloud computers" icon="cloud" href="/cloud/computers">

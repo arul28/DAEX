@@ -71,7 +71,7 @@ function Stats() {
 
 /** The free section's three facts, beside the real picker capture. */
 const FREE_FACTS: Array<{ title: string; line: string; Icon: typeof Bot }> = [
-  { title: `${UNLIMITED_FREE_MODELS.length} unlimited hosted models`, line: "GLM 5.3 Flash and DeepSeek V4.1 Flash don’t drain your daily bar under the hosted cap.", Icon: InfinityIcon },
+  { title: `${UNLIMITED_FREE_MODELS.length} unlimited hosted models`, line: "GLM 5.3 Flash and both DeepSeek V4.1 Flash releases don’t drain your daily bar under the hosted cap.", Icon: InfinityIcon },
   { title: `${DAILY_FREE_MODELS.length} daily-allowance models`, line: `Fresh allowance every day at midnight UTC. Connect GitHub (${FREE_RULES.githubMinAgeDays}+ days) or add a card (no charge) to raise the initial limit.`, Icon: RefreshCw },
   { title: "Free to use", line: "Available in the US, Canada, the UK and Australia, supported by ads.", Icon: Gift },
 ];
@@ -223,7 +223,7 @@ export function ModelsPage() {
                 src={`${PRODUCT}/free-models.webp`}
                 w={1160}
                 h={850}
-                alt={`${BRAND.NAME}'s Free Models picker shows 62% left today, resetting at 7:00 PM. GLM 5.3 Flash and DeepSeek V4.1 Flash are available on every plan. Plus also includes GPT-6.1 Terra and GPT-6.2 Sol.`}
+                alt={`${BRAND.NAME}'s Free Models picker shows today's daily allowance bar and reset time, with unlimited hosted models and daily models on every plan, plus additional models on Plus.`}
                 sizes="(min-width: 1024px) 640px, 94vw"
                 className="rounded-[12px]"
               />
@@ -260,7 +260,7 @@ export function ModelsPage() {
 
       <section id="accounts" className="dx-sheet dx-dark dxp-tint-blue relative scroll-mt-24 overflow-hidden text-white">
         <Container className="py-[clamp(44px,5.5vw,76px)]">
-          <Title lines={["Your accounts,", "on every computer."]} line={<span>Sign in once. Each agent’s plan follows you to every computer and DAEX Cloud.</span>} dark center />
+          <Title lines={["Your accounts,", "on every computer."]} line={<span>API keys and supported logins follow you to every computer and DAEX Cloud. Claude Code and Codex sign in per computer.</span>} dark center />
           <ScrollTilt className="mx-auto mt-[clamp(24px,3vw,36px)] w-full max-w-[min(980px,calc((100svh-var(--dx-nav-h)-220px)*1.6))]">
             <div className="overflow-hidden rounded-[16px] bg-[#111015] shadow-[0_0_0_1px_rgba(255,255,255,0.1),0_50px_100px_-40px_rgba(4,2,14,0.9)]">
               <Shot
@@ -268,7 +268,7 @@ export function ModelsPage() {
                 w={2400}
                 h={1500}
                 phone={{ src: `${PHONE}/models-providers.webp`, w: 980, h: 781 }}
-                alt={`${BRAND.NAME}'s Providers settings: Claude Code, Codex CLI, Droid, Muse Code, OpenCode, DAEX Cloud, and Custom providers synced across computers`}
+                alt={`${BRAND.NAME}'s Providers settings: Claude Code, Codex CLI, Droid, Muse Code, OpenCode, DAEX Cloud, and Custom providers`}
                 sizes="(min-width: 1280px) 980px, 94vw"
                 className="rounded-none"
               />

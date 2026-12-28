@@ -1707,13 +1707,13 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
   connected computer's (that computer's country).
 - **The iPhone app** (`apps/ios/ADE/Views/Cloud/CloudAdPrice.swift`): reads
   `pricing` only from its own account read (a machine's copy of the account
-  was read from that machine's country). It sends `/sent` only for a message a
-  person typed (a chat's composer, or a new chat's opening message), for that
-  chat's own computer, and names the cloud iPhone a chat
-  holds as `phoneId` on `/sent` and `/ad`. It asks before starting an agent
-  CLI on a cloud computer while ads are on (open as a chat, or start the CLI at
-  the full price). The Ads switch and the ads notice send `noticeSeen` with
-  the answer. It shows no extra-credits price (App Store rules).
+  was read from that machine's country). It sends `/sent` for human chat sends
+  (a chat's composer or a new chat's opening message) and confirmed interactive
+  CLI prompts (`cli: Bool`), for that session's own computer, and names the
+  cloud iPhone a chat holds as `phoneId` on `/sent` and `/ad`. Tracked
+  interactive CLI sessions qualify for ad pricing on iOS too. The Ads switch and
+  the ads notice send `noticeSeen` with the answer. It shows no extra-credits
+  price (App Store rules).
 - **Owner**: `scripts/cloud-owner.mjs ad-price [--days N]` (ad income against
   the discount, by product), also in the daily sponsored report.
 - **Website**: `GET /public/pricing` (no auth, CORS `*`, no-store) says whether
@@ -2572,19 +2572,18 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`WhereScope`), and the push relay sends its value only to those. Off on one
   computer removes that computer's copy, after the account has the newest one,
   and frees the renewal for another computer. It never runs the logout of a
-  copied provider; only "Sign out everywhere" ends a login (Codex at OpenAI,
-  OpenCode at opencode.ai; the answer says when it could not). A login that is
-  never copied (Claude's, Copilot's own, Muse's, one in the OS keyring) signs out on its
-  own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a working
-  login aside and puts it back when the new sign-in does not finish
+  copied provider; only "Sign out everywhere" ends a login (OpenCode at
+  opencode.ai; the answer says when it could not). A login that is never copied
+  (Claude's, Codex's, Copilot's own, Muse's, one in the OS keyring) signs out on
+  its own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a
+  working login aside and puts it back when the new sign-in does not finish
   (`agentCliLoginSetAside.ts`); capture does not read that as a sign-out.
-  Claude, Copilot and Muse sign in once on each computer. The list queues one
-  sign-in per checked computer (`signInQueue.tsx`). A sign-in from before this choice
-  stays where it was (`WHERE_AS_BEFORE_KEY`). Extra Codex accounts are copied
-  by `providerLoginCodexAccounts.ts`. An account turned on for a computer never
-  replaces the base Codex account there: it gets a home of its own, and the
-  choice ends once it is there, so a later sign-out stays. Deploy migration 0016, then the push
-  relay, then the apps.
+  Claude, Codex, Copilot and Muse sign in once on each computer. The list queues
+  one sign-in per checked computer (`signInQueue.tsx`). A sign-in from before
+  this choice stays where it was (`WHERE_AS_BEFORE_KEY`). Codex logins are
+  `NEVER_DOWN` and never copied into the account vault (`retireCodexCopies`
+  removes legacy copies only). Deploy migration 0016, then the push relay, then
+  the apps.
 - **The gate** (`providerLoginGate.ts`): on a cloud computer a turn or CLI start
   first waits (<=30 s) for the account's sign-ins to be applied; on a person's own
   computer it waits when a copied login is about to expire and this computer can renew it.
@@ -2611,15 +2610,15 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   on 2.0.29 and 2.4.2).
 - **Sign in from the web with no computer of your own**
   (`settings/providers/cloud/AccountCloudProvidersPanel.tsx`,
-  `CloudProviderSignInSheet.tsx`): Codex, Grok, Droid, Devin and Kimi run
-  their own sign-in on one of the account's cloud computers
+  `CloudProviderSignInSheet.tsx`): Grok, Droid, Devin and Kimi run their own
+  sign-in on one of the account's cloud computers
   (`POST /cloud/instances/:id/sign-ins`), and that computer saves it to the
   account. It picks a computer that is awake or already waking, then one that
   wakes without credits; waking any other one asks first. Never a Mac or a
   borrowed computer. With no usable cloud computer, the page opens Home on that
   provider's model and DAEX Cloud, and the first chat asks for the sign-in.
-  Claude signs in at the CLI launch. Copilot and Muse sign in at the chat, because their login stays on its
-  computer.
+  Claude signs in at the CLI launch, and Codex, Copilot and Muse sign in on the
+  computer itself because their logins are never copied to the account vault.
 - A card per account picks the freshest usable copy (`cloudPlacePicks`).
 - **Where each sign-in is** (read-only): a provider's page has one Accounts
   list, each account once with the computers it is on (a click shows how it got
