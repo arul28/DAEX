@@ -235,7 +235,7 @@ struct DuoChatRail: ViewModifier {
   @ViewBuilder
   private var chatButtons: some View {
     if let header = model.terminalHeader, let session = model.session {
-      CloudLaneHeaderStateButton(fleetKey: model.terminalMachineKey, inToolbar: true, inTerminal: true, chatId: session.id)
+      CloudLaneHeaderStateButton(fleetKey: model.terminalMachineKey, inToolbar: true, inTerminal: true, trackedCli: terminalIsAgentCli(session), chatId: session.id)
       MachineMemoryStressHeaderButton(fleetKey: model.terminalMachineKey, machineName: model.terminalMachineName, inToolbar: true)
       if terminalIsAgentCli(session) {
         TerminalMessageToggle(header: header, inToolbar: true)

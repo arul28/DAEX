@@ -371,13 +371,13 @@ struct CloudAdPriceWords: Equatable {
     guard !price.isAd else { return nil }
     switch price.reason {
     case "ads_off", "no_ads_here": return nil
-    case "cli_session": return "Full price: a CLI session runs here"
+    case "cli_session": return "Full price: an agent runs in a plain shell"
     case "automation": return "Full price: an automation runs here"
     case "outside_agent": return "Full price: an outside agent works here"
     case "not_in_use" where adsCoverAnother: return Self.adsCoverAnotherLine
     case "not_in_use":
-      guard let span = cloudAdWindowPhrase(ads.windowMinutes) else { return "Full price: no chat in use lately" }
-      return "Full price: no chat in use \(span)"
+      guard let span = cloudAdWindowPhrase(ads.windowMinutes) else { return "Full price: no chat or CLI in use lately" }
+      return "Full price: no chat or CLI in use \(span)"
     case "unverified": return "Full price: ads cannot show on this connection"
     default: return "Full price"
     }
@@ -396,15 +396,15 @@ struct CloudAdPriceWords: Equatable {
     return "Full price until the next message or reply in its chat"
   }
 
-  /// The reason short enough for a row beside a compact price: "CLI session".
+  /// The reason short enough for a row beside a compact price: "Shell agent".
   func shortReason(_ price: CloudShownPrice) -> String? {
     guard reasonLine(price) != nil else { return nil }
     if !ads.on { return "until ad time ends" }
     switch price.reason {
-    case "cli_session": return "CLI session"
+    case "cli_session": return "Shell agent"
     case "automation": return "automation"
     case "outside_agent": return "outside agent"
-    case "not_in_use" where !adsCoverAnother: return "no chat in use"
+    case "not_in_use" where !adsCoverAnother: return "no chat or CLI in use"
     default: return "full price"
     }
   }
@@ -415,14 +415,14 @@ struct CloudAdPriceWords: Equatable {
   /// says the server's reason, ads off included. Nil where there are no ads
   /// or one price. `timeText` words a time ("3:40 PM"). `inChat`: the
   /// sheet sits in a chat, so a computer at the full price for want of use
-  /// says the next message brings the price with ads; a CLI session keeps the
+  /// says the next message brings the price with ads; a plain shell keeps the
   /// no-chat sentence.
   func whyLine(_ price: CloudShownPrice, timeText: (Double) -> String, inChat: Bool = false) -> String? {
     guard ads.available, !price.onePrice else { return nil }
     if price.isAd {
       let until = price.adUntil.map(timeText)
       if !ads.on || adsCoverAnother { return until.map { "Price with ads until \($0)." } ?? (ads.on ? "Price with ads." : Self.adTimeLine) }
-      return until.map { "Price with ads until \($0), or later while you keep chatting." } ?? "Price with ads."
+      return until.map { "Price with ads until \($0), or later while you keep sending messages." } ?? "Price with ads."
     }
     switch price.reason {
     case "ads_off": return "Full price: ads are off in Settings."
@@ -430,8 +430,8 @@ struct CloudAdPriceWords: Equatable {
     case "not_in_use" where adsCoverAnother: return "\(Self.adsCoverAnotherLine)."
     case "not_in_use":
       if inChat && ads.on { return nextMessageLine(price) }
-      return cloudAdWindowPhrase(ads.windowMinutes).map { "Full price: no chat used it \($0)." } ?? "Full price: no chat used it lately."
-    case "cli_session": return "Full price: a CLI session runs here."
+      return cloudAdWindowPhrase(ads.windowMinutes).map { "Full price: no chat or CLI used it \($0)." } ?? "Full price: no chat or CLI used it lately."
+    case "cli_session": return "Full price: an agent runs in a plain shell."
     case "automation": return "Full price: an automation runs here."
     case "outside_agent": return "Full price: an outside agent works here."
     case "unverified": return "Full price: ads cannot show on this connection."
@@ -439,7 +439,7 @@ struct CloudAdPriceWords: Equatable {
     }
   }
 
-  /// In a chat, a computer at the full price because no chat used it: the
+  /// In a chat, a computer at the full price because no chat or CLI used it: the
   /// next message brings the price with ads (desktop's `cloudPriceWhyLine` with `chat`).
   private func nextMessageLine(_ price: CloudShownPrice) -> String {
     "Full price until your next message. Then \(price.otherMilli <= 0 ? "free" : per(price.otherMilli, price.unit)) with ads."
@@ -458,8 +458,8 @@ struct CloudAdPriceWords: Equatable {
     case (false, true, false): return "Turn on ads to pay \(pct)% less."
     case (true, true, true): return "Ads are on: Small computers are free, and bigger ones cost \(pct)% less."
     case (true, true, false): return "Turn on ads: Small computers are free, and bigger ones cost \(pct)% less."
-    case (false, false, true): return "Ads are on in your \(cloud) chats."
-    case (false, false, false): return "Turn on ads in your \(cloud) chats?"
+    case (false, false, true): return "Ads are on in your \(cloud) chats and interactive CLI sessions."
+    case (false, false, false): return "Turn on ads in your \(cloud) chats and interactive CLI sessions?"
     case (true, false, true): return "Ads are on, so Small computers are free."
     case (true, false, false): return "Turn on ads, so Small computers are free."
     }
@@ -476,12 +476,12 @@ struct CloudAdPriceWords: Equatable {
   /// `adTimeLine` for the cloud iPhone (desktop `CLOUD_PHONE_AD_TIME_HOLDS_LINE`).
   static let phoneAdTimeLine = "The phone keeps the price with ads until its current ad time ends."
   /// The notice and the question say, in plain words, that ads turn off any time (the desktop's line).
-  static let noticeFineLine = "An ad can appear during or after a reply. You can turn ads off any time in Settings\u{00A0}›\u{00A0}\(Brand.cloudName)."
+  static let noticeFineLine = "One ad can appear in a chat or above the terminal. You can turn ads off any time in Settings\u{00A0}›\u{00A0}\(Brand.cloudName)."
   /// The data line (today's consent facts). The phone sends the hashed email
   /// only with App Tracking Transparency allowed (`CloudSponsoredTracking`).
-  static let dataLine = "To pick an ad, \(Brand.name) sends our ad partner your last message and the reply (or the agent's search), your IP address, your device type and a hashed copy of your account email. Ads are for people 18 or older."
+  static let dataLine = "To pick an ad, \(Brand.name) sends our ad partner your IP address, your device type and, with tracking permission, a hashed copy of your account email. Chat ads also use your last message and the reply or the agent’s search. CLI ads never read or send terminal contents. Ads are for people 18 or older."
   static let switchLabel = "Ads"
-  static let switchNote = "Ads show under replies in chats that use \(Brand.cloudName). Starting or waking a computer yourself counts as use, so it gets the price with ads from its first minute. CLI sessions, automations and work an outside agent starts always use the full price."
+  static let switchNote = "Ads can appear in chats and above the terminal in tracked interactive CLI sessions that use \(Brand.cloudName). Starting or waking a computer yourself counts as use, so it gets the price with ads from its first minute. Agents run manually in plain shells, automations and outside agents use the full price."
   static let keepAds = "Keep ads"
   static let turnOffAds = "Turn off ads"
   static let turnOnAds = "Turn on ads"
@@ -489,21 +489,10 @@ struct CloudAdPriceWords: Equatable {
   static let confirmTitle = "Turn on ads?"
   static let keepAdsOff = "Keep ads off"
 
-  // MARK: CLI sessions and automations
-
-  /// The CLI start notice's title, while ads are on; nil otherwise.
-  var cliStartNotice: String? {
-    guard ads.available, ads.on else { return nil }
-    if pct == 0 { return freePlan ? "CLI sessions use the full price. Small computers are free only in chats with ads." : nil }
-    return "CLI sessions use the full price. Chats cost \(pct)% less with ads."
-  }
-  static let openAsChat = "Open as a chat"
-  static let startCli = "Start CLI"
-
   /// The automation form's line, while ads are on; nil otherwise.
   var automationNotice: String? {
     guard ads.available, ads.on else { return nil }
-    if pct == 0 { return freePlan ? "Automations use the full price. Small computers are free only in chats with ads." : nil }
+    if pct == 0 { return freePlan ? "Automations use the full price. Small computers are free with ads in eligible chats and interactive CLI sessions." : nil }
     return "Automations use the full price. Chats cost \(pct)% less with ads."
   }
 }
@@ -642,16 +631,15 @@ func cloudHeldPhoneId(sessionId: String, named: String?, phoneOn: Bool, status: 
 /// a chat on a DAEX Cloud computer (`instanceId`, the chat's own machine) or
 /// one that holds the cloud iPhone. Sent only while the account state has
 /// `pricing` (read again on every account read; a 404 is never remembered).
-/// Never for CLI sessions, automations or outside agents: only the chat
-/// composer's send calls it. An account call, no pin. Fire and forget.
-@MainActor func cloudNoteMessageSent(instanceId: String?, sessionId: String, messageId: String) {
+/// Only for human chat sends and confirmed interactive CLI prompts. An account call, no pin. Fire and forget.
+@MainActor func cloudNoteMessageSent(instanceId: String?, sessionId: String, messageId: String, cli: Bool = false) {
   guard let pricing = cloudPricing(), pricing.ads.available else { return }
   Task { @MainActor in
     let phoneId = await cloudHeldPhoneId(sessionId: sessionId)
     guard instanceId != nil || phoneId != nil,
           let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { return }
     do {
-      try await client.sponsoredSent(instanceId: instanceId, phoneId: phoneId, chatId: sessionId, messageId: messageId)
+      try await client.sponsoredSent(instanceId: instanceId, phoneId: phoneId, chatId: sessionId, messageId: messageId, cli: cli)
     } catch {
       cloudSponsoredLog.notice("ad proof (sent) failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
     }

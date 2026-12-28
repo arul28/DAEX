@@ -1096,6 +1096,7 @@ describe("createCloudRestSave PR wakes", () => {
         },
       ];
       let live: string | null = null;
+      let ready = false;
       const runtime = {
         projectId: "project-1",
         projectRoot: dir,
@@ -1110,7 +1111,7 @@ describe("createCloudRestSave PR wakes", () => {
           getTranscriptWindow: () => ({ endOffset: 12 }),
           terminalSnapshotPath: (id: string) => path.join(dir, `${id}.snap.json`),
           readCloudTerminalSnapshot: async () => live,
-          readTranscriptTail: async ({ raw }: { raw: boolean }) => raw
+          readTranscriptTail: async ({ raw }: { raw: boolean }) => !ready ? "" : raw
             ? "old progress\r\x1b[K\x1b[32mfinished cleanly\x1b[0m\r\n\x1b[31mBearer abcdefghijklmnop\x1b[0m"
             : "finished cleanly\n",
         },
@@ -1118,6 +1119,7 @@ describe("createCloudRestSave PR wakes", () => {
 
       const uploads: Array<{ sessionId: string; row: Record<string, unknown>; text: string; format: string }> = [];
       const api = {
+        reportCliActivity: vi.fn(async () => ({ ok: true })),
         putSessionCopy: vi.fn(async (_machine: string, sessionId: string, payload: Omit<typeof uploads[number], "sessionId">) => {
           uploads.push({ sessionId, ...payload });
           return { ok: true };
@@ -1138,6 +1140,21 @@ describe("createCloudRestSave PR wakes", () => {
       });
 
       const run = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+      const saveLive = (id: string, edge: "start" | "end") => saver.saveCli(runtime, "registry-id", id, edge);
+      sessions[0]!.tracked = false;
+      await saveLive("cli-sub-1", "start");
+      await saveLive("shell-1", "end");
+      expect(uploads).toHaveLength(0);
+      sessions[0]!.tracked = true;
+      await saveLive("private-login", "start");
+      expect(api.reportCliActivity).not.toHaveBeenCalled();
+      await saver.saveCli(runtime, "registry-id", "cli-sub-1", "start", "human-turn");
+      ready = true;
+      await Promise.all([saveLive("cli-sub-1", "end"), saveLive("cli-sub-1", "end")]);
+      expect(api.reportCliActivity).toHaveBeenCalledTimes(2);
+      expect(api.reportCliActivity).toHaveBeenCalledWith("mk-1", "cli-sub-1", "inst-1", "human-turn");
+      expect(uploads).toHaveLength(0);
+      // Only the ordinary rest pass can upload a screen.
       await run();
       expect(uploads).toHaveLength(2);
       const cold = uploads.find((u) => u.sessionId === "cli-sub-1")!;

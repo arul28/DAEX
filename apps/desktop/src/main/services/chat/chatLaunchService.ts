@@ -1,3 +1,4 @@
+import type { CliOpeningSubmit } from "../../../shared/sessionInputOrigin";
 import type { PtyCreateArgs, PtyCreateResult } from "../../../shared/types";
 import { isLaunchProfile, LAUNCH_PROFILE_TOOL_TYPE } from "../../../shared/cliLaunch";
 import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
@@ -241,7 +242,7 @@ export type ChatLaunchServiceDeps = {
   projectRoot?: string;
   agentChatService: AgentChatServiceLike;
   ptyService?: {
-    create(args: PtyCreateArgs): Promise<PtyCreateResult>;
+    create(args: PtyCreateArgs, internal?: { openingSubmit?: CliOpeningSubmit }): Promise<PtyCreateResult>;
     dispose(args: { sessionId: string; ptyId: string }): unknown;
   };
   /**
@@ -1538,7 +1539,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       ...(stageOf(record, "environment")?.status === "running" ? { env: { DAEX_LANE_SETUP: "running" } } : {}),
       ...(record.laneConfig?.linearIssue ? { linearIssues: [record.laneConfig.linearIssue] } : {}),
       runtimeCliLaunch: { permissionMode: "default", ...controls, provider, model: cli?.model ?? snapshot.modelId, initialPrompt },
-    });
+    }, record.openingSubmit ? { openingSubmit: record.openingSubmit } : undefined);
     if (runtime.abort.signal.aborted) {
       await pty.dispose({ sessionId: result.sessionId, ptyId: result.ptyId });
       throw new LaunchCancelledError();
@@ -1729,7 +1730,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   // Public API
   // ---------------------------------------------------------------------------
 
-  const start = async (args: ChatLaunchArgs, beforeAgent?: LaunchRuntime["beforeAgent"]): Promise<ChatLaunchSnapshot> => {
+  const start = async (args: ChatLaunchArgs, beforeAgent?: LaunchRuntime["beforeAgent"], openingSubmit?: CliOpeningSubmit): Promise<ChatLaunchSnapshot> => {
     if (disposed) throw new Error("Chat launch service is shutting down.");
     const launchId = requireLaunchId(args?.launchId);
     const existing = records.get(launchId);
@@ -1784,6 +1785,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       snapshot,
       chat,
       cli: args.cli,
+      ...(kind === "cli" && openingSubmit ? { openingSubmit } : {}),
       start,
       laneConfig,
       provider: args.provider ?? chat?.create.provider ?? null,

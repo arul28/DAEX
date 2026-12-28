@@ -448,6 +448,7 @@ export function registerCloudIpc(args: {
     }
     try {
       return await accountApi().sponsoredSent({
+        ...(arg.cli === true ? { cli: true } : {}),
         instanceId: arg.instanceId,
         ...(arg.phoneId ? { phoneId: arg.phoneId } : {}),
         chatId: arg.chatId,

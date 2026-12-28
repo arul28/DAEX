@@ -30,7 +30,7 @@ type WorkStartSurfaceProps = {
   lanes: LaneSummary[];
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
   onLaunchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
-  /** Switch this draft to a chat, keeping its prompt (Pricing v3's CLI notice: "Open as a chat"). */
+  /** Switch this draft to a chat, keeping its prompt for Chat-only Free Models. */
   onShowChatDraft?: () => void;
   onImportedSession?: (
     summary: ExternalSessionSummary,

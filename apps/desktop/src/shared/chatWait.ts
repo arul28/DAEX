@@ -4,6 +4,7 @@
  * what "idle" or "terminal" means.
  */
 import { crossMachineMoveHoldsDelivery } from "./crossMachineMoveLock";
+import type { CliHumanOrigin } from "./sessionInputOrigin";
 import type { AgentChatCrossMachineHandoffRecord } from "./types/chat";
 
 export type ChatWaitTarget = "idle" | "active" | "awaiting-input" | "terminal";
@@ -89,6 +90,8 @@ export function chatWaitsOnUser(summary: SummaryLike, waitFor: ChatWaitTarget): 
 /** A durable wait one chat armed on others. */
 export type ChatWaiter = {
   id: string;
+  /** Only the host can add this when queuing a person's CLI prompt. */
+  cliOrigin?: CliHumanOrigin;
   /** The chat that armed it; woken when it fires (`action.kind === "wake"`). */
   callerSessionId: string | null;
   targetSessionIds: string[];

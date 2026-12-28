@@ -133,7 +133,7 @@ extension WorkNewChatScreen {
     guard !busy && !shellLaunchBusy && (isAutoCreateLane || !selectedLaneId.isEmpty) else { return false }
     guard !opener.isEmpty && !modelId.isEmpty else { return false }
     guard startPlaceIsReady else { return false }
-    guard await settleStartMode() else { return false }
+    guard settleStartMode() else { return false }
     // The person signed out meanwhile: nothing starts for the next account.
     guard pendingSubmission.submission(submission.id) != nil else { return false }
     let routedRepo: WorkRemoteMachineRepo?
@@ -241,10 +241,8 @@ extension WorkNewChatScreen {
     return await runChainedStart(request: request, target: target, files: files, existingLane: existingLane)
   }
 
-  /// The model fits the session kind, DAEX Cloud can take the start, and
-  /// the CLI price notice is answered (it can turn the start into a chat).
-  /// False stops the send.
-  func settleStartMode() async -> Bool {
+  /// Check the model and cloud target before starting.
+  func settleStartMode() -> Bool {
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
@@ -252,26 +250,9 @@ extension WorkNewChatScreen {
         : "This model is available for CLI only. Choose a chat-capable model."
       return false
     }
-    // DAEX Cloud's refusal first: the notice would ask about a start that
-    // can't happen here.
     if let refusal = cloudPick.sendRefusal {
       errorMessage = refusal
       return false
-    }
-    // Pricing v3: every time a person starts an agent CLI on a cloud computer while ads are on.
-    guard let notice = cliPriceNoticeText else { return true }
-    let choice = await withCheckedContinuation { (continuation: CheckedContinuation<WorkNewSessionMode?, Never>) in
-      cliPriceChoice?.resume(returning: nil)
-      cliPriceChoice = continuation
-      cliPriceNotice = notice
-    }
-    guard let choice else { return false }
-    if choice == .chat {
-      guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: .chat) else {
-        errorMessage = "This model is available for CLI only. Choose a chat-capable model."
-        return false
-      }
-      sessionMode = .chat
     }
     return true
   }

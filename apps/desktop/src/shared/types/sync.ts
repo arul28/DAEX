@@ -2521,6 +2521,8 @@ export type SyncTerminalScreenSnapshot = {
 };
 
 export type SyncTerminalSnapshotPayload = {
+  /** Authoritative at the snapshot barrier, including a finished turn or no turn. */
+  cliAdTurn?: (NonNullable<TerminalSessionSummary["cliAdTurn"]> & { submit: false }) | null;
   sessionId: string;
   transcript: string;
   status: string | null;
@@ -2565,6 +2567,8 @@ export type SyncTerminalSubscribeError = {
 };
 
 export type SyncTerminalDataPayload = {
+  /** Live-only metadata on an empty chunk. No transcript bytes or offsets. */
+  cliAdTurn?: TerminalSessionSummary["cliAdTurn"] & { submit: boolean };
   sessionId: string;
   ptyId: string;
   data: string;

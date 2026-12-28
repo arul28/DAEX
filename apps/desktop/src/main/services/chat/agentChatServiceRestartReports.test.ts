@@ -765,6 +765,16 @@ describe("a restart that cuts off a managed subagent", () => {
       },
     );
 
+    // Transcript reads use real I/O, but the yield between children uses the fake
+    // clock. Keep the gathering window open until each sweep has delivered its cards.
+    const waitForResults = (run: Awaited<ReturnType<typeof cutOff>>, events: AgentChatEventEnvelope[], count: number, steps: number) =>
+      waitForFakeTimers(async () => {
+        await filesIdle();
+        const children = new Set(events.flatMap(({ sessionId, event }) =>
+          sessionId === run.parentId && event.type === "subagent_result" ? [event.agentId] : []));
+        expect(children.size).toBe(count);
+      }, { realYield: true, stepMs: 1, steps });
+
     it.each([
       ["continuing is off", 40, (host: { continues: boolean }) => { host.continues = false; }, 0],
       ["the cut-off is too old to continue", 30, () => undefined, 7 * HOUR],
@@ -775,6 +785,11 @@ describe("a restart that cuts off a managed subagent", () => {
       vi.setSystemTime(Date.now() + away);
       run.provider.turn = "finish";
       const first = await run.start(false, true);
+      // With recovery enabled even an old cutoff waits for the host's
+      // final rescan. Advance only as far as the start of the report pass.
+      await vi.advanceTimersByTimeAsync(3_000);
+      if (run.host.continues) await vi.advanceTimersByTimeAsync(STALE_RUNNING_SESSION_RESCAN_DELAY_MS + 5_000 - 3_000);
+      await waitForResults(run, first.events, count, 4_000);
       await settle(240_000);
       expect(run.reports(first.events).sort()).toEqual(run.children.map((_, index) => `${index}:stopped`).sort());
       expect(run.wakes(first.events)).toBe(1);
@@ -795,19 +810,10 @@ describe("a restart that cuts off a managed subagent", () => {
       await run.stop(run.before);
       run.provider.turn = "finish";
       const { events } = await run.start(false, true);
-      // Transcript reads use real I/O, but the yield between children uses the fake
-      // clock. Keep the gathering window open until each sweep has delivered its cards.
-      const waitForResults = (count: number, steps: number) => waitForFakeTimers(async () => {
-        await filesIdle();
-        const children = new Set(events.flatMap(({ sessionId, event }) =>
-          sessionId === run.parentId && event.type === "subagent_result" ? [event.agentId] : []));
-        expect(children.size).toBe(count);
-      }, { realYield: true, stepMs: 1, steps });
-
       const startupDelay = 3_000;
       await vi.advanceTimersByTimeAsync(startupDelay);
       const firstSweepStartedAt = Date.now();
-      await waitForResults(25, 2_000);
+      await waitForResults(run, events, 25, 2_000);
       await vi.advanceTimersByTimeAsync(LEAD_WAKE_BATCH_HOLD_MS);
       await filesIdle();
       await vi.advanceTimersByTimeAsync(100);
@@ -819,7 +825,7 @@ describe("a restart that cuts off a managed subagent", () => {
       // its earliest start, then step through the remaining reads as above.
       const rescanDelay = Math.max(0, STALE_RUNNING_SESSION_RESCAN_DELAY_MS + 5_000 - startupDelay);
       await vi.advanceTimersByTimeAsync(Math.max(0, firstSweepStartedAt + rescanDelay - Date.now()));
-      await waitForResults(30, 4_000);
+      await waitForResults(run, events, 30, 4_000);
       await settle(60_000);
       expect(run.reports(events).sort()).toEqual(run.children.map((_, index) => `${index}:stopped`).sort());
       expect(childTurns(run, events)).toBe(0);

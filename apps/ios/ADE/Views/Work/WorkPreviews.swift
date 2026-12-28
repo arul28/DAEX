@@ -2575,6 +2575,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The "why" sheet of a sponsored card in a DAEX Free Models chat.
   case sponsoredWhyFreeModels = "sponsored-why-free-models"
   /// A running DAEX Free Models chat with an immediate Send ad docked above the composer.
+  case sponsoredCli = "sponsored-cli"
+  case sponsoredCliRouted = "sponsored-cli-routed"
   case sponsoredDockRunning = "sponsored-dock-running"
   /// Import session on a lane, and an ended shell that ran two agent sessions.
   case importSession = "import-session"
@@ -3299,6 +3301,8 @@ struct ADEPreviewScreenHost: View {
     case .turnErrorFreeModels: WorkFreeModelErrorPreviewHarness()
     case .sponsoredWhyFreeModels:
       WorkSponsoredWhyPreviewHost()
+    case .sponsoredCli, .sponsoredCliRouted:
+      WorkSponsoredCliPreviewHost(routed: screen == .sponsoredCliRouted)
     case .sponsoredDockRunning:
       WorkSponsoredDockRunningPreviewHost()
     }
@@ -6846,6 +6850,98 @@ private struct WorkSponsoredWhyPreviewHost: View {
 
 /// `-adePreviewScreen sponsored-dock-running`: a running DAEX Free Models chat
 /// with an immediate Send ad docked cleanly above the composer.
+/// Tap the header to toggle the real terminal overlay. Its accessibility value reports grid and focus.
+private struct WorkSponsoredCliPreviewHost: View {
+  @StateObject private var controller = TerminalSessionController()
+  @State private var visible = true
+  private let ad = CloudSponsoredAd(id: "cli-preview", brand: "Vercel", title: "Ship faster with Fluid Compute",
+    text: "Scale TypeScript backends and streaming routes.", cta: "Learn more",
+    clickUrl: "https://trygravity.ai/c/preview", impUrl: nil, test: true)
+
+  init(routed: Bool) {
+    CloudPreviews.seedPaidAccount()
+    var account = AccountCloudStore.shared.account
+    account?.sponsored = CloudSponsoredState(ads: true, consent: CloudSponsoredState.granted, test: true, format: .abovePrompt)
+    account?.sponsoredCards = routed ? CloudSponsoredCardRules(routed: .init(gapMinutes: 15, parentChats: ["preview-cli"])) : nil
+    AccountCloudStore.shared.seedPreview(access: nil, account: account)
+    if !routed {
+      let key = CloudSponsoredStore.turnKey(chatId: "preview-cli", turnId: "cli-running")
+      CloudSponsoredStore.shared.noteAsked(turnKey: key, format: .abovePrompt)
+      CloudSponsoredStore.shared.seedPreview(turnKey: key, ad: ad)
+    }
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      TimelineView(.periodic(from: .now, by: 1)) { _ in
+        HStack {
+          Label("Codex", systemImage: "terminal").font(.headline)
+          Spacer()
+          Label("Cloud", systemImage: "cloud").font(.subheadline)
+        }
+        .padding()
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(controller.previewGrid)
+        .onTapGesture { visible.toggle() }
+      }
+      SwiftTermSessionView(controller: controller)
+        .padding(.horizontal, 6)
+        .overlay(alignment: .top) {
+          if visible {
+            TerminalCliSponsoredOverlay(instanceId: nil, sessionId: "preview-cli", controller: controller)
+              .environment(\.previewCliAd, ad)
+          }
+        }
+    }
+    .background(Color.black.ignoresSafeArea())
+    .preferredColorScheme(.dark)
+    .onAppear {
+      controller.handleStreamEventForTesting(.cliTurn(TerminalCliTurn(
+        turnId: "cli-running", submittedAt: Date().timeIntervalSince1970 * 1000,
+        active: true, endedAt: nil, stopped: nil, submit: false
+      )))
+      let lines = [
+        "",
+        "  >_ OpenAI Codex",
+        "  Model       GPT-5.4",
+        "  Directory   ~/checkout",
+        "",
+        "",
+        "",
+        "› Check payment retries before release",
+        "",
+        "• Exploring checkout",
+        "  └ Read payments.ts, retry.ts",
+        "    Search for idempotencyKey",
+        "",
+        "• A retry after a timeout can send a",
+        "  second charge. I’ll reuse the original",
+        "  key until the payment is confirmed.",
+        "",
+        "• Edited src/checkout/retry.ts (+2 -1)",
+        "  \u{1b}[31m- const key = randomUUID()\u{1b}[0m",
+        "  \u{1b}[32m+ const key = payment.id\u{1b}[0m",
+        "",
+        "• Ran npm test -- checkout",
+        "  └ \u{1b}[32m✓\u{1b}[0m retries use the same key",
+        "    \u{1b}[32m✓\u{1b}[0m refunds keep a separate key",
+        "    \u{1b}[32m✓\u{1b}[0m expired sessions stop retrying",
+        "",
+        "• Checking the timeout path",
+        "  └ Read src/checkout/confirm.ts",
+        "    Read tests/checkout.spec.ts",
+        "",
+        "• The gateway sometimes confirms a payment",
+        "  after the browser has timed out. I’ll",
+        "  cover that case before the release.",
+        "",
+        "• Running checkout integration tests…"
+      ].joined(separator: "\r\n")
+      controller.handleStreamEventForTesting(.hydrate(text: lines, replacing: true, startOffset: 0, endOffset: nil, paintFromScreen: false))
+    }
+  }
+}
+
 private struct WorkSponsoredDockRunningPreviewHost: View {
   @StateObject private var slot = WorkSponsoredSlotModel()
   private let sessionId = "preview-dock-chat"

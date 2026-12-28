@@ -49,6 +49,7 @@ import {
 export function cloudRunningAgents(facts: Pick<CloudBusyFacts, "chats" | "terminals">, now: number): number {
   const chats = facts.chats.filter((chat) => cloudChatWorks(chat, now)).length;
   const clis = facts.terminals.filter((terminal) => {
+    if (terminal.authOnly) return false;
     const agent = terminal.kind === "agent_cli" || (terminal.foreground != null && AGENT_CLI_PROCESS_NAMES.has(terminal.foreground));
     return agent && terminal.state === "running" && now - Math.max(terminal.lastOutputAt, terminal.lastInputAt) < CLOUD_UNTOUCHED_IDLE_MS;
   }).length;
@@ -57,14 +58,13 @@ export function cloudRunningAgents(facts: Pick<CloudBusyFacts, "chats" | "termin
 
 /**
  * Pricing v3: the full-price work running now, for the account server's price
- * of this computer. An agent CLI session (DAEX's own, or one started by hand
- * in a shell), alive at all: at its prompt it still runs where no ad shows.
- * An automation's chat with work in hand. Chats a person drives, chat CLIs
- * (their chat answers for them) and plain terminals are not.
+ * of this computer. Tracked CLI sessions share the chat ad window. Only
+ * an agent started manually in a shell, or automation, forces full price.
  */
 export function cloudFullPriceWork(facts: Pick<CloudBusyFacts, "chats" | "terminals">): CloudFullPriceWork[] {
   const work: CloudFullPriceWork[] = [];
-  if (facts.terminals.some((terminal) => terminal.kind === "agent_cli" || (terminal.foreground != null && AGENT_CLI_PROCESS_NAMES.has(terminal.foreground)))) work.push("cli_session");
+  if (facts.terminals.some((terminal) => !terminal.authOnly && terminal.kind !== "agent_cli"
+    && terminal.foreground != null && AGENT_CLI_PROCESS_NAMES.has(terminal.foreground))) work.push("cli_session");
   if (facts.chats.some((chat) => chat.automation === true)) work.push("automation");
   return work;
 }
@@ -312,7 +312,7 @@ export function createCloudActivityReporter(deps: {
       try {
         runningAgents = cloudRunningAgents(facts, now());
         fullPriceWork = cloudFullPriceWork(facts);
-        openTerminals = facts.terminals.length;
+        openTerminals = facts.terminals.filter((terminal) => !terminal.authOnly).length;
       } catch (error) {
         deps.logger?.warn("cloud.activity_report_failed", { error: error instanceof Error ? error.message : String(error) });
       }
