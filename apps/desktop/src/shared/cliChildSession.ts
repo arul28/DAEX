@@ -48,6 +48,7 @@ export function trackedCliReopensAfterRestart(toolType: TerminalToolType | null 
  * its full output. Optional on every consumer; older hosts omit it.
  */
 export type CliSessionFacts = {
+  model?: string | null;
   toolType: string | null;
   provider: string | null;
   status: TerminalSessionStatus;

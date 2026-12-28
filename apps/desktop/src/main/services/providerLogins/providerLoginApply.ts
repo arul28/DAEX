@@ -213,8 +213,7 @@ function readBytes(file: string): Buffer | null {
 }
 
 /** Remove a file only while it is still the one ADE wrote. */
-function removeIfOurs(file: AppliedFile): "removed" | "changed" | "gone" {
-  const current = readBytes(file.abs);
+function removeIfOurs(file: AppliedFile, current = readBytes(file.abs)): "removed" | "changed" | "gone" {
   if (!current) return "gone";
   if (shortHash(current) !== file.hash) return "changed";
   fs.rmSync(file.abs, { force: true });
@@ -967,10 +966,13 @@ export async function removeApplied(entry: AppliedEntry): Promise<{ kept: number
   const taken: Array<{ abs: string; bytes: Buffer }> = [];
   try {
     for (const file of entry.files) {
-      const bytes = readBytes(file.abs);
-      const result = removeIfOurs(file);
+      // A file can become locked after the whole-login check. Let the caller retry.
+      const bytes = readBytesChecked(file.abs);
+      if (bytes === "missing") continue;
+      if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
+      const result = removeIfOurs(file, bytes);
       if (result === "changed") kept += 1;
-      if (result === "removed" && bytes) taken.push({ abs: file.abs, bytes });
+      if (result === "removed") taken.push({ abs: file.abs, bytes });
     }
   } catch (error) {
     // A login is never left with half its files.
@@ -1049,8 +1051,11 @@ export async function removeApplied(entry: AppliedEntry): Promise<{ kept: number
 }
 
 /** `removeApplied` for a login that leaves whole: one that changed since it was read stays whole. */
-export async function removeWholeLogin(entry: AppliedEntry): Promise<{ kept: number }> {
-  return appliedEntryUnchanged(entry) ? await removeApplied(entry) : { kept: 1 };
+export async function removeWholeLogin(entry: AppliedEntry): Promise<{ kept: number; unreadable: number }> {
+  const state = appliedEntryState(entry);
+  if (state === "unreadable") return { kept: 1, unreadable: 1 };
+  if (state === "changed") return { kept: 1, unreadable: 0 };
+  return { ...(await removeApplied(entry)), unreadable: 0 };
 }
 
 /**

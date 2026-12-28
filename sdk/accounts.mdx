@@ -168,7 +168,8 @@ room.
 
 `"failover"` continues the interrupted turn on that `alternateAccount`, once
 per limited turn. The runtime picks the account, because it has the quota
-reading. With no alternate, the thread waits for the reset. `"wait"` and
+reading. Codex stays on its current workspace and never offers automatic failover.
+With no alternate, the thread waits for the reset. `"wait"` and
 `"ask"` only emit the event. Threads expose `usageLimit.resumeNow()` and
 `usageLimit.continueOnAlternate()` for an explicit choice.
 

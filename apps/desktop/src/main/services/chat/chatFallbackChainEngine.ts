@@ -161,6 +161,7 @@ export type ChatFallbackChainDeps<M extends ChatFallbackChainSession> = {
   assertChatRuntimeOwnedHere: (sessionId: string, action: string) => void;
   /** The service's session update, with the chain's policy. */
   applySessionUpdate: (args: AgentChatUpdateSessionArgs, policy: SessionUpdatePolicy) => Promise<unknown>;
+  unattendedTargetRefusal?: (managed: M, target: FallbackTarget) => Promise<string | null>;
   /** Every check a model switch makes before it commits (the same gate `updateSession` runs). Throws when refused. */
   assertModelSwitchAllowed: (managed: M, modelId: string) => Promise<void>;
   /** The permission ceiling `updateSession` applies to an agent's model change. Throws its refusal. */
@@ -655,6 +656,10 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
    */
   const applyTarget = async (managed: M, target: FallbackTarget, chain: AgentChatFallbackChain): Promise<void> => {
     const sessionId = managed.session.id;
+    // Check the destination before mutating the session. A refusal skips to the next step.
+    const refusal = await deps.unattendedTargetRefusal?.(managed, target);
+    if (refusal) throw new AdeExpectedError(refusal, "user");
+    if (managed.session.fallbackChain !== chain) throw new FallbackChainMoveSupersededError();
     const sameProvider = managed.session.provider === target.provider;
     const movesAccount = sameProvider && Boolean(target.instanceId) && resolveSessionInstance(managed)?.id !== target.instanceId;
     if (movesAccount) {
@@ -1220,20 +1225,24 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
 
   /**
    * The chat's chain as a caller would set it on another machine (a CTO home
-   * move): a named account by its email (with none known, the step runs on
-   * that machine's default account), most room as `auto`. No steps when the
-   * chat has no chain.
+   * move). A named Codex step must match its workspace on arrival. Keep a
+   * missing marker even if the original account is no longer on this machine.
    */
   const portableInput = (managed: M): AgentChatFallbackChainInput => {
     const chain = managed.session.fallbackChain;
     if (!chain?.steps.length) return { steps: [] };
     return {
-      steps: chain.steps.map((step) => {
-        const account = step.account?.kind === "most_room" ? "auto" : portableAccountEmail(step);
+      steps: portableChain(chain).steps.map((step) => {
+        const named = step.account?.kind === "account";
+        const namedCodex = named && step.provider === "codex";
+        const accountId = namedCodex ? step.accountId : null;
+        const account = step.account?.kind === "most_room" ? "auto"
+          : named ? step.accountLabel ?? (namedCodex ? accountId ?? "missing:codex" : null) : null;
         return {
           modelId: step.modelId,
           ...(step.reasoningEffort ? { reasoningEffort: step.reasoningEffort } : {}),
           ...(account ? { account } : {}),
+          ...(accountId ? { accountId } : {}),
         };
       }),
       end: chain.end,
@@ -1444,8 +1453,10 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       topInstanceId: top.instanceId,
       defaultInstanceId: (provider) => deps.currentDefaultInstanceId(provider) ?? null,
       validateEffort: (provider, effort, descriptor) => deps.validateReasoningEffort({ provider, effort, descriptor }),
-      resolveAccount: (provider, value) => {
-        const id = deps.requestedAccountId(provider, value);
+      resolveAccount: (provider, value, accountId) => {
+        const id = provider === "codex" && (options.carry || accountId)
+          ? deps.localProviderAccountByEmail(provider, value.includes("@") ? value : null, accountId)
+          : deps.requestedAccountId(provider, value);
         const instance = id ? readInstance(id) : null;
         return instance && instance.provider === provider
           ? { instanceId: instance.id, label: providerAccountDisplayName(instance) }

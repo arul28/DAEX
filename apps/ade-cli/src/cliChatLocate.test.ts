@@ -27,6 +27,36 @@ afterEach(async () => {
 // Windows serves a named pipe, never a socket file.
 const socketPath = () => process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}` : path.join(dir, "b.sock");
 
+it("arms a live CLI webhook and names its DAEX card in the inbox", async () => {
+  const armed: string[] = [];
+  const sessionId = "cli-child";
+  fs.mkdirSync(path.join(dir, ".ade"));
+  const calls = await startBrain((_method, params) => {
+    const { domain, action, args, argsList } = params.arguments ?? {};
+    if (action === "getTurnStatus") return { domain, action, result: argsList[0] === sessionId
+      ? { sessionId, phase: "running", cliSession: { status: "running" } } : null };
+    if (action === "armWebhook") armed.push(args.sessionId);
+    if (action === "list") return { domain, action, result: [{
+      id: sessionId, toolType: "codex", status: "running", attentionSource: "provider_structured", attentionRequestedAt: new Date().toISOString(),
+    }] };
+    if (action === "listPendingInputs") return { domain, action, result: {
+      requests: [{ requestId: "review", title: "Review changes", kind: "approval" },
+        { requestId: "cli-card:status", title: "Build", kind: "question", blocking: false, providerMetadata: { cliCard: {} } }],
+    } };
+    return {};
+  });
+  const chat = (...args: string[]) => runCli(["--socket", socketPath(), "--project-root", dir, "--json", "chat", ...args]);
+  expect((await chat("notify", sessionId, "--url", "https://hooks.example.com/cli")).exitCode).toBe(0);
+  await expect(chat("notify", "missing-cli", "--url", "https://hooks.example.com/cli")).rejects.toThrow(/not found/);
+  expect(calls).toContainEqual({ method: "chats.locate", params: { sessionId: "missing-cli" } });
+  expect(calls.some(({ method }) => method === "machines.list")).toBe(true);
+  expect(armed).toEqual([sessionId]);
+  const inbox = await chat("inbox");
+  expect(JSON.parse(inbox.output).items).toMatchObject([{
+    sessionId, kind: "approval", requestId: "review", respond: expect.arrayContaining(["daex chat respond cli-child --item review --approve"]),
+  }, { requestId: "cli-card:status", respond: [] }]);
+});
+
 const DROP_CONNECTION = Symbol("the brain closes the socket instead of an answer");
 
 /** This machine's brain, answering only what routing a remote parent asks. */

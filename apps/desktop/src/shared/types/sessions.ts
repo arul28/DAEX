@@ -684,7 +684,7 @@ export type TerminalSessionSummary = {
  * `cli_prompt`: Jev identified a high-confidence input prompt in an idle CLI
  * terminal screen.
  */
-export type SessionAttentionSource = "agent_explicit" | "provider_structured" | "user" | "linear" | "turn_end_question" | "cli_prompt";
+export type SessionAttentionSource = "agent_explicit" | "provider_structured" | "user" | "linear" | "turn_end_question" | "cli_prompt" | "sign_in";
 
 /**
  * Result of a Work-board drag.
@@ -1163,6 +1163,8 @@ export type PtyDataEvent = {
 };
 
 export type PtyExitEvent = {
+  /** The process ended to relaunch the same tracked CLI session. */
+  relaunching?: boolean;
   ptyId: string;
   sessionId: string;
   projectRoot?: string;

@@ -423,7 +423,7 @@ export function AccountCard({
             id: `same-login-${instance.id}`,
             tone: "neutral",
             title: "Same login as another account here",
-            detail: `${email ? `${email} is already signed in on another card, ` : "Another card already holds this login, "}so this adds no quota. Smart balance skips it.`,
+            detail: `${email ? `${email} is already signed in on another card, ` : "Another card already holds this login, "}so this adds no quota.${instance.provider === "claude" ? " Smart balance skips it." : ""}`,
             actions: [{ label: "Sign in to another account", variant: "link", onClick: () => onSignIn(instance) }],
           }}
         />

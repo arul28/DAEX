@@ -1013,6 +1013,8 @@ export type UsageAccount = {
    */
   id: string;
   provider: UsageProvider;
+  /** Provider workspace identity across machines. Windows still reference the snapshot-local id. */
+  accountId?: string;
   email?: string;
   plan?: string;
   /**

@@ -405,6 +405,8 @@ Public guide `sdk/electron.mdx`; reference app `packages/sdk/examples/electron/`
 - Approvals render inline and settle in place; `approve` and `pendingApprovals`
   are optional (read-only card without them). Questions and plan approvals use
   optional `thread.respond`.
+- Codex stays on the selected workspace after a usage limit. The SDK ignores
+  alternate accounts from older runtimes and the notice hides the switch button.
 - Queue, slash-command, usage-limit, account and credential surfaces are optional
   and hidden when absent. Standalone exports include `AccountList`, `SignInCard`,
   `ApiKeyForm`, `UsageMeter`, `AccountSwitcher`, `QueueStrip`, `PendingInputCard`,
