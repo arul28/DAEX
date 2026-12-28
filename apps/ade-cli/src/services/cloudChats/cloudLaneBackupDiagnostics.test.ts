@@ -40,7 +40,7 @@ function fixture() {
   git("add", "-A");
   git("commit", "-qm", "base");
   git("clone", "-q", "--bare", ".", origin);
-  git("remote", "add", "origin", origin);
+  git("remote", "add", "origin", origin.split(path.sep).join("/"));
   git("fetch", "-q", "origin");
   const server = fakeServer();
   const hooks = createSentryEventHooks();
@@ -51,10 +51,10 @@ function fixture() {
     logger: { error: capture, warn: (message, attributes) => logs.push(hooks.beforeSendLog({ message, attributes })) },
   });
   const warn = vi.fn((event: string, fields?: Record<string, unknown>) => forwardLogToSentry("warn", event, fields));
-  const save = () => runLaneBackups({
+  const save = (projectKey: string | null = null) => runLaneBackups({
     api: server.api, instanceId: "private-box", machineKey: "key-old", retryPauseMs: 0,
     logger: { info: () => {}, warn }, mayGoOn: () => true,
-    lanes: async () => ({ complete: true, lanes: [{ laneId: "private-id", laneName: "private-name", branch: "main", worktreePath: cwd, projectKey: null }] }),
+    lanes: async () => ({ complete: true, lanes: [{ laneId: "private-id", laneName: "private-name", branch: "main", worktreePath: cwd, projectKey }] }),
   });
   return { cwd, git, server, save, warn, logs, capture, remote: (...args: string[]) => git("--git-dir", origin, ...args) };
 }
@@ -110,9 +110,38 @@ it("distinguishes precheck, unportable work and two-branch refusals", async () =
   git("switch", "-qc", "private-other", "origin/main");
   fs.writeFileSync(work, "new edits");
   expect(await save()).toMatchObject({ state: "failed" });
-  expect(warn).toHaveBeenLastCalledWith("cloud.lane_backup_failed", expect.objectContaining({ phase: "branch_diverged", reason: "two_branches" }));
+  expect(warn).toHaveBeenLastCalledWith("cloud.lane_backup_failed", expect.objectContaining({ phase: "branch_diverged", reason: "branch_dirty" }));
   expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
 }, windowsScaledTimeout(30_000));
+
+it.each(["two_branches", "branch_staged", "branch_project_identity"] as const)(
+  "keeps the lane unsaved and reports only the failed branch check (%s)", async (reason) => {
+    const { cwd, git, save, warn, server, logs } = fixture();
+    git("commit", "-qm", "local base", "--allow-empty");
+    git("commit", "-qm", "lane work", "--allow-empty");
+    git("switch", "-qc", "private-other", "HEAD^");
+    if (reason === "two_branches") git("commit", "-qm", "other work", "--allow-empty");
+    if (reason === "branch_staged") {
+      const staged = path.join(cwd, "private-staged");
+      fs.writeFileSync(staged, "private staged edit");
+      git("add", "private-staged");
+      fs.unlinkSync(staged);
+    }
+    const project = reason === "branch_project_identity" ? null : git("config", "--get", "remote.origin.url");
+    const before = git("write-tree");
+    expect(await save(project)).toMatchObject({ state: "failed" });
+    const attributes = { operation: "lane", state: "failed", phase: "branch_diverged", reason, remoteHeads: "complete" };
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith("cloud.lane_backup_failed", attributes);
+    expect(logs).toEqual([{ message: "cloud.lane_backup_failed", attributes }]);
+    expect(server.reports.at(-1)?.lanes).toContainEqual(expect.objectContaining({
+      state: "failed", failurePhase: "branch_diverged", reason: expect.stringContaining("both have work"),
+    }));
+    expect(server.deleted).toEqual([]);
+    expect(git("write-tree")).toBe(before);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
+  }, windowsScaledTimeout(30_000),
+);
 
 it("keeps every warning and the previous copy through server caps and mixed failures without logging private data", async () => {
   const { cwd, save, server, warn, logs, capture } = fixture();
