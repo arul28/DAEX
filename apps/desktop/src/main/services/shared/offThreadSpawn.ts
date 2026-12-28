@@ -96,6 +96,26 @@ class OffThreadStdin extends Writable {
     super();
   }
 
+  override write(chunk: Buffer | string, callback?: (error: Error | null | undefined) => void): boolean;
+  override write(
+    chunk: Buffer | string,
+    encoding: BufferEncoding,
+    callback?: (error: Error | null | undefined) => void,
+  ): boolean;
+  override write(
+    chunk: Buffer | string,
+    encodingOrCallback?: BufferEncoding | ((error: Error | null | undefined) => void),
+    callback?: (error: Error | null | undefined) => void,
+  ): boolean {
+    // Preserve the old silent rejection instead of Node's async
+    // ERR_STREAM_WRITE_AFTER_END error for callers without an error listener.
+    if (!this.writable) return false;
+    if (typeof encodingOrCallback === "function") return super.write(chunk, encodingOrCallback);
+    return encodingOrCallback === undefined
+      ? super.write(chunk)
+      : super.write(chunk, encodingOrCallback, callback);
+  }
+
   override _write(
     chunk: Buffer | string,
     _encoding: BufferEncoding,

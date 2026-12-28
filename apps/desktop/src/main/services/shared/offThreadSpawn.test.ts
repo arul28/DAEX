@@ -57,6 +57,7 @@ describe("offThreadSpawn contracts", () => {
     });
     await finished;
     expect(child.stdin.writableEnded).toBe(true);
+    expect(child.stdin.write("late\n")).toBe(false);
     expect(await closed).toBe(0);
     expect(Buffer.concat(stdout).toString("utf8")).toBe("first\nsecond\n");
   });
