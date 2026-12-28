@@ -7,11 +7,12 @@ import { TIMED_NO_TURN_TRIES, TIMED_RETRY_MS, chatCardAnchor, noteChatCardAnchor
 import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import { cloudAccountGeneration, cloudAccountNow, noteSponsoredNoticeShown, refreshCloudAccount, refreshCloudAccountNow, useCloudAccount, useCloudRoutedParent } from "../../../state/cloudAccountStore";
 import { clearAdBlockRecoveredNote, getSponsoredAdBlockDetails, recheckSponsoredAdBlock, useSponsoredAdBlocker } from "../../../state/sponsoredAdBlocker";
+import { logRendererDebugEvent } from "../../../lib/debugLog";
 import { isCssZoomedBrowserSurface } from "../../../lib/webClientMode";
 import { CloudAdsNoticeCard, GRAVITY_PLACE, SponsoredAdBlockerCard, SponsoredAdBlockerRecoveredCard, SponsoredAdCard, SponsoredConsentCard, SponsoredDockCard, SponsoredInlineLine, turnOnSponsoredCards } from "./SponsoredCards";
 import { SponsoredGravityCard, preloadGravityRenderer } from "./SponsoredGravityCard";
 import { SponsoredRoutedSlot } from "./SponsoredRoutedSlot";
-import { holdSponsoredPlace, releaseSponsoredPlace, useOnScreen, useSponsoredPlaceFree, useSponsoredPlaceHolder } from "./sponsoredOnScreen";
+import { holdSponsoredPlace, releaseSponsoredPlace, sponsoredPlaceFreeNow, useOnScreen, useSponsoredPlaceFree, useSponsoredPlaceHolder } from "./sponsoredOnScreen";
 import { SponsoredOutletsContext, useSponsoredOutlet } from "./sponsoredOutlets";
 import { forgetReadyAd, getReadyAd, prefetchTurnAd, rememberReadyAd, sponsoredSurface } from "./sponsoredPrefetch";
 import { SPONSORED_STOPPED_MIN_MS, SPONSORED_TURN_FRESH_MS, lastFinishedTurn, runningTurnMessages, sentMessageText, sentTurn, sponsoredDevice, turnStartedAt } from "./sponsoredTurn";
@@ -38,12 +39,11 @@ export { turnOnSponsoredCards };
  * - when the turn's message is sent (`phase: "send"`), in parallel with the
  *   model, while the window and pane are visible, wherever the chat is
  *   scrolled. Only a turn whose first message carries its id; a message sent
- *   during the turn shares it. The server asks Gravity then and keeps the
- *   answer; nothing of it draws here.
- * - when the turn finished well, while the card's place is on screen, as
- *   before. This is the only answer that draws: the server checks every rule
- *   again, counts the ad price proof and delivers the notice, then reads the
- *   answer it kept, with no second request.
+ *   during the turn shares it. A visible pane with a free dock can claim
+ *   the card immediately. Other sends only warm the answer.
+ * - at reply end the server checks eligibility again, counts the ad price
+ *   proof and delivers the notice. A claimed card stays in its dock unless
+ *   dismissed.
  * A failed or stopped turn asks nothing at its end. Gravity's view link goes
  * once half of the card is on screen. Nothing here rewards a view or a click.
  *
@@ -153,8 +153,22 @@ function useSentAskVersion(): number {
 
 /** Replies whose reply's end mounted at least once: an inline card waits for it to scroll back in, never falls back. */
 const inlineHostSeen = new Set<string>();
-/** Turns whose Send ad displayed immediately in the dock, so turn-end proof still runs even if dismissed mid-turn. */
-const sentDisplayedKeys = new Set<string>();
+/** Display claims survive pane changes and dismissal, so reply-end proof still runs. */
+const sendClaims = new Set<string>();
+// A server claim can precede a different pane taking the only placement.
+const mountedClaims = new Set<string>();
+
+function settleSend(sessionId: string, turnId: string, displayNow: boolean, answer: CloudSponsoredAdAnswer): void {
+  const key = `${sessionId}:${turnId}`;
+  if (displayNow && answer.ad && isGravityUrl(answer.ad.clickUrl) && !hiddenSponsoredKeys.has(key)) {
+    sendClaims.add(key);
+    evictOldest(sendClaims, ANSWER_CACHE_LIMIT);
+    rememberReadyAd(key, { turnId, format: "above_prompt", ad: answer.ad });
+    noteChatCardAnchor(sessionId);
+  }
+  // Publish only after the card is readable by whichever pane now owns this turn.
+  noteSentAsk(key, false);
+}
 
 registerAccountOwnedCache("sponsored: reply slot state", () => {
   answers.clear();
@@ -165,7 +179,8 @@ registerAccountOwnedCache("sponsored: reply slot state", () => {
   sentAsks.clear();
   timedNoTurn.clear();
   inlineHostSeen.clear();
-  sentDisplayedKeys.clear();
+  sendClaims.clear();
+  mountedClaims.clear();
   sentAskVersion += 1;
   for (const listener of sentAskListeners) listener();
 });
@@ -402,6 +417,16 @@ function SponsoredReplySlotOn({
   const adBlocker = useSponsoredAdBlocker();
   const cli = cliTurn !== undefined;
   const hasFinishedTurn = useMemo(() => !!cliTurn?.endedAt || events.some((entry) => entry.event.type === "done"), [cliTurn, events]);
+  const showAdBlockerCard = adBlocker.detected
+    && isCssZoomedBrowserSurface()
+    && visible
+    && (hasFinishedTurn || freeModelsThrottle === "slowed" || freeModelsThrottle === "paused");
+  const showAdBlockerRecovered = !showAdBlockerCard
+    && Boolean(adBlocker.recoveredNote)
+    && isCssZoomedBrowserSurface()
+    && visible;
+  const blockerInDock = showAdBlockerCard || showAdBlockerRecovered;
+
   // A timed card's ask needs a person at this window (`sponsoredPresence.ts`). The ask at the send and the
   // reply's ask (its proof) never do: they are as before timed cards, whatever the settings.
   // Allow timed cards for active `freeModelChat` when `cardRules.timed` is set (and fall back to 15 min so
@@ -413,7 +438,7 @@ function SponsoredReplySlotOn({
     ? cardRules.timed.everyMinutes * 60_000
     : pausedRecovery ? FREE_MODEL_TIMED_FALLBACK_MS : null;
   const allowStoppedLongTurn = Boolean(instanceId || phoneId);
-  // The scan runs only between turns; while one streams there is no card.
+  // Only scan for a finished reply between turns.
   const turn = useMemo(
     () => {
       if (turnActive) return null;
@@ -436,6 +461,12 @@ function SponsoredReplySlotOn({
   }, [cliTurn, events, turnActive]);
   const activeSentKey = runningSent?.turnId ? `${sessionId}:${runningSent.turnId}` : null;
   const mayAskAtSend = turnActive && consent === "granted" && visible && !(noticeDelivers && noticeDue);
+  // Distinguish a deferred send from a real no-fill without logging messages or ad contents.
+  const waitingFor = !turnActive || (activeSentKey && sentAsks.has(activeSentKey)) ? null : !visible ? "hidden" : !runningSent ? "message"
+    : !activeSentKey ? "turn_id" : !mayAskAtSend ? "notice" : null;
+  useEffect(() => {
+    if (pausedRecovery && waitingFor) logRendererDebugEvent("renderer.sponsored.send_wait", { sessionId, waitingFor });
+  }, [pausedRecovery, sessionId, waitingFor]);
   const [hidden, setHidden] = useState(() => (turnKey ? hiddenSponsoredKeys.has(turnKey) : false));
   useEffect(() => setHidden(turnKey ? hiddenSponsoredKeys.has(turnKey) : false), [turnKey]);
   const [notice, setNotice] = useState(() => (turnKey ? noticeTurns.get(turnKey) : undefined));
@@ -449,13 +480,15 @@ function SponsoredReplySlotOn({
 
   // Hydrate synchronously ONLY from ads this surface already claimed (`markTurnShown` or immediate Send display),
   // including when an active chat remounts while its Send turn is still running.
-  const activeHydrateKey = turnKey ?? (turnActive ? activeSentKey : null);
+  // The claim must change the effect's key when a send settles after a remount or a visibility change.
+  // If the reply finished before the Send answer, wake the reader when that
+  // answer lands, even though the finished turn's key has not changed.
+  const hydrateKey = sendRunning ? null : turnKey ?? (activeSentKey && sendClaims.has(activeSentKey) ? activeSentKey : null);
   const [ad, setAd] = useState<{ key: string; turnId: string; format: CloudSponsoredFormat; ad: CloudSponsoredAd } | null>(() => {
-    if (!activeHydrateKey || hiddenSponsoredKeys.has(activeHydrateKey) || (noticeDelivers && noticeDue)) return null;
-    if (!turnKey && !sentDisplayedKeys.has(activeHydrateKey)) return null;
-    const initialFormat = askedFormats.get(activeHydrateKey) ?? (turnKey ? format : "above_prompt");
-    const ready = getReadyAd(activeHydrateKey, initialFormat);
-    return ready ? { key: activeHydrateKey, turnId: turn?.turnId ?? runningSent?.turnId ?? ready.turnId, format: ready.format, ad: ready.ad } : null;
+    if (blockerInDock || !hydrateKey || hiddenSponsoredKeys.has(hydrateKey) || (noticeDelivers && noticeDue)) return null;
+    const initialFormat = askedFormats.get(hydrateKey) ?? (turnKey ? format : "above_prompt");
+    const ready = getReadyAd(hydrateKey, initialFormat);
+    return ready ? { key: hydrateKey, turnId: turn?.turnId ?? runningSent?.turnId ?? ready.turnId, format: ready.format, ad: ready.ad } : null;
   });
 
   // Where the card draws: the dock, the reply's end, or (no such place in this pane) under the reply.
@@ -506,7 +539,7 @@ function SponsoredReplySlotOn({
 
   // One sponsored card on screen in the whole window. A pane whose place
   // another card holds doesn't even ask at the reply's end: its card could
-  // never show. The ask at the send draws nothing, so it doesn't wait.
+  // never show. Send can still warm an answer while another card holds the place.
   const slotId = useId();
   const holder = useSponsoredPlaceHolder();
   // A routed card holds the place yielding (`SponsoredRoutedSlot`): this chat's own card comes first.
@@ -526,22 +559,20 @@ function SponsoredReplySlotOn({
   // `displayNow: true` + `format: "above_prompt"` and paint it immediately in the dock while the
   // turn runs! Keeping the exact same card & key when the turn finishes prevents flicker and duplicate impressions.
   const sendFormat: CloudSponsoredFormat = !outlets || format === "below_reply" ? "below_reply" : format;
-  const sentRef = useRef({ sent: runningSent, events, placeFree, dock, visible });
-  sentRef.current = { sent: runningSent, events, placeFree, dock, visible };
-  const sendLiveRef = useRef({ visible, turnActive, placeFree, dockReady: dock !== null });
-  sendLiveRef.current = { visible, turnActive, placeFree, dockReady: dock !== null };
+  const sentRef = useRef({ sent: runningSent, events });
+  sentRef.current = { sent: runningSent, events };
   // Once per turn (`sentAsks`): a turn with no id at its send, or one already asked for, is done here.
   useEffect(() => {
-    const { sent, events: sentEvents, placeFree: placeFreeNow, dock: dockNow, visible: visibleNow } = sentRef.current;
-    if ((cli && !dockNow) || !mayAskAtSend || !sent?.turnId || !activeSentKey) return;
+    const { sent, events: sentEvents } = sentRef.current;
+    if ((cli && !dock) || !mayAskAtSend || !sent?.turnId || !activeSentKey) return;
     const key = activeSentKey;
     const sentTurnId = sent.turnId;
     if (sentAsks.has(key)) return;
     const askAd = window.ade?.cloud?.sponsoredAd;
     if (!askAd) return;
-    let cancelled = false;
     const generation = cloudAccountGeneration();
-    const canDisplayAtSend = visibleNow && placeFreeNow && format !== "inline" && dockNow !== null;
+    // A chat switch can both attach this dock and release the previous pane's slot after render.
+    const canDisplayAtSend = !blockerInDock && format !== "inline" && outlets?.dock() != null && sponsoredPlaceFreeNow(slotId);
     const resolvedFormat: CloudSponsoredFormat = canDisplayAtSend
       ? "above_prompt"
       : (askedFormats.get(key) ?? sendFormat);
@@ -561,63 +592,37 @@ function SponsoredReplySlotOn({
       surface: sponsoredSurface(),
       renderer: "web1" as const,
     };
+    const stillAllowed = () => cloudAccountGeneration() === generation
+      && (!pausedRecovery || cloudAccountNow()?.freeModels?.consent === "granted");
     const runSendAsk = async (): Promise<CloudSponsoredAdAnswer> => {
-      // Fix Turn #1 cloud-launch race for DAEX Free Models: register `/free-models/seen` before/alongside `phase: "send"`.
-      if (pausedRecovery) {
-        await noteFreeModelChatSend(sessionId);
-      }
-      const first = await askAd(payload).catch((): CloudSponsoredAdAnswer => ({ ad: null, reason: "unavailable" }));
-      if (
-        pausedRecovery
-        && cloudAccountGeneration() === generation
-        && !first.ad
-        && (first.reason === "no_fill" || first.reason === "not_cloud")
-      ) {
+      // A launch can beat its first viewer report. Check again after each
+      // wait, before sending any chat text under a changed grant or account.
+      if (pausedRecovery) await noteFreeModelChatSend(sessionId);
+      if (!stillAllowed()) return { ad: null, reason: "consent" };
+      const first = await askAd(payload);
+      if (pausedRecovery && stillAllowed() && !first.ad && (first.reason === "no_fill" || first.reason === "not_cloud")) {
         await noteFreeModelChatSend(sessionId, { force: true });
-        if (cloudAccountGeneration() !== generation) return first;
-        return await askAd(payload).catch((): CloudSponsoredAdAnswer => ({ ad: null, reason: "unavailable" }));
+        if (stillAllowed()) return askAd(payload);
       }
       return first;
     };
-    void runSendAsk()
-      .then((answer) => {
-        if (cloudAccountGeneration() !== generation) return;
-        const live = sendLiveRef.current;
-        if (answer.ad && isGravityUrl(answer.ad.clickUrl)) {
-          if (resolvedFormat !== "inline") preloadGravityRenderer();
-          if (canDisplayAtSend && !hiddenSponsoredKeys.has(key)) {
-            // Always retain a server-claimed Send ad across brief visibility changes or remounts
-            // so returning to the running turn renders it immediately without losing the placement.
-            sentDisplayedKeys.add(key);
-            evictOldest(sentDisplayedKeys, ANSWER_CACHE_LIMIT);
-            rememberReadyAd(key, { turnId: sentTurnId, format: "above_prompt", ad: answer.ad });
-          }
-          if (
-            !cancelled
-            && canDisplayAtSend
-            && live.visible
-            && live.turnActive
-            && live.dockReady
-            && live.placeFree
-            && !hiddenSponsoredKeys.has(key)
-            && holdSponsoredPlace(slotId, { card: key })
-          ) {
-            noteChatCardAnchor(sessionId);
-            setAd((current) => (current?.key === key && current.ad.id === answer.ad!.id
-              ? current
-              : { key, turnId: sentTurnId, format: "above_prompt", ad: answer.ad! }));
-            setLastTurnKey(key);
-          }
-        }
+    void runSendAsk().catch((): CloudSponsoredAdAnswer => ({ ad: null, reason: "unavailable" })).then((answer) => {
+      if (cloudAccountGeneration() !== generation) return;
+      if (!stillAllowed()) {
         noteSentAsk(key, false);
-        // A free-model chat's card request starts the account's no-ads meter over on the server:
-        // read the account again so a slowed or paused note goes at once.
-        if (pausedRecovery && cloudAccountNow()?.freeModels?.throttle) refreshCloudAccount();
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [cli, dock, mayAskAtSend, activeSentKey, sessionId, instanceId, phoneId, format, sendFormat, pausedRecovery, slotId]);
+        return;
+      }
+      if (pausedRecovery) {
+        logRendererDebugEvent("renderer.sponsored.send_result", {
+          sessionId, turnId: sentTurnId, displayNow: canDisplayAtSend, format: resolvedFormat,
+          result: answer.ad ? "filled" : answer.reason,
+        });
+      }
+      settleSend(sessionId, sentTurnId, canDisplayAtSend, answer);
+      // Refresh a paused or slowed meter as soon as the server has processed the request.
+      if (pausedRecovery && cloudAccountNow()?.freeModels?.throttle) refreshCloudAccount();
+    });
+  }, [cli, dock, mayAskAtSend, blockerInDock, activeSentKey, sessionId, instanceId, phoneId, format, sendFormat, pausedRecovery, outlets, slotId]);
 
   // Quiet background turn-end pre-fetch: if a turn finishes (even in a background pane, a `claude-idle-*`
   // continuation, Codex, or after `phase: "send"` got `no_fill_send`), warm D1 now without writing proofs,
@@ -646,8 +651,7 @@ function SponsoredReplySlotOn({
   }, [consent, format]);
 
   useEffect(() => {
-    const hydrateKey = turnKey ?? (turnActive && activeSentKey && sentDisplayedKeys.has(activeSentKey) ? activeSentKey : null);
-    if (!hydrateKey || hiddenSponsoredKeys.has(hydrateKey) || (noticeDelivers && noticeDue)) return;
+    if (blockerInDock || !hydrateKey || hiddenSponsoredKeys.has(hydrateKey) || (noticeDelivers && noticeDue)) return;
     if (!turnKey && (!visible || !placeFree || dock === null)) return;
     const hydrateFormat = turnKey ? shownFormat : (askedFormats.get(hydrateKey) ?? "above_prompt");
     const ready = getReadyAd(hydrateKey, hydrateFormat);
@@ -656,20 +660,11 @@ function SponsoredReplySlotOn({
       setAd((current) => (current?.key === hydrateKey ? current : { key: hydrateKey, turnId: turn?.turnId ?? runningSent?.turnId ?? ready.turnId, format: ready.format, ad: ready.ad }));
       if (!turnKey) setLastTurnKey(hydrateKey);
     }
-  }, [turnKey, turn?.turnId, turnActive, activeSentKey, runningSent?.turnId, hidden, visible, placeFree, dock, slotId, shownFormat, noticeDelivers, noticeDue]);
+  }, [turnKey, turn?.turnId, blockerInDock, hydrateKey, runningSent?.turnId, hidden, visible, placeFree, dock, slotId, shownFormat, noticeDelivers, noticeDue]);
   // A running turn's timed card (`phase: "timed"`), under the server's key; see the timed ask below.
   const [timedAd, setTimedAd] = useState<{ key: string; ad: CloudSponsoredAd } | null>(null);
   // The reply that delivered the notice (module-wide, for every pane); this state only redraws on it.
   const [, setDeliveredOn] = useState<string | null>(null);
-  const showAdBlockerCard = adBlocker.detected
-    && isCssZoomedBrowserSurface()
-    && visible
-    && (hasFinishedTurn || freeModelsThrottle === "slowed" || freeModelsThrottle === "paused");
-  const showAdBlockerRecovered = !showAdBlockerCard
-    && Boolean(adBlocker.recoveredNote)
-    && isCssZoomedBrowserSurface()
-    && visible;
-
   useEffect(() => {
     if (adBlocker.recoveredNote && (turnActive || freeModelsThrottle !== "paused")) {
       clearAdBlockRecoveredNote();
@@ -680,11 +675,12 @@ function SponsoredReplySlotOn({
   // chat's copy (`not_cloud`): fast progressive retries before giving up.
   const [notCloudRetry, setNotCloudRetry] = useState<{ key: string; attempt: number }>({ key: "", attempt: 0 });
   useEffect(() => {
-    const displayedAtSend = turnKey !== null && sentDisplayedKeys.has(turnKey);
+    const claimedAtSend = turnKey !== null && sendClaims.has(turnKey);
     // Keep reply-end accounting (Pricing v3 proof + v3-off completion marker) active even when
     // the ad-blocker card is showing due to blocked impression beacons after a successful Send ad.
-    if (showAdBlockerCard && !displayedAtSend) return;
-    const canAskReplyEnd = displayedAtSend
+    const alreadyMounted = claimedAtSend && (mountedClaims.has(turnKey) || hiddenSponsoredKeys.has(turnKey));
+    if (blockerInDock && !alreadyMounted) return;
+    const canAskReplyEnd = alreadyMounted
       ? Boolean(fresh && visible)
       : Boolean(wanted && seen && targetReady && placeFree);
     if (consent !== "granted" || notice !== undefined || !canAskReplyEnd || !turn || !turnKey || sendRunning) return;
@@ -754,7 +750,7 @@ function SponsoredReplySlotOn({
       live = false;
       if (timer != null) window.clearTimeout(timer);
     };
-  }, [cli, showAdBlockerCard, consent, notice, fresh, visible, wanted, seen, targetReady, placeFree, turn, turnKey, sendRunning, instanceId, phoneId, sessionId, notCloudRetry, shownFormat, pausedRecovery, noticeDelivers, noticeDue]);
+  }, [cli, blockerInDock, consent, notice, fresh, visible, wanted, seen, targetReady, placeFree, turn, turnKey, sendRunning, instanceId, phoneId, sessionId, notCloudRetry, shownFormat, pausedRecovery, noticeDelivers, noticeDue]);
 
   // Timed cards (`CloudSponsoredCardRules.timed`): while a turn runs in this chat and a person is here,
   // one card docked above the prompt box every so many minutes after the chat's last card request or
@@ -866,6 +862,8 @@ function SponsoredReplySlotOn({
     : startsOn && consent === null;
   const noticeShowing = pricingV3 ? told : notice === undefined ? told : notice === false && (told || consent === "granted");
   const asking = !pricingV3 && consent === null && !startsOn && notice !== true;
+  const latestPlacement = useRef({ visible, turnKey, activeSentKey });
+  latestPlacement.current = { visible, turnKey, activeSentKey };
   const handleRecheckAdBlock = () => {
     const askAd = window.ade?.cloud?.sponsoredAd;
     if (!askAd) return;
@@ -898,11 +896,16 @@ function SponsoredReplySlotOn({
         if (!beaconDelivered || cloudAccountGeneration() !== generation) return false;
       }
 
+      // The probe and beacon can outlast a pane, account, or turn. A successful
+      // probe clears the warning, but cannot claim a card for stale chat text.
+      const live = latestPlacement.current;
+      if (!mountedRef.current || !live.visible || document.hidden || live.turnKey !== turnKey
+        || live.activeSentKey !== activeSentKey || (pausedRecovery && cloudAccountNow()?.freeModels?.consent !== "granted")) return true;
       const wasPaused = freeModelsThrottle === "paused" || cloudAccountNow()?.freeModels?.throttle === "paused";
       if (wasPaused) {
         if (turn?.turnId) {
           const realKey = `${sessionId}:${turn.turnId}`;
-          if (!answers.has(realKey)) {
+          if (!answers.has(realKey) && sponsoredPlaceFreeNow(slotId)) {
             const realFormat = askedFormats.get(realKey) ?? probeFormat;
             noteAsked(realKey, realFormat);
             const answer = await askOnce(realKey, () => askAd({
@@ -928,7 +931,7 @@ function SponsoredReplySlotOn({
         } else if (runningSent?.turnId) {
           const realKey = `${sessionId}:${runningSent.turnId}`;
           if (!sentAsks.has(realKey)) {
-            const canDisplay = visible && placeFree && format !== "inline" && dock !== null;
+            const canDisplay = format !== "inline" && outlets?.dock() != null && sponsoredPlaceFreeNow(slotId);
             const realFormat: CloudSponsoredFormat = canDisplay ? "above_prompt" : (askedFormats.get(realKey) ?? sendFormat);
             noteAsked(realKey, realFormat);
             noteSentAsk(realKey, true);
@@ -947,27 +950,7 @@ function SponsoredReplySlotOn({
               renderer: "web1",
             }).catch((): CloudSponsoredAdAnswer => ({ ad: null, reason: "unavailable" }));
             if (cloudAccountGeneration() !== generation) return false;
-            noteSentAsk(realKey, false);
-            const live = sendLiveRef.current;
-            if (
-              mountedRef.current
-              && answer.ad
-              && isGravityUrl(answer.ad.clickUrl)
-              && canDisplay
-              && live.visible
-              && live.turnActive
-              && live.dockReady
-              && live.placeFree
-              && !hiddenSponsoredKeys.has(realKey)
-              && holdSponsoredPlace(slotId, { card: realKey })
-            ) {
-              noteChatCardAnchor(sessionId);
-              sentDisplayedKeys.add(realKey);
-              evictOldest(sentDisplayedKeys, ANSWER_CACHE_LIMIT);
-              rememberReadyAd(realKey, { turnId: runningSent.turnId, format: "above_prompt", ad: answer.ad });
-              setAd({ key: realKey, turnId: runningSent.turnId, format: "above_prompt", ad: answer.ad });
-              setLastTurnKey(realKey);
-            }
+            settleSend(sessionId, runningSent.turnId, canDisplay, answer);
           }
         }
 
@@ -1010,6 +993,12 @@ function SponsoredReplySlotOn({
   }, [showing, shownCard, slotId, holder]);
   useEffect(() => () => releaseSponsoredPlace(slotId), [slotId]);
   const holds = holder === slotId;
+  useEffect(() => {
+    if (holds && showing === "ad" && shownCard && sendClaims.has(shownCard)) {
+      mountedClaims.add(shownCard);
+      evictOldest(mountedClaims, ANSWER_CACHE_LIMIT);
+    }
+  }, [holds, showing, shownCard]);
 
   // The notice, shown: saved once (so cards and free Small follow on every machine), and kept on this reply.
   useEffect(() => {

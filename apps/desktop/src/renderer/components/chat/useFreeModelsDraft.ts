@@ -3,8 +3,7 @@ import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { isFreeModel, pickFreeDefaultModelId, zenFreeDefaultModelId } from "../../../shared/freeModels";
 import type { AiSettingsStatus, OpenProjectBinding } from "../../../shared/types";
 import type { DraftLaunchSnapshot } from "../../lib/draftLaunchJobs";
-import { cloudAccountNow } from "../../state/cloudAccountStore";
-import { askAdeFreeModelsConsentAnswer } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
+import { confirmFreeModelSend } from "./freeModelSendConsent";
 import { reconcileDraftModelControls } from "./draftModelControls";
 import { AI_STATUS_CACHE_UPDATED_EVENT } from "../../lib/aiDiscoveryCache";
 import { subscribeToolInstalled } from "../../lib/toolsCacheEvents";
@@ -268,13 +267,11 @@ export function useFreeModelsDraft(args: {
   ): Promise<DraftLaunchSnapshot | null> => {
     // A second press while the sheet is open: that press sends nothing.
     if (askingAtSendRef.current) return null;
-    const free = cloudAccountNow()?.freeModels;
-    // Only while they can run for this person now; otherwise the send goes on as it is.
-    if (!isAdeFreeModelId(snapshot.modelId) || !free?.available || free.locked || free.consent === "granted") return snapshot;
+    if (!isAdeFreeModelId(snapshot.modelId)) return snapshot;
     askingAtSendRef.current = true;
-    let answer: Awaited<ReturnType<typeof askAdeFreeModelsConsentAnswer>>;
+    let answer;
     try {
-      answer = await askAdeFreeModelsConsentAnswer();
+      answer = await confirmFreeModelSend(options.stillWanted);
     } finally {
       askingAtSendRef.current = false;
     }

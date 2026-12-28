@@ -4,6 +4,7 @@ import type { GravityAdData } from "@gravity-ai/ui";
 import type * as GravityUi from "@gravity-ai/ui";
 import { isGravityUrl, type CloudSponsoredFeedback, type CloudSponsoredGravityAd } from "../../../../shared/adeCloud";
 import { captureError } from "../../../../shared/sentry/capture";
+import { logRendererDebugEvent } from "../../../lib/debugLog";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import { useOnScreen } from "./sponsoredOnScreen";
@@ -78,6 +79,21 @@ export function SponsoredGravityCard({ ad, adId, place, brand, onHide, whyContex
     const link = isGravityUrl(href) ? href : ad.clickUrl;
     if (isGravityUrl(link)) openExternalUrl(link);
   };
+  const hide = (event: React.MouseEvent<HTMLButtonElement>, control: "close" | "thumbs_down") => {
+    // A display claim alone doesn't say whether the creative ever made it onto the screen.
+    const bounds = ref.current?.querySelector("[data-gravity-ad]")?.getBoundingClientRect();
+    logRendererDebugEvent("renderer.sponsored.hide", {
+      turnId: feedback?.turnId,
+      place,
+      control,
+      trusted: event.isTrusted,
+      clickCount: event.detail,
+      documentVisible: document.visibilityState === "visible",
+      hasLayout: Boolean(bounds?.width && bounds.height),
+      observedHalfVisible: ad.impUrl ? viewedImpressions.has(ad.impUrl) : null,
+    });
+    onHide();
+  };
   return (
     <section
       ref={ref}
@@ -90,16 +106,16 @@ export function SponsoredGravityCard({ ad, adId, place, brand, onHide, whyContex
       <GravityAdBoundary>
         <Suspense fallback={null}>
           <GravityAdOnce ad={data} adId={adId} place={place} impUrl={ad.impUrl} viewedBefore={viewedBefore} />
+          {/* Mount controls with the creative so a pending renderer leaves no floating hide button. */}
+          <div className="ade-sponsored-gravity-corner">
+            {feedback ? <SponsoredFeedbackButtons key={`${feedback.chatId}\0${feedback.turnId}`} target={feedback} onThumbsDown={(event) => hide(event, "thumbs_down")} /> : null}
+            {whyContext ? <SponsoredWhyButton context={whyContext} className="ade-sponsored-gravity-why" /> : null}
+            <button type="button" className="ade-sponsored-gravity-hide" aria-label="Hide this sponsored card" title="Hide" onClick={(event) => hide(event, "close")}>
+              <X size={10} weight="bold" />
+            </button>
+          </div>
         </Suspense>
       </GravityAdBoundary>
-      <div className="ade-sponsored-gravity-corner">
-        {/* Keyed by its card: a docked card replaced in place starts with no reaction of the last one. */}
-        {feedback ? <SponsoredFeedbackButtons key={`${feedback.chatId}\0${feedback.turnId}`} target={feedback} onHide={onHide} /> : null}
-        {whyContext ? <SponsoredWhyButton context={whyContext} className="ade-sponsored-gravity-why" /> : null}
-        <button type="button" className="ade-sponsored-gravity-hide" aria-label="Hide this sponsored card" title="Hide" onClick={onHide}>
-          <X size={10} weight="bold" />
-        </button>
-      </div>
     </section>
   );
 }
@@ -117,16 +133,19 @@ const REACTIONS_LIMIT = 500;
  * filled thumb. The account server reads the card from what it kept and
  * forwards the reaction to Gravity; a failure is never the person's.
  */
-function SponsoredFeedbackButtons({ target, onHide }: { target: SponsoredFeedbackTarget; onHide: () => void }) {
+function SponsoredFeedbackButtons({ target, onThumbsDown }: {
+  target: SponsoredFeedbackTarget;
+  onThumbsDown: React.MouseEventHandler<HTMLButtonElement>;
+}) {
   const key = `${target.chatId}\0${target.turnId}`;
   const [given, setGiven] = useState(() => reactions.get(key) ?? null);
-  const react = (sentiment: CloudSponsoredFeedback) => {
+  const react = (event: React.MouseEvent<HTMLButtonElement>, sentiment: CloudSponsoredFeedback) => {
     if (reactions.has(key)) return;
     reactions.set(key, sentiment);
     if (reactions.size > REACTIONS_LIMIT) reactions.delete(reactions.keys().next().value as string);
     setGiven(sentiment);
     void window.ade?.cloud?.sponsoredFeedback?.({ ...target, sentiment }).catch(() => undefined);
-    if (sentiment === "thumbs_down") onHide();
+    if (sentiment === "thumbs_down") onThumbsDown(event);
   };
   if (given === "thumbs_up") {
     return (
@@ -138,10 +157,10 @@ function SponsoredFeedbackButtons({ target, onHide }: { target: SponsoredFeedbac
   if (given) return null;
   return (
     <>
-      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Good ad" title="Good ad" onClick={() => react("thumbs_up")}>
+      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Good ad" title="Good ad" onClick={(event) => react(event, "thumbs_up")}>
         <ThumbsUp size={10} weight="bold" />
       </button>
-      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Not for me: hide this ad" title="Not for me" onClick={() => react("thumbs_down")}>
+      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Not for me: hide this ad" title="Not for me" onClick={(event) => react(event, "thumbs_down")}>
         <ThumbsDown size={10} weight="bold" />
       </button>
     </>

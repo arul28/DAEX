@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { useDocumentVisible } from "../../../lib/useDocumentVisible";
 import type { CloudSponsoredConsent } from "../../../../shared/adeCloud";
-import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
+import { freeModelViewerGeneration, invalidateFreeModelsRead, refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
 import { sponsoredDevice } from "./sponsoredTurn";
 
 /**
@@ -74,21 +74,40 @@ const FREE_MODEL_SEEN_LIMIT = 200;
 const freeModelSeenAt = new Map<string, number>();
 const freeModelSeenSending = new Map<string, Promise<boolean>>();
 
-function reportFreeModelChatSeen(chatId: string): Promise<boolean> {
+let viewerGeneration: number | undefined;
+
+function recentFreeModelLook(chatId: string, maxAge: number): boolean {
+  if (viewerGeneration !== freeModelViewerGeneration()) {
+    viewerGeneration = freeModelViewerGeneration();
+    freeModelSeenAt.clear();
+    freeModelSeenSending.clear();
+  }
+  return Date.now() - (freeModelSeenAt.get(chatId) ?? 0) < maxAge;
+}
+
+function reportFreeModelChatSeen(chatId: string, force = false): Promise<boolean> {
   const sending = freeModelSeenSending.get(chatId);
-  if (sending) return sending;
+  if (sending && !force) return sending;
   const send = window.ade?.cloud?.freeModelsSeen;
   if (!send) return Promise.resolve(false);
   const sentAt = Date.now();
   const report = send({ chatId, device: sponsoredDevice() })
+    .catch(() => false)
     .then((delivered) => {
-      if (delivered !== true) return false;
+      if (freeModelSeenSending.get(chatId) !== report || viewerGeneration !== freeModelViewerGeneration()) return false;
+      if (delivered !== true) {
+        freeModelSeenAt.delete(chatId);
+        invalidateFreeModelsRead();
+        return false;
+      }
       freeModelSeenAt.delete(chatId);
       freeModelSeenAt.set(chatId, sentAt);
       if (freeModelSeenAt.size > FREE_MODEL_SEEN_LIMIT) freeModelSeenAt.delete(freeModelSeenAt.keys().next().value as string);
       return true;
-    }, () => false)
-    .finally(() => freeModelSeenSending.delete(chatId));
+    })
+    .finally(() => {
+      if (freeModelSeenSending.get(chatId) === report) freeModelSeenSending.delete(chatId);
+    });
   freeModelSeenSending.set(chatId, report);
   return report;
 }
@@ -97,16 +116,17 @@ function reportFreeModelChatSeen(chatId: string): Promise<boolean> {
 export function useFreeModelViewer(chatId: string | null, enabled: boolean): void {
   const visible = useDocumentVisible();
   const consent = useCloudAccount(Boolean(chatId) && enabled)?.freeModels?.consent ?? null;
+  const generation = freeModelViewerGeneration();
   useEffect(() => {
     if (!chatId || !enabled || !visible || consent !== "granted") return;
     const tell = () => {
-      if (Date.now() - (freeModelSeenAt.get(chatId) ?? 0) < FREE_MODEL_SEEN_EVERY_MS) return;
+      if (recentFreeModelLook(chatId, FREE_MODEL_SEEN_EVERY_MS)) return;
       void reportFreeModelChatSeen(chatId);
     };
     tell();
     const timer = window.setInterval(tell, FREE_MODEL_SEEN_EVERY_MS);
     return () => window.clearInterval(timer);
-  }, [chatId, enabled, visible, consent]);
+  }, [chatId, enabled, visible, consent, generation]);
 }
 
 /**
@@ -116,10 +136,10 @@ export function useFreeModelViewer(chatId: string | null, enabled: boolean): voi
  * waiting at most a few seconds. Never throws.
  */
 export async function noteFreeModelChatSend(chatId: string, options?: { force?: boolean }): Promise<void> {
-  if (!options?.force && Date.now() - (freeModelSeenAt.get(chatId) ?? 0) < FREE_MODEL_SEEN_BEFORE_SEND_MS) return;
+  if (recentFreeModelLook(chatId, FREE_MODEL_SEEN_BEFORE_SEND_MS) && !options?.force) return;
   let timer: number | null = null;
   await Promise.race([
-    reportFreeModelChatSeen(chatId),
+    reportFreeModelChatSeen(chatId, options?.force),
     new Promise<void>((resolve) => {
       timer = window.setTimeout(resolve, FREE_MODEL_SEEN_SEND_WAIT_MS);
     }),

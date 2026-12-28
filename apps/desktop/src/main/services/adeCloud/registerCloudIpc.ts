@@ -473,8 +473,8 @@ export function registerCloudIpc(args: {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudFreeModelsSeen)) return false;
     if (!arg || typeof arg.chatId !== "string" || !arg.chatId.trim() || !arg.device || typeof arg.device !== "object") return false;
     try {
-      await accountApi().freeModelsSeen({ chatId: arg.chatId, device: arg.device });
-      return true;
+      const answer = await accountApi().freeModelsSeen({ chatId: arg.chatId, device: arg.device });
+      return answer.ok === true;
     } catch (error) {
       logger.info("cloud.free_models_seen_failed", { error: getErrorMessage(error) });
       return false;
