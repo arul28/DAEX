@@ -1,4 +1,5 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { ProviderCardFrame } from "../providerCardFrame";
+import { useEffect, type ReactNode, useState, useSyncExternalStore } from "react";
 import { ClaudeTerminalSignInSheet } from "../../settings/providers/ClaudeTerminalSignInSheet";
 import { machineScopePin } from "../../../../shared/machineScope";
 import { useProjectMachines } from "../../../state/projectMachines";
@@ -211,9 +212,20 @@ function CloudSignInStepBody({
   const showWaitNudge = !terminal && Boolean(launchId) && !codeActive && !nudgeDismissed && elapsedMs >= thresholdMs;
 
   if (signedIn) return <ClaudeSignInReceipt />;
+  if (terminal) {
+    return (
+      <CloudClaudeSignIn
+        instanceId={instanceId}
+        description={[words.timeLeft, words.charge].filter(Boolean).join(" · ")}
+        onSignedIn={() => { setSignedIn(true); onChanged?.(); }}
+      >
+        {launchId && <CloudSignInModelSwitcher launchId={launchId} currentModelId={currentModelId} onSwitched={onSwitched} />}
+      </CloudClaudeSignIn>
+    );
+  }
   return (
     <div className={cn("flex flex-col gap-2 pb-1", className)} data-testid={testId}>
-      {terminal ? <CloudClaudeSignIn instanceId={instanceId} onSignedIn={() => { setSignedIn(true); onChanged?.(); }} /> : <Banner
+      <Banner
         layout="inline"
         model={{
           id: testId ?? "cloud-sign-in-step",
@@ -223,8 +235,8 @@ function CloudSignInStepBody({
           extra: streamerMode && signIn.userCode ? <CopyHiddenCloudCode code={signIn.userCode} /> : undefined,
           ...(signIn.url ? { actions: [{ label: "Open sign-in", href: signIn.url }] } : {}),
         }}
-      />}
-      {!terminal && signIn.needsPastedCode && signIn.jobId ? (
+      />
+      {signIn.needsPastedCode && signIn.jobId ? (
         <CloudSignInCodeField
           // A new link (a restart after a refused or expired code) starts the box fresh.
           key={`${signIn.jobId}:${signIn.url ?? ""}`}
@@ -398,12 +410,13 @@ export function ClaudeSignInReceipt() {
   return (
     <p className="flex items-center gap-1.5 text-xs text-success" role="status">
       <CheckCircle size={14} weight="fill" aria-hidden />
-      Signed in to Claude · Waiting for setup to finish…
+      Signed in to Claude · Waiting for setup…
     </p>
   );
 }
 
-export function CloudClaudeSignIn({ instanceId, accountId, launchId, expectedEmail, description, onSignedIn }: {
+export function CloudClaudeSignIn({ instanceId, accountId, launchId, expectedEmail, description, children, onSignedIn }: {
+  children?: ReactNode;
   description?: string;
   instanceId: string | null;
   accountId?: string;
@@ -441,14 +454,18 @@ export function CloudClaudeSignIn({ instanceId, accountId, launchId, expectedEma
     return <ClaudeSignInReceipt />;
   }
   return (
-    <div className="flex flex-wrap items-center gap-2 [--ig-accent:#D97757]">
-      {description && <span className="w-full text-xs text-muted-fg">{description}</span>}
-      <button className="ade-icc-primary" type="button" disabled={connecting || (!target?.online && !machineKey)}
-        onClick={() => void connect()}>
-        Sign in to Claude
-      </button>
-      {error ? <span role="alert">Couldn’t connect. Try again.</span>
-        : !target?.online && !machineKey || connecting ? <span className="text-xs text-muted-fg">Connecting to the cloud computer…</span> : null}
+    <ProviderCardFrame brandId="claude" heading="Sign in to Claude" provider="claude" signInCard
+      testId="claude-cloud-sign-in" tools={null}>
+      <p className="ade-icc-reason">{description || "Sign in on DAEX Cloud to continue."}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <button className="ade-icc-primary ade-icc-primary-brand" type="button" disabled={connecting || (!target?.online && !machineKey)}
+          onClick={() => void connect()}>
+          Sign in to Claude
+        </button>
+        {children}
+        {error ? <span role="alert">Couldn’t connect. Try again.</span>
+          : !target?.online && !machineKey || connecting ? <span className="text-xs text-muted-fg">Connecting to the cloud computer…</span> : null}
+      </div>
       {open && <ClaudeTerminalSignInSheet pin={open} instanceId={accountId} expectedEmail={expectedEmail} machineName={open.displayName} onClose={ok => {
         setOpen(null);
         if (ok) {
@@ -456,6 +473,6 @@ export function CloudClaudeSignIn({ instanceId, accountId, launchId, expectedEma
           onSignedIn();
         }
       }} />}
-    </div>
+    </ProviderCardFrame>
   );
 }

@@ -1,5 +1,8 @@
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { AppleLogo, CaretDown, Info, SlidersHorizontal, Warning } from "@phosphor-icons/react";
+import { openExternalUrl } from "../../lib/openExternal";
+import { ProviderLogo } from "../shared/ProviderLogos";
+import { providerColor } from "../usage/providerColors";
+import { AppleLogo, ArrowsLeftRight, ArrowSquareOut, CaretDown, Info, Laptop, Question, SlidersHorizontal, TerminalWindow, Warning } from "@phosphor-icons/react";
 import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { useSponsoredCardOnScreen } from "./sponsored/sponsoredOnScreen";
 import * as Popover from "@radix-ui/react-popover";
@@ -564,30 +567,39 @@ export function ClaudeCloudCliNote({ paused, onCli, onOffload, onSwitchModel }: 
 }) {
   const details = "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.";
   const [explaining, setExplaining] = useState(false);
-  const pill = "shrink-0 rounded-full border py-1 font-medium leading-tight transition-colors focus-visible:outline "
-    + (paused ? "px-1.5 text-[10.5px]" : "px-2");
-  const action = pill + " border-fg/[0.08] bg-fg/[0.04] text-fg/85 hover:bg-fg/[0.09]";
   return (
-    <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap rounded-xl border border-fg/[0.09] bg-bg/80 px-2.5 py-1.5 text-[11px] text-fg/75 shadow-sm backdrop-blur-md">
-      <span>Claude runs as CLI on Cloud</span>
+    <ComposerStrip
+      accent={providerColor("claude")}
+      logo={<ProviderLogo family="claude" size={13} />}
+      long="Claude can only run as CLI on DAEX Cloud"
+      short="Claude: CLI only on Cloud"
+      dataAttributes={{ "data-cloud-cli": paused ? "paused" : "active" }}
+      testId="claude-cloud-cli"
+      announce
+    >
       <Popover.Root open={explaining} onOpenChange={setExplaining}>
         <SmartTooltip forceEnabled={!explaining} content={{ label: "Claude on Cloud", description: details }} wrapperClassName="shrink-0">
           <Popover.Trigger asChild>
-            <button type="button" aria-label="Why does Claude run as CLI on Cloud?"
-              className="size-4 rounded-full border border-current text-[10px] leading-none hover:text-fg focus-visible:outline">?</button>
+            <button type="button" aria-label="Why does Claude run as CLI on Cloud?" className="ade-psi-dismiss">
+              <Question size={14} />
+            </button>
           </Popover.Trigger>
         </SmartTooltip>
         <Popover.Portal>
-          <Popover.Content side="top" sideOffset={6} style={{ zIndex: Z_LAYERS.dialogPopover }} className="max-w-64 rounded-lg border border-fg/10 bg-bg p-3 text-xs text-fg shadow-lg">
+          <Popover.Content side="top" sideOffset={6} collisionPadding={10} style={{ zIndex: Z_LAYERS.dialogPopover }} className={cn(POPOVER_SURFACE_CLASS, "max-w-72 p-3 text-xs leading-relaxed text-fg")}>
             {details}
+            <button type="button" className="mt-2 flex items-center gap-1 font-medium text-accent hover:underline"
+              onClick={() => void openExternalUrl("https://code.claude.com/docs/en/legal-and-compliance")}>
+              Anthropic Legal &amp; Compliance <ArrowSquareOut size={12} />
+            </button>
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>
-      <div className="ml-auto flex items-center gap-1">
-        {paused && <button type="button" className={pill + " border-fg/[0.16] bg-fg/[0.12] text-fg hover:bg-fg/[0.18]"} onClick={onCli}>Switch to CLI</button>}
-        <button type="button" className={action} onClick={onOffload}>{paused ? "Run locally + offload" : "Offload from here"}</button>
-        <button type="button" className={action} onClick={onSwitchModel}>{paused ? "Pick another model" : "Switch model"}</button>
+      <div className="ade-psi-cloud-actions">
+        {paused && <button type="button" className="kit-btn ade-psi-button" data-size="sm" data-primary onClick={onCli}><TerminalWindow />Switch to CLI</button>}
+        <button type="button" className="kit-btn ade-psi-button" data-size="sm" onClick={onOffload}><Laptop />Run locally + Cloud</button>
+        <button type="button" className="kit-btn ade-psi-button" data-size="sm" onClick={onSwitchModel}><ArrowsLeftRight />Switch model</button>
       </div>
-    </div>
+    </ComposerStrip>
   );
 }

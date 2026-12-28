@@ -512,7 +512,10 @@ struct WorkChatMention: Equatable {
     case .lane: return "Lane \(short)"
     case .terminal: return "Terminal \(short)"
     case .pullRequest: return "PR \(short)"
-    case .cloud: return Brand.cloudName + (id == "mac" ? " · Mac" : " · Linux")
+    case .cloud:
+      if id == "mac" { return Brand.cloudName + " · Mac" }
+      let size = id.components(separatedBy: "?size=").last.flatMap { cloudPhoneTierLabel(id: $0) }
+      return Brand.cloudName + " · Linux" + (size.map { " · " + $0 } ?? "")
     case .machine: return "Machine \(short)"
     case .mcp: return "MCP \(id)"
     case .bot: return "\(Brand.botNoun.prefix(1).uppercased())\(Brand.botNoun.dropFirst()) \(short)"
@@ -531,7 +534,7 @@ enum WorkChatMentionDetector {
   // and the token must sit at a word boundary so emails and `foo@chat:bar`
   // substrings never match.
   private static let regex = try! NSRegularExpression(
-    pattern: "(?:^|[\\s(\\[{,])@(chat|lane|term|pr|mac|cloud|mcp|bot):([A-Za-z0-9._-]*[A-Za-z0-9_-])",
+    pattern: "(?:^|[\\s(\\[{,])@(chat|lane|term|pr|mac|cloud|mcp|bot):((?:(?<=@cloud:)linux\\?size=(?:small|medium|large|xlarge)\\b)|[A-Za-z0-9._-]*[A-Za-z0-9_-])",
     options: []
   )
 

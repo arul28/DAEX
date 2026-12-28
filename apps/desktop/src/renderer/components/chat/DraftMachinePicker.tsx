@@ -1,10 +1,14 @@
-import { CaretDown, CaretRight, Check, CircleNotch, CloudArrowUp, DesktopTower, Scales } from "@phosphor-icons/react";
+import { AppleLogo, CaretDown, CaretRight, Check, CircleNotch, CloudArrowUp, DesktopTower, Scales } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { publicAssetUrl } from "../../lib/publicAssetUrl";
 import { DevinLogo } from "../shared/ProviderLogos";
-import { CloudMark } from "../remoteTargets/cloudBrand";
+import type { ComposerCloudInfo } from "./composerCloudChip";
+import { CLOUD_KIND_LABELS } from "../../../shared/cloudTiers";
+import { formatCloudMentionToken } from "../../../shared/cloudMentions";
+import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
+import { CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
 import { MenuSettingsFooter } from "../ui/MenuSettingsFooter";
 import { MENU_ITEM_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
@@ -219,6 +223,7 @@ export function DraftMachinePicker({
   onPointerClose,
   offloadTargets = [],
   onOffload,
+  offloadCloud,
   showSettingsFooter = true,
   connectAccountMachines = false,
   onConnectingChange,
@@ -261,7 +266,8 @@ export function DraftMachinePicker({
    * the person works (the prompt box); without it focus stays where it is.
    */
   onPointerClose?: () => void;
-  offloadTargets?: readonly { name: string; token: string }[];
+  offloadTargets?: readonly { name: string; token: string; platform?: string | null }[];
+  offloadCloud?: ComposerCloudInfo;
   onOffload?: (token: string, name: string) => void;
   /** A "Manage computers…" row at the foot of the menu. Off where Settings cannot open over the host. */
   showSettingsFooter?: boolean;
@@ -530,7 +536,7 @@ export function DraftMachinePicker({
                       <DropdownMenu.SubTrigger className={cn(MENU_ITEM_CLASS, ROW_CLASS, CLOUD_ROW_CLASS)} onKeyDown={moveAmongRows}>
                         <CloudArrowUp size={14} weight="duotone" className="shrink-0 text-violet-300 [[data-theme=light]_&]:text-violet-700" aria-hidden />
                         <span className="shrink-0 font-medium">Offload work to…</span>
-                        <span className={cn(SECOND_LINE_CLASS, "text-fg/70")}>Run tasks elsewhere</span>
+                        <span className={cn(SECOND_LINE_CLASS, "text-fg/70")}>Run tasks on DAEX Cloud</span>
                         <CaretRight size={11} weight="bold" className="shrink-0" aria-hidden />
                       </DropdownMenu.SubTrigger>
                       <DropdownMenu.Portal container={portalContainer ?? undefined}>
@@ -540,12 +546,54 @@ export function DraftMachinePicker({
                           style={{ zIndex: portalContainer ? Z_LAYERS.dialogPopover : Z_LAYERS.popover }}
                           className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "min-w-48 p-1 font-sans text-[11px] text-fg/82")}
                         >
-                          {offloadTargets.map(target => (
-                            <DropdownMenu.Item key={target.token} className={cn(MENU_ITEM_CLASS, ROW_CLASS)}
-                              onSelect={() => onOffload(target.token, target.name)}>
-                              {target.name}
-                            </DropdownMenu.Item>
-                          ))}
+                          <DropdownMenu.Label className="whitespace-nowrap px-2 py-1 text-[10px] text-muted-fg/75">
+                            Let agents offload tasks to Cloud or your computers
+                          </DropdownMenu.Label>
+                          {offloadTargets.map(target => {
+                            const item = cn(MENU_ITEM_CLASS, ROW_CLASS);
+                            if (target.token === "@cloud:linux" && offloadCloud) {
+                              return (
+                                <DropdownMenu.Sub key={target.token}>
+                                  <DropdownMenu.SubTrigger className={item}>
+                                    <CloudMark size={14} brand bold />{target.name}
+                                    <CaretRight className="ml-auto" size={11} weight="bold" />
+                                  </DropdownMenu.SubTrigger>
+                                  <DropdownMenu.Portal container={portalContainer ?? undefined}>
+                                    <DropdownMenu.SubContent
+                                      sideOffset={6} collisionPadding={8}
+                                      style={{ zIndex: portalContainer ? Z_LAYERS.dialogPopover : Z_LAYERS.popover }}
+                                      className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "max-w-[calc(100vw-16px)] p-1 font-sans text-[11px] text-fg/90")}
+                                    >
+                                      <DropdownMenu.Item className={item} onSelect={() => onOffload(target.token, target.name)}>
+                                        <CloudMark size={14} brand />Auto
+                                        <span className="ml-auto text-[10px] text-muted-fg">{offloadCloud.sizeDetails.auto}</span>
+                                      </DropdownMenu.Item>
+                                      {offloadCloud.tiers.map(tier => (
+                                        <DropdownMenu.Item key={tier.id} className={item}
+                                          onSelect={() => onOffload(formatCloudMentionToken({ os: "linux", size: tier.id }), target.name)}>
+                                          <CloudSizeIcon tier={tier.id} size={14} />
+                                          <span className="whitespace-nowrap">{CLOUD_KIND_LABELS[tier.type]} · {tier.label}</span>
+                                          <span className="ml-auto text-right text-[10px] text-muted-fg">{offloadCloud.sizeDetails[tier.id]}</span>
+                                        </DropdownMenu.Item>
+                                      ))}
+                                    </DropdownMenu.SubContent>
+                                  </DropdownMenu.Portal>
+                                </DropdownMenu.Sub>
+                              );
+                            }
+                            return (
+                              <DropdownMenu.Item key={target.token} className={item} onSelect={() => onOffload(target.token, target.name)}>
+                                {target.token === "@cloud:mac" ? (
+                                  <><CloudMark size={14} brand bold />{target.name}<AppleLogo className="ml-auto" weight="fill" size={13} /></>
+                                ) : (
+                                  <><MachinePlatformLogo platform={target.platform} size={14} fallback />
+                                    <span className="truncate">{target.name}</span>
+                                    <span className="ml-auto text-[10px] text-muted-fg">Online</span>
+                                  </>
+                                )}
+                              </DropdownMenu.Item>
+                            );
+                          })}
                         </DropdownMenu.SubContent>
                       </DropdownMenu.Portal>
                     </DropdownMenu.Sub>

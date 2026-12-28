@@ -4,6 +4,42 @@ import UIKit
 // The provider sign-in step a DAEX Cloud launch or a woken chat waits on,
 // and the words around it. Showing it never wakes a computer.
 
+/// Shared by a pending launch, a sign-in hold and a child waiting on its Lead.
+struct ClaudeSignInCard<Content: View>: View {
+  var machineName: String = Brand.cloudName
+  var showsDescription = true
+  var onClose: (() -> Void)? = nil
+  @ViewBuilder let content: () -> Content
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 9) {
+        WorkProviderLogo(provider: "claude", tint: providerTint("claude"), size: 22)
+        Text("Sign in to Claude").font(.subheadline.weight(.semibold))
+        Spacer(minLength: 0)
+        if let onClose {
+          Button(action: onClose) {
+            Image(systemName: "xmark").font(.caption.bold()).frame(width: 30, height: 30)
+          }
+          .accessibilityLabel("Not now")
+        }
+      }
+      .foregroundStyle(.white)
+      .padding(.horizontal, 14).frame(minHeight: 46)
+      .background(LinearGradient(colors: [Color(white: 0.15), Color(white: 0.09)], startPoint: .topLeading, endPoint: .bottomTrailing))
+      VStack(alignment: .leading, spacing: 10) {
+        if showsDescription {
+          Text("Sign in on \(machineName) to continue.")
+            .font(.footnote).foregroundStyle(ADEColor.textSecondary)
+        }
+        content()
+      }
+      .padding(14)
+    }
+    .adeKitCard(padding: nil)
+  }
+}
+
 /// What a model whose sign-in happens only in ADE desktop says (Antigravity
 /// and every `remoteSignIn == "desktop"` provider). The login carries from
 /// the desktop to ADE Cloud, so the model stays selectable.
@@ -106,11 +142,10 @@ struct CloudSignInStepDetail: View {
     VStack(alignment: .leading, spacing: 8) {
       if isTerminal {
         if verified {
-          Label("Signed in to Claude · Waiting for setup to finish…", systemImage: "checkmark.circle")
+          Label("Signed in to Claude · Waiting for setup…", systemImage: "checkmark.circle")
             .font(.caption).foregroundStyle(.green)
         } else {
-          terminalStep
-          waysOut
+          ClaudeSignInCard(showsDescription: false) { terminalStep }
         }
       } else if signIn.kind == "desktop" {
         line(cloudDesktopSignInSentence(label: signIn.label))
@@ -203,6 +238,15 @@ struct CloudSignInStepDetail: View {
 
   private var terminalStep: some View {
     VStack(alignment: .leading, spacing: 8) {
+      TimelineView(.periodic(from: .now, by: 1)) { tick in
+        let remaining = signIn.expiresAt.map { expires in
+          let seconds = max(0, Int(expires / 1000 - tick.date.timeIntervalSince1970))
+          return String(format: "%d:%02d left", seconds / 60, seconds % 60)
+        }
+        Text([remaining, signIn.charge?.sentence].compactMap { $0 }.joined(separator: " · "))
+          .font(.caption.monospacedDigit()).foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       HStack {
         Button(connecting ? "Connecting…" : "Sign in to Claude") {
           guard let instanceId else { return }
@@ -217,34 +261,28 @@ struct CloudSignInStepDetail: View {
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
         .disabled(connecting || instanceId == nil)
-        if let expires = signIn.expiresAt {
-          TimelineView(.periodic(from: .now, by: 1)) { tick in
-            let seconds = max(0, Int(expires / 1000 - tick.date.timeIntervalSince1970))
-            Text(String(format: "%d:%02d left", seconds / 60, seconds % 60))
-              .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-          }
-        }
-      }
-      if let error { line(error, tone: ADEColor.danger) }
-      if let launchId, let providers = launches.catalog?.providers {
-        Menu("Switch model") {
-          ForEach(providers.filter { $0.provider != "claude" }, id: \.provider) { provider in
-            Menu(provider.label) {
-              ForEach(provider.models, id: \.id) { model in
-                Button(model.displayName) {
-                  Task {
-                    do {
-                      guard let client = await syncService.cloudServerClient() else { throw URLError(.notConnectedToInternet) }
-                      _ = try await client.switchLaunchModel(launchId, provider: provider.provider, modelId: model.id)
-                      await onDone()
-                    } catch { self.error = "Couldn’t switch models. Try again." }
+        Spacer(minLength: 4)
+        if let launchId, let providers = launches.catalog?.providers {
+          Menu("Switch model") {
+            ForEach(providers.filter { $0.provider != "claude" }, id: \.provider) { provider in
+              Menu(provider.label) {
+                ForEach(provider.models, id: \.id) { model in
+                  Button(model.displayName) {
+                    Task {
+                      do {
+                        guard let client = await syncService.cloudServerClient() else { throw URLError(.notConnectedToInternet) }
+                        _ = try await client.switchLaunchModel(launchId, provider: provider.provider, modelId: model.id)
+                        await onDone()
+                      } catch { self.error = "Couldn’t switch models. Try again." }
+                    }
                   }
                 }
               }
             }
-          }
-        }.font(.footnote)
+          }.font(.footnote)
+        }
       }
+      if let error { line(error, tone: ADEColor.danger) }
     }
     .sheet(isPresented: $showTerminal) {
       if let terminalHost {

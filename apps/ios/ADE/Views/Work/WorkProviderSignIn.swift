@@ -605,6 +605,28 @@ struct WorkProviderSignInCard: View {
   private var linkHost: String? { controller.url.flatMap { URL(string: $0)?.host }.map { $0.replacingOccurrences(of: "www.", with: "") } }
 
   var body: some View {
+    if provider == "claude" {
+      ClaudeSignInCard(machineName: machineName, onClose: {
+        controller.close()
+        onDismiss()
+      }) {
+        Button("Sign in to Claude") { showTerminal = true }
+          .buttonStyle(ADEKitButtonStyle(prominent: true))
+          .disabled(authHost?.providerAccountsConnected != true)
+          .sheet(isPresented: $showTerminal) {
+            if let authHost {
+              ClaudeTerminalSignInSheet(host: authHost, machineName: machineName, instanceId: authInstanceId) { _ in onSignedIn() }
+            }
+          }
+        if let onUseFreeModel { freeModelOffer(onUseFreeModel) }
+      }
+      .onDisappear { controller.close() }
+    } else {
+      standardCard
+    }
+  }
+
+  private var standardCard: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 10) {
         WorkProviderLogo(provider: provider, tint: tint, size: 30)
@@ -632,23 +654,14 @@ struct WorkProviderSignInCard: View {
 
       Text(reason == .noLogin
         ? "\(label) isn't signed in on \(machineName) yet."
-        : provider != "claude" && controller.kind == .settings
+        : controller.kind == .settings
           ? "\(label) isn't signed in on \(machineName). Sign it in from Settings › Providers on that computer, then send."
           : "\(label) isn't signed in on \(machineName). Your message sends as soon as you sign in.")
         .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
 
-      if provider == "claude" {
-        Button("Sign in to Claude") { showTerminal = true }
-          .buttonStyle(ADEKitButtonStyle(prominent: true))
-          .disabled(authHost?.providerAccountsConnected != true)
-          .sheet(isPresented: $showTerminal) {
-            if let authHost {
-              ClaudeTerminalSignInSheet(host: authHost, machineName: machineName, instanceId: authInstanceId) { _ in onSignedIn() }
-            }
-          }
-      } else if controller.kind != .settings {
+      if controller.kind != .settings {
         if controller.canReachMachine {
           actionRow
         } else {
@@ -659,7 +672,7 @@ struct WorkProviderSignInCard: View {
         }
       }
 
-      if provider != "claude", let authHost, ProviderSignInKeySheet.supports(provider), controller.phase != .done {
+      if let authHost, ProviderSignInKeySheet.supports(provider), controller.phase != .done {
         Button("Use API key instead") { addingKey = true }
           .font(.caption).foregroundStyle(.secondary)
           .sheet(isPresented: $addingKey) {

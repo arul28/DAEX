@@ -381,7 +381,7 @@ struct WorkCloudLaunchPendingScreen: View {
           // The desktop thread's order (`buildChatLaunchThreadEvents`): the
           // first message, the setup card, then the messages queued after it.
           // A problem row carries its own buttons, so the card's Open chat steps aside.
-          WorkCloudLaunchSetupCard(entry: entry, opening: opening, showsOpen: openProblem == nil) {
+          WorkCloudLaunchSetupCard(entry: entry, opening: opening, showsOpen: openProblem == nil, docksClaude: !entry.isLane) {
             Task { await openChat() }
           }
           .id("cloud-launch-card")
@@ -437,16 +437,25 @@ struct WorkCloudLaunchPendingScreen: View {
     .environment(\.workChatModelId, entry.shownModelId)
     .safeAreaInset(edge: .bottom, spacing: 0) {
       if !entry.isLane {
-        WorkChatLaunchQueueComposer(
-          draft: $draft,
-          focused: $composerFocused,
-          hint: composerHint(entry),
-          // Locked while the chat opens: the text already went to the chat as its draft.
-          canType: entry.canQueueMessages && !opening,
-          sending: sending,
-          dictationTargetId: "cloud-launch-\(launchId)",
-          onSend: { Task { await sendQueuedMessage() } }
-        )
+        VStack(spacing: 0) {
+          if let signIn = entry.record?.signIn, signIn.provider == "claude" {
+            CloudSignInStepDetail(signIn: signIn, instanceId: entry.record?.instanceId, launchId: entry.launchId) {
+              await launches.refresh(entry.launchId, using: syncService)
+            }
+            .id(entry.launchId)
+            .padding(.horizontal, 14)
+          }
+          WorkChatLaunchQueueComposer(
+            draft: $draft,
+            focused: $composerFocused,
+            hint: composerHint(entry),
+            // Locked while the chat opens: the text already went to the chat as its draft.
+            canType: entry.canQueueMessages && !opening,
+            sending: sending,
+            dictationTargetId: "cloud-launch-\(launchId)",
+            onSend: { Task { await sendQueuedMessage() } }
+          )
+        }
       }
     }
   }
@@ -581,6 +590,7 @@ struct WorkCloudLaunchSetupCard: View {
   var opening = false
   /// False while the launch page shows why the chat did not open, with its own buttons.
   var showsOpen = true
+  var docksClaude = false
   var onOpenChat: () -> Void = {}
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -670,14 +680,14 @@ struct WorkCloudLaunchSetupCard: View {
         }
         .padding(.top, 6)
       }
-      if let signIn = record?.signIn {
+      if let signIn = record?.signIn, !docksClaude || signIn.provider != "claude" {
         CloudSignInStepDetail(signIn: signIn, instanceId: record?.instanceId, launchId: entry.launchId) {
           await launches.refresh(entry.launchId, using: syncService)
         }
         .padding(.top, 8)
-      } else if let record, ["joined", "running"].contains(record.state),
+      } else if let record, record.signIn == nil, ["joined", "running"].contains(record.state),
                 record.stages.contains(where: { $0.id == "sign_in" && $0.status == "done" && $0.detail?.lowercased() == "claude" }) {
-        Text("Signed in to Claude · Waiting for setup to finish…")
+        Text("Signed in to Claude · Waiting for setup…")
           .font(.caption).foregroundStyle(.green)
       }
       if detailsExpanded {

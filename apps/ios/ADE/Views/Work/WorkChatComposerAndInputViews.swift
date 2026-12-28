@@ -1588,11 +1588,10 @@ struct WorkStructuredQuestionCard: View {
     Group {
       if let metadata = question.claudeCloudSignIn, let instanceId = metadata["instanceId"] {
         if let launchId = metadata["launchId"], launchId == verifiedClaudeLaunch {
-          Label("Signed in to Claude · Waiting for setup to finish…", systemImage: "checkmark.circle.fill")
+          Label("Signed in to Claude · Waiting for setup…", systemImage: "checkmark.circle.fill")
             .font(.footnote).foregroundStyle(.green)
         } else {
-          VStack(alignment: .leading, spacing: 8) {
-            Text(question.body ?? "Claude needs a sign-in on the cloud computer.").font(.footnote)
+          ClaudeSignInCard(machineName: metadata["machineName"] ?? Brand.cloudName) {
             Button(connectingClaude ? "Connecting…" : "Sign in to Claude") {
               connectingClaude = true
               Task {
@@ -1606,7 +1605,7 @@ struct WorkStructuredQuestionCard: View {
           }
           .sheet(isPresented: $showClaudeLogin) {
             if let signInHost {
-              ClaudeTerminalSignInSheet(host: signInHost, machineName: Brand.cloudName, instanceId: metadata["accountId"], expectedEmail: metadata["expectedEmail"]) { _ in
+              ClaudeTerminalSignInSheet(host: signInHost, machineName: metadata["machineName"] ?? Brand.cloudName, instanceId: metadata["accountId"], expectedEmail: metadata["expectedEmail"]) { _ in
                 if let launchId = metadata["launchId"] {
                   verifiedClaudeLaunch = launchId
                 } else if let option = activeQuestion.options.first {

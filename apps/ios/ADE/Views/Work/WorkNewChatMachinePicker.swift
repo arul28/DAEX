@@ -623,6 +623,7 @@ struct WorkRunOnRow: Identifiable, Equatable {
 struct WorkOffloadTarget: Identifiable {
   let name: String
   let token: String
+  var symbol: String = "desktopcomputer"
   var id: String { token }
 }
 
@@ -699,6 +700,11 @@ struct WorkRunOnSheet: View {
     .background(row.isSelected ? ADEColor.accent.opacity(0.10) : Color.clear)
   }
 
+  private func pickOffload(_ target: WorkOffloadTarget) {
+    onOffload(target)
+    dismiss()
+  }
+
   private var cloudSection: some View {
     VStack(spacing: 0) {
       if let cloud = rows.first(where: \.isCloud) {
@@ -706,10 +712,29 @@ struct WorkRunOnSheet: View {
         ADESettingsHairline()
       }
       Menu {
-        ForEach(offloadTargets) { target in
-          Button(target.name) {
-            onOffload(target)
-            dismiss()
+        Section("Let agents offload tasks to Cloud or your computers") {
+          ForEach(offloadTargets) { target in
+            if target.token == "@cloud:linux" {
+              Menu {
+                Button { pickOffload(target) } label: { Label("Auto", systemImage: "wand.and.stars") }
+                if let computer {
+                  ForEach(computer.tiers.filter { $0.isTier && $0.offered }) { tier in
+                    Button {
+                      pickOffload(WorkOffloadTarget(name: "\(target.name) · \(tier.label)", token: "\(target.token)?size=\(tier.id)"))
+                    } label: {
+                      Label("\(tier.kind.label) · \(tier.label)", systemImage: tier.symbol)
+                      let rate = computer.ad?.compactRate(tier.ratePair) ?? computer.words.uses(tier)
+                      Text("\(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB · \(rate)")
+                    }
+                  }
+                }
+              } label: { Label(target.name, systemImage: "cloud.fill") }
+            } else {
+              Button { pickOffload(target) } label: {
+                Label(target.name, systemImage: target.token == "@cloud:mac" ? "apple.logo" : target.symbol)
+                if target.token.hasPrefix("@mac:") { Text("Online") }
+              }
+            }
           }
         }
       } label: {
@@ -720,7 +745,7 @@ struct WorkRunOnSheet: View {
             .frame(width: 24)
           VStack(alignment: .leading, spacing: 2) {
             Text("Offload work to…").font(.body.weight(.medium)).foregroundStyle(ADEColor.textPrimary)
-            Text("Run tasks elsewhere").font(.footnote).foregroundStyle(ADEColor.textSecondary)
+            Text("Run tasks on DAEX Cloud").font(.footnote).foregroundStyle(ADEColor.textSecondary)
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           Image(systemName: "chevron.right")

@@ -133,15 +133,17 @@ struct ClaudeTerminalSignInSheet: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack {
-        WorkProviderLogo(provider: "claude", tint: accent, size: 32)
-        VStack(alignment: .leading) {
-          Text("Sign in to Claude").font(.headline)
-          Text(machineName).font(.caption).foregroundStyle(.secondary)
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        WorkProviderLogo(provider: "claude", tint: accent, size: 24)
+        Text("Sign in to Claude").font(.subheadline.weight(.semibold)).fixedSize()
+        Text("· \(machineName)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        Spacer(minLength: 0)
+        Button { dismiss() } label: {
+          Image(systemName: "xmark").font(.caption.weight(.bold)).frame(width: 30, height: 30)
+            .background(.quaternary, in: Circle())
         }
-        Spacer()
-        Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("Close")
+        .foregroundStyle(.secondary).accessibilityLabel("Close")
       }
       if login.signedIn {
         Spacer()
@@ -161,39 +163,36 @@ struct ClaudeTerminalSignInSheet: View {
         Spacer()
       } else {
         if let expectedEmail, !streamerMode { Text("Use \(expectedEmail)").font(.caption).foregroundStyle(.secondary) }
-        HStack {
-          Link("Open claude.ai", destination: login.link ?? URL(string: "https://claude.ai")!)
-            .buttonStyle(.borderedProminent)
-          Button("Copy") { UIPasteboard.general.string = login.link?.absoluteString }.buttonStyle(.bordered)
+        HStack(spacing: 8) {
+          Link(destination: login.link ?? URL(string: "https://claude.ai")!) {
+            Label("Start sign-in", systemImage: "arrow.up.right.square").fixedSize()
+          }
+          .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+          .disabled(login.link == nil || !login.ready)
+          Button { UIPasteboard.general.string = login.link?.absoluteString } label: {
+            Image(systemName: "doc.on.doc")
+          }
+          .accessibilityLabel("Copy link").buttonStyle(.bordered)
+          .disabled(login.link == nil || !login.ready)
+          Spacer(minLength: 0)
+          Button("Use API key instead") { addingKey = true }
+            .font(.caption).foregroundStyle(.secondary)
         }
-        .disabled(login.link == nil || !login.ready)
+        .font(.subheadline.weight(.medium)).controlSize(.small)
         SwiftTermSessionView(controller: login.terminal)
           .id(ObjectIdentifier(login.terminal))
           .adeReplayMasked()
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .clipShape(RoundedRectangle(cornerRadius: 10))
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-          Text(login.status)
-          Spacer(minLength: 0)
-          Button("Use API key instead") { addingKey = true }
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
       }
     }
-    .padding(.horizontal, 14)
-    .padding(.top, 20)
+    .padding(.horizontal, 12)
+    .padding(.top, 12)
     .tint(accent)
     .safeAreaInset(edge: .bottom) {
       if !login.signedIn {
-        ViewThatFits(in: .horizontal) {
-          keys
-          ScrollView(.horizontal, showsIndicators: false) { keys }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.bar)
+        TerminalSessionKeyBar(controller: login.terminal, pasteboardHasStrings: hasStrings,
+                              status: login.status, ready: login.ready, restart: { attempt += 1 })
       }
     }
     .presentationDetents([.large])
@@ -209,24 +208,5 @@ struct ClaudeTerminalSignInSheet: View {
     .task(id: addingKey ? nil : attempt) {
       if !addingKey { await login.run(host: host, instanceId: instanceId) }
     }
-  }
-
-  private var keys: some View {
-    HStack(spacing: 5) {
-      Group {
-        Button("Paste into terminal") {
-          login.terminal.pasteFromClipboard()
-          login.focus()
-        }
-        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
-        .tint(hasStrings ? accent : Color.secondary)
-        Button("↵") { login.terminal.enqueueInput("\r") }.accessibilityLabel("Return")
-        Button("↑") { login.terminal.enqueueInput("\u{1b}[A") }.accessibilityLabel("Up")
-        Button("↓") { login.terminal.enqueueInput("\u{1b}[B") }.accessibilityLabel("Down")
-        Button("Focus") { login.focus() }
-      }.disabled(!login.ready)
-      Button("Restart") { attempt += 1 }
-    }
-    .buttonStyle(.bordered).controlSize(.small).font(.caption.weight(.semibold))
   }
 }

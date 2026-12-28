@@ -204,13 +204,17 @@ struct ProviderCloudPlace: View {
     }
   }
 
-  private func row(_ tile: ProviderCloudTile) -> some View {
-    NavigationLink {
-      ProviderCloudProviderPage(model: model, provider: tile.provider)
-    } label: {
+  @ViewBuilder private func row(_ tile: ProviderCloudTile) -> some View {
+    if tile.state == .perComputer {
       ProviderCloudProviderRow(tile: tile)
+    } else {
+      NavigationLink {
+        ProviderCloudProviderPage(model: model, provider: tile.provider)
+      } label: {
+        ProviderCloudProviderRow(tile: tile)
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
     }
-    .buttonStyle(ADEKitRowButtonStyle())
   }
 }
 
@@ -237,8 +241,10 @@ struct ProviderCloudProviderRow: View {
       }
       .layoutPriority(1)
       Spacer(minLength: 8)
-      ADESettingsStatus(text: tile.word, tone: tile.tone)
-      ADESettingsChevron()
+      if tile.state != .perComputer {
+        ADESettingsStatus(text: tile.word, tone: tile.tone)
+        ADESettingsChevron()
+      }
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 11)

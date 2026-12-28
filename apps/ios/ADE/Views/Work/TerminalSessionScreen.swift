@@ -180,7 +180,8 @@ struct TerminalSessionScreen: View {
               .equatable()
               .workComposerHidden(hidePrompt, reserveSpace: true)
             } else if controller.hasKeyboardFocus {
-              keyBarStack
+              TerminalSessionKeyBar(controller: controller, pasteboardHasStrings: pasteboardHasStrings,
+                                    showReconnectingCaption: showReconnectingCaption)
             }
           }
           .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { inputHeight = $0 }
@@ -609,20 +610,34 @@ struct TerminalSessionScreen: View {
     }
   }
 
-  // MARK: - Key bar
+}
 
-  private var keyBarStack: some View {
+/// The same SwiftTerm shortcuts for Work sessions and private sign-in terminals.
+struct TerminalSessionKeyBar: View {
+  @ObservedObject var controller: TerminalSessionController
+  let pasteboardHasStrings: Bool
+  var showReconnectingCaption = false
+  var status: String? = nil
+  var ready = true
+  var restart: (() -> Void)? = nil
+
+  var body: some View {
     VStack(spacing: 6) {
-      if showReconnectingCaption || pasteboardHasStrings {
+      if showReconnectingCaption || pasteboardHasStrings || status != nil {
         HStack {
-          if showReconnectingCaption {
+          if let status {
+            Text(status).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+          } else if showReconnectingCaption {
             Text(controller.inputStatusMessage ?? "Reconnecting")
               .font(.caption2.weight(.medium))
               .foregroundStyle(ADEColor.warning)
           }
           Spacer(minLength: 0)
-          if pasteboardHasStrings {
-            pasteChip
+          if let restart {
+            Button("Restart", action: restart).font(.caption.weight(.medium))
+          }
+          if pasteboardHasStrings || restart != nil {
+            pasteChip.disabled(!ready || !pasteboardHasStrings)
           }
         }
         .padding(.horizontal, 12)
@@ -649,10 +664,10 @@ struct TerminalSessionScreen: View {
         Text("Paste")
           .font(.system(size: 12, weight: .semibold))
       }
-      .foregroundStyle(ADEColor.accent)
+      .foregroundStyle(restart == nil ? ADEColor.accent : Color.accentColor)
       .padding(.horizontal, 10)
       .padding(.vertical, 5)
-      .background(ADEColor.accent.opacity(0.12), in: Capsule())
+      .background((restart == nil ? ADEColor.accent : Color.accentColor).opacity(0.12), in: Capsule())
     }
     .buttonStyle(.plain)
   }
@@ -676,8 +691,8 @@ struct TerminalSessionScreen: View {
       dismissKeyboardButton
     }
     .padding(.horizontal, 6)
-    .disabled(controller.hasExited)
-    .opacity(controller.hasExited ? 0.4 : 1)
+    .disabled(controller.hasExited || !ready)
+    .opacity(controller.hasExited || !ready ? 0.4 : 1)
   }
 
   private func keyButton(_ label: String, sends data: String) -> some View {

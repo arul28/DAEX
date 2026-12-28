@@ -423,6 +423,24 @@
   border: 0;
 }
 
+.ade-sis-terminal-panel .ade-sis-banner {
+  background: linear-gradient(115deg, #242328, #14151a) !important;
+  min-height: 62px;
+  padding: 10px 16px;
+  gap: 12px;
+  border-bottom: 1px solid var(--sis-rule);
+}
+.ade-sis-terminal-panel :is(.ade-sis-banner-art, .ade-sis-banner-shade) { display: none; }
+.ade-sis-terminal-panel .ade-sis-logo {
+  border-radius: 10px;
+  background: rgb(217 119 87 / 10%);
+  border: 1px solid rgb(217 119 87 / 18%);
+}
+.ade-sis-terminal-panel .ade-sis-logo > .ade-pv-mark3d { width: 32px; height: 32px; }
+.ade-sis-terminal-panel .ade-sis-heading { padding: 0; }
+.ade-sis-terminal-panel .ade-sis-close { align-self: center; }
+.ade-sis-terminal-panel .ade-sis-title { font-size: 15px; }
+.ade-sis-terminal-panel .ade-sis-body { gap: 10px; padding: 12px 16px 4px; }
 .ade-sis-claude-actions {
   display: flex;
   align-items: center;
@@ -431,6 +449,9 @@
   font-size: clamp(11px, 2.9vw, 13px);
 }
 .ade-sis-claude-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   white-space: nowrap;
   padding: 7px 11px;
   border: 1px solid var(--sis-rule);
@@ -438,7 +459,9 @@
   border-radius: 8px;
   font-weight: 550;
 }
+.ade-sis-claude-actions svg { width: 14px; height: 14px; }
 .ade-sis-claude-actions button:first-child {
+  border-radius: 999px;
   background: #d97757;
   border-color: #c96748;
   color: #19110e;
@@ -454,8 +477,6 @@
     right: 36px;
     mask-image: linear-gradient(90deg, transparent 30%, black 80%);
   }
-  .ade-sis-claude-actions button { flex: 1 0 auto; min-height: 36px; padding-inline: 8px; }
-  .ade-sis-claude-actions button:last-child { flex-basis: 100%; }
 }
 .ade-sis-claude-terminal {
   height: clamp(280px, 46vh, 420px);
@@ -465,4 +486,27 @@
   border-radius: 10px;
   overflow: hidden;
   background: #0b0c0e;
+}
+
+@media (max-width: 640px) {
+  .ade-sis-terminal-panel:has(.ade-sis-claude-terminal) {
+    height: calc(min(92dvh, 760px) / var(--ade-web-zoom-factor, 1)) !important;
+    max-height: calc(94dvh / var(--ade-web-zoom-factor, 1)) !important;
+  }
+  .ade-sis-terminal-panel .ade-sis:has(.ade-sis-claude-terminal),
+  .ade-sis-terminal-panel .ade-sis > .ade-sis-body,
+  .ade-sis-terminal-panel .ade-sis-claude-terminal { flex: 1 1 auto; }
+  .ade-sis-terminal-panel .ade-sis-claude-terminal { min-height: 160px; height: auto; padding: 7px; }
+  .ade-sis-terminal-panel .ade-dialog-body + div {
+    padding: 4px 10px 10px !important;
+    gap: 4px !important;
+  }
+  .ade-sis-terminal-panel .ade-sis-banner { padding: 7px 10px; gap: 6px; min-height: 48px; }
+  .ade-sis-terminal-panel .ade-sis-heading { flex-direction: row; align-items: baseline; gap: 5px; }
+  .ade-sis-terminal-panel .ade-sis-title { font-size: 13px; white-space: nowrap; }
+  .ade-sis-terminal-panel .ade-sis-place { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ade-sis-terminal-panel .ade-sis-body { padding: 8px; gap: 7px; }
+  .ade-sis-claude-actions { gap: 4px; flex-wrap: nowrap; }
+  .ade-sis-claude-actions button { min-height: 32px; padding: 5px 7px; gap: 4px; }
+  .ade-sis-claude-actions button span { display: none; }
 }

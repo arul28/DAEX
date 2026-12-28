@@ -969,6 +969,10 @@ export function applyBrowserMockCloud(ade: any, workRows: ReturnType<typeof save
     const status = macLaneState === "running" ? "running" : macLaneState === "queued" || macLaneState === "starting" ? "starting" : "stopped";
     return asMockMac({ ...box, state: status === "running" ? "running" : status === "starting" ? "starting" : "stopped" }, { state: macLaneState, status, usedGb: 7.4, agoMs: 3 * 60_000 }, now);
   });
+  if (mockClaudePreview) {
+    // These chats open directly, before the dashboard has loaded its computer index.
+    void import("./state/adeCloudLaneIndex").then(({ noteCloudLaneMachines }) => noteCloudLaneMachines(machines));
+  }
   if (macParam === "1") machines.push(...mockMacMachines(now));
   const runnerParam = param("mockCloudRunner");
   const runnerIsMac = runnerParam === "mac" || Boolean(runnerParam?.startsWith("mac:"));

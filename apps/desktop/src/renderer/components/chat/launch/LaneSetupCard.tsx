@@ -652,7 +652,7 @@ export function LaneSetupCard({
       {snapshot.phase === "running" && snapshot.cloud?.claudeSignedIn && !signIn && (
         <ClaudeSignInReceipt />
       )}
-      {signIn ? (
+      {signIn && (variant !== "thread" || signIn.provider !== "claude") ? (
         <CloudSignInStep
           signIn={signIn}
           cli={snapshot.kind === "cli"}

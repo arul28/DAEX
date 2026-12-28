@@ -5304,7 +5304,25 @@ private final class WorkCloudClaudeLoginPreviewMachine: ObservableObject, Provid
   var providerAccountsConnected: Bool { true }
 
   func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
-    throw URLError(.notConnectedToInternet)
+    switch action {
+    case "pty.createAuthTerminal":
+      return ["ptyId": "preview-claude"]
+    case "pty.authTerminal":
+      guard args["offset"] as? Int == 0 else { return ["offset": 1] }
+      // Feed the actual SwiftTerm view and URL parser, without opening a real login.
+      let output = [
+        "\u{1b}[38;5;173m✳ Claude Code\u{1b}[0m", "",
+        "Browser didn't open? Use the URL below", "to sign in:", "",
+        "\u{1b}[36mhttps://claude.ai/oauth/authorize?",
+        "code=true&client_id=demo&redirect_uri=",
+        "https%3A%2F%2Fconsole.anthropic.com%2F",
+        "oauth%2Fcode%2Fcallback&state=demo\u{1b}[0m", "",
+        "Paste code here if prompted > ",
+      ].joined(separator: "\r\n")
+      return ["offset": 1, "output": output] as [String: Any]
+    default:
+      throw URLError(.notConnectedToInternet)
+    }
   }
 }
 

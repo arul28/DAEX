@@ -1112,30 +1112,65 @@ struct WorkNewChatScreen: View {
   }
 
   private var cloudClaudeControls: some View {
-    ScrollView(.horizontal, showsIndicators: false) {
-      HStack(spacing: 10) {
-        Text("Claude runs as CLI on Cloud").foregroundStyle(ADEColor.textSecondary)
+    let tint = providerTint("claude")
+    let paused = sessionMode != .cli
+    return VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 5) {
+        WorkProviderBareLogo(provider: "claude", fallbackSymbol: "terminal", tint: tint, size: 13)
+        ViewThatFits(in: .horizontal) {
+          Text("Claude can only run as CLI on DAEX Cloud").fixedSize()
+          Text("Claude: CLI only on Cloud")
+        }
+        .foregroundStyle(ADEColor.textSecondary)
         Button { showClaudeCloudDetails = true } label: {
-          Image(systemName: "questionmark.circle")
+          Image(systemName: "questionmark.circle").frame(width: 24, height: 24)
         }
         .accessibilityLabel("Why does Claude run as CLI on Cloud?")
         .popover(isPresented: $showClaudeCloudDetails) {
-          Text("Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
-            .font(.subheadline).padding().frame(maxWidth: 300)
-            .presentationCompactAdaptation(.popover)
+          VStack(alignment: .leading, spacing: 10) {
+            Text("Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
+            if paused { Text("Switch to CLI or pick another model to use Chat.").foregroundStyle(.secondary) }
+            Link("Anthropic Legal & Compliance ↗", destination: URL(string: "https://code.claude.com/docs/en/legal-and-compliance")!)
+          }
+          .font(.subheadline).padding().frame(maxWidth: 300)
+          .presentationCompactAdaptation(.popover)
         }
-        if sessionMode != .cli {
-          Button("Switch to CLI") { sessionMode = .cli }
-        }
-        Button(sessionMode == .cli ? "Offload from here" : "Run locally + offload") {
-          offload(WorkOffloadTarget(name: Brand.cloudName, token: cloudMac ? "@cloud:mac" : "@cloud:linux"), runLocally: true)
-        }
-        Button(sessionMode == .cli ? "Switch model" : "Pick another model") { modelPickerPresented = true }
+        Spacer(minLength: 0)
       }
       .font(.caption.weight(.medium))
-      .padding(.horizontal, 14)
-      .frame(minHeight: 32)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 5) { cloudClaudeActions(showIcons: true) }.fixedSize()
+        HStack(spacing: 4) { cloudClaudeActions(showIcons: false) }.fixedSize()
+        VStack(alignment: .leading, spacing: 4) { cloudClaudeActions(showIcons: true) }
+      }
     }
+    .padding(.horizontal, 8).padding(.vertical, 6)
+    .modifier(WorkComposerTabSurface(tint: tint))
+    .padding(.horizontal, 22)
+  }
+
+  @ViewBuilder private func cloudClaudeActions(showIcons: Bool) -> some View {
+    if sessionMode != .cli {
+      cloudAction("Switch to CLI", symbol: showIcons ? "terminal" : nil, primary: true) { sessionMode = .cli }
+    }
+    cloudAction("Run locally + Cloud", symbol: showIcons ? "laptopcomputer" : nil) {
+      offload(WorkOffloadTarget(name: Brand.cloudName, token: cloudMac ? "@cloud:mac" : "@cloud:linux"), runLocally: true)
+    }
+    cloudAction("Switch model", symbol: showIcons ? "arrow.left.arrow.right" : nil) { modelPickerPresented = true }
+  }
+
+  private func cloudAction(_ title: String, symbol: String?, primary: Bool = false, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        if let symbol { Image(systemName: symbol) }
+        Text(title)
+      }
+      .font(.caption2.weight(.semibold))
+      .foregroundStyle(ADEColor.textPrimary)
+      .padding(.horizontal, 6).frame(minHeight: 27)
+      .background(primary ? providerTint("claude").opacity(0.30) : ADEKit.track, in: RoundedRectangle(cornerRadius: 7))
+    }
+    .buttonStyle(.plain)
   }
 
   private var offloadTargets: [WorkOffloadTarget] {
@@ -1144,11 +1179,11 @@ struct WorkNewChatScreen: View {
       WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac")
     ]
     for machine in machineOptions where machine.isLive && !machine.isCloud {
-      guard let key = machine.machineKey, !syncService.isCloudFleetKey(key) else { continue }
+      guard let key = machine.machineKey ?? syncService.focusedMachineKey, !syncService.isCloudFleetKey(key) else { continue }
       let accountKey = AccountService.shared.accountMachineKey(forFleetKey: key) ?? key
       let device = AccountService.shared.machines.first { $0.machineKey == accountKey }?.deviceId
       let id = workMachineMentionId(machineKey: accountKey, deviceId: device)
-      targets.append(WorkOffloadTarget(name: machine.name, token: "@mac:" + id))
+      targets.append(WorkOffloadTarget(name: machine.name, token: "@mac:" + id, symbol: machine.symbol))
     }
     return targets
   }
@@ -1291,7 +1326,12 @@ struct WorkNewChatScreen: View {
   }
 
   private var machineOptions: [WorkNewChatMachineOption] {
-    workNewChatMachineOptions(syncService: syncService, fleet: machineFleet)
+    #if DEBUG
+    if ADEPreviewScreen.requested == .newChatCloud {
+      return [WorkNewChatMachineOption(machineKey: nil, name: "Mac Studio", symbol: "macstudio", isLive: true), workNewChatCloudOption()]
+    }
+    #endif
+    return workNewChatMachineOptions(syncService: syncService, fleet: machineFleet)
   }
 
   private var selectedMachineOption: WorkNewChatMachineOption {
@@ -1436,7 +1476,6 @@ struct WorkNewChatScreen: View {
         }
 
         launchSelectionRow
-        if cloudClaude { cloudClaudeControls }
 
         if let errorMessage {
           Text(errorMessage)
@@ -1467,6 +1506,7 @@ struct WorkNewChatScreen: View {
             .padding(.horizontal, 26)
             .transition(.opacity)
           }
+          if cloudClaude { cloudClaudeControls }
           composerBar
         }
       }
@@ -3283,6 +3323,7 @@ struct WorkNewChatScreen: View {
       preset: selectedPreset,
       busy: isSending,
       // Send stays off while ADE Cloud can't take this start (the web's rule).
+      cloudClaudePaused: cloudClaude && sessionMode != .cli,
       canStart: (!cloudClaude || sessionMode == .cli) && !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
       attachmentsAvailable: attachmentsAvailable,
       canUploadAttachments: canUploadAttachments,
@@ -3450,6 +3491,7 @@ private struct WorkNewChatComposerBar: View {
   /// mark while the composer runs on it.
   let preset: SyncMachineInventoryPreset?
   let busy: Bool
+  let cloudClaudePaused: Bool
   let canStart: Bool
   let attachmentsAvailable: Bool
   let canUploadAttachments: Bool
@@ -3536,6 +3578,9 @@ private struct WorkNewChatComposerBar: View {
       reservedAttachmentCount: pendingSubmission.reservedAttachmentCount,
       sendEnabled: canSend && !busy,
       sending: busy,
+      disabledSendAccessibilityLabel: cloudClaudePaused
+        ? "Claude can only run as CLI on DAEX Cloud. Switch to CLI or pick another model to use Chat."
+        : "Enter a message to send",
       dictationTargetId: dictationTargetId,
       onSend: { dispatch() },
       menu: { startDictation in

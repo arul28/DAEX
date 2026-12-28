@@ -708,7 +708,7 @@ export function ProviderSignInComposer({
       <ProviderCardFrame brandId="claude" heading="Sign in to Claude" provider="claude" signInCard
         testId="claude-terminal-recovery" onKeyDown={cardEscapeHandler({ responding: terminalOpen, onDecline: onDismiss })}
         tools={<button type="button" className="ade-icc-close" aria-label="Not now" onClick={onDismiss}><X size={13} /></button>}>
-        <p className="ade-icc-reason">Sign in on {where} to continue where you left off.</p>
+        <p className="ade-icc-reason">Sign in on {where} to continue.</p>
         <div className="ade-psc-footer">
           <button type="button" autoFocus className="ade-icc-primary ade-icc-primary-brand" onClick={() => setTerminalOpen(true)}>Sign in to Claude</button>
         </div>

@@ -189,3 +189,33 @@
 @media (prefers-reduced-motion: reduce) {
   .ade-psi-holder[data-grow="true"] > .ade-icc { animation: none; }
 }
+
+/* Keep the explanation with the sentence. Wrap actions together on narrow panes. */
+.ade-psi-strip[data-cloud-cli] {
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 34px;
+  padding-block: 4px;
+  gap: 4px;
+}
+[data-cloud-cli] .ade-psi-logo { margin-right: 4px; }
+[data-cloud-cli] .ade-psi-text { flex: 0 1 auto; }
+.ade-psi-cloud-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+}
+.ade-psi-cloud-actions .kit-btn { gap: 4px; font-size: 11px; padding-inline: 7px; }
+.ade-psi-cloud-actions svg { width: 13px; height: 13px; }
+.ade-psi-cloud-actions [data-primary] {
+  background: var(--psi-accent);
+  color: #1c100c;
+}
+@container (max-width: 705px) {
+  [data-cloud-cli] .ade-psi-long { display: none; }
+  [data-cloud-cli] .ade-psi-short { display: flex; }
+}
+@container (max-width: 590px) {
+  .ade-psi-cloud-actions { margin-left: 0; flex-basis: 100%; }
+}

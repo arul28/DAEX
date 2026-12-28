@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowSquareOut, ClipboardText, Copy } from "@phosphor-icons/react";
 import type { Terminal } from "@xterm/xterm";
 import { stripAnsiSequences } from "../../../../shared/ansiStrip";
 import type { AuthTerminalRequest, OpenProjectBinding } from "../../../../shared/types";
@@ -191,10 +192,10 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
 
   if (key.sheet) return key.sheet;
   return (
-    <SignInSheetDialog providerId="claude" title="Sign in to Claude" place={`on ${machineName}`} width={730}
+    <SignInSheetDialog terminal testId="claude-terminal-sign-in" providerId="claude" title="Sign in to Claude" place={`on ${machineName}`} width={730}
       turn={!!success && !mismatch} running={!failure && !success} onClose={dismiss} closeLabel="Close Claude sign-in"
-      footerStatus={failure || success ? null : reconnecting ? "Reconnecting…" : !ready ? "Starting Claude…" : notice || "Waiting for Claude to confirm sign-in…"}
-      actions={success ? [] : [...key.actions, { label: "Cancel", variant: "secondary", onClick: dismiss },
+      footerStatus={failure || success ? null : reconnecting ? "Reconnecting…" : !ready ? "Starting Claude…" : notice || "Waiting for Claude…"}
+      actions={success ? [] : [...key.actions,
         ...(failure ? [{ label: "Restart sign-in", variant: "solid" as const, onClick: restart }] : [])]}>
       {mismatch ? <SignInMismatch expected={expectedEmail!} actual={success!.email!} onTryAgain={restart} onKeep={finish} />
         : success ? <SignInSuccess providerLabel="Claude" account={success.email} />
@@ -202,9 +203,9 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
           <>
             {expectedEmail && <p className="ade-sis-hint" data-ph-mask="">Use {expectedEmail} when Claude asks.</p>}
             <div className="ade-sis-claude-actions">
-              <button disabled={!url} onClick={() => url && openExternalUrl(url)}>Open claude.ai</button>
-              <button disabled={!url} onClick={() => void copy()}>Copy link</button>
-              <button disabled={!ready || reconnecting} onClick={() => void paste()}>Paste to terminal</button>
+              <button disabled={!url} onClick={() => url && openExternalUrl(url)}><ArrowSquareOut />Start sign-in</button>
+              <button aria-label="Copy link" title="Copy link" disabled={!url} onClick={() => void copy()}><Copy /><span>Copy link</span></button>
+              <button disabled={!ready || reconnecting} onClick={() => void paste()}><ClipboardText />Paste to terminal</button>
             </div>
             <React.Suspense fallback={<div className="ade-sis-claude-terminal" />}>
               {ready ? <TerminalView key={attempt} bind={bind} send={send} resize={resize} /> : <div className="ade-sis-claude-terminal" />}

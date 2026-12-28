@@ -11660,18 +11660,18 @@ function AgentChatComposerImpl({
 
         const login = askQuestionRequest?.providerMetadata?.claude_cloud_sign_in as { instanceId?: string; launchId?: string; accountId?: string; expectedEmail?: string } | undefined;
         if (askQuestionRequest && typeof login?.instanceId === "string") {
-          return <div className="flex flex-col gap-2 p-3" key={pendingCardKey}>
+          return (
             <CloudClaudeSignIn
+              key={pendingCardKey}
               instanceId={login.instanceId}
               accountId={login.accountId}
               launchId={login.launchId}
               expectedEmail={login.expectedEmail}
-              description={`${askQuestionRequest.subagent?.name ?? "Cloud computer"} · ${askQuestionRequest.description ?? "Sign in to Claude"}`}
               onSignedIn={() => {
                 if (!login.launchId) void onApproval("accept", null, { login: ["verified"] }, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId);
               }}
             />
-          </div>;
+          );
         }
 
         if (askQuestionRequest && nativeCard?.kind === "secret") {
