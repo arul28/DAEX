@@ -344,15 +344,25 @@ check passes.
    Verify accepted fixes and follow each new delta until clean. Reuse a
    review when the tree and its inputs are unchanged.
 
-   When `qualityReviewedSha` is not usable, widen the review:
-   - **After a Phase 3a rebase or merge** (`qualityReviewedSha` is no longer an
-     ancestor of HEAD): set `OLD_BASE` to the merge-base before the rebase,
-     `NEW_BASE` to the fetched base, and `ORIG_HEAD` to the pre-rebase head.
-     Review every file with a resolved conflict, every file whose branch-side
-     change differs in `git range-diff "$OLD_BASE"..ORIG_HEAD "$NEW_BASE"..HEAD`,
-     and every branch file that `git diff --name-only "$OLD_BASE" "$NEW_BASE"`
-     also lists. The last group catches code on the base that now interacts
+   When `qualityReviewedSha` is not usable — or after a Phase 3a rebase or
+   merge from base — widen the review:
+   - **After a Phase 3a rebase** (`qualityReviewedSha` is no longer an ancestor
+     of HEAD): set `OLD_BASE` to the merge-base before the rebase, `NEW_BASE`
+     to the fetched base, and `ORIG_HEAD` to the pre-rebase head. Review every
+     file with a resolved conflict, every file whose branch-side change differs
+     in `git range-diff "$OLD_BASE"..ORIG_HEAD "$NEW_BASE"..HEAD`, and every
+     branch file that `git diff --name-only "$OLD_BASE" "$NEW_BASE"` also
+     lists. The last group catches code on the base that now interacts with
+     this branch.
+   - **After a merge from base** (`git merge`, where `qualityReviewedSha`
+     remains an ancestor of HEAD): review the merge delta, every resolved
+     conflict, and every upstream change in `OLD_BASE..NEW_BASE` that interacts
      with this branch.
+   - **Shared-flow reassessment after rebase or merge:** whenever either side
+     touches a shared flow (navigation, identity, status, entry points, or
+     shared client surfaces), reassess **Shared-flow parity** across desktop,
+     hosted Web, and native iPhone and capture fresh same-state per-client
+     proof on the resulting commit — even if git merged without conflicts.
    - **Missing field** (an older state file): use `qualityValidatedSha` when it
      is an ancestor of HEAD.
    - **Anything else** (no usable SHA, or a non-ancestor outside Phase 3a, such
@@ -406,10 +416,16 @@ tree rather than claiming to know or validate that future commit OID.
 
 Read the saved binding and compare local HEAD and tree, the PR branch and
 head, `qualityReviewedSha` and `testEvidenceSha`. Require a clean working
-tree, explicitly empty quality gate, current test and proof results and the
-expected base branch. A newer nonconflicting `main` is allowed in ordinary
-mode. In stack mode require the exact parent. On a mismatch clear the
-binding and route back to revalidation or the relevant stack escalation.
+tree, explicitly empty quality gate, current test and proof results (including
+fresh same-state per-client proof for desktop, hosted Web, and native iPhone
+whenever **Shared-flow parity** applies) and the expected base branch. A newer
+nonconflicting `main` is allowed in ordinary mode **except** when
+`git diff --name-only "$QUALITY_VALIDATED_BASE_SHA" "origin/$SHIP_BASE_BRANCH"`
+touched the same shared flow — in that case reassess shared-flow parity against
+the moved base (syncing and refreshing per-client proof if combined behavior
+changed) before merging. In stack mode require the exact parent. On a mismatch
+clear the binding and route back to revalidation or the relevant stack
+escalation.
 
 ### Confirm the validated merge result
 
@@ -428,6 +444,13 @@ merged behind a base that advanced cleanly, it is the tree GitHub should have
 written, so other PRs landing meanwhile do not read as a mismatch. A rebase
 merge replays each commit, which a merge of the tips does not always
 reproduce: when the base moved, record it as `merged-unvalidated-tree`.
+
+When **Shared-flow parity** applies and `$MERGE_COMMIT_OID^1` moved past
+`qualityValidatedBaseSha` in the same shared flow
+(`git diff --name-only "$QUALITY_VALIDATED_BASE_SHA" "$MERGE_COMMIT_OID^1"`),
+reassess shared-flow parity on the merged tree before reporting `done-clean`
+and flag any newly exposed drift or stale client proof explicitly rather than
+silently marking parity unchanged.
 
 Only then may state become `done-clean`. A head mismatch is
 `merged-unvalidated-head`; a tree mismatch, or a merge-tree that exits non-zero
@@ -480,9 +503,16 @@ missed, send `@greptileai trex` once when authorized.
 
 ### Visual proof on the PR
 
-Include final visual proof in the PR Brief under the
-`daex-pr-workflows` skill. Use `daex proof publish --pr <n> <artifact-id>...`
-for later evidence. Refresh proof when its commit binding changes.
+Include final visual proof in the PR Brief under the `daex-pr-workflows` skill.
+Whenever **Shared-flow parity** applies (including shared navigation, identity,
+status, or entry points — even with zero `apps/ios/` or `webclient/` files and
+even when a client is marked `already equal`), include fresh same-state
+per-client proof for **desktop**, **hosted Web**, and **native iPhone**
+(captured via real navigation, covering connected, no computer, and
+offline/reconnect/sleep including no-wake where relevant, and distinguishing
+underlying runtime/auth from reachability/UI). Use `daex proof publish --pr <n>
+<artifact-id>...` for later evidence. Refresh proof whenever its commit binding
+changes or after a merge from base invalidates shared-flow parity.
 
 ---
 
@@ -554,7 +584,7 @@ Verify the remote result before updating state.
 
 1. **Why** — the problem, one or two plain sentences.
 2. **What changed** — what is different for the person who uses it, and what deliberately did not move.
-3. **Evidence** — how you checked it and what you saw: the exact focused tests/typechecks and their counts (mirror the quality/test summaries), and the checks in the running app.
+3. **Evidence** — how you checked it and what you saw: the exact focused tests/typechecks and their counts (mirror the quality/test summaries), the checks in the running app, and — whenever **Shared-flow parity** applies — fresh same-state per-client proof for **desktop**, **hosted Web**, and **native iPhone** (noting the real navigation path, states covered, and runtime/auth vs reachability/UI checks).
 4. **Not checked** — what you could not check, or "Nothing".
 5. **Choices I made** — only when you settled a trade-off alone.
 6. Final line — the model and harness that did the work (e.g. `Authored with <model> via <harness>.`).
@@ -866,9 +896,11 @@ Resolve merge conflicts the same way. If the merge is **still** unrecoverable, e
 
 Revalidate the resolved delta with the canonical procedure, using the
 saved pre-rebase head for `QUALITY_DIFF_BASE`. Include the affected
-contracts, tests for conflict resolutions, touched package typechecks
-and refreshed host proof. Keep the result local if no PR yet exists,
-then resume Phase 0. For an existing PR, use the **Push rule**. If an
+contracts, tests for conflict resolutions, touched package typechecks,
+shared-flow parity reassessment across desktop, hosted Web, and native iPhone
+(whenever either side touched a shared flow), and refreshed host and
+per-client proof bound to the new commit. Keep the result local if no PR yet
+exists, then resume Phase 0. For an existing PR, use the **Push rule**. If an
 authorized history rewrite is necessary, scope the lease to this branch
 and the previously verified remote SHA. A changed remote stops the push.
 After a push continue through Phases 4 and 5.
@@ -1009,11 +1041,33 @@ coexistence, second-account pipe denial, reboot/restart recovery,
 signed/installed update proof, and real GUI captures are external host evidence;
 list missing artifacts as blockers rather than claiming them from mocks.
 "External" names the host, not who captures it: before listing one as missing,
-run `daex machines list --projects --text` and `daex devices --text`, and when
-a suitable machine is online, capture it there with `--machine` after one
-`daex chat ask` for that machine. Only steps that need a person's hands (a
-keypress no DAEX surface can make, a permission or password prompt, a
-clean-host install) stay with the owner, as a short concrete list.
+run `daex machines list --projects --capabilities --text` and `daex devices
+--text`. On a `healthy` own computer that has this project and `checks: auto`,
+run a normal `--machine` shell check directly and say what ran where; ask with
+`daex chat ask` only when shell approval is required (`busy`/low-resource,
+`checks: ask`, `--clone`, heavy work, or opens windows there). For iOS/Android
+device proofs, use `daex apple` / `daex android` and keep the person's saved
+computer — when load alone blocks it (`device_pick_cooling` /
+`answerWait.state = cooling`), wait for DAEX's wake instead of re-asking or
+switching. Only steps that need a person's hands (a keypress no DAEX surface
+can make, a permission or password prompt, a clean-host install) stay with the
+owner, as a short concrete list.
+
+**Shared-flow per-client proof gate.** Whenever `/quality`'s **Shared-flow
+parity** applies (including shared navigation, identity, status, or entry points
+— even with zero `apps/ios/` or `apps/desktop/src/renderer/webclient/` files and
+even when a client is marked `already equal`), require fresh same-state
+per-client proof for **desktop**, **hosted Web**, and **native iPhone** bound to
+`qualityValidatedSha` and cited/published on the PR (and linked in
+`requiredProofScenarioIds` / `proofLinks` in stack mode), captured via real
+navigation across relevant states (connected, no computer, offline/reconnect/
+sleep including no-wake) and distinguishing underlying runtime/auth from
+reachability/UI. Never waive this gate because a change is a small fix, has zero
+Swift/`webclient` edits, or was marked `already equal`. Missing, stale, or
+unaccepted `NOT PROVEN` client evidence exits `blocked`. If `origin/<base>`
+moved in the same shared flow since `qualityValidatedBaseSha`, reassess parity
+before merging.
+
 Cumulative full-system scenarios are assigned to the top proof PR, and a lower
 layer records that assignment in `deferredProofScenarios` rather than dropping
 the scenario. A scenario required at the current stack position and still
