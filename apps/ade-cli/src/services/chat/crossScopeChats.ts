@@ -1846,25 +1846,18 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const findChatsOnDisk = (sessionId: string): ExternalChatScope[] => {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return [];
     const matches: ExternalChatScope[] = [];
-    if (deps.personalChatScope?.stateRoot) {
-      const layout = resolveAdeLayout(deps.personalChatScope.stateRoot);
-      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
-        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
-      if (onDisk) matches.push({ kind: "personal" });
-    }
-    if (deps.botsScope) {
-      const layout = resolveAdeLayout(deps.botsScope.stateRoot);
-      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
-        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
-      if (onDisk) matches.push({ kind: "bots" });
-    }
+    const hasTranscript = (root: string) => {
+      const layout = resolveAdeLayout(root);
+      return resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
+        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`))
+        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.log`));
+    };
+    if (deps.personalChatScope?.stateRoot && hasTranscript(deps.personalChatScope.stateRoot)) matches.push({ kind: "personal" });
+    if (deps.botsScope && hasTranscript(deps.botsScope.stateRoot)) matches.push({ kind: "bots" });
     for (const record of deps.projectRegistry.list()) {
       // A refused project's transcripts are not stat'd here, on the brain's thread.
       if (deps.scopeRegistry.isOpenBlocked(record.projectId)) continue;
-      const layout = resolveAdeLayout(record.rootPath);
-      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
-        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
-      if (onDisk) matches.push({ kind: "project", projectId: record.projectId });
+      if (hasTranscript(record.rootPath)) matches.push({ kind: "project", projectId: record.projectId });
     }
     return matches;
   };

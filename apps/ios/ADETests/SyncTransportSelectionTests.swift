@@ -764,6 +764,32 @@ extension SyncTransportSelectionTests {
   }
 
   @MainActor
+  func testOfflineCliQueuesOnlyTextForItsOwnCloudComputer() throws {
+    let cloud = "machine:cli-cloud"
+    let local = "machine:cli-desktop"
+    let defaultsKey = SyncService.cloudMachineFleetKeysDefaultsKey
+    let previous = UserDefaults.standard.object(forKey: defaultsKey)
+    UserDefaults.standard.set([cloud], forKey: defaultsKey)
+    defer { UserDefaults.standard.set(previous, forKey: defaultsKey) }
+    let (service, database, baseURL) = try makeService()
+    defer {
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+    service.cloudAccountKeyByFleetKey[cloud] = "account-cloud"
+    service.setRemoteMachineChatScope(sessionId: "cli", machineKey: cloud, projectId: "project", projectRootPath: nil)
+    let target = try XCTUnwrap(service.cloudCliQueueTarget(sessionId: "cli", machineKey: cloud, attachments: []))
+    XCTAssertEqual(target.machineKey, "account-cloud")
+    XCTAssertEqual(target.chatId, "cli")
+    let file = AgentChatFileRef(path: "/project/file.txt", type: "file")
+    XCTAssertNil(service.cloudCliQueueTarget(sessionId: "cli", machineKey: cloud, attachments: [file]))
+    XCTAssertNil(service.cloudCliQueueTarget(sessionId: "cli", machineKey: local, attachments: []))
+
+    service.setRemoteMachineChatScope(sessionId: "cli", machineKey: local, projectId: "project", projectRootPath: nil)
+    XCTAssertNil(service.cloudCliQueueTarget(sessionId: "cli", machineKey: local, attachments: []))
+  }
+
+  @MainActor
   func testOfflineChatCreationStripsFleetScopeAndMigratesLegacyOutboxFailingClosed() async throws {
     let defaults = UserDefaults.standard
     let pendingOpsKey = "ade.sync.pendingOperations"

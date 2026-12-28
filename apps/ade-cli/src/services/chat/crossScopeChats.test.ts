@@ -1472,6 +1472,12 @@ describe("cross-scope chat wakes", () => {
       scopeGetIfBooted: (id) => (id === "proj-live" && liveBooted ? Promise.resolve({ runtime: liveRt.runtime }) : null),
       scopeGet: async (id) => { bootedIds.push(id); return { runtime: id === "proj-live" ? liveRt.runtime : emptyRt.runtime }; },
     });
+    const logs = resolveAdeLayout(liveDir).transcriptsDir;
+    fs.mkdirSync(logs, { recursive: true });
+    fs.writeFileSync(path.join(logs, "cli-child.log"), "ready");
+    expect(await healSvc.findChat("cli-child")).toEqual({ kind: "project", projectId: "proj-live" });
+    expect(await healSvc.findChat("missing-cli")).toBeNull();
+    expect(bootedIds).toEqual([]);
     expect((await healSvc.locateChatBootingIfFound("lead-restored", { kind: "project", projectId: "proj-live" }))?.scope).toEqual({ kind: "project", projectId: "proj-live" });
     expect(bootedIds).toEqual(["proj-stale", "proj-live"]);
     healSvc.router.pruneMirroredCardsForDeletedParents?.(["lead-restored"]);
