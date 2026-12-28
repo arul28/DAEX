@@ -3667,11 +3667,12 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       if (outcome.state !== "picked") return { ...resolved, chosen: null, answerWait: { state: outcome.state, answerableUntil: null, message: outcome.message } };
       // Planned again with the pick in place: another chat's question may have
       // been answered here, and this app's own steps are what runs.
-      const { targetPreference: _aimed, ...again } = rawArgs;
-      const next = await plan({ ...again, ask: false, change: false, livePrice: true });
+      // A saved pick wins over a target hint. Keep the hint on the request so
+      // the CLI can verify that this planner understood it after a card too.
+      const next = await plan({ ...rawArgs, ask: false, change: false, livePrice: true });
       if (next.mode !== "auto" || !next.chosen) {
         const round = (retry?.round ?? 0) + 1;
-        return round < WHERE_ASK_ROUNDS ? await plan({ ...again, change: false }, { askSeq, round }) : next;
+        return round < WHERE_ASK_ROUNDS ? await plan({ ...rawArgs, change: false }, { askSeq, round }) : next;
       }
       noteChoice(next, outcome.pick.scope);
       const paid = next.options.find((option) => option.id === next.chosen!.optionId)?.cost.requiresSpendConsent === true;

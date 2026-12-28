@@ -269,6 +269,8 @@ describe("the person's device pick", () => {
     const declined = at.use("main", "cloud-iphone");
     await (await at.card()).answer(null);
     await expect(declined).resolves.toBe("device_pick_no");
+    at.service.host.onPersonMessage("main", "Why are you asking me again? Didn't I say use my Mac Studio?");
+    await expect(at.service.host.askNow({ sessionId: "main", kind: "ios" })).resolves.toMatchObject({ state: "no" });
     await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_no");
     await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     expect(at.cards).toHaveLength(2);
@@ -417,11 +419,11 @@ describe("the person's device pick", () => {
     });
     const model = () => prefs.getPreferences({ projectId: at.projectId }).projectDefaults.sim_model?.value;
     for (const [chat, answer, saved] of [["main", "com.apple.CoreSimulator.SimDeviceType.iPhone-Gone", undefined], ["next", PRO.identifier, PRO.identifier]] as const) {
-      const plan = resolver.plan({ intent: "preview", ask: true, laneId: "L1", chatSessionId: chat });
+      const plan = resolver.plan({ intent: "preview", targetPreference: "here", ask: true, laneId: "L1", chatSessionId: chat });
       const card = await at.card(chat);
       expect(readApplePlanCard(card.request)?.simulatorModel?.choices.map((choice) => choice.id)).toEqual([PRO.identifier]);
       await card.answer({ ...pick("local-mac", "chat"), [APPLE_PLAN_SIM_MODEL_QUESTION_ID]: [answer] });
-      await expect(plan).resolves.toMatchObject({ mode: "auto", chosen: { optionId: "local-mac", source: "user-card" } });
+      await expect(plan).resolves.toMatchObject({ mode: "auto", targetPreference: "here", chosen: { optionId: "local-mac", source: "user-card" } });
       expect(model()).toBe(saved);
     }
     // Picked: the next preview runs with no card.

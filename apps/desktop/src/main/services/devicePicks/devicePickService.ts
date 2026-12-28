@@ -977,6 +977,9 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     for (const kind of DEVICE_PICK_KINDS) {
       const key = keyOf(root, kind);
       const held = heldAnswer(root, kind);
+      // A question about the prompt isn't a request to retry. Keep the veto
+      // for helpers and saved choices as well as the chat that got the card.
+      if (held?.state === "no" && /[?？]/u.test(text) && /\b(?:ask(?:ing|ed)|prompt(?:ing|ed)|picker)\b/i.test(text)) continue;
       clearHold(root, kind);
       settled.delete(key);
       const card = openCard(root, kind);
