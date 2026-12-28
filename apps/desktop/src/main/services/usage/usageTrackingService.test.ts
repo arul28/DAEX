@@ -442,11 +442,13 @@ describe("pollCodexViaCliRpc", () => {
     const instances = [{ id: "work", label: "Work", isDefault: true, configHome: "/work" }];
     const poll = (signal: AbortSignal) => pollCodexUsage(createLogger() as any, { reason: "user", signal }, instances);
     try {
-      const pending = Promise.all([poll(first.signal), poll(second.signal)]);
+      const firstPoll = poll(first.signal);
+      const secondPoll = poll(second.signal);
       first.abort();
+      expect((await firstPoll).disposition).toBe("preserve_previous");
       expect(child.killed).toBe(false);
       second.abort();
-      expect((await pending).map((answer) => answer.disposition)).toEqual(["preserve_previous", "preserve_previous"]);
+      expect((await secondPoll).disposition).toBe("preserve_previous");
       await exited;
       expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
       expect(mockState.spawn).toHaveBeenCalledTimes(1);
@@ -2331,7 +2333,10 @@ describe("per-account quota attribution", () => {
     vi.stubEnv("CODEX_HOME", baseHome);
     vi.stubEnv("OPENAI_API_KEY", "fixture");
     const base = { ...defaultInstance(), id: "codex", isDefault: false };
-    const work = { ...workInstance(), isDefault: true, configHome: path.join(tempHome, "provider-homes", "codex", "work") };
+    const work: {
+      id: string; label: string; isDefault: boolean; configHome: string;
+      accentColor?: string; signedIn?: boolean; account?: { email?: string; plan?: string };
+    } = { ...workInstance(), isDefault: true, configHome: path.join(tempHome, "provider-homes", "codex", "work") };
     const instances = [base, work];
     codexChild({ type: "apiKey" }, { rateLimits: limits });
     const scoped = codexChild(chatgpt, {
@@ -2365,6 +2370,23 @@ describe("per-account quota attribution", () => {
       expect(live.windows.map((w) => [w.accountId, w.percentUsed])).toEqual([["codex:work", 47], ["codex:work", 62]]);
       expect(live.accounts.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(3);
       expect(mockState.spawn).toHaveBeenCalledTimes(2);
+      // Login change invalidates cached Codex quota even if the stored email still
+      // matches, and a fresh full read without credits or spend cap clears both.
+      service.start();
+      await service.poll();
+      work.account = { email: chatgpt.email };
+      codexChild({ type: "apiKey" }, { rateLimits: limits });
+      codexChild(
+        { type: "chatgpt", email: "next@example.com", planType: "plus" },
+        { rateLimits: { primary: { usedPercent: 12 }, secondary: { usedPercent: 19 } } },
+      );
+      noteProviderLoginChanged("codex", { refreshModels: false, restart: false });
+      const refreshed = await service.poll();
+      expect(refreshed.spendControlReached).toBeUndefined();
+      expect(refreshed.accounts?.find((a) => a.id === "codex:work")?.resetCredits).toBeUndefined();
+      expect(refreshed.providerStatus?.codex).toMatchObject({ accountEmail: "next@example.com", accountPlan: "ChatGPT Plus" });
+      expect(refreshed.windows.map((w) => w.percentUsed)).toEqual([12, 19]);
+      expect(mockState.spawn).toHaveBeenCalledTimes(4);
       expect(fetch).not.toHaveBeenCalled();
     } finally {
       service.dispose();

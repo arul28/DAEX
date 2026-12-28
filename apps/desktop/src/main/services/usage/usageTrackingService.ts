@@ -653,6 +653,7 @@ function resetAccountRateLimitsForTest(): void {
   for (const probe of codexProbes.values()) probe.controller.abort();
   codexProbes.clear();
   codexMetadata.clear();
+  recentAfterLoginReads.clear();
   quotaReads.clear();
   quotaInFlight.clear();
   liveQuotaWindows.clear();
@@ -770,6 +771,7 @@ export async function recheckSignedOutLogins(
     if (accountRateLimitNextAttemptAtMs(id)) return;
     if (!wanted && !args.afterLogin && (quotaBackoff.get(id)?.nextAttemptAtMs ?? 0) > Date.now()) return;
     const reading = await readNativeQuota(provider, instance);
+    if (args.afterLogin && reading?.login === "ok") recentAfterLoginReads.set(id, reading);
     if (reading?.login === "ok" && instance.loginBroken) restored.push(instance.id);
   }));
   return restored;
@@ -1085,6 +1087,7 @@ type CodexMetadata = {
   singleWindow?: UsageWindow["windowType"] | null;
 };
 const codexMetadata = new Map<string, CodexMetadata>();
+const recentAfterLoginReads = new Map<string, NativeUsageReading>();
 const quotaInFlight = new Map<string, Promise<NativeUsageReading | null>>();
 const quotaReads = new Map<string, { at: number; reading: NativeUsageReading }>();
 const quotaBackoff = new Map<string, AccountRateLimitEntry>();
@@ -1194,15 +1197,39 @@ function hadLogin(instance: QuotaInstance, previous: UsageWindow[] = []): boolea
 }
 
 /** Disposing one tracker must not kill another tracker's shared child. */
-function joinQuotaProbe(id: string, task: Promise<NativeUsageReading | null>, signal?: AbortSignal) {
+function joinQuotaProbe(
+  id: string,
+  task: Promise<NativeUsageReading | null>,
+  signal?: AbortSignal,
+): Promise<NativeUsageReading | null> {
   const probe = codexProbes.get(id);
   if (!probe) return task;
   probe.callers++;
-  const release = () => {
-    if (--probe.callers === 0) probe.controller.abort();
-  };
-  signal?.addEventListener("abort", release, { once: true });
-  return task.finally(() => signal?.removeEventListener("abort", release));
+  if (!signal) return task;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      if (--probe.callers === 0) probe.controller.abort();
+      resolve(null);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    task.then(
+      (value) => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 function readNativeQuota(
@@ -1250,12 +1277,21 @@ function readNativeQuota(
       else if (result.windows.length || result.resetCredits || result.spendControlReached !== undefined) {
         const current = codexMetadata.get(id);
         const metadata = { ...current };
-        if (result.windows.length && current?.singleWindow === metadataBefore?.singleWindow) {
-          metadata.singleWindow = result.windows.length === 1 ? result.windows[0]!.windowType : null;
-        }
-        if (result.resetCredits && current?.resetCredits === metadataBefore?.resetCredits) metadata.resetCredits = result.resetCredits;
-        if (result.spendControlReached !== undefined && current?.spendControlReached === metadataBefore?.spendControlReached) {
-          metadata.spendControlReached = result.spendControlReached;
+        if (result.windows.length) {
+          if (current?.singleWindow === metadataBefore?.singleWindow) {
+            metadata.singleWindow = result.windows.length === 1 ? result.windows[0]!.windowType : null;
+          }
+          // A fresh full read replaces prior credits and spend-control unless
+          // a newer live update already superseded them while in flight.
+          if (current?.resetCredits === metadataBefore?.resetCredits) metadata.resetCredits = result.resetCredits;
+          if (current?.spendControlReached === metadataBefore?.spendControlReached) {
+            metadata.spendControlReached = result.spendControlReached;
+          }
+        } else {
+          if (result.resetCredits && current?.resetCredits === metadataBefore?.resetCredits) metadata.resetCredits = result.resetCredits;
+          if (result.spendControlReached !== undefined && current?.spendControlReached === metadataBefore?.spendControlReached) {
+            metadata.spendControlReached = result.spendControlReached;
+          }
         }
         codexMetadata.set(id, metadata);
         result.spendControlReached = metadata.spendControlReached;
@@ -1487,8 +1523,13 @@ async function runCodexAppServerJsonRpc(args: {
       if (/^(?:OPENAI_API_KEY|CODEX_API_KEY|OPENAI_BASE_URL|CODEX_HOME|OPENAI_ORG_ID|OPENAI_PROJECT_ID)$/i.test(key)) delete env[key];
     }
     env[PROVIDER_INSTANCE_ENV_KEY.codex] = configHome;
-  } else if (env.CODEX_HOME) {
-    env.CODEX_HOME = codexConfigHome({ env });
+  } else {
+    const codexHomeKey = Object.keys(env).find((key) => key.toLowerCase() === "codex_home");
+    if (codexHomeKey && env[codexHomeKey]) {
+      const resolved = codexConfigHome({ env: { CODEX_HOME: env[codexHomeKey] } });
+      delete env[codexHomeKey];
+      env[PROVIDER_INSTANCE_ENV_KEY.codex] = resolved;
+    }
   }
   const invocation = resolveCliSpawnInvocation(
     codexPath,
@@ -1558,6 +1599,16 @@ async function runCodexAppServerJsonRpc(args: {
           if (!isBenignStdinCloseError(err)) fail(new Error("Codex stdin close failed"));
         }
       };
+      const consumeStdoutLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.length) return;
+        const parsed = safeJsonParse<Record<string, unknown>>(trimmed, {});
+        if (!isRecord(parsed) || typeof parsed.id !== "number" || !pendingResponseIds.has(parsed.id)) return;
+        if (isRecord(parsed.result)) responses.set(parsed.id, { result: parsed.result });
+        else if (parsed.error) responses.set(parsed.id, { error: parsed.error });
+        else if (!("result" in parsed)) return;
+        pendingResponseIds.delete(parsed.id);
+      };
       child.stdout?.on("data", (chunk: Buffer) => {
         if (settled) return;
         received += chunk.length;
@@ -1565,16 +1616,7 @@ async function runCodexAppServerJsonRpc(args: {
         stdoutCarry += decoder.write(chunk);
         const lines = stdoutCarry.split("\n");
         stdoutCarry = lines.pop() ?? "";
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.length) continue;
-          const parsed = safeJsonParse<Record<string, unknown>>(trimmed, {});
-          if (!isRecord(parsed) || typeof parsed.id !== "number" || !pendingResponseIds.has(parsed.id)) continue;
-          if (isRecord(parsed.result)) responses.set(parsed.id, { result: parsed.result });
-          else if (parsed.error) responses.set(parsed.id, { error: parsed.error });
-          else if (!("result" in parsed)) continue;
-          pendingResponseIds.delete(parsed.id);
-        }
+        for (const line of lines) consumeStdoutLine(line);
         closeStdinOnceRepliesArrive();
       });
       // Drain diagnostics without retaining or logging provider output.
@@ -1590,6 +1632,9 @@ async function runCodexAppServerJsonRpc(args: {
         fail(error);
       });
       child.on("close", (code) => {
+        const tail = stdoutCarry + decoder.end();
+        stdoutCarry = "";
+        if (tail.trim()) consumeStdoutLine(tail);
         finish(() => resolve(code));
       });
       const stdinFailed = (error: unknown) => {
@@ -1620,14 +1665,15 @@ async function runCodexAppServerJsonRpc(args: {
 /** Classify native refusals without forwarding raw errors or command lines. */
 function codexQuotaFailure(error: unknown): NativeUsageReading {
   const detail = isRecord(error) ? error : {};
+  const data = isRecord(detail.data) ? detail.data : null;
   const message = typeof detail.message === "string" ? detail.message : typeof error === "string" ? error : "";
-  const status = Number(detail.status ?? detail.statusCode ?? detail.code);
+  const status = Number(detail.status ?? detail.statusCode ?? data?.status ?? data?.statusCode ?? data?.httpStatusCode ?? detail.code);
   const failure = (errorKind: UsageProviderErrorKind, reason: string): NativeUsageReading => ({
     source: "cli", windows: [], errors: [`codex: ${reason}`], errorKind,
     ...(errorKind === "auth" ? { login: "signed_out" } : {}),
   });
   if (status === 429 || /\b429\b|too many requests|rate[ _-]limit(?:ed| exceeded| reached)/i.test(message)) {
-    const retryAfterMs = finiteNumberOrNull(detail.retryAfterMs ?? detail.retry_after_ms);
+    const retryAfterMs = finiteNumberOrNull(detail.retryAfterMs ?? detail.retry_after_ms ?? data?.retryAfterMs ?? data?.retry_after_ms);
     return {
       ...failure("rate_limited", "Usage check rate limited"),
       ...(retryAfterMs !== null && retryAfterMs > 0 ? { retryAfterMs } : {}),
@@ -1670,8 +1716,9 @@ async function pollCodexViaCliRpc(
     const snapshot = parseCodexRateLimitSnapshot(data);
     const credits = parseCodexResetCredits(data);
     const email = normalizeEmail(account?.email);
-    const limits = isRecord(data.rateLimits) ? data.rateLimits : null;
-    const plan = formatCodexPlan(account?.planType ?? limits?.planType);
+    const byId = isRecord(data.rateLimitsByLimitId) ? data.rateLimitsByLimitId : null;
+    const limits = (isRecord(byId?.codex) ? byId.codex : null) ?? (isRecord(data.rateLimits) ? data.rateLimits : null);
+    const plan = formatCodexPlan(account?.planType ?? limits?.planType ?? limits?.plan_type);
     return {
       ...snapshot, source: "cli",
       ...(email ? { accountEmail: email } : {}),
@@ -5798,6 +5845,7 @@ export function createUsageTrackingService({
         for (const id of liveQuotaWindows.keys()) {
           if (!off.has(id.startsWith("codex:") ? "codex" : "claude")) latest = withLiveTurn(latest, id, refreshStartedAt);
         }
+        if (disposed) return lastSnapshot;
         const published = publishSnapshot(latest);
         hasCompletedPoll = true;
         void writeCachedUsageSnapshot(published, logger);
@@ -5823,6 +5871,7 @@ export function createUsageTrackingService({
         // `lastPolledAt` than the one every other window holds, so handing it
         // to this one caller alone is how a second window fell behind and
         // stayed behind until its own poll landed.
+        if (disposed) return lastSnapshot;
         return publishSnapshot({ ...lastSnapshot, errors, lastPolledAt: nowIso() });
       } finally {
         if (inFlightPoll === currentPoll) {
@@ -5872,7 +5921,9 @@ export function createUsageTrackingService({
         for (const instance of readQuotaInstances(provider)) {
           const id = usageAccountId({ provider, instanceId: instance.id });
           const reading = quotaReads.get(id)?.reading;
-          if (!reading?.noPlan && reading?.accountEmail && reading.accountEmail === instance.account?.email) continue;
+          const justRechecked = reading != null && recentAfterLoginReads.get(id) === reading;
+          if (justRechecked) recentAfterLoginReads.delete(id);
+          if (justRechecked || (provider === "claude" && !reading?.noPlan && reading?.accountEmail && reading.accountEmail === instance.account?.email)) continue;
           quotaReads.delete(id);
           liveQuotaWindows.delete(id);
           advanceAuthRevision(id);
@@ -5883,7 +5934,11 @@ export function createUsageTrackingService({
       }
       if (!pollingEnabled || extraPollsDisabled()) return;
       peerQuota.refresh({ force: true });
-      void poll({ reason: "automatic" }).catch((error: unknown) => {
+      void (async () => {
+        if (inFlightPoll) await inFlightPoll.catch(() => null);
+        if (!pollingEnabled || disposed || extraPollsDisabled()) return;
+        await poll({ reason: "automatic" });
+      })().catch((error: unknown) => {
         logger?.warn?.("usage.login_change_poll_failed", {
           provider,
           message: error instanceof Error ? error.message : String(error),

@@ -539,7 +539,8 @@ export function parseCodexRateLimitSnapshot(data: Record<string, unknown>): Code
   const byId = asRecord(data.rateLimitsByLimitId ?? data.rate_limits_by_limit_id);
   const direct = asRecord(data.rateLimits ?? data.rate_limits ?? data.rate_limit) ?? data;
   const limits = asRecord(byId?.codex) ?? asRecord(direct.codex) ?? direct;
-  if (limits.limitId && limits.limitId !== "codex") return { windows };
+  const limitId = limits.limitId ?? limits.limit_id;
+  if (limitId && limitId !== "codex") return { windows };
   const seen = new Set<UsageWindow["windowType"]>();
 
   const addWindow = (
@@ -570,7 +571,8 @@ export function parseCodexRateLimitSnapshot(data: Record<string, unknown>): Code
   addWindow(asRecord(limits.primary ?? limits.primary_window), "five_hour");
   addWindow(asRecord(limits.secondary ?? limits.secondary_window), "weekly");
   const spendControlReached = limits.spendControlReached ?? limits.spend_control_reached
-    ?? direct.spendControlReached ?? data.spendControlReached ?? data.spend_control_reached;
+    ?? direct.spendControlReached ?? direct.spend_control_reached
+    ?? data.spendControlReached ?? data.spend_control_reached;
 
   return {
     windows,

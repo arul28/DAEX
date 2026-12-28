@@ -4529,6 +4529,8 @@ type CodexRuntime = {
   /** Fixed when this app-server launched. Keyed routes have no local quota. */
   quotaInstanceId?: string;
   quotaLoginGeneration?: number;
+  /** Payloads buffered while startup `account/read` confirms the subscription. */
+  pendingQuotaPayloads?: unknown[];
   /** The startup account read also tells discovery when Codex is listing its bundled models after a refused login. */
   accountRead?: Promise<"recognized" | "refused" | null>;
   /** ChatGPT plan (`plus`, `pro`, ...) from the startup `account/read`. */
@@ -55578,6 +55580,16 @@ export function createAgentChatService(args: {
     });
   };
 
+  const flushCodexQuotaPayloads = (runtime: CodexRuntime): void => {
+    const pending = runtime.pendingQuotaPayloads;
+    if (!pending?.length) return;
+    runtime.pendingQuotaPayloads = undefined;
+    const instanceId = runtime.quotaInstanceId;
+    if (!instanceId || runtime.quotaLoginGeneration !== providerLoginGeneration("codex")) return;
+    if (runtime.authMode !== "chatgpt" && runtime.authMode !== "chatgptAuthTokens") return;
+    for (const item of pending) noteLiveCodexRateLimit(instanceId, item);
+  };
+
   const applyCodexRateLimitPayload = (
     managed: ManagedChatSession,
     runtime: CodexRuntime,
@@ -55587,16 +55599,22 @@ export function createAgentChatService(args: {
     const record = asRecord(payload);
     const rateLimits = normalizeCodexRateLimits(record?.rateLimits ?? payload);
     // Both the initial read and sparse pushes can race the startup account
-    // read. Only a confirmed subscription on this runtime may update usage.
+    // read. Buffer in arrival order and only apply once confirmed as a subscription.
     const instanceId = runtime.quotaInstanceId;
     if (instanceId) {
-      const recordUsage = () => {
-        if (runtime.quotaLoginGeneration !== providerLoginGeneration("codex")) return;
-        if (runtime.authMode !== "chatgpt" && runtime.authMode !== "chatgptAuthTokens") return;
-        noteLiveCodexRateLimit(instanceId, payload);
-      };
-      if (runtime.authMode === undefined && runtime.accountRead) void runtime.accountRead.then(recordUsage);
-      else recordUsage();
+      if (runtime.authMode === undefined && runtime.accountRead) {
+        if (runtime.pendingQuotaPayloads) runtime.pendingQuotaPayloads.push(payload);
+        else {
+          runtime.pendingQuotaPayloads = [payload];
+          void runtime.accountRead.then(() => flushCodexQuotaPayloads(runtime));
+        }
+      } else {
+        flushCodexQuotaPayloads(runtime);
+        if (runtime.quotaLoginGeneration === providerLoginGeneration("codex")
+          && (runtime.authMode === "chatgpt" || runtime.authMode === "chatgptAuthTokens")) {
+          noteLiveCodexRateLimit(instanceId, payload);
+        }
+      }
     }
     // A rolling update is sparse: one that carries no windows keeps the last
     // reset; one that does says what is used up now, nothing included.
@@ -62207,6 +62225,7 @@ export function createAgentChatService(args: {
         runtime.authMode = authMode;
         runtime.accountPlanType = planType;
       }
+      if (runtime.authMode !== undefined) flushCodexQuotaPayloads(runtime);
       logger.info("agent_chat.codex_account_updated", {
         sessionId: managed.session.id,
         ...(authMode ? { authMode } : {}),
@@ -63007,7 +63026,7 @@ export function createAgentChatService(args: {
     const runtime: CodexRuntime = {
       kind: "codex",
       quotaInstanceId: quotaAccount && quotaAccount.id === quotaId
-        && pathsEqual(quotaAccount.configHome, codexConfigHome({ env: processEnv })) ? quotaId : undefined,
+        && pathsEqual(quotaAccount.configHome, codexConfigHome({ env: processEnv, homeDir: os.homedir() })) ? quotaId : undefined,
       quotaLoginGeneration: providerLoginGeneration("codex"),
       agentSkillRoots,
       skillCatalogSettle: null,
