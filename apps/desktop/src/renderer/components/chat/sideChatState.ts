@@ -1,4 +1,5 @@
 import { createContext, useSyncExternalStore } from "react";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AgentChatSideChatReuse, AgentChatStartSideChatResult, OpenProjectBinding } from "../../../shared/types";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog } from "../ui/dialog";
@@ -35,7 +36,7 @@ const SIDE_CHAT_TRUST_MS = 30_000;
 
 const entries = new Map<string, SideChatEntry>();
 // Only the newest start for a chat can publish its result or return a refused draft.
-const pendingStarts = new Map<string, symbol>();
+const pendingStarts = new Map<string, { holdsQuestion: boolean; target: string | null }>();
 
 /**
  * What this window last heard of each main chat's side chat while it runs:
@@ -71,6 +72,14 @@ const choices = new Map<string, SideChatChoice>();
  */
 export type SideChatUnsent = { prompt: string; error: string; runtimePin: OpenProjectBinding | null };
 const unsentQuestions = new Map<string, SideChatUnsent>();
+
+export function sideChatUnsentNow(mainSessionId: string): SideChatUnsent | undefined {
+  return unsentQuestions.get(mainSessionId);
+}
+
+export function sideChatChoiceNow(mainSessionId: string): SideChatChoice | undefined {
+  return choices.get(mainSessionId);
+}
 
 /** The question waiting to be sent again to the main chat's side chat, if any. */
 export function useSideChatUnsent(mainSessionId: string | null | undefined): SideChatUnsent | null {
@@ -110,6 +119,9 @@ function useEntry<T>(map: Map<string, T>, key: string | null | undefined): T | u
 /** The main chat's side chat as this window just learned it; null for "ended". */
 export function noteSideChat(mainSessionId: string, sideSessionId: string | null): void {
   const previous = entries.get(mainSessionId);
+  // A late answer about a replaced chat must not put its question on the new one.
+  const pending = pendingStarts.get(mainSessionId);
+  if (pending?.target && pending.target !== sideSessionId) pendingStarts.delete(mainSessionId);
   // Another side chat (or none): what was heard of the last one is moot.
   if (previous?.kind === "open" && previous.sideSessionId !== sideSessionId) liveStatus.delete(mainSessionId);
   if (previous?.kind !== "open" && sideSessionId) liveStatus.delete(mainSessionId);
@@ -133,6 +145,7 @@ export function noteSideChat(mainSessionId: string, sideSessionId: string | null
 
 /** This window ended `endedSessionId` (the id `endSideChat` answered). */
 export function noteSideChatEnded(mainSessionId: string, endedSessionId: string | null): void {
+  pendingStarts.delete(mainSessionId);
   entries.set(mainSessionId, { kind: "ended", sideSessionId: endedSessionId, at: Date.now() });
   liveStatus.delete(mainSessionId);
   choices.delete(mainSessionId);
@@ -199,19 +212,29 @@ export async function requestSideChat(args: {
   shownSideSessionId: string | null;
   /** Only for a current request whose question the side chat did not keep. */
   onUnsent?: () => void;
-}): Promise<AgentChatStartSideChatResult> {
+}): Promise<AgentChatStartSideChatResult | undefined> {
   const { mainSessionId, prompt, runtimePin, reuse, shownSideSessionId } = args;
-  const token = Symbol();
-  pendingStarts.set(mainSessionId, token);
+  const openOnly = reuse === "ask" && !prompt;
+  const active = pendingStarts.get(mainSessionId);
+  // Showing the panel needs no second call while a start already owns the answer.
+  if (active && openOnly) return;
+  if (active?.holdsQuestion) {
+    // Only the running request can restore the question it took off the card or banner.
+    if (reuse === "ask") args.onUnsent?.();
+    throw new AdeExpectedError("Wait for the current side chat request to finish.", "user");
+  }
   const startsNew = !shownSideSessionId || reuse === "fresh";
-  const previousChoice = choices.get(mainSessionId);
-  const hadChoice = choices.delete(mainSessionId);
-  // Only a request that carries a question replaces the kept one; one that
-  // just opens the side chat leaves it for Send again or Dismiss.
-  const previousUnsent = prompt ? unsentQuestions.get(mainSessionId) : undefined;
-  if (previousUnsent && unsentQuestions.delete(mainSessionId) && !hadChoice) emit();
+  const previousChoice = sideChatChoiceNow(mainSessionId);
+  const previousUnsent = prompt ? sideChatUnsentNow(mainSessionId) : undefined;
+  const token = {
+    holdsQuestion: reuse !== "ask" || Boolean(prompt && (previousChoice || previousUnsent)),
+    target: startsNew ? null : shownSideSessionId,
+  };
+  pendingStarts.set(mainSessionId, token);
+  const hadChoice = !openOnly && choices.delete(mainSessionId);
+  if (previousUnsent) unsentQuestions.delete(mainSessionId);
   if (startsNew) noteSideChatStarting(mainSessionId, prompt);
-  else if (hadChoice) emit();
+  else if (hadChoice || previousUnsent) emit();
   try {
     const result = await withChatPin(runtimePin, (chatPin) => window.ade.agentChat.startSideChat({
       sessionId: mainSessionId,
@@ -223,9 +246,14 @@ export async function requestSideChat(args: {
     noteSideChat(mainSessionId, result.session.id);
     noteSideChatStatus(mainSessionId, { turnsBehind: result.turnsBehind });
     if (result.needsChoice) {
-      choices.set(mainSessionId, { prompt, sideSessionId: result.session.id, turnsBehind: result.turnsBehind, runtimePin });
+      // An empty refresh keeps the live question and its machine, unless cancelled.
+      const held = openOnly && sideChatChoiceNow(mainSessionId);
+      if (openOnly && previousChoice && !held) return result;
+      choices.set(mainSessionId, held
+        ? { ...held, turnsBehind: result.turnsBehind }
+        : { prompt, sideSessionId: result.session.id, turnsBehind: result.turnsBehind, runtimePin });
       emit();
-    }
+    } else if (openOnly) dismissSideChatChoice(mainSessionId);
     return result;
   } catch (error) {
     if (pendingStarts.get(mainSessionId) !== token) throw error;
@@ -251,7 +279,7 @@ export async function requestSideChat(args: {
     } else if (startsNew) noteSideChatStartFailed(mainSessionId, prompt, message);
     // A Continue that failed puts the choice back, with its question, so the
     // card can say why instead of the question vanishing.
-    else if (previousChoice && !choices.has(mainSessionId)) {
+    else if (hadChoice && previousChoice && !choices.has(mainSessionId)) {
       choices.set(mainSessionId, { ...previousChoice, error: message });
       emit();
     } else if (previousUnsent && !unsentQuestions.has(mainSessionId)) {
