@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "./adeRpcServer";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
 import { createSearchService } from "../../desktop/src/main/services/search/searchService";
+import { createSessionToolUseRecord } from "../../desktop/src/main/services/sessions/sessionToolUseRecord";
 import { createEventBuffer, type BufferedEvent } from "./eventBuffer";
 import {
   createMultiProjectRpcRequestHandler,
@@ -18,6 +19,7 @@ import * as projectRoots from "./services/projects/projectRoots";
 import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { ProjectScopeRegistry } from "./services/projects/projectScope";
 import { JsonRpcErrorCode } from "./jsonrpc";
+import type { MachineCallRequest } from "./services/account/agentMachineBridge";
 import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
 import {
   AGENT_REMOTE_CLIENT_NAME,
@@ -1808,6 +1810,52 @@ describe("calls from another machine's agents", () => {
     await expect(local.readTranscript("chat-1", 1)).rejects.toThrow(/must arrive over a paired connection/);
     expect(local.runtime.agentChatService.getChatTranscript).not.toHaveBeenCalled();
     local.handler.dispose();
+  });
+
+  it("routes remote device probes without marking the chat as driving an existing work copy", async () => {
+    const machine = { machineKey: "m-2", name: "Mac mini", platform: "macOS" };
+    const sessionId = "chat-1";
+    const onChanged = vi.fn();
+    const activity = createSessionToolUseRecord({ onChanged });
+    const bridgeCall = vi.fn(async ({ onSend }: MachineCallRequest) => {
+      onSend?.(machine);
+      return { machine, project: null, result: { workCopy: { laneId: "remote-work-0a1b2c3d4e5f" } } };
+    });
+    const locateChat = vi.fn();
+    const home = makeTarget({
+      peerDeviceId: null, bridgeCall, crossScopeChats: { locateChat } as never,
+      initialize: { clientName: "ade-cli:1", identity: { role: "agent", chatSessionId: sessionId } },
+    });
+    Object.assign(home.runtime, { sessionToolUse: activity });
+    const noteRemoteWork = vi.fn();
+    Object.assign(home.runtime.agentChatService, { noteRemoteWork, permissionLevelOf: vi.fn(), remoteTurnIdOf: vi.fn() });
+    locateChat.mockResolvedValue({ runtime: home.runtime });
+    const call = (domain: string, action: string) => home.handler({
+      jsonrpc: "2.0", id: 1, method: "machines.call",
+      params: {
+        machine: machine.name, scope: { kind: "anyProject" },
+        request: { method: "ade/actions/call", params: {
+          name: "run_ade_action", arguments: { domain, action, args: { remoteWork: { sync: "none" } } },
+        } },
+      },
+    });
+    try {
+      await home.init;
+      for (const domain of ["android_emulator", "mac_desktop", "app_control", "ios_simulator"]) {
+        await call(domain, "getStatus");
+      }
+      expect(bridgeCall).toHaveBeenCalledTimes(4);
+      // Neither a transient flash while sending, nor a persisted remote device pin.
+      expect(onChanged).not.toHaveBeenCalled();
+      expect(noteRemoteWork).not.toHaveBeenCalled();
+      await call("android_emulator", "tap");
+      expect(activity.forSession({ id: sessionId, runtimeState: "running" })).toMatchObject([
+        { tool: "android-emulator", machineKey: machine.machineKey },
+      ]);
+      expect(noteRemoteWork).toHaveBeenCalledWith(expect.objectContaining({ sessionId, usesAndroidEmulator: true }));
+    } finally {
+      home.handler.dispose();
+    }
   });
 
   it("deletes a chat's code on another machine by its id as that chat, and only for it, a chat above it, or the person", async () => {
