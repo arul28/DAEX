@@ -7,10 +7,12 @@ import {
   type SetSessionLeadArgs,
 } from "../../../shared/lead";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
-import { crewWaitsForLine, leadWaitsForLine } from "../../../shared/leadRestLine";
-import { isSessionSnoozed } from "../../../shared/sessionCanonicalState";
-import { scheduledWakeState } from "../../../shared/sessionStatusPresentation";
-import { staysWithSpawner, subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
+import {
+  deriveLeadOperationalState,
+  type LeadOperationalLiveContext,
+  type LeadOperationalState,
+} from "../../../shared/leadOperationalState";
+import { staysWithSpawner, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type {
   LaneSummary,
   OpenProjectBinding,
@@ -19,11 +21,6 @@ import type {
 import { plainErrorText } from "../../lib/plainError";
 import { primarySessionLabel } from "../../lib/sessions";
 import { isStructurallyEqual } from "../../lib/stableIdentity";
-import {
-  canonicalInputFromSummary,
-  sessionCanonicalUiState,
-  sessionNeedsYou,
-} from "../../lib/terminalAttention";
 import {
   subscribeAdeCloudLaneComputers,
   adeCloudLaneComputersNow,
@@ -528,27 +525,7 @@ export function childIndexOfMachines(slices: Readonly<Record<string, Pick<LeadCr
   return index;
 }
 
-export type LeadCrewSummary = {
-  isLeadRunning: boolean;
-  /** Child chats at work, in any lane, and the subagents running inside the Lead's own session. One that only waits is not at work. */
-  activeCrewCount: number;
-  totalCrewCount: number;
-  /** The child chats among the active crew. */
-  activeThreads: readonly TerminalSessionSummary[];
-  /** The first child chat that waits for the person and has no card in the Lead's own thread. */
-  waitingThread: TerminalSessionSummary | null;
-  /** How many such child chats there are. */
-  waitingThreadCount: number;
-  needsYou: boolean;
-  /** Something failed and nobody works on: a crew at work outranks an old failure. */
-  hasFailed: boolean;
-  /** At rest with nothing left to do. */
-  isDone: boolean;
-  /** It, or a child of it, is parked on a scheduled wake or only watches a pull request or a monitor. */
-  isWaiting: boolean;
-  /** What it waits for then, in words; null when there is nothing to name. */
-  waitsFor: string | null;
-};
+export type LeadCrewSummary = LeadOperationalState;
 
 /** What a chat that needs the person asks, in its agent's own words. */
 export function askWordsOf(session: Pick<TerminalSessionSummary, "attentionMessage" | "signInNeeded">): string {
@@ -556,79 +533,20 @@ export function askWordsOf(session: Pick<TerminalSessionSummary, "attentionMessa
 }
 
 /**
- * One reading of a Lead and its crew for every place that shows it. What it
- * says is ranked: needs you, then at work, then failed. `live` is what an open
- * chat pane knows before the session list does.
+ * One reading of a Lead and its crew for every place that shows it, backed by
+ * the shared `deriveLeadOperationalState` engine so sidebar, tooltip, header,
+ * and thread footer cannot disagree.
  */
 export function summarizeLeadCrew(
   lead: TerminalSessionSummary | null,
   children: readonly TerminalSessionSummary[],
   nowMs: number,
-  live: {
-    isTurnRunning?: boolean;
-    needsInput?: boolean;
-    nativeSubagentCount?: number;
-    /** The child chats whose card the Lead's own thread shows. */
-    shownCardIds?: ReadonlySet<string>;
-  } = {},
+  live: Omit<LeadOperationalLiveContext, "labelForSession"> = {},
 ): LeadCrewSummary {
-  const leadInput = lead ? canonicalInputFromSummary(lead, nowMs) : null;
-  const leadState = leadInput ? sessionCanonicalUiState(leadInput) : null;
-  const phase = leadState?.phase ?? null;
-  // The canonical phase calls a watch on a pull request or a monitor `running` too.
-  const watching = leadState?.liveness === "pr_watch" || leadState?.liveness === "monitoring";
-  const isLeadRunning = live.isTurnRunning
-    ?? ((phase === "running" || phase === "starting") && !watching);
-
-  const activeThreads: TerminalSessionSummary[] = [];
-  const restingThreads: TerminalSessionSummary[] = [];
-  let waitingThread: TerminalSessionSummary | null = null;
-  let waitingThreadCount = 0;
-  let anyWaiting = false;
-  let anyFailed = phase === "failed";
-  for (const child of children) {
-    const input = canonicalInputFromSummary(child, nowMs);
-    const { phase: childPhase, liveness } = sessionCanonicalUiState(input);
-    if (childPhase === "needs_you" || sessionNeedsYou(input)) {
-      anyWaiting = true;
-      if (live.shownCardIds?.has(child.id)) continue;
-      waitingThread ??= child;
-      waitingThreadCount += 1;
-      continue;
-    }
-    if (childPhase === "failed") anyFailed = true;
-    // `stale` is none: its turn or its background job has said nothing for hours.
-    if ((childPhase === "running" || childPhase === "starting") && liveness !== "pr_watch" && liveness !== "monitoring") {
-      activeThreads.push(child);
-    } else if (subagentKeepsParentBusy(child, nowMs)) {
-      restingThreads.push(child);
-    }
-  }
-
-  const activeCrewCount = activeThreads.length + (live.nativeSubagentCount ?? 0);
-  const atWork = isLeadRunning || activeCrewCount > 0;
-  const needsYou = live.needsInput === true
-    || anyWaiting
-    || phase === "needs_you"
-    || Boolean(leadInput && sessionNeedsYou(leadInput));
-  const hasFailed = anyFailed && !needsYou && !atWork;
-  const isWaiting = lead != null && !isLeadRunning
-    && (watching || restingThreads.length > 0 || isSessionSnoozed(lead, nowMs) || scheduledWakeState(lead.nextWakeAt, nowMs) === "pending");
-  return {
-    isLeadRunning,
-    activeCrewCount,
-    totalCrewCount: children.length,
-    activeThreads,
-    waitingThread,
-    waitingThreadCount,
-    needsYou,
-    hasFailed,
-    isDone: !atWork && !needsYou && !hasFailed && !isWaiting
-      && (phase === "ready" || phase === "idle" || phase === "ended"),
-    isWaiting,
-    waitsFor: (lead && leadWaitsForLine(lead, nowMs)) ?? crewWaitsForLine(restingThreads, nowMs)
-      ?? (leadState?.liveness === "monitoring" ? "Waiting for a background job" : null),
-  };
+  return deriveLeadOperationalState(lead, children, nowMs, {
+    ...live,
+    labelForSession: primarySessionLabel,
+  });
 }
 
 /* ── Cross-lane / cross-machine Lead crew discovery (store reads only, zero polling) ── */

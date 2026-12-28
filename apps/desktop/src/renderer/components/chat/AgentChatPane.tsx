@@ -26837,64 +26837,93 @@ function AgentChatPaneContent({
       ? selectedSubagentSnapshots
         .filter((snapshot) => snapshot.status === "running" && !snapshot.standby && !snapshot.childSessionId
           && !isBackgroundShellCommand({ taskType: snapshot.taskType, agentType: snapshot.agentType, description: snapshot.description }))
-        .map((snapshot) => snapshot.description)
+        .map((snapshot) => ({
+          id: snapshot.taskId,
+          name: snapshot.description?.trim() || "Helper",
+        }))
       : []),
     [nativeSubagentsCanRun, selectedSubagentSnapshots],
   ), isStructurallyEqual);
-  const chatLeadStatus = useChatLeadStatus({
-    sessionId: selectedSessionId,
-    binding: chatRuntimePin,
-    rootPath: projectRoot,
-    isLeadTurnRunning: Boolean(selectedSessionId && turnActiveBySession[selectedSessionId] === true),
-    leadNeedsInput: selectedLeadNeedsInput,
-    nativeSubagentCount: runningNativeSubagents.length,
-    shownCardIds: waitingSubagentKeys,
-  });
-  // A send still starting, an optimistically-closed card answer in flight, or a
-  // launch whose agent just started shows the live working indicator unless the
-  // waking line already says what it waits for.
-  const showsWorkingTurn = (turnActive || launchStartingFirstTurn || closingInputStartedAtMs != null || (sendStarting && !cloudWakingSince && !cloudQueueWait))
-    && selectedSession?.status !== "ended";
-  // A Lead's one working line, for itself and its crew. A card that waits on
-  // the person says what is needed, so nothing claims to work above it.
-  const {
-    lead: chatLead,
-    activeCrewCount: chatLeadCrewCount,
-    waitingThread: chatLeadWaitingThread,
-    waitingThreadCount: chatLeadWaitingThreadCount,
-    waitingThreadBinding: chatLeadWaitingThreadBinding,
-    crewProgress: chatLeadCrewProgress,
-    waitsFor: chatLeadWaitsFor,
-  } = chatLeadStatus;
-  const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
-  // At rest, with a crew or a watch: the line says what the Lead waits for.
-  const showsLeadWaiting = !chatComputerAway
-    && (chatLeadStatus.isWaiting || (chatLeadStatus.isDone && chatLeadStatus.totalCrewCount > 0));
+  const runningMonitorLabel = useMemo(() => {
+    const running = selectedBackgroundItems.find((item) => item.status === "running");
+    return running ? (running.reason?.trim() || running.title?.trim() || null) : null;
+  }, [selectedBackgroundItems]);
   // A manual compaction may have neither a usage sample nor a streaming turn.
   const leadCompacting = useMemo(() => {
-    if (!chatLead || chatComputerAway || selectedSession?.status === "ended") return false;
+    if (chatComputerAway || selectedSession?.status === "ended") return false;
     for (let index = selectedEventsForDisplay.length - 1; index >= 0; index--) {
       const event = selectedEventsForDisplay[index]!.event;
       if (event.type === "context_compact" || event.type === "codex_context_compaction") return event.state === "started";
       if (event.type === "done" || (event.type === "status" && event.turnStatus === "started")) return false;
     }
     return false;
-  }, [chatLead, chatComputerAway, selectedSession?.status, selectedEventsForDisplay]);
+  }, [chatComputerAway, selectedSession?.status, selectedEventsForDisplay]);
+  // A send still starting, an optimistically-closed card answer in flight, or a
+  // launch whose agent just started shows the live working indicator unless the
+  // waking line already says what it waits for.
+  const showsWorkingTurn = (turnActive || launchStartingFirstTurn || closingInputStartedAtMs != null || (sendStarting && !cloudWakingSince && !cloudQueueWait))
+    && selectedSession?.status !== "ended";
+  const chatLeadStatus = useChatLeadStatus({
+    sessionId: selectedSessionId,
+    binding: chatRuntimePin,
+    rootPath: projectRoot,
+    isLeadTurnRunning: showsWorkingTurn,
+    compacting: leadCompacting,
+    leadNeedsInput: selectedLeadNeedsInput,
+    nativeSubagents: runningNativeSubagents,
+    shownCardIds: waitingSubagentKeys,
+    scheduledWork: selectedScheduleItems,
+    scheduledWorkPaused: effectiveSelectedSession?.scheduledWorkPaused === true,
+    runningMonitorLabel,
+  });
+  const {
+    lead: chatLead,
+    activeCrewCount: chatLeadCrewCount,
+    activeHelpers: chatLeadActiveHelpers,
+    crewActivityLine: chatLeadCrewActivityLine,
+    waitingThread: chatLeadWaitingThread,
+    waitingThreadCount: chatLeadWaitingThreadCount,
+    waitingThreadBinding: chatLeadWaitingThreadBinding,
+    failedThread: chatLeadFailedThread,
+    failedThreadBinding: chatLeadFailedThreadBinding,
+    unresolvedFailedThreads: chatLeadUnresolvedFailedThreads,
+    leadOwnFailed: chatLeadOwnFailed,
+    hasFailed: chatLeadHasFailed,
+    leadActivityBucket: chatLeadActivityBucket,
+    isLeadBackgroundWorking: chatLeadBackgroundWorking,
+    passiveWait: chatLeadPassiveWait,
+    handingOff: chatLeadHandingOff,
+  } = chatLeadStatus;
   const showsLeadWorking = chatLead != null
     && (!selectedLeadNeedsInput || chatLeadWaitingThread != null)
-    && (leadCompacting || showsWorkingTurn || chatLeadCrewCount > 0 || chatLeadWaitingThread != null || showsLeadWaiting);
-  const activeManagedTitles = useStableIdentity(chatLeadStatus.activeManagedTitles, isStructurallyEqual);
+    && (
+      leadCompacting
+      || showsWorkingTurn
+      || chatLeadBackgroundWorking
+      || chatLeadCrewCount > 0
+      || chatLeadHandingOff
+      || chatLeadWaitingThread != null
+      || (!chatComputerAway && (chatLeadHasFailed || chatLeadPassiveWait != null))
+    );
   const waitingThreadId = chatLeadWaitingThread?.id ?? null;
   const waitingThreadLaneId = chatLeadWaitingThread?.laneId ?? null;
   const waitingThreadTitle = chatLeadWaitingThread ? primarySessionLabel(chatLeadWaitingThread) : null;
   const waitingThreadAsks = chatLeadWaitingThread ? askWordsOf(chatLeadWaitingThread) : "";
+  const failedThreadId = chatLeadFailedThread?.id ?? null;
+  const failedThreadLaneId = chatLeadFailedThread?.laneId ?? null;
+  const failedThreadTitle = chatLeadFailedThread ? primarySessionLabel(chatLeadFailedThread) : null;
+  const failedCount = chatLeadUnresolvedFailedThreads.length;
   const leadWorkingInfo = useMemo<LeadWorkingInfo | null>(() => (chatLead && showsLeadWorking ? {
     lead: chatLead,
     seed: selectedSession?.title?.trim() || selectedSessionId || "lead",
-    statusNote: chatLeadStatusNote,
-    subagentLabels: runningNativeSubagents,
-    threadTitles: activeManagedTitles,
-    crewProgress: chatLeadCrewProgress,
+    leadAtWork: showsWorkingTurn,
+    leadBackgroundWorking: chatLeadBackgroundWorking,
+    compacting: leadCompacting,
+    leadActivityBucket: chatLeadActivityBucket,
+    activeCrewCount: chatLeadCrewCount,
+    activeHelpers: chatLeadActiveHelpers,
+    crewActivityLine: chatLeadCrewActivityLine,
+    handingOff: chatLeadHandingOff,
     waitingThread: waitingThreadId && waitingThreadTitle
       ? {
           title: waitingThreadTitle,
@@ -26909,11 +26938,54 @@ function AgentChatPaneContent({
           },
         }
       : null,
-    leadAtWork: showsWorkingTurn,
-    compacting: leadCompacting,
-    waitsFor: chatLeadWaitsFor,
+    failure: chatLeadHasFailed
+      ? {
+          ownFailed: chatLeadOwnFailed,
+          failedCount,
+          firstThreadTitle: failedThreadTitle,
+          onOpenFirst: failedThreadId
+            ? () => {
+                const targetBinding = chatLeadFailedThreadBinding
+                  ?? Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
+                    .find((slice) => slice.sessions.some((s) => s.id === failedThreadId))?.binding
+                  ?? null;
+                navigateToSpawnedChat(failedThreadId, failedThreadLaneId, targetBinding);
+              }
+            : undefined,
+        }
+      : null,
+    passiveWait: chatComputerAway ? null : chatLeadPassiveWait,
     onOpenManaging: openChatActionsPane,
-  } : null), [leadCompacting, chatLeadWaitsFor, showsWorkingTurn, activeManagedTitles, chatLead, chatLeadCrewProgress, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadAsks, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [
+    chatComputerAway,
+    chatLead,
+    chatLeadActiveHelpers,
+    chatLeadActivityBucket,
+    chatLeadBackgroundWorking,
+    chatLeadCrewActivityLine,
+    chatLeadCrewCount,
+    chatLeadFailedThreadBinding,
+    chatLeadHandingOff,
+    chatLeadHasFailed,
+    chatLeadOwnFailed,
+    chatLeadPassiveWait,
+    chatLeadWaitingThreadBinding,
+    chatLeadWaitingThreadCount,
+    failedCount,
+    failedThreadId,
+    failedThreadLaneId,
+    failedThreadTitle,
+    leadCompacting,
+    openChatActionsPane,
+    selectedSession?.title,
+    selectedSessionId,
+    showsLeadWorking,
+    showsWorkingTurn,
+    waitingThreadAsks,
+    waitingThreadId,
+    waitingThreadLaneId,
+    waitingThreadTitle,
+  ]);
 
   // The chat reads as a Lead before the backend answers; its promotion card stays until then.
   const [promotingLeadId, setPromotingLeadId] = useState<string | null>(null);

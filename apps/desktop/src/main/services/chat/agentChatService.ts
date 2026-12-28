@@ -7588,6 +7588,7 @@ type ManagedChatSession = {
    * copy and every read path handles a stale marker itself.
    */
   turnFailureMarked: boolean;
+  lastTurnFailedAtIso?: string | null;
   /**
    * The newest turn ended `interrupted` (a Stop, every provider), so the
    * resting row reads Stopped, not Done. Set by that `done`, cleared when the
@@ -31924,7 +31925,11 @@ export function createAgentChatService(args: {
 
   const markSessionIdleWithFreshCache = (managed: ManagedChatSession): void => {
     const turnStartedAt = managed.session.currentTurnStartedAt;
-    const idleAt = nowIso();
+    // Keep `idleSinceAt` aligned with `lastTurnFailedAt` when a failed turn
+    // settles so same-turn teardown never makes `chatIdleSinceAt > lastTurnFailedAt`.
+    const idleAt = managed.turnFailureMarked && managed.lastTurnFailedAtIso
+      ? managed.lastTurnFailedAtIso
+      : nowIso();
     setSessionIdle(managed, { idleSinceAt: idleAt });
     maybeRefreshIdleStatusLine(managed, turnStartedAt);
     if (turnStartedAt && !lastTurnWasStopped(managed)) {
@@ -36862,7 +36867,16 @@ export function createAgentChatService(args: {
       };
       if (normalizedEvent.status === "failed") {
         managed.turnFailureMarked = true;
-        writeTurnVerdict(() => sessionService.markLastTurnFailed(managed.session.id));
+        const idleMs = managed.session.idleSinceAt ? Date.parse(managed.session.idleSinceAt) : Number.NaN;
+        const lastActivityMs = managed.session.lastActivityAt ? Date.parse(managed.session.lastActivityAt) : Number.NaN;
+        const floorMs = Math.max(
+          Date.now(),
+          Number.isFinite(idleMs) ? idleMs : 0,
+          Number.isFinite(lastActivityMs) ? lastActivityMs : 0,
+        );
+        const failedAtIso = new Date(floorMs).toISOString();
+        managed.lastTurnFailedAtIso = failedAtIso;
+        writeTurnVerdict(() => sessionService.markLastTurnFailed(managed.session.id, failedAtIso));
         if (turnsBlockedOnSignIn.delete(managed.session.id) && !hasLivePendingInput(managed)) {
           signInAttentionRaised.add(managed.session.id);
           writeTurnVerdict(() => sessionService.requestAttention(
@@ -36884,6 +36898,7 @@ export function createAgentChatService(args: {
         // the session-changed broadcast it would emit.
         if (normalizedEvent.status === "completed" || managed.turnFailureMarked) {
           managed.turnFailureMarked = false;
+          managed.lastTurnFailedAtIso = null;
           writeTurnVerdict(() => sessionService.clearLastTurnFailed(managed.session.id, {
             wakeSnoozed: doneFinishedWork(normalizedEvent),
           }));
@@ -98804,6 +98819,7 @@ export function createAgentChatService(args: {
       .recordsForSession(row.id)
       .map((record): RuntimeProcessSummary => ({ pid: record.pid, startedAt: record.createdAt }));
     let nextWakeAt: string | null = null;
+    let nextWakePurpose: string | null = null;
     let scheduledWorkPaused = false;
     let scheduledWork: AgentChatScheduledWorkItem[] = [];
     try {
@@ -98811,8 +98827,10 @@ export function createAgentChatService(args: {
       const sessionSchedules = scheduledWorkScheduler?.list(row.id) ?? [];
       // ADE's own resume after a restart is not a wake the user scheduled: the
       // Work row shows no wake time and the drawer no Schedule row for it.
-      const next = scheduledWorkScheduler?.nextWakeAt(row.id, scheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
+      const nextInfo = scheduledWorkScheduler?.nextWakeInfo?.(row.id, scheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
+      const next = nextInfo ? nextInfo.wakeAt : (scheduledWorkScheduler?.nextWakeAt(row.id, scheduledWorkPaused, isUpdateResumeScheduledWork) ?? null);
       nextWakeAt = next == null ? null : new Date(next).toISOString();
+      nextWakePurpose = nextInfo?.purpose ?? null;
       scheduledWorkPaused =
         scheduledWorkNeedsResume(row.id)
         || scheduledWorkPaused;
@@ -99072,6 +99090,7 @@ export function createAgentChatService(args: {
       summary: row.summary ?? null,
       ...(provider === "claude" ? { claudeTag } : {}),
       nextWakeAt,
+      ...(nextWakePurpose ? { nextWakePurpose } : {}),
       ...(usageLimitParkedUntil ? { usageLimitParkedUntil } : {}),
       usageLimitResume,
       autoContinueAtUsageLimit: sessionAutoContinueAtUsageLimit(liveSession ?? persisted),
@@ -99537,6 +99556,7 @@ export function createAgentChatService(args: {
       const activeBackgroundTaskCount = totalBackgroundWork(backgroundWork);
       const activePrWatch = scope.activePrWatch(row.id);
       let nextWakeAt: string | null = null;
+      let nextWakePurpose: string | null = null;
       let usageLimitResume: AgentChatUsageLimitResume | null = null;
       try {
         if (activePrWatch && status !== "active" && !awaitingInput) {
@@ -99546,8 +99566,10 @@ export function createAgentChatService(args: {
             pendingResume ? toScheduledWorkItem(pendingResume) : undefined,
           );
         }
-        const next = scheduledWorkScheduler?.nextWakeAt(row.id, globalScheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
+        const nextInfo = scheduledWorkScheduler?.nextWakeInfo?.(row.id, globalScheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
+        const next = nextInfo ? nextInfo.wakeAt : (scheduledWorkScheduler?.nextWakeAt(row.id, globalScheduledWorkPaused, isUpdateResumeScheduledWork) ?? null);
         nextWakeAt = next == null ? null : new Date(next).toISOString();
+        nextWakePurpose = nextInfo?.purpose ?? null;
       } catch (error) {
         logger.warn("agent_chat.scheduled_work_summary_failed", {
           sessionId: row.id,
@@ -99588,6 +99610,7 @@ export function createAgentChatService(args: {
           ? { backgroundWork, backgroundWorkSince: runtimeBackgroundWorkSince(liveManaged?.runtime ?? null) }
           : {}),
         nextWakeAt,
+        ...(nextWakePurpose ? { nextWakePurpose } : {}),
         ...(usageLimitResume ? { usageLimitResume } : {}),
         toolUse,
         ...projectLiveTurnSummaryFields(row.id, liveSession, liveManaged),

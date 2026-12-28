@@ -5,6 +5,7 @@ import {
   UPDATE_RESUME_SCHEDULED_WORK_SOURCE,
 } from "../../../shared/chatAutoResume";
 import { BRAND } from "../../../shared/brand";
+import { normalizeWakePurpose } from "../../../shared/leadOperationalState";
 import { MADE_ELSEWHERE_OUTCOME_SUMMARY, type TimersStartedHere } from "./timersStartedHere";
 import { readRecord } from "../../../shared/guards";
 
@@ -490,6 +491,12 @@ export type ChatScheduledWorkScheduler = {
     globallyPaused?: boolean,
     skip?: (schedule: ChatScheduledWorkRecord) => boolean,
   ): number | null;
+  /** Earliest fire time and its human-readable reason/purpose, when known. */
+  nextWakeInfo?(
+    sessionId: string,
+    globallyPaused?: boolean,
+    skip?: (schedule: ChatScheduledWorkRecord) => boolean,
+  ): { wakeAt: number; purpose: string | null } | null;
   /** `nextWakeAt` of every session that has one, in one pass over the schedules. */
   nextWakeTimes(globallyPaused?: boolean, skip?: (schedule: ChatScheduledWorkRecord) => boolean): Map<string, number>;
   claimNativeFire(sessionId: string, turnId: string, scheduleId?: string): ChatScheduledWorkRecord | null;
@@ -2141,6 +2148,23 @@ export function createChatScheduledWorkScheduler(
         if (wakeAt != null) next = next == null ? wakeAt : Math.min(next, wakeAt);
       }
       return next;
+    },
+
+    nextWakeInfo(sessionId, globallyPaused = options.isGlobalPaused(), skip): { wakeAt: number; purpose: string | null } | null {
+      if (globallyPaused || pausedSessionIds.has(sessionId)) return null;
+      let best: { wakeAt: number; purpose: string | null } | null = null;
+      for (const schedule of schedules.values()) {
+        if (schedule.sessionId !== sessionId) continue;
+        const wakeAt = wakeTimeOf(schedule, skip);
+        if (wakeAt == null) continue;
+        if (!best || wakeAt < best.wakeAt) {
+          const rawPrompt = schedule.prompt?.trim();
+          const promptFallback = rawPrompt && !rawPrompt.startsWith("/") ? normalizeWakePurpose(rawPrompt) : null;
+          const purpose = normalizeWakePurpose(schedule.reason) ?? promptFallback;
+          best = { wakeAt, purpose };
+        }
+      }
+      return best;
     },
 
     nextWakeTimes(globallyPaused = options.isGlobalPaused(), skip): Map<string, number> {

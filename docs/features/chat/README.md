@@ -50,7 +50,7 @@ files are listed in the provider docs; renderer chat files in
 | `shared/chatSessionRuntimeProjection.ts`, `shared/titleDelimiters.ts` | The Work-row fields a chat's live state decides; the one cleanup for every chat and CLI title. |
 | `main/services/chat/agentCliWakes.ts`, `agentCliTyping.ts`, `main/services/pty/cliStatusInspector.ts` | Wakes and typed text for tracked agent CLIs; idle-terminal check. |
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `missedLeadReports.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
-| `shared/lead.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom working footer, mirrored child cards, Delete Lead cleanup, and graduation to permanent Scouts. |
+| `shared/lead.ts`, `shared/leadOperationalState.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), shared operational state (`leadOperationalState.ts`), calm 6-phase Lead turns with bare-icon filled-shape avatar morphs, tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom status line, mirrored child cards, zero-wake Delete Lead cleanup, and graduation to permanent Scouts. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
 | `main/services/chat/chatStorageWait.ts`, `storageEventGate.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, a running agent's events that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
@@ -136,14 +136,23 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   every step** in the chat's menu brings them back. While the provider compacts context,
   the Lead's working line says **Compacting** in either view. A request for input takes
   priority. The transcript keeps the completed reduction or failure and retry. The sponsored line sits last, under the
-  working line. The header
-  shows only avatar + title; active Lead or crew work displays a compact animated working
-  footer above the composer (`LeadWorkingFooter`): one short phrase from the Lead's concrete
-  step, its `statusNote`, the active crew's latest reported phase or a count of working
-  threads. A quiet wake can update this line without adding a reply. Three dots after it move (CSS only, opacity only, still under reduced motion) while the Lead or its
-  crew works; with nothing at work there are none and the line says what the Lead waits for
-  ("Waiting for PR #12"). A child that only waits (a timer, a pull request, a monitor) is not at work
-  and not in the count (`summarizeLeadCrew`). A Lead gets an automatic status line after its opening turn too.
+  working line. The header shows only avatar + title; operational state is derived once in
+  `shared/leadOperationalState.ts` and shared by the sidebar shelf, tooltips, thread status
+  line (`LeadWorkingFooter`), web client, and iOS. During a Lead's own turn, the filled Lead
+  avatar morphs cleanly (zero outline tracing or sweeping highlights) into a bare Lead-colored
+  icon representing one of six calm phases (`Thinking`, `Checking`, `Editing`, `Testing`,
+  `Reviewing`, `Delegating`, plus `Compacting`/`Retrying`), with live elapsed time, optional
+  `· N helpers` / `· N failed` indicators, and expandable tool details on click. When the Lead
+  is idle while helpers actively work, the filled Lead avatar stays visible beside a single
+  steady aggregate (`4 agents working · 2 testing, 1 editing, 1 reviewing`, or `<Name> · <activity>`
+  for one) with waiting counts separated (`· M waiting`) and stepped opacity dots (still under
+  reduced motion). Pure passive waiting (PR watches, scheduled checks with purpose + next time
+  like `Checking Apple review at 1:32 PM`, or running monitors) renders a quiet static icon with
+  no busy animation; a truly idle Lead removes the status line completely. Historical child
+  failures recovered by subsequent Lead turns never leave the Lead red, while genuine unresolved
+  failures and needs-you approvals remain visible and consistent across sidebar and thread.
+  Delete Lead (`resolveLeadSourcesForDelete`) strictly verifies the Lead's own computer while
+  degrading unrelated unreachable/unavailable non-owner Cloud boxes to `off` without waking them.
 - **What it says at rest:** `leadRestLine` (`shared/leadRestLine.ts`) is read when the row is saved or uploaded, not when
   the Lead last wrote: "Needs you", "Waiting for N threads", what it waits for, or "Done" without a note. It is saved in
   its own field (`restLine`) beside the Lead's own words (`statusNote`), which a restore gives back unchanged. Only the

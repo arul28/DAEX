@@ -17,7 +17,7 @@ import { Dialog } from "../ui/dialog";
 import { LeadAvatar } from "./LeadAvatar";
 import { chatKey, leadAttempt, leadProgress } from "./deleteLeadAttempt";
 import {
-  buildLeadLaneRows, isTerminal, leadSources, parentOf, readLeadSource, requireSource,
+  buildLeadLaneRows, isTerminal, leadSources, parentOf, readLeadSource, requireSource, resolveLeadSourcesForDelete,
   type LeadLaneRow, type LeadSource,
 } from "./deleteLeadPlan";
 
@@ -75,27 +75,20 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
     const open = async () => {
       await Promise.resolve();
       if (cancelled) return;
-      const original = current();
-      const owner = original.find((source) => source.pin.key === pin?.key);
-      if (!owner || owner.state === "off") throw new Error("The Lead's computer isn't connected.");
       let leadMissingFromLiveOwner = false;
-      const result = await Promise.all(original.map(async (source) => {
-        if (source.state === "off") return source;
-        const read = await readLeadSource(source, current);
-        if (source.state === "live") {
-          const liveIds = new Set(read.answer.map((item) => item.id));
-          for (const cached of source.sessions) {
-            if (!liveIds.has(cached.id)) {
-              cancelCrossMachineOptimisticChatSession(source.pin, cached.id);
-            }
-          }
-          if (source.pin.key === pin?.key && !liveIds.has(session.id)) {
-            cancelCrossMachineOptimisticChatSession(source.pin, session.id);
-            leadMissingFromLiveOwner = true;
+      const result = await resolveLeadSourcesForDelete(pin, current, readLeadSource, (source, answer) => {
+        if (source.state !== "live") return;
+        const liveIds = new Set(answer.map((item) => item.id));
+        for (const cached of source.sessions) {
+          if (!liveIds.has(cached.id)) {
+            cancelCrossMachineOptimisticChatSession(source.pin, cached.id);
           }
         }
-        return read.source;
-      }));
+        if (source.pin.key === pin?.key && !liveIds.has(session.id)) {
+          cancelCrossMachineOptimisticChatSession(source.pin, session.id);
+          leadMissingFromLiveOwner = true;
+        }
+      });
       if (cancelled) return;
       if (leadMissingFromLiveOwner) {
         setAlreadyDeleted(true);
@@ -249,7 +242,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       done,
       chats,
       error: errors[row.key],
-      computer: source.cloud ? BRAND.CLOUD_NAME : source.name + (source.state === "off" ? ", off" : ""),
+      computer: (source.cloud ? BRAND.CLOUD_NAME : source.name) + (source.state === "off" ? ", off" : ""),
     };
     return { ...state, target: { ...state.target, leadDetails } };
   });

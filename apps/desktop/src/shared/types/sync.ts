@@ -1521,6 +1521,8 @@ export type SyncRosterChat = {
    * Optional: older hosts omit it.
    */
   nextWakeAt?: string | null;
+  /** Short human-readable purpose of the next scheduled wake, when known. Optional: older hosts omit it. */
+  nextWakePurpose?: string | null;
   /**
    * Agent chats only (`chatLogV2` hosts): the chat's durable envelope
    * `sequence` high-water and `historyGeneration`, so a client can tell which
