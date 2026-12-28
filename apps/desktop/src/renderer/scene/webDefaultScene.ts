@@ -37,11 +37,13 @@ const SHOW_AFTER = { minDelayMs: 0, maxWaitMs: 1_500 };
 
 type Connection = EventTarget & { saveData?: boolean };
 
-let state: WebDefaultPictureState = "pending";
-// Held so the decoded file stays in the browser's image cache.
+// Null until something reads it: the first render must already know whether a picture is coming.
+let state: WebDefaultPictureState | null = null;
+// The picture on show, held so the decoded file stays in the browser's image cache.
 let decoded: HTMLImageElement | null = null;
 let cancelWork: (() => void) | null = null;
 let stopWatching: (() => void) | null = null;
+let surfaces = 0;
 const listeners = new Set<() => void>();
 
 function connection(): Connection | undefined {
@@ -75,8 +77,8 @@ function startLoad(): () => void {
       void image.decode().then(
         () => {
           if (!live) return;
-          decoded = image;
           cancelStep = scheduleAfterIdleAndTyping(() => {
+            decoded = image;
             cancelWork = null;
             setState("shown");
           }, SHOW_AFTER);
@@ -120,18 +122,32 @@ function watch(): () => void {
   };
 }
 
-/** `useSyncExternalStore` pair. The first subscriber starts the work and the last one to leave stops it. */
-export function subscribeWebDefaultPicture(listener: () => void): () => void {
+/** Hears about the picture without asking for it (the document's own attributes). */
+export function observeWebDefaultPicture(listener: () => void): () => void {
   listeners.add(listener);
-  stopWatching ??= watch();
   return () => {
     listeners.delete(listener);
-    if (listeners.size > 0) return;
+  };
+}
+
+/**
+ * For a surface that draws the picture: the first one starts the load and the
+ * last one to leave stops it. The sign-in page draws a picture of its own and
+ * has no such surface, so it does not fetch this one.
+ */
+export function subscribeWebDefaultPicture(listener: () => void): () => void {
+  const stopObserving = observeWebDefaultPicture(listener);
+  surfaces += 1;
+  stopWatching ??= watch();
+  return () => {
+    stopObserving();
+    surfaces -= 1;
+    if (surfaces > 0) return;
     stopWatching?.();
     stopWatching = null;
   };
 }
 
 export function readWebDefaultPicture(): WebDefaultPictureState {
-  return state;
+  return (state ??= pictureWanted() ? "pending" : "off");
 }

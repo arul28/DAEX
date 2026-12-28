@@ -209,6 +209,9 @@ composer lead the first paint.
 - The default keeps the theme's own colours: no palette sample, and the accent
   does not change after the first paint.
 - In a light theme the veil is 78%, because dark ink sits straight on the sky.
+  When the person changes another detail, 60% (the slider's end) is stored.
+- The sign-in page has its own picture, so only a surface that draws the scene
+  starts this load (`observeOnly` in `useActiveScene`).
 - The web client has no live blur over a picture (`html[data-scene-flat]`):
   cards and dialogs use a more opaque tint, and a transcript keeps its flat
   canvas. A picture the person chose follows the same rule.

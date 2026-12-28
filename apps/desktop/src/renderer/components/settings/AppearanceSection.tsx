@@ -18,7 +18,7 @@ import {
   type InterfaceMonoFont,
   type InterfaceSansFont,
 } from "../../state/appStore";
-import { DEFAULT_SCENE_PREFERENCES, defaultScenePreferences, type SceneShuffleEvery, type SceneTexture } from "../../scene/scenePreferences";
+import { DEFAULT_SCENE_PREFERENCES, defaultScenePreferences, isWebDefaultScene, type SceneShuffleEvery, type SceneTexture } from "../../scene/scenePreferences";
 import { usePageKeydown } from "../app/usePageKeydown";
 import {
   ADE_THEME_FAMILIES,
@@ -163,10 +163,12 @@ export function AppearanceSection() {
   const resetAll = () => {
     resetThemeAndChatFontDefaults();
     // Resetting is a choice, so it is kept as is on reload rather than read as the untouched default.
+    // The web client's default is the untouched one, with its own loader and light-theme veil.
+    const scene = defaultScenePreferences();
     setInterfacePreferences({
       sansFont: "geist",
       monoFont: "jetbrains",
-      scene: { ...defaultScenePreferences(), choiceMade: true },
+      scene: { ...scene, choiceMade: !isWebDefaultScene(scene) },
     });
   };
 
@@ -481,6 +483,8 @@ function BackgroundPicker() {
   const hiDpi = useSyncExternalStore(subscribeHiDpi, readHiDpi);
   const screen = useScreenPixels();
   const pickedId = scenePrefs.mode === "image" ? scenePrefs.imageId : null;
+  // The veil on screen: the web client's default has a stronger one in a light theme.
+  const dim = active.kind === "image" ? active.dim : scenePrefs.dim;
   const usingPicture = scenePrefs.mode === "image" || scenePrefs.mode === "shuffle";
   const hasMatchedScene =
     scenePrefs.mode === "plain"
@@ -708,8 +712,8 @@ function BackgroundPicker() {
                     min={0}
                     max={60}
                     step={2}
-                    value={scenePrefs.dim}
-                    valueLabel={`${scenePrefs.dim}%`}
+                    value={Math.min(60, dim)}
+                    valueLabel={`${dim}%`}
                     onChange={(dim) => setScene({ dim })}
                   />
                 )}

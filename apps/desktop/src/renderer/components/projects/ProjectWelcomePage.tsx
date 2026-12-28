@@ -74,7 +74,7 @@ import {
 } from "../home/homeProjectPickerModel";
 import { isHomeSendKey } from "../home/homeSendKey";
 import { useAppearanceStore } from "../../state/appearanceStore";
-import { subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
+import { noteComposerTypingActivity, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
   clearFirstRunPreferredProject,
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
@@ -1348,7 +1348,10 @@ export function ProjectWelcomePage() {
                   value={composerDraft}
                   readOnly={composerSendRequested}
                   aria-busy={composerSendRequested}
-                  onChange={(event) => setComposerDraft(event.target.value)}
+                  onChange={(event) => {
+                    noteComposerTypingActivity();
+                    setComposerDraft(event.target.value);
+                  }}
                   onKeyDown={(event) => {
                     if (!isHomeSendKey(event)) return;
                     event.preventDefault();

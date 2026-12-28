@@ -11,14 +11,14 @@
  * `reshuffleScene()` picks again on demand.
  */
 
-import { createContext, useCallback, useContext, useEffect, useSyncExternalStore } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useSyncExternalStore } from "react";
 import { getAppearanceState, useAppearanceStore } from "../state/appearanceStore";
 import { isWebClientMode } from "../lib/webClientMode";
 import { DEFAULT_SCENE_PREFERENCES, isWebDefaultScene, type ScenePreferences, type SceneTexture } from "./scenePreferences";
 import { BUNDLED_SCENES, findBundledScene, isUserSceneId, readScreenPixels, sceneFitsScreen, sceneSrcForScreen, type BundledScene, type ScreenPixels } from "./sceneLibrary";
 import { extractScenePalette, type ScenePalette } from "./scenePalette";
 import { listUserScenes, subscribeUserScenes, userSceneUrl, type UserSceneSummary } from "./userScenes";
-import { readWebDefaultPicture, subscribeWebDefaultPicture, WEB_DEFAULT_LIGHT_DIM, WEB_DEFAULT_PICTURE_POSITION, WEB_DEFAULT_PICTURE_URL } from "./webDefaultScene";
+import { observeWebDefaultPicture, readWebDefaultPicture, subscribeWebDefaultPicture, WEB_DEFAULT_LIGHT_DIM, WEB_DEFAULT_PICTURE_POSITION, WEB_DEFAULT_PICTURE_URL } from "./webDefaultScene";
 
 export type ActiveScene =
   /**
@@ -333,8 +333,11 @@ const subscribeNothing = () => () => {};
  * `untouched` replaces the shipped default for a person who never picked a
  * scene (ADE Web's signed-out page opens on a picture, not the flat
  * background). A scene they chose always wins.
+ *
+ * `observeOnly`: the caller draws no picture, so it does not start the load of
+ * the web client's default one.
  */
-export function useActiveScene(options: { untouched?: ScenePreferences } = {}): ActiveScene {
+export function useActiveScene(options: { untouched?: ScenePreferences; observeOnly?: boolean } = {}): ActiveScene {
   const stored = useAppearanceStore((s) => s.interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES);
   const untouchedDefault = !stored.choiceMade && Boolean(options.untouched);
   const prefs = untouchedDefault && options.untouched ? options.untouched : stored;
@@ -347,7 +350,8 @@ export function useActiveScene(options: { untouched?: ScenePreferences } = {}): 
   // The web client's default picture has its own loader (`webDefaultScene.ts`):
   // the page is `plain` until the file is decoded.
   const webDefault = !own && isWebDefaultScene(prefs);
-  const webPicture = useSyncExternalStore(webDefault ? subscribeWebDefaultPicture : subscribeNothing, readWebDefaultPicture);
+  const subscribeWebPicture = options.observeOnly ? observeWebDefaultPicture : subscribeWebDefaultPicture;
+  const webPicture = useSyncExternalStore(webDefault ? subscribeWebPicture : subscribeNothing, readWebDefaultPicture);
   const lightTheme = useAppearanceStore((s) => s.theme === "light");
   const usesUserLibrary = !own && (prefs.mode === "shuffle" || isUserSceneId(prefs.imageId));
 
@@ -454,8 +458,12 @@ export function useSetScene(): (next: Partial<ScenePreferences>) => void {
   const setInterfacePreferences = useAppearanceStore((s) => s.setInterfacePreferences);
   return useCallback(
     (next) => {
-      const current = getAppearanceState().interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES;
-      setInterfacePreferences({ scene: { ...current, ...next, choiceMade: true } });
+      const { theme, interfacePreferences } = getAppearanceState();
+      const current = interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES;
+      const chosen = { ...current, ...next };
+      // A changed detail (a texture, say) keeps the light veil the web default had, up to the slider's end.
+      if (isWebDefaultScene(current) && isWebDefaultScene(chosen) && theme === "light" && next.dim === undefined) chosen.dim = WEB_DEFAULT_LIGHT_DIM;
+      setInterfacePreferences({ scene: { ...chosen, choiceMade: true } });
     },
     [setInterfacePreferences],
   );
@@ -470,7 +478,7 @@ export function useSetScene(): (next: Partial<ScenePreferences>) => void {
  * opaque tint with no live blur. Mount once, near the root.
  */
 export function useSceneDocumentSync(): ActiveScene {
-  const scene = useActiveScene();
+  const scene = useActiveScene({ observeOnly: true });
   const showingImage = scene.kind === "image" && scene.showImage;
   const picturePending = scene.kind === "plain" && scene.pending === true;
   const shuffleOn = useAppearanceStore((s) => (s.interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES).mode === "shuffle");
@@ -484,7 +492,8 @@ export function useSceneDocumentSync(): ActiveScene {
     root.setAttribute("data-scene", showingImage ? "image" : "gradient");
     return () => root.removeAttribute("data-scene");
   }, [showingImage]);
-  useEffect(() => {
+  // Before the paint, or the wordmark shows for one frame and then goes.
+  useLayoutEffect(() => {
     document.documentElement.toggleAttribute("data-scene-pending", picturePending);
   }, [picturePending]);
   useEffect(() => {
