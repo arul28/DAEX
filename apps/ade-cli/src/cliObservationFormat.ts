@@ -48,7 +48,7 @@ export function truncateCell(value: string, width = 42): string {
   return `${displayPrefixWithinCells(normalized, width - 3)}...`;
 }
 
-export function cell(value: unknown, width = 42): string {
+export function cell(value: unknown, width = 42, elementWidth = 18): string {
   if (value == null) return "";
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (typeof value === "number")
@@ -57,7 +57,7 @@ export function cell(value: unknown, width = 42): string {
   if (Array.isArray(value))
     return truncateCell(
       value
-        .map((entry) => cell(entry, 18))
+        .map((entry) => cell(entry, elementWidth, elementWidth))
         .filter(Boolean)
         .join(", "),
       width,
@@ -85,17 +85,22 @@ export function renderKeyValues(
     ([, value]) => value !== undefined && value !== null && value !== "",
   );
   const labelWidth = Math.max(0, ...rows.map(([label]) => label.length));
-  // An absolute path is the one value a caller copies rather than reads, so it
-  // is never clipped: a truncated artifact path is a path nobody can open.
+  // An absolute path or a proof citation is copied rather than read, so it is
+  // never clipped: a truncated artifact path or `ade-proof://` URI is unusable.
   const isAbsolutePathValue = (value: unknown): boolean =>
     typeof value === "string"
     && (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value));
+  const isUnclippedProofValue = (label: string, value: unknown): boolean =>
+    label === "cite"
+    || label === "cites"
+    || (typeof value === "string" && value.includes("ade-proof://"))
+    || (Array.isArray(value) && value.some((entry) => typeof entry === "string" && entry.includes("ade-proof://")));
   return [
     title,
-    ...rows.map(
-      ([label, value]) =>
-        `${label.padEnd(labelWidth)}  ${cell(value, isAbsolutePathValue(value) || fullLabels.includes(label) ? 4096 : 96)}`,
-    ),
+    ...rows.map(([label, value]) => {
+      const full = isAbsolutePathValue(value) || isUnclippedProofValue(label, value) || fullLabels.includes(label);
+      return `${label.padEnd(labelWidth)}  ${cell(value, full ? 4096 : 96, full ? 4096 : 18)}`;
+    }),
   ].join("\n");
 }
 
