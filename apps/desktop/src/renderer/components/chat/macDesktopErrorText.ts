@@ -189,7 +189,9 @@ export function windowsDesktopOperationFailureText(
         : `The sign-in window was closed.${nothingSaved}`;
       break;
     case "WINDOWS_DESKTOP_SIGN_IN_FAILED":
-      detail = `Windows couldn't sign in to the private session.${nothingSaved}${text ? ` ${text}` : ""}`;
+      detail = savingPassword && text.includes("Nothing was saved.")
+        ? text
+        : `Windows couldn't sign in to the private session.${nothingSaved}${text ? ` ${text}` : ""}`;
       break;
     case "WINDOWS_DESKTOP_LOCKED":
       detail = `This PC is locked.${nothingSaved} Unlock it, then try again.`;

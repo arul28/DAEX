@@ -491,6 +491,9 @@ export function logGithubApp(args: {
         area: "github_app",
         "github_app.app": fields.app === "upstream" ? "upstream" : "app",
         "github_app.kind": kind,
+        ...(typeof fields.clerkCreateStatus === "number" && Number.isInteger(fields.clerkCreateStatus)
+          && fields.clerkCreateStatus >= 400 && fields.clerkCreateStatus <= 599
+          ? { "github_app.clerk_create_status": String(fields.clerkCreateStatus) } : {}),
         ...(oauthError ? { "github_app.oauth_error": oauthError } : {}),
         ...(typeof fields.client === "string" ? { "github_app.client": fields.client.slice(0, 16) } : {}),
         ...(typeof fields.connectMode === "string" ? { "github_app.connect_mode": fields.connectMode.slice(0, 24) } : {}),

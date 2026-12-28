@@ -1,5 +1,6 @@
 import {
   CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE,
+  CLOUD_BACKUP_FAILURE_PHASES,
   CLOUD_BACKUP_MAX_ACCOUNT_BYTES,
   CLOUD_BACKUP_MAX_BYTES,
   CLOUD_BACKUP_MAX_PART_BYTES,
@@ -19,7 +20,7 @@ import {
   type CloudLaneBackupFacts,
   type CloudLaneMovedRequest,
 } from "./contract";
-import { captureCloudWork } from "./analytics";
+import { captureCloudWork, type BackupSaveFailure } from "./analytics";
 import { runWithConcurrency } from "./concurrency";
 import { dropOldestDeletedLane, deleteLaneWithoutComputerStatements, keepDeletedLaneStatements, type DeletedLaneFrom } from "./deletedLanes";
 import { laneArchiveStatement } from "./lanesWithoutComputer";
@@ -667,6 +668,7 @@ export function readBackupLanes(value: unknown): CloudBackupLaneReport[] | null 
       state,
       fingerprint: typeof record.fingerprint === "string" && FINGERPRINT.test(record.fingerprint) ? record.fingerprint : null,
       reason: clip(record.reason, 300),
+      ...(state === "failed" ? { failurePhase: CLOUD_BACKUP_FAILURE_PHASES.find(phase => phase === record.failurePhase) ?? "unknown" } : {}),
     });
   }
   return lanes;
@@ -691,15 +693,26 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
     .bind(userId, computer.machine_key).all<{ lane_id: string; fingerprint: string | null }>()).results ?? [];
   const saved = new Map(rows.map((row) => [row.lane_id, row.fingerprint]));
   const problems: CloudBackupProblem[] = [];
+  // Keep actual failures visible even when a cap or an incomplete list takes precedence in the report summary.
+  const failures: BackupSaveFailure[] = [];
   for (const lane of lanes) {
     if (lane.state === "clean") continue;
-    if ((lane.state === "saved" || lane.state === "unchanged") && lane.fingerprint && saved.get(lane.laneId) === lane.fingerprint) continue;
+    if (lane.state === "saved" || lane.state === "unchanged") {
+      const committed = saved.get(lane.laneId);
+      if (lane.fingerprint && committed === lane.fingerprint) continue;
+      const code = !lane.fingerprint ? "fingerprint_missing" : committed === undefined ? "backup_missing" : "fingerprint_mismatch";
+      failures.push({ code, step: "verify" });
+    } else if (lane.state === "failed" && lane.failurePhase !== "interrupted") {
+      failures.push({ code: "lane_failed", step: lane.failurePhase ?? "unknown" });
+    }
     // Both caps report `too_large`, each with its own sentence.
     const reason = lane.reason ?? (lane.state === "too_large" ? CLOUD_BACKUP_TOO_LARGE_SENTENCE : CLOUD_BACKUP_NOT_SAVED_SENTENCE);
     problems.push({ laneId: lane.laneId, laneName: lane.laneName ?? null, reason });
   }
   const state = body.complete && problems.length === 0 ? "current" : "failed";
   if (!body.complete) {
+    // Older clients don't distinguish a stop from an unreadable project. A stop never explains other failed lanes.
+    if (body.interrupted !== true) failures.push({ code: "report_incomplete", step: "report" });
     problems.push({ laneId: "", laneName: null, reason: "DAEX couldn't read every project on this computer, so it couldn't save every lane." });
   }
   // What the state on the row doesn't say (`cloud_computer_saves`): an older DAEX tells none of it, and then nothing counts on it.
@@ -727,8 +740,9 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
     : state !== "current" ? "save_failed" : body.ignoredSaved === undefined ? "older_version"
     : !body.ignoredSaved ? "ignored_not_saved" : null;
   captureCloudWork(env, computer, "save", state !== "current" ? "failed" : reason ? "partial" : allSaved ? "completed" : "current",
-    reason, now, reportId);
-  logCloud("cloud.backup_report", { userId, instanceId: computer.instance_id, state, lanes: lanes.length, problems: problems.length });
+    reason, now, reportId, failures);
+  logCloud("cloud.backup_report", { userId, instanceId: computer.instance_id, state, lanes: lanes.length, problems: problems.length,
+    ...(!body.complete && body.interrupted === true ? { interrupted: true } : {}) });
   return json({ state } satisfies CloudBackupReportAnswer);
 }
 

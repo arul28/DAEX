@@ -10,7 +10,7 @@
 //   * A GitHub insert that finds the database full makes room and tries again.
 
 import * as Sentry from "@sentry/cloudflare";
-import { claimPeriodicRun, encoder, type RelayEnv } from "./shared";
+import { claimPeriodicRun, encoder, pageStartSql, type RelayEnv } from "./shared";
 
 type EventTable = "github_events" | "linear_events" | "cursor_events" | "custom_hook_events";
 
@@ -63,18 +63,26 @@ export function retentionCutoff(env: RelayEnv, table: EventTable): string {
  * How much GitHub history the relay holds, for the repository events answer.
  * ADE repairs what it missed after a longer absence, so when a full database
  * made live events go early, this is the age of the oldest one left, often
- * under a day. Read it after the events: a delete between the two reads then
- * makes the history shorter, never longer than what the answer covers.
+ * under a day. Read the page, its fallback cursor and the oldest timestamp
+ * in one D1 batch so a delivery or a prune cannot change the answer between reads.
  *
  * `retentionDays` is for ADE from before `retentionMs`, which reads any value
  * under one day as one day.
  */
-export async function heldGitHubHistory(env: RelayEnv): Promise<{ retentionMs: number; retentionDays: number }> {
+export async function readGitHubPageWithHistory<Row>(env: RelayEnv, page: D1PreparedStatement, sequence: number | null) {
+  const bounds = sequence === null
+    ? env.DB.prepare("select min(received_at) as at from github_events")
+    : env.DB.prepare(`select min(received_at) as at, ${pageStartSql("github_events")} as seq from github_events`).bind(sequence, sequence);
+  const [events, history] = await env.DB.batch([page, bounds]) as [D1Result<Row>, D1Result<{ at: string | null; seq?: number }>];
   const configured = retentionDays(env, "github_events") * DAY_MS;
-  const oldest = await env.DB.prepare("select min(received_at) as at from github_events").first<{ at: string | null }>();
-  const age = oldest?.at ? Date.now() - Date.parse(oldest.at) : configured;
+  const oldest = history.results[0]!;
+  const age = oldest.at ? Date.now() - Date.parse(oldest.at) : configured;
   const retentionMs = Math.max(0, Math.min(configured, age));
-  return { retentionMs, retentionDays: Math.max(1, retentionMs / DAY_MS) };
+  return {
+    rows: events.results,
+    after: oldest.seq == null ? null : `seq:${oldest.seq}`,
+    retention: { retentionMs, retentionDays: Math.max(1, retentionMs / DAY_MS) },
+  };
 }
 
 /** One bounded delete of the oldest rows received before `cutoff`; answers how many went. */

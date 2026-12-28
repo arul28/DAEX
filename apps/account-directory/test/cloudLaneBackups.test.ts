@@ -126,6 +126,27 @@ it("deleting a lane during a pending free preserves undo and counts each complet
   ]));
 });
 
+it("keeps a failed save unsafe and records the original mixed report even if Sentry throws", async () => {
+  const events: string[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    events.push(String(init.body));
+    return Response.json({});
+  });
+  const url = new URL("https://directory.test/cloud/backups/report");
+  const body = JSON.stringify({
+    instanceId: COMPUTER.instance_id, reportId: "a".repeat(32), complete: true, allSaved: true, ignoredSaved: true,
+    lanes: [{ laneId: "lane-cap", state: "too_large" }, { laneId: "lane-1", state: "failed", failurePhase: "upload" }],
+  });
+  sentry.mockImplementationOnce(() => { throw new Error("transport unavailable"); });
+  const result = await routeLaneBackups(new Request(url, { method: "POST", body }), url, url.pathname,
+    { ...env, POSTHOG_PROJECT_TOKEN: "test" }, COMPUTER.user_id, NOW);
+  expect(await result.json()).toEqual({ state: "failed" });
+  expect(await env.DB.prepare("select all_saved from cloud_computer_saves").first()).toEqual({ all_saved: 0 });
+  await vi.waitFor(() => expect(events).toHaveLength(1));
+  expect(JSON.parse(events[0]!)).toMatchObject({ event: "ade_cloud_work", properties: { action: "save", outcome: "failed", reason: "too_large" } });
+  expect(sentry).toHaveBeenCalledWith(expect.stringContaining("cloud.backup_save_failed"), expect.objectContaining({ tags: expect.objectContaining({ failure_step: "upload" }) }));
+});
+
 it("reports partial restores without exposing paths, letting another account report, or marking the copy safe to remove", async () => {
   seedBackup("key-old", null);
   const events: string[] = [];

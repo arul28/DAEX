@@ -23,6 +23,7 @@ import {
   windowsRuntimeRpcCommand,
   windowsSftpPath,
 } from "./remoteBootstrap";
+import { createLinuxLeases, linuxFixture, renumberDevice } from "./remoteBootstrapLinux.testFixtures";
 import type * as RemoteSidecarCache from "./remoteSidecarCache";
 
 const connectSshWithRouteMock = vi.hoisted(() => vi.fn());
@@ -66,7 +67,8 @@ vi.mock("./remoteSidecarCache", async (importOriginal) => {
   const actual = await importOriginal<typeof RemoteSidecarCache>();
   return {
     ...actual,
-    resolveRemoteRuntimeSidecars: vi.fn(async (args: { archLabel: string }) => {
+    resolveRemoteRuntimeSidecars: vi.fn(async (...[args, deps]: Parameters<typeof actual.resolveRemoteRuntimeSidecars>) => {
+      if (deps?.downloadFile) return actual.resolveRemoteRuntimeSidecars(args, deps);
       throw new actual.RemoteSidecarFetchError(
         `No published ${args.archLabel} runtime in this test.`,
         { kind: "unavailable" },
@@ -576,13 +578,16 @@ function createFakeSsh(options: {
   sftpError?: Error;
   sftpTransferError?: Error;
 } = {}) {
-  const exec = vi.fn((command: string, callback: (error: Error | null, channel?: PassThrough & { stderr: PassThrough }) => void) => {
+  let active = 0;
+  const exec = vi.fn((_command: string, callback: (error: Error | null, channel?: PassThrough & { stderr: PassThrough }) => void) => {
     if (options.execError) {
       setImmediate(() => callback(options.execError!));
       return;
     }
     const channel = new PassThrough() as PassThrough & { stderr: PassThrough };
     channel.stderr = new PassThrough();
+    active++;
+    channel.once("close", () => active--);
     channel.resume();
     channel.on("finish", () => {
       setImmediate(() => {
@@ -617,7 +622,11 @@ function createFakeSsh(options: {
   });
   const end = vi.fn();
   const ssh = Object.assign(new EventEmitter(), { exec, sftp, end }) as unknown as Client;
-  return { ssh, exec, sftp, sftpWrapper, end };
+  return { ssh, exec, sftp, sftpWrapper, end, busy: () => active > 0 };
+}
+
+function uploadOptions(resourcesPath: string, registry = createRegistry()) {
+  return { target: uploadTarget, registry, resourcesPath, appVersion: APP_VERSION, connect: USER_CONNECT };
 }
 
 function createRegistry() {
@@ -632,6 +641,14 @@ function createRegistry() {
 describe("bootstrapRemoteRuntime upload flow", () => {
   let cleanupResources: (() => void) | null = null;
   const originalPackageChannel = process.env.ADE_PACKAGE_CHANNEL;
+
+  const capabilities = (extra = {}) => ({
+    projects: true,
+    machineProjects: {
+      browseDirectories: true, getDetail: true, getWorkSummary: true, getDefaultParentDir: true,
+      create: true, clone: true, listMyGitHubRepos: true, ...extra,
+    },
+  });
 
   beforeEach(() => {
     delete process.env.ADE_PACKAGE_CHANNEL;
@@ -659,19 +676,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     });
     spawnMock.mockImplementation(() => createFakeSpawnProcess());
     initializeMock.mockResolvedValue({
-      runtimeInfo: { version: APP_VERSION, multiProject: true },
-      capabilities: {
-        projects: true,
-        machineProjects: {
-          browseDirectories: true,
-          getDetail: true,
-          getWorkSummary: true,
-          getDefaultParentDir: true,
-          create: true,
-          clone: true,
-          listMyGitHubRepos: true,
-        },
-      },
+      runtimeInfo: { version: APP_VERSION, multiProject: true }, capabilities: capabilities(),
     });
     callMock.mockImplementation(async (method: string) => {
       if (method === "projects.list") {
@@ -755,13 +760,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       return ok(JSON.stringify({ ok: true }));
     });
 
-    const connected = await bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    });
+    const connected = await bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry));
 
     expect(connected.result).toMatchObject({ arch: "win32-x64", version: APP_VERSION });
     expect(identityReads).toBe(2);
@@ -824,13 +823,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       return ok(JSON.stringify({ ok: true }));
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry: createRegistry(),
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).rejects.toThrow(/checksum mismatch/i);
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath))).rejects.toThrow(/checksum mismatch/i);
     expect(fakeSsh.end).toHaveBeenCalled();
   });
 
@@ -875,7 +868,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
         command.includes("wc -c < $HOME/.ade/bin/ade.upload-") &&
         command.includes("shasum -a 256 $HOME/.ade/bin/ade.upload-") &&
         command.includes("mv -f $HOME/.ade/bin/ade.upload-") &&
-        command.includes("printf '%s\\n' '2.0.0' > $HOME/.ade/bin/ade.version")
+        command.replaceAll("'\\''", "'").includes("printf '%s\\n' '2.0.0' > $HOME/.ade/bin/ade.version")
       ) return ok("");
       if (command.includes("$HOME/.ade/bin/ade --version")) return ok("ade 2.0.0\n");
       return defaultRemoteBootstrapCommand(command);
@@ -906,7 +899,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     expect(commands).toContain("mkdir -p $HOME/.ade/bin && chmod 700 $HOME/.ade/bin");
     expect(commands.some((command) =>
       command.includes("wc -c < $HOME/.ade/bin/ade.upload-") &&
-      command.includes(`printf '%s\\n' '${resources.binarySha256}' > $HOME/.ade/bin/ade.sha256`) &&
+      command.replaceAll("'\\''", "'").includes(`printf '%s\\n' '${resources.binarySha256}' > $HOME/.ade/bin/ade.sha256`) &&
       command.includes("mv -f $HOME/.ade/bin/ade.upload-"),
     )).toBe(true);
     expect(commands).toContain(
@@ -945,36 +938,19 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     cleanupResources = resources.cleanup;
     const fakeSsh = createFakeSsh();
     const registry = createRegistry();
-    connectSshWithRouteMock.mockResolvedValue({
-      client: fakeSsh.ssh,
-      route: uploadRoute,
-    });
+    connectSshWithRouteMock.mockResolvedValue({ client: fakeSsh.ssh, route: uploadRoute });
     execSshMock.mockImplementation(async (_client: Client, command: string) => {
       if (command === "uname -sm") return ok("Linux x86_64\n");
       if (isRemoteRuntimeIdentityCommand(command)) return remoteRuntimeIdentityOk({});
       if (isRemoteRuntimeSupportCommand(command)) return remoteRuntimeSupportOk();
       if (command === "mkdir -p $HOME/.ade && df -kP $HOME/.ade") {
-        return ok([
-          "Filesystem 1024-blocks Used Available Capacity Mounted on",
-          "/dev/test 1000 999 1 100% /home/ade",
-          "",
-        ].join("\n"));
+        return ok("/dev/test 1000 999 1 100% /home/ade\n");
       }
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).rejects.toMatchObject({
-      info: {
-        kind: "disk_full",
-        freeBytes: 1024,
-        requiredBytes: expect.any(Number),
-      },
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry))).rejects.toMatchObject({
+      info: { kind: "disk_full", freeBytes: 1024, requiredBytes: expect.any(Number) },
     });
 
     expect(fakeSsh.sftp).not.toHaveBeenCalled();
@@ -1016,13 +992,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).resolves.toMatchObject({ result: { version: APP_VERSION } });
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry))).resolves.toMatchObject({ result: { version: APP_VERSION } });
 
     expect(fakeSsh.sftpWrapper.fastPut).toHaveBeenCalledWith(
       resources.binaryPath,
@@ -1032,88 +1002,176 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     );
   });
 
-  it("maps extract ENOSPC to a bounded disk-full error and removes committed native artifacts", async () => {
+  // Run the generated commands in a throwaway Linux home, including real tar,
+  // checksum checks and renames. Only the transport and RPC peer are simulated.
+  async function linuxHome(singleSession = false) {
+    const fixture = await linuxFixture(APP_VERSION);
+    cleanupResources = () => fs.rmSync(fixture.home, { recursive: true, force: true });
+    const fake = createFakeSsh();
+    connectSshWithRouteMock.mockResolvedValue({ client: fake.ssh, route: uploadRoute });
+    fake.sftpWrapper.fastPut.mockImplementation(fixture.copy);
+    execSshMock.mockImplementation(async (_client: Client, command: string) => {
+      if (command === "uname -sm") return ok("Linux x86_64\n");
+      if (singleSession && fake.busy()) throw new Error("MaxSessions 1");
+      return fixture.execute(command);
+    });
+    return { ...fixture, options: uploadOptions(fixture.home) };
+  }
+
+  it.runIf(process.platform === "linux").each(["pair", "deps", "race"])("promotes %s with one SSH session and rejects changed executables", async (mode) => {
+    const { binary, runtime, script, prepare, options } = await linuxHome(mode !== "race");
+    prepare(mode);
+    if (mode === "race") {
+      await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+      expect(fs.readFileSync(binary, "utf8")).toBe(script.replace("echo ade", "echo ADE"));
+      expect(fs.existsSync(path.join(runtime, "previous"))).toBe(true);
+    } else {
+      await bootstrapRemoteRuntime(options);
+      expect(fs.existsSync(path.join(runtime, "node_modules/ready"))).toBe(true);
+      expect(fs.readFileSync(binary, "utf8")).toBe(mode === "pair" ? script + "# replacement\n" : script);
+    }
+    expect(connectSshWithRouteMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.runIf(process.platform === "linux").each(["desktop", "standalone", "ignored", "changed", "binary", "checksum"])(
+    "preserves a %s replacement and every backup after SIGKILL", async (kind) => {
+      const { home, runtime, binary, script, prepare, replace, options } = await linuxHome();
+      prepare("interrupt");
+      await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+      replace(kind);
+      const accepted = kind === "desktop" || kind === "standalone";
+      if (accepted) await bootstrapRemoteRuntime(options);
+      else await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+      const dir = path.join(home, ".ade");
+      const journal = accepted ? fs.readdirSync(dir).find((name) => name.startsWith(".preserved-")) : ".runtime-promote-v1";
+      expect(fs.readFileSync(path.join(dir, journal!, "old/bin/ade"), "utf8")).toBe(script);
+      expect(fs.existsSync(path.join(dir, journal!, "old/runtime/linux-x64/previous"))).toBe(true);
+      expect(fs.existsSync(path.join(runtime, "previous"))).toBe(false);
+      expect(fs.readFileSync(binary, "utf8")).toContain("# foreign");
+      expect(fs.existsSync(path.join(home, "leaked"))).toBe(false);
+      expect(openSshRuntimeTransportMock).toHaveBeenCalledTimes(accepted ? 1 : 0);
+    },
+  );
+
+  it.runIf(process.platform === "linux").each(["before", "tree", "between", "after", "interrupted", "rollback"])(
+    "preserves the standalone install racing a dependency repair (%s)", async (point) => {
+      const { home, binary, runtime, standaloneRace, options } = await linuxHome();
+      const reconnect = standaloneRace(point);
+      await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+      if (point === "interrupted" || point === "rollback") {
+        fs.renameSync(path.join(home, "runtime"), path.join(home, "offline-assets"));
+        reconnect();
+        await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+        reconnect();
+        await bootstrapRemoteRuntime(options);
+      }
+      expect(fs.readFileSync(path.join(runtime, "node_modules/ready"), "utf8")).toBe("standalone");
+      if (point !== "tree") expect(fs.readFileSync(binary, "utf8")).toContain("# standalone");
+      expect(fs.existsSync(path.join(home, ".ade/.runtime-promote-v1"))).toBe(false);
+    },
+  );
+
+  it.runIf(process.platform === "linux").each(["rejected", "guarded", "unbundled"])("opens only the alternate RPC when preferred is %s", async (mode) => {
+    const { binary, runtime, script, alternate, options } = await linuxHome();
+    alternate(mode);
+    const result = await bootstrapRemoteRuntime(options).catch((error: unknown) => error);
+    expect(fs.existsSync(path.join(runtime, "previous"))).toBe(true);
+    expect(fs.readFileSync(binary, "utf8")).toBe(script);
+    expect(fs.readFileSync(binary + ".sha256", "utf8")).toBe("original");
+    expect(result).toHaveProperty("client");
+    if (mode !== "rejected") expect(execSshMock.mock.calls.slice(2).some(([, cmd]) => cmd.includes("$HOME/.ade/"))).toBe(false);
+    expect(openSshRuntimeTransportMock).toHaveBeenCalledTimes(1);
+    expect(openSshRuntimeTransportMock.mock.calls[0]?.[1]).toContain('ADE_HOME="$HOME/.ade-alpha"');
+    expect(openSshRuntimeTransportMock.mock.calls[0]?.[1]).toContain("ADE_DISABLE_RUNTIME_SERVICE_INSTALL=1");
+  });
+
+  it.runIf(process.platform === "linux")("recovers a rejected cached Linux archive from the checksummed release in the same connection", async () => {
+    const { runtime, cachedRelease, options } = await linuxHome();
+    const { cacheRoot, downloadFile } = cachedRelease();
+    await bootstrapRemoteRuntime({ ...options, sidecarDeps: { cacheRoot, downloadFile, log: () => {} } });
+    expect(downloadFile).toHaveBeenCalledTimes(3);
+    expect(fs.readFileSync(path.join(runtime, "node_modules/ready"), "utf8")).toBe("ok");
+    expect(fs.readFileSync(path.join(runtime, ".ade-version"), "utf8").trim()).toBe(APP_VERSION);
+  });
+
+  it.runIf(process.platform === "linux")("recovers a SIGKILL during promotion before probing on reconnect", async () => {
+    const { home, binary, runtime, pack, options, prepare } = await linuxHome();
+    prepare("interrupt-marker");
+    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+    expect(fs.existsSync(path.join(runtime, "previous"))).toBe(false);
+    expect(fs.readFileSync(binary + ".sha256", "utf8")).not.toBe("original");
+    fs.unlinkSync(path.join(home, "mv"));
+    fs.unlinkSync(path.join(home, "offline"));
+    // Simulate the same filesystem getting a different device number on reboot.
+    fs.writeFileSync(path.join(home, "stat"), renumberDevice, { mode: 0o755 });
+    // The previous binary requests repair. Reject the next payload to expose
+    // exactly which version, markers and dependencies the new probe observed.
+    fs.unlinkSync(path.join(home, "node_modules/ready"));
+    pack(path.join(home, "runtime"));
+    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+    expect(fs.existsSync(path.join(runtime, "previous"))).toBe(true);
+    expect(fs.readFileSync(binary + ".sha256", "utf8")).toBe("original");
+    expect(fs.existsSync(binary + ".version")).toBe(false);
+    expect(openSshRuntimeTransportMock).not.toHaveBeenCalled();
+  });
+
+  it.runIf(process.platform === "linux")("sweeps abandoned Linux uploads but leaves unrelated directories", async () => {
+    const { home, runtime, options } = await linuxHome();
+    const { removed, kept } = createLinuxLeases(home);
+    fs.mkdirSync(path.join(runtime, "node_modules"));
+    fs.writeFileSync(path.join(runtime, "node_modules/ready"), "ok");
+    await bootstrapRemoteRuntime(options);
+    for (const dir of removed) expect(fs.existsSync(dir)).toBe(false);
+    for (const dir of kept) expect(fs.existsSync(dir)).toBe(true);
+    expect(fs.existsSync(path.join(home, "leaked"))).toBe(false);
+  });
+
+  it.runIf(process.platform === "linux")("reads a clean install without flock but refuses ambiguous state", async () => {
+    const { home, runtime, options } = await linuxHome();
+    fs.mkdirSync(path.join(runtime, "node_modules"));
+    fs.writeFileSync(path.join(runtime, "node_modules/ready"), "ok");
+    fs.mkdirSync(path.join(home, "limited"));
+    for (const tool of ["sh", "cat"]) fs.symlinkSync("/bin/" + tool, path.join(home, "limited", tool));
+    await bootstrapRemoteRuntime(options);
+    const legacy = path.join(home, ".ade/.runtime-promote");
+    fs.mkdirSync(legacy);
+    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow("Could not recover the Linux runtime.");
+    expect(fs.existsSync(legacy)).toBe(true);
+  });
+
+  it.runIf(process.platform === "linux")("does not publish the journal or change live files without sync -f", async () => {
+    const { home, runtime, prepare, options } = await linuxHome();
+    fs.writeFileSync(path.join(home, "sync"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    prepare("pair");
+    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+    expect(fs.existsSync(path.join(runtime, "previous"))).toBe(true);
+    expect(fs.existsSync(path.join(home, ".ade/.runtime-promote-v1"))).toBe(false);
+  });
+
+  it("maps extract ENOSPC to a bounded disk-full error and cleans only the staged native artifacts", async () => {
     const resources = createTempResources("linux-x64", { nativeDeps: true });
     cleanupResources = resources.cleanup;
-    const fakeSsh = createFakeSsh();
-    const registry = createRegistry();
-    const nativePath = path.join(
-      resources.resourcesPath,
-      "runtime",
-      "ade-linux-x64.native.tar.gz",
-    );
-    const extractDetail = `tar: No space left on device\n${"x".repeat(6_000)}TAIL`;
-    connectSshWithRouteMock.mockResolvedValue({
-      client: fakeSsh.ssh,
-      route: uploadRoute,
-    });
+    connectSshWithRouteMock.mockResolvedValue({ client: createFakeSsh().ssh, route: uploadRoute });
     const commands: string[] = [];
     execSshMock.mockImplementation(async (_client: Client, command: string) => {
       commands.push(command);
-      const remotePath = resolvedRemotePath(command);
-      if (remotePath) return remotePath;
       if (command === "uname -sm") return ok("Linux x86_64\n");
-      if (isRemoteRuntimeIdentityCommand(command)) {
-        return remoteRuntimeIdentityOk({
-          markerVersion: APP_VERSION,
-          sha256: resources.binarySha256,
-          executableVersion: `ade ${APP_VERSION}`,
-        });
-      }
-      if (
-        command.includes("wc -c < $HOME/.ade/bin/ade") &&
-        command.includes("shasum -a 256 $HOME/.ade/bin/ade") &&
-        command.includes("echo ok")
-      ) return ok("ok\n");
-      if (isRemoteRuntimeSupportCommand(command)) {
-        return remoteRuntimeSupportOk({ nativeDepsReady: false });
-      }
-      if (command === "mkdir -p $HOME/.ade/runtime") return ok("");
-      if (command.match(/^rm -f \$HOME\/\.ade\/runtime\/ade-linux-x64\.native\.tar\.gz\.upload-.* && umask 077/)) return ok("");
-      if (
-        command.includes("wc -c < $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
-        !command.includes("shasum") &&
-        !command.includes("mv -f")
-      ) return ok(`${fs.statSync(nativePath).size}\n`);
-      if (
-        command.includes("mv -f $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
-        command.includes("tar -xozf $HOME/.ade/runtime/ade-linux-x64.native.tar.gz")
-      ) return { stdout: "", stderr: extractDetail, code: 1 };
-      if (
-        command.startsWith("rm -f $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
-        command.includes("$HOME/.ade/runtime/ade-linux-x64.native.tar.gz; rm -rf $HOME/.ade/runtime/linux-x64")
-      ) return ok("");
+      if (isRemoteRuntimeIdentityCommand(command)) return remoteRuntimeIdentityOk({ executableVersion: APP_VERSION });
+      if (command.includes("wc -c < $HOME/.ade/bin/ade")) return ok("ok\n");
+      if (command.includes("tar -xozf")) return { stdout: "", stderr: `tar: No space left on device\n${"x".repeat(6_000)}TAIL`, code: 1 };
+      if (command.includes(".runtime-upload-")) return resolvedRemotePath(command) ?? ok();
       return defaultRemoteBootstrapCommand(command);
     });
-
-    let caught: unknown;
-    try {
-      await bootstrapRemoteRuntime({
-        target: uploadTarget,
-        registry,
-        resourcesPath: resources.resourcesPath,
-        appVersion: APP_VERSION,
-        connect: USER_CONNECT,
-      });
-    } catch (error) {
-      caught = error;
-    }
-
+    const caught = await bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath)).catch((error: unknown) => error);
     expect(caught).toMatchObject({
-      info: {
-        kind: "disk_full",
-        freeBytes: expect.any(Number),
-        requiredBytes: expect.any(Number),
-      },
+      info: { kind: "disk_full", freeBytes: expect.any(Number), requiredBytes: expect.any(Number) },
     });
     const detail = (caught as { info: { detail: string } }).info.detail;
     expect(detail.length).toBeLessThanOrEqual(4_000);
     expect(detail).toContain("truncated");
     expect(detail).toContain("TAIL");
-    expect(commands.some((command) =>
-      command.startsWith("rm -f $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
-      command.includes("$HOME/.ade/runtime/ade-linux-x64.native.tar.gz; rm -rf $HOME/.ade/runtime/linux-x64")
-    )).toBe(true);
+    expect(commands.some((command) => command.includes("rm -rf -- .runtime-upload-"))).toBe(true);
+    expect(commands.some((command) => command.includes("rm -rf $HOME/.ade/runtime/linux-x64"))).toBe(false);
   });
 
   it("fails closed when an uploaded runtime reports the wrong version", async () => {
@@ -1140,19 +1198,13 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       if (
         command.includes("wc -c < $HOME/.ade/bin/ade.upload-") &&
         command.includes("mv -f $HOME/.ade/bin/ade.upload-") &&
-        command.includes("printf '%s\\n' '2.0.0' > $HOME/.ade/bin/ade.version")
+        command.replaceAll("'\\''", "'").includes("printf '%s\\n' '2.0.0' > $HOME/.ade/bin/ade.version")
       ) return ok("");
       if (command.includes("$HOME/.ade/bin/ade --version")) return ok("ade 1.9.0\n");
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).rejects.toThrow(/uploaded daex service version mismatch/i);
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry))).rejects.toThrow(/uploaded daex service version mismatch/i);
 
     expect(fakeSsh.sftp).toHaveBeenCalledTimes(1);
     expect(fakeSsh.sftpWrapper.fastPut).toHaveBeenCalledWith(
@@ -1205,13 +1257,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).rejects.toThrow(/sftp denied.*SSH stream fallback failed.*channel denied.*OpenSSH fallback failed.*pipe broke/i);
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry))).rejects.toThrow(/sftp denied.*SSH stream fallback failed.*channel denied.*OpenSSH fallback failed.*pipe broke/i);
 
     expect(fakeSsh.sftp).toHaveBeenCalledTimes(1);
     expect(fakeSsh.exec).toHaveBeenCalledWith(
@@ -1289,13 +1335,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    });
+    await bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry));
 
     const nativeDepsPath = path.join(resources.resourcesPath, "runtime", "ade-darwin-arm64.native.tar.gz");
     expect(fakeSsh.sftp).toHaveBeenCalledTimes(2);
@@ -1344,7 +1384,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
           executableVersion: "ade 1.8.0-beta.2",
         });
       }
-      if (command === "test -x $HOME/.ade/bin/ade && $HOME/.ade/bin/ade --version || true") return ok("ade 1.9.0\n");
+      if (command.includes("test -x $HOME/.ade/bin/ade && $HOME/.ade/bin/ade --version || true")) return ok("ade 1.9.0\n");
       if (command === "test -d $HOME/.ade/runtime/linux-x64/node_modules && echo ok || true") return ok("ok\n");
       return defaultRemoteBootstrapCommand(command);
     });
@@ -1355,27 +1395,10 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       })
       .mockResolvedValueOnce({
         runtimeInfo: { version: "1.9.0", packageChannel: null, multiProject: true },
-        capabilities: {
-          projects: true,
-          machineProjects: {
-            browseDirectories: true,
-            getDetail: true,
-            getWorkSummary: true,
-            getDefaultParentDir: true,
-            create: true,
-            clone: true,
-            listMyGitHubRepos: true,
-          },
-        },
+        capabilities: capabilities(),
       });
 
-    await bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    });
+    await bootstrapRemoteRuntime(uploadOptions(resourcesPath, registry));
 
     expect(openSshRuntimeTransportMock).toHaveBeenNthCalledWith(
       2,
@@ -1412,19 +1435,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       .mockRejectedValueOnce(new Error("Remote ADE service connection closed (exit code 1, stderr: beta socket missing)."))
       .mockResolvedValueOnce({
         runtimeInfo: { version: "1.2.27", packageChannel: null, multiProject: true },
-        capabilities: {
-          projects: true,
-          machineProjects: {
-            browseDirectories: true,
-            getDetail: true,
-            getWorkSummary: true,
-            getDefaultParentDir: true,
-            handoffStoragePreflight: true,
-            create: true,
-            clone: true,
-            listMyGitHubRepos: true,
-          },
-        },
+        capabilities: capabilities({ handoffStoragePreflight: true }),
       });
     execSshWithInputMock.mockImplementation(async (_client, command: string, input: string) => {
       const request = JSON.parse(input) as { device: { id: string; siteId: string } };

@@ -60,14 +60,20 @@ export async function noteResendSent(env: BudgetDb, headers: Headers, at: number
   }
 }
 
+// Only a known sender may label a quota refusal. Never forward an arbitrary email kind or idempotency key.
+const QUOTA_SENDERS = new Set([
+  "idle_warning", "idle_follow_up", "idle_held", "idle_deleted", "credits_warn80", "credits_warn95", "credits_zero",
+  "owner", "invite", "new_device", "welcome", "lifecycle",
+]);
+
 /**
  * Resend refused an email because the quota is used up: the emails that can
  * wait stop for the UTC day, and Sentry hears of it once that day, whoever
  * was sending. The senders don't report it themselves. Never throws.
  */
-export async function noteQuotaSpent(env: BudgetDb, refusal: { resendError: string | null; resendMessage: string | null }, at: number): Promise<void> {
+export async function noteQuotaSpent(env: BudgetDb, refusal: { resendError: string | null; resendMessage: string | null }, at: number, sender = "other"): Promise<void> {
   const event = "cloud.email_quota_spent";
-  const meta = { code: refusal.resendError ?? undefined };
+  const meta = { code: refusal.resendError ?? undefined, emailKind: QUOTA_SENDERS.has(sender) ? sender : "other" };
   try {
     if (env.DB) {
       const marked = await env.DB.prepare(`
@@ -76,10 +82,13 @@ export async function noteQuotaSpent(env: BudgetDb, refusal: { resendError: stri
           when json_extract(cloud_settings.value, '$.day') < ?2 then excluded.value
           else json_set(cloud_settings.value, '$.spent', 1, '$.refusals', coalesce(json_extract(cloud_settings.value, '$.refusals'), 0) + 1) end
         where json_extract(cloud_settings.value, '$.day') <= ?2
-        returning json_extract(value, '$.refusals') as refusals
-      `).bind(DAY_KEY, utcDay(at), at).first<{ refusals: number }>();
+        returning json_extract(value, '$.refusals') as refusals, json_extract(value, '$.used') as used
+      `).bind(DAY_KEY, utcDay(at), at).first<{ refusals: number; used: unknown }>();
       logCloud(event, { ...meta, ...refusal });
-      if (marked?.refusals === 1) sendCloudFailure(event, meta, "cloud", refusal);
+      if (marked?.refusals === 1) {
+        const trackedUsed = typeof marked.used === "number" && Number.isSafeInteger(marked.used) ? marked.used : undefined;
+        sendCloudFailure(event, meta, "cloud", { ...refusal, trackedUsed });
+      }
       return;
     }
   } catch (error) {

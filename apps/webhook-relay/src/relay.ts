@@ -48,7 +48,7 @@ import {
 } from "./linearEvents";
 import { handleCursorRegister, handleCursorWebhook, handleListCursorEvents } from "./cursorEvents";
 import { githubEventFacts, githubRepoTopic, wakeCloudComputersForTopics } from "./cloudEventWakes";
-import { heldGitHubHistory, insertGitHubEvent, pruneEventsAfterDelivery } from "./eventRetention";
+import { insertGitHubEvent, pruneEventsAfterDelivery, readGitHubPageWithHistory } from "./eventRetention";
 
 export type { RelayEnv } from "./shared";
 export { verifyAccountToken } from "./auth";
@@ -1850,7 +1850,13 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
       queryLimit,
     );
   let rows: GitHubEventRow[];
-  if (afterSequence === null) rows = (await page.all<GitHubEventRow>()).results ?? [];
+  let retention;
+  if (ascending) {
+    const result = await readGitHubPageWithHistory<GitHubEventRow>(env, page, afterSequence);
+    rows = result.rows;
+    after = result.after ?? after;
+    retention = result.retention;
+  } else if (afterSequence === null) rows = (await page.all<GitHubEventRow>()).results ?? [];
   else ({ rows, after } = await readPageAfter<GitHubEventRow>(env.DB, "github_events", afterSequence, page));
 
   const hasMore = ascending && rows.length > limit;
@@ -1860,7 +1866,7 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
     events: rows.map(rowToEvent),
     nextCursor: nextCursorForRows(rows, after),
     cursorExpired,
-    ...(ascending ? { hasMore, ...await heldGitHubHistory(env) } : {}),
+    ...(ascending ? { hasMore, ...retention } : {}),
   });
 }
 

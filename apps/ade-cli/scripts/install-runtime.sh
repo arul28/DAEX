@@ -597,9 +597,9 @@ version_check() {
   if : >"$install_log" 2>/dev/null; then
     printf 'ade install: %s check of %s\n' "$version_check_stage" "$version_check_binary" \
       >>"$install_log" 2>/dev/null || true
-    "$version_check_binary" --version >>"$install_log" 2>&1
+    ADE_VERIFY_RUNTIME_DEPS=1 "$version_check_binary" --version >>"$install_log" 2>&1
   else
-    "$version_check_binary" --version >/dev/null 2>&1
+    ADE_VERIFY_RUNTIME_DEPS=1 "$version_check_binary" --version >/dev/null 2>&1
   fi
 }
 

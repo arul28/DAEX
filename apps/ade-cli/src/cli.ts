@@ -38259,7 +38259,7 @@ async function runServe(
     // the moment the phone opened it.
     await scopeRegistry.get(record.projectId);
     return toMobileProjectSummary(record, {
-      laneCount: headlessProjectLaneCount(record.rootPath),
+      laneCount: await headlessProjectLaneCount(record.rootPath),
       isOpen: true,
       ...overrides,
     });
@@ -38429,20 +38429,20 @@ async function runServe(
   const machineProjectCatalogProvider: SyncProjectCatalogProvider & { copyCommand: typeof copies.command } = {
     copyCommand: copies.command,
     listProjects: async () => {
-      const activeHostProjectId = scopeRegistry.getActiveSyncHostProjectId();
-      const catalogHostProjectId = activeHostProjectId ?? preferredSyncProjectId;
+      const catalogHostProjectId = scopeRegistry.getActiveSyncHostProjectId() ?? preferredSyncProjectId;
       // Asks each folder whether it is there before it reads one.
       const listed = await projectRegistry.listForRpc();
+      const recent = listed.filter((record) => record.catalogVisibility === "recent");
       const records = includeHostProjectInCatalog(
-        listed.filter((record) => record.catalogVisibility === "recent"),
+        recent,
         listed.find((record) => record.projectId === catalogHostProjectId) ?? null,
       );
       const states = await readProjectFolderStates(records);
-      // Cold counts synchronously open each project's SQLite database and
+      // Cold counts still open each project's SQLite database and
       // inspect its worktrees. Give other requests a turn during long scans.
       const projects: SyncMobileProjectSummary[] = [];
       let sliceStart = performance.now();
-      for (const [index, record] of records.entries()) {
+      const appendProject = async (record: ProjectRecord, folderState: (typeof states)[number]) => {
         if (performance.now() - sliceStart >= 8) {
           await new Promise<void>((resolve) => setImmediate(resolve));
           sliceStart = performance.now();
@@ -38452,7 +38452,7 @@ async function runServe(
         // refused project is there (it froze while opening), and a disk
         // that did not answer in time may still hold its folder.
         const refused = scopeRegistry.isOpenBlocked(record.projectId);
-        const state = refused ? "unknown" : states[index];
+        const state = refused ? "unknown" : folderState;
         projects.push(toMobileProjectSummary(record, {
           isAvailable: state === "present" || state === "unknown",
           ...(state === "gone" ? { exists: false } : {}),
@@ -38463,13 +38463,37 @@ async function runServe(
           // Nor for a folder that is refused or does not answer: the count
           // opens its database, on the drive that would freeze the brain.
           ...(state === "present"
-            ? { laneCount: headlessProjectLaneCount(record.rootPath) }
+            ? { laneCount: await headlessProjectLaneCount(record.rootPath) }
             : {}),
         }));
-      }
-      return {
-        projects: markActiveHostProjectOpen(projects, activeHostProjectId),
       };
+      for (const [index, record] of records.entries()) {
+        await appendProject(record, states[index]);
+      }
+
+      // A switch during a count can make a system project the host. Read
+      // only the missing row, with one more chance if it switches again.
+      let refreshed: ProjectRecord[] | undefined;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const hostId = scopeRegistry.getActiveSyncHostProjectId();
+        if (!hostId || projects.some((project) => project.id === hostId)) break;
+        let host = listed.find((record) => record.projectId === hostId);
+        if (!host) {
+          // The new host may have been registered after the first listing.
+          refreshed ??= await projectRegistry.listForRpc();
+          host = refreshed.find((record) => record.projectId === hostId);
+        }
+        if (!host) continue;
+        const [state] = await readProjectFolderStates([host]);
+        await appendProject(host, state);
+      }
+
+      // Recents come first. Keep only the current host beyond them, or the
+      // original catalog row (closed) if the host disconnected.
+      const activeHostId = scopeRegistry.getActiveSyncHostProjectId();
+      const visibleHostId = activeHostId ?? catalogHostProjectId;
+      const visible = projects.filter((project, index) => index < recent.length || project.id === visibleHostId);
+      return { projects: markActiveHostProjectOpen(visible, activeHostId) };
     },
     prepareProjectConnection: async (
       request: SyncProjectSwitchRequestPayload,
@@ -38521,7 +38545,7 @@ async function runServe(
         // the phone sees on connect matches the one it just tapped.
         const readyProject = toMobileProjectSummary(record, {
           isOpen: true,
-          laneCount: headlessProjectLaneCount(record.rootPath),
+          laneCount: await headlessProjectLaneCount(record.rootPath),
         });
         const activeScope = await scopeRegistry.resolveActiveSyncHost();
         const activeStatus = await activeScope?.runtime.syncService?.getStatus();

@@ -42,10 +42,17 @@ export async function materializeAppImageRuntime(version: string): Promise<{ bin
   );
   const downgradeMarker = appImageDowngradePath();
   const downgradeTarget = await fs.readFile(downgradeMarker, "utf8").then((raw) => raw.trim(), () => null);
-  if (downgradeTarget !== version
-    && installed && /^\d+\.\d+\.\d+/.test(installed)
-    && compareUpdateVersions(installed, version) >= 0
-    && await fs.access(path.join(runtimeRoot, "node_modules")).then(() => true, () => false)) {
+  const comparison = installed && /^\d+\.\d+\.\d+/.test(installed) ? compareUpdateVersions(installed, version) : -1;
+  if (downgradeTarget !== version && comparison >= 0
+    && await fs.access(path.join(runtimeRoot, "node_modules")).then(() => true, () => false)
+    // Only the SEA probe's EX_CONFIG means a partial same-version install.
+    // Preserve newer installs and surface unrelated failures without replacing files.
+    && (comparison > 0 || await exec(binary, ["--version"], {
+      env: { ...env, ADE_VERIFY_RUNTIME_DEPS: "1" }, timeout: 30_000,
+    }).then(() => true, (error) => {
+      if (error.code === 78) return false;
+      throw error;
+    }))) {
     // An install that was marked and then called off leaves its marker here.
     await fs.rm(downgradeMarker, { force: true });
     return { binary, env };
@@ -63,7 +70,9 @@ export async function materializeAppImageRuntime(version: string): Promise<{ bin
     await fs.chmod(stagedBinary, 0o755);
     await exec("tar", ["-xozf", archive, "-C", stagedRoot], { timeout: 120_000 });
     const stagedEnv = { ...env, ADE_RUNTIME_ROOT: stagedRoot, ADE_RUNTIME_NODE_MODULES: path.join(stagedRoot, "node_modules"), NODE_PATH: path.join(stagedRoot, "node_modules") };
-    const checked = await exec(stagedBinary, ["--version"], { env: stagedEnv, timeout: 30_000 });
+    const checked = await exec(stagedBinary, ["--version"], {
+      env: { ...stagedEnv, ADE_VERIFY_RUNTIME_DEPS: "1" }, timeout: 30_000,
+    });
     const stagedVersion = stripCliNamePrefix(checked.stdout.trim());
     if (stagedVersion !== version) throw new Error(`Bundled runtime version ${stagedVersion} does not match app ${version}.`);
     const manifest = path.join(staging, "manifest.json");

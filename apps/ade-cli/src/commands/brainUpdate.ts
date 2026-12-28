@@ -2783,6 +2783,7 @@ export async function runBrainUpdateCommand(
     const versionResult = await exec(stagedBinaryPath, ["--version"], {
       env: {
         ...runtimeSidecarEnv(env, stagedRuntimeRoot),
+        ...(platform === "linux" ? { ADE_VERIFY_RUNTIME_DEPS: "1" } : {}),
         ADE_CLI_VERSION: "",
       },
       timeout: 30_000,

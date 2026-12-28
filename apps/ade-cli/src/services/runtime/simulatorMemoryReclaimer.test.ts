@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { connectSentry, type SentryApi } from "../../../../desktop/src/shared/sentry/capture";
 import { writeAppleDeviceMarker } from "../../../../desktop/src/main/services/ios/appleDeviceMarker";
 import { appleDeviceFiles } from "../../../../desktop/src/main/services/ios/laneDeviceMaintenance";
 import {
@@ -9,6 +10,7 @@ import {
   SIMULATOR_RECLAIM_CRITICAL_COOLDOWN_MS,
 } from "../../../../desktop/src/main/services/ios/simulatorMemoryReclaim";
 import {
+  createResourcePressureMonitor,
   resourcePressureBreach,
   type ResourcePressureMemory,
   type ResourcePressureSample,
@@ -146,6 +148,59 @@ describe("resourcePressureBreach macOS critical swap escalation", () => {
       ).toEqual({ kinds: ["swap"], severity: "warn" });
     }
   });
+});
+
+it("reports repeated critical readings inside a warning episode once and retains the daily limit across restarts", async () => {
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pressure-"));
+  tempDirs.push(runtimeDir);
+  const warn = vi.fn();
+  const capture = vi.fn();
+  const captureException = vi.fn();
+  const scope = { setTag: vi.fn(), setExtras: vi.fn(), setFingerprint: vi.fn(), setLevel: vi.fn() };
+  let now = NOW;
+  let pressure: ResourcePressureMemory["pressure"] = "warn";
+  const start = () => createResourcePressureMonitor({
+    runtimeDir, platform: "linux", logger: { warn }, capture, now: () => now,
+    readMemory: async () => makeMemory({ pressure }),
+    readWal: async () => [], readProcesses: async () => null, takeWrites: () => [],
+  });
+  let monitor = start();
+  const sample = async (level: ResourcePressureMemory["pressure"], minutes = 5) => {
+    now += minutes * MIN;
+    pressure = level;
+    await monitor.tick();
+  };
+  connectSentry({
+    withScope: (callback) => callback(scope), captureException, addBreadcrumb: vi.fn(),
+    logger: { warn: vi.fn(), error: vi.fn() },
+  });
+  try {
+    await sample("warn");
+    await sample("critical");
+    await sample("warn");
+    await sample("critical");
+    await sample("critical", 60);
+    await sample("critical");
+    expect(captureException).not.toHaveBeenCalled();
+    await sample("critical");
+    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(scope.setFingerprint).toHaveBeenCalledWith(["machine", "resource_pressure", "linux"]);
+    expect(scope.setLevel).toHaveBeenCalledWith("warning");
+    expect(scope.setTag.mock.calls).toEqual([["pressure.signal", "os"], ["pressure.ram_gb", "33_64"]]);
+    expect(scope.setExtras).not.toHaveBeenCalled();
+    await sample("critical");
+    monitor = start();
+    await sample("normal", 30);
+    for (let i = 0; i < 3; i++) await sample("critical");
+    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(capture).toHaveBeenCalledTimes(2);
+    await sample("normal", 24 * 60);
+    for (let i = 0; i < 3; i++) await sample("critical");
+    expect(captureException).toHaveBeenCalledTimes(2);
+  } finally {
+    connectSentry(null as unknown as SentryApi);
+  }
 });
 
 describe("createSimulatorMemoryReclaimer", () => {
