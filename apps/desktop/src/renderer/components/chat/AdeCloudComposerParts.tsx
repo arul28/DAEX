@@ -1,5 +1,8 @@
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { AppleLogo, CaretDown, Info, SlidersHorizontal, Warning } from "@phosphor-icons/react";
+import { openExternalUrl } from "../../lib/openExternal";
+import { ProviderLogo } from "../shared/ProviderLogos";
+import { providerColor } from "../usage/providerColors";
+import { AppleLogo, ArrowsLeftRight, ArrowSquareOut, CaretDown, Info, Laptop, Question, SlidersHorizontal, TerminalWindow, Warning } from "@phosphor-icons/react";
 import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { useSponsoredCardOnScreen } from "./sponsored/sponsoredOnScreen";
 import * as Popover from "@radix-ui/react-popover";
@@ -65,7 +68,6 @@ export function CloudSizeButton({
   hoursLeftMilli = null,
   words = CLOUD_CREDIT_WORDS,
   priced = null,
-  fullPrice = false,
   macOffer = null,
   os = "linux",
   onChooseOs,
@@ -80,8 +82,6 @@ export function CloudSizeButton({
   words?: CloudUnitWords;
   /** Pricing v3 (the account has `pricing`): each size's two prices under its row. Null shows today's menu. */
   priced?: { view: CloudAdsView | null } | null;
-  /** The start pays the full price whatever the ads (a CLI session): every price and the time left are at it. */
-  fullPrice?: boolean;
   /** The DAEX Cloud Mac offer: with it, the picker has a third kind and the button says which computer. */
   macOffer?: CloudMacOffer | null;
   os?: CloudComputerOs;
@@ -99,8 +99,7 @@ export function CloudSizeButton({
   // Keep the trigger anchored on the saved size while the person browses.
   const mac = onMac ? macOffer : null;
   const previewMac = preview.shown.mac && macShown;
-  // The prices this start pays: a CLI session never shows the ones with ads.
-  const view = fullPrice ? null : priced?.view ?? null;
+  const view = priced?.view ?? null;
   const portalContainer = usePortalContainer();
   const current = tiers.find((tier) => tier.id === tierId) ?? null;
   const label = current ? cloudSizeShortLabel(current) : "Small";
@@ -180,7 +179,6 @@ export function CloudSizeButton({
             leftMilli={hoursLeftMilli}
             words={words}
             priced={priced}
-            fullPrice={fullPrice}
             extraKind={macShown && macOffer ? cloudMacKind({
               compact: true,
               offer: macOffer,
@@ -189,7 +187,6 @@ export function CloudSizeButton({
               leftMilli: hoursLeftMilli,
               words,
               view: priced?.view ?? null,
-              fullPrice,
             }) : null}
           />
           {/* One height with the buttons and without: over a prompt box at the foot of the window the arrows should stay in place. */}
@@ -559,5 +556,50 @@ export function CloudTurnCutShortStrip({ kind }: { kind: "slept" | "stopped" }) 
       testId="cloud-turn-cut-short-note"
       announce
     />
+  );
+}
+
+export function ClaudeCloudCliNote({ paused, onCli, onOffload, onSwitchModel }: {
+  paused: boolean;
+  onCli: () => void;
+  onOffload: () => void;
+  onSwitchModel: () => void;
+}) {
+  const details = "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.";
+  const [explaining, setExplaining] = useState(false);
+  return (
+    <ComposerStrip
+      accent={providerColor("claude")}
+      logo={<ProviderLogo family="claude" size={13} />}
+      long="Claude can only run as CLI on DAEX Cloud"
+      short="Claude: CLI only on Cloud"
+      dataAttributes={{ "data-cloud-cli": paused ? "paused" : "active" }}
+      testId="claude-cloud-cli"
+      announce
+    >
+      <Popover.Root open={explaining} onOpenChange={setExplaining}>
+        <SmartTooltip forceEnabled={!explaining} content={{ label: "Claude on Cloud", description: details }} wrapperClassName="mr-auto shrink-0">
+          <Popover.Trigger asChild>
+            <button type="button" aria-label="Why does Claude run as CLI on Cloud?" className="ade-psi-dismiss ade-psi-why">
+              <Question size={13} />
+            </button>
+          </Popover.Trigger>
+        </SmartTooltip>
+        <Popover.Portal>
+          <Popover.Content side="top" sideOffset={6} collisionPadding={10} style={{ zIndex: Z_LAYERS.dialogPopover }} className={cn(POPOVER_SURFACE_CLASS, "max-w-72 p-3 text-xs leading-relaxed text-fg")}>
+            {details}
+            <button type="button" className="mt-2 flex items-center gap-1 font-medium text-accent hover:underline"
+              onClick={() => void openExternalUrl("https://code.claude.com/docs/en/legal-and-compliance")}>
+              Anthropic Legal &amp; Compliance <ArrowSquareOut size={12} />
+            </button>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
+      <div className="ade-psi-cloud-actions">
+        {paused && <button type="button" className="ade-psi-action" data-primary onClick={onCli}><TerminalWindow />Switch to CLI</button>}
+        <button type="button" className="ade-psi-action" onClick={onOffload}><Laptop />Run locally + Cloud</button>
+        <button type="button" className="ade-psi-action" onClick={onSwitchModel}><ArrowsLeftRight />Switch model</button>
+      </div>
+    </ComposerStrip>
   );
 }

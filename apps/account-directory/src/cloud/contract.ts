@@ -390,8 +390,8 @@ export const CLOUD_PATHS = {
   sponsoredFeedback: "/cloud/sponsored/feedback",
   /**
    * Pricing v3 (`adPrice.ts`): `POST` `CloudAdSentRequest`, a person sent a
-   * message in a chat that uses DAEX Cloud. Answers `CloudAdProofAnswer`. Not
-   * sent for CLI sessions, automations or outside agents. Answers 404 while
+   * message in a chat or tracked CLI that uses DAEX Cloud. Answers `CloudAdProofAnswer`.
+   * Never sent for a shell, automation or outside agent. Answers 404 while
    * Pricing v3 doesn't reach the account.
    */
   sponsoredSent: "/cloud/sponsored/sent",
@@ -4630,7 +4630,7 @@ export type CloudRunnerLaunchRequest = CloudShapeAsk & {
   /** Recorded on the created computer's metadata so delete ownership stays accurate across restarts. */
   madeBy?:
     | { kind: "person" }
-    | { kind: "agent"; agent: "chat" | "mcp" | "automation"; chatSessionId?: string | null };
+    | { kind: "agent"; agent: "chat" | "cli" | "mcp" | "automation"; chatSessionId?: string | null };
 };
 
 /** What a `runner` launch made (returned on `CloudLaunchRecord.runner`). */
@@ -4885,11 +4885,10 @@ export type CloudCopyList = { copies: CloudCopyRecord[] };
 /**
  * What a launch waiting on a provider sign-in shows (`waiting_for_sign_in`).
  * By `kind` (`CloudRemoteSignInKind`):
+ * - `terminal`: open Claude Code's private sign-in terminal on this computer. No link or code travels here.
  * - `device`: open `url` and enter `userCode`; the computer sees it finish.
  * - `url_paste`: open `url`, then paste the code the page shows with
  *   `POST /cloud/instances/:instanceId/sign-ins/:jobId/code` (`{ code }`).
- *   Claude is this one: `claude setup-token` on the computer, and the pass
- *   it makes is saved to the account vault for every later computer.
  * - `api_key`: save the key with `PUT /cloud/sign-ins/:signInId`; the
  *   computer reads it from the account vault.
  * - `desktop`: this provider signs in only in ADE desktop (`reason` says why).
@@ -4943,10 +4942,10 @@ export const CLOUD_SIGN_IN_CODE_EXPIRED = "The code expired. Open the page again
  * How long a cloud start waits for its provider sign-in. The server writes the
  * launch's request, so it decides: a cloud Mac (`os: "mac"` in the request, a
  * scarce machine at many times a Medium's rate) waits 10 minutes, every other
- * computer 30. The computer's wait (`waitForSignIn`) and the server's free
+ * computer 15. The computer's wait (`waitForSignIn`) and the server's free
  * window (`signInWait.ts`) both read it; `expiresAt` carries it to the cards.
  */
-export const CLOUD_SIGN_IN_WAIT_MS = 30 * 60_000;
+export const CLOUD_SIGN_IN_WAIT_MS = 15 * 60_000;
 export const CLOUD_MAC_SIGN_IN_WAIT_MS = 10 * 60_000;
 export function cloudSignInWaitMsFor(request: unknown): number {
   const os = request && typeof request === "object" ? (request as { os?: unknown }).os : undefined;
@@ -5062,15 +5061,14 @@ export type CloudLaunchStagesUpdate = {
  * How a provider's own sign-in can be done from another screen:
  * - `device`: the CLI shows a link and a code; the person approves on any device.
  * - `url_paste`: the person opens a link, then pastes the code it shows back.
- *   Claude is one: `claude setup-token` on the cloud computer, and the pass
- *   it makes goes to the account vault.
+ * - `terminal`: the person signs in directly in a private terminal on the computer.
  * - `api_key`: the provider reads a key the account vault keeps
  *   (`accountSignIn`, saved with `PUT /cloud/sign-ins/:id`).
  * - `desktop`: it can't move (`reason` says why); the person signs in in ADE
  *   desktop and the sign-in reaches ADE Cloud from there.
  * The person always signs in themselves; ADE never signs a provider in for them.
  */
-export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "api_key", "desktop"] as const;
+export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
 export type CloudAccountSignInId = "claude" | "codex" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
@@ -5177,8 +5175,9 @@ export const CLOUD_REMOTE_SIGN_IN_ELSEWHERE = "Sign in from DAEX desktop; it rea
 /**
  * One row per provider ADE runs (machine-agnostic data: nothing here knows
  * the computer's OS or who runs it). The CLI picks the provider's own sign-in
- * runner from it, the server refuses an `api_key` or `desktop` sign-in on a
- * computer before it wakes anything, and the phone and the web show `reason`.
+ * runner from it. The server refuses `terminal`, `api_key` and `desktop`
+ * rows on the background sign-in route before waking a computer. The phone
+ * and the web show `reason`.
  */
 export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "codex", label: "Codex", remoteSignIn: "device", reason: null, accountSignIn: "codex" },
@@ -5188,7 +5187,7 @@ export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "muse", label: "Muse", remoteSignIn: "device", reason: null, accountSignIn: "muse" },
   { provider: "droid", label: "Droid", remoteSignIn: "device", reason: null, accountSignIn: "droid" },
   { provider: "devin", label: "Devin", remoteSignIn: "url_paste", reason: null, accountSignIn: "devin" },
-  { provider: "claude", label: "Claude", remoteSignIn: "url_paste", reason: null, accountSignIn: "claude" },
+  { provider: "claude", label: "Claude", remoteSignIn: "terminal", reason: "Claude requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: null },
   { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
   { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "OpenCode on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
@@ -5243,8 +5242,7 @@ export type CloudAccountSignIn = {
   label: string;
   /** The providers it signs in. */
   providers: string[];
-  /** `claude-token`: a Claude pass (`sk-ant-oat…`, from `claude setup-token`). `key`: an API key. */
-  method: "claude-token" | "key";
+  method: "key";
   /** What the key is called where the person makes it, and where that is. */
   keyName: string;
   keyUrl: string | null;
@@ -5255,10 +5253,10 @@ export type CloudAccountSignIn = {
 /**
  * `GET /cloud/sign-ins`, and the answer to a save or a removal. `unknown`:
  * the vault didn't answer, so `saved` may be wrong (never shows "not saved"
- * as a fact). `claudePasses`: how many Claude passes the account keeps.
+ * as a fact).
  */
-export type CloudAccountSignIns = { signIns: CloudAccountSignIn[]; claudePasses: number; unknown: boolean };
-/** `PUT /cloud/sign-ins/:id`: the key (or, for `claude`, a Claude pass). Kept in the account vault; never sent back. */
+export type CloudAccountSignIns = { signIns: CloudAccountSignIn[]; unknown: boolean };
+/** `PUT /cloud/sign-ins/:id`: the API key. Kept in the account vault; never sent back. */
 export type CloudAccountSignInSave = { key: string };
 
 /* ---- Models per provider, for a client with no computer (`/cloud/models`) ---- */
@@ -6739,7 +6737,7 @@ export type CloudSponsoredAdRequest = {
    * background cloud computers / Cloud iPhones with expiring ad coverage
    * (writing one window proof for that target, which renews its ad price).
    */
-  phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
+  phase?: "send" | "reply" | "prefetch" | "timed" | "routed" | "sidebar";
   /**
    * `send` only: the caller will paint the returned card immediately docked
    * above the composer while the turn runs (when its pane is visible and the
@@ -6767,11 +6765,11 @@ export type CloudSponsoredAdRequest = {
   /** `sidebar` only: the open chat's computer and phone, excluded so the sidebar only covers background work. */
   exceptInstanceId?: string | null;
   exceptPhoneId?: string | null;
-  /** The latest request and reply; at the send, the turn's newest message (after the previous reply, if any). */
+  /** Chat context. For a tracked CLI send [] and use its session id as chatId. Never send terminal text. */
   messages: CloudSponsoredMessage[];
   device: CloudSponsoredDevice;
-  /** The format the client shows the card in (the state's `format`). Absent (an older client): `below_reply`. */
-  format?: CloudSponsoredFormat;
+  /** Chat format (default below_reply), or cli_top for a tracked CLI. Never assigned as a chat split arm. */
+  format?: CloudSponsoredFormat | "cli_top";
   /** The app asking. Absent (an older client): `ios` for an iPhone or iPad, else `desktop`. */
   surface?: CloudSponsoredSurface;
   /**
@@ -6995,8 +6993,8 @@ export { CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "./pricingHeader";
 export type CloudPriceNow = "ad" | "full";
 
 /**
- * Work on a cloud computer where DAEX can't show an ad: an agent CLI session in
- * a terminal, an automation (a scheduled or webhook run included), or a chat
+ * Work on a cloud computer where DAEX can't show an ad: an untracked agent CLI in
+ * a shell, an automation (a scheduled or webhook run included), or a chat
  * or lane an outside agent started through DAEX MCP. While one runs, the whole
  * computer has the full price.
  */
@@ -7090,13 +7088,14 @@ export type CloudPricingState = {
 };
 
 /**
- * `POST /cloud/sponsored/sent`: a person sent a message in a chat that uses
- * DAEX Cloud. `instanceId`: the cloud computer the chat runs on (null for a
+ * `POST /cloud/sponsored/sent`: a person sent a message in a chat or tracked CLI
+ * that uses DAEX Cloud (chatId is the CLI session id). `instanceId`: the cloud computer the chat runs on (null for a
  * chat on the person's own computer). `phoneId`: the cloud iPhone the chat
  * holds now. `messageId`: the message's own id; one (account, chat, message)
  * counts once on any number of devices.
  */
 export type CloudAdSentRequest = {
+  cli?: boolean;
   instanceId: string | null;
   phoneId?: string | null;
   chatId: string;

@@ -33,6 +33,7 @@ import { QuestionPictureDialog } from "./QuestionPictureDialog";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { agentCardColors, PromptCard, PromptCardChip, PromptCardFact, PromptCardStop, usePromptCardAsker } from "./PromptCard";
 import "./askQuestionCard.css";
+import { CloudSignInStep, type CloudSignInStepProps } from "./launch/CloudSignInStep";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../../../shared/adeCloud";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { isImeComposing } from "../../lib/imeComposition";
@@ -40,12 +41,8 @@ import { isImeComposing } from "../../lib/imeComposition";
 /**
  * The ask-question surface, anchored in the composer.
  *
- * The card is not a card any more — it IS the composer. While a question
- * blocks, this replaces the textarea inside the same prompt-box frame (same
- * border, same radius, same width), so nothing shifts when the question
- * resolves back into a textarea. The old shape put an interactive card in the
- * transcript AND a second "answer in the card above" banner on a composer that
- * was already hard-locked: the composer was dead and wearing a sign saying so.
+ * A blocking question takes the textarea's place in the composer frame.
+ * Non-blocking questions sit above the live composer.
  *
  * Three behaviours here are load-bearing, each fixing a specific defect:
  *
@@ -333,6 +330,15 @@ export function OpenChildSessionCard({ child, reason }: {
 
 export function AskQuestionComposer(props: Parameters<typeof EditableQuestionComposer>[0]) {
   const { request } = props;
+  const launch = request.providerMetadata?.cloudLaunchSignIn as Pick<CloudSignInStepProps, "launchId" | "instanceId" | "machineKey" | "signIn"> | undefined;
+  if (launch?.launchId && launch.signIn && request.subagent) {
+    return (
+      <div className="ade-pc flex flex-col gap-2 px-4 py-3">
+        <div className="truncate font-semibold" title={request.subagent.name}>{request.subagent.name}</div>
+        <CloudSignInStep cli launchId={launch.launchId} instanceId={launch.instanceId} machineKey={launch.machineKey ?? null} signIn={launch.signIn} className="text-sm" />
+      </div>
+    );
+  }
   const childId = request.providerMetadata?.cliWaitSessionId;
   if (typeof childId === "string" && request.subagent?.key === childId) {
     return <OpenChildSessionCard child={request.subagent} reason={request.title || request.description || "Needs you"} />;

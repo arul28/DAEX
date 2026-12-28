@@ -82,10 +82,84 @@ extension LanesTabView {
     }
   }
 
-  /// A quick filter's count, the kept lanes included: they show under Active.
+  /// This project's archived cloud lanes that no row lists already. Not one
+  /// that is being restored now.
+  var archivedCloudLanesUnlisted: [ArchivedCloudLane] {
+    guard !inputs.archivedCloudLanes.isEmpty else { return [] }
+    switch machineFilter {
+    case .all: break
+    case .projectLink: return []
+    case .machine(let key): if key != ADECloudMachine.id { return [] }
+    }
+    var listed = showsWorkspaceMachineLanes ? Set(laneSnapshots.filter { $0.lane.archivedAt != nil }.map(\.lane.id)) : []
+    for machine in remoteLanes.machines where machineFilterKeeps(machine.machineKey) {
+      for snapshot in machine.snapshots where snapshot.lane.archivedAt != nil {
+        listed.insert(workParseRemoteLaneId(snapshot.lane.id)?.laneId ?? snapshot.lane.id)
+      }
+    }
+    return inputs.archivedCloudLanes.filter { lane in
+      !listed.contains(lane.laneId) && LaneEdits.shared.applied(to: archivedCloudSummary(lane)).archivedAt != nil
+    }
+  }
+
+  var archivedCloudLaneRows: [ArchivedCloudLane] {
+    guard quickFilter == .archived else { return [] }
+    let unlisted = archivedCloudLanesUnlisted
+    let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !query.isEmpty else { return unlisted }
+    return unlisted.filter { $0.name.lowercased().contains(query) || $0.branch?.lowercased().contains(query) == true }
+  }
+
+  private func archivedCloudSummary(_ lane: ArchivedCloudLane) -> LaneSummary {
+    var summary = RemoteRosterLane(
+      id: lane.rowId,
+      name: lane.name,
+      color: lane.color,
+      icon: nil,
+      laneType: "worktree",
+      branchRef: lane.branch
+    ).asLaneSummary()
+    summary.archivedAt = laneArchiveStamp(lane.archivedAt)
+    return summary
+  }
+
+  /// A quick filter's count, with the cloud lanes that only the account lists.
   func laneQuickFilterCount(_ filter: LaneQuickFilter) -> Int {
     let counted = laneListPresentation.quickFilterCounts[filter] ?? 0
-    return filter == .active ? counted + keptCloudLanesUnlisted.count : counted
+    switch filter {
+    case .active: return counted + keptCloudLanesUnlisted.count
+    case .archived: return counted + archivedCloudLanesUnlisted.count
+    default: return counted
+    }
+  }
+
+  /// An archived cloud lane, from the account. A tap opens Manage lane, where
+  /// it is restored or deleted, with no wake.
+  func archivedCloudLaneRow(_ lane: ArchivedCloudLane) -> some View {
+    let snapshot = LaneListSnapshot(lane: archivedCloudSummary(lane), runtime: syncRemoteLaneEmptyRuntime)
+    return LaneTreeRow(
+      snapshot: snapshot,
+      pullRequest: nil,
+      isPinned: false,
+      isOpen: false,
+      transitionNamespace: nil,
+      onContextMenu: { snapshot in
+        AnyView(Group {
+          archiveOrRestoreButton(snapshot)
+          Button {
+            manageLane(snapshot)
+          } label: {
+            Label("Manage lane", systemImage: "slider.horizontal.3")
+          }
+        })
+      },
+      onOpen: { manageLane(snapshot, tab: .archive, fromMenu: false) }
+    )
+    .adeFlatRow(insets: laneRowInsets)
+    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+      archiveOrRestoreButton(snapshot).tint(ADEColor.success)
+    }
+    .adeInspectable("Lanes.ArchivedCloudLaneRow")
   }
 
   /// A kept lane as a normal lane row with a quiet "Computer deleted".
@@ -99,21 +173,28 @@ extension LanesTabView {
       branchRef: lane.branchName
     ).asLaneSummary()
     let isDuoSelected = duoLayout.isWide && openLaneId == lane.laneId
+    let snapshot = LaneListSnapshot(lane: summary, runtime: syncRemoteLaneEmptyRuntime)
     return LaneTreeRow(
-      snapshot: LaneListSnapshot(lane: summary, runtime: syncRemoteLaneEmptyRuntime),
+      snapshot: snapshot,
       pullRequest: nil,
       isPinned: false,
       isOpen: false,
       transitionNamespace: nil,
       computerDeleted: true,
       onContextMenu: { _ in
-        AnyView(
+        AnyView(Group {
           Button {
             openLane(lane.laneId)
           } label: {
             Label("Open lane", systemImage: "square.stack.3d.up")
           }
-        )
+          Button {
+            manageLane(snapshot)
+          } label: {
+            Label("Manage lane", systemImage: "slider.horizontal.3")
+          }
+          archiveOrRestoreButton(snapshot, archiveRole: .destructive)
+        })
       },
       onOpen: { openKeptCloudLane(lane) }
     )

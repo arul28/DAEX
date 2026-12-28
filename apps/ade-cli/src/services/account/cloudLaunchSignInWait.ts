@@ -46,7 +46,7 @@ const SIGN_IN_POLL_MS = 5_000;
 const SIGN_IN_REFRESH_MS = 30_000;
 /**
  * Maximum time `waitForSignIn` waits for the account's synced provider logins
- * and Claude passes to finish applying on boot/wake before showing a sign-in card.
+ * to finish applying on boot/wake before showing a sign-in card.
  */
 export const INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS = 35_000;
 /** A sign-in that failed (a code that expired) is started again this many times. */
@@ -138,9 +138,8 @@ async function defaultCodexHome(): Promise<string | null> {
 
 /**
  * Whether a chat's provider can run on this computer, read with no CLI
- * started: the key the account vault put in the environment, a Claude pass
- * of the account (added at each spawn, never in this env), Claude's and
- * Codex's saved sign-in on disk, the OpenRouter key for OpenCode and Pi,
+ * started. Checks include Claude's local sign-in, Codex's saved sign-in
+ * on disk, keys from the vault, the OpenRouter key for OpenCode and Pi,
  * Cursor's key. For the other CLIs, a status read only guesses "signed in"
  * (it never runs the CLI), so that reads as `unknown`, never `ready`.
  * OpenCode on a free model is ready with no key: Zen's free models need none,
@@ -157,10 +156,6 @@ export function createProviderReady(
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
     if (spec && env[spec.env]?.trim()) return "ready";
-    if (provider === "claude") {
-      const { claudePassSignedInHere } = await import("../../../../desktop/src/main/services/claudePass/claudePassLaunch");
-      if (claudePassSignedInHere()) return "ready";
-    }
     if (provider === "claude" || provider === "codex") {
       const codexHome = provider === "codex" ? await defaultCodexHome() : null;
       const { savedSignInPresent } = await import("../../../../desktop/src/main/services/ai/providerConnectionStatus");
@@ -231,7 +226,7 @@ function signInOf(provider: string, started: CloudRemoteSignInStatus | null, sta
     userCode: started?.userCode ?? null,
     needsPastedCode: started?.needsPastedCode === true,
     signInId: row?.accountSignIn ?? null,
-    reason: startError ?? started?.reason ?? (row && !cloudRemoteSignInRuns(row) ? cloudRemoteSignInRefusal(row) : null),
+    reason: startError ?? started?.reason ?? (row && kind !== "terminal" && !cloudRemoteSignInRuns(row) ? cloudRemoteSignInRefusal(row) : null),
     ...(expiresAt != null ? { expiresAt } : {}),
   };
 }
@@ -271,12 +266,10 @@ export type SignInWaitHooks = {
 };
 
 /**
- * Holds the launch until the chat's provider can run here: reports
- * `waiting_for_sign_in` with what the person does, follows the sign-in (a
- * failed one, like a code that expired, starts again), pulls the vault for
- * a key or a pass saved on another screen, and ends once the provider is no
- * longer `missing`, on a cancel, or at `SIGN_IN_WAIT_MS`. A provider that is
- * ready (or unknown) doesn't wait.
+ * Reports `waiting_for_sign_in` until the provider is ready, the person
+ * cancels or the computer's sign-in deadline passes. Claude needs a confirmed
+ * local login. Other providers can accept an unknown status or a key saved
+ * on another screen.
  */
 export async function waitForProviderSignIn(
   deps: CloudBootLaunchDeps,
@@ -335,16 +328,18 @@ export async function waitForSignIn(
   const meta = hooks.logMeta;
   const providerReady = deps.providerReady;
   if (!providerReady) return { kind: "ready", waited: false };
-  // A read that fails: the first one goes on (as `unknown`), a later one keeps waiting.
+  // Some CLIs can detect a saved login without verifying it. Claude must
+  // explicitly confirm its login on the first probe and every subsequent poll.
+  const ready = (state: ProviderReadiness) => provider === "claude" ? state === "ready" : state !== "missing";
   const readiness = async (fresh: boolean): Promise<ProviderReadiness> => await providerReady(provider, { fresh, model }).catch((error: unknown) => {
     logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
     return fresh ? "unknown" : "missing";
   });
-  if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
+  if (ready(await readiness(true))) return { kind: "ready", waited: false };
   // On a fresh boot or wake, wait (bounded) for the account's synced provider
-  // logins / Claude passes to finish applying before deciding a sign-in is
+  // logins to finish applying before deciding a sign-in is
   // needed and showing a sign-in card to the person.
-  if (deps.waitForProviderLoginSync) {
+  if (provider !== "claude" && deps.waitForProviderLoginSync) {
     const syncWaitMs = Math.max(0, hooks.initialSyncWaitMs ?? INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS);
     const finished = await withTimeout(
       deps.waitForProviderLoginSync(provider).then(() => true, (error: unknown) => {
@@ -374,7 +369,7 @@ export async function waitForSignIn(
     // Unreadable for the whole retry window: the account server is down, so a
     // cancel could not have been recorded through it meanwhile either. Logged.
     if (cancelled === null) logger.warn("cloud_boot_launch.cancel_read_unavailable", { ...meta, provider });
-    if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
+    if (ready(await readiness(true))) return { kind: "ready", waited: false };
   }
   const row = cloudRemoteSignInOf(provider);
   const remoteSignIn = row && cloudRemoteSignInRuns(row) ? deps.remoteSignIn : undefined;
@@ -415,9 +410,12 @@ export async function waitForSignIn(
     await remoteSignIn.cancel(signIn.jobId).catch((error: unknown) => logger.warn("cloud_boot_launch.sign_in_cancel_failed", { ...meta, provider, error: errorText(error) }));
   };
   let restarts = 0;
-  let nextRefresh = Date.now() + SIGN_IN_REFRESH_MS;
+  // Claude checks its local login every two seconds. Only the slower
+  // refresh reads cancellation and model changes from the account server.
+  const refreshMs = provider === "claude" ? 12_000 : SIGN_IN_REFRESH_MS;
+  let nextRefresh = Date.now() + refreshMs;
   while (Date.now() < deadline) {
-    await sleep(SIGN_IN_POLL_MS);
+    await sleep(provider === "claude" ? 2_000 : SIGN_IN_POLL_MS);
     if (hooks.signal?.aborted) {
       await stopSignIn();
       return { kind: "cancelled" };
@@ -441,14 +439,14 @@ export async function waitForSignIn(
       await show();
     }
     if (Date.now() >= nextRefresh) {
-      nextRefresh = Date.now() + SIGN_IN_REFRESH_MS;
+      nextRefresh = Date.now() + refreshMs;
       if (startFailed && startRetries < SIGN_IN_RESTARTS) {
         startRetries += 1;
         signIn = await start();
       }
       // A key or a desktop sign-in has no job to poll: a report that didn't land goes again here.
       if (!signIn.jobId) await show();
-      await deps.refreshVault?.().catch((error: unknown) => logger.warn("cloud_boot_launch.vault_refresh_failed", { ...meta, error: errorText(error) }));
+      if (provider !== "claude") await deps.refreshVault?.().catch((error: unknown) => logger.warn("cloud_boot_launch.vault_refresh_failed", { ...meta, error: errorText(error) }));
       if (await hooks.isCancelled?.()) {
         await stopSignIn();
         return { kind: "cancelled" };
@@ -468,7 +466,7 @@ export async function waitForSignIn(
         return { kind: "switched", ...switched };
       }
     }
-    if (await readiness(false) !== "missing") {
+    if (ready(await readiness(false))) {
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

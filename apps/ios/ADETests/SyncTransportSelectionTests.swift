@@ -529,6 +529,20 @@ extension SyncTransportSelectionTests {
     ])
     XCTAssertEqual(service.latestRemoteDbVersionForTesting(), previous)
     XCTAssertEqual(service.capturedOutboundEnvelopeCountForTesting(type: "changeset_ack"), 0)
+
+    // Another device moves the project host. Its updates must not invalidate
+    // this phone's visible checkout while the two selections differ.
+    service.setActiveProjectForTesting(projectId: "mine", rootPath: "/mine")
+    try await service.receiveEnvelopeForTesting(type: "project_host_changed", payload: [
+      "projectId": "other", "rootPath": "/other", "serverDbSiteId": "other-site",
+      "serverDbVersion": 88, "features": ["mobileCacheV1": ["enabled": true]],
+    ])
+    let beforeForeignWrite = service.proofArtifactsProjectionRevision
+    try await service.receiveEnvelopeForTesting(type: "invalidation_batch", payload: [
+      "fromDbVersion": 88, "toDbVersion": 89, "tables": ["computer_use_artifacts"], "fullRefresh": false,
+    ])
+    XCTAssertEqual(service.activeProjectId, "mine")
+    XCTAssertEqual(service.proofArtifactsProjectionRevision, beforeForeignWrite)
   }
 
   @MainActor
@@ -588,6 +602,28 @@ extension SyncTransportSelectionTests {
     XCTAssertEqual(service.chatProofRoute(for: chat)?.ownerKey, key)
     XCTAssertEqual(WorkChatProofMetadataCache.shared.cachedEntry(for: key)?.artifacts.count, 5)
     XCTAssertEqual(service.cachedChatProofArtifacts(sessionId: chat).count, 5)
+
+    // Chat B cites a proof owned by A. A fresh list can replace that media
+    // or remove its last owner without leaving B with an obsolete reference.
+    let sibling = UUID().uuidString
+    let citation = try await service.fetchChatProofArtifact(sessionId: sibling, artifactId: ids[0])
+    guard case .found = citation else { return XCTFail("Citation unavailable") }
+    XCTAssertEqual(requests().count, 1)
+    func refresh(_ rows: [[String: String]]) async throws {
+      let count = requests().count
+      let task = Task { @MainActor in try await service.fetchChatProofArtifacts(sessionId: chat, force: true) }
+      defer { task.cancel() }
+      let deadline = ContinuousClock.now + .seconds(3)
+      while requests().count == count && ContinuousClock.now < deadline { await Task.yield() }
+      let request = try XCTUnwrap(requests().dropFirst(count).first)
+      service.completeCapturedRequestForTesting(requestId: request, result: rows)
+      guard case .loaded = try await task.value else { return XCTFail("List unavailable") }
+    }
+    try await refresh([["id": ids[0], "uri": "proof/new.png", "kind": "screenshot"]])
+    XCTAssertEqual(service.cachedOwnerProofArtifact(sessionId: sibling, artifactId: ids[0])?.uri, "proof/new.png")
+    try await refresh([])
+    XCTAssertNil(service.cachedOwnerProofArtifact(sessionId: sibling, artifactId: ids[0]))
+    try await refresh([["id": ids[0], "uri": "proof/relinked.png", "kind": "screenshot"]])
     service.setActiveProjectForTesting(projectId: "different", rootPath: "/different")
     XCTAssertTrue(service.cachedChatProofArtifacts(sessionId: chat).isEmpty)
   }

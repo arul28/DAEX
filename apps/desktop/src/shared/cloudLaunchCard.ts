@@ -482,7 +482,7 @@ export function showCloudLaunchRecord(
     if (status !== "running") shown.settled = true;
   };
   /** One cloud fact of the card, present only while it has a value. */
-  const fact = <K extends "computerInUse" | "snapshot" | "signIn" | "approvalUrl">(key: K, value: ChatLaunchCloudState[K] | null) => {
+  const fact = <K extends "computerInUse" | "snapshot" | "signIn" | "claudeSignedIn" | "approvalUrl">(key: K, value: ChatLaunchCloudState[K] | null) => {
     if (JSON.stringify(cloud[key] ?? null) === JSON.stringify(value)) return;
     if (value == null) delete cloud[key];
     else cloud[key] = value;
@@ -526,7 +526,9 @@ export function showCloudLaunchRecord(
   const clone = reported.get("clone");
   show("clone", clone?.status === "done" ? "done" : "running", repositoryLabel(clone?.detail?.trim() || cloud.projectOrigin));
   // The computer waits for the chat's provider sign-in: the card shows the link and code.
-  const waiting = state === "waiting_for_sign_in" ? server.signIn ?? null : null;
+  const waiting = server.signIn ?? null;
+  const login = reported.get(SIGN_IN_STAGE_ID);
+  fact("claudeSignedIn", !waiting && login?.status === "done" && login.detail?.toLowerCase() === "claude" ? true : null);
   fact("signIn", waiting
     ? {
       kind: waiting.kind,

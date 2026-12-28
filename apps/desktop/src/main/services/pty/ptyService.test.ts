@@ -859,6 +859,21 @@ function createDetachedResumableSession(
 // Tests
 // ---------------------------------------------------------------------------
 
+async function hookedCli(sessionId: string, provider: "claude" | "codex" = "claude") {
+  const harness = createHarness({
+    runtimeSocketPath: "/tmp/ade-test-runtime.sock",
+    getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/opt/ade/bin/ade") }),
+  });
+  const created = await harness.service.create({
+    sessionId, allowNewSessionId: true, laneId: "lane-1", title: provider === "claude" ? "Claude CLI" : "Codex CLI",
+    cols: 80, rows: 24, tracked: true, toolType: provider, runtimeCliLaunch: { provider, permissionMode: "default" },
+  });
+  const spawn = (harness.loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
+  const token = (spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv })?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
+  expect(token.length, "the hooked launch carries a token").toBeGreaterThan(0);
+  return { ...harness, created, token };
+}
+
 describe("ptyService", () => {
   afterEach(() => {
     setPlatform(originalPlatform);
@@ -1131,26 +1146,105 @@ describe("ptyService", () => {
       expect(opts?.env?.CLAUDE_CONFIG_DIR).toBe(WORK_HOME);
     });
 
+    it.each(["claude", "codex"] as const)("keeps a private %s login out of agent work and ad proofs", async (provider) => {
+      const { service, mockPty, sessionService } = createHarness();
+      const activity = vi.fn();
+      service.onCliTurnActivity(activity);
+      const { sessionId, ptyId } = await service.create({
+        laneId: "lane-1", title: "Sign in", cols: 80, rows: 24, toolType: provider,
+        command: provider, args: provider === "claude" ? ["auth", "login"] : ["login"],
+      }, { authOnly: true });
+      service.write({ ptyId, data: "code\r", inputOrigin: { clientId: "desktop" } });
+      mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07ctrl+c to stop");
+      expect(service.reportCliTurnHookEvent({ sessionId, provider, payload: { hook_event_name: "UserPromptSubmit" } })).toBe(false);
+      expect(sessionService.get(sessionId)).toMatchObject({ tracked: false, transcriptPath: "" });
+      expect(service.listBusyFacts()).toMatchObject([{ authOnly: true, foregroundArgs: null }]);
+      expect(service.getTrackedCliTurn(sessionId)).toBeNull();
+      expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
+      expect(activity).not.toHaveBeenCalled();
+    });
+
+    it.each(["person", "agent"] as const)("attributes an argv prompt only on a confirmed %s launch", async (actor) => {
+      const { service, mockPty } = createHarness();
+      const { sessionId } = await service.create({
+        laneId: "lane-1", title: "Codex CLI", cols: 80, rows: 24, tracked: true,
+        command: "codex", args: ["fix"], firstPrompt: "fix", promptSubmittedAtLaunch: true, toolType: "codex",
+      }, actor === "person" ? { openingSubmit: { origin: "cloud", messageId: "opening" } } : undefined);
+      expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
+      mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07");
+      expect(service.getCliAdTurnSnapshot(sessionId)).toEqual(
+        actor === "person" ? expect.objectContaining({ turnId: "opening", active: true }) : null);
+    });
+
+    it("correlates stamped Codex Enter with OSC, excluding automatic writes, startup replay and the late Stop hook", async () => {
+      const { service, sessionService, mockPty, token, created: { sessionId, ptyId } } = await hookedCli("session-osc", "codex");
+      const events: string[] = [];
+      service.onCliTurnActivity((event) => events.push(event.kind));
+      const osc = (state: string) => mockPty._emitter.emit("data", `\x1b]7501;state=${state}:app=codex\x07`);
+      osc("working");
+      osc("done");
+      service.writeBySessionId(sessionId, "automated wake\r");
+      osc("working");
+      osc("done");
+      expect(events).toEqual([]);
+      service.write({ ptyId, data: "private prompt" });
+      service.write({ ptyId, data: "\r", inputOrigin: { clientId: "desktop" } });
+      osc("working");
+      expect(service.getCliAdTurnSnapshot(sessionId)).toMatchObject({ origin: "desktop", active: true });
+      const projected = () => service.enrichSessions([sessionService.get(sessionId)!])[0]?.cliAdTurn;
+      const live = projected();
+      expect(live).toEqual({ turnId: expect.any(String), submittedAt: expect.any(Number), origin: "desktop", active: true });
+      osc("done");
+      expect(service.reportCliTurnHookEvent({ sessionId, token, provider: "codex", payload: { hook_event_name: "Stop", last_assistant_message: "done" } })).toBe(true);
+      expect(service.getCliAdTurnSnapshot(sessionId)).toEqual(projected());
+      expect(events).toEqual(["cliTurnSubmit", "cliTurnActive", "cliTurnEnded"]);
+      expect(projected()).toEqual({ ...live, active: false, endedAt: expect.any(Number), stopped: false });
+    });
+
+    it.each(["now", "work", "mobile", "web", "agent"] as const)("attributes only trusted %s typed lines to a CLI turn", async (via) => {
+      const { service, sessionService, logger, mockPty, token, created: { sessionId } } = await hookedCli("typed");
+      const shared = { sessionService, ptyService: service, isTrackedAgentCliSession: () => true, isDisposed: () => false };
+      const wakes = createAgentCliWakes({
+        ...shared, hasBlockingCliCard: () => false, logger: logger as never, messageSession: async () => {}, notifyParentOfCliChildSpawn: () => {},
+      });
+      const typing = createAgentCliTyping({
+        ...shared, getChatWaits: () => null, preparePrompt: async (_row, { text }) => text, ...wakes,
+      });
+      const submits: string[] = [];
+      service.onCliTurnActivity((event) => { if (event.kind === "cliTurnSubmit") submits.push(event.origin); });
+      vi.useFakeTimers();
+      try {
+        mockPty._emitter.emit("data", "╭────────────╮\n│ >          │\n╰────────────╯\n");
+        await vi.advanceTimersByTimeAsync(700);
+        const text = "review this\nthen summarize";
+        const send = via === "agent" ? service.sendToSession({ sessionId, text }) : typing.typeIntoAgentCliWhenFree({
+          sessionId, text, when: via === "now" ? "now" : "free",
+          inputOrigin: via === "now" || via === "work" ? { clientId: "trusted" } : undefined,
+        }, via === "mobile" ? { trustedOrigin: "mobile" } : via === "web" ? { trustedOrigin: "desktop" } : undefined);
+        await vi.advanceTimersByTimeAsync(3_000);
+        const result = await send;
+        if (via !== "agent") expect(result).toMatchObject({ outcome: "delivered" });
+        service.reportCliTurnHookEvent({ sessionId, token, provider: "claude", payload: { hook_event_name: "UserPromptSubmit" } });
+        expect(submits).toEqual(via === "agent" ? [] : [via === "mobile" ? "mobile" : "desktop"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("ends the human turn before a queued agent wake takes over", async () => {
+      const { service, token, created: { sessionId, ptyId } } = await hookedCli("queued");
+      const hook = (hook_event_name: string) => service.reportCliTurnHookEvent({ sessionId, provider: "claude", token, payload: { hook_event_name } });
+      service.write({ ptyId, data: "review this\r", inputOrigin: { clientId: "desktop" } });
+      hook("UserPromptSubmit");
+      expect(service.getCliAdTurnSnapshot(sessionId)?.active).toBe(true);
+      service.writeBySessionId(sessionId, "automated follow-up\r");
+      hook("Stop");
+      expect(service.getTrackedCliTurn(sessionId)?.phase).toBe("working");
+      expect(service.getCliAdTurnSnapshot(sessionId)).toMatchObject({ active: false, endedAt: expect.any(Number) });
+    });
+
     it("takes a Claude turn hook's report only with its own launch's token", async () => {
-      const cliPath = path.resolve("/opt/ade/bin/ade");
-      const { service, loadPty } = createHarness({
-        runtimeSocketPath: "/tmp/ade-test-runtime.sock",
-        getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: cliPath }),
-      });
-      await service.create({
-        sessionId: "session-hooked",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Claude CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "claude",
-        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
-      });
-      const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
-      const opts = spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
-      const token = opts?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
-      expect(token.length, "the hooked launch carries a token").toBeGreaterThan(0);
+      const { service, token } = await hookedCli("session-hooked");
       const started = { hook_event_name: "UserPromptSubmit", prompt_id: "p-1" };
 
       // Another CLI under the same chat knows the session id but not the token.
@@ -1169,23 +1263,7 @@ describe("ptyService", () => {
     // person's text must wait. A CLI whose prompt ADE cannot read takes text at
     // once: waiting for a prompt ADE never sees would hold it for good.
     it("holds typed text while a CLI shows a menu, and types at once into a CLI whose prompt it cannot read", async () => {
-      const { service, loadPty, mockPty, sessionService } = createHarness({
-        runtimeSocketPath: "/tmp/ade-test-runtime.sock",
-        getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/opt/ade/bin/ade") }),
-      });
-      await service.create({
-        sessionId: "session-menu",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Claude CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "claude",
-        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
-      });
-      const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
-      const token = (spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
-      expect(token.length, "the hooked launch carries a token").toBeGreaterThan(0);
+      const { service, mockPty, sessionService, token } = await hookedCli("session-menu");
       const hook = (payload: Record<string, string>) =>
         service.reportCliTurnHookEvent({ sessionId: "session-menu", provider: "claude", payload, token });
       const box = "╭────────────╮\n│ >          │\n╰────────────╯\n";
@@ -1217,18 +1295,11 @@ describe("ptyService", () => {
         afterStop.mockRestore();
       }
 
-      await service.create({
-        sessionId: "session-qwen",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Qwen CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "qwen",
-        command: "qwen",
-        args: [],
-        startupCommand: "qwen",
+      const createVendor = (toolType: "qwen" | "devin", title: string) => service.create({
+        sessionId: `session-${toolType}`, allowNewSessionId: true, laneId: "lane-1", title, cols: 80, rows: 24,
+        toolType, command: toolType, args: [], startupCommand: toolType,
       });
+      await createVendor("qwen", "Qwen CLI");
       mockPty._emitter.emit("data", "Qwen is thinking...\n");
       expect(service.canAcceptScheduledTurn("session-qwen"), "a relaunch still needs a readable prompt").toBe(false);
       expect(service.canTakeTypedMessage("session-qwen"), "Qwen's prompt cannot be read").toBe(true);
@@ -1239,18 +1310,7 @@ describe("ptyService", () => {
       expect(written, "one paste, then Enter").toContain("\x1b[200~first line\nsecond line\x1b[201~");
 
       // A Devin terminal names its provider; its prompt cannot be read, so it takes text at once.
-      await service.create({
-        sessionId: "session-devin",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Devin CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "devin",
-        command: "devin",
-        args: [],
-        startupCommand: "devin",
-      });
+      await createVendor("devin", "Devin CLI");
       expect(sessionService.get("session-devin")?.resumeMetadata?.provider ?? null, "setup: the provider").toBe("devin");
       expect(service.canTakeTypedMessage("session-devin"), "Devin's prompt cannot be read").toBe(true);
       (mockPty.write as ReturnType<typeof vi.fn>).mockClear();
@@ -1260,23 +1320,7 @@ describe("ptyService", () => {
     });
 
     it("keeps a Claude CLI's background agents as background work until each reports its stop", async () => {
-      const { service, loadPty, mockPty, onSessionRuntimeSignal, sessionService } = createHarness({
-        runtimeSocketPath: "/tmp/ade-test-runtime.sock",
-        getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/opt/ade/bin/ade") }),
-      });
-      const created = await service.create({
-        sessionId: "session-agents",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Claude CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "claude",
-        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
-      });
-      const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
-      const token = (spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
-      expect(token.length, "the hooked launch carries a token").toBeGreaterThan(0);
+      const { service, mockPty, onSessionRuntimeSignal, sessionService, token, created } = await hookedCli("session-agents");
       const hook = (payload: Record<string, string>) =>
         service.reportCliTurnHookEvent({ sessionId: "session-agents", provider: "claude", payload, token });
       const agentCount = () => service.getTrackedCliTurn("session-agents")?.backgroundAgentCount;
@@ -3464,7 +3508,7 @@ describe("ptyService", () => {
         const screen = (composer: string) => `\x1b[2J\x1b[HOpenAI Codex\r\nmodel: gpt-5.4 medium\r\n› ${composer}`;
         const enters = () => vi.mocked(mockPty.write).mock.calls.filter(([data]) => data === "\r").length;
 
-        await service.create({
+        const { sessionId } = await service.create({
           laneId: "lane-1",
           title: "Codex CLI",
           cols,
@@ -3473,8 +3517,9 @@ describe("ptyService", () => {
           command: "codex",
           args: ["--no-alt-screen"],
           startupCommand: "codex --no-alt-screen",
+          firstPrompt: prompt,
           initialInput: prompt,
-        });
+        }, { openingSubmit: { origin: "mobile" } });
         mockPty._emitter.emit("data", `${screen("Ask Codex to do anything")}\x1b]7501;state=idle:app=codex\x07`);
         await vi.advanceTimersByTimeAsync(650);
         expect(mockPty.write).toHaveBeenLastCalledWith(`\x1b[200~${prompt}\x1b[201~`);
@@ -3489,6 +3534,9 @@ describe("ptyService", () => {
         await vi.advanceTimersByTimeAsync(5_000);
         expect(enters(), "the composer still holds the paste: Enter again").toBe(2);
 
+        expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
+        mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07");
+        expect(service.getCliAdTurnSnapshot(sessionId)).toMatchObject({ turnId: sessionId, origin: "mobile" });
         mockPty._emitter.emit("data", screen("Ask Codex to do anything"));
         await vi.advanceTimersByTimeAsync(10_000);
         expect(enters()).toBe(2);
@@ -3592,6 +3640,11 @@ describe("ptyService", () => {
       }
     });
 
+    const claudeWithInitialInput = (initialInput: string) => ({
+      laneId: "lane-1", title: "Claude Code", cols: 80, rows: 24, toolType: "claude" as const,
+      command: "claude", args: [], startupCommand: "claude", initialInput, initialInputReadyTimeoutMs: 20_000,
+    });
+
     // Regression: Claude Code's Windows TUI never renders the `❯` glyph the
     // readiness check originally required. Captured from claude.exe under
     // ConPTY, the only non-ASCII characters in a full startup were box drawing,
@@ -3603,18 +3656,7 @@ describe("ptyService", () => {
       try {
         const { service, mockPty } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Claude Code",
-          cols: 80,
-          rows: 24,
-          toolType: "claude",
-          command: "claude",
-          args: [],
-          startupCommand: "claude",
-          initialInput: "ADE_CLAUDE_BOX_MARKER",
-          initialInputReadyTimeoutMs: 20_000,
-        });
+        await service.create(claudeWithInitialInput("ADE_CLAUDE_BOX_MARKER"));
 
         // No ❯ anywhere — exactly what the real CLI emits on Windows.
         mockPty._emitter.emit("data", [
@@ -3636,18 +3678,7 @@ describe("ptyService", () => {
       try {
         const { service, mockPty } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Claude Code",
-          cols: 80,
-          rows: 24,
-          toolType: "claude",
-          command: "claude",
-          args: [],
-          startupCommand: "claude",
-          initialInput: "ADE_CLAUDE_UNREADY_MARKER",
-          initialInputReadyTimeoutMs: 20_000,
-        });
+        await service.create(claudeWithInitialInput("ADE_CLAUDE_UNREADY_MARKER"));
 
         // Top border only: the box is still being painted, and the first-run
         // "do you trust this folder?" gate draws no box at all.
@@ -3673,18 +3704,7 @@ describe("ptyService", () => {
       try {
         const { service, mockPty } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Claude Code",
-          cols: 80,
-          rows: 24,
-          toolType: "claude",
-          command: "claude",
-          args: [],
-          startupCommand: "claude",
-          initialInput: "ADE_CLAUDE_SPLIT_BORDER_MARKER",
-          initialInputReadyTimeoutMs: 20_000,
-        });
+        await service.create(claudeWithInitialInput("ADE_CLAUDE_SPLIT_BORDER_MARKER"));
 
         // The previous box's closing border, then a new box that stops after
         // its opening border. No complete box is on screen.
@@ -3899,29 +3919,45 @@ describe("ptyService", () => {
       }
     });
 
+    const cursorTrustScreen = "Cursor Agent\nWorkspace Trust Required\nDo you trust the content of this directory?\n[a] Trust this workspace\n";
+    const cursorLaunch = (command: string) => ({
+      laneId: "lane-1", title: "Cursor CLI", cols: 80, rows: 24, toolType: "cursor-cli" as const,
+      command: "/bin/bash", args: ["-lc", command], startupCommand: command,
+    });
+
+    it.each(["signed-in", "open-anyway"] as const)("retries the refused live prompt in a targetless Cursor CLI after %s", async (action) => {
+      vi.useFakeTimers();
+      try {
+        const { service, mockPty } = createHarness();
+        const { sessionId } = await service.create(cursorLaunch("cursor-agent"));
+        const ready = () => mockPty._emitter.emit("data", "Cursor Agent\r\n→ Add a follow-up\r\n");
+        ready();
+        const send = service.sendToSession({ sessionId, text: "recover cursor" });
+        await vi.advanceTimersByTimeAsync(3000);
+        await send;
+        mockPty._emitter.emit("data", "Not logged in. Run /login first.\r\n");
+        await vi.advanceTimersByTimeAsync(200);
+        const release = service.releaseSignInHold({ sessionId, action });
+        const writes = () => vi.mocked(mockPty.write).mock.calls.filter(([text]) => text.includes("recover cursor"));
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(writes()).toHaveLength(1);
+        ready();
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(await release).toEqual({ released: true });
+        expect(writes()).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("answers Cursor's workspace trust prompt itself and types initialInput only once the composer shows", async () => {
       vi.useFakeTimers();
       try {
         const { service, mockPty } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Cursor CLI",
-          cols: 80,
-          rows: 24,
-          toolType: "cursor-cli",
-          command: "/bin/bash",
-          args: ["-lc", "cursor-agent --resume chat-1"],
-          startupCommand: "cursor-agent --resume chat-1",
-          initialInput: "print cwd",
-        });
+        await service.create({ ...cursorLaunch("cursor-agent --resume chat-1"), initialInput: "print cwd" });
 
-        mockPty._emitter.emit("data", [
-          "Cursor Agent\n",
-          "Workspace Trust Required\n",
-          "Do you trust the content of this directory?\n",
-          "[a] Trust this workspace\n",
-        ].join(""));
+        mockPty._emitter.emit("data", cursorTrustScreen);
         await vi.advanceTimersByTimeAsync(1_000);
         // DAEX's answer, and nothing of the person's message, goes into the dialog.
         expect(vi.mocked(mockPty.write).mock.calls).toEqual([["a"]]);
@@ -4177,24 +4213,9 @@ describe("ptyService", () => {
       try {
         const { service, mockPty, logger, sessionService } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Cursor CLI",
-          cols: 80,
-          rows: 24,
-          toolType: "cursor-cli",
-          command: "/bin/bash",
-          args: ["-lc", "cursor-agent --resume chat-1"],
-          startupCommand: "cursor-agent --resume chat-1",
-          initialInput: "print cwd",
-        });
+        await service.create({ ...cursorLaunch("cursor-agent --resume chat-1"), initialInput: "print cwd" });
 
-        mockPty._emitter.emit("data", [
-          "Cursor Agent\n",
-          "Workspace Trust Required\n",
-          "Do you trust the content of this directory?\n",
-          "[a] Trust this workspace\n",
-        ].join(""));
+        mockPty._emitter.emit("data", cursorTrustScreen);
         // A launch waits up to AGENT_CLI_LAUNCH_READY_TIMEOUT_MS for the first prompt.
         await vi.advanceTimersByTimeAsync(180_500);
 
@@ -4231,17 +4252,7 @@ describe("ptyService", () => {
       try {
         const { service, mockPty, logger } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Cursor CLI",
-          cols: 80,
-          rows: 24,
-          toolType: "cursor-cli",
-          command: "/bin/bash",
-          args: ["-lc", "cursor-agent --resume chat-1"],
-          startupCommand: "cursor-agent --resume chat-1",
-          initialInput: "print cwd",
-        });
+        await service.create({ ...cursorLaunch("cursor-agent --resume chat-1"), initialInput: "print cwd" });
 
         mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\n");
         await vi.advanceTimersByTimeAsync(180_500);
@@ -5456,7 +5467,7 @@ describe("ptyService", () => {
       service.write({ ptyId: created.ptyId, data: "draft" });
       expect(submitted).toEqual([]);
       service.write({ ptyId: created.ptyId, data: "\r" });
-      service.writeBySessionId(created.sessionId, "web\r");
+      service.writeBySessionId(created.sessionId, "web\r", "desktop");
       expect(submitted).toEqual([created.sessionId, created.sessionId]);
     });
 
@@ -5722,8 +5733,44 @@ describe("ptyService", () => {
       }
     });
 
-    it.each(["claude", "codex"])("delivers a queued Cloud message once through the saved %s CLI after a cold restart", async (provider) => {
-      const { service, sessionService, loadPty, logger } = createHarness();
+    it.each(["resume", "live"])("holds the refused prompt when a %s Claude submit finds an expired login", async (mode) => {
+      vi.useFakeTimers();
+      try {
+        const { service, sessionService, mockPty, loadPty } = createHarness();
+        const sessionId = "expired-cli";
+        createDetachedResumableSession(sessionService, { sessionId });
+        if (mode === "live") await service.sendToSession({ sessionId, text: "previous message" });
+        const echo = "Invalid API key · Please run /login";
+        const settled = vi.fn();
+        const send = service.sendToSession({ sessionId, text: "recover this prompt about " + echo },
+          undefined, undefined, (receipt) => void receipt.then(settled));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect((await send).outcome).toBe("held_for_sign_in");
+        mockPty._emitter.emit("data", echo + "\nExample: API Error: 401 · Please run /login\n");
+        await vi.advanceTimersByTimeAsync(200);
+        expect(service.enrichSessions([sessionService.get(sessionId)])[0]?.signInNeeded).toBeFalsy();
+        mockPty._emitter.emit("data", "API Error: 401 · Please run /login\n");
+        await vi.advanceTimersByTimeAsync(200);
+        expect(service.enrichSessions([sessionService.get(sessionId)])[0]?.signInNeeded)
+          .toMatchObject({ provider: "claude", reason: "refused", holdsFirstMessage: true });
+        await vi.advanceTimersByTimeAsync(16000);
+        expect(settled).not.toHaveBeenCalled();
+        const released = service.releaseSignInHold({ sessionId, action: "signed-in" });
+        await vi.advanceTimersByTimeAsync(5000);
+        expect((await released).released).toBe(true);
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(15000);
+        expect(settled).toHaveBeenCalledWith(true);
+        const command = loadPty.mock.results.at(-1)!.value.spawn.mock.calls.at(-1)![1].join(" ");
+        expect(command).toContain("recover this prompt");
+        expect(command).not.toContain("previous message");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each(["claude", "codex", "signed-out codex"])("delivers a queued Cloud message once through the saved %s CLI after a cold restart", async (provider) => {
+      const { service, sessionService, loadPty, logger, mockPty } = createHarness();
       const sessionId = "cloud-queued-cli";
       if (provider === "claude") createDetachedResumableSession(sessionService, { sessionId });
       else createEndedCodexSession(sessionService, sessionId, "thread-queued", "default");
@@ -5739,13 +5786,14 @@ describe("ptyService", () => {
       const notifyParentOfCliChildSpawn = vi.fn();
       const wakes = createAgentCliWakes({
         ...common, logger, notifyParentOfCliChildSpawn,
+        hasBlockingCliCard: () => false,
         messageSession: async () => { throw new Error("Unexpected chat send"); },
       });
       const arm = vi.fn();
       const { typeIntoAgentCliWhenFree } = createAgentCliTyping({
         ...common,
         getChatWaits: () => ({ arm, list: async () => [], hasCliTextsInFlight: () => false }) as never,
-        expandMentions: async ({ text }) => ({ text }),
+        preparePrompt: async (_row, { text }) => text,
         deliverWakeToSession: wakes.deliverWakeToSession,
         agentCliTypingDeferred: wakes.agentCliTypingDeferred,
       });
@@ -5754,8 +5802,34 @@ describe("ptyService", () => {
       // Ordinary input cannot restart a closed terminal. The Cloud queue can.
       expect(await typeIntoAgentCliWhenFree(message)).toEqual({ outcome: "ended" });
       expect(loadPty).not.toHaveBeenCalled();
-      const deliver = () => typeIntoAgentCliWhenFree(message, { resumeIfEnded: true });
-      expect((await Promise.all([deliver(), deliver()])).map((result) => result.outcome)).toEqual(["delivered", "delivered"]);
+      const receipt = vi.fn();
+      const deliver = () => typeIntoAgentCliWhenFree(message, { resumeIfEnded: true, onSignInSettled: receipt });
+      const accepted = async () => {
+        expect(receipt).not.toHaveBeenCalled();
+        mockPty._emitter.emit("data", "⏺ Read(file)\nYour access token could not be refreshed\n");
+        await vi.waitFor(() => expect(receipt).toHaveBeenCalledWith(true));
+        expect(await deliver()).toEqual({ outcome: "delivered" });
+      };
+      if (provider === "signed-out codex") {
+        vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
+        expect(await deliver()).toEqual({ outcome: "held_for_sign_in" });
+        expect(await deliver()).toEqual({ outcome: "held_for_sign_in" });
+        const followUp = { ...message, clientMessageId: "queued-2", text: "next" };
+        const settled = vi.fn();
+        expect(await typeIntoAgentCliWhenFree(followUp, { resumeIfEnded: true, onSignInSettled: settled }))
+          .toEqual({ outcome: "held_for_sign_in" });
+        expect(arm).not.toHaveBeenCalled();
+        await service.releaseSignInHold({ sessionId, action: "signed-in" });
+        await accepted();
+        expect(arm).not.toHaveBeenCalled();
+        expect(settled).toHaveBeenCalledOnce();
+        expect(await typeIntoAgentCliWhenFree(followUp, { resumeIfEnded: true })).toEqual({ outcome: "held" });
+        expect(arm).toHaveBeenCalledTimes(1);
+        expect(loadPty).toHaveBeenCalledTimes(1);
+        return;
+      }
+      expect((await Promise.all([deliver(), deliver()])).map((result) => result.outcome)).toEqual(["held_for_sign_in", "held_for_sign_in"]);
+      await accepted();
       expect(service.hasLivePty(sessionId)).toBe(true);
       const spawn = loadPty.mock.results[0]!.value.spawn;
       expect(spawn).toHaveBeenCalledTimes(1);
@@ -6021,29 +6095,7 @@ describe("ptyService", () => {
       vi.useFakeTimers();
       try {
         const { service, sessionService, mockPty, loadPty } = createHarness();
-        sessionService.create({
-          sessionId: "session-codex-visible-composer",
-          laneId: "lane-1",
-          ptyId: null,
-          tracked: true,
-          title: "Codex CLI",
-          startedAt: "2026-04-09T12:00:00.000Z",
-          transcriptPath: "/tmp/transcripts/session-codex-visible-composer.log",
-          toolType: "codex",
-          resumeCommand: "codex resume thread-visible-composer",
-          resumeMetadata: {
-            provider: "codex",
-            targetKind: "thread",
-            targetId: "thread-visible-composer",
-            launch: { permissionMode: "plan" },
-          },
-        });
-        sessionService.end({
-          sessionId: "session-codex-visible-composer",
-          endedAt: "2026-04-09T12:30:00.000Z",
-          exitCode: 0,
-          status: "completed",
-        });
+        createEndedCodexSession(sessionService, "session-codex-visible-composer", "thread-visible-composer", "plan");
 
         const pending = service.sendToSession({
           sessionId: "session-codex-visible-composer",
@@ -6127,29 +6179,7 @@ describe("ptyService", () => {
       vi.useFakeTimers();
       try {
         const { service, sessionService, mockPty, loadPty, logger } = createHarness();
-        sessionService.create({
-          sessionId: "session-codex-not-ready-preserve",
-          laneId: "lane-1",
-          ptyId: null,
-          tracked: true,
-          title: "Codex CLI",
-          startedAt: "2026-04-09T12:00:00.000Z",
-          transcriptPath: "/tmp/transcripts/session-codex-not-ready-preserve.log",
-          toolType: "codex",
-          resumeCommand: "codex resume thread-not-ready-preserve",
-          resumeMetadata: {
-            provider: "codex",
-            targetKind: "thread",
-            targetId: "thread-not-ready-preserve",
-            launch: { permissionMode: "plan" },
-          },
-        });
-        sessionService.end({
-          sessionId: "session-codex-not-ready-preserve",
-          endedAt: "2026-04-09T12:30:00.000Z",
-          exitCode: 0,
-          status: "completed",
-        });
+        createEndedCodexSession(sessionService, "session-codex-not-ready-preserve", "thread-not-ready-preserve", "plan");
 
         const pending = service.sendToSession({
           sessionId: "session-codex-not-ready-preserve",
@@ -6181,34 +6211,23 @@ describe("ptyService", () => {
       }
     });
 
-    it("sendToSession resumes Cursor and sends the prompt after the composer is ready", async () => {
+    function endedCursor(sessionService: ReturnType<typeof createHarness>["sessionService"], sessionId: string, targetId: string) {
+      sessionService.create({
+        sessionId, laneId: "lane-1", ptyId: null, tracked: true, title: "Cursor CLI",
+        startedAt: "2026-04-09T12:00:00.000Z", transcriptPath: `/tmp/transcripts/${sessionId}.log`,
+        toolType: "cursor-cli", resumeCommand: `cursor-agent --model auto --resume ${targetId}`,
+        resumeMetadata: { provider: "cursor", targetKind: "session", targetId, launch: { permissionMode: "default", model: "auto" } },
+      });
+      sessionService.end({ sessionId, endedAt: "2026-04-09T12:30:00.000Z", exitCode: 0, status: "completed" });
+    }
+
+    it.each([false, true])("sendToSession resumes Cursor and sends once after its prompt opens (signed out: %s)", async (signedOut) => {
       vi.useFakeTimers();
       try {
         const { service, sessionService, mockPty, loadPty } = createHarness();
-        sessionService.create({
-          sessionId: "session-cursor-resume",
-          laneId: "lane-1",
-          ptyId: null,
-          tracked: true,
-          title: "Cursor CLI",
-          startedAt: "2026-04-09T12:00:00.000Z",
-          transcriptPath: "/tmp/transcripts/session-cursor-resume.log",
-          toolType: "cursor-cli",
-          resumeCommand: "cursor-agent --model auto --resume cursor-chat-1",
-          resumeMetadata: {
-            provider: "cursor",
-            targetKind: "session",
-            targetId: "cursor-chat-1",
-            launch: { permissionMode: "default", model: "auto" },
-          },
-        });
-        sessionService.end({
-          sessionId: "session-cursor-resume",
-          endedAt: "2026-04-09T12:30:00.000Z",
-          exitCode: 0,
-          status: "completed",
-        });
+        endedCursor(sessionService, "session-cursor-resume", "cursor-chat-1");
 
+        if (signedOut) vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
         const pending = service.sendToSession({
           sessionId: "session-cursor-resume",
           text: "Print EXACT_CURSOR_RESUME_526 and stop",
@@ -6219,6 +6238,17 @@ describe("ptyService", () => {
         await vi.waitFor(() => {
           expect(loadPty).toHaveBeenCalled();
         });
+        if (signedOut) {
+          expect(await pending).toMatchObject({ outcome: "held_for_sign_in", session: { signInNeeded: { holdsFirstMessage: true } } });
+          expect(mockPty.write).not.toHaveBeenCalled();
+          const release = service.releaseSignInHold({ sessionId: "session-cursor-resume", action: "signed-in" });
+          await vi.advanceTimersByTimeAsync(500);
+          mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\n→ Add a follow-up\n");
+          await vi.advanceTimersByTimeAsync(3000);
+          expect(await release).toEqual({ released: true });
+          expect(vi.mocked(mockPty.write).mock.calls.filter(([data]) => data.includes("EXACT_CURSOR_RESUME_526"))).toHaveLength(1);
+          return;
+        }
         const spawn = (loadPty.mock.results[0]?.value as any).spawn;
         expect(spawn).toHaveBeenCalledWith(
           "/bin/bash",
@@ -6252,29 +6282,7 @@ describe("ptyService", () => {
       vi.useFakeTimers();
       try {
         const { service, sessionService, mockPty, loadPty, logger } = createHarness();
-        sessionService.create({
-          sessionId: "session-cursor-trust",
-          laneId: "lane-1",
-          ptyId: null,
-          tracked: true,
-          title: "Cursor CLI",
-          startedAt: "2026-04-09T12:00:00.000Z",
-          transcriptPath: "/tmp/transcripts/session-cursor-trust.log",
-          toolType: "cursor-cli",
-          resumeCommand: "cursor-agent --model auto --resume cursor-chat-trust",
-          resumeMetadata: {
-            provider: "cursor",
-            targetKind: "session",
-            targetId: "cursor-chat-trust",
-            launch: { permissionMode: "default", model: "auto" },
-          },
-        });
-        sessionService.end({
-          sessionId: "session-cursor-trust",
-          endedAt: "2026-04-09T12:30:00.000Z",
-          exitCode: 0,
-          status: "completed",
-        });
+        endedCursor(sessionService, "session-cursor-trust", "cursor-chat-trust");
 
         const pending = service.sendToSession({
           sessionId: "session-cursor-trust",
@@ -6286,12 +6294,7 @@ describe("ptyService", () => {
           (error: Error) => ({ result: null, error }),
         );
         await Promise.resolve();
-        mockPty._emitter.emit("data", [
-          "Cursor Agent\n",
-          "Workspace Trust Required\n",
-          "Do you trust the content of this directory?\n",
-          "[a] Trust this workspace\n",
-        ].join(""));
+        mockPty._emitter.emit("data", cursorTrustScreen);
 
         await vi.advanceTimersByTimeAsync(20_500);
         await expect(pending).resolves.toEqual(expect.objectContaining({
@@ -8036,23 +8039,7 @@ describe("ptyService", () => {
       ["sent Stop with no background agent", false, false],
     ])("a planned stop records a Claude CLI that %s as mid-turn: %s", async (_label, startAgent, midTurn) => {
       mocks.writeFileSync.mockClear();
-      const { service, loadPty } = createHarness({
-        runtimeSocketPath: "/tmp/ade-test-runtime.sock",
-        getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/opt/ade/bin/ade") }),
-      });
-      await service.create({
-        sessionId: "cli-planned",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Claude CLI",
-        cols: 80,
-        rows: 24,
-        tracked: true,
-        toolType: "claude",
-        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
-      });
-      const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
-      const token = (spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
+      const { service, token } = await hookedCli("cli-planned");
       const hook = (payload: Record<string, string>) =>
         service.reportCliTurnHookEvent({ sessionId: "cli-planned", provider: "claude", payload, token });
 

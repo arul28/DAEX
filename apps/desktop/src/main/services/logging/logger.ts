@@ -71,7 +71,7 @@ export type FileLogger = Logger & {
 };
 
 function resolveMinLevel(): number {
-  const value = process.env.ADE_LOG_LEVEL?.trim().toLowerCase();
+  const value: string | undefined = process.env.ADE_LOG_LEVEL?.trim().toLowerCase();
   if (value === "debug" || value === "info" || value === "warn" || value === "error") {
     return LOG_LEVELS[value];
   }

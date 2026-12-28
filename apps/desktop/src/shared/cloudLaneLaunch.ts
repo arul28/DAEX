@@ -662,7 +662,7 @@ export function parseCloudLaneLaunchStatus(value: unknown): CloudLaneLaunchStatu
     machine: { name: text(machine.name) ?? "", instanceId: text(machine.instanceId), machineKey: text(machine.machineKey) },
     approvalUrl: text(value.approvalUrl),
     madeByChat: text(value.madeByChat),
-    madeByAgent: value.madeByAgent === "chat" || value.madeByAgent === "automation" || value.madeByAgent === "mcp" ? value.madeByAgent : null,
+    madeByAgent: value.madeByAgent === "chat" || value.madeByAgent === "cli" || value.madeByAgent === "automation" || value.madeByAgent === "mcp" ? value.madeByAgent : null,
   };
 }
 

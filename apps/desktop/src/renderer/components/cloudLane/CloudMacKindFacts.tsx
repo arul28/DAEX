@@ -14,7 +14,7 @@ type MacFacts = {
   leftMilli: number | null;
   words: CloudUnitWords;
   view: CloudAdsView | null;
-  /** The start pays the full price whatever the ads (a CLI session): its price and the time left are at it. */
+  /** The start pays the full price whatever the ads (for example, a batch): its price and the time left are at it. */
   fullPrice?: boolean;
 };
 

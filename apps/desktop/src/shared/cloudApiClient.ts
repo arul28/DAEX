@@ -753,7 +753,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
 
     /* ---- The account's ADE Cloud sign-ins (status only, never a value) ---- */
     accountSignIns: () => request<CloudAccountSignInsWithCarried>("GET", CLOUD_PATHS.signIns),
-    /** A key, or for `claude` a Claude pass, saved to the account vault. */
+    /** An API key saved to the account vault. */
     saveAccountSignIn: (signInId: string, key: string) =>
       request<CloudAccountSignIns>("PUT", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`, { body: { key } }),
     removeAccountSignIn: (signInId: string) =>
@@ -1035,6 +1035,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** A person used the computer while an idle save may hold it; 409 `computer_deleting` when the delete is claimed. */
     recordComputerUse: (instanceId: string) =>
       request<{ ok: true }>("POST", cloudInstanceUsePath(instanceId), { body: {}, headers: { [CLOUD_INSTANCE_HEADER]: instanceId } }),
+    reportCliActivity: (machineKey: string, sessionId: string, instanceId: string, submitId?: string) =>
+      request<{ ok: true }>("PUT", cloudSessionPath(machineKey, sessionId), {
+        headers: { [CLOUD_INSTANCE_HEADER]: instanceId, [ACCOUNT_MACHINE_KEY_HEADER]: machineKey },
+        body: { kind: "cli_activity", instanceId, submitId },
+      }),
     putSessionCopy: (machineKey: string, sessionId: string, upload: CloudSessionUpload) =>
       request<{ ok: true; updatedAt: number }>("PUT", cloudSessionPath(machineKey, sessionId), { body: upload, timeoutMs: timeoutMs * 2 }),
     /** `kept`: the server holds a newer read and kept it. */

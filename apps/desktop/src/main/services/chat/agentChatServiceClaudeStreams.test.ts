@@ -2885,10 +2885,9 @@ describe("createAgentChatService", () => {
 
   describe("a login change of one Claude account", () => {
     it("ends only that account's idle chat now and its running turn at settle; another account keeps its process", async () => {
-      // P6 §12: a Claude pass is one account; its change restarts only its own chats.
       const accounts = getMachineProviderInstanceStore();
-      const passA = accounts.create({ provider: "claude", label: "A" }).instance;
-      const passB = accounts.create({ provider: "claude", label: "B" }).instance;
+      const accountA = accounts.create({ provider: "claude", label: "A" }).instance;
+      const accountB = accounts.create({ provider: "claude", label: "B" }).instance;
       // One SDK session per process, in the order the chats start.
       const processes: Array<{ close: ReturnType<typeof vi.fn> }> = [];
       const held: Array<() => void> = [];
@@ -2927,16 +2926,16 @@ describe("createAgentChatService", () => {
         laneId: "lane-1", provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5", instanceId,
       });
 
-      const idleA = await open(passA.id);
-      const busyA = await open(passA.id);
-      const idleB = await open(passB.id);
+      const idleA = await open(accountA.id);
+      const busyA = await open(accountA.id);
+      const idleB = await open(accountB.id);
       await settleSteppingTimeouts(() => service.runSessionTurn({ sessionId: idleA.id, text: "first" }));
       void service.runSessionTurn({ sessionId: busyA.id, text: "hold this turn" });
       await waitForCondition(() => held.length === 1, "the held turn to start");
       await settleSteppingTimeouts(() => service.runSessionTurn({ sessionId: idleB.id, text: "first" }));
       expect(processes).toHaveLength(3);
 
-      service.restartProviderRuntimesWhenIdle("claude", { instanceIds: [passA.id] });
+      service.restartProviderRuntimesWhenIdle("claude", { instanceIds: [accountA.id] });
 
       expect(processes[0]!.close).toHaveBeenCalled();
       expect(processes[1]!.close).not.toHaveBeenCalled();

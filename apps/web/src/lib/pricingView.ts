@@ -275,8 +275,8 @@ function windowWords(minutes: number): string | null {
 /** When the ad price counts, as two short sentences for the small print under the machine rates. */
 export function adPriceRuleLines(ads: SiteAds): [string, string] {
   return [
-    `Ad prices apply in a cloud chat, and for ${windowWords(ads.windowMinutes) ?? "a while"} after.`,
-    "Automations, CLI and outside agents pay no-ads rates.",
+    `Ad prices, including free Small on Free, apply in eligible Cloud chats and interactive DAEX CLI sessions for ${windowWords(ads.windowMinutes) ?? "a while"} after each qualifying turn.`,
+    "CLI ads appear above the terminal. They never read or send terminal contents to ad providers. An automation, an agent in a plain shell or an outside agent puts the whole computer at full price while it runs.",
   ];
 }
 

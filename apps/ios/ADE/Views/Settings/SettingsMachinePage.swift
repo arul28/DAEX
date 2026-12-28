@@ -384,10 +384,9 @@ func settingsMachineCanManageAccounts(
   fleet: MachineFleet
 ) -> Bool {
   guard machine.isLive, let key = machine.machineKey else { return false }
-  if let connection = fleet.connection(for: key) {
-    return connection.supportsProviderAccounts
-  }
-  return key == syncService.workspaceMachineKey && syncService.connectionState == .connected
+  // The fleet can retain a stopped connection after this computer opens a project.
+  if key == syncService.workspaceMachineKey { return syncService.connectionState == .connected }
+  return fleet.connection(for: key)?.supportsProviderAccounts == true
 }
 
 /// The unified per-computer page body: compact flat inline status header on top,
@@ -398,6 +397,13 @@ struct SettingsMachinePageContent<Screens: View>: View {
   let machine: SettingsMachine
   var isCloud = false
   var syncService: SyncService? = nil
+  @State private var claudeSignIn = false
+
+  private var claudeHost: ProviderAccountsHost? {
+    guard let key = machine.machineKey else { return nil }
+    if key == syncService?.workspaceMachineKey { return syncService }
+    return syncService?.machineFleet?.connection(for: key)
+  }
   var busy = false
   var error: SettingsMachineError?
   /// Where "Update & restart" asks from; nil leaves the updates card off.
@@ -458,6 +464,22 @@ struct SettingsMachinePageContent<Screens: View>: View {
           isCloud: isCloud,
           syncService: syncService
         )
+
+        if machine.isLive, let claudeHost {
+          let signedIn = (machine.account?.inventory?.providers.first { $0.provider == "claude" }?.accounts ?? 0) > 0
+          HStack {
+            WorkProviderLogo(provider: "claude", tint: providerTint("claude"), size: 22)
+            Text("Claude")
+            Spacer()
+            Button(signedIn ? "Sign in again" : "Sign in") { claudeSignIn = true }
+              .buttonStyle(ADEKitButtonStyle())
+          }
+          .sheet(isPresented: $claudeSignIn) {
+            ClaudeTerminalSignInSheet(host: claudeHost, machineName: machine.title) { _ in
+              Task { await onRefresh?() }
+            }
+          }
+        }
 
         if let inventory = machine.account?.inventory {
           VStack(alignment: .leading, spacing: 0) {

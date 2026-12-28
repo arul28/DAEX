@@ -168,6 +168,17 @@ struct WorkLeadDeleteFailure: Identifiable, Equatable {
   var needsForce = false
 }
 
+/// Ordered blocker surfaced in the fixed footer bar so the user can jump directly to it.
+struct WorkLeadBlocker: Identifiable, Equatable {
+  enum Kind: Equatable { case hard, confirm, failure }
+
+  let rowId: String
+  let laneName: String
+  let kind: Kind
+  let reason: String
+  var id: String { "\(rowId):\(reason)" }
+}
+
 @MainActor
 final class WorkLeadDeleteModel: ObservableObject {
   enum RowState: Equatable { case deleting, done, failed }
@@ -194,11 +205,16 @@ final class WorkLeadDeleteModel: ObservableObject {
   @Published private(set) var ticks: [String: Bool] = [:]
   @Published private(set) var chatTicks: [String: Bool] = [:]
   @Published private(set) var depths: [String: WorkLeadDeleteDepth] = [:]
+  /// Per-row extra branch selections (e.g. checked-out branch on a mismatch or reflog branches).
+  @Published private(set) var extraBranchesByRow: [String: LaneDeleteExtraBranches] = [:]
+  private var extraBranchesSeeded: Set<String> = []
   @Published private(set) var states: [String: RowState] = [:]
   @Published private(set) var deletedChats: Set<String> = []
   @Published private(set) var failures: [WorkLeadDeleteFailure] = []
   /// The projects whose computer still says which chats it has.
   @Published private(set) var reading: Set<String> = []
+  /// Whether the DAEX Cloud server retains a 30-day copy of deleted cloud lanes.
+  @Published private(set) var cloudKeepsDeletedLanes = false
   /// Why the last press deleted nothing: a chat came that was not on screen.
   @Published private(set) var stopped: String?
   @Published private(set) var newChats: Set<String> = []
@@ -282,12 +298,26 @@ final class WorkLeadDeleteModel: ObservableObject {
     }
   }
 
-  /// Where no lane goes the chat is the choice; anywhere else it goes with its lane.
+  /// True when individual helper chats inside this row have their own checkboxes:
+  /// always on `.chats` rows (Main checkout / gone computer), and also on the Lead's own
+  /// worktree lane when the person unchecked deleting that lane.
+  func allowsPerChatSelection(_ row: WorkLeadDeleteRow) -> Bool {
+    row.kind == .chats || (row.own && row.kind != .chats && !goes(row) && !row.off)
+  }
+
+  /// Where no lane goes (or Lead's own lane was unchecked), each chat has its own choice;
+  /// anywhere else a chat goes with its lane.
   func goes(_ chat: WorkLeadDeleteChat, in row: WorkLeadDeleteRow) -> Bool {
     if chat.role == .lead { return true }
-    guard row.kind == .chats else { return goes(row) }
-    guard !row.off else { return false }
-    return row.mustGo || (chatTicks[chat.id] ?? isTickedAtFirst(row)) || followsParent(chat, in: row)
+    if row.kind == .chats {
+      guard !row.off else { return false }
+      return row.mustGo || (chatTicks[chat.id] ?? isTickedAtFirst(row)) || followsParent(chat, in: row)
+    }
+    if row.own && !goes(row) {
+      guard !row.off, chat.role != .outsider else { return false }
+      return chatTicks[chat.id] ?? false
+    }
+    return goes(row)
   }
 
   /// A saved copy on a deleted computer goes with the chat that started it,
@@ -312,19 +342,193 @@ final class WorkLeadDeleteModel: ObservableObject {
   }
 
   func isDeleted(_ chat: WorkLeadDeleteChat, in row: WorkLeadDeleteRow) -> Bool {
-    row.kind == .chats ? deletedChats.contains(chat.id) : states[row.id] == .done
+    allowsPerChatSelection(row) ? deletedChats.contains(chat.id) : states[row.id] == .done
   }
 
   func isLocked(_ chat: WorkLeadDeleteChat, in row: WorkLeadDeleteRow) -> Bool {
     isRunning || row.off || chat.role == .lead || row.mustGo || deletedChats.contains(chat.id) || followsParent(chat, in: row)
+      || (row.own && row.kind != .chats && !goes(row) && chat.role == .outsider)
   }
 
   func isLocked(_ row: WorkLeadDeleteRow) -> Bool {
     isRunning || row.off || row.mustGo || row.kind == .unknown || states[row.id] == .done
   }
 
-  /// This phone does not know what the lane holds, so only Manage lane, with Force, can delete it.
+  /// This phone does not know what the lane holds, so only Manage lane can delete it.
   func isUncheckable(_ row: WorkLeadDeleteRow) -> Bool { row.kind == .lane && !row.off && work[row.id] == .failed }
+
+  func laneRisk(_ row: WorkLeadDeleteRow) -> LaneDeleteRisk? {
+    if case .lane(let risk) = work[row.id] { return risk }
+    return nil
+  }
+
+  func branches(for row: WorkLeadDeleteRow) -> [LaneDeleteBranchInfo] {
+    guard row.kind == .lane else { return [] }
+    if let risk = laneRisk(row) {
+      return risk.effectiveBranches(fallbackBranch: row.branch)
+    }
+    guard let name = branch(row), !name.isEmpty else { return [] }
+    return [LaneDeleteBranchInfo(
+      name: name,
+      isLaneBranch: true,
+      isCheckedOut: true,
+      existsLocal: true,
+      existsRemote: nil,
+      otherLaneNames: []
+    )]
+  }
+
+  func extraBranches(for row: WorkLeadDeleteRow) -> LaneDeleteExtraBranches {
+    extraBranchesByRow[row.id] ?? LaneDeleteExtraBranches()
+  }
+
+  func setExtraBranch(_ row: WorkLeadDeleteRow, branch: String, scope: LaneDeleteExtraBranches.Scope, on: Bool) {
+    guard !isRunning else { return }
+    var next = extraBranches(for: row)
+    next.set(branch, scope: scope, on: on)
+    extraBranchesByRow[row.id] = next
+  }
+
+  func selectedExtraLocalBranches(for row: WorkLeadDeleteRow) -> [String] {
+    let extra = extraBranches(for: row)
+    return branches(for: row)
+      .filter { $0.isLaneBranch != true && $0.isProtected != true && $0.existsLocal != false && extra.local.contains($0.name) }
+      .map(\.name)
+  }
+
+  func selectedExtraRemoteBranches(for row: WorkLeadDeleteRow) -> [String] {
+    guard laneRisk(row)?.resolvedRemoteHostKind.isLocalOnly != true else { return [] }
+    let extra = extraBranches(for: row)
+    return branches(for: row)
+      .filter { $0.isLaneBranch != true && $0.isProtected != true && $0.existsRemote == true && extra.remote.contains($0.name) }
+      .map(\.name)
+  }
+
+  private func seedExtraBranchesIfNeeded(for rowId: String, risk: LaneDeleteRisk) {
+    guard !extraBranchesSeeded.contains(rowId) else { return }
+    let fallback = rows.first { $0.id == rowId }?.branch
+    extraBranchesByRow[rowId] = LaneDeleteExtraBranches.initial(
+      for: risk.effectiveBranches(fallbackBranch: fallback),
+      branchMismatch: risk.branchMismatch == true
+    )
+    extraBranchesSeeded.insert(rowId)
+  }
+
+  /// Structured per-row risk assessment (hard blockers, inline warnings, recovery truth).
+  /// Clicking Delete IS the confirmation — there is no separate Discard checkbox.
+  func assessment(for row: WorkLeadDeleteRow) -> LaneDeleteRowAssessment {
+    guard states[row.id] != .done else { return .clean }
+    if row.kind == .chats {
+      guard row.gone else { return .clean }
+      let count = chatsGoing(in: row).count + (row.own && plan.leadComputerGone ? 1 : 0)
+      return LaneDeleteRowAssessment.goneChats(count: count)
+    }
+    guard goes(row), !row.off else { return .clean }
+    switch row.kind {
+    case .lane:
+      let d = depth(row)
+      let takesRemote = d.remoteBranch && remoteBlocked(row) == nil
+      switch work[row.id] {
+      case .lane(let risk):
+        let protected = risk.isPrimaryBranchProtected
+        return LaneDeleteRowAssessment.local(
+          laneName: row.name,
+          branchName: branch(row),
+          risk: risk,
+          checkFailed: false,
+          deleteLocalBranch: d.localBranch && !protected,
+          deleteRemoteBranch: takesRemote && !protected,
+          extraRemoteBranches: selectedExtraRemoteBranches(for: row)
+        )
+      case .failed:
+        return LaneDeleteRowAssessment.local(
+          laneName: row.name,
+          branchName: branch(row),
+          risk: nil,
+          checkFailed: true,
+          deleteLocalBranch: d.localBranch,
+          deleteRemoteBranch: false
+        )
+      case .checking, .cloud, nil:
+        return .clean
+      }
+    case .cloud:
+      switch work[row.id] {
+      case .cloud(let unpushed, _, let asleep):
+        return LaneDeleteRowAssessment.cloud(
+          laneName: row.name,
+          unpushed: unpushed,
+          asleep: asleep || row.asleep,
+          copyKept: cloudKeepsDeletedLanes,
+          missingChatsNote: missingChatsFact(row)?.text
+        )
+      case .failed:
+        return LaneDeleteRowAssessment.cloud(
+          laneName: row.name,
+          unpushed: nil,
+          asleep: row.asleep,
+          copyKept: cloudKeepsDeletedLanes,
+          missingChatsNote: missingChatsFact(row)?.text
+        )
+      case .checking, .lane, nil:
+        return .clean
+      }
+    case .chats, .unknown:
+      return .clean
+    }
+  }
+
+  func recheckWork(_ row: WorkLeadDeleteRow) {
+    guard !isRunning else { return }
+    failures.removeAll { $0.id == row.id }
+    if states[row.id] == .failed { states[row.id] = nil }
+    checkWork(row)
+  }
+
+  func rowFailure(_ row: WorkLeadDeleteRow) -> WorkLeadDeleteFailure? {
+    failures.first { $0.id == row.id }
+  }
+
+  /// Problems not tied to a specific lane row (e.g. Lead-level or new-chat halt).
+  var leadLevelProblems: [String] {
+    var out: [String] = []
+    if let stopped { out.append(stopped) }
+    for failure in failures where failure.id == Self.leadItself || !rows.contains(where: { $0.id == failure.id }) {
+      out.append(text(of: failure))
+    }
+    return out
+  }
+
+  /// Ordered list of active blockers on selected rows for footer jump navigation.
+  var blockers: [WorkLeadBlocker] {
+    var out: [WorkLeadBlocker] = []
+    for row in rows where states[row.id] != .done {
+      let assessed = assessment(for: row)
+      if let hard = assessed.hardBlockers.first {
+        out.append(WorkLeadBlocker(rowId: row.id, laneName: row.name, kind: .hard, reason: hard.title))
+        continue
+      }
+      if let failure = rowFailure(row) {
+        out.append(WorkLeadBlocker(rowId: row.id, laneName: row.name, kind: .failure, reason: failure.reason))
+      }
+    }
+    return out
+  }
+
+  /// True when every hard blocker is resolved and the Lead's computer is reachable.
+  var canConfirm: Bool {
+    !isRunning && !isChecking && !isDone && leadComputerOff == nil && stuck.isEmpty
+      && !blockers.contains(where: { $0.kind == .hard })
+  }
+
+  /// Partial-delete progress counts when a previous attempt deleted some items.
+  var partialProgress: (deleted: Int, remaining: Int)? {
+    let doneLanes = rows.filter { states[$0.id] == .done }.count
+    let deleted = doneLanes + deletedChats.count
+    guard deleted > 0 else { return nil }
+    let remaining = 1 + lanesGoing.count + chatsGoing.count
+    return (deleted: deleted, remaining: remaining)
+  }
 
   /// One short line about a lane or a chat.
   struct Fact: Identifiable {
@@ -418,15 +622,15 @@ final class WorkLeadDeleteModel: ObservableObject {
   /// The quiet word at the right of a chat, when its state matters.
   func word(_ chat: WorkLeadDeleteChat, in row: WorkLeadDeleteRow) -> Fact? {
     // Of a lane that is gone, the lane says so.
-    if isDeleted(chat, in: row) { return row.kind == .chats ? Fact(text: "Deleted") : nil }
+    if isDeleted(chat, in: row) { return allowsPerChatSelection(row) ? Fact(text: "Deleted") : nil }
     if chat.role == .lead { return Fact(text: "This Lead") }
     let new = newChats.contains(chat.id) ? "New" : nil
-    let stranger = chat.role == .outsider ? "Not from this Lead" : nil
+    let stranger = chat.role == .outsider ? "Other chat" : nil
     let going = goes(chat, in: row)
     let words = [new, going ? stranger : nil, chat.word].compactMap { $0 }
     guard let first = words.first else { return nil }
     return Fact(
-      text: ([first] + words.dropFirst().map { $0 == stranger ? "not from this Lead" : $0.lowercased() }).joined(separator: ", "),
+      text: ([first] + words.dropFirst().map { $0 == stranger ? "other chat" : $0.lowercased() }).joined(separator: ", "),
       warns: going && (stranger != nil || new != nil)
     )
   }
@@ -516,18 +720,24 @@ final class WorkLeadDeleteModel: ObservableObject {
       : "Only the Lead goes. Its lane stays."
   }
 
-  var confirmLabel: String {
+  var liveCountsLine: String {
     let chats = chatsGoing
     let terminals = chats.filter(\.isTerminal).count
-    let also = [(lanesGoing.count, "lane"), (chats.count - terminals, "chat"), (terminals, "terminal")]
-      .filter { $0.0 > 0 }
-      .map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
-    let verb = hasProblems ? "Retry: delete Lead" : "Delete Lead"
-    switch also.count {
-    case 0: return verb
-    case 1: return "\(verb) and \(also[0])"
-    default: return "\(verb), \(also.dropLast().joined(separator: ", ")) and \(also[also.count - 1])"
+    let helperChats = chats.count - terminals
+    let stayedLanes = rows.filter { $0.kind != .chats && states[$0.id] != .done && !goes($0) }.count
+    var parts = ["Lead"]
+    if lanesGoing.count > 0 { parts.append("\(lanesGoing.count) lane\(lanesGoing.count == 1 ? "" : "s")") }
+    if helperChats > 0 { parts.append("\(helperChats) chat\(helperChats == 1 ? "" : "s")") }
+    if terminals > 0 { parts.append("\(terminals) terminal\(terminals == 1 ? "" : "s")") }
+    var text = "Deletes " + parts.joined(separator: ", ")
+    if stayedLanes > 0 {
+      text += " · \(stayedLanes) lane\(stayedLanes == 1 ? " stays" : "s stay")"
     }
+    return text
+  }
+
+  var confirmLabel: String {
+    hasProblems || partialProgress != nil ? "Retry remaining" : "Delete Lead"
   }
 
   /// The ignored files that no copy keeps, in one line.
@@ -565,6 +775,8 @@ final class WorkLeadDeleteModel: ObservableObject {
       } else if goes(row), states[row.id] != .done {
         found += row.cloud.map { sync.cloudBorrowedInstances(onComputer: $0.instanceId, laneId: $0.laneId) }
           ?? sync.cloudBorrowedInstances(forLaneId: row.listedLaneId, archived: ids)
+      } else if allowsPerChatSelection(row), !ids.isEmpty {
+        found += sync.cloudBorrowedInstances(deletingChats: ids, keepsSubagents: !row.gone)
       }
     }
     var seen = Set<String>()
@@ -616,8 +828,13 @@ final class WorkLeadDeleteModel: ObservableObject {
     guard !isRunning else { return }
     for row in targets {
       ticks[row.id] = tick
-      // The person looked at these.
-      if tick { seen?[row.id, default: []].formUnion((chats[row.id] ?? []).map(\.id)) }
+      if !tick && row.own && row.kind != .chats {
+        // Auto-expand the Lead's own lane when unchecked so helper chats can be picked individually.
+        opened.insert(row.id)
+      } else if tick {
+        // The person looked at these.
+        seen?[row.id, default: []].formUnion((chats[row.id] ?? []).map(\.id))
+      }
       // A lane that failed and stays now is no problem any more.
       if states[row.id] == .failed { states[row.id] = nil }
       failures.removeAll { $0.id == row.id }
@@ -648,6 +865,13 @@ final class WorkLeadDeleteModel: ObservableObject {
     readNew()
     markPartial()
     for row in rows { checkWork(row) }
+    if rows.contains(where: { $0.kind == .cloud }) {
+      Task { [weak self, sync] in
+        guard let client = await sync.cloudServerClient() else { return }
+        let keeps = await client.keepsDeletedLanes()
+        self?.cloudKeepsDeletedLanes = keeps
+      }
+    }
   }
 
   /// Asks each project that can have a chat of this Lead, once: the ones of the
@@ -765,14 +989,16 @@ final class WorkLeadDeleteModel: ObservableObject {
       let answer = await sync.leadWorkCheck(of: row)
       limit.cancel()
       self?.checks.finish(check, of: row.id, answer)
+      if case .lane(let risk) = answer {
+        self?.seedExtraBranchesIfNeeded(for: row.id, risk: risk)
+      }
     }
   }
 
   // MARK: The delete
 
   func confirm() {
-    guard !isRunning, !isChecking, !isDone else { return }
-    guard stuck.isEmpty, leadComputerOff == nil else { return }
+    guard canConfirm else { return }
     isRunning = true
     stopped = nil
     newChats = []
@@ -781,7 +1007,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     // This try and every later one take only what is ticked at this moment.
     // What comes while the computers answer stays.
     ticks = Dictionary(rows.map { ($0.id, $0.kind != .chats && goes($0)) }, uniquingKeysWith: { first, _ in first })
-    for row in rows where row.kind == .chats {
+    for row in rows where allowsPerChatSelection(row) {
       for chat in chats[row.id] ?? [] { chatTicks[chat.id] = goes(chat, in: row) }
     }
     if seen == nil { seen = chats.mapValues { Set($0.map(\.id)) } }
@@ -804,21 +1030,56 @@ final class WorkLeadDeleteModel: ObservableObject {
     }
   }
 
-  /// Before the first lane goes, the owners of all of them are asked, so what
-  /// is new stops the delete while everything is still there.
+  /// Before the first lane goes, the owners and live git state of every selected
+  /// lane are checked, so branch mismatches, new dirty files, or new chats stop
+  /// the delete while every lane is still intact.
   private func holdsAny() async -> Bool {
     let targets = lanesGoing
     let choices = rows.filter { $0.kind == .chats && goes($0) }
+    let priorAssessments = Dictionary(
+      targets.filter { $0.kind == .lane }.map { ($0.id, assessment(for: $0)) },
+      uniquingKeysWith: { first, _ in first }
+    )
     reading.insert(Self.leadItself)
-    let said = await ask(targets)
+    async let saidTask = ask(targets)
+    async let freshWorkTask = preflightWorkChecks(for: targets.filter { $0.kind == .lane })
+    let (said, freshWork) = await (saidTask, freshWorkTask)
     refresh()
     reading.remove(Self.leadItself)
     for row in targets { hold(row, said[row.id]) }
+    for (rowId, fresh) in freshWork {
+      guard let row = rows.first(where: { $0.id == rowId }), goes(row) else { continue }
+      let prior = priorAssessments[rowId] ?? .clean
+      let token = checks.start(rowId)
+      checks.finish(token, of: rowId, fresh)
+      confirmedChecks = checks
+      let assessed = assessment(for: row)
+      if assessed.hasUnseenRiskCompared(to: prior) {
+        held[rowId] = .changed
+        opened.insert(rowId)
+      }
+    }
     // The ticked chats of a computer that went off are not left out without a word.
     for row in rows where row.off && choices.contains(where: { $0.id == row.id }) { held[row.id] = .silent }
     for row in rows where row.kind == .chats { holdNewChats(in: row) }
     tellHeld()
     return stopped != nil
+  }
+
+  private func preflightWorkChecks(for localTargets: [WorkLeadDeleteRow]) async -> [String: WorkLeadWorkCheck] {
+    guard !localTargets.isEmpty else { return [:] }
+    var out: [String: WorkLeadWorkCheck] = [:]
+    await withTaskGroup(of: (String, WorkLeadWorkCheck).self) { group in
+      for row in localTargets {
+        group.addTask { [sync] in
+          (row.id, await sync.leadWorkCheck(of: row))
+        }
+      }
+      for await (id, check) in group {
+        out[id] = check
+      }
+    }
+    return out
   }
 
   /// A lane takes every chat in it, and an earlier delete can take minutes. So
@@ -963,7 +1224,24 @@ final class WorkLeadDeleteModel: ObservableObject {
       // A computer that is off keeps its chats as they are: without their Lead
       // they are normal chats. One that went off after the press did not delete.
       if sync.leadComputerIsOff(row.place), !row.resting, !row.gone {
-        guard goes(row) else { return }
+        if !goes(row) {
+        // When the Lead's own worktree lane stays, still delete any individually ticked helper chats inside it.
+        if row.own && row.kind != .chats {
+          let tickedHelpers = chatsGoing(in: row).sorted(by: { $0.session.startedAt > $1.session.startedAt })
+          if !tickedHelpers.isEmpty {
+            states[row.id] = .deleting
+            for chat in tickedHelpers {
+              let keepsOne = rows.contains { other in
+                other.place.machineKey == row.place.machineKey && crewChats(other).contains { $0.parentId == chat.id && !goes($0, in: other) }
+              }
+              try await sync.deleteLeadThread(chat.session, of: row, keepsOne: keepsOne)
+              deletedChats.insert(chat.id)
+            }
+            states[row.id] = nil
+          }
+        }
+        return
+      }
         // The account says more about a cloud lane's computer (`recheck`).
         if row.kind != .cloud { throw leadComputerOffError(row.computer) }
       }
@@ -975,7 +1253,24 @@ final class WorkLeadDeleteModel: ObservableObject {
         }
         released.insert(chat.id)
       }
-      guard goes(row) else { return }
+      if !goes(row) {
+        // When the Lead's own worktree lane stays, still delete any individually ticked helper chats inside it.
+        if row.own && row.kind != .chats {
+          let tickedHelpers = chatsGoing(in: row).sorted(by: { $0.session.startedAt > $1.session.startedAt })
+          if !tickedHelpers.isEmpty {
+            states[row.id] = .deleting
+            for chat in tickedHelpers {
+              let keepsOne = rows.contains { other in
+                other.place.machineKey == row.place.machineKey && crewChats(other).contains { $0.parentId == chat.id && !goes($0, in: other) }
+              }
+              try await sync.deleteLeadThread(chat.session, of: row, keepsOne: keepsOne)
+              deletedChats.insert(chat.id)
+            }
+            states[row.id] = nil
+          }
+        }
+        return
+      }
       switch row.kind {
       case .chats:
         // A subagent starts after its parent, so it goes first: no delete takes
@@ -1016,7 +1311,7 @@ final class WorkLeadDeleteModel: ObservableObject {
   }
 
   private func stays(_ session: TerminalSessionSummary, in row: WorkLeadDeleteRow) -> Bool {
-    guard row.kind == .chats else { return !goes(row) }
+    guard allowsPerChatSelection(row) else { return !goes(row) }
     return chats[row.id]?.first { $0.id == session.id }.map { !goes($0, in: row) } ?? true
   }
 
@@ -1027,12 +1322,30 @@ final class WorkLeadDeleteModel: ObservableObject {
   }
 
   private func deleteLane(_ row: WorkLeadDeleteRow) async throws {
-    let depth = depth(row)
+    var effectiveDepth = depth(row)
     var risk: LaneDeleteRisk?
     if case .lane(let known) = confirmedChecks.answers[row.id] { risk = known }
+    if risk?.isPrimaryBranchProtected == true {
+      effectiveDepth.localBranch = false
+      effectiveDepth.remoteBranch = false
+    }
+    if let nested = risk?.nestedRepoWarning, !nested.isEmpty {
+      throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: nested])
+    }
+    let assessed = assessment(for: row)
+    let extraLocal = selectedExtraLocalBranches(for: row)
+    let extraRemote = selectedExtraRemoteBranches(for: row)
     try await recheck(row)
     do {
-      try await sync.deleteLeadLane(row, depth: depth, risk: risk)
+      try await sync.deleteLeadLane(
+        row,
+        depth: effectiveDepth,
+        risk: risk,
+        force: assessed.hasUnsavedOrUnknown,
+        allowBranchMismatch: risk?.branchMismatch == true,
+        extraLocalBranches: extraLocal,
+        extraRemoteBranches: extraRemote
+      )
     } catch {
       // The lane refused, or its answer was lost. Look again: its row says what
       // is new, and a lane that is gone did not fail.
@@ -1152,6 +1465,11 @@ final class WorkLeadDeleteModel: ObservableObject {
     self.states = states
     self.failures = failures
     self.opened = opened
+    for (rowId, answer) in work {
+      if case .lane(let risk) = answer {
+        seedExtraBranchesIfNeeded(for: rowId, risk: risk)
+      }
+    }
   }
   #endif
 }
@@ -1567,15 +1885,26 @@ extension SyncService {
     }
   }
 
-  /// Uncommitted work goes only when the row showed it.
-  func deleteLeadLane(_ row: WorkLeadDeleteRow, depth: WorkLeadDeleteDepth, risk: LaneDeleteRisk?) async throws {
+  /// Deletes one worktree lane as part of Delete Lead, forwarding branch-mismatch consent and extra branches.
+  func deleteLeadLane(
+    _ row: WorkLeadDeleteRow,
+    depth: WorkLeadDeleteDepth,
+    risk: LaneDeleteRisk?,
+    force: Bool,
+    allowBranchMismatch: Bool = false,
+    extraLocalBranches: [String] = [],
+    extraRemoteBranches: [String] = []
+  ) async throws {
     guard let target = row.target else { throw syncPlaceChangedError }
-    let takesRemote = depth.remoteBranch && risk.map { $0.remoteBranchBlocked == nil } == true
+    let takesRemote = depth.remoteBranch && risk.map { $0.remoteBranchBlocked == nil && !$0.resolvedRemoteHostKind.isLocalOnly } == true
     try await deleteLane(
       row.laneId,
       deleteBranch: depth.localBranch,
       deleteRemoteBranch: takesRemote,
-      force: risk?.dirty == true,
+      force: force,
+      allowBranchMismatch: allowBranchMismatch,
+      extraLocalBranches: extraLocalBranches,
+      extraRemoteBranches: extraRemoteBranches,
       expectedBranch: nonEmptyTrimmed(risk?.branchRef) ?? row.branch,
       expectedRemoteCommit: takesRemote ? risk?.remoteBranchCommit : nil,
       queueWhenOffline: false,
@@ -1584,6 +1913,30 @@ extension SyncService {
     )
     if let projectId = syncFleetParseMarkedProjectId(target.projectId)?.projectId {
       SyncLaneCheckouts.shared.forget(laneId: row.listedLaneId, projectId: projectId)
+    }
+  }
+
+  /// Reads delete-risk preflight facts for a single lane in Manage Lane / Batch Manage.
+  /// Returns nil when the host predates `lanes.getDeleteRisk` or cannot be reached.
+  func laneDeleteRisk(for laneId: String, at place: SyncPlace) async -> LaneDeleteRisk? {
+    guard let target = try? commandTarget(ofLane: laneId, at: place) else { return nil }
+    guard canInvokeRemoteAction("lanes.getDeleteRisk", targetProjectId: target.projectId) else { return nil }
+    let rawLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    do {
+      return try await sendDecodableCommand(
+        action: "lanes.getDeleteRisk",
+        args: ["laneId": rawLaneId],
+        disconnectOnTimeout: false,
+        targetProjectId: target.projectId,
+        targetProjectRootPath: target.rootPath,
+        queueWhenOffline: false,
+        as: LaneDeleteRisk.self
+      )
+    } catch {
+      if !(error is CancellationError) {
+        noteLeadDeleteFailure("single lane risk check failed", error)
+      }
+      return nil
     }
   }
 
@@ -1602,10 +1955,14 @@ extension SyncService {
       instanceId: target.instanceId,
       accountMachineKey: target.accountMachineKey,
       laneId: target.laneId,
+      name: target.laneName,
       onlyIfRestedAt: onlyIfRestedAt,
       sync: self
     )
     await refreshCloudServerInstances()
+    if outcome.keptByPerson {
+      return "Kept. Unselect this lane to delete the rest."
+    }
     if outcome.checkAgain {
       return outcome.failure ?? "This computer was used after \(Brand.name) checked its work. Look at its row, then try again."
     }

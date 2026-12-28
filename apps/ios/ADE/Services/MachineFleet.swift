@@ -1476,11 +1476,25 @@ final class MachineFleet: ObservableObject {
     }
     let instance = syncService.cloudServerInstance(fleetKey: key)
     let rests = !isLive && (instance?.isResting == true || instance?.isComingUp == true)
-    guard rests || savedUntilRosterAnswers.contains(key) else { return (live, false) }
+    guard rests || savedUntilRosterAnswers.contains(key) else {
+      return (isLive ? live : withoutArchivedCloudLanes(live, sync: syncService), false)
+    }
     let saved = syncService.cloudSavedRosterProjects(fleetKey: key)
-    guard !saved.isEmpty else { return (live, false) }
+    guard !saved.isEmpty else { return (withoutArchivedCloudLanes(live, sync: syncService), false) }
     savedUntilRosterAnswers.insert(key)
     return (cloudSavedRosterFillingGaps(saved, from: live), true)
+  }
+
+  /// A computer's last roster, without the lanes archived since on the account.
+  private func withoutArchivedCloudLanes(_ projects: [RemoteRosterProject], sync: SyncService) -> [RemoteRosterProject] {
+    let archived = sync.accountArchivedLanes
+    guard !archived.isEmpty else { return projects }
+    return projects.map { project in
+      var next = project
+      next.lanes.removeAll { archived[$0.id] != nil }
+      next.chats.removeAll { archived[$0.laneId] != nil }
+      return next
+    }
   }
 
   private func publishRestingCloudMachines(skip: Set<String>) {

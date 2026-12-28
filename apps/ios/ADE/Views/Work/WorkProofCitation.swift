@@ -198,7 +198,7 @@ struct WorkProofCitationView: View {
             media(artifact: artifact, content: content, load: citations.load)
           }
         }
-        .task(id: "\(artifactId)|\(artifact.uri)|\(ownerNamespace)|\(citations.retryGeneration)") {
+        .task(id: "\(artifactId)|\(artifact.uri)|\(artifact.createdAt)|\(ownerNamespace)|\(citations.retryGeneration)") {
           // The account first; only a proof it has no picture for (or a video) is asked of the computer.
           await askSaved()
           if saved?.source != .image { await citations.load(artifact, .preview) }

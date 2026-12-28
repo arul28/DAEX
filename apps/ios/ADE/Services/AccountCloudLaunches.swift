@@ -81,18 +81,9 @@ final class AccountCloudLaunchStore: ObservableObject {
     var shownFiles: [AgentChatFileRef] = []
 
     var isLane: Bool { kind == "lane" }
-    /// The model the chat answers with: the server's record once it names a
-    /// free model (a "Start with … instead" from any device, also after a
-    /// failed setup), else this phone's pick at Send.
-    var shownModelId: String? {
-      if let recorded = record?.modelId, workIsFreeModel(recorded) { return recorded }
-      return modelId ?? record?.modelId
-    }
-    /// The provider of `shownModelId`.
-    var shownProvider: String? {
-      if let recorded = record?.modelId, workIsFreeModel(recorded) { return record?.provider ?? provider }
-      return provider ?? record?.provider
-    }
+    /// A model switch on any device supersedes this phone's pick at Send.
+    var shownModelId: String? { record?.modelId ?? modelId }
+    var shownProvider: String? { record?.provider ?? provider }
     /// A start whose answer was lost is followed as in progress, even over an
     /// older failed record (a Retry): the server may run it already.
     var inProgress: Bool { startError == nil && (answerLost != nil || (record?.inProgress ?? true)) }
@@ -890,6 +881,22 @@ final class AccountCloudLaunchStore: ObservableObject {
     /// then one more call. The server's sentence, for when that call is refused too.
     case needsConsent(String)
     case failed(String)
+  }
+
+  func switchModel(_ launchId: String, provider: String, modelId: String, using sync: SyncService) async throws {
+    let generation = accountGeneration
+    guard let client = await sync.cloudServerClient() else { throw URLError(.notConnectedToInternet) }
+    let record = try await client.switchLaunchModel(launchId, provider: provider, modelId: modelId)
+    guard generation == accountGeneration else { return }
+    patch(launchId) { entry in
+      // A poll may already have seen this launch advance past the wait.
+      guard entry.record?.state == "waiting_for_sign_in" else { return }
+      Self.take(record, into: &entry)
+      // Retry should also use the switched request when the server returned it.
+      if record.request != nil { entry.body = nil }
+    }
+    connectWhenReady(using: sync)
+    poll(using: sync)
   }
 
   /// "Start with … instead" on a launch waiting on a sign-in: the server

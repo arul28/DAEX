@@ -32,6 +32,8 @@ import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClie
 import {
   CHAT_QUEUE_JOURNAL_KEY,
   cliBatchId,
+  cliSignInReceipt,
+  withDrainingJournal,
   deliverInOrder,
   readMessageJournal,
   writeMessageJournal,
@@ -100,7 +102,7 @@ export type CloudChatQueueDeps = {
   /** `cli`: a tracked agent CLI, including one that needs resuming. */
   sessionKind?: (projectId: string, sessionId: string) => Promise<"chat" | "cli">;
   /** Types the text at the CLI's prompt (`typeIntoAgentCliWhenFree` with `holdUntilFree`). */
-  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string }) => Promise<"delivered" | "held" | "deferred" | "ended">;
+  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string; onSignInSettled?: (submitted: boolean) => void }) => Promise<import("../../../../desktop/src/shared/types/sessions").AgentCliTypeOutcome>;
   /** The provider sign-in wait (`cloudLaunchSignInWait.ts`); left out, nothing waits. */
   signIn?: SignInWaitDeps;
   /**
@@ -456,10 +458,11 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
             const outcome = await deps.typeIntoCli(where.projectId, chatId, {
               text: parts.join("\n\n"),
               clientMessageId: cliBatchId(batch, message.clientSendId || message.messageId),
+              onSignInSettled: cliSignInReceipt(journalFile, journal, batch, logger, () => { void requestDrain("cli_sign_in"); }),
             });
             if (outcome === "ended") throw new Error(CLI_ENDED_SENTENCE);
-            // Another runtime runs the CLI now: not typed, so a later round types it.
-            if (outcome === "deferred") throw Object.assign(new Error("The CLI is busy."), { code: "turn_in_flight" });
+            // No durable receipt yet. Keep this claim and batch together for the next drain.
+            if (outcome === "deferred" || outcome === "held_for_sign_in") throw Object.assign(new Error("The CLI is busy."), { code: "turn_in_flight" });
             return;
           }
           const attachments = await downloadAttachments(api, where.rootPath, message.messageId, message.attachments ?? []);
@@ -499,7 +502,8 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         if (!finished) done = false;
       }
     };
-    await Promise.all(Array.from({ length: Math.min(CHAT_PARALLEL, chats.length) }, worker));
+    await withDrainingJournal(journalFile, journal, () =>
+      Promise.all(Array.from({ length: Math.min(CHAT_PARALLEL, chats.length) }, worker)));
     logger.info("cloud.chat_queue_drained", { reason, listed: messages.length, done });
     return { listed: messages.length, done };
   };
@@ -519,7 +523,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
     logger.info("cloud.chat_queue_retry_scheduled", { attempt: retries, delayMs });
     retryTimer = setTimeout(() => {
       retryTimer = null;
-      void drain("retry").catch((error: unknown) => logger.warn("cloud.chat_queue_drain_failed", { reason: "retry", error: errorText(error) }));
+      void requestDrain("retry");
     }, delayMs);
     retryTimer.unref?.();
   };
@@ -553,5 +557,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
     return running;
   };
 
+  const requestDrain = (reason: string) => drain(reason).catch((error: unknown) =>
+    logger.warn("cloud.chat_queue_drain_failed", { reason, error: errorText(error) }));
   return { drain };
 }

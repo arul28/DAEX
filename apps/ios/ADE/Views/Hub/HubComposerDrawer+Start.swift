@@ -514,7 +514,9 @@ extension HubInlineComposer {
       prompt: workLaunchChatOpener(opener, issues: sessionMode == .cli ? issues : issues.filter { $0.contextAttachment == nil }),
       provider: entry.provider,
       modelId: modelId,
-      cli: sessionMode == .cli,
+      cli: sessionMode == .cli || (entry.provider == "claude"
+        && (selectedModelOption?.id != modelId || selectedModelOption?.credentialId == nil)
+        && entry.models.first(where: { $0.id == modelId })?.credentialId == nil),
       effort: reasoningEffort,
       fast: codexFastMode && entry.models.contains { $0.id == modelId && $0.fast },
       runtimeMode: runtimeMode,

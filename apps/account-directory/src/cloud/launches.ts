@@ -88,11 +88,11 @@ import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedTe
 export { githubOriginOf, launchOriginOf };
 import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
 import { LEGACY_SIZE_MESSAGE, WAKE_PORT, askedSize, cloudSizeFor, cloudSizeForTier, isLegacySize, isRestingStatus, launchSizeFields, launchSizeOf, sizeFactsOf, sizeKeyOf, sizeOfKey, type CloudSize } from "./plans";
-import { proofIds } from "./adProof";
+import { type FirstMessageProof, proofIds } from "./adProof";
 import { CloudProviderError, TRY_AGAIN_CODE, isNoRoomError, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
 import { noteComputerJoin, smallUsesNoHours } from "./sponsoredSmall";
-import { freeSmallWayOut, releaseFirstProof } from "./adPrice";
+import { adCopyPlace, freeSmallWayOut, releaseFirstProof } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { ACCOUNT_BLOCKED_MESSAGE } from "./blocks";
 import { freePlanGithubOf } from "./freePlanGithub";
@@ -431,6 +431,12 @@ function newComputerSizeOf(body: Record<string, unknown>): CloudSize | null {
   return size && size.type !== "mac" && !isLegacySize(size) ? size : null;
 }
 
+// Preserve CLI parentage on both lane and runner launches. An agent start
+// can route a card to its parent, but never claims a person's first proof.
+function launchAgentOf(agent: unknown) {
+  return agent === "chat" || agent === "cli" || agent === "automation" || agent === "mcp" ? agent : null;
+}
+
 export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchRequest | string {
   const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
   if (!UUID.test(launchId)) return "A launch needs a launch id (a UUID).";
@@ -493,7 +499,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     };
   }
   const madeByRaw = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
-  const agent = madeByRaw?.agent === "chat" || madeByRaw?.agent === "cli" || madeByRaw?.agent === "automation" || madeByRaw?.agent === "mcp" ? madeByRaw.agent : null;
+  const agent = launchAgentOf(madeByRaw?.agent);
   const madeBy: CloudServerLaunchRequest["madeBy"] = madeByRaw?.kind === "automation"
     ? { kind: "automation", ruleId: shortString(madeByRaw.ruleId, 120) }
     : madeByRaw?.kind === "agent" && agent
@@ -636,10 +642,12 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     // (`pending`, drawn as a step not done) on one the person cancelled, which failed nowhere.
     stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: cancelled ? "pending" as const : "failed" as const } : stage)) : stages,
     sessionId: row.session_id,
-    error: ended && computerInUse ? keptComputerError(error, row.kind) : error,
+    error: isSignInNeverFinished(error) && stages.some(stage => stage.id === SIGN_IN_STAGE_ID && stage.detail?.toLowerCase() === "claude")
+      ? `Claude sign-in timed out after ${isMacLaunch(row) ? 10 : 15} minutes. Start again to sign in.${computerInUse ? " " + CLOUD_LAUNCH_COMPUTER_KEPT : ""}`
+      : ended && computerInUse ? keptComputerError(error, row.kind) : error,
     ...(computerDeleted ? { computerDeleted } : {}),
     signIn: row.state === "waiting_for_sign_in" ? signInOfRow(row) : null,
-    endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }),
+    endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }, isSignInNeverFinished(error)),
     machine: row.kind === "machine" ? machineFactsOf(row) : null,
     ...(row.kind === "bot" ? { bot: botLaunchFactsOf(row) } : {}),
     ...(row.kind === "runner" ? { runner: runnerLaunchFactsOf(row) } : {}),
@@ -832,7 +840,11 @@ const SIGN_IN_STAGE_ID = "sign_in";
 function noteSignInStep(env: CloudEnv, deps: Pick<LaunchRouteDeps, "waitUntil">, row: LaunchRow, step: CloudSignInStep, client: "desktop" | "web" | "ios" | "computer", now: number): void {
   try {
     const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
-    captureCloudSignInStep(env, deps.waitUntil, row.user_id, { step, provider: request?.chat?.provider ?? null, client }, row.launch_id, now);
+    const chat = request?.chat ?? request?.cli;
+    const provider = chat?.provider ?? null;
+    if (step === "signed_in" && (chat?.switchedFrom || (chat && isFreeModelId(chat.modelId))
+      || (signInOfRow(row)?.provider && signInOfRow(row)?.provider !== provider))) return;
+    captureCloudSignInStep(env, deps.waitUntil, row.user_id, { step, provider, client }, row.launch_id, now);
   } catch {
     // An event is never worth a failed request.
   }
@@ -1563,9 +1575,16 @@ export async function startServerLaunch(
   // (`adProof.ts`), under the launch id or the saved chat or CLI's own id on continuation.
   // The app's later `/sent` of the same message is a repeat.
   const person = !parsed.madeBy || parsed.madeBy.kind === "person";
-  const adProof = opening && person && options.request && (opening.prompt.trim() || opening.attachments?.length)
-    ? { request: options.request, chatId: parsed.continueChat?.chatId ?? launchId, messageId: opening.messageId }
-    : undefined;
+  let adProof: FirstMessageProof | undefined;
+  if (opening && person && options.request && (opening.prompt.trim() || opening.attachments?.length)) {
+    // A continuation moves to a new computer. Check the saved kind across
+    // machines, allowing an upload still in flight, never a known shell.
+    const continued = parsed.continueChat;
+    const copy = continued?.kind === "cli" ? await adCopyPlace(env, userId, continued.chatId, null) : null;
+    if (!copy || copy.place === "unsaved" || (copy.place === "here" && copy.cli)) {
+      adProof = { request: options.request, chatId: continued?.chatId ?? launchId, messageId: opening.messageId };
+    }
+  }
   const createStartedAt = Date.now();
   const isMac = parsed.os === "mac";
   const targets = await readUpdateTargets(env);
@@ -2291,10 +2310,7 @@ async function handleRunnerStart(
   // Null for a Mac, never for Linux: the claim below tells the two apart by it.
   const sizeKey = isMac ? null : sizeKeyOf(size);
   const rawMadeBy = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
-  const madeByAgent = rawMadeBy?.kind === "agent"
-    && (rawMadeBy.agent === "chat" || rawMadeBy.agent === "mcp" || rawMadeBy.agent === "automation")
-    ? rawMadeBy.agent
-    : null;
+  const madeByAgent = rawMadeBy?.kind === "agent" ? launchAgentOf(rawMadeBy.agent) : null;
   const madeByChat = rawMadeBy?.kind === "agent"
     && typeof rawMadeBy.chatSessionId === "string"
     && ROW_ID.test(rawMadeBy.chatSessionId.trim())
@@ -2612,19 +2628,19 @@ export function parseSignIn(value: unknown): CloudLaunchSignIn | null | undefine
   const record = typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
   const row = cloudRemoteSignInOf(record?.provider);
   if (!record || !row) return undefined;
-  const kind = typeof record.kind === "string" && SIGN_IN_KINDS.has(record.kind) ? record.kind as CloudLaunchSignIn["kind"] : row.remoteSignIn;
+  const kind = row.provider === "claude" ? "terminal" : typeof record.kind === "string" && SIGN_IN_KINDS.has(record.kind) ? record.kind as CloudLaunchSignIn["kind"] : row.remoteSignIn;
   const url = typeof record.url === "string" && record.url.length <= 2_000 && /^https:\/\/[^\s]+$/i.test(record.url.trim()) ? record.url.trim() : null;
   const jobId = typeof record.jobId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(record.jobId) ? record.jobId : null;
   return {
     provider: row.provider,
     label: row.label,
     kind,
-    jobId,
-    url,
-    userCode: shortString(record.userCode, 64),
-    needsPastedCode: record.needsPastedCode === true,
+    jobId: kind === "terminal" ? null : jobId,
+    url: kind === "terminal" ? null : url,
+    userCode: kind === "terminal" ? null : shortString(record.userCode, 64),
+    needsPastedCode: kind !== "terminal" && record.needsPastedCode === true,
     signInId: kind === "api_key" ? row.accountSignIn : shortString(record.signInId, 40),
-    reason: clippedText(record.reason, 300),
+    reason: kind === "terminal" ? null : clippedText(record.reason, 300),
     // A newer computer names when its wait ends; it also means its brain reports its terminals (`signInWait.ts`).
     ...(typeof record.expiresAt === "number" && Number.isFinite(record.expiresAt) && record.expiresAt > 0 ? { expiresAt: Math.round(record.expiresAt) } : {}),
   };
@@ -3243,6 +3259,9 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (!stored || !chat || row.state !== "waiting_for_sign_in" || stored.continueChat != null) {
     return fail("launch_not_waiting", "This launch isn't waiting for a sign-in any more.", 409);
   }
+  if (!stored.cli && nextProvider === "claude") {
+    return fail("invalid_model", "Claude on DAEX Cloud runs as a CLI session. Start a new Claude CLI session or choose another model.", 400);
+  }
   if (stored.cli && isAdeFreeModelId(nextModelId)) return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
   if (chat.provider === nextProvider && chat.modelId === nextModelId) {
     const record = recordOf(row, deps.now);
@@ -3285,6 +3304,7 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (isFreeModelId(nextModelId)) {
     noteSignInStep(env, deps, row, "free_model", signInClientOf(request), deps.now);
   }
+  noteSignInStep(env, deps, row, "switched_model", signInClientOf(request), deps.now);
   if (toDaexFree) {
     await noteFreeModelLaunch(env as Parameters<typeof noteFreeModelLaunch>[0], row.user_id, request, row.launch_id, deps.now).catch((error: unknown) => {
       reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -3652,7 +3672,7 @@ const MADE_NOTHING_AFTER_MS = PENDING_TIMEOUT_MS + 5 * 60_000;
  * How long a launch may sit in its sign-in step with no word from its
  * computer before the server ends it and deletes the computer (each report
  * moves `updated_at`). The real end is the computer's: its wait
- * (`cloudSignInWaitMsFor`, 30 minutes, a cloud Mac 10) reports the timeout,
+ * (`cloudSignInWaitMsFor`, 15 minutes, a cloud Mac 10) reports the timeout,
  * or, from a computer that names `expiresAt`, `CLOUD_SIGN_IN_END_GRACE_MS`
  * after it (`signInEndedSql`). This one is for an older computer gone silent.
  */

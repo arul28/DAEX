@@ -1475,6 +1475,10 @@ struct WorkStructuredQuestionCard: View {
   /// A tapped choice that was not taken is no longer marked.
   var clearsRefusedPick = false
 
+  @State private var signInHost: ProviderAccountsHost?
+  @State private var showClaudeLogin = false
+  @State private var connectingClaude = false
+  @State private var verifiedClaudeLaunch: String?
   @State private var showingAlwaysAllowed = false
 
   /// In a scout's chat the card is the scout's: its face and its name.
@@ -1487,7 +1491,7 @@ struct WorkStructuredQuestionCard: View {
   /// Resolved asking provider: the parsed question source, else the session
   /// fallback. Drives the header verb, logo, and per-provider accent.
   private var resolvedProvider: String? {
-    workCardAskerProvider(source: question.source, fallbackProvider: fallbackProvider)
+    workCardAskerProvider(source: question.askerSource, fallbackProvider: fallbackProvider)
   }
 
   /// The asking agent's color, or a scout's. The card is dark in either theme.
@@ -1582,7 +1586,36 @@ struct WorkStructuredQuestionCard: View {
 
   var body: some View {
     Group {
-      if let cloudCard = question.cloudLaneApproval {
+      if let metadata = question.claudeCloudSignIn, let instanceId = metadata["instanceId"] {
+        if let launchId = metadata["launchId"], launchId == verifiedClaudeLaunch {
+          Label("Signed in to Claude · Waiting for setup…", systemImage: "checkmark.circle.fill")
+            .font(.footnote).foregroundStyle(.green)
+        } else {
+          ClaudeSignInCard(machineName: metadata["machineName"] ?? Brand.cloudName) {
+            Button(connectingClaude ? "Connecting…" : "Sign in to Claude") {
+              connectingClaude = true
+              Task {
+                signInHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: instanceId)
+                connectingClaude = false
+                showClaudeLogin = signInHost != nil
+              }
+            }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+            .disabled(connectingClaude)
+          }
+          .sheet(isPresented: $showClaudeLogin) {
+            if let signInHost {
+              ClaudeTerminalSignInSheet(host: signInHost, machineName: metadata["machineName"] ?? Brand.cloudName, instanceId: metadata["accountId"], expectedEmail: metadata["expectedEmail"]) { _ in
+                if let launchId = metadata["launchId"] {
+                  verifiedClaudeLaunch = launchId
+                } else if let option = activeQuestion.options.first {
+                  Task { _ = await onSelectOption(option, nil) }
+                }
+              }
+            }
+          }
+        }
+      } else if let cloudCard = question.cloudLaneApproval {
         WorkCloudLaneApprovalCard(
           card: cloudCard,
           askerLine: askerLine,
@@ -1602,6 +1635,7 @@ struct WorkStructuredQuestionCard: View {
       } else if let planCard = question.applePlanCard {
         WorkApplePlanCard(
           card: planCard,
+          provider: resolvedProvider,
           busy: busy,
           maxCardHeight: maxCardHeight,
           onAnswer: { answers in await onSubmitAll(answers, nil) },

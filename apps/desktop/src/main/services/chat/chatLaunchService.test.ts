@@ -582,7 +582,7 @@ describe("chatLaunchService", () => {
       sessionId: LAUNCH_ID, allowNewSessionId: true, chatSessionId: LAUNCH_ID, workGroup,
       spawnLineage: { parentChatSessionId: parent, spawnKind: "peer" },
       laneId: LANE_ID, runtimeCliLaunch: expect.objectContaining({ provider: "codex", initialPrompt: "fix the flaky test" }),
-    }));
+    }), undefined);
     expect(type).toHaveBeenCalledWith(expect.objectContaining({ sessionId: LAUNCH_ID, text: "second input", holdUntilFree: true }));
     await h.service.completeClient({ launchId: LAUNCH_ID, sessionId: "late" });
     expect(h.latest()).toMatchObject({ sessionId: LAUNCH_ID, orchestrationParentSessionId: parent, spawnKind: "peer", workGroup });

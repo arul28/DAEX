@@ -158,7 +158,7 @@ struct PrAvatar: View {
 struct PrLaneChip: View {
   let laneName: String?
   var ghostLaneName: String? = nil
-  /// Set only for a lane on a machine other than the primary one.
+  /// Identifies the computer when it differs from the open checkout's owner.
   var machineName: String? = nil
   var machineIsOffline = false
 

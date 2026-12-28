@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, ArrowUpRight, ChatCircleText, Cloud, DeviceMobile, Megaphone, Question } from "@phosphor-icons/react";
 import type { CloudSponsoredSidebarContext } from "../../../../shared/adeCloud";
+import { cloudRoutedCardLabel } from "../../../../shared/cloudAdPriceWords";
 import { BRAND } from "../../../../shared/brand";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import { navigateToAppTarget, openExternalUrl } from "../../../lib/openExternal";
@@ -111,9 +112,9 @@ function modalCopyFor(context: SponsoredWhyContext, discountPct: number, timedMi
       const lane = context.laneName ? laneDisplayName({ name: context.laneName }) : null;
       return {
         title: "Background cloud lane",
-        lead: `Ads lower the credit rate on the ${BRAND.CLOUD_NAME} lane started by this chat.`,
+        lead: context.proved ? `${cloudRoutedCardLabel(lane)}.` : `This ad is for ${lane ?? "a lane started here"} on ${BRAND.CLOUD_NAME}.`,
         sourceName: lane ?? `${BRAND.CLOUD_NAME} lane`,
-        sourceStatus: context.proved ? `Running · ${rateLabel}` : "Ad-supported",
+        sourceStatus: context.proved ? `Running · ${rateLabel}` : "Running",
         sourceIcon: "cloud",
         live: true,
         controlsNote: cloudControls,
@@ -142,7 +143,7 @@ function modalCopyFor(context: SponsoredWhyContext, discountPct: number, timedMi
     case "timed":
       return {
         title: "Long cloud run",
-        lead: `Occasional cards during runs over ${timedMinutes} minutes keep this ${BRAND.CLOUD_NAME} chat on ad-supported pricing.`,
+        lead: `Occasional cards during runs over ${timedMinutes} minutes keep this ${BRAND.CLOUD_NAME} session on ad-supported pricing.`,
         sourceName: context.chatTitle?.trim() || "This chat",
         sourceStatus: `Running · ${rateLabel}`,
         sourceIcon: "cloud",
@@ -231,12 +232,12 @@ export function SponsoredWhyModalHost() {
         <span className="ade-sponsored-why-source-name">{copy.sourceName}</span>
         <span className="ade-sponsored-why-source-meta">
           <span className="ade-sponsored-why-pill">{copy.sourceStatus}</span>
-          {isCurrentChat ? <span className="ade-sponsored-why-pill ade-sponsored-why-pill--current">This chat</span> : null}
+          {isCurrentChat ? <span className="ade-sponsored-why-pill ade-sponsored-why-pill--current">Current session</span> : null}
         </span>
       </span>
       {canNavigate ? (
         <span className="ade-sponsored-why-source-action">
-          <span>{targetChatId ? "Open chat" : "Open lane"}</span>
+          <span>{targetChatId ? "Open session" : "Open lane"}</span>
           <ArrowRight size={12} weight="bold" aria-hidden />
         </span>
       ) : null}

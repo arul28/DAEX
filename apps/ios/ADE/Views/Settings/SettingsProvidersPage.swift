@@ -12,7 +12,7 @@ import SwiftUI
 ///
 /// A row opens that provider's one page, which holds every computer's state
 /// for it, the sign-in this phone can run, the logins of Claude and Codex with
-/// their smart switching, and the account's sign-ins or Claude passes.
+/// their smart switching, and the account's sign-ins.
 ///
 /// Below the list: the cloud place, whose chats use the account's sign-ins,
 /// and the Custom providers the account saved from the desktop.
@@ -1427,7 +1427,7 @@ struct SettingsCustomProviderRow: View {
 
 /// One provider on every computer, on one page: what it is on each of them,
 /// the sign-in this phone can run where it can, the logins of Claude and Codex
-/// with their smart switching, and the account's sign-ins or Claude passes.
+/// with their smart switching, and the account's sign-ins.
 ///
 /// Provider-first, as the desktop's `ProviderDetailPage` is: the page is about
 /// the provider, and the computers are rows inside it. The maker's banner
@@ -1494,16 +1494,10 @@ struct SettingsProviderDetailPage: View {
         }
       }
 
+      accountsSection
       projectSection
       modelsSection
-      accountsSection
 
-      // The passes and the account's sign-ins, on the provider's own page:
-      // without them the person had to look in a second place for the thing
-      // that makes this provider work in the cloud.
-      if provider.id == "claude", cloudOffered, let status = logins.status {
-        ProviderClaudePassesSection(status: status)
-      }
       ProviderMachineSignIns(
         model: logins,
         provider: provider.id,
@@ -1866,6 +1860,20 @@ struct SettingsProviderDetailPage: View {
         computerRow(place.computer, line: line, showsChevron: true) { EmptyView() }
       }
       .buttonStyle(ADEKitRowButtonStyle())
+    } else if accountHosts.contains(where: { $0.computer.id == place.computer.id }) {
+      let picked = pickedAccountHost?.computer.id == place.computer.id
+      Button {
+        accountsComputerId = place.computer.id
+      } label: {
+        computerRow(place.computer, line: line, showsChevron: false) {
+          if picked {
+            Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Color.accentColor)
+          }
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+      .accessibilityAddTraits(picked ? .isSelected : [])
     } else if place.computer.kind == .projectLink, canSignIn, !place.state.isUnset, !place.lastKnown {
       computerRow(place.computer, line: line, showsChevron: false) {
         Button(place.state == .connected ? "Sign in again" : "Sign in") { signingIn = true }
@@ -1926,6 +1934,7 @@ struct SettingsProviderDetailPage: View {
   private func placeLine(_ place: SettingsEverywhereProvider.Place) -> (text: String, tone: ADEKitTone) {
     switch place.computer.kind {
     case .cloud:
+      if provider.id == "claude" { return ("Not shared. Sign in on each cloud computer", .neutral) }
       return (streamerMode && place.account != nil ? place.state.label : place.fact ?? place.state.label, place.state == .connected ? .ok : .warn)
     case .offline:
       // Offline is never worded as "not signed in": nobody asked it.
@@ -1965,18 +1974,19 @@ struct SettingsProviderDetailPage: View {
     }
   }
 
+  private var pickedAccountHost: (computer: SettingsProviderComputer, host: ProviderAccountsHost)? {
+    let hosts = accountHosts
+    return hosts.first { $0.computer.id == accountsComputerId } ?? hosts.first
+  }
+
   @ViewBuilder
   private var accountsSection: some View {
     let hosts = accountHosts
-    let picked = hosts.first { $0.computer.id == accountsComputerId } ?? hosts.first
-    if let account = multiAccount, let picked {
+    if let account = multiAccount, let picked = pickedAccountHost {
       VStack(alignment: .leading, spacing: 12) {
-        // The one picker on the page, and only for this section: which
-        // computer's logins and smart switching are on screen. Never a second
-        // picker at the top, which is what the old machine strip was.
         if hosts.count > 1 {
           ADESettingsRows {
-            SettingsIconRow(title: "Logins on", symbol: "desktopcomputer", tint: .blue) {
+            SettingsIconRow(title: "Accounts on", symbol: "desktopcomputer", tint: .blue) {
               ADEMenu {
                 ForEach(hosts, id: \.computer.id) { entry in
                   Button {
@@ -1989,7 +1999,7 @@ struct SettingsProviderDetailPage: View {
               } label: {
                 ADESettingsMenuLabel(text: picked.computer.name)
               }
-              .accessibilityLabel("Logins on \(picked.computer.name)")
+              .accessibilityLabel("Accounts on \(picked.computer.name)")
             }
           }
         }

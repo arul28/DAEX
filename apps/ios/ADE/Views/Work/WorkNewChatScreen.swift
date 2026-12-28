@@ -855,6 +855,7 @@ struct WorkNewChatScreen: View {
   @State private var fallbackPageId = UUID()
   @State var errorMessage: String?
   @State private var modelPickerPresented = false
+  @State private var showClaudeCloudDetails = false
   /// The DAEX Free Models sheet the first message of a DAEX Cloud chat opened.
   @State private var cloudFreeModelsAsk: WorkCloudFreeModelsAsk?
   @Environment(\.duoLayout) private var duoLayout
@@ -901,9 +902,6 @@ struct WorkNewChatScreen: View {
   @State var sessionMode: WorkNewSessionMode = .chat
   /// The person picked Lead for this start (`startChoice` says whether it holds).
   @State var picksLead = false
-  /// Pricing v3's CLI start notice while it is up, and the launch waiting on its answer.
-  @State var cliPriceNotice: String?
-  @State var cliPriceChoice: CheckedContinuation<WorkNewSessionMode?, Never>?
   @State var shellLaunchBusy: Bool = false
   @State private var queuedShellLaneIds = Set<String>()
   @State private var usageRefreshRevision = 0
@@ -1107,6 +1105,119 @@ struct WorkNewChatScreen: View {
 
   /// Whether the chat starts on ADE Cloud (through the account server).
   var isCloudSelected: Bool { selectedMachineKey == ADECloudMachine.id }
+  var cloudClaude: Bool {
+    isCloudSelected && provider == "claude" && selectedPreset == nil
+      && (selectedModelOption?.id != modelId || selectedModelOption?.credentialId == nil)
+      && cloudProviderEntry?.models.first(where: { $0.id == modelId })?.credentialId == nil
+  }
+
+  private var cloudClaudeControls: some View {
+    let tint = providerTint("claude")
+    let paused = sessionMode != .cli
+    return VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 5) {
+        WorkProviderBareLogo(provider: "claude", fallbackSymbol: "terminal", tint: tint, size: 13)
+        ViewThatFits(in: .horizontal) {
+          Text("Claude can only run as CLI on DAEX Cloud").fixedSize()
+          Text("Claude: CLI only on Cloud")
+        }
+        .foregroundStyle(ADEColor.textPrimary)
+        Button { showClaudeCloudDetails = true } label: {
+          Image(systemName: "questionmark.circle").frame(width: 24, height: 24)
+        }
+        .foregroundStyle(ADEColor.textSecondary)
+        .accessibilityLabel("Why does Claude run as CLI on Cloud?")
+        .popover(isPresented: $showClaudeCloudDetails) {
+          VStack(alignment: .leading, spacing: 10) {
+            Text("Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
+            if paused { Text("Switch to CLI or pick another model to use Chat.").foregroundStyle(ADEColor.textSecondary) }
+            Link("Anthropic Legal & Compliance ↗", destination: URL(string: "https://code.claude.com/docs/en/legal-and-compliance")!)
+          }
+          .font(.subheadline)
+          .lineLimit(nil)
+          .tint(ADEColor.accent)
+          .padding()
+          .frame(width: 288, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
+          .presentationBackground(ADEColor.surfaceBackground)
+          .presentationCompactAdaptation(.popover)
+        }
+        Spacer(minLength: 0)
+      }
+      .font(.caption.weight(.medium))
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 12) { cloudClaudeActions(showIcons: true) }.fixedSize()
+        HStack(spacing: 8) { cloudClaudeActions(showIcons: true) }.fixedSize()
+        HStack(spacing: 4) { cloudClaudeActions(showIcons: false) }.fixedSize()
+        VStack(alignment: .leading, spacing: 4) { cloudClaudeActions(showIcons: true) }
+      }
+    }
+    .padding(.horizontal, 8).padding(.vertical, 6)
+    .background(ADEColor.surfaceBackground.opacity(0.72), in: UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12))
+    .modifier(WorkComposerTabSurface(tint: tint))
+    .padding(.horizontal, 22)
+  }
+
+  @ViewBuilder private func cloudClaudeActions(showIcons: Bool) -> some View {
+    if sessionMode != .cli {
+      cloudAction("Switch to CLI", symbol: showIcons ? "terminal" : nil, primary: true) { sessionMode = .cli }
+    }
+    cloudAction("Run locally + Cloud", symbol: showIcons ? "laptopcomputer" : nil) {
+      let choice = cloudPick.choice
+      let target = choice?.onMac != nil
+        ? WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac")
+        : WorkCloudOffload.linux(size: choice?.current?.id ?? cloudSizeId)
+      offload(target, runLocally: true)
+    }
+    cloudAction("Switch model", symbol: showIcons ? "arrow.left.arrow.right" : nil) { modelPickerPresented = true }
+  }
+
+  private func cloudAction(_ title: String, symbol: String?, primary: Bool = false, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        if let symbol { Image(systemName: symbol) }
+        Text(title)
+      }
+      .font(.caption2.weight(.semibold))
+      .foregroundStyle(primary ? providerTint("claude") : ADEColor.textSecondary)
+      .frame(minHeight: 32)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+
+  private var offloadTargets: [WorkOffloadTarget] {
+    var targets = [WorkOffloadTarget(name: "\(Brand.cloudName) · Linux", token: "@cloud:linux")]
+    if cloudStore.account?.macOffer != nil {
+      targets.append(WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac"))
+    }
+    for machine in machineOptions where machine.isLive && !machine.isCloud {
+      guard let key = machine.machineKey ?? syncService.workspaceMachineKey, !syncService.isCloudFleetKey(key) else { continue }
+      let accountKey = AccountService.shared.accountMachineKey(forFleetKey: key) ?? key
+      let device = AccountService.shared.machines.first { $0.machineKey == accountKey }?.deviceId
+      let id = workMachineMentionId(machineKey: accountKey, deviceId: device)
+      targets.append(WorkOffloadTarget(name: machine.name, token: "@mac:" + id, symbol: machine.symbol))
+    }
+    return targets
+  }
+
+  private func offload(_ target: WorkOffloadTarget, runLocally: Bool = false) {
+    if runLocally {
+      guard let own = machineOptions.first(where: { $0.machineKey == nil && !workspaceIsCloudComputer })
+        ?? machineOptions.first(where: { $0.isLive && !$0.isCloud && $0.machineKey != nil }) else {
+        errorMessage = "Connect a computer to keep your chat there."
+        return
+      }
+      selectMachine(own)
+      sessionMode = .chat
+    }
+    let draft = firstMessage.text
+    let token = target.token
+    WorkComposerMentionTitleCache.remember(token: token, title: target.name)
+    let line = "Offload relevant work to \(token).\n"
+    firstMessage.text = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? line : line + "\n" + draft
+    if runOnPresented { composerFocusedBeforeSheet = true } else { composerFocused = true }
+  }
 
   /// What DAEX Cloud's pick means for this start (`NewChatCloudPick`).
   var cloudPick: NewChatCloudPick {
@@ -1227,7 +1338,12 @@ struct WorkNewChatScreen: View {
   }
 
   private var machineOptions: [WorkNewChatMachineOption] {
-    workNewChatMachineOptions(syncService: syncService, fleet: machineFleet)
+    #if DEBUG
+    if ADEPreviewScreen.requested == .newChatCloud {
+      return [WorkNewChatMachineOption(machineKey: nil, name: "Mac Studio", symbol: "macstudio", isLive: true), workNewChatCloudOption()]
+    }
+    #endif
+    return workNewChatMachineOptions(syncService: syncService, fleet: machineFleet)
   }
 
   private var selectedMachineOption: WorkNewChatMachineOption {
@@ -1276,33 +1392,6 @@ struct WorkNewChatScreen: View {
   var body: some View {
     screenBody
       .fills(dismiss)
-      // Pricing v3: starting an agent CLI on a DAEX Cloud computer while ads are on.
-      .alert(
-        cliPriceNotice ?? "",
-        isPresented: Binding(get: { cliPriceNotice != nil }, set: { if !$0 { resolveCliPriceNotice(nil) } })
-      ) {
-        Button(CloudAdPriceWords.openAsChat) { resolveCliPriceNotice(.chat) }
-        Button(CloudAdPriceWords.startCli) { resolveCliPriceNotice(.cli) }
-        Button("Cancel", role: .cancel) { resolveCliPriceNotice(nil) }
-      }
-      // A screen closed while the notice is up starts nothing, and the waiting submit returns.
-      .onDisappear { resolveCliPriceNotice(nil) }
-  }
-
-  /// Answers the CLI start notice: chat, CLI, or nil (dismissed: nothing starts).
-  private func resolveCliPriceNotice(_ mode: WorkNewSessionMode?) {
-    let choice = cliPriceChoice
-    cliPriceChoice = nil
-    cliPriceNotice = nil
-    choice?.resume(returning: mode)
-  }
-
-  /// The CLI start notice is due: a person starts an agent CLI on a DAEX Cloud
-  /// computer while ads are on. The CLI uses the full price. Never
-  /// for an agent's or an automation's CLI: only this composer asks.
-  var cliPriceNoticeText: String? {
-    guard sessionMode == .cli, isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.workspaceMachineKey) else { return nil }
-    return CloudAdPriceWords(AccountCloudStore.shared.account)?.cliStartNotice
   }
 
   /// Pricing v3: the opening message a person sent here is that new chat's
@@ -1429,6 +1518,7 @@ struct WorkNewChatScreen: View {
             .padding(.horizontal, 26)
             .transition(.opacity)
           }
+          if cloudClaude { cloudClaudeControls }
           composerBar
         }
       }
@@ -1495,7 +1585,7 @@ struct WorkNewChatScreen: View {
       cloudLaunches.signInsMayHaveChanged()
       // No computer of the person's own serves this project: start on ADE Cloud.
       if selectDefaultMachine() {
-        // Opened from a lane of the focused cloud computer: that lane stays picked.
+        // Keep the selected lane when opening from a Cloud checkout.
         if workspaceIsCloudComputer, let preferredLaneId, let key = syncService.workspaceMachineKey {
           let ids = [preferredLaneId, workRemoteLaneId(machineKey: key, laneId: preferredLaneId)]
           if let id = ids.first(where: { id in remoteLanes.contains { $0.id == id } }) { selectedLaneId = id }
@@ -1531,6 +1621,9 @@ struct WorkNewChatScreen: View {
     }
     // A machine with nothing signed in starts the chat on a free model.
     .task(id: freeDefaultTaskKey) { await applyFreeDefaultIfNeeded() }
+    .onChange(of: cloudClaude ? modelId : nil, initial: true) { _, pick in
+      if pick != nil { sessionMode = .cli }
+    }
     .onChange(of: sessionMode) { _, mode in
       guard mode == .cli else { return }
       if workIsAdeFreeModel(modelId) {
@@ -2693,6 +2786,8 @@ struct WorkNewChatScreen: View {
       onMissingLanes: onRefreshLanes,
       runOnRows: { runOnRows },
       onPickRunOn: pickRunOn,
+      offloadTargets: offloadTargets,
+      onOffload: { offload($0) },
       place: { AnyView(placeSheet) },
       importPage: { AnyView(importPage) },
       copySheet: $copySheet,
@@ -2980,7 +3075,7 @@ struct WorkNewChatScreen: View {
       }
     }
     let second = folders?.second ?? []
-    let machines = (options.filter(\.isCloud) + options.filter { !$0.isCloud }).flatMap { option in
+    let machines = options.flatMap { option in
       let isSelected = option.machineKey == selectedMachineKey && copyFirst == nil
       let detail: String? = if let refusal = option.refusal {
         refusal
@@ -3239,7 +3334,8 @@ struct WorkNewChatScreen: View {
       preset: selectedPreset,
       busy: isSending,
       // Send stays off while ADE Cloud can't take this start (the web's rule).
-      canStart: !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
+      cloudClaudePaused: cloudClaude && sessionMode != .cli,
+      canStart: (!cloudClaude || sessionMode == .cli) && !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
       attachmentsAvailable: attachmentsAvailable,
       canUploadAttachments: canUploadAttachments,
       runtimeMode: $runtimeMode,
@@ -3406,6 +3502,7 @@ private struct WorkNewChatComposerBar: View {
   /// mark while the composer runs on it.
   let preset: SyncMachineInventoryPreset?
   let busy: Bool
+  let cloudClaudePaused: Bool
   let canStart: Bool
   let attachmentsAvailable: Bool
   let canUploadAttachments: Bool
@@ -3482,7 +3579,20 @@ private struct WorkNewChatComposerBar: View {
     attachments = restored.attachments
   }
 
+  @StateObject private var cloudSuggestions = WorkComposerSuggestionController()
+
   var body: some View {
+    VStack(spacing: 6) {
+      if cloudSuggestions.isVisible {
+        WorkComposerSuggestionStrip(controller: cloudSuggestions)
+          .frame(maxHeight: 204)
+          .padding(.horizontal, 10)
+      }
+      messageField
+    }
+  }
+
+  private var messageField: some View {
     ADEPlainGlassComposer(
       text: $firstMessage.text,
       isFocused: $composerFocused,
@@ -3492,6 +3602,10 @@ private struct WorkNewChatComposerBar: View {
       reservedAttachmentCount: pendingSubmission.reservedAttachmentCount,
       sendEnabled: canSend && !busy,
       sending: busy,
+      disabledSendAccessibilityLabel: cloudClaudePaused
+        ? "Claude can only run as CLI on DAEX Cloud. Switch to CLI or pick another model to use Chat."
+        : "Enter a message to send",
+      cloudSuggestions: cloudSuggestions,
       dictationTargetId: dictationTargetId,
       onSend: { dispatch() },
       menu: { startDictation in
@@ -3587,6 +3701,8 @@ private struct WorkNewChatStartSheets: ViewModifier {
   let onMissingLanes: @MainActor () async -> Void
   let runOnRows: () -> [WorkRunOnRow]
   let onPickRunOn: (WorkRunOnRow) -> Void
+  let offloadTargets: [WorkOffloadTarget]
+  let onOffload: (WorkOffloadTarget) -> Void
   let place: () -> AnyView
   let importPage: () -> AnyView
   @Binding var copySheet: WorkCopyFirstPick?
@@ -3598,7 +3714,7 @@ private struct WorkNewChatStartSheets: ViewModifier {
       .sheet(isPresented: $placePresented, onDismiss: onClosed) { place() }
       .workRunOnSheet(
         isPresented: $runOnPresented, computer: computer, onDismiss: onClosed,
-        rows: runOnRows, onPick: onPickRunOn
+        rows: runOnRows, onPick: onPickRunOn, offloadTargets: offloadTargets, onOffload: onOffload
       )
       .navigationDestination(isPresented: $importPresented) { importPage() }
       .onChange(of: placePresented) { _, isOpen in

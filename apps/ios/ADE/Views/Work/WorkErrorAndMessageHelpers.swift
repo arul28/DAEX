@@ -1766,6 +1766,8 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     }(),
     sourceOffset: entry.sourceOffset
   )
+  envelope.userMessageTurnId = entry.userMessageTurnId
+  envelope.isGeneratedMedia = entry.isGeneratedMedia
   envelope.userMessageWrittenByAde = entry.userMessageWrittenByAde
   envelope.userMessageIsAutomatic = entry.userMessageIsAutomatic
   envelope.userMessageFromSideChat = entry.userMessageFromSideChat
@@ -2289,6 +2291,7 @@ enum WorkPendingInputItem: Identifiable, Equatable {
   /// Approve & Implement or Reject & Revise before acting.
   case planApproval(WorkPendingPlanApprovalModel)
   case modelSelection(WorkPendingModelSelectionModel)
+  case sessionCard(id: String, title: String, card: WorkPendingSessionCard)
 
   var id: String {
     switch self {
@@ -2296,6 +2299,7 @@ enum WorkPendingInputItem: Identifiable, Equatable {
     case .question(let model): return "question:\(model.id)"
     case .permission(let model): return "permission:\(model.id)"
     case .planApproval(let model): return "plan-approval:\(model.id)"
+    case .sessionCard(let id, _, _): return "session-card:\(id)"
     case .modelSelection(let model): return "model-selection:\(model.id)"
     }
   }
@@ -2306,13 +2310,17 @@ enum WorkPendingInputItem: Identifiable, Equatable {
     case .question(let model): return model.id
     case .permission(let model): return model.id
     case .planApproval(let model): return model.id
+    case .sessionCard(let id, _, _): return id
     case .modelSelection(let model): return model.id
     }
   }
 
-  /// Codex steering (`blocking: false`) keeps the composer open. Everything else gates it.
+  /// Non-blocking requests (Apple plans, mirrored helper or subagent cards,
+  /// and Codex steering) keep the composer live. Only blocking requests hide it.
   var blocksComposer: Bool {
     switch self {
+    case .sessionCard:
+      return false
     case .question(let model):
       return model.blocking
     case .approval, .permission, .planApproval, .modelSelection:
@@ -2492,8 +2500,7 @@ final class WorkBulkAccept {
 
 /// Title stated by the host for a plain approval gate, if any. Read from the
 /// approval detail's `request.title`, which is where every provider that names
-/// its ask puts it. Returns nil (not an empty string) when absent, so the card
-/// falls back to its generic "Approval" header.
+/// its ask puts it. Absent titles leave the card to describe the action.
 func workPendingApprovalTitle(detail: String?) -> String? {
   guard let detailObject = workJSONObject(from: detail) else { return nil }
   let request = detailObject["request"] as? [String: Any] ?? [:]
@@ -2519,12 +2526,12 @@ func workPendingQuestionWrapsAskUserTool(detail: String?) -> Bool {
 func workPendingInputProvider(_ item: WorkPendingInputItem) -> String? {
   switch item {
   case .question(let model):
-    let source = model.source?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let source = model.askerSource
     return source?.isEmpty == false ? source : nil
   case .planApproval(let model):
     let source = model.source.trimmingCharacters(in: .whitespacesAndNewlines)
     return source.isEmpty ? nil : source
-  case .approval, .permission, .modelSelection:
+  case .approval, .permission, .modelSelection, .sessionCard:
     return nil
   }
 }
@@ -2553,6 +2560,8 @@ func workPendingInputCollapsedSummary(_ item: WorkPendingInputItem) -> String {
     let tool = model.tool.trimmingCharacters(in: .whitespacesAndNewlines)
     if !tool.isEmpty { return "Permission: \(tool)" }
     return firstNonEmpty([model.description, model.detail]) ?? "Permission requested"
+  case .sessionCard(_, let title, _):
+    return title
   case .modelSelection(let model):
     return model.title
   }
@@ -2618,9 +2627,7 @@ func workBoolValue(_ value: Any?) -> Bool? {
 /// The agent card descriptor on a provider-raised card
 /// (`providerMetadata.agentCard`, v1): an approval from any provider, an MCP
 /// sign-in link, a question, a plan. Nil for a missing or malformed
-/// descriptor, or a newer version: the caller keeps the card it drew before
-/// (an older host). Like the desktop reader, a link is openable only when it
-/// is http or https, whatever the host says.
+/// descriptor, or a newer version. Only HTTP and HTTPS links are openable.
 func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
   guard let detailObject = workJSONObject(from: detail),
         let request = detailObject["request"] as? [String: Any],
@@ -2682,14 +2689,9 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
        let text = optionalString(summary["text"]) {
       model.summary = WorkAgentCardCommandSummary(label: label, text: text, note: optionalString(summary["note"]))
       // The descriptor's copy of a very long command is cut; the request's is whole.
-      let input = metadata["input"] as? [String: Any]
-      var commands: [String] = []
-      for key in ["command", "cmd", "CommandLine"] {
-        guard let command = input?[key] as? String, command.contains(where: { !$0.isWhitespace }),
-              !commands.contains(command) else { continue }
-        commands.append(command)
+      if let command = workApprovalInputCommand(metadata["input"] as? [String: Any]) {
+        model.subjectVerbatim = command
       }
-      if !commands.isEmpty { model.subjectVerbatim = commands.joined(separator: "\n") }
     }
     if workBoolValue(body["allow"]) == false {
       model.allow = false
@@ -2699,6 +2701,65 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     break
   }
   return model
+}
+
+/// Some tools supply multiple command fields. Show every distinct command
+/// verbatim, with the same masking and hidden-character checks in the strip.
+private func workApprovalInputCommand(_ input: [String: Any]?) -> String? {
+  var commands: [String] = []
+  for key in ["command", "cmd", "CommandLine"] {
+    guard let command = input?[key] as? String, command.contains(where: { !$0.isWhitespace }),
+          !commands.contains(command) else { continue }
+    commands.append(command)
+  }
+  return commands.isEmpty ? nil : commands.joined(separator: "\n")
+}
+
+extension WorkPendingApprovalModel {
+  /// Like desktop's agentCardForRequest, keep older hosts on the agent card.
+  /// Derive only presentation here. The original request remains authoritative
+  /// for routing, explicit choices, and eligibility for bulk approval.
+  func displayCard(fallbackProvider: String) -> WorkAgentCardModel {
+    if let agentCard { return agentCard }
+    let object = workJSONObject(from: detail) ?? [:]
+    let request = object["request"] as? [String: Any] ?? object
+    let metadata = request["providerMetadata"] as? [String: Any] ?? [:]
+    let input = metadata["input"] as? [String: Any]
+    let tool = optionalString(metadata["tool"]) ?? optionalString(metadata["toolName"])
+      ?? optionalString(request["tool"]) ?? optionalString(request["toolName"])
+    let command: String?
+    if let text = metadata["command"] as? String, !text.isEmpty {
+      command = text
+    } else if let parts = metadata["command"] as? [String], !parts.isEmpty {
+      command = parts.joined(separator: " ")
+    } else {
+      command = workApprovalInputCommand(input)
+    }
+    let paths = metadata["paths"] as? [String] ?? []
+    let path = paths.isEmpty
+      ? optionalString(input?["file_path"]) ?? optionalString(input?["path"]) ?? optionalString(metadata["blockedPath"])
+      : paths.joined(separator: "\n")
+    let subject = command ?? optionalString(metadata["subjectText"]) ?? path
+    // A free-form title can quote a command. Keep hidden characters in the
+    // scanned text below the header, never in an unmarked headline.
+    let safeTitle = workHasHiddenApprovalChars(title) ? nil : title.map(workRedactCommandLine)
+    let headline = safeTitle ?? (command == nil ? "Allow this action?" : "Run this command?")
+    // A plain Codex approval supports a session grant. Don't infer one for
+    // an MCP server or another provider from the presence of an Allow button.
+    let source = optionalString(request["source"]) ?? fallbackProvider
+    let codex = providerFamilyKey(source) == "codex" && workBoolValue(metadata["mcpElicitation"]) != true
+    let canRemember = workBoolValue(metadata["persistenceSupported"]) ?? codex
+    let rememberLabel = command == nil ? WorkAgentCardLabels.allowServerForChat : WorkAgentCardLabels.allowCommandForChat
+    return WorkAgentCardModel(
+      kind: .approve, headline: headline, detail: safeTitle == nil ? title : nil,
+      serverName: optionalString(metadata["serverName"]),
+      subjectVerbatim: subject,
+      allowForChatLabel: canRemember ? rememberLabel : nil,
+      subjectLabel: tool,
+      timeLimit: workReadAgentCardTimeLimit(metadata),
+      about: WorkApprovalAbout(kind: command == nil ? .agent : .command)
+    )
+  }
 }
 
 /// An option that switches the agent's mode instead of answering this call
@@ -2729,7 +2790,7 @@ func workReadMcpAgentCard(detail: String?) -> WorkAgentCardModel? {
 }
 
 /// An approval or permission the agent card frame draws (its descriptor's
-/// `approve` or `link` body). Nil on an older host, which keeps its old card.
+/// `approve` or `link` body). Older approvals derive a display card separately.
 func workReadApproveAgentCard(detail: String?) -> WorkAgentCardModel? {
   workReadAgentCard(detail: detail).flatMap { $0.kind == .link || $0.kind == .approve ? $0 : nil }
 }
@@ -2903,12 +2964,51 @@ func workReadConnectCard(_ request: [String: Any]) -> WorkConnectCardModel? {
   )
 }
 
+/// A launch may also carry its launch ID as cliWaitSessionId. It has no child to open yet.
+func pendingWorkSessionCard(_ request: [String: Any], itemId: String) -> WorkPendingInputItem? {
+  guard let metadata = request["providerMetadata"] as? [String: Any] else { return nil }
+  func decode<T: Decodable>(_ type: T.Type, _ raw: Any) -> T? {
+    guard let object = raw as? [String: Any],
+          let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+    return try? JSONDecoder().decode(type, from: data)
+  }
+  let card: WorkPendingSessionCard
+  if let raw = metadata["cloudLaunchSignIn"], !(raw is NSNull) {
+    if let launch = decode(WorkPendingSessionCard.Launch.self, raw),
+       nonEmptyTrimmed(launch.launchId) != nil, nonEmptyTrimmed(launch.signIn.provider) != nil {
+      card = .signIn(launch)
+    } else {
+      card = .unavailable
+    }
+  } else if let child = metadata["cliWaitSessionId"] as? String {
+    card = nonEmptyTrimmed(child).map(WorkPendingSessionCard.openSession) ?? .unavailable
+  } else if let raw = metadata["cliCard"], !(raw is NSNull) {
+    if let payload = decode(AgentChatAdeCardPayload.self, raw) {
+      card = .display(makeWorkAdeCardModel(from: payload))
+    } else {
+      card = .unavailable
+    }
+  } else {
+    return nil
+  }
+  let title = optionalString(request["title"]) ?? optionalString(request["description"]) ?? "Session needs you"
+  return .sessionCard(id: itemId, title: title, card: card)
+}
+
 func pendingWorkQuestionFromApproval(
   description: String,
   detail: String?,
   itemId: String
 ) -> WorkPendingQuestionModel? {
   guard let detailObject = workJSONObject(from: detail) else { return nil }
+  if let request = detailObject["request"] as? [String: Any],
+     pendingWorkSessionCard(request, itemId: itemId) != nil { return nil }
+  return pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId, detailObject: detailObject)
+}
+
+func pendingWorkQuestionFromApproval(
+  description: String, detail: String?, itemId: String, detailObject: [String: Any]
+) -> WorkPendingQuestionModel? {
   if let request = detailObject["request"] as? [String: Any] {
     let kind = optionalString(request["kind"])?.lowercased() ?? ""
     let rawQuestions = request["questions"] as? [[String: Any]] ?? []
@@ -2950,6 +3050,7 @@ func pendingWorkQuestionFromApproval(
       dismissible: workReadIsDismissible([request]),
       isCloudApproval: workReadIsCloudApproval(request),
       cloudLaneApproval: workReadCloudLaneApproval(request),
+      claudeCloudSignIn: ((request["providerMetadata"] as? [String: Any])?["claude_cloud_sign_in"] as? [String: Any])?.compactMapValues { $0 as? String },
       applePlanCard: workReadApplePlanCard(request),
       scoutTextingCard: workReadScoutTextingCard(request),
       connectCard: workReadConnectCard(request)

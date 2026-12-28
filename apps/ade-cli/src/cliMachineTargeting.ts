@@ -8,7 +8,7 @@ import path from "node:path";
 import { chatLaunchStatusLine } from "../../desktop/src/shared/chatLaunch";
 import { SHARE_SUBCOMMANDS } from "./cliAppleShare";
 import { CLOUD_LANE_MACHINE, followCloudLaneLaunch } from "../../desktop/src/shared/cloudLaneLaunch";
-import { CLOUD_TIER_IDS, cloudSizeWordOf, isCloudSizeKindWord, isCloudTierId, type CloudSizeAsk } from "../../desktop/src/shared/cloudTiers";
+import { CLOUD_TIER_IDS, cloudSizeWordOf, isCloudSizeKindWord, cloudRunnerSizeId, type CloudSizeId, type CloudSizeAsk } from "../../desktop/src/shared/cloudTiers";
 import { cloudRunnerSpecFor, type DeviceKind } from "../../desktop/src/shared/types/deviceSources";
 import { cloudRunnerSameOsRefusal } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { CLOUD_RUNNER_ENSURE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
@@ -2552,11 +2552,11 @@ export function peekCloudRunnerOs(command: readonly string[]): "linux" | "mac" |
 export function extractCloudRunnerFlags(command: readonly string[]): {
   command: string[];
   os: "linux" | "mac" | null;
-  size: "small" | "medium" | "large" | "xlarge" | "auto" | null;
+  size: CloudSizeId | "auto" | null;
 } {
   const kept: string[] = [];
   let os: "linux" | "mac" | null = null;
-  let size: "small" | "medium" | "large" | "xlarge" | "auto" | null = null;
+  let size: CloudSizeId | "auto" | null = null;
   let pastDashes = false;
   const sub = (command[1] ?? "").toLowerCase();
   const subOwnsSize = SUBCOMMANDS_OWNING_SIZE.has(sub);
@@ -2593,11 +2593,10 @@ export function extractCloudRunnerFlags(command: readonly string[]): {
         continue;
       }
       if (token === "--size") i += 1;
-      const compact = rawValue.toLowerCase().replace(/[\s-]+/g, "");
-      if (compact !== "auto" && !isCloudTierId(compact)) {
-        throw new CliUsageError(`--size takes auto, ${CLOUD_TIER_IDS.join(", ")}.`);
+      size = rawValue.toLowerCase() === "auto" ? "auto" : cloudRunnerSizeId(rawValue);
+      if (!size) {
+        throw new CliUsageError(`--size takes auto, ${CLOUD_TIER_IDS.join(", ")}, or a Linux shape id.`);
       }
-      size = compact === "auto" ? "auto" : compact;
       continue;
     }
     kept.push(token);
@@ -2655,7 +2654,7 @@ export async function ensureCloudRunnerTarget(
 
   const deviceKind = deviceKindForCloudRunnerPrimary(primary);
   let os: "linux" | "mac";
-  let size: "small" | "medium" | "large" | "xlarge" | null;
+  let size: CloudSizeId | null;
   if (deviceKind) {
     const spec = cloudRunnerSpecFor(deviceKind, rawOs ?? (deviceKind === "ios" ? "mac" : "linux"), rawSize);
     if (!spec.ok) throw new CliUsageError(spec.error);
@@ -2715,7 +2714,7 @@ export async function ensureCloudRunnerTarget(
       }
       const machineKey = asString(running.machineKey)!;
       const instanceId = asString(running.instanceId) ?? "";
-      const runnerSize = asString(running.size) as "small" | "medium" | "large" | "xlarge" | null;
+      const runnerSize = asString(running.size) as CloudSizeId | null;
       const label = os === "mac" ? `${BRAND.CLOUD_NAME} Mac` : BRAND.CLOUD_NAME;
       return {
         ...parsed,
@@ -2752,7 +2751,7 @@ export async function ensureCloudRunnerTarget(
       throw new CliToolError(`${BRAND.CLOUD_NAME} runner did not return a reachable machine key.`, { action: "cloud.runner_ensure" });
     }
     const runnerOs = asString(runner?.os) === "mac" ? "mac" : "linux";
-    const runnerSize = asString(runner?.size) as "small" | "medium" | "large" | "xlarge" | null;
+    const runnerSize = asString(runner?.size) as CloudSizeId | null;
     const label = runnerOs === "mac" ? `${BRAND.CLOUD_NAME} Mac` : BRAND.CLOUD_NAME;
     if (runner?.created === true || runner?.woke === true) {
       const verb = runner.created === true ? "started" : "woke";

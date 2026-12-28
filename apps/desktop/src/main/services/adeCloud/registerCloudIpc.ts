@@ -135,6 +135,8 @@ export function cloudAccountChanged(): void {
 export function registerCloudIpc(args: {
   /** `list` reads the account's pass store for the end warning (`cloudSignInEndWarning.ts`). */
   vaultBridge: Parameters<typeof cloudVaultFromBridge>[0] & { list?: CloudSignInEndList };
+  /** The projectless machine vault does not expose GitHub sign-ins. */
+  gitVaultBridge: Parameters<typeof cloudVaultFromBridge>[0];
   /** The account setting `providerLogins.cloud`, for the end warning's keys (only keys on for ADE Cloud). */
   readCloudSignInSetting?: CloudSignInSettingRead;
   listAccountMachines: () => Promise<AdeAccountMachinesResult>;
@@ -254,18 +256,11 @@ export function registerCloudIpc(args: {
     }
     return status;
   };
-  const shortString = (value: unknown): string | null =>
-    (typeof value === "string" && value.length <= 320 ? value : null);
   const cloudSignInHandlers: Array<[string, string, (arg: Record<string, unknown> | undefined) => Record<string, unknown> | undefined]> = [
     [IPC.cloudSignInStatus, "cloud_sign_in_status", () => undefined],
-    // Only short strings pass; the action checks the email shape and that a
-    // Renew names a pass of this account.
-    [IPC.cloudSignInClaudeStart, "cloud_sign_in_start", (arg) => ({
-      forEmail: shortString(arg?.forEmail),
-      renewKey: shortString(arg?.renewKey),
-      labelEmail: shortString(arg?.labelEmail),
-    })],
-    [IPC.cloudSignInClaudeCode, "cloud_sign_in_code", (arg) => ({ code: typeof arg?.code === "string" ? arg.code : "" })],
+    // Older clients get the same refusal without forwarding their login details.
+    [IPC.cloudSignInClaudeStart, "cloud_sign_in_start", () => undefined],
+    [IPC.cloudSignInClaudeCode, "cloud_sign_in_code", () => undefined],
     [IPC.cloudSignInClaudeKeep, "cloud_sign_in_keep", () => undefined],
     [IPC.cloudSignInClaudeCancel, "cloud_sign_in_cancel", () => undefined],
     [IPC.cloudSignInSaveKey, "cloud_sign_in_save_key", (arg) => ({ id: arg?.id, key: arg?.key })],
@@ -275,7 +270,7 @@ export function registerCloudIpc(args: {
   const gitPreflight = (originUrl: string | null, options: { publicWithApp?: boolean } = {}): Promise<CloudGitPreflight> =>
     cloudGitPreflight({
       ...options,
-      vault: (key) => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, key) : null),
+      vault: (key) => (credentials.signedIn() ? cloudVaultFromBridge(args.gitVaultBridge, key) : null),
       // The account's GitHub App sign-in also lets the new computer's git clone.
       accountApp: () => accountAppConnection({
         baseUrl: directoryBaseUrl() || null,
@@ -448,6 +443,7 @@ export function registerCloudIpc(args: {
     }
     try {
       return await accountApi().sponsoredSent({
+        ...(arg.cli === true ? { cli: true } : {}),
         instanceId: arg.instanceId,
         ...(arg.phoneId ? { phoneId: arg.phoneId } : {}),
         chatId: arg.chatId,

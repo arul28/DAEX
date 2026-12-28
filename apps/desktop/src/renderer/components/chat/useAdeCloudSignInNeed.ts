@@ -118,7 +118,7 @@ export function useAdeCloudSignInNeed({
   }, [enabled, scope, tick]);
 
   const need = useMemo<AdeCloudSignInNeed | null>(() => {
-    if (!active || !state || !provider || !isProviderLoginProvider(provider)) return null;
+    if (!active || !state || !provider || provider === "claude" || !isProviderLoginProvider(provider)) return null;
     const { account } = state;
     // Sign-ins switched off for ADE Cloud: the person signs in on each cloud
     // computer, a choice and not a missing sign-in.

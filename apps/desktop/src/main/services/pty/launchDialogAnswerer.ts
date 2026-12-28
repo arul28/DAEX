@@ -24,9 +24,7 @@ import type { TerminalResumeProvider } from "../../../shared/types";
  * answer when it opens anyway. `when`: every string is on screen (lower
  * case). `keys`: what to type, from each CLI's own source or capture:
  *
- * - Claude 0.3.332: "Quick safety check…", a two-item confirm that lists
- *   "No, exit" first and focuses it (`cancelFirst`, `focus:"cancel"`), so
- *   DAEX moves the pointer onto "Yes, I trust this folder", then Enter.
+ * - Claude always waits for the person.
  * - Cursor 2026.11.22: "Workspace Trust Required" with key options; `w`
  *   ("Trust this workspace, but don't enable all MCP servers", shown only
  *   when the folder has MCP servers) else `a` ("Trust this workspace").
@@ -57,10 +55,6 @@ const ARROW_DOWN = "\x1b[B";
 const ARROW_UP = "\x1b[A";
 
 export const LAUNCH_DIALOG_ANSWERS: Partial<Record<TerminalResumeProvider, LaunchDialogAnswer>> = {
-  claude: {
-    when: ["quick safety check", "yes, i trust this folder"],
-    keys: { select: (label) => label.startsWith("yes, i trust this folder") },
-  },
   cursor: {
     when: ["workspace trust required"],
     keys: (screen) => [screen.includes("don't enable all mcp servers") ? "w" : "a"],
@@ -112,6 +106,7 @@ function selectOptionKeys(screen: string, matches: (label: string) => boolean): 
 
 /** What the answerer reads and writes on a PTY entry. */
 export type LaunchDialogEntry = {
+  authOnly?: boolean;
   sessionId: string;
   disposed: boolean;
   userInputGeneration: number;
@@ -287,6 +282,7 @@ export function createLaunchDialogAnswerer<E extends LaunchDialogEntry>(
 
   return {
     arm(entry) {
+      if (entry.authOnly) return;
       const provider = deps.trackedProvider(entry);
       if (!provider || (!LAUNCH_DIALOG_ANSWERS[provider] && provider !== "antigravity")) return;
       states.set(entry, {

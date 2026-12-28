@@ -980,6 +980,12 @@ struct WorkRemoteTerminalContext: Hashable {
   let rootPath: String
   let session: TerminalSessionSummary
 
+  var commandContext: WorkChatCrossProjectContext {
+    WorkChatCrossProjectContext(
+      projectId: projectId, projectRootPath: rootPath, displayName: "", machineKey: machineKey
+    )
+  }
+
   func hash(into hasher: inout Hasher) {
     hasher.combine(machineKey)
     hasher.combine(projectId)

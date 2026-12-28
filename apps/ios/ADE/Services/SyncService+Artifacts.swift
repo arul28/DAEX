@@ -226,16 +226,19 @@ final class WorkChatProofMetadataCache {
 
     let containerKey = key.containerKey
     var container = artifactsByContainer[containerKey] ?? [:]
+    // A dropped link invalidates cross-chat shortcuts, unless another list
+    // still owns the row. The by-id route can rediscover out-of-page proofs.
+    var removed = Set<String>()
     if authoritative, let previousArtifacts = previous?.artifacts {
       for old in previousArtifacts where !newIds.contains(old.id) && old.ownerId == key.sessionId {
-        let ownedElsewhere = entries.contains { otherKey, otherEntry in
-          otherKey != key
-            && otherKey.containerKey == containerKey
-            && otherEntry.artifacts.contains(where: { $0.id == old.id })
+        removed.insert(old.id)
+      }
+      if !removed.isEmpty {
+        for (otherKey, entry) in entries where otherKey != key && otherKey.containerKey == containerKey {
+          removed.subtract(entry.artifacts.lazy.map(\.id))
+          if removed.isEmpty { break }
         }
-        if !ownedElsewhere {
-          container.removeValue(forKey: old.id)
-        }
+        for id in removed { container.removeValue(forKey: id) }
       }
     }
     var updatedById: [String: ComputerUseArtifactSummary] = [:]
@@ -247,13 +250,18 @@ final class WorkChatProofMetadataCache {
 
     // Keep sibling chats' cross-chat cited refs in the same container in sync
     // when the owning chat refreshes an artifact's metadata or URI.
-    if authoritative, !updatedById.isEmpty {
+    if authoritative, !updatedById.isEmpty || !removed.isEmpty {
       for otherKey in entries.keys where otherKey != key && otherKey.containerKey == containerKey {
         guard var otherEntry = entries[otherKey], !otherEntry.citedById.isEmpty else { continue }
         var changed = false
-        for (id, fresh) in updatedById where otherEntry.citedById[id] != nil && otherEntry.citedById[id] != fresh {
-          otherEntry.citedById[id] = fresh
-          changed = true
+        for (id, prior) in otherEntry.citedById {
+          if removed.contains(id) {
+            otherEntry.citedById.removeValue(forKey: id)
+            changed = true
+          } else if let fresh = updatedById[id], fresh != prior {
+            otherEntry.citedById[id] = fresh
+            changed = true
+          }
         }
         if changed {
           entries[otherKey] = otherEntry

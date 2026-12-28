@@ -11,7 +11,7 @@ import type { CloudUnitWords } from "./cloudUnitWords";
 
 /**
  * Pricing v3's words: both prices at every price, what a computer costs now
- * and why, the ads notice and switch, and the CLI and automation notices. One
+ * and why, the ads notice and switch, and the automation notice. One
  * source for the desktop, the web client and `daex cloud status`; the phone
  * writes the same (`/Volumes/Dev/scratch/pricing-v3/copy.md` is the list).
  *
@@ -137,8 +137,8 @@ export function cloudTierRatePair(tier: { multiplierMilli: number; adMultiplierM
 /**
  * A size's credits an hour (thousandths) at the price paid now: its price
  * with ads while ads are on here (Settings' size table and its "Left at this
- * size"), else the full price. A start that always pays the full price (a CLI
- * session, an automation, an outside agent) passes no `view`.
+ * size"), else the full price. A start that always pays the full price (an
+ * automation or an outside agent) passes no `view`.
  */
 export function cloudTierRateNowMilli(tier: { multiplierMilli: number; adMultiplierMilli?: number | null }, view: CloudAdsView | null): number {
   const pair = cloudTierRatePair(tier);
@@ -198,7 +198,7 @@ export function cloudFullPriceReasonLine(
   if (reason === "ads_off" || reason === "no_ads_here") return null;
   switch (reason) {
     case "cli_session":
-      return "Full price: a CLI session runs here";
+      return "Full price: an agent runs in a plain shell";
     case "automation":
       return "Full price: an automation runs here";
     case "outside_agent":
@@ -206,7 +206,7 @@ export function cloudFullPriceReasonLine(
     case "not_in_use": {
       if (options?.cloudChatRunner) return "Full price: a chat's ads cover its own computer";
       const span = windowWords(view.windowMinutes);
-      return span ? `Full price: no chat in use ${span}` : "Full price: no chat in use lately";
+      return span ? `Full price: no chat or CLI in use ${span}` : "Full price: no chat or CLI in use lately";
     }
     case "unverified":
       return "Full price: ads cannot show on this connection";
@@ -237,7 +237,7 @@ export function cloudAdsSentence(view: Pick<CloudAdsView, "discountPct" | "freeP
       ? `Ads are on: Small computers are free, and bigger ones cost ${pct}% less.`
       : `Turn on ads: Small computers are free, and bigger ones cost ${pct}% less.`;
   }
-  if (pct <= 0) return state === "on" ? `Ads are on in your ${BRAND.CLOUD_NAME} chats.` : `Turn on ads in your ${BRAND.CLOUD_NAME} chats?`;
+  if (pct <= 0) return state === "on" ? `Ads are on in your ${BRAND.CLOUD_NAME} chats and interactive CLI sessions.` : `Turn on ads in your ${BRAND.CLOUD_NAME} chats and interactive CLI sessions?`;
   return state === "on" ? `Ads are on, so ${BRAND.CLOUD_NAME} costs ${pct}% less.` : `Turn on ads to pay ${pct}% less.`;
 }
 
@@ -263,12 +263,10 @@ export const CLOUD_ADS_WORDS = {
   keepOff: "Keep ads off",
   confirmTitle: "Turn on ads?",
   howItWorks: "How it works",
-  fineLine: `One ad under a finished reply. You can turn ads off any time in Settings › ${BRAND.CLOUD_NAME}.`,
-  whereShown: `Ads show under replies in chats that use ${BRAND.CLOUD_NAME}. Starting or waking a computer yourself counts as use, so it gets the price with ads from its first minute. CLI sessions, automations and work an outside agent starts always use the full price.`,
+  fineLine: `One ad in a chat or above the terminal. You can turn ads off any time in Settings › ${BRAND.CLOUD_NAME}.`,
+  whereShown: `Ads can appear in chats and above the terminal in tracked interactive CLI sessions that use ${BRAND.CLOUD_NAME}. Starting or waking a computer yourself counts as use, so it gets the price with ads from its first minute. Agents run manually in plain shells, automations and outside agents use the full price.`,
   /** What Gravity gets: the same facts as the consent copy before Pricing v3 (`SponsoredReplySlot`). */
-  sends: `To pick an ad, ${BRAND.NAME} sends Gravity, our ad partner, your last message and the reply (or the agent's search), your IP address, your device type and a hashed copy of your account email. Ads are for people 18 or older.`,
-  openAsChat: "Open as a chat",
-  startCli: "Start CLI",
+  sends: `To pick an ad, ${BRAND.NAME} sends Gravity, our ad partner, your IP address, your device type and a hashed copy of your account email. Chat ads also use your last message and the reply or the agent’s search. CLI ads never read or send terminal contents. Ads are for people 18 or older.`,
 } as const;
 
 /**
@@ -280,34 +278,27 @@ export function cloudAdsWhereShown(account: Pick<CloudAccountState, "sponsoredCa
   const rules = account?.sponsoredCards;
   const more: string[] = [];
   if (rules?.timed) more.push(`During a long reply, one ad above the prompt box at most every ${rules.timed.everyMinutes} minutes.`);
-  if (rules?.routed) more.push(`A chat that made a lane on ${BRAND.CLOUD_NAME}, on any of your computers, may show an ad for that lane, which keeps it at the price with ads.`);
+  if (rules?.routed) more.push(`A chat or tracked CLI that made a lane on ${BRAND.CLOUD_NAME}, on any of your computers, may show an ad for that lane, which keeps it at the price with ads.`);
   return more.length ? `${CLOUD_ADS_WORDS.whereShown} ${more.join(" ")}` : CLOUD_ADS_WORDS.whereShown;
 }
 
 /** The notice's line on where an ad shows: `CLOUD_ADS_WORDS.fineLine` as before, unless the server turned timed or routed cards on for the account. */
 export function cloudAdsFineLine(account: Pick<CloudAccountState, "sponsoredCards"> | null | undefined): string {
   return account?.sponsoredCards?.timed || account?.sponsoredCards?.routed
-    ? `One ad at a time, under a reply or above the prompt box. You can turn ads off any time in Settings › ${BRAND.CLOUD_NAME}.`
+    ? `One ad at a time, in a chat or above the terminal. You can turn ads off any time in Settings › ${BRAND.CLOUD_NAME}.`
     : CLOUD_ADS_WORDS.fineLine;
 }
 
-/** The line above a card shown for a lane this chat made (`phase: "routed"`); its name as `laneDisplayName` gives it. */
+/** The confirmed price explanation in the Why dialog for a lane created here (`phase: "routed"`); its name as `laneDisplayName` gives it. */
 export function cloudRoutedCardLabel(laneName: string | null): string {
-  return laneName ? `Keeps lane "${laneName}" at the price with ads` : "Keeps a lane this chat made at the price with ads";
-}
-
-/** The notice when a person starts an agent CLI on a cloud computer while ads are on. */
-export function cloudCliFullPriceSentence(view: Pick<CloudAdsView, "discountPct">): string {
-  return view.discountPct > 0
-    ? `CLI sessions use the full price. Chats cost ${view.discountPct}% less with ads.`
-    : "CLI sessions use the full price. Small computers are free only in chats with ads.";
+  return laneName ? `Keeps lane "${laneName}" at the price with ads` : "Keeps a lane created here at the price with ads";
 }
 
 /** The line in an automation's form when it runs on a cloud computer while ads are on. */
 export function cloudAutomationFullPriceSentence(view: Pick<CloudAdsView, "discountPct">): string {
   return view.discountPct > 0
     ? `Automations use the full price. Chats cost ${view.discountPct}% less with ads.`
-    : "Automations use the full price. Small computers are free only in chats with ads.";
+    : "Automations use the full price. Small computers are free with ads in eligible chats and interactive CLI sessions.";
 }
 
 /**
@@ -321,7 +312,7 @@ export function cloudFullPriceNoticeShows(view: CloudAdsView | null): view is Cl
 /**
  * How long `leftMilli` lasts at a size, both ways, in the website's form:
  * "up to 62 hours on a Medium with ads · 50 with no ads" while ads are on;
- * "50 hours on a Medium" otherwise. "Up to": CLI sessions and automations use
+ * "50 hours on a Medium" otherwise. "Up to": shell agents and automations use
  * the full price. `label` is the size with its article ("a Medium").
  */
 export function cloudHoursBothText(leftMilli: number, pair: CloudRatePair, view: CloudAdsView | null, label: string, first = true): string {
@@ -341,7 +332,7 @@ export function cloudHoursBothText(leftMilli: number, pair: CloudRatePair, view:
  * `cloudFullPriceReasonLine` for the iPhone. The phone has the price with ads
  * only while a message or a finished reply in the chat that drives it is
  * recent (the server's proof for the phone), so "not in use" says what brings
- * that price back, not "no chat in use": a chat can drive the phone all
+ * that price back, not "no chat or CLI in use": a chat can drive the phone all
  * through a long turn and still bring no proof.
  */
 export function cloudPhoneFullPriceReasonLine(
@@ -394,7 +385,7 @@ export function cloudPriceNowRate(price: Pick<CloudPrice, "rateMilli">, words: C
  * `timeText` words a time ("3:40 PM"); the caller picks the clock.
  * `chat`: the menu sits in a chat, so with ads on, a computer at the full
  * price for want of use says the next message brings the price with ads, in
- * its unit. Without it (a CLI session) the sentence says no chat used it.
+ * its unit. Without it (a plain shell) the sentence says no chat or CLI used it.
  */
 export function cloudPriceWhyLine(
   price: Pick<CloudPrice, "now" | "reason" | "adUntil" | "rateMilli" | "otherRateMilli">,
@@ -409,7 +400,7 @@ export function cloudPriceWhyLine(
     const until = price.adUntil != null && Number.isFinite(price.adUntil) ? timeText(price.adUntil) : null;
     if (!view.on) return until ? `Price with ads until ${until}.` : CLOUD_AD_TIME_HOLDS_LINE;
     if (options?.cloudChatRunner) return until ? `Price with ads until ${until}.` : "Price with ads.";
-    return until ? `Price with ads until ${until}, or later while you keep chatting.` : "Price with ads.";
+    return until ? `Price with ads until ${until}, or later while you keep sending messages.` : "Price with ads.";
   }
   switch (price.reason as CloudFullPriceReason | null) {
     case "ads_off":
@@ -425,7 +416,7 @@ export function cloudPriceWhyLine(
         return `Full price until your next message. Then ${adRate} with ads.`;
       }
       const span = windowWords(view.windowMinutes);
-      return span ? `Full price: no chat used it ${span}.` : "Full price: no chat used it lately.";
+      return span ? `Full price: no chat or CLI used it ${span}.` : "Full price: no chat or CLI used it lately.";
     }
     default: {
       const line = cloudFullPriceReasonLine({ ...price, now: "full" }, { ...view, on: true }, options);

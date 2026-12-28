@@ -173,42 +173,37 @@ export function pickFreeDefaultModelId(
  * from a computer, which may not exist yet or may be asleep.
  * - `signInsEnabled`: DAEX Cloud's sign-ins are not all switched off.
  * - `savedKey`: a DAEX Cloud key is saved.
- * - `claudePass`: a Claude pass may be on.
  * - `signInOn`: a sign-in carried from a computer reaches DAEX Cloud (its
  *   own DAEX Cloud switch on).
  */
 export type CloudSignInFacts = {
   signInsEnabled: boolean;
   savedKey: boolean;
-  claudePass: boolean;
   signInOn: boolean;
 };
 
 /**
  * Whether the account has nothing a DAEX Cloud computer could run a chat
- * with: no sign-in that reaches DAEX Cloud, no saved DAEX Cloud key and no
- * Claude pass. Null when it isn't known (no facts, or DAEX Cloud sign-ins
- * switched off: the person signs in on each computer, a choice and not a
+ * with: no sign-in that reaches DAEX Cloud, no saved DAEX Cloud key.
+ * Null when it isn't known (no facts, or DAEX Cloud sign-ins switched off: the person signs in on each computer, a choice and not a
  * missing sign-in). Only `true` starts a new DAEX Cloud chat on a free model.
  *
  * iOS mirrors it in `workCloudNothingSignedIn` (`WorkFreeModels.swift`).
  */
 export function cloudNothingSignedIn(facts: CloudSignInFacts | null): boolean | null {
   if (!facts || !facts.signInsEnabled) return null;
-  return !facts.savedKey && !facts.claudePass && !facts.signInOn;
+  return !facts.savedKey && !facts.signInOn;
 }
 
 /** The facts from the desktop's account reads: its sign-ins with their DAEX Cloud switches, and the saved keys. Null when one is missing. */
 export function cloudSignInFactsOfAccount(
-  status: Pick<ProviderLoginStatus, "cloud" | "signIns" | "claudePasses"> | null,
+  status: Pick<ProviderLoginStatus, "cloud" | "signIns"> | null,
   saved: CloudSignInStatus["saved"] | null,
 ): CloudSignInFacts | null {
   if (!status || !saved) return null;
   return {
     signInsEnabled: status.cloud.enabled,
     savedKey: saved.some((entry) => entry.saved),
-    // A pass that can't be read may still be on.
-    claudePass: (status.claudePasses ?? []).some((pass) => pass.unreadable || pass.on),
     signInOn: status.signIns.some((signIn) => signIn.onForCloud),
   };
 }
@@ -225,7 +220,6 @@ export function cloudSignInFactsOfSignIns(answer: CloudAccountSignInsWithCarried
   return {
     signInsEnabled: on ? on.enabled : true,
     savedKey: answer.signIns.some((entry) => entry.saved),
-    claudePass: (answer.claudePasses ?? 0) > 0,
     signInOn: Object.values(on ? on.providers : answer.carried).some((value) => value === true),
   };
 }

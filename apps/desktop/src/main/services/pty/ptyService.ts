@@ -84,6 +84,7 @@ import type { TerminalShellPreferenceStore } from "./terminalShells";
 import type { AgentChatEventMetadata } from "../../../shared/types/chat";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
 import { detectDevServersInChunk, devServerRegistry } from "../devServers/devServerRegistry";
+import { parseSessionInputOrigin, type CliOpeningSubmit, type CliHumanOrigin } from "../../../shared/sessionInputOrigin";
 import { noteSessionInputOrigin } from "../chat/sessionInputOrigins";
 import { buildCliHelperModelCandidates, hasModelControlMarkup, isNamingMetaReply } from "../chat/sessionNaming";
 import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
@@ -93,6 +94,7 @@ import { noteLiveTurn, plannedStopRecordedFor, registerPlannedStopCliSource } fr
 import { trackedCliReopensAfterRestart } from "../../../shared/cliChildSession";
 import { CLI_NOT_REOPENED_NOTICE, isCliRestartMessage } from "../../../shared/chatAutoResume";
 import { createCliTurnRecorder, recordCliSessionsToReopen, resetCliCrashReopenCount, type CliReopenEntry } from "./cliReopenAfterRestart";
+import { createAuthTerminals, denyAuthTerminal, newAuthTerminalId } from "./authTerminals";
 import { ensureNodePtySpawnHelperExecutable } from "./nodePtySpawnHelper";
 import { CODEX_LARGE_PASTE_CHARS, codexComposerPasteState } from "./codexPasteSubmit";
 import { remoteWorkLaneIdFor } from "../remoteWork/remoteWorkCopyService";
@@ -253,6 +255,7 @@ import {
   cliTurnQuietEndAllowed,
   isHookCliTurnSource,
   cliTurnHooksOverdue,
+  CLI_TURN_HOOK_OVERDUE_MS,
   CLI_TURN_HOOK_SOCKET_ENV,
   oscTurnSignalFor,
   VENDOR_OSC_TURN_CLIS,
@@ -262,6 +265,17 @@ import {
   isExactCliTurnSource,
   mergeClaudeHookSettings,
   noteCliTurnSubmit,
+  noteCliPromptTyping,
+  noteCliActivityInput,
+  cliAdTurnOf,
+  cliTurnActivity,
+  finishCliActivity,
+  type CliTurnActivity,
+  cliWorkIndicator,
+  cliScreenShowsSelectionMenu,
+  type CliPromptDraft,
+  type CliInputSource,
+  type TrackedCliTurnActivity,
   openCodeEventReplyText,
   openCodeEventTurnSignal,
   openCodeEventGoal,
@@ -330,7 +344,6 @@ import { reportProviderRuntimeAuthFailure } from "../ai/providerRuntimeHealth";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import { holdToolInstalls } from "../../../../../ade-cli/src/services/tools/inUse";
 import { museCredentialEnv } from "../ai/museAuth";
-import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { claudeCodeRefusesBypassHere, claudeRootRuleApplies, rootFullAccessAllowed } from "../chat/claudeRootFullAccess";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { awaitCliProviderLogin } from "../providerLogins/providerLoginHooks";
@@ -1054,9 +1067,12 @@ type PtySignInHold = {
   release: (action: PtyReleaseSignInHoldArgs["action"]) => Promise<void> | void;
   /** A first message that stopped for this wait, to go in once the CLI's prompt opens. */
   resumeFirstMessage: (() => void) | null;
+  /** A Cloud queue claim stays retryable until the held submit finishes. */
+  completion: Promise<boolean>;
+  settle: (submitted: boolean | Promise<boolean>) => void;
 };
 
-type PtyEntry = {
+type PtyEntry = CliPromptDraft & {
   /** Set only by the private login path, never caller-supplied PtyCreateArgs. */
   authOnly?: boolean;
   pty: IPty;
@@ -1152,13 +1168,24 @@ type PtyEntry = {
    * its sign-in. The shell under it is quiet, which is not a finished turn, so
    * the row never reads "Done" meanwhile (`enrichSessions`).
    */
-  cliLaunchPending?: boolean;
+  cliLaunchPending?: Promise<boolean>;
+  signInReleasing?: Promise<boolean>;
   /** The caller's create args, to start the CLI again after a sign-in. Tracked agent CLIs only. */
   signInRelaunchArgs?: PtyCreateArgs | null;
+  unconfirmedOpening?: CliOpeningSubmit;
   /** `fresh` for a new launch (its relaunch keeps nothing of this run), `resume` for a resume. */
   signInRelaunchMode?: "fresh" | "resume";
   /** Stops the signed-out screen watch: the first message went in. */
   signInScreenWatchStop?: (() => void) | null;
+  refusalWatchStop?: () => void;
+  /** A successful PTY write is provisional until the CLI can refuse it. */
+  refusalReceipt?: Promise<boolean>;
+  /** A live submit replaces the original launch prompt on a refusal. */
+  refusedSubmit?: {
+    resume: () => Promise<PtySendToSessionResult>;
+    provider: TerminalResumeProvider;
+    submit: (target: PtyEntry) => Promise<boolean>;
+  };
   /** This launch carries a first message (typed, or in its argv) that a relaunch sends again. */
   signInFirstMessage?: boolean;
   /** The CLI runs on the provider's default sign-in, so a signed-out CLI marks it for chats too. */
@@ -1258,6 +1285,7 @@ type PtyEntry = {
    * CLI's own signals when it has them (cliTurnSignals.ts). Null for shells.
    */
   cliTurn: CliTurnState | null;
+  cliAdTurn?: TerminalSessionSummary["cliAdTurn"];
   /**
    * When an exact signal last moved the turn to idle, the user-input count at
    * that moment, and whether keys typed since the last Enter (a draft) were
@@ -1299,14 +1327,6 @@ type PtyEntry = {
    * no hook, so the typed line is the only sign of it.
    */
   cliGoalTypedLine?: string;
-  /**
-   * The line typed into a tracked agent CLI since its last Enter
-   * (`noteCliPromptTyping`), null when keys that move the cursor or recall
-   * history made it unknowable. The line sent becomes the row's subtitle.
-   */
-  cliPromptLine?: string | null;
-  /** Inside a bracketed paste: its line breaks are part of the prompt, not Enter. */
-  cliPromptInPaste?: boolean;
   /**
    * The write a menu just took as its answer (`cliKeyAnswersMenu`), so the
    * first-prompt capture of the same write skips it (`tryCliUserTitleFromWrite`).
@@ -1629,6 +1649,7 @@ function terminatePtyProcessTree(
 
 /** One live terminal, for the cloud busy list. */
 export type CloudBusyTerminalFacts = {
+  authOnly?: boolean;
   kind: "agent_cli" | "shell";
   state: TerminalRuntimeState;
   atPrompt: boolean | null;
@@ -2211,21 +2232,6 @@ function clearResumeScanTimer(entry: Pick<PtyEntry, "resumeScanTimer">): void {
   if (!entry.resumeScanTimer) return;
   clearTimeout(entry.resumeScanTimer);
   entry.resumeScanTimer = null;
-}
-
-/**
- * Whether the bottom of a CLI's screen shows a selection menu: a pointer on a
- * numbered option ("❯ 1. Yes") or a menu's key hints ("↑↓ to navigate",
- * "Enter to select", "Esc to cancel"). Only the last lines count; a menu
- * closed earlier can still be in an output tail above them.
- */
-function cliScreenShowsSelectionMenu(screen: string): boolean {
-  const bottom = screen.split("\n").filter((line) => line.trim()).slice(-14).join("\n").toLowerCase();
-  if (!bottom) return false;
-  return /^[ \t│|]*[❯›▶►●→][ \t]*\d{1,2}[.)][ \t]/mu.test(bottom)
-    || /(?:↑\s*\/?\s*↓|up\s*\/\s*down|arrow keys)[^\n]{0,24}\b(?:navigate|move|select|choose)\b/u.test(bottom)
-    || /\b(?:enter|return|⏎)\s+to\s+(?:select|confirm|choose|apply)\b/u.test(bottom)
-    || /\besc(?:ape)?\s+to\s+(?:cancel|close|go back|dismiss)\b/u.test(bottom);
 }
 
 type RecentOutputRingFields = Pick<
@@ -3620,6 +3626,7 @@ export function createPtyService({
   loadPty: () => typeof ptyNs;
   disposePtyBackend?: () => void;
 }) {
+  const authTerminals = createAuthTerminals(clampDims);
   const ptys = new Map<string, PtyEntry>();
   const stoppingPtys = new Map<string, StoppingPty>();
 
@@ -7084,6 +7091,7 @@ export function createPtyService({
     entry.openCodeLease?.release();
     entry.openCodeLease = null;
     entry.disposed = true;
+    if (entry.cliTurn) publishCliActivity(entry, finishCliActivity(entry.cliTurn, "interrupted", Date.now()));
     recordCliTurnRunning(entry);
     entry.attentionRequested = false;
     // The process that was serving those ports is gone, so the launchpad chips
@@ -7106,6 +7114,8 @@ export function createPtyService({
       entry.startupTimer = null;
     }
     entry.signInScreenWatchStop?.();
+    entry.refusalWatchStop?.();
+    entry.signInHold?.settle(false);
     flushResumeCommandScan(entry);
     if (entry.initialInputTimer) {
       clearTimeout(entry.initialInputTimer);
@@ -7516,52 +7526,6 @@ export function createPtyService({
   };
 
   /**
-   * Follows the line typed into a tracked agent CLI and returns the line an
-   * Enter sent (null when none was sent, or when it cannot be known). Keys
-   * that move the cursor or recall history (any escape sequence but a paste's
-   * markers and focus reports) make the line unknowable until the next Enter;
-   * a paste's line breaks are part of the prompt.
-   */
-  const noteCliPromptTyping = (entry: PtyEntry, data: string): string | null => {
-    let line: string | null = entry.cliPromptLine ?? "";
-    let inPaste = entry.cliPromptInPaste === true;
-    let sent: string | null = null;
-    for (let index = 0; index < data.length; index += 1) {
-      const char = data[index]!;
-      if (char === "\x1b") {
-        if (data.startsWith("\x1b[200~", index)) {
-          inPaste = true;
-          index += 5;
-          continue;
-        }
-        if (data.startsWith("\x1b[201~", index)) {
-          inPaste = false;
-          index += 5;
-          continue;
-        }
-        if (!data.startsWith("\x1b[I", index) && !data.startsWith("\x1b[O", index)) line = null;
-        const sequence = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(data.slice(index, index + 32));
-        index += sequence ? sequence[0].length - 1 : 0;
-        continue;
-      }
-      if ((char === "\r" || char === "\n") && !inPaste) {
-        if (char === "\n" && data[index - 1] === "\r") continue;
-        sent = line;
-        line = "";
-        continue;
-      }
-      if (line == null) continue;
-      if (char === "\r" || char === "\n") line += " ";
-      else if (char === "\x7f" || char === "\b") line = line.slice(0, -1);
-      else if (char === "\x15" || char === "\x03") line = "";
-      else if (char >= " " && line.length < 4_096) line += char;
-    }
-    entry.cliPromptLine = line;
-    entry.cliPromptInPaste = inPaste;
-    return sent;
-  };
-
-  /**
    * Whether one key written to a tracked CLI is a menu's answer, not the first
    * letter of a prompt: a lone number or letter while the CLI waits on the
    * person, or typed into an empty line while its screen shows a selection
@@ -7572,7 +7536,7 @@ export function createPtyService({
   const cliKeyAnswersMenu = (entry: PtyEntry, data: string, phase: CliTurnPhase): boolean => {
     if (!/^[0-9A-Za-z]$/.test(data)) return false;
     if (phase === "needs-input") return true;
-    if (entry.cliPromptLine || entry.cliPromptInPaste) return false;
+    if (entry.cliPromptLine || entry.cliPromptRight || entry.cliPromptInPaste) return false;
     if (phase === "working" && entry.cliTurn && isExactCliTurnSource(entry.cliTurn.source)) return false;
     const screen = entry.terminalSnapshot
       ? visiblePlainScreenText(entry.terminalSnapshot.terminal)
@@ -7704,6 +7668,24 @@ export function createPtyService({
   // --- Tracked agent CLI turns (cliTurnSignals.ts) ---------------------------
 
   const cliPersonSubmitListeners = new Set<(sessionId: string) => void>();
+  const activityListeners = new Set<(event: TrackedCliTurnActivity) => void>();
+  const publishCliActivity = (entry: PtyEntry, events: CliTurnActivity[]): void => {
+    if (!entry.tracked || entry.authOnly || !events.length) return;
+    entry.unconfirmedOpening = undefined;
+    entry.cliAdTurn = cliAdTurnOf(events[events.length - 1]!);
+    try { sessionService.notifyChanged(entry.sessionId); } catch (error) {
+      logger.warn("pty.cli_turn_notify_failed", { sessionId: entry.sessionId, error: String(error) });
+    }
+    for (const event of events) {
+      const activity = { ...event, sessionId: entry.sessionId, laneId: entry.laneId, provider: providerFromTool(entry.toolTypeHint) };
+      for (const listener of activityListeners) {
+        try { listener(activity); } catch (error) {
+          logger.warn("pty.cli_turn_listener_failed", { sessionId: entry.sessionId, error: String(error) });
+        }
+      }
+    }
+  };
+
   const cliTurnStartedListeners = new Set<(event: TrackedCliTurnStartedEvent) => void>();
   /** A stopped CLI's process id until it has exited, for `stopAndWaitForExit` retries. */
   const pendingAgentCliExitPids = new Map<string, number>();
@@ -7789,7 +7771,7 @@ export function createPtyService({
     const turn = entry.cliTurn;
     return Boolean(turn)
       && entry.cliTurnSeenThisLaunch !== true
-      && entry.cliLaunchPending !== true
+      && !entry.cliLaunchPending
       && !turn!.turnAnnounced
       && !turn!.submittedSinceEnd;
   };
@@ -7951,7 +7933,13 @@ export function createPtyService({
       && (signal.reason === "interrupted" || signal.reason === "quiet")
       ? turn.turnStartedAt
       : null;
+    const queued = turn.submittedWhileWorking;
     const transition = reduceCliTurn(turn, signal, origin, now);
+    // A queued wake keeps the Work row running across Stop. It cannot extend
+    // the human turn or inherit its proof.
+    if (!transition && queued && !turn.submittedWhileWorking && signal.kind === "ended") {
+      publishCliActivity(entry, finishCliActivity(turn, signal.reason, now));
+    }
     if (
       interruptedTurnStartedAt != null
       && entry.cliSubagents
@@ -8041,6 +8029,8 @@ export function createPtyService({
       emitRuntimeSignalThrottled(entry, runtimeState);
       try { sessionService.notifyChanged(entry.sessionId); } catch { /* best effort */ }
     }
+    publishCliActivity(entry, cliTurnActivity(turn, transition.to === "idle" && entry.cliLastTurnInterrupted
+      ? { ...transition, endReason: "interrupted" } : transition, now, randomUUID));
     announceCliTurnTransition(entry, transition, now);
     // Copilot, Devin and Antigravity keep the reply only in their own stores.
     if (transition.to === "idle" && transition.announce && (transition.endReason === "stop" || transition.endReason === "quiet")) {
@@ -8097,7 +8087,7 @@ export function createPtyService({
   const noteCliGoalTypedLine = cliGoalTracker.noteTypedLine;
 
   /** Input written to a tracked agent CLI, before it reaches the terminal. */
-  const noteCliTurnInput = (entry: PtyEntry, data: string | undefined, submitted: boolean): void => {
+  const noteCliTurnInput = (entry: PtyEntry, data: string, submitted: boolean, inputSource: CliInputSource = "programmatic"): void => {
     const turn = entry.cliTurn;
     if (!turn) return;
     if (turn.source === "claude-hooks" && typeof data === "string" && data.length > 0) {
@@ -8110,9 +8100,18 @@ export function createPtyService({
     const menuKey = typeof data === "string" && cliKeyAnswersMenu(entry, data, before);
     if (menuKey) {
       entry.cliPromptLine = "";
+      entry.cliPromptRight = "";
       entry.cliMenuKeyWrite = data;
     }
-    const sentLine = !menuKey && typeof data === "string" && data.length > 0 ? noteCliPromptTyping(entry, data) : null;
+    const sentLine = menuKey ? null : noteCliPromptTyping(entry, data, inputSource);
+    noteCliActivityInput(turn, entry, inputSource, data, sentLine, () => {
+      if (entry.signInHold || entry.vendorPromptShown || entry.cliDeviceSignInShown) return null;
+      const provider = providerFromTool(entry.toolTypeHint);
+      const screen = agentCliReadinessText(entry);
+      if (vendorQuestionOnScreen(entry, provider, screen)
+        || (provider && (launchDialogVisible(entry, provider) || signedOutScreenIn(provider, screen)))) return null;
+      return screen;
+    }, Date.now());
     // An Enter while the CLI waits answers its menu; that is no prompt.
     if (sentLine != null && before !== "needs-input") noteSentPromptForSubtitle(entry, sentLine, before);
     // Copilot, Grok and Cursor go on working after Esc; Ctrl-C stops their turn.
@@ -8137,7 +8136,7 @@ export function createPtyService({
       // turn already idle here: an interrupt then is no goal reached.
       if (interrupt) cancelCliGoalReachedCheck(entry);
     }
-    if (submitted) {
+    if (submitted && !menuKey && entry.cliPromptCommitted && before !== "needs-input" && sentLine !== "") {
       noteCliTurnSubmit(turn, before);
       // A line sent while the output guess already reads working makes it a
       // turn now, with no new signal (`recordCliTurnRunning` writes only on a change).
@@ -8837,6 +8836,8 @@ export function createPtyService({
     provider: TerminalResumeProvider,
     timeoutMs = AGENT_CLI_READY_TIMEOUT_MS,
     options: {
+      /** Do not accept the prompt still visible behind a sign-in refusal. */
+      afterRefusal?: { entry: PtyEntry; screen: string };
       /** A message to a CLI this launch started: also accept `providerLaunchReadyMarkerVisible`. */
       launch?: boolean;
     } = {},
@@ -8850,6 +8851,13 @@ export function createPtyService({
       if (liveEntryBySessionId(sessionId)?.[1].signInHold) return false;
       const readiness = agentCliInputReadiness(sessionId, provider, options.launch === true);
       if (!readiness) return false;
+      if (options.afterRefusal) {
+        if (options.afterRefusal.entry.disposed) return false;
+        if (readiness.text === options.afterRefusal.screen || signedOutScreenIn(provider, readiness.text)) {
+          await delay(AGENT_CLI_READY_POLL_MS);
+          continue;
+        }
+      }
       // Codex draws a composer while it is still starting, then swaps in the
       // real one when its session is up, the moment it first reports its state
       // (OSC 7501). An Enter typed into the first one can be lost (0.169 and
@@ -8982,7 +8990,10 @@ export function createPtyService({
     need: Omit<TerminalSignInNeed, "since">,
     release: (hold: PtySignInHold, action: PtyReleaseSignInHoldArgs["action"]) => Promise<void> | void,
   ): PtySignInHold => {
+    let settle!: PtySignInHold["settle"];
+    const completion = new Promise<boolean>((resolve) => { settle = resolve; });
     const hold: PtySignInHold = {
+      completion, settle,
       need: { ...need, since: new Date().toISOString() },
       release: (action) => release(hold, action),
       resumeFirstMessage: null,
@@ -8991,6 +9002,20 @@ export function createPtyService({
     logger.info("pty.sign_in_hold", { sessionId: entry.sessionId, provider: need.provider, reason: need.reason });
     announceSignInHold(entry);
     return hold;
+  };
+
+  const retryRefusedSubmit = async (entry: PtyEntry, target: PtyEntry): Promise<void> => {
+    const retry = entry.refusedSubmit;
+    if (!retry) return;
+    const afterRefusal = target === entry ? { entry, screen: agentCliReadinessText(entry) } : undefined;
+    await awaitCliLogin(retry.provider, trackedCliResumeInstanceId(sessionService.get(entry.sessionId)?.resumeMetadata));
+    const ready = await waitForAgentCliInputReady(entry.sessionId, retry.provider, AGENT_CLI_LAUNCH_READY_TIMEOUT_MS, {
+      launch: true, afterRefusal,
+    });
+    if (!ready || entry.refusedSubmit !== retry || !await retry.submit(target)) {
+      throw new Error("The CLI did not accept the held message after sign-in.");
+    }
+    if (entry.refusedSubmit === retry) entry.refusedSubmit = undefined;
   };
 
   /**
@@ -9007,9 +9032,27 @@ export function createPtyService({
     if (ptyId) service.dispose({ ptyId, sessionId: entry.sessionId });
     // The old process lets go of its files before the new one opens them.
     if (pid != null) await waitForProcessExit(pid, AGENT_CLI_RESTART_EXIT_WAIT_MS);
+    if (entry.refusedSubmit) {
+      const row = sessionService.get(entry.sessionId);
+      if (entry.signInRelaunchMode === "fresh" && row && !resumeTargetIdForProvider(row, entry.refusedSubmit.provider)) {
+        // Cursor can refuse a prompt before assigning a chat id. Reopen
+        // this fresh launch, never the provider's most recent conversation.
+        const created = await service.create({
+          ...original, sessionId: entry.sessionId, allowNewSessionId: true, freshRun: true,
+          initialInput: undefined,
+          runtimeCliLaunch: original.runtimeCliLaunch && { ...original.runtimeCliLaunch, initialPrompt: null },
+        }, { signInRelaunch: "fresh" });
+        const target = ptys.get(created.ptyId);
+        if (!target) throw new Error("The CLI closed before the held message could be sent.");
+        await retryRefusedSubmit(entry, target);
+      } else {
+        await entry.refusedSubmit.resume();
+      }
+      return;
+    }
     await service.create(
       { ...original, sessionId: entry.sessionId, allowNewSessionId: true, freshRun: true },
-      { signInRelaunch: entry.signInRelaunchMode ?? "resume" },
+      { signInRelaunch: entry.signInRelaunchMode ?? "resume", openingSubmit: entry.unconfirmedOpening },
     );
   };
 
@@ -9037,8 +9080,90 @@ export function createPtyService({
       }
       // Open anyway: the person signs in on the CLI's own screen, and the
       // first message goes in once its prompt opens.
-      hold.resumeFirstMessage?.();
+      const retry = entry.refusedSubmit;
+      if (retry) {
+        // Let the person use the terminal to sign in. A timeout restores
+        // the card with the same text instead of silently dropping it.
+        hold.settle(retryRefusedSubmit(entry, entry).then(
+          () => entry.signInHold?.completion ?? entry.refusalReceipt ?? !entry.disposed,
+          () => {
+            if (!entry.disposed && !entry.signInHold) holdRunningCliForSignIn(entry, provider, "refused", evidence);
+            return entry.signInHold?.completion ?? false;
+          },
+        ));
+      } else {
+        // Opening the terminal alone does not resubmit a refused argv prompt.
+        if (reason === "refused") hold.settle(false);
+        hold.resumeFirstMessage?.();
+      }
     });
+  };
+
+  // The message went in, and the CLI may still refuse it (FIRST_MESSAGE_REFUSALS).
+  const watchFirstMessageRefusal = (
+    entry: PtyEntry, ptyId: string, cli: TerminalResumeProvider, submitted: string,
+    retry?: PtyEntry["refusedSubmit"],
+  ): void => {
+    entry.refusalWatchStop?.();
+    const { sessionId } = entry;
+    const pattern = FIRST_MESSAGE_REFUSALS[cli];
+    // A refusal on the CLI's sign-in (`SIGN_IN_REFUSALS`): the sign-in
+    // card takes the terminal and the message goes again after it.
+    const signInPattern = SIGN_IN_REFUSALS[cli];
+    if (!pattern && !signInPattern) return;
+    const prompt = stripAnsi(submitted).replace(/\s+/g, " ").toLowerCase();
+    let settle!: PtySignInHold["settle"];
+    entry.refusalReceipt = new Promise<boolean>((resolve) => { settle = resolve; });
+    let seen = "";
+    const stop = (): void => {
+      clearTimeout(timer);
+      unsubscribe();
+      if (entry.refusalWatchStop === stop) {
+        entry.refusalWatchStop = undefined;
+        entry.refusalReceipt = undefined;
+      }
+      settle(entry.signInHold?.completion ?? !entry.disposed);
+    };
+    const unsubscribe = service.onData((event) => {
+      if (event.ptyId !== ptyId) return;
+      // Only a provider diagnostic at the start of a line counts. A
+      // rendered prompt, shell echo, tool transcript or assistant reply can
+      // quote the same words, including verbatim on a line of their own.
+      seen += stripAnsi(event.data);
+      let signInRefusal: string | undefined;
+      let refusal: string | undefined;
+      for (const line of seen.split(/[\r\n]/)) {
+        if (/^\s*(?:[⏺●]|(?:assistant|tool(?: output)?):|\x60{3})/i.test(line)) return stop();
+        const diagnostic = line.replace(/^\s*(?:[│✗✕⚠!■]\s*)?(?:error:\s*)?/i, "");
+        const match = signInPattern?.exec(diagnostic) ?? pattern?.exec(diagnostic);
+        if (!match || match.index !== 0) continue;
+        const message = match[0].replace(/[\s│─╮╯]+$/u, "");
+        if (prompt.includes(message.replace(/\s+/g, " ").toLowerCase())) continue;
+        refusal = message;
+        if (signInPattern?.test(message)) signInRefusal = message;
+        break;
+      }
+      seen = seen.slice(Math.max(seen.lastIndexOf("\n"), seen.lastIndexOf("\r")) + 1).slice(0, 4_000);
+      if (!refusal) return;
+      unsubscribe();
+      logger.warn("pty.initial_input_refused", { ptyId, sessionId, provider: cli, signIn: Boolean(signInRefusal) });
+      if (entry.disposed || entry.signInHold) return stop();
+      const label = LAUNCH_PROFILE_TITLE[cli] ?? cli;
+      if (signInRefusal) {
+        if (retry) {
+          entry.signInFirstMessage = true;
+          entry.refusedSubmit = retry;
+        }
+        entry.processOutputData?.(`\r\n${BRAND.NAME} sent your message, but ${label} did not take it: ${refusal}\r\n${label} is not signed in on this machine. Sign in below, and ${BRAND.NAME} sends the message again.\r\n`);
+        holdRunningCliForSignIn(entry, cli, "refused", refusal);
+        return stop();
+      }
+      stop();
+      entry.processOutputData?.(`\r\n${BRAND.NAME} sent your message, but ${label} did not take it: ${refusal}\r\n`);
+    });
+    const timer = setTimeout(stop, 15_000);
+    timer.unref?.();
+    entry.refusalWatchStop = stop;
   };
 
   /**
@@ -9343,6 +9468,7 @@ export function createPtyService({
     ptyId?: string | null;
     chatSessionId?: string | null;
   }): string | null => {
+    denyAuthTerminal(args);
     const terminalId = cleanOptionalId(args.terminalId);
     if (terminalId) {
       if (!sessionService.get(terminalId)) {
@@ -9946,6 +10072,7 @@ export function createPtyService({
     promptAtLaunch = false,
     neverPrompted = false,
     wake?: AgentChatEventMetadata,
+    humanPrompt?: { origin: CliHumanOrigin; text: string },
   ): { flight: Promise<PtyCreateResult>; created: boolean } => {
     let flight = resumeRuntimeFlights.get(session.id);
     if (flight) return { flight, created: false };
@@ -9967,7 +10094,7 @@ export function createPtyService({
       args: resumeLaunch.args,
       ...(resumeLaunch.env ? { env: resumeLaunch.env } : {}),
       ...(resumeLaunch.droidSettings ? { droidSettings: resumeLaunch.droidSettings } : {}),
-      ...(promptAtLaunch ? { promptSubmittedAtLaunch: true } : {}),
+      ...(promptAtLaunch ? { promptSubmittedAtLaunch: true, firstPrompt: humanPrompt?.text } : {}),
       ...(neverPrompted ? { reopenNeverPrompted: true } : {}),
       // `resumeLaunch.initialInput` is deliberately NOT forwarded. On a fresh
       // launch it means "deliver this after the TUI starts", and `create()`
@@ -9976,7 +10103,10 @@ export function createPtyService({
       // same text through `writeSubmittedText`, which reports delivery failure
       // to the user instead of logging and moving on. Forwarding it here would
       // write the prompt twice.
-    }, { wake: promptAtLaunch ? wake : undefined });
+    }, {
+      wake: promptAtLaunch ? wake : undefined,
+      continuedSubmit: promptAtLaunch && humanPrompt ? { origin: humanPrompt.origin, messageId: randomUUID() } : undefined,
+    });
     resumeRuntimeFlights.set(session.id, flight);
     void flight
       .finally(() => {
@@ -10029,7 +10159,7 @@ export function createPtyService({
     if (state) state.runningSince = Date.now();
   };
 
-  const markPtyUserInput = (entry: PtyEntry, data?: string): void => {
+  const markPtyUserInput = (entry: PtyEntry, data: string, inputSource: CliInputSource = "programmatic"): void => {
     const submitted = typeof data === "string" && isTurnSubmitWrite(data);
     // A line sent while a CLI's turn runs (Claude queues it) is no new turn:
     // the row's elapsed keeps that turn's start.
@@ -10045,7 +10175,7 @@ export function createPtyService({
       // The reply text held so far answered the line before this one.
       entry.cliReplyText = null;
     }
-    if (entry.cliTurn) noteCliTurnInput(entry, data, submitted);
+    if (entry.cliTurn) noteCliTurnInput(entry, data, submitted, inputSource);
     if (entry.tracked && isTrackedAgentCliToolType(entry.toolTypeHint)) {
       // A submitted line starts a turn, which is what un-settles a chat too.
       // A keystroke alone (scrolling, a half-typed line) does not undo a
@@ -10255,6 +10385,8 @@ export function createPtyService({
       movedAwayCliLock = lock;
     },
 
+    authTerminal: authTerminals.exchange,
+
     async create(
       args: PtyCreateArgs,
       internal: {
@@ -10265,10 +10397,28 @@ export function createPtyService({
          * conversation). `resume`: the caller's resume again, as it was.
          */
         signInRelaunch?: "fresh" | "resume";
+        /** Only a verified Work composer or person-started Cloud boot supplies this. */
+        openingSubmit?: CliOpeningSubmit;
+        continuedSubmit?: CliOpeningSubmit;
         /** Host-only origin for a wake embedded in the resume command. */
         wake?: AgentChatEventMetadata;
+        /** Private sign-in PTY. Only an internal caller can set this. */
+        authOnly?: boolean;
       } = {},
     ): Promise<PtyCreateResult> {
+      // createAuthTerminal always builds a lane-free request. Its pinned Claude
+      // process uses the private exchange, never Work's stream or session map.
+      // An internal Work login for a specific lane retains the untracked PTY
+      // lifecycle, but gets the same RPC protection and no caller-supplied argv.
+      if (internal.authOnly) {
+        if (!args.laneId) return authTerminals.create(args);
+        const { laneId, title, cols, rows, toolType } = args;
+        if (toolType !== "claude" && toolType !== "codex") throw new Error("Unsupported sign-in provider.");
+        if (args.sessionId) throw new Error("A private sign-in needs its own terminal.");
+        args = { laneId, title, cols, rows, toolType, tracked: false,
+          command: toolType, args: toolType === "claude" ? ["auth", "login"] : ["login"] };
+      }
+      denyAuthTerminal(args);
       const signInRelaunch = internal.signInRelaunch ?? null;
       const freshSignInRelaunch = signInRelaunch === "fresh";
       // A cloud computer's agent CLIs go in the lane it holds, like its chats. A shell may still name the main checkout,
@@ -10434,10 +10584,11 @@ export function createPtyService({
         };
       }
 
-      const ptyId = randomUUID();
-      const sessionId = existingSession?.id ?? (requestedSessionId.length ? requestedSessionId : randomUUID());
+      const ptyId = internal.authOnly ? newAuthTerminalId() : randomUUID();
+      const sessionId = internal.authOnly ? newAuthTerminalId() : existingSession?.id ?? (requestedSessionId || randomUUID());
       const startedAt = new Date().toISOString();
-      const tracked = existingSession?.tracked ?? (args.tracked !== false);
+      // Sign-in terminals never create tracked transcripts or uploadable CLI copies.
+      const tracked = !internal.authOnly && (existingSession?.tracked ?? args.tracked !== false);
       const toolTypeHint = normalizeToolType(args.toolType ?? existingSession?.toolType ?? null);
       // Reaching here always spawns a NEW PTY/process — the live-attach case
       // returned above — so resuming a tracked CLI session whose PTY is gone
@@ -11588,7 +11739,7 @@ export function createPtyService({
           || initialResumeMetadata?.launch?.routeHomeId?.trim(),
         );
         const launchSignIn = gateProvider && !launchBringsOwnSignIn
-          ? await readCliLaunchSignIn(gateProvider, gateProvider === "claude" ? withClaudePassEnv(launchEnv) : launchEnv, { projectRoot })
+          ? await readCliLaunchSignIn(gateProvider, launchEnv, { projectRoot })
           : null;
         const signInHoldProvider = launchSignIn === "signed-out" ? gateProvider : null;
         if (signInHoldProvider && effectiveArgs.awaitInitialInput) {
@@ -11652,17 +11803,10 @@ export function createPtyService({
           });
         }
         const ptyLib = loadPty();
-        // A Claude CLI on a Claude pass account gets the pass here, at the
-        // spawn: never in `launchEnv`, which a tracked command can carry. The
-        // Copilot CLI on a cloud computer gets the account's Copilot token the same way.
-        const claudePassEnv = isClaudeTrackedCliToolType(toolTypeHint) ? withClaudePassEnv(launchEnv) : null;
-        // Claude CLI as root: the person allowed Full access for agents on this
-        // machine (`claudeRootFullAccess.ts`), so Claude is told it runs in a sandbox.
-        const claudeSpawnEnv = claudePassEnv && claudeRootRuleApplies(claudePassEnv) && rootFullAccessAllowed()
-          ? { ...claudePassEnv, IS_SANDBOX: "1" }
-          : claudePassEnv;
-        const spawnEnv = claudeSpawnEnv
-          ?? (toolTypeHint === "copilot" ? withCopilotCarriedEnv(launchEnv) : launchEnv);
+        // Only Claude CLI running as root with Full access needs the sandbox flag.
+        const spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
+          ? { ...launchEnv, IS_SANDBOX: "1" }
+          : toolTypeHint === "copilot" ? withCopilotCarriedEnv(launchEnv) : launchEnv;
         const opts: IWindowsPtyForkOptions = {
           name: "xterm-256color",
           cols,
@@ -11843,6 +11987,7 @@ export function createPtyService({
       // sent now (DAEX's own reopen message, a later prompt) never names it.
       const cliTitleLockedAtLaunch = Boolean(existingSession && !freshRun && cliSessionHasFirstPromptTitle(existingSession));
       const entry: PtyEntry = {
+        authOnly: internal.authOnly,
         pty,
         laneId,
         laneWorktreePath: worktreePath,
@@ -11982,6 +12127,14 @@ export function createPtyService({
       // Claude off Windows) is typed by no one, so it names the session here;
       // otherwise the person's second prompt would.
       const launchFirstPrompt = (runtimeCliLaunch?.initialPrompt ?? effectiveArgs.firstPrompt)?.trim() ?? "";
+      entry.unconfirmedOpening = internal.continuedSubmit ?? (!existingSession || freshSignInRelaunch ? internal.openingSubmit : undefined);
+      const noteOpeningSubmit = () => {
+        const opening = entry.unconfirmedOpening;
+        const turn = entry.cliTurn;
+        if (!opening || !turn || entry.authOnly || entry.cliReportOrigin || turn.activeSubmit
+          || !launchFirstPrompt || isProviderSlashCommandInput(launchFirstPrompt)) return;
+        turn.pendingSubmit = { origin: opening.origin, submittedAt: Date.now(), turnId: opening.messageId ?? sessionId };
+      };
       const argvFirstPrompt = !effectiveArgs.initialInput?.trim() ? launchFirstPrompt : "";
       if (argvFirstPrompt && !entry.cliUserTitleCommitted) {
         try {
@@ -11992,6 +12145,7 @@ export function createPtyService({
       }
       // The launch's first prompt is the person's, sent by no keystroke here.
       if (argvFirstPrompt && entry.cliTurn) {
+        if (launchedDirectCommand) noteOpeningSubmit();
         entry.cliLastSentPrompt = sanitizeTrackedCliPromptSeed(argvFirstPrompt) || null;
         showSentPromptAsPreview(entry, argvFirstPrompt);
       }
@@ -12038,6 +12192,8 @@ export function createPtyService({
             void turnLease.client.session.active().then((active) => {
               if (entry.disposed || !entry.cliTurn) return;
               const running = Boolean(active[turnSessionId]);
+              // Reconciliation is not a live submit. Never bind it to a draft.
+              entry.cliTurn.pendingSubmit = null;
               if (running) applyCliTurnSignal(entry, { kind: "working" }, "opencode-events");
               else if (entry.cliTurn.phase === "working") applyCliTurnSignal(entry, { kind: "ended", reason: "stop" }, "opencode-events");
             }).catch(() => undefined);
@@ -12285,7 +12441,14 @@ export function createPtyService({
             clearIdleTimer(sessionId);
           }
           emitRuntimeSignalThrottled(entry, runtimeState);
-          if (entry.cliTurn && runtimeState !== prevState) noteHeuristicCliRuntimeState(entry, runtimeState);
+          // Typing already set the runtime to running. A provider without
+          // hooks can corroborate the submit without another state change.
+          if (entry.cliTurn?.pendingSubmit && Date.now() - entry.cliTurn.pendingSubmit.submittedAt > CLI_TURN_HOOK_OVERDUE_MS) {
+            entry.cliTurn.pendingSubmit = null;
+          }
+          const work = runtimeState === "running" && entry.cliTurn?.pendingSubmit && cliWorkIndicator(stripAnsi(data), entry.cliTurn.pendingSubmit);
+          if (entry.cliTurn && (runtimeState !== prevState || work)) noteHeuristicCliRuntimeState(entry, runtimeState);
+          if (work && entry.cliTurn) publishCliActivity(entry, cliTurnActivity(entry.cliTurn, null, Date.now(), randomUUID, true));
         }
 
         // Continuation-command scanning runs an ANSI strip + 2 regex passes over a
@@ -12373,14 +12536,17 @@ export function createPtyService({
       const selectedStartupCommand = selectedWindowsShellKind && !pinnedCliApplied
         ? effectiveArgs.windowsStartupCommands?.[selectedWindowsShellKind] ?? renderForSelectedShell(startupCommand)
         : renderForSelectedShell(startupCommand);
-      const writeStartupLine = (line: string) => {
+      const writeStartupLine = (line: string): boolean => {
         entry.startupTimer = null;
-        if (entry.disposed) return;
+        if (entry.disposed) return false;
+        let written = false;
         try {
           // PowerShell reads a typed line feed as "insert a line above", which
           // runs a script's lines out of order. A carriage return is Enter.
           const typed = selectedWindowsShellKind && toolTypeHint === "shell" ? line.replace(/\r?\n/g, "\r") : line;
           pty.write(`${typed}\r`);
+          written = true;
+          if (argvFirstPrompt) noteOpeningSubmit();
           setRuntimeState(sessionId, "running");
           scheduleIdleTransition(sessionId);
         } catch (err) {
@@ -12394,6 +12560,7 @@ export function createPtyService({
             err: String(err),
           });
         }
+        return written;
       };
       const scheduleStartupLine = (line: string) => {
         const startupDelayMs = normalizeStartupCommandDelayMs(effectiveArgs.startupDelayMs);
@@ -12465,7 +12632,6 @@ export function createPtyService({
       // failed or refused download ends the terminal with the reason; nothing
       // else runs. Resolves true once the launch line is written.
       const pending = pendingPinnedLaunch;
-      if (pending && selectedShell) entry.cliLaunchPending = true;
       const pinnedLaunchStarted: Promise<boolean> | null = pending && selectedShell
         ? (async () => {
             const show = (text: string) => {
@@ -12482,7 +12648,10 @@ export function createPtyService({
                 holdForSignIn(
                   entry,
                   { provider: holdProvider, reason: "no-login", holdsFirstMessage: entry.signInFirstMessage === true },
-                  (_hold, chosen) => resolve(chosen),
+                  async (_hold, chosen) => {
+                    resolve(chosen);
+                    if (!await pinnedLaunchStarted) throw new Error("The CLI could not start after sign-in.");
+                  },
                 );
               });
               if (entry.disposed) return false;
@@ -12515,12 +12684,29 @@ export function createPtyService({
               return false;
             }
             if (cmdRefusesLaunchLine(line)) return false;
-            scheduleStartupLine(renderForSelectedShell(line));
+            // A queued resume must not acknowledge a failed shell write.
+            const rendered = renderForSelectedShell(line);
+            if (holdProvider) return writeStartupLine(rendered);
+            scheduleStartupLine(rendered);
             return true;
           })().finally(() => {
-            entry.cliLaunchPending = false;
+            entry.cliLaunchPending = undefined;
           })
         : null;
+
+      if (pinnedLaunchStarted) entry.cliLaunchPending = pinnedLaunchStarted;
+
+      if (signInWatchProvider && effectiveArgs.promptSubmittedAtLaunch) {
+        const submitted = launchFirstPrompt || effectiveArgs.startupCommand || effectiveArgs.args?.join(" ") || "";
+        // A held launch can wait much longer than the refusal window.
+        if (pinnedLaunchStarted) {
+          void pinnedLaunchStarted.then((started) => {
+            if (started && !entry.disposed) watchFirstMessageRefusal(entry, ptyId, signInWatchProvider, submitted);
+          });
+        } else {
+          watchFirstMessageRefusal(entry, ptyId, signInWatchProvider, submitted);
+        }
+      }
 
       if (requestedInitialInput.length > 0) {
         const normalizedInitialInput = requestedInitialInput.replace(/\r\n?/g, "\n");
@@ -12579,38 +12765,6 @@ export function createPtyService({
             if (entry.userInputGeneration !== initialInputUserGeneration) return;
             showInitialInputNotSent("it exited before its prompt opened.");
           };
-        };
-        // The message went in, and the CLI may still refuse it (FIRST_MESSAGE_REFUSALS).
-        const watchFirstMessageRefusal = (cli: TerminalResumeProvider): void => {
-          const pattern = FIRST_MESSAGE_REFUSALS[cli];
-          // A refusal on the CLI's sign-in (`SIGN_IN_REFUSALS`): the sign-in
-          // card takes the terminal and the message goes again after it.
-          const signInPattern = SIGN_IN_REFUSALS[cli];
-          if (!pattern && !signInPattern) return;
-          let seen = "";
-          const stop = (): void => {
-            clearTimeout(timer);
-            unsubscribe();
-          };
-          const unsubscribe = service.onData((event) => {
-            if (event.ptyId !== ptyId) return;
-            seen = (seen + stripAnsi(event.data)).slice(-4_000);
-            const signInRefusal = signInPattern?.exec(seen)?.[0].replace(/[\s│─╮╯]+$/u, "");
-            const refusal = signInRefusal ?? pattern?.exec(seen)?.[0].replace(/[\s│─╮╯]+$/u, "");
-            if (!refusal) return;
-            stop();
-            logger.warn("pty.initial_input_refused", { ptyId, sessionId, provider: cli, signIn: Boolean(signInRefusal) });
-            if (entry.disposed) return;
-            const label = LAUNCH_PROFILE_TITLE[cli] ?? cli;
-            if (signInRefusal) {
-              entry.processOutputData?.(`\r\n${BRAND.NAME} sent your first message, but ${label} did not take it: ${refusal}\r\n${label} is not signed in on this machine. Sign in below, and ${BRAND.NAME} sends the message again.\r\n`);
-              holdRunningCliForSignIn(entry, cli, "refused", refusal);
-              return;
-            }
-            entry.processOutputData?.(`\r\n${BRAND.NAME} sent your first message, but ${label} did not take it: ${refusal}\r\n`);
-          });
-          const timer = setTimeout(stop, 15_000);
-          timer.unref?.();
         };
         const writeInitialInput = async (): Promise<void> => {
           entry.initialInputTimer = null;
@@ -12722,10 +12876,13 @@ export function createPtyService({
                 if (!wrote) throw new Error("PTY rejected initial input writes.");
                 if (provider === "codex") {
                   let submitNoted = false;
-                  watchFirstMessageRefusal(provider);
+                  watchFirstMessageRefusal(entry, ptyId, provider, submittedInitialInput);
                   const submitted = await submitCodexPaste(entry, submittedInitialInput, () => {
                     if (entry.disposed) return false;
-                    if (!submitNoted && entry.cliTurn) noteCliTurnSubmit(entry.cliTurn, entry.cliTurn.phase);
+                    if (!submitNoted && entry.cliTurn) {
+                      noteOpeningSubmit();
+                      noteCliTurnSubmit(entry.cliTurn, entry.cliTurn.phase);
+                    }
                     submitNoted = true;
                     pty.write(AGENT_CLI_LINE_SUBMIT_KEY);
                     return true;
@@ -12736,12 +12893,14 @@ export function createPtyService({
                   }
                 } else {
                   await delay(agentCliSubmitDelayMs(provider, agentCliTextNeedsPaste(provider, submittedInitialInput)));
+                  noteOpeningSubmit();
                   if (entry.cliTurn) noteCliTurnSubmit(entry.cliTurn, entry.cliTurn.phase);
-                  watchFirstMessageRefusal(provider);
+                  watchFirstMessageRefusal(entry, ptyId, provider, submittedInitialInput);
                   pty.write(AGENT_CLI_LINE_SUBMIT_KEY);
                 }
               }
             } else {
+              noteOpeningSubmit();
               pty.write(`\x1b[200~${normalizedInitialInput}\x1b[201~\r`);
             }
             // A CLI that reports its own turn start says so; a guess would race it.
@@ -12989,6 +13148,12 @@ export function createPtyService({
       return provider != null && agentCliInputReadyNow(normalizedSessionId, provider);
     },
 
+    /** A later Cloud send must keep its own claim until this launch or release settles. */
+    pendingCliLaunch(sessionId: string): Promise<boolean> | undefined {
+      const entry = liveEntryBySessionId(sessionId.trim())?.[1];
+      return entry?.signInHold?.completion ?? entry?.signInReleasing ?? entry?.cliLaunchPending;
+    },
+
     /**
      * Whether a message may be typed at this CLI's prompt now: as
      * `canAcceptScheduledTurn`, or at the prompt with its main turn reported
@@ -13005,6 +13170,7 @@ export function createPtyService({
     canTakeTypedMessage(sessionId: string): boolean {
       const normalizedSessionId = sessionId.trim();
       const live = normalizedSessionId ? liveEntryBySessionId(normalizedSessionId) : undefined;
+      if (service.pendingCliLaunch(normalizedSessionId)) return false;
       const turn = live?.[1].cliTurn;
       // The old prompt can remain visible through a submit and while a
       // provider is thinking. A quiet grid cannot override its turn signal.
@@ -13030,7 +13196,10 @@ export function createPtyService({
         && agentCliMainTurnEndedAndSettled(live[1]);
     },
 
-    async sendToSession(args: PtySendToSessionArgs, wake?: AgentChatEventMetadata): Promise<PtySendToSessionResult> {
+    async sendToSession(
+      args: PtySendToSessionArgs, wake?: AgentChatEventMetadata, cliOrigin?: CliHumanOrigin,
+      onSignInHold?: (completion: Promise<boolean>) => void,
+    ): Promise<PtySendToSessionResult> {
       const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
       const text = typeof args.text === "string" ? args.text.trim() : "";
       if (!sessionId) throw new Error("Session id is required.");
@@ -13043,6 +13212,16 @@ export function createPtyService({
           `Terminal session '${sessionId}' is owned by another live ${BRAND.NAME} runtime.`,
         );
       }
+      // Cloud keeps its durable claim until the refusal window closes.
+      // Ordinary sends still return immediately after Enter.
+      const submittedResult = (entry: PtyEntry | undefined, result: PtySendToSessionResult): PtySendToSessionResult => {
+        if (!onSignInHold || !entry) return result;
+        const receipt = entry.signInHold?.completion ?? entry.refusalReceipt
+          ?? entry.cliLaunchPending?.then((started) => entry.signInHold?.completion ?? entry.refusalReceipt ?? started);
+        if (!receipt) return result;
+        onSignInHold(receipt);
+        return { ...result, outcome: "held_for_sign_in" };
+      };
       const writeSubmittedText = async (
         targetSessionId: string,
         inputText: string,
@@ -13050,6 +13229,7 @@ export function createPtyService({
         provider: TerminalResumeProvider | null,
         options: {
           waitForReady?: boolean;
+          expectedEntry?: PtyEntry;
           /** The CLI was just (re)started for this message: wait as for a launch's first message. */
           launched?: boolean;
         } = {},
@@ -13075,8 +13255,10 @@ export function createPtyService({
               );
               if (!ready) return false;
             }
-            const entry = liveEntryBySessionId(targetSessionId)?.[1];
-            if (!entry || entry.disposed) return false;
+            const target = liveEntryBySessionId(targetSessionId);
+            if (!target) return false;
+            const [ptyId, entry] = target;
+            if (entry.disposed || entry.signInHold || (options.expectedEntry && entry !== options.expectedEntry)) return false;
             return withCliNotes(entry, inputText, async (line) => {
               // Only the host passes wake metadata. Interleaved input or a
               // steer into a running turn makes the report wake by default.
@@ -13084,7 +13266,15 @@ export function createPtyService({
               let generation = entry.userInputGeneration;
               const write = (data: string) => {
                 if (entry.userInputGeneration !== generation) pureWake = undefined;
-                const ok = service.writeBySessionId(targetSessionId, data, "host");
+                if (provider && data === submitKey) {
+                  entry.signInScreenWatchStop?.();
+                  watchFirstMessageRefusal(entry, ptyId, provider, line, {
+                    provider,
+                    resume: () => service.sendToSession({ sessionId, text: inputText }, wake, cliOrigin),
+                    submit: (expectedEntry) => writeSubmittedText(sessionId, inputText, provider, { expectedEntry }),
+                  });
+                }
+                const ok = service.writeBySessionId(targetSessionId, data, cliOrigin);
                 generation = entry.userInputGeneration;
                 if (ok && data === submitKey) entry.cliReportOrigin = pureWake;
                 return ok;
@@ -13118,6 +13308,7 @@ export function createPtyService({
       const live = liveEntryBySessionId(sessionId);
       if (live) {
         const [ptyId, entry] = live;
+        if (entry.signInHold || entry.cliLaunchPending) throw ptySendPreDeliveryError("The CLI is still starting or waiting for sign-in.");
         // A running CLI takes typed text without a provider ADE can name: only
         // a resume needs one.
         const provider = session?.resumeMetadata?.provider ?? providerFromTool(session?.toolType ?? entry.toolTypeHint);
@@ -13139,10 +13330,10 @@ export function createPtyService({
           waitForReady: provider === "cursor",
         });
         if (!written) throw new Error(`Terminal session '${sessionId}' is not accepting input.`);
-        return buildSessionActionResult(
+        return submittedResult(entry, buildSessionActionResult(
           { ptyId, sessionId, pid: entry.pty.pid ?? null },
           { resumed: false, reusedExistingRuntime: true },
-        );
+        ));
       }
 
       const resolvedResume = await resolveEndedResumeSession(sessionId, session);
@@ -13222,6 +13413,7 @@ export function createPtyService({
         promptAtLaunch,
         builtResume.neverPrompted,
         wake,
+        cliOrigin ? { origin: cliOrigin, text } : undefined,
       );
       const created = await flight;
       // Held from launch: an exit removes the entry from the map, and the
@@ -13231,11 +13423,33 @@ export function createPtyService({
       // so there is not always a later PTY write that can mark the new turn.
       // Wait until launch succeeds before clearing the previous turn's state.
       clearTrackedCliTurnStartMarkers(sessionId);
+      const heldResult = (hold: PtySignInHold): PtySendToSessionResult => {
+        if (!resumeFlightCreated) throw ptySendPreDeliveryError("The CLI is waiting for sign-in.");
+        onSignInHold?.(hold.completion);
+        if (!promptAtLaunch) {
+          // Cursor and launches without a prompt in argv still owe a submit.
+          // The shell is empty until the held launch line has run.
+          hold.need.holdsFirstMessage = true;
+          const release = hold.release;
+          hold.release = async (action) => {
+            await release(action);
+            if (hold.need.reason !== "no-login" && action === "signed-in") {
+              // The screen hold relaunched the CLI with no prompt.
+              if (!liveEntryBySessionId(sessionId)) throw new Error("The CLI could not restart after sign-in.");
+            }
+            const written = await writeSubmittedText(sessionId, text, provider, { waitForReady: true, launched: true });
+            if (!written) throw new Error("The CLI did not accept the held message after sign-in.");
+          };
+          announceSignInHold(launchedEntry!);
+        }
+        return { ...buildSessionActionResult(created, { resumed: true, reusedExistingRuntime: false }), outcome: "held_for_sign_in" };
+      };
+      if (launchedEntry?.signInHold) return heldResult(launchedEntry.signInHold);
       if (promptAtLaunch) {
         // This prompt was accepted as part of the launched command, so there
         // will be no Enter write to clear its prior activity report.
         sessionService.clearSessionActivity(sessionId);
-        return buildSessionActionResult(created, { resumed: true, reusedExistingRuntime: false });
+        return submittedResult(launchedEntry, buildSessionActionResult(created, { resumed: true, reusedExistingRuntime: false }));
       }
 
       const written = await writeSubmittedText(created.sessionId, text, provider, {
@@ -13246,6 +13460,8 @@ export function createPtyService({
         launched: true,
       });
       if (!written) {
+        const hold = ptys.get(created.ptyId)?.signInHold;
+        if (hold) return heldResult(hold);
         // The usual cause: the resumed CLI ended before its prompt was ready
         // (Sentry ADE-DESKTOP-D9, Windows, at ~2 s). Say so, with its exit
         // code, so the person and the report can tell it from a stuck prompt.
@@ -13264,7 +13480,7 @@ export function createPtyService({
           : `Terminal session '${sessionId}' could not receive the message.`);
       }
 
-      return buildSessionActionResult(created, { resumed: true, reusedExistingRuntime: false });
+      return submittedResult(launchedEntry, buildSessionActionResult(created, { resumed: true, reusedExistingRuntime: false }));
     },
 
     async resumeSession(
@@ -13554,6 +13770,7 @@ export function createPtyService({
       const hold = entry?.signInHold ?? null;
       if (!entry || !hold) return { released: false };
       entry.signInHold = null;
+      entry.signInReleasing = hold.completion;
       logger.info("pty.sign_in_hold_released", {
         sessionId,
         provider: hold.need.provider,
@@ -13561,8 +13778,18 @@ export function createPtyService({
         action,
       });
       announceSignInHold(entry);
-      await hold.release(action);
-      return { released: true };
+      try {
+        await hold.release(action);
+        // A relaunch or retry can itself be refused, even after login.
+        const target = liveEntryBySessionId(sessionId)?.[1];
+        hold.settle(target?.signInHold?.completion ?? target?.refusalReceipt ?? Boolean(target));
+        return { released: true };
+      } catch (error) {
+        hold.settle(false);
+        throw error;
+      } finally {
+        if (entry.signInReleasing === hold.completion) entry.signInReleasing = undefined;
+      }
     },
 
     /**
@@ -13650,11 +13877,12 @@ export function createPtyService({
     },
 
     write({ ptyId, data, inputOrigin }: { ptyId: string; data: string; inputOrigin?: unknown }): boolean {
+      if (!ptys.get(ptyId)?.authOnly) denyAuthTerminal(ptyId);
       const entry = ptys.get(ptyId);
       if (!entry) return false;
       // Enter in a CLI chat is a message sent: remember which desktop sent it
       // (or that nobody can tell, when it came without a stamp).
-      if (/[\r\n]/.test(data)) noteSessionInputOrigin(entry.sessionId, inputOrigin);
+      if (!entry.authOnly && /[\r\n]/.test(data)) noteSessionInputOrigin(entry.sessionId, inputOrigin);
       // A terminal's own reply (a CLI's startup query, a focus change) is
       // passed through but is not the user typing.
       const terminalReport = writeIsTerminalReport(data);
@@ -13663,11 +13891,12 @@ export function createPtyService({
           entry.pty.write(data);
         } else {
           entry.lastDirectUserWriteAt = Date.now();
-          markPtyUserInput(entry, data);
+          markPtyUserInput(entry, data, parseSessionInputOrigin(inputOrigin) ? "desktop" : "unstamped");
           claimAgentShellForUser(entry, data);
           entry.pty.write(data);
         }
       } catch (err) {
+        if (entry.cliTurn) entry.cliTurn.pendingSubmit = null;
         logger.warn("pty.write_failed", { ptyId, err: String(err) });
         return false;
       }
@@ -14165,6 +14394,7 @@ export function createPtyService({
     },
 
     async writeTerminal(args: ChatTerminalWriteArgs): Promise<{ ok: true }> {
+      denyAuthTerminal(args);
       if (!args || typeof args.data !== "string") {
         throw new Error("terminal.write requires string data.");
       }
@@ -14263,6 +14493,7 @@ export function createPtyService({
     },
 
     resizeTerminal(args: ChatTerminalResizeArgs): { ok: true; cols: number; rows: number } {
+      denyAuthTerminal(args);
       if (!args) throw new Error("terminal.resize requires terminalId, ptyId, or an active chat terminal.");
       const ptyId = cleanOptionalId(args.ptyId);
       let live: [string, PtyEntry] | null = null;
@@ -14286,6 +14517,7 @@ export function createPtyService({
     },
 
     signalTerminal(args: ChatTerminalSignalArgs): { ok: true } {
+      denyAuthTerminal(args);
       if (!args || (args.signal !== "SIGINT" && args.signal !== "SIGTERM" && args.signal !== "SIGKILL")) {
         throw new Error("terminal.signal requires SIGINT, SIGTERM, or SIGKILL.");
       }
@@ -14314,6 +14546,7 @@ export function createPtyService({
     },
 
     resize({ ptyId, cols, rows }: { ptyId: string; cols: number; rows: number }): void {
+      if (!ptys.get(ptyId)?.authOnly) denyAuthTerminal(ptyId);
       const entry = ptys.get(ptyId);
       if (!entry) return;
       const safe = clampDims(cols, rows);
@@ -14335,7 +14568,7 @@ export function createPtyService({
      * (e.g. iOS attached after the host process exited — the caller should
      * surface a "session inactive" hint and skip the write).
      */
-    writeBySessionId(sessionId: string, data: string, source: "person" | "host" = "person"): boolean {
+    writeBySessionId(sessionId: string, data: string, source: "host" | CliHumanOrigin = "host"): boolean {
       if (!sessionId || typeof data !== "string") return false;
       const live = liveEntryBySessionId(sessionId);
       if (!live) return false;
@@ -14347,15 +14580,16 @@ export function createPtyService({
           entry.pty.write(data);
           return true;
         }
-        markPtyUserInput(entry, data);
+        markPtyUserInput(entry, data, source === "host" ? "programmatic" : source);
         claimAgentShellForUser(entry, data);
         entry.pty.write(data);
-        clearCommittedCliActivity(entry, data, source === "person");
+        clearCommittedCliActivity(entry, data, source !== "host");
         tryCliUserTitleFromWrite(entry, data);
         setRuntimeState(entry.sessionId, "running");
         scheduleIdleTransition(entry.sessionId);
         return true;
       } catch (err) {
+        if (entry.cliTurn) entry.cliTurn.pendingSubmit = null;
         logger.warn("pty.write_by_session_failed", { sessionId, err: String(err) });
         return false;
       }
@@ -14367,13 +14601,19 @@ export function createPtyService({
      * chat answers for them. Reads `/proc` once per live terminal per check.
      */
     listBusyFacts(): CloudBusyTerminalFacts[] {
-      const facts: CloudBusyTerminalFacts[] = [];
+      // The private exchange expires after 15 minutes, well inside the
+      // keep-awake idle cutoff. No PTY identity, command or input is shared.
+      const facts: CloudBusyTerminalFacts[] = authTerminals.activeStarts().map(startedAt => ({
+        authOnly: true, kind: "shell", state: "running", atPrompt: null,
+        foreground: null, foregroundArgs: null, lastOutputAt: startedAt, lastInputAt: 0,
+      }));
       for (const entry of ptys.values()) {
-        if (entry.disposed || entry.authOnly || !entry.tracked || isChatToolType(entry.toolTypeHint)) continue;
+        if (entry.disposed || (!entry.authOnly && (!entry.tracked || isChatToolType(entry.toolTypeHint)))) continue;
         const runtime = runtimeStates.get(entry.sessionId);
-        const foreground = readPtyForeground(entry.pty.pid, readSharedProcChildren);
+        const foreground = entry.authOnly ? null : readPtyForeground(entry.pty.pid, readSharedProcChildren);
         facts.push({
-          kind: isTrackedAgentCliToolType(entry.toolTypeHint) ? "agent_cli" : "shell",
+          ...(entry.authOnly ? { authOnly: true } : {}),
+          kind: entry.tracked && isTrackedAgentCliToolType(entry.toolTypeHint) ? "agent_cli" : "shell",
           state: runtime?.state ?? "running",
           atPrompt: foreground?.atPrompt ?? (entry.shellPromptVisible ? true : null),
           foreground: foreground?.name ?? null,
@@ -14842,7 +15082,7 @@ export function createPtyService({
           ? "idle"
           : computedRuntimeState === "idle"
             && !isDetachedFromThisRuntime
-            && live?.[1].cliLaunchPending === true
+            && live?.[1].cliLaunchPending
             ? "running"
             : computedRuntimeState;
         const runningSince = liveEntry && runtimeState === "running"
@@ -14880,6 +15120,7 @@ export function createPtyService({
             : { currentTurnStartedAt: runningSince ? new Date(runningSince).toISOString() : null }),
           runtimeState,
           ...cliBackgroundWork,
+          ...(liveEntry?.cliAdTurn ? { cliAdTurn: liveEntry.cliAdTurn } : {}),
           // A Claude terminal's goal, from its hooks: this machine's live
           // state, so a Work row on another machine reads it from here too.
           ...(liveEntry?.cliGoal
@@ -14913,6 +15154,7 @@ export function createPtyService({
     },
 
     async disposeWithExitReceipt({ ptyId, sessionId }: { ptyId: string; sessionId?: string }): Promise<PtyDisposeResult> {
+      if (!ptys.get(ptyId)?.authOnly) denyAuthTerminal({ ptyId, sessionId });
       const existing = stoppingPtys.get(ptyId);
       if (existing && sessionId && existing.sessionId !== sessionId) {
         return { disposed: false, reason: "session-mismatch", processTreeExited: false };
@@ -14929,6 +15171,7 @@ export function createPtyService({
     },
 
     dispose({ ptyId, sessionId }: { ptyId: string; sessionId?: string }): PtyDisposeResult {
+      if (!ptys.get(ptyId)?.authOnly) denyAuthTerminal({ ptyId, sessionId });
       const entry = ptys.get(ptyId);
       if (!entry) {
         if (!sessionId) return { disposed: false, reason: "missing" };
@@ -15014,6 +15257,7 @@ export function createPtyService({
       entry.openCodeLease?.release();
       entry.openCodeLease = null;
       entry.disposed = true;
+      if (entry.cliTurn) publishCliActivity(entry, finishCliActivity(entry.cliTurn, "interrupted", Date.now()));
       recordCliTurnRunning(entry);
       entry.attentionRequested = false;
       // Same rule as closeEntry: the process serving those ports is going away.
@@ -15035,6 +15279,8 @@ export function createPtyService({
         entry.startupTimer = null;
       }
       entry.signInScreenWatchStop?.();
+      entry.refusalWatchStop?.();
+      entry.signInHold?.settle(false);
       flushResumeCommandScan(entry);
       if (entry.initialInputTimer) {
         clearTimeout(entry.initialInputTimer);
@@ -15120,6 +15366,7 @@ export function createPtyService({
      * (`cliReopenAfterRestart.ts`). A failed save never blocks the stop.
      */
     disposeAll(options?: { reopenAfterRestart?: boolean }): void {
+      authTerminals.disposeAll();
       // An orderly stop: no turn of this runtime is cut off by a crash.
       cliTurnRecorder?.close();
       cliHookHttp.close();
@@ -15390,6 +15637,17 @@ export function createPtyService({
     onTrackedCliPersonSubmit(listener: (sessionId: string) => void): () => void {
       cliPersonSubmitListeners.add(listener);
       return () => { cliPersonSubmitListeners.delete(listener); };
+    },
+
+    /** Content-free, human-confirmed activity. Reattaching never replays /sent. */
+    onCliTurnActivity(listener: (activity: TrackedCliTurnActivity) => void): () => void {
+      activityListeners.add(listener);
+      return () => { activityListeners.delete(listener); };
+    },
+
+    /** The last confirmed state survives a disconnect, never a submit event. */
+    getCliAdTurnSnapshot(sessionId: string): TerminalSessionSummary["cliAdTurn"] | null {
+      return liveEntryBySessionId(sessionId)?.[1].cliAdTurn ?? null;
     },
 
     /** A tracked CLI's turn started (see TrackedCliTurnStartedEvent). */

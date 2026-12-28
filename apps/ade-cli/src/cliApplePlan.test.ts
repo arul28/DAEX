@@ -37,7 +37,11 @@ describe("cliApplePlan", () => {
     expect(local.options.machine).toBeFalsy();
     const plan = buildCliPlan(local.command, local.options);
     if (plan.kind !== "execute") throw new Error("Expected a local plan action");
-    expect(plan.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { targetPreference: "Mac Studio", ask: true } } });
+    expect(plan.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { targetPreference: "Mac Studio", ask: false } } });
+    const explicit = parseCliArgs(["apple", "plan", "test", "--target", "Mac Studio", "--ask"]);
+    const ask = buildCliPlan(explicit.command, explicit.options);
+    if (ask.kind !== "execute") throw new Error("Expected a local plan action");
+    expect(ask.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { targetPreference: "Mac Studio", ask: true } } });
     expect(() => plan.exitCodeFromResult?.({ result: { planId: "legacy", mode: "auto" } })).toThrow(/did not confirm/);
     expect(plan.exitCodeFromResult?.({ result: { planId: "current", targetPreference: "Mac Studio" } })).toBe(0);
     // An older planning machine ignores the scheme: its answer would release another build.

@@ -5,9 +5,6 @@ import type { ChatThreadComment } from "../threadComments";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
 import type {
-  AgentChatCodexApprovalPolicy,
-  AgentChatCodexConfigSource,
-  AgentChatCodexSandbox,
   AgentChatDevinPermissionMode,
   AgentChatDroidPermissionMode,
   AgentChatEventEnvelope,
@@ -39,7 +36,7 @@ import type {
   ExternalSessionSummary,
 } from "./externalSessions";
 import type { ExternalSessionDetail, ExternalSessionDetailArgs } from "./externalSessionDetail";
-import type { PtySendToSessionResult, SessionActivityReport, TerminalSessionSummary } from "./sessions";
+import type { PtySendToSessionArgs, PtySendToSessionResult, SessionActivityReport, TerminalSessionSummary } from "./sessions";
 import type { PairedRuntimeSyncEnvelope } from "./pairedRuntime";
 import type { LaneLinearIssue } from "./lanes";
 import type {
@@ -1547,6 +1544,8 @@ export type SyncRosterChat = {
    * Optional: older hosts omit it.
    */
   nextWakeAt?: string | null;
+  /** Short human-readable purpose of the next scheduled wake, when known. Optional: older hosts omit it. */
+  nextWakePurpose?: string | null;
   /**
    * Agent chats only (`chatLogV2` hosts): the chat's durable envelope
    * `sequence` high-water and `historyGeneration`, so a client can tell which
@@ -1696,7 +1695,12 @@ export const SYNC_ROSTER_CHAT_PAGE_MAX = 500;
 export type SyncRosterChatsRequestPayload = {
   projectId: string;
   before?: { lastActivityAt: string | null; id: string } | null;
+  /** Up to SYNC_ROSTER_CHAT_PAGE_MAX named chats. Exact matches only by default. */
   ids?: string[];
+  /** For an ids lookup, append up to SYNC_ROSTER_CHAT_PAGE_MAX distinct
+   * ancestor summaries from the same project. Best effort, no cursor.
+   * Older hosts may return just the requested chats. */
+  includeAncestors?: boolean;
   limit?: number;
 };
 
@@ -2550,6 +2554,8 @@ export type SyncTerminalScreenSnapshot = {
 };
 
 export type SyncTerminalSnapshotPayload = {
+  /** Authoritative at the snapshot barrier, including a finished turn or no turn. */
+  cliAdTurn?: (NonNullable<TerminalSessionSummary["cliAdTurn"]> & { submit: false }) | null;
   sessionId: string;
   transcript: string;
   status: string | null;
@@ -2594,6 +2600,8 @@ export type SyncTerminalSubscribeError = {
 };
 
 export type SyncTerminalDataPayload = {
+  /** Live-only metadata on an empty chunk. No transcript bytes or offsets. */
+  cliAdTurn?: TerminalSessionSummary["cliAdTurn"] & { submit: boolean };
   sessionId: string;
   ptyId: string;
   data: string;
@@ -3450,19 +3458,7 @@ export type SyncGetExternalSessionDetailResult = ExternalSessionDetail;
 export type SyncImportExternalSessionArgs = ExternalSessionImportArgs;
 export type SyncImportExternalSessionResult = ExternalSessionImportResult;
 
-export type SyncSendToSessionArgs = {
-  sessionId: string;
-  text: string;
-  cols?: number | null;
-  rows?: number | null;
-  model?: string | null;
-  reasoningEffort?: string | null;
-  fastMode?: boolean | null;
-  permissionMode?: AgentChatPermissionMode | null;
-  codexApprovalPolicy?: AgentChatCodexApprovalPolicy | null;
-  codexSandbox?: AgentChatCodexSandbox | null;
-  codexConfigSource?: AgentChatCodexConfigSource | null;
-};
+export type SyncSendToSessionArgs = PtySendToSessionArgs;
 
 export type SyncSendToSessionResult = PtySendToSessionResult;
 
@@ -3656,6 +3652,8 @@ export type SyncRemoteCommandAction =
   | "session.undoBoardMove"
   | "session.clearWokeMarker"
   | "work.runQuickCommand"
+  | "pty.createAuthTerminal"
+  | "pty.authTerminal"
   | "work.runShellBlock"
   | "work.startCliSession"
   | "work.releaseSignInHold"
@@ -3987,6 +3985,7 @@ export type SyncRemoteCommandAction =
   | "ai.jevStatus"
   | "ai.updateConfig"
   | "ai.deleteApiKey"
+  | "ai.addProviderApiKey"
   | "ai.cliLoginStart"
   | "ai.cliLoginStatus"
   | "ai.cliLoginSubmitCode"
@@ -4053,7 +4052,6 @@ export type SyncRemoteCommandAction =
   | "providerLogins.use"
   | "providerLogins.setCloud"
   | "providerLogins.setCloudAll"
-  | "providerLogins.setCloudBalance"
   | "providerLogins.remove"
   | "providerLogins.setOnComputer"
   | "providerLogins.chooseComputers"

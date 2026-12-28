@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRouteChunkLoader } from "./routePreload";
 import {
   cancelPendingStaleChunkReload,
   installStaleChunkReload,
@@ -127,6 +128,37 @@ describe("staleChunkReload", () => {
     dispatchWindowEvent("vite:preloadError", { payload: safariNoUrlErr });
     expect(reloadMock).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["transient", "persistent", "joined", "css"])(
+    "protects drafts during route warmup and bounds recovery on open (%s)",
+    async (failure) => {
+      installStaleChunkReload();
+      const error = failure === "css"
+        ? new Error("Unable to preload CSS for /assets/route.css")
+        : new TypeError("Importing a module script failed.");
+      let attempts = 0;
+      const route = createRouteChunkLoader(async () => {
+        attempts++;
+        if (attempts === 2 && failure === "transient") return "ready";
+        dispatchWindowEvent("vite:preloadError", { payload: error });
+        throw error;
+      }, withOptionalChunkImport);
+
+      const warmup = route.preload();
+      if (failure === "joined") expect(route.load()).toBe(warmup);
+      await expect(warmup).rejects.toBe(error);
+      expect(route.preload()).toBe(warmup);
+      expect(reloadMock).not.toHaveBeenCalled();
+
+      const opened = route.load();
+      if (failure === "transient") await expect(opened).resolves.toBe("ready");
+      else await expect(opened).rejects.toBe(error);
+      expect(route.load()).toBe(opened);
+      expect(route.preload()).toBe(opened);
+      expect(attempts).toBe(failure === "joined" || failure === "css" ? 1 : 2);
+      expect(reloadMock).toHaveBeenCalledTimes(failure === "persistent" ? 1 : 0);
+    },
+  );
 
   it("notifies boundaries on offline abort, resumes on reconnect, and cancels pending timer on manual reload", () => {
     const chunkErr = new TypeError("Failed to fetch dynamically imported module: https://app.ade-app.dev/assets/Lanes-xyz.js");

@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 import type {
+  AgentChatFileRef,
   AgentChatPermissionMode,
   AgentChatClaudePermissionMode,
   AgentChatCodexApprovalPolicy,
@@ -460,6 +461,15 @@ export type TerminalSessionSummary = {
    * process ends with the brain).
    */
   lastTurnInterrupted?: boolean;
+  /** Live only. A confirmed human CLI turn, without any input or output. Times in epoch ms. */
+  cliAdTurn?: {
+    turnId: string;
+    submittedAt: number;
+    active: boolean;
+    endedAt?: number;
+    stopped?: boolean;
+    origin: "desktop" | "mobile" | "cloud";
+  };
   /**
    * Settled-lifecycle columns (terminal_sessions.settled_at / status_note /
    * attention_requested_at / attention_message / last_turn_failed_at). All
@@ -528,6 +538,8 @@ export type TerminalSessionSummary = {
   chatPromptCache?: ClaudePromptCache | null;
   /** Earliest armed, unpaused scheduled wake for chat-backed sessions. */
   nextWakeAt?: string | null;
+  /** Short human-readable purpose of the earliest armed, unpaused wake, when known. */
+  nextWakePurpose?: string | null;
   /** The chat's live PR watches, projected from the chat summary. Absent when none. */
   activePrWatch?: SessionActivePrWatch;
   /** The chat's `awaitingOwnWorkAt`: its last reply said it waits on its own work. */
@@ -814,6 +826,32 @@ export type WindowsShellKind = "powershell" | "cmd" | "git-bash";
 /** The chat that started an agent CLI, and how it reports back to that chat. */
 export type AgentSpawnLineage = { parentChatSessionId: string; spawnKind: AgentChatSpawnKind | null };
 
+export type AuthTerminalCreateArgs = {
+  provider: "claude";
+  instanceId?: string | null;
+  cols: number;
+  rows: number;
+};
+
+/** Live, controller-only traffic. Never queue, persist or replay a write. */
+export type AuthTerminalRequest = {
+  ptyId: string;
+  offset?: number;
+  data?: string;
+  cols?: number;
+  rows?: number;
+  verify?: boolean;
+  dispose?: boolean;
+};
+
+export type AuthTerminalFrame = {
+  output: string;
+  offset: number;
+  exitCode: number | null;
+  verified?: boolean;
+  email?: string | null;
+};
+
 export type PtyCreateArgs = {
   sessionId?: string;
   /** Allow callers to pre-assign a new session id instead of only resuming an existing tracked session. */
@@ -1005,11 +1043,12 @@ export type PtyDisposeResult = {
  */
 export type AgentCliTypeArgs = {
   sessionId: string;
+  attachments?: AgentChatFileRef[];
   text: string;
   /**
    * When the CLI is mid-turn, the host keeps the text in its saved send queue
    * and types it once the prompt is free, instead of answering `deferred`.
-   * For callers that keep no queue of their own (the phone, the web).
+   * For callers that keep no queue of their own, such as the phone.
    */
   holdUntilFree?: boolean;
   /**
@@ -1032,10 +1071,11 @@ export type AgentCliTypeArgs = {
 /**
  * `delivered`: typed and submitted. `deferred`: nothing typed, the CLI is
  * mid-turn (or run by another ADE runtime); try again later. `held`: nothing
- * typed yet, the host types it when the prompt is free. `ended`: the CLI's
+ * typed yet, the host types it when the prompt is free. `held_for_sign_in`:
+ * the PTY has the prompt in memory only, keep its Cloud claim. `ended`: the CLI's
  * process is gone, so nothing was typed (continue the session instead).
  */
-export type AgentCliTypeOutcome = "delivered" | "deferred" | "held" | "ended";
+export type AgentCliTypeOutcome = "delivered" | "deferred" | "held" | "held_for_sign_in" | "ended";
 
 export type AgentCliTypeResult = {
   outcome: AgentCliTypeOutcome;
@@ -1048,6 +1088,9 @@ export type AgentCliTypeResult = {
 };
 
 export type PtySendToSessionArgs = {
+  /** The Work continuation composer inserts chat mention tokens. Raw PTY sends stay literal. */
+  expandMentions?: boolean;
+  attachments?: AgentChatFileRef[];
   sessionId: string;
   text: string;
   cols?: number | null;
@@ -1061,9 +1104,11 @@ export type PtySendToSessionArgs = {
   codexConfigSource?: AgentChatCodexConfigSource | null;
 };
 
-export type PtyResumeSessionArgs = Omit<PtySendToSessionArgs, "text">;
+export type PtyResumeSessionArgs = Omit<PtySendToSessionArgs, "text" | "expandMentions" | "attachments">;
 
 export type PtySendToSessionResult = PtyCreateResult & {
+  /** No delivery receipt yet. The PTY owns a volatile sign-in hold. */
+  outcome?: "held_for_sign_in";
   session: TerminalSessionSummary | null;
   resumed: boolean;
   reusedExistingRuntime: boolean;

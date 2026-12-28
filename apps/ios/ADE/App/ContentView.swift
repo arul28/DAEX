@@ -398,11 +398,34 @@ private struct RootContentView: View, Equatable {
     ADEColorSchemeChoice(rawValue: colorSchemeRaw) ?? .system
   }
 
-  // Split the root into explicit `some View` stages. As one expression this
-  // chain exceeds the Swift type-checker's budget; each stage stays bounded.
+  // Each part ends a chain of modifiers at a concrete View type. With
+  // computed properties alone, Swift still decoded the entire nested type
+  // on the main thread during the first render (ADE-IOS-49).
+  private struct ChromePart: View {
+    let root: () -> RootContentView
+    var body: some View { root().rootWithChrome }
+  }
+
+  private struct ObservedPart: View {
+    let root: () -> RootContentView
+    var body: some View { root().observedRootContent }
+  }
+
+  private struct PresentedPart: View {
+    let root: () -> RootContentView
+    var body: some View { root().presentedRootContent }
+  }
+
   var body: some View {
     let _ = ScrollDiagnostics.shared.count(.rootBody)
-    rootWithChrome
+    // The parts capture this render of the root. Keep their dynamic inputs
+    // observed here so a change gives every part the updated root.
+    let _ = mobileLaunchAccess.hasAccess
+    let _ = selectedTab
+    let _ = colorSchemeRaw
+    let _ = reduceMotion
+    let _ = appUpdateAdvisor
+    ChromePart { self }
       // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in,
       // and tried again each time the app comes back to the front while one is still held (no answer before).
       .activeSceneTask(id: inputs.accountPhase == .signedIn) {
@@ -492,7 +515,7 @@ private struct RootContentView: View, Equatable {
   }
 
   private var rootWithChrome: some View {
-    observedRootContent
+    ObservedPart { self }
       // Settings, Activity and Linear: the phone's sheets, or on the Duo's
       // inner display a two-column window, an inspector column and a
       // three-pane window (Views/Duo/DuoWindows.swift).
@@ -607,7 +630,7 @@ private struct RootContentView: View, Equatable {
   }
 
   private var observedRootContent: some View {
-    presentedRootContent
+    PresentedPart { self }
       .onAppear {
         mobileLaunchAccess.observeInitialAccountPhase(inputs.accountPhase)
         captureCurrentRootScreen()
@@ -857,7 +880,7 @@ struct AccountConnectStatusToast: View {
 /// `PRIVACY_POLICY_VERSION` (`apps/desktop/src/shared/legalLinks.ts`) so the
 /// notice shows once again. Per device: a notice, not a consent.
 enum PrivacyPolicyNotice {
-  static let version = "2026-12-26.2"
+  static let version = "2026-12-28.2"
   static let changesURL = URL(string: "https://daex.dev/privacy#changes")!
   static let seenVersionKey = "ade.privacyPolicyNotice.seenVersion"
 

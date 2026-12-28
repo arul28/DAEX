@@ -372,6 +372,16 @@ private struct HubChatCover: View {
     )
   }
 
+  private func terminalDestination(_ remote: WorkRemoteTerminalContext) -> some View {
+    WorkSessionDestinationView(
+      sessionId: remote.session.id, initialOpeningPrompt: nil,
+      initialSession: remote.session, initialChatSummary: nil, isLive: true,
+      navigationChrome: .pushedDetail, lanes: target.lane.map { [$0.asLaneSummary()] } ?? [],
+      crossProjectContext: remote.commandContext
+    )
+    .environmentObject(syncService)
+  }
+
   var body: some View {
     NavigationStack {
       Group {
@@ -390,8 +400,7 @@ private struct HubChatCover: View {
             // rule, `terminalOpening`).
             switch handOver?.terminalOpening(sync: syncService) {
             case .streamed(let remote):
-              TerminalSessionScreen(session: remote.session, laneName: remote.session.laneName, leading: .back, remoteTerminal: remote)
-                .environmentObject(syncService)
+              terminalDestination(remote)
             case .throughRow:
               ADEEmptyStateView(
                 symbol: "terminal",
@@ -429,14 +438,8 @@ private struct HubChatCover: View {
           }
           .id(target.id)
         case .remoteTerminal(let remote):
-          TerminalSessionScreen(
-            session: remote.session,
-            laneName: remote.session.laneName,
-            leading: .back,
-            remoteTerminal: remote
-          )
-          .environmentObject(syncService)
-          .id(target.id)
+          terminalDestination(remote)
+            .id(target.id)
         case .failed(let message):
           HubChatActivationFailedView(
             projectName: target.project.displayName,

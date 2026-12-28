@@ -173,6 +173,34 @@ function makePairingConnectInfo(
 }
 
 describe("createSyncRemoteCommandService", () => {
+  it("attributes CLI typing to the paired phone or browser and ignores origin claims on the wire", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-origin-"));
+    const typeIntoAgentCliWhenFree = vi.fn(async () => ({ outcome: "delivered" }));
+    const { service, logger } = createService({ agentChatService: { typeIntoAgentCliWhenFree } });
+    const ingress = createBrainRoutedCommandHandler({
+      router: {
+        resolveProjectId: () => "project-1", listDescriptors: async () => [],
+        getDescriptor: async (_id, action) => service.getDescriptor(action),
+        execute: (payload, context) => service.execute(payload, context),
+      },
+      send: () => true, onRosterDirty: () => {}, ledgerPath: path.join(dir, "ledger.json"), logger,
+    });
+    try {
+      const args = { sessionId: "s", text: "review", cliOrigin: "desktop", inputOrigin: { clientId: "claimed" } };
+      for (const peerDeviceType of ["phone", "browser", "desktop"]) {
+        const peer = { ws: {} as never, metadata: { deviceId: peerDeviceType } as never, pairingRecord: { peerDeviceType } as never };
+        await ingress.handle(peer, peerDeviceType, {
+          commandId: peerDeviceType, projectId: "project-1", action: "chat.typeIntoCli", args,
+        }, null, () => true);
+      }
+      expect(typeIntoAgentCliWhenFree.mock.calls).toEqual(["mobile", "desktop", undefined].map((origin) => [
+        { sessionId: "s", text: "review", holdUntilFree: true }, origin ? { trustedOrigin: origin } : undefined,
+      ]));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("requires a live controller and the brain token for remote voice mutations", async () => {
     const stopGeminiVoice = vi.fn();
     const stopCodexRealtime = vi.fn();
@@ -204,6 +232,11 @@ describe("createSyncRemoteCommandService", () => {
     expect(stopCodexRealtime).toHaveBeenCalledWith(expect.objectContaining(stop));
     await expect(service.execute(makePayload("chat.stopCodexRealtime", { ...stop, endReason: "x" }), { controller: true }))
       .rejects.toThrow(/stop reason/);
+  });
+
+  it("excludes private sign-in terminal replies from replay and their arguments from remote-use notifications", () => {
+    expect(isLiveSessionCommand("pty.createAuthTerminal")).toBe(true);
+    expect(isLiveSessionCommand("pty.authTerminal")).toBe(true);
   });
 
   it("keeps every voice call command out of the replay ledger, a scout's included", () => {
@@ -666,16 +699,7 @@ describe("createSyncRemoteCommandService", () => {
   it("refuses lane-share guests and enforces pairing-derived isMobile on brain routed artifact file requests", async () => {
     const resolveProjectId = vi.fn(({ projectId }: { projectId?: string | null }) =>
       projectId === "project-1" ? "project-1" : null);
-    const executeArtifactFileRequest = vi.fn(async () => ({
-      path: ".daex/artifacts/shot.png",
-      size: 4,
-      mimeType: "image/png",
-      encoding: "base64",
-      isBinary: true,
-      content: "iVBORw==",
-      languageId: null,
-      previewKind: "binary",
-    }));
+    const executeArtifactFileRequest = vi.fn(async () => ({}));
     const sent: Array<{ type: string; payload: unknown }> = [];
     const ingress = createBrainRoutedCommandHandler({
       router: {
@@ -713,43 +737,21 @@ describe("createSyncRemoteCommandService", () => {
     expect(resolveProjectId).not.toHaveBeenCalled();
     expect(executeArtifactFileRequest).not.toHaveBeenCalled();
 
-    // Paired phone claiming desktop wire metadata still gets isMobile: true from its pairing record.
-    await ingress.handleFileRequest(
-      {
+    // In both directions the claimed platform disagrees with the pairing.
+    const phone = { platform: "iOS", deviceType: "phone" };
+    const desktop = { platform: "macOS", deviceType: "desktop" };
+    for (const { paired, claimed, request } of [
+      { paired: phone, claimed: desktop, request: { action: "readArtifact", args: { artifactId: "proof-1" } } },
+      { paired: desktop, claimed: phone, request: { action: "readArtifactRange", args: { artifactId: "proof-1", offset: 0, length: 4 } } },
+    ] as const) {
+      await ingress.handleFileRequest({
         ws: {} as never,
         authKind: "paired",
-        metadata: { deviceId: "phone-1", platform: "macOS", deviceType: "desktop" } as never,
-        pairingRecord: { peerPlatform: "iOS", peerDeviceType: "phone" } as never,
-      },
-      "req-phone",
-      { action: "readArtifact", args: { artifactId: "proof-1" } },
-      "project-1",
-      () => true,
-    );
-    expect(executeArtifactFileRequest).toHaveBeenLastCalledWith(
-      "project-1",
-      { action: "readArtifact", args: { artifactId: "proof-1" } },
-      { isMobile: true },
-    );
-
-    // Paired desktop claiming iOS wire metadata gets isMobile: false from its pairing record.
-    await ingress.handleFileRequest(
-      {
-        ws: {} as never,
-        authKind: "paired",
-        metadata: { deviceId: "mac-1", platform: "iOS", deviceType: "phone" } as never,
-        pairingRecord: { peerPlatform: "macOS", peerDeviceType: "desktop" } as never,
-      },
-      "req-mac",
-      { action: "readArtifactRange", args: { artifactId: "proof-1", offset: 0, length: 4 } },
-      "project-1",
-      () => true,
-    );
-    expect(executeArtifactFileRequest).toHaveBeenLastCalledWith(
-      "project-1",
-      { action: "readArtifactRange", args: { artifactId: "proof-1", offset: 0, length: 4 } },
-      { isMobile: false },
-    );
+        metadata: { deviceId: paired.deviceType, ...claimed } as never,
+        pairingRecord: { peerPlatform: paired.platform, peerDeviceType: paired.deviceType } as never,
+      }, paired.deviceType, request, "project-1", () => true);
+      expect(executeArtifactFileRequest).toHaveBeenLastCalledWith("project-1", request, { isMobile: paired === phone });
+    }
   });
 
   it("keeps the existing Linear connection when a mobile OAuth reconnect fails", async () => {

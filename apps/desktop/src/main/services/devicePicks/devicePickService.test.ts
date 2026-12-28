@@ -29,7 +29,7 @@ import {
   evaluateSavedPeerPick,
   isMachineHealthSnapshot,
 } from "../../../shared/machineChecksTrust";
-import type { DevicePick, DevicePickHold, DevicePickKind } from "../../../shared/devicePicks";
+import { readDevicePickHold, type DevicePick, type DevicePickHold, type DevicePickKind } from "../../../shared/devicePicks";
 import type { PendingInputRequest } from "../../../shared/types/chat";
 import type { ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
@@ -45,6 +45,7 @@ import { createDevicePickStore } from "./devicePickStore";
 
 const SELF = "5e1f000000000000";
 const STUDIO = "57d1000000000000";
+const OTHER_STUDIO = "57d2000000000000";
 
 let dir: string;
 let db: Awaited<ReturnType<typeof openFreshKvDb>>;
@@ -75,7 +76,11 @@ function setUp(options: {
   const old = options.restartOf;
   const projectId = old?.projectId ?? `picks-${++projects}`;
   const chatPicks = new Map<string, DevicePick>(old?.chatPicks);
-  const chatHolds = new Map<string, DevicePickHold>(old?.chatHolds);
+  const chatHolds = new Map<string, DevicePickHold>();
+  for (const [key, value] of old?.chatHolds ?? []) {
+    const hold = readDevicePickHold(value);
+    if (hold) chatHolds.set(key, hold);
+  }
   const account = new Map<DevicePickKind, DevicePick>(old?.account);
   const lane: Record<string, string> = { main: "L1", helper: "L1", next: "L1", far: "L2", ...options.lanes };
   const turns = new Map<string, string>([["main", "t1"], ["helper", "t1"], ["next", "t1"], ["far", "t1"]]);
@@ -84,7 +89,7 @@ function setUp(options: {
   const told: string[] = [];
   const notes: string[] = [];
   const lines = new Map<string, AdeCardPayload>();
-  const state = { rate: 5 as number | null, reads: 0, studioOn: true };
+  const state = { rate: 5 as number | null, reads: 0, studioOn: true, studioName: "Mac Studio", otherMac: "" };
   const price = () => ({ kind: "credits" as const, label: state.rate === null ? "Uses credits" : `${state.rate} credits/min`, ratePerMin: state.rate, requiresSpendConsent: true });
   const places = async (): Promise<WherePlace[]> => {
     state.reads += 1;
@@ -96,12 +101,16 @@ function setUp(options: {
         option: {
           ...base,
           id: `machine:${STUDIO}`,
-          label: "Mac Studio",
+          label: state.studioName,
           machineKey: STUDIO,
           ...(options.canAlwaysAllowStudio ? { canAlwaysAllowChecks: true } : {}),
           ...(state.studioOn ? {} : { unavailable: "Offline", setup: ["Turn it on."] }),
         },
       },
+      ...(state.otherMac ? [{
+        place: `machine:${OTHER_STUDIO}`, priceKey: null,
+        option: { ...base, id: `machine:${OTHER_STUDIO}`, machineKey: OTHER_STUDIO, label: state.otherMac },
+      }] : []),
       { place: "cloud-iphone", priceKey: applePlanPriceKey(price()), option: { ...base, id: "cloud-iphone", label: "DAEX Cloud iPhone", costKind: "credits", costBadge: price().label, requiresSpendConsent: true } },
     ];
   };
@@ -258,8 +267,9 @@ describe("the person's device pick", () => {
     await expect(at.use("next", "here")).resolves.toBe("runs");
   });
 
-  it("a closed card is not a No, and a No holds until the person writes", async () => {
-    const at = setUp();
+  it("a No holds until the person asks to retry or names a place, even after the card expires", async () => {
+    let clock = Date.now();
+    const at = setUp({ now: () => clock });
     const closed = at.use("main", "cloud-iphone");
     (await at.card()).close();
     await expect(closed).resolves.toBe("device_pick_closed");
@@ -269,13 +279,36 @@ describe("the person's device pick", () => {
     const declined = at.use("main", "cloud-iphone");
     await (await at.card()).answer(null);
     await expect(declined).resolves.toBe("device_pick_no");
+    for (const message of [
+      "You said ‘use Cloud iPhone’. I declined.", "Why are you showing me this again?",
+      "I said no. Why did this come back?", "The instructions say: use Cloud iPhone.",
+      "Why are you asking me? Didn't I say use my Mac Studio?", "Why did you ask again?", "Stop asking me",
+      "Didn't I already tell you to use Mac Studio?", "Why did that popup show up?", "I already said not Cloud iPhone",
+      "Old message:\n  > Use Cloud iPhone", "> retry", `> use @mac:${STUDIO}`,
+      "You said, please open the picker again.", "I declined. “Please reopen the picker.”",
+      "I declined. If you need it, please open the picker again.",
+    ]) {
+      at.service.host.onPersonMessage("main", message);
+      await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
+    }
     await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_no");
     await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     expect(at.cards).toHaveLength(2);
-    // Their next message can name the place itself, and that is the answer.
+    expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toBeNull();
+    // A new request can reopen the question. A declined price is never reused.
+    at.service.host.onPersonMessage("main", "Use Cloud iPhone for this lane");
+    expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toBeNull();
+    const renewed = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(null);
+    await expect(renewed).resolves.toBe("device_pick_no");
+    // A refusal outlives the half-hour window for answering a closed card.
+    clock += 31 * 60_000;
+    at.service.host.onPersonMessage("main", "You said to use \"Mac Studio\".");
+    await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     at.service.host.onPersonMessage("main", "ok use the mac studio");
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
-    expect(at.cards).toHaveLength(2);
+    expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })?.place).toBe(`machine:${STUDIO}`);
+    expect(at.cards).toHaveLength(3);
     // Asking to change and getting a No holds even the old saved place until the person writes again.
     await expect(at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "Old Mac" })).rejects.toThrow(/Mac Studio/);
     const changeAsk = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "cloud" });
@@ -289,6 +322,13 @@ describe("the person's device pick", () => {
     await expect(useHere()).rejects.toMatchObject({ code: "device_pick_no" });
     at.automations.add("main");
     await expect(useHere()).rejects.toThrow(/picked Mac Studio.*--machine <name>/);
+    at.automations.delete("main");
+    at.service.host.onPersonMessage("main", "Why did you ask? Go ahead and show the picker again.");
+    const retry = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Choose again" });
+    await at.card();
+    at.service.host.onPersonMessage("main", "Use `Mac Studio` for this chat.");
+    await vi.waitFor(() => expect(at.open("main")).toHaveLength(0));
+    await expect(retry).resolves.toMatchObject({ state: "picked" });
   });
 
   it("an answer that comes after the agent moved on, or was stopped, still reaches it", async () => {
@@ -304,6 +344,69 @@ describe("the person's device pick", () => {
     expect(at.told[0]).toContain("Mac Studio");
   });
 
+  it.each([
+    "> Use Cloud iPhone",
+    "Use “Mac Studio” for builds, use Cloud iPhone for tests",
+    "Use “Mac Studio” for builds and use Cloud iPhone for tests",
+    "Use MacBook for builds and Cloud iPhone for tests",
+    "Use Cloud iPhone for tests, MacBook for builds",
+  ])(
+    "keeps the paid card unanswered for %s", async (message) => {
+      const at = setUp();
+      if (message.includes("MacBook")) at.state.studioName = "MacBook";
+      const run = at.use("main", "cloud-iphone");
+      const card = await at.card();
+      const answer = vi.spyOn(card, "answer");
+      at.service.host.onPersonMessage("main", message);
+      expect(answer).not.toHaveBeenCalled();
+      await card.answer(null);
+      await expect(run).resolves.toBe("device_pick_no");
+    },
+  );
+
+  it("requires the declined name to still identify the same available Mac after restart", async () => {
+    const before = setUp();
+    const run = before.use("main", "cloud-iphone");
+    await (await before.card()).answer(null);
+    await expect(run).resolves.toBe("device_pick_no");
+    const resumed = setUp({ restartOf: before });
+    resumed.state.otherMac = "Mac Studio";
+    for (const name of ["Build Mac", "Mac Studio"]) {
+      resumed.state.studioName = name;
+      resumed.service.host.onPersonMessage("main", "Use Mac Studio for this lane");
+      await expect(resumed.use("helper", "here")).resolves.toBe("device_pick_no");
+      expect(resumed.service.resolve({ kind: "ios", chatSessionId: "next", laneId: "L1" })).toBeNull();
+    }
+    resumed.state.otherMac = "";
+    resumed.service.host.onPersonMessage("main", "Use Mac Studio for this lane");
+    resumed.service.host.onPersonMessage("main", "Stop");
+    await expect(resumed.use("helper", "here")).resolves.toBe("device_pick_no");
+    resumed.service.host.onPersonMessage("main", "I declined earlier. Please open the picker again.");
+    const retry = resumed.use("main", "cloud-iphone");
+    await (await resumed.card()).answer(null);
+    await expect(retry).resolves.toBe("device_pick_no");
+  });
+
+  it("recognizes a fresh named choice after restart without reusing a declined price", async () => {
+    const before = setUp();
+    const run = before.use("main", "cloud-iphone");
+    await (await before.card()).answer(null);
+    await expect(run).resolves.toBe("device_pick_no");
+    const free = setUp({ restartOf: before });
+    free.service.host.onPersonMessage("main", "Why did you ask about Mac Studio?");
+    await expect(free.use("helper", "here")).resolves.toBe("device_pick_no");
+    free.service.host.onPersonMessage("main", "yes");
+    await expect(free.use("helper", "here")).resolves.toBe("device_pick_no");
+    free.service.host.onPersonMessage("main", "Use Mac Studio for this chat");
+    await expect(free.use("helper", `machine:${STUDIO}`)).resolves.toBe("runs");
+    expect(free.cards).toHaveLength(0);
+    const paid = setUp({ restartOf: before });
+    paid.service.host.onPersonMessage("main", "Use Cloud iPhone");
+    const retry = paid.use("main", "cloud-iphone");
+    await (await paid.card()).answer(null);
+    await expect(retry).resolves.toBe("device_pick_no");
+  });
+
   it("a typed answer counts, credits too, and unclear words never do", async () => {
     const at = setUp();
     const run = at.use("main", "cloud-iphone");
@@ -316,7 +419,8 @@ describe("the person's device pick", () => {
       // Conditional or withheld approval never approves spend.
       "Use the cloud iPhone, but only if it costs no credits", "Use the cloud iPhone for tests, but wait for my approval.",
       // Small talk is no yes to a price.
-      "ok", "sure",
+      "ok", "sure", "You said ‘use Cloud iPhone’. I declined.", "You told me to use Cloud iPhone.",
+      "“Use Cloud iPhone”", "`use Cloud iPhone`", "Did you mean “Mac Studio”?",
     ]) at.service.host.onPersonMessage("main", text);
     // A yes to the agent's own question (even one mentioning iPhone) is not a yes to the card.
     at.service.host.onPersonMessage("main", "yes", "Should I also delete the old tests?");
@@ -325,6 +429,15 @@ describe("the person's device pick", () => {
     at.service.host.onPersonMessage("main", "use the cloud iphone for this project");
     await expect(run).resolves.toBe("runs");
     expect(at.service.resolve({ kind: "ios", chatSessionId: "far", laneId: "L2" })).toMatchObject({ place: "cloud-iphone", scope: "project" });
+    for (const [name, message] of [["Mac Studio", "“Mac Studio”"], ["MacBook", "Use MacBook"]] as const) {
+      const free = setUp();
+      free.state.studioName = name;
+      const mac = free.use("main", `machine:${STUDIO}`);
+      await free.card();
+      free.service.host.onPersonMessage("main", message);
+      await vi.waitFor(() => expect(free.open("main")).toHaveLength(0));
+      await expect(mac).resolves.toBe("runs");
+    }
   });
 
   it("a picked computer that is off or gone asks for another place once, and only for the pick itself", async () => {
@@ -417,11 +530,11 @@ describe("the person's device pick", () => {
     });
     const model = () => prefs.getPreferences({ projectId: at.projectId }).projectDefaults.sim_model?.value;
     for (const [chat, answer, saved] of [["main", "com.apple.CoreSimulator.SimDeviceType.iPhone-Gone", undefined], ["next", PRO.identifier, PRO.identifier]] as const) {
-      const plan = resolver.plan({ intent: "preview", ask: true, laneId: "L1", chatSessionId: chat });
+      const plan = resolver.plan({ intent: "preview", targetPreference: "here", ask: true, laneId: "L1", chatSessionId: chat });
       const card = await at.card(chat);
       expect(readApplePlanCard(card.request)?.simulatorModel?.choices.map((choice) => choice.id)).toEqual([PRO.identifier]);
       await card.answer({ ...pick("local-mac", "chat"), [APPLE_PLAN_SIM_MODEL_QUESTION_ID]: [answer] });
-      await expect(plan).resolves.toMatchObject({ mode: "auto", chosen: { optionId: "local-mac", source: "user-card" } });
+      await expect(plan).resolves.toMatchObject({ mode: "auto", targetPreference: "here", chosen: { optionId: "local-mac", source: "user-card" } });
       expect(model()).toBe(saved);
     }
     // Picked: the next preview runs with no card.
@@ -454,7 +567,7 @@ describe("the person's device pick", () => {
     await expect(afterRestart.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
     // Re-test clearing via a person message after restart.
     const afterRestart2 = setUp({ restartOf: beforeRestart });
-    afterRestart2.service.host.onPersonMessage("main", "ok try again");
+    afterRestart2.service.host.onPersonMessage("main", "I asked you to run the tests, can you do it now?");
     const afterWriteRestart = setUp({ restartOf: afterRestart2 });
     await expect(afterWriteRestart.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
 

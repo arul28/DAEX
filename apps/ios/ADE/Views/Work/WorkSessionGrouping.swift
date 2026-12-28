@@ -2,10 +2,12 @@ import Foundation
 import SwiftUI
 
 /// The display-only projection used while the active project is represented by
-/// a lightweight remote roster. Local rows always take precedence because they
-/// carry the complete, hydrated Work state. Missing roster rows are appended in
+/// a lightweight remote roster. Local rows take precedence but can arrive
+/// before their spawn metadata. Missing roster rows are appended in
 /// their source order so repeated projections remain stable.
 struct WorkActiveProjectRosterProjection: Equatable {
+  /// CLI stubs have no PTY. Follow them to a Lead without offering a terminal to open.
+  let parentOnlySessions: [TerminalSessionSummary]
   let sessions: [TerminalSessionSummary]
   let lanes: [LaneSummary]
 }
@@ -14,7 +16,8 @@ func overlayActiveProjectRoster(
   localSessions: [TerminalSessionSummary],
   localLanes: [LaneSummary],
   roster: RemoteRosterProject?,
-  identitySessionIds: Set<String> = []
+  identitySessionIds: Set<String> = [],
+  chatSummaries: [String: AgentChatSessionSummary] = [:]
 ) -> WorkActiveProjectRosterProjection {
   // Include eligible chat rows only (without truncating at 200 so explicitly
   // paged sessions and full rosters stay reachable). Roster terminal stubs
@@ -27,21 +30,24 @@ func overlayActiveProjectRoster(
   var sessionIds = Set<String>()
   var sessions: [TerminalSessionSummary] = []
   sessions.reserveCapacity(localSessions.count + rosterChats.count)
-  // Status only: this runs on the main actor on every roster delta, so keep
-  // it to one small map. It holds shells and CLI sessions too: the replica's
+  // Index once for both turn state and lineage. Include shells and CLI sessions: the replica's
   // `runtime_state` of a terminal row changes only on a full session refresh,
   // so a quiet shell read "Working" on the workspace owner for minutes while
   // its brain (and every other computer's view, which reads the roster)
   // already said it was idle.
-  var rosterStatusById: [String: RemoteRosterChatStatus] = [:]
-  for chat in (roster?.chats ?? []) where chat.archived != true && !chat.isIdentityChat && rosterStatusById[chat.id] == nil {
-    rosterStatusById[chat.id] = chat.turnStatus
+  var rosterById: [String: RemoteRosterChat] = [:]
+  for chat in (roster?.chats ?? []) where chat.archived != true && !chat.isIdentityChat && rosterById[chat.id] == nil {
+    rosterById[chat.id] = chat
   }
   for session in localSessions
     where !identitySessionIds.contains(session.id) && sessionIds.insert(session.id).inserted
   {
-    if let status = rosterStatusById[session.id] {
-      sessions.append(status.applyingTurnState(to: session))
+    if let chat = rosterById[session.id] {
+      var row = chat.turnStatus.applyingTurnState(to: session)
+      if row.laneId == chat.laneId {
+        workFillRosterLineage(&row, summary: chatSummaries[row.id], from: chat)
+      }
+      sessions.append(row)
     } else {
       sessions.append(session)
     }
@@ -71,7 +77,13 @@ func overlayActiveProjectRoster(
     sessions.append(rosterChat.asTerminalSessionSummary(laneName: laneName))
   }
 
-  return WorkActiveProjectRosterProjection(sessions: sessions, lanes: lanes)
+  var parentOnly: [TerminalSessionSummary] = []
+  for chat in roster?.chats ?? [] where !chat.isChatTool && chat.orchestrationParentSessionId != nil {
+    guard chat.archived != true, !chat.isIdentityChat, !identitySessionIds.contains(chat.id),
+          sessionIds.insert(chat.id).inserted else { continue }
+    parentOnly.append(chat.asTerminalSessionSummary(laneName: laneNamesById[chat.laneId] ?? chat.laneId))
+  }
+  return WorkActiveProjectRosterProjection(parentOnlySessions: parentOnly, sessions: sessions, lanes: lanes)
 }
 
 /// Mirrors the desktop `WorkSessionListOrganization` union (byLane / byStatus / byTime) so users
@@ -255,6 +267,8 @@ func workListSectionIds(_ groups: [WorkSessionGroup]) -> [WorkSessionGroup] {
 }
 
 struct WorkRootSessionPresentation: Equatable {
+  /// Chat Info must be able to trace every row hidden from Work.
+  let parentOnlySessions: [TerminalSessionSummary]
   let mergedSessions: [TerminalSessionSummary]
   /// The newest copy of every row. Rows draw from here, so what a row says
   /// changes at once also while its place is held (`keepingPlaces`).
@@ -308,6 +322,7 @@ struct WorkRootSessionPresentation: Equatable {
   var savedModelById: [String: String] = [:]
   /// `WorkRemoteMachineMerge.sharedChatIds`, for Chat Info's own calculation.
   var sharedChatIds: Set<String> = []
+  var missingForeignParents: [String: Set<String>] = [:]
   private var renderSignature: Int
   /// Which rows and sections there are, and in what order; nothing about what
   /// they say.
@@ -315,6 +330,7 @@ struct WorkRootSessionPresentation: Equatable {
 
   init(
     mergedSessions: [TerminalSessionSummary],
+    parentOnlySessions: [TerminalSessionSummary] = [],
     displaySessions: [TerminalSessionSummary],
     displaySessionIds: Set<String>,
     topLevelDisplaySessionIds: Set<String>,
@@ -343,6 +359,7 @@ struct WorkRootSessionPresentation: Equatable {
     self.effectiveChatSummariesById = effectiveChatSummariesById
     self.archivedSessionIds = archivedSessionIds
     self.mergedSessions = mergedSessions
+    self.parentOnlySessions = parentOnlySessions
     self.rowById = Dictionary(mergedSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     self.displaySessions = displaySessions
     self.displaySessionIds = displaySessionIds
@@ -418,6 +435,8 @@ struct WorkRootSessionPresentation: Equatable {
 
   static func == (lhs: WorkRootSessionPresentation, rhs: WorkRootSessionPresentation) -> Bool {
     lhs.renderSignature == rhs.renderSignature && lhs.archivedSessionIds == rhs.archivedSessionIds
+      && lhs.parentOnlySessions == rhs.parentOnlySessions && lhs.sharedChatIds == rhs.sharedChatIds
+      && lhs.missingForeignParents == rhs.missingForeignParents
   }
 }
 
@@ -480,6 +499,7 @@ func workListSortedSessions(
 
 func buildWorkRootSessionPresentation(
   sessions: [TerminalSessionSummary],
+  parentOnlySessions: [TerminalSessionSummary] = [],
   optimisticSessions: [String: TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String>,
@@ -525,7 +545,7 @@ func buildWorkRootSessionPresentation(
   )
   let mergedSessions = workListSortedSessions(sessions + draftValues, chatSummaries: chatSummaries)
   let parentage = WorkSessionParents(
-    sessions: mergedSessions,
+    sessions: mergedSessions + parentOnlySessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
     workspaceMachineKey: workspaceMachineKey,
@@ -572,20 +592,14 @@ func buildWorkRootSessionPresentation(
   // Lead tiles.
   let visibleLeadIds = Set(displaySessions.lazy.filter(\.isLead).map(\.id))
   let spawnIndex: WorkSpawnNestingIndex
-  if organization == .byLane {
+  if organization == .byLane && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
     spawnIndex = workIndexNestedSubagents(
       sessions: displaySessions,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
-      // A filter that leaves out a chat on the way to a Lead leaves the ones
-      // under it in the list.
-      parentage: displaySessions.count == mergedSessions.count ? parentage : WorkSessionParents(
-        sessions: displaySessions,
-        chatSummaries: chatSummaries,
-        archivedSessionIds: archivedSessionIds,
-        workspaceMachineKey: workspaceMachineKey,
-        sharedChatIds: sharedChatIds
-      ),
+      // A filter can omit a link between a visible Lead and a visible worker.
+      // Search, like desktop, shows each matching chat directly.
+      parentage: parentage,
       now: now,
       visibleParentIds: displaySessionIds
     )
@@ -849,8 +863,9 @@ func buildWorkRootSessionPresentation(
     now: now
   )
 
-  return WorkRootSessionPresentation(
+  var presentation = WorkRootSessionPresentation(
     mergedSessions: mergedSessions,
+    parentOnlySessions: parentOnlySessions,
     displaySessions: displaySessions,
     displaySessionIds: displaySessionIds,
     topLevelDisplaySessionIds: topLevelDisplaySessionIds,
@@ -887,6 +902,9 @@ func buildWorkRootSessionPresentation(
       chatSummaries: chatSummaries
     )
   )
+  presentation.missingForeignParents = parentage.missingForeignParents
+  presentation.sharedChatIds = sharedChatIds
+  return presentation
 }
 
 private func workRootSessionPresentationRenderSignature(
@@ -943,6 +961,7 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(session.startedAt)
     hasher.combine(session.currentTurnStartedAt)
     hasher.combine(session.nextWakeAt)
+    hasher.combine(session.nextWakePurpose)
     hasher.combine(session.awaitingOwnWorkAt)
     hasher.combine(session.turnOpenWorkCount)
     hasher.combine(session.pinned)
@@ -963,6 +982,7 @@ private func workRootSessionPresentationRenderSignature(
       hasher.combine(summary.lastActivityAt)
       hasher.combine(summary.currentTurnStartedAt)
       hasher.combine(summary.nextWakeAt)
+      hasher.combine(summary.nextWakePurpose)
       hasher.combine(summary.awaitingOwnWorkAt)
       hasher.combine(summary.turnOpenWorkCount)
       hasher.combine(summary.launchedBySessionId)
@@ -2053,10 +2073,9 @@ extension WorkProjectViewState {
 }
 
 extension WorkProjectViewState {
-  /// The same view after `machineKey` became the workspace owner: the open
-  /// project's lanes lose the computer from their ids, and in the Machine
-  /// filter it is the primary one. The lanes of its other checkouts
-  /// (`isLaneOfOtherCheckout`) keep naming it, as their rows do.
+  /// Opening the project on `machineKey` makes its own lane IDs local.
+  /// Other checkouts keep their machine tags. The Machine filter keeps
+  /// referring to the same computers.
   func rekeyed(
     forWorkspaceMachine machineKey: String,
     isLaneOfOtherCheckout: (String) -> Bool

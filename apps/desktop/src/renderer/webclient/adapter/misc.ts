@@ -80,7 +80,8 @@ import { createProviderAccountsNamespace } from "./providerAccounts";
 import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
-import { assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
+import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
+import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
 import type { ExportHistoryArgs, ExportHistoryResult, ListOperationsArgs, OperationRecord } from "../../../shared/types/git";
 import { buildHistoryExport } from "../../../shared/historyExport";
 import { triggerBrowserDownload } from "../../lib/transcriptExport";
@@ -801,9 +802,12 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     getToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     ensureToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     onToolsCacheEvent: () => () => {},
-    // A secret never leaves the browser, and the host does not serve
-    // `ai.storeApiKey` (see syncRemoteCommandService): say so instead of
-    // sending a placeholder that a future handler would save as the key.
+    addProviderApiKey: async (args: ApiCredentialStoreArgs, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.addProviderApiKey", pin, client);
+      const result = await commands.call<{ saved: boolean }>("ai.addProviderApiKey", asRecord(args), mutation);
+      if (!result?.saved) throw new Error("The computer couldn’t save this key.");
+    },
+    // The legacy single-key replacement is desktop-only.
     storeApiKey: async () => {
       throw new Error(`Saving this API key is only available in the ${BRAND.NAME} desktop app on that machine.`);
     },

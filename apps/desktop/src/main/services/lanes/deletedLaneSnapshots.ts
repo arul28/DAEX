@@ -90,14 +90,22 @@ async function hasCommitsOnlyThisLaneHolds(args: {
   branchName: string | null;
   branchesGoing: string[];
   remoteGoes: string | null;
+  branchRemoteGoes?: boolean;
+  remoteRefsGoing?: string[];
 }): Promise<boolean> {
   // Git matches `--exclude` without the refs/heads/ or refs/remotes/ prefix,
   // and only against the one ref set named right after it.
+  const remoteExcludes = [
+    ...(args.remoteGoes && args.branchName && args.branchRemoteGoes !== false
+      ? [`${args.remoteGoes}/${args.branchName}`]
+      : []),
+    ...(args.remoteRefsGoing ?? []),
+  ];
   const result = await runGit(
     [
       "rev-list", "-n", "1", args.tip, "--not",
       ...args.branchesGoing.map((name) => `--exclude=${name}`), "--branches",
-      ...(args.remoteGoes && args.branchName ? [`--exclude=${args.remoteGoes}/${args.branchName}`] : []), "--remotes",
+      ...remoteExcludes.map((ref) => `--exclude=${ref}`), "--remotes",
       "--tags",
     ],
     { cwd: args.projectRoot, timeoutMs: READ_TIMEOUT_MS },
@@ -192,13 +200,19 @@ export async function saveDeletedLaneSnapshot(args: {
   branchGoes: boolean;
   /** Branches other running deletes will remove; they do not count as keeping a commit. */
   otherBranchesGoing?: string[];
-  /** The remote the branch is about to be deleted from, if any. */
+  /** Additional local branches this same delete is removing (e.g. switched checkout or reflog branches). */
+  extraLocalBranches?: string[];
+  /** The remote branches are being deleted from, if any. */
   remoteGoes?: string | null;
+  /** Whether the lane's primary `branchName` is being deleted on `remoteGoes` (defaults to true when `remoteGoes && branchName`). */
+  branchRemoteGoes?: boolean;
   /**
    * The remote branch tip the caller already captured (the delete saves it for
    * the retry lease too). The ref is read here only when this is null.
    */
   remoteTip?: string | null;
+  /** Additional remote branches being deleted on `remoteGoes`, with optional pre-captured tips. */
+  extraRemoteBranches?: Array<{ name: string; tip?: string | null }>;
   /** "freed": the lane stays (archived, folder gone); only its files were at stake. */
   kind?: DeletedLaneSnapshot["kind"];
   now?: Date;
@@ -210,13 +224,21 @@ export async function saveDeletedLaneSnapshot(args: {
       ? await revParse(args.projectRoot, `refs/heads/${branchName}`)
       : null;
   const remoteGoes = args.remoteGoes?.trim() || null;
+  const primaryRemoteGoes = args.branchRemoteGoes ?? Boolean(remoteGoes && branchName);
+  const extraLocalBranches = (args.extraLocalBranches ?? []).map((name) => name.trim()).filter(Boolean);
+  const extraRemoteBranches = (args.extraRemoteBranches ?? []).filter((entry) => entry.name.trim().length > 0);
+  const remoteRefsGoing = remoteGoes
+    ? extraRemoteBranches.map((entry) => `${remoteGoes}/${entry.name.trim()}`)
+    : [];
   // Deleting the remote branch drops commits only it holds (pushed from
   // another machine, say), so its last-fetched tip is kept too. The caller
   // reads the same tip for the retry lease; use it so the snapshot and the
   // lease cannot name different commits.
-  const remoteTip = args.remoteTip ?? (remoteGoes && branchName
-    ? await revParse(args.projectRoot, `refs/remotes/${remoteGoes}/${branchName}`)
-    : null);
+  const remoteTip = primaryRemoteGoes
+    ? (args.remoteTip ?? (remoteGoes && branchName
+      ? await revParse(args.projectRoot, `refs/remotes/${remoteGoes}/${branchName}`)
+      : null))
+    : null;
   const branchTip = branchName ? await revParse(args.projectRoot, `refs/heads/${branchName}`) : null;
   const uncommitted = args.worktreePath ? await hasUncommittedFiles(args.worktreePath) : false;
   const otherRepoWork = args.worktreePath ? await describeWorkInOtherRepos(args.worktreePath) : null;
@@ -230,23 +252,46 @@ export async function saveDeletedLaneSnapshot(args: {
     // it points at.
     branchesGoing: [
       ...(args.otherBranchesGoing ?? []),
+      ...extraLocalBranches,
       ...(branchName && (args.branchGoes || (args.worktreePath != null && branchTip !== commit)) ? [branchName] : []),
     ],
     remoteGoes,
+    branchRemoteGoes: primaryRemoteGoes,
+    remoteRefsGoing,
   });
   const tipAtRisk = tip ? await atRisk(tip) : false;
   const extraTips: DeletedLaneTip[] = [];
-  if (remoteTip && remoteTip !== tip && await atRisk(remoteTip)) extraTips.push({ label: "remote", commit: remoteTip });
+  const seenTipCommits = new Set<string>(tip ? [tip] : []);
+  const recordExtraTip = async (label: DeletedLaneTip["label"], commit: string | null) => {
+    if (!commit || seenTipCommits.has(commit)) return;
+    if (await atRisk(commit)) {
+      seenTipCommits.add(commit);
+      extraTips.push({ label, commit });
+    }
+  };
+  await recordExtraTip("remote", remoteTip);
   // A lane whose folder moved to another branch: the branch being deleted
   // still holds commits of its own.
-  if (args.branchGoes && branchTip && branchTip !== tip && branchTip !== remoteTip && await atRisk(branchTip)) {
-    extraTips.push({ label: "previous", commit: branchTip });
+  if (args.branchGoes) {
+    await recordExtraTip("previous", branchTip);
+  }
+  for (const extraLocal of extraLocalBranches) {
+    const extraCommit = await revParse(args.projectRoot, `refs/heads/${extraLocal}`);
+    await recordExtraTip("previous", extraCommit);
+  }
+  if (remoteGoes) {
+    for (const extraRemote of extraRemoteBranches) {
+      const extraCommit = extraRemote.tip
+        ?? await revParse(args.projectRoot, `refs/remotes/${remoteGoes}/${extraRemote.name.trim()}`);
+      await recordExtraTip("remote", extraCommit);
+    }
   }
   if (!uncommitted && !tipAtRisk && extraTips.length === 0) return null;
   // The files as they are on disk do not hold a version that was staged and then edited further.
   const staged = uncommitted && args.worktreePath ? await readStagedVersionCommit({ worktreePath: args.worktreePath }) : null;
   if (staged) extraTips.push({ label: "staged", commit: staged });
 
+  const treeCommit = tip ?? extraTips[0]?.commit ?? null;
   const tree = uncommitted && args.worktreePath
     ? await writeWorkingTree(args.worktreePath).catch((error: unknown) => {
       if (!(error instanceof GitTimeoutError)) throw error;
@@ -254,8 +299,8 @@ export async function saveDeletedLaneSnapshot(args: {
         "saving its files took longer than 2 minutes, likely very large files. Commit them, add them to .gitignore, or move them out of the lane first.",
       );
     })
-    : tip
-      ? (await runGitOrThrow(["rev-parse", `${tip}^{tree}`], { cwd: args.projectRoot, timeoutMs: READ_TIMEOUT_MS })).trim()
+    : treeCommit
+      ? (await runGitOrThrow(["rev-parse", `${treeCommit}^{tree}`], { cwd: args.projectRoot, timeoutMs: READ_TIMEOUT_MS })).trim()
       : null;
   if (!tree) return null;
 

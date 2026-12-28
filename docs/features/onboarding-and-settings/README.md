@@ -1105,7 +1105,8 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    one of the person's own computers (never DAEX Cloud; its page is
    `machine=ade-cloud&provider=X`, opened from its chip). For Claude and Codex
    it starts with that computer's account choice: **New chats use**, **Smart
-   balance**, **Auto-start 5-hour windows** (`ComputerAccountSettings.tsx`).
+   balance** and, for Codex only, **Auto-start 5-hour windows**
+   (`ComputerAccountSettings.tsx`).
    This computer's Details use the page's scope; another computer's run under
    that computer's scope (`ProviderOnComputer`, `MachineRouted`, its pin,
    `part="details"`), so nothing they do lands on This computer; an offline one
@@ -1197,6 +1198,11 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
 A machine can hold several Claude and several Codex logins. Each is a config
 directory selected at launch by `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Other
 providers have one identity per machine.
+
+Claude Code manages sign-in separately on each computer. For a remote computer,
+choose it in Settings and finish `claude auth login` in its private terminal.
+On DAEX Cloud a subscription requires a CLI session. **Run locally + Cloud**
+keeps the Claude chat on your computer and lets it offload work.
 
 - **Registry**: the brain owns `provider-instances.json` in the machine DAEX
   home. It is not a SQLite table, because every table with a primary key

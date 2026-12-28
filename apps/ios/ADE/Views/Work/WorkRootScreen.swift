@@ -879,6 +879,57 @@ struct WorkRootListScreen: View, Equatable {
     "\(inputs.activeProjectId ?? ""):\(inputs.activeProjectHostIdentity ?? ""):\(inputs.isAttached)"
   }
 
+  private struct ParentRead: Equatable {
+    let machine: String
+    let project: String
+    let ids: [String]
+  }
+
+  /// Ask only a connected owner with one known copy of this project. A
+  /// missing link must never wake a computer or start an all-history read.
+  private var parentReads: [ParentRead] {
+    let missing = sessionPresentation.missingForeignParents
+    guard !missing.isEmpty, inputs.remoteMachineReposProjectId == syncService.activeProjectId else { return [] }
+    let workspaceKey = syncService.workspaceMachineKey
+    return missing.keys.sorted().flatMap { machine -> [ParentRead] in
+      var projects = inputs.remoteMachineRepos.filter { $0.machineKey == machine }.map(\.projectId)
+      if machine == workspaceKey, inputs.workspaceListsWork, let active = syncService.activeProject,
+         let project = syncService.rosterProject(for: active) {
+        projects.append(project.projectId)
+      }
+      guard projects.count == 1, let project = projects.first, let ids = missing[machine] else { return [] }
+      if machine == workspaceKey {
+        guard syncService.hasMoreOlderRosterChats(projectId: project) else { return [] }
+      } else {
+        guard let link = syncService.machineFleet?.connection(for: machine),
+              link.hasMoreOlderRosterChats(projectId: project) else { return [] }
+      }
+      // An empty response for deleted parents leaves the task key unchanged.
+      // Schedule every batch now so those IDs cannot hide a later match.
+      let sorted = ids.sorted()
+      let batchSize = 100
+      return stride(from: 0, to: sorted.count, by: batchSize).map { start in
+        ParentRead(machine: machine, project: project, ids: Array(sorted.dropFirst(start).prefix(batchSize)))
+      }
+    }
+  }
+
+  private func loadMissingParents() async {
+    let generation = syncService.accountDataGeneration
+    let project = syncService.activeProjectId
+    let scope = syncService.activeAccountProjectId
+    for read in parentReads {
+      guard !Task.isCancelled, generation == syncService.accountDataGeneration,
+            project == syncService.activeProjectId, scope == syncService.activeAccountProjectId else { return }
+      if read.machine == syncService.workspaceMachineKey {
+        guard syncService.canSendLiveRequests() else { continue }
+        await syncService.loadRosterChats(projectId: read.project, ids: read.ids)
+      } else if let link = syncService.machineFleet?.connection(for: read.machine) {
+        await link.loadRosterChats(projectId: read.project, ids: read.ids)
+      }
+    }
+  }
+
   private var workRemoteSearchPageTaskKey: String? {
     guard hasActiveFilters,
           let scopeKey = inputs.activeProjectId ?? inputs.accountScopeProjectId
@@ -1198,11 +1249,6 @@ struct WorkRootListScreen: View, Equatable {
   /// resets for grouping or collapsed sections.
   @WorkBoxedState var workViewStateBeforeDeeplink: WorkProjectViewState?
   @State var filterPanelOpen = false
-  /// Lane the row menu's "Manage lane" is opening, plus the sibling snapshots
-  /// the Lanes tab's manage sheet needs to resolve parents and colour reuse.
-  /// Both are transient: fetched when the item is tapped, cleared on dismiss.
-  @WorkBoxedState var manageLaneTarget: LaneListSnapshot?
-  @State var manageLaneSnapshots: [LaneListSnapshot] = []
   /// The Workstream Group editor sheet (create from a row, or edit a group).
   @WorkBoxedState var workGroupEditorTarget: WorkStreamGroupEditorTarget?
   /// A group waiting on the dissolve confirmation, with its chats.
@@ -2971,15 +3017,12 @@ struct WorkRootListScreen: View, Equatable {
       .id(route.openId)
     } else if let remoteTerminal = route.remoteTerminal {
       // Another machine's terminal: it streams from its own machine.
-      TerminalSessionScreen(
-        session: remoteTerminal.session,
-        laneName: workSessionLaneDisplayName(remoteTerminal.session, lanes: lanes),
-        leading: remoteTerminalLeadingControl(inColumn: inColumn),
-        remoteTerminal: remoteTerminal
-      )
-      .machineVersionGate(laneId: remoteTerminal.session.laneId, onLeave: inColumn ? { duoClearSelection() } : nil)
-      .environmentObject(syncService)
-      .id(route.openId)
+      terminalDestination(remoteTerminal.session, context: remoteTerminal.commandContext, inColumn: inColumn)
+        .machineVersionGate(machineKey: remoteTerminal.machineKey, onLeave: inColumn ? { duoClearSelection() } : nil)
+        .environment(\.workSessionActionsMenu, sessionActionsProvider)
+        .environmentObject(syncService)
+        .environmentObject(dictationController)
+        .id(route.openId)
     } else {
       focusedSessionDestinationView(route, inColumn: inColumn)
     }
@@ -3002,29 +3045,11 @@ struct WorkRootListScreen: View, Equatable {
   private func phoneLaunchTerminalView(_ session: TerminalSessionSummary, handOver: WorkPhoneLaunchHandOver, inColumn: Bool) -> some View {
     switch phoneLaunchTerminalOpening(handOver, session: session) {
     case .projectLink:
-      WorkSessionDestinationView(
-        sessionId: session.id,
-        initialOpeningPrompt: nil,
-        initialSession: session,
-        initialChatSummary: nil,
-        isLive: workDestinationIsLive(sessionId: session.id, remoteChat: nil),
-        navigationChrome: inColumn ? .column : .pushedDetail,
-        lanes: workOrderedLanes.isEmpty ? lanes : workOrderedLanes,
-        duoPane: inColumn ? duoPane : nil,
-        duoPaneOpen: inColumn && duoPane.isOpen,
-        duoShowsSidebar: inColumn && duoShowsSessionList,
-        onDuoToggleSidebar: inColumn ? { toggleDuoSessionsColumn() } : nil,
-        onDuoBack: inColumn ? { duoClearSelection() } : nil
-      )
+      terminalDestination(session, context: nil, inColumn: inColumn)
     case .streamed(let remote):
-      TerminalSessionScreen(
-        session: remote.session,
-        laneName: workSessionLaneDisplayName(remote.session, lanes: lanes),
-        leading: remoteTerminalLeadingControl(inColumn: inColumn),
-        remoteTerminal: remote
-      )
-      .machineVersionGate(machineKey: remote.machineKey, onLeave: inColumn ? { duoClearSelection() } : nil)
-      .environmentObject(syncService)
+      terminalDestination(remote.session, context: remote.commandContext, inColumn: inColumn)
+        .machineVersionGate(machineKey: remote.machineKey, onLeave: inColumn ? { duoClearSelection() } : nil)
+        .environmentObject(syncService)
     case .throughRow(let laneId):
       ADEEmptyStateView(symbol: "terminal", title: "CLI started", message: "It runs on its machine.", centered: true) {
         Button {
@@ -3042,13 +3067,24 @@ struct WorkRootListScreen: View, Equatable {
     }
   }
 
-  private func remoteTerminalLeadingControl(inColumn: Bool) -> TerminalLeadingControl {
-    guard inColumn else { return .back }
-    if duoShowsSessionList { return .none }
-    return .showChats {
-      ADEHaptics.light()
-      toggleDuoSessionsColumn()
-    }
+  private func terminalDestination(
+    _ session: TerminalSessionSummary, context: WorkChatCrossProjectContext?, inColumn: Bool
+  ) -> some View {
+    WorkSessionDestinationView(
+      sessionId: session.id,
+      initialOpeningPrompt: nil,
+      initialSession: session,
+      initialChatSummary: nil,
+      isLive: workDestinationIsLive(sessionId: session.id, remoteChat: context),
+      navigationChrome: inColumn ? .column : .pushedDetail,
+      lanes: workOrderedLanes.isEmpty ? lanes : workOrderedLanes,
+      crossProjectContext: context,
+      duoPane: inColumn ? duoPane : nil,
+      duoPaneOpen: inColumn && duoPane.isOpen,
+      duoShowsSidebar: inColumn && duoShowsSessionList,
+      onDuoToggleSidebar: inColumn ? { toggleDuoSessionsColumn() } : nil,
+      onDuoBack: inColumn ? { duoClearSelection() } : nil
+    )
   }
 
   /// Another computer's chat, read from that computer's roster. The list's
@@ -3104,6 +3140,7 @@ struct WorkRootListScreen: View, Equatable {
     .environment(\.workChatChildRoster, workChatChildRoster(
       parentId: route.sessionId,
       sessions: mergedSessions,
+      parentOnlySessions: sessionPresentation.parentOnlySessions,
       chatSummaries: effectiveChatSummaries,
       archivedSessionIds: sessionPresentation.archivedSessionIds,
       workspaceMachineKey: syncService.workspaceMachineKey,
@@ -3112,9 +3149,17 @@ struct WorkRootListScreen: View, Equatable {
     ))
     // The chat's ⋯ is the list row's own menu (Select aside), wired to the
     // same actions, so the two can never offer different things.
-    .environment(\.workSessionActionsMenu, WorkSessionActionsMenuProvider { session in
-      sessionListRow(
-        mergedSessions.first(where: { $0.id == session.id }) ?? session,
+    .environment(\.workSessionActionsMenu, sessionActionsProvider)
+    .environmentObject(syncService)
+    .environmentObject(dictationController)
+  }
+
+  private var sessionActionsProvider: WorkSessionActionsMenuProvider {
+    WorkSessionActionsMenuProvider { session in
+      // A streamed terminal can share its id with the open checkout.
+      let row = isChatSession(session) ? mergedSessions.first(where: { $0.id == session.id }) : nil
+      return sessionListRow(
+        row ?? session,
         compact: false,
         showsLaneIdentity: true,
         // Read live, not from the list's copy: the open chat observes the push
@@ -3128,9 +3173,7 @@ struct WorkRootListScreen: View, Equatable {
         place: syncService.place(ofSession: session.id),
         openLead: .some(session.lead)
       )
-    })
-    .environmentObject(syncService)
-    .environmentObject(dictationController)
+    }
   }
 
   /// The chat a route shows, or the chat a start this phone ran handed over.
@@ -3641,6 +3684,7 @@ struct WorkRootListScreen: View, Equatable {
         guard key != nil else { return }
         await refreshWorkIntegrations()
       }
+      .task(id: parentReads) { await loadMissingParents() }
       // Page in older remote-machine roster chats only on demand when the user
       // actually searches (bounded to one page per machine instead of `all: true`).
       .task(id: workRemoteSearchPageTaskKey) {
@@ -3723,23 +3767,6 @@ struct WorkRootListScreen: View, Equatable {
       // share sheet has handed it on.
       .sheet(item: $bulkExportShare, onDismiss: { SyncService.removeSessionExports() }) { share in
         WorkActivityViewController(items: share.items)
-      }
-      .sheet(item: $manageLaneTarget) { snapshot in
-        LaneManageSheet(
-          snapshot: snapshot,
-          allLaneSnapshots: manageLaneSnapshots,
-          onDeleted: {
-            manageLaneTarget = nil
-            await reload(refreshRemote: true)
-          },
-          onRenamed: {
-            await reload(refreshRemote: true)
-          },
-          onComplete: {
-            manageLaneTarget = nil
-            await reload(refreshRemote: true)
-          }
-        )
       }
       .alert("Delete \(bulkDeleteTargets.count) chat\(bulkDeleteTargets.count == 1 ? "" : "s")?",
              isPresented: $bulkDeleteConfirmPresented) {
@@ -4163,7 +4190,6 @@ struct WorkRootListScreen: View, Equatable {
       },
       restsOnCloud: { [syncService] lane in laneRestsOnCloud(lane.id, sync: syncService) },
       hasCloudComputer: { [syncService] lane in cloudLaneComputer(lane.id, sync: syncService) != nil },
-      canDelete: { [syncService] lane in cloudLaneDeleteTarget(laneId: lane.id, laneName: lane.name, sync: syncService) != nil },
       canRenameBranch: { [syncService] lane in syncService.canRenameBranch(of: lane) },
       shareTarget: { [syncService] lane in syncService.laneShareMenuTarget(for: lane) },
       onOpenInLanes: { openInLanes($0.id) },
@@ -4176,8 +4202,7 @@ struct WorkRootListScreen: View, Equatable {
       onAskEmoji: { menuQuestion = .emoji($0) },
       onRenameBranch: { lane in Task { menuQuestion = await LaneBranchRenaming.ask(lane, sync: syncService) } },
       onManage: manageLane,
-      onWakeComputer: wakeLaneComputer,
-      onDelete: deleteCloudLane
+      onWakeComputer: wakeLaneComputer
     )
   }
 
@@ -4846,7 +4871,7 @@ struct WorkRootListScreen: View, Equatable {
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = offers.workGroups ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = offers.workGroups ? workGroupCreateHandler : nil
     let summary = effectiveChatSummaries[session.id]
-    let parentReference = summary?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
+    let parentReference = workOrchestrationParentId(session, summary: summary)
     var rowMoreMenu = WorkSessionMoreMenuActions(onOpenInWeb: openSessionInWeb)
     // A side chat stays on its main chat's model.
     if offers.fallbackChain, isChatSession(session), summary?.sideChatParentSessionId == nil {
@@ -4909,9 +4934,7 @@ struct WorkRootListScreen: View, Equatable {
       onWake: wakeSession,
       onDemoteToPeer: demoteSessionToPeer,
       onPromoteToSubagent: promoteSessionToSubagent,
-      parentChatTitle: workParentChatRowId(
-        effectiveChatSummaries[session.id]?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
-      ).flatMap { parentId in
+      parentChatTitle: workParentChatRowId(parentReference).flatMap { parentId in
         effectiveChatSummaries[parentId]?.title
           ?? syncService.chatSummaryCache[parentId]?.title
           ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title

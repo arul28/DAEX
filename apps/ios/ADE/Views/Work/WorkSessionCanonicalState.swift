@@ -115,6 +115,15 @@ struct CanonicalSessionState: Equatable {
 /// (e.g. the 7-day chat reclassification in `normalizedWorkChatSessionStatus`).
 let sessionStaleAfterSeconds: TimeInterval = 3 * 60 * 60
 
+private func workIsPersistedTurnFailureCurrent(
+  lastTurnFailedAt: String?,
+  lastActivityAt: String?
+) -> Bool {
+  guard let failedAt = workParsedDate(lastTurnFailedAt) else { return false }
+  guard let activityAt = workParsedDate(lastActivityAt) else { return true }
+  return failedAt >= activityAt
+}
+
 private func isSilentPast(_ lastActivityAt: String?, now: Date, thresholdSeconds: TimeInterval) -> Bool {
   guard let at = workParsedDate(lastActivityAt) else { return false }
   return now.timeIntervalSince(at) >= thresholdSeconds
@@ -227,6 +236,7 @@ func workCanonicalSessionState(
   providerStructuredInput: Bool = false,
   lastOutputPreview: String? = nil,
   lastActivityAt: String? = nil,
+  idleSinceAt: String? = nil,
   exitCode: Int? = nil,
   settledAt: String? = nil,
   settleOverride: String? = nil,
@@ -304,7 +314,9 @@ func workCanonicalSessionState(
     // Chats rest between turns unless their last turn failed or their backing
     // runtime detached, which is genuinely ended.
     if chat {
-      if hasLastTurnFailed && !chatTurnLive {
+      if hasLastTurnFailed
+        && !chatTurnLive
+        && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailedAt, lastActivityAt: idleSinceAt) {
         return CanonicalSessionState(phase: .failed)
       }
       // A brain restart detaches a resting chat, but its PR watch survives
@@ -324,7 +336,10 @@ func workCanonicalSessionState(
   // Running chats keep status "running" when a turn dies, so carry the
   // persisted failure marker ahead of calm running/ready states. A live turn is
   // exempt: the marker describes the turn that ENDED, and this one has not.
-  if chat && hasLastTurnFailed && !chatTurnLive {
+  if chat
+    && hasLastTurnFailed
+    && !chatTurnLive
+    && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailedAt, lastActivityAt: idleSinceAt) {
     return CanonicalSessionState(phase: .failed)
   }
   // A live agent CLI whose own turn signal said the turn ended on an error
@@ -887,6 +902,7 @@ func workCanonicalSessionState(
     providerStructuredInput: summary?.awaitingInput == true || session.attentionSource == "provider_structured",
     lastOutputPreview: session.lastOutputPreview,
     lastActivityAt: workSessionStaleActivityTimestamp(session: session, summary: summary),
+    idleSinceAt: summary?.idleSinceAt ?? session.chatIdleSinceAt,
     exitCode: session.exitCode,
     // A Lead stays open: an older host can still send a settle for one.
     settledAt: session.isLead ? nil : session.settledAt,

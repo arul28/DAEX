@@ -67,6 +67,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     /** Optional hooks invoked before resolving `permissionLevel` / `requestChatInput` (e.g. to advance fake clocks). */
     onPermissionLevel?: () => void;
     onRequestChatInput?: () => void;
+    trackedCli?: boolean;
   } = {}) {
     const ran: string[] = [];
     const cards: string[] = [];
@@ -183,6 +184,7 @@ describe("ADE Cloud agent actions: approvals", () => {
           return options.level ?? null;
         },
         callerIdentity: async (chatSessionId: string) => options.callerIdentity?.(chatSessionId) ?? { kind: "chat", id: chatSessionId, label: "Fix login chat" },
+        isTrackedCli: async () => options.trackedCli === true,
         isAutomationRun: async () => options.automation ?? false,
         runsInAutomation: async () => Boolean(options.automation || options.untrustedAutomation),
         planWorkGroup: async (chatSessionId: string, opts: { originUrl: string | null }) => {
@@ -463,11 +465,12 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(existing.parentWorkGroupsSet).toEqual([]);
       expect(existing.workGroupPlanCalls).toEqual([{ chatSessionId: "chat_1", originUrl: "https://github.com/acme/widgets.git" }]);
 
-      const cli = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      const cli = setup({ trackedCli: true, level: "full-auto", answer: "yes", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
       await cli.actions.lane_launch!({
         ...laneLaunchArgs, approval: agent,
         launch: { ...laneLaunchArgs.launch, kind: "cli", provider: "codex", cli: { orchestrationParentSessionId: "chat_1", spawnKind: "subagent" } },
       } as never);
+      expect(cli.starts[0]).toMatchObject({ madeByAgent: "cli", madeByChat: "chat_1" });
       expect(cli.starts[0]!.args).toMatchObject({ cli: { workGroup: mintedGroup, orchestrationParentSessionId: "chat_1" } });
       expect(cli.parentWorkGroupsSet).toEqual([{ chatSessionId: "chat_1", group: mintedGroup }]);
 

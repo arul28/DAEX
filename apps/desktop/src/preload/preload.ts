@@ -259,7 +259,7 @@ import type {
 import type { CloudAccountState, CloudAlwaysAllow, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
-import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
+import type { CloudSignInEnd, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaneBackup, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
@@ -1132,6 +1132,7 @@ import type {
   PublishProjectResult,
   ProjectFindForRepoResult,
   RecentProjectSummary,
+  AuthTerminalCreateArgs, AuthTerminalRequest, AuthTerminalFrame,
   PtyCreateArgs,
   PtyCreateResult,
   PtyDisposeArgs,
@@ -10295,7 +10296,9 @@ const adeBridge = {
         rememberCloudLaunch(snapshot);
         return snapshot;
       }
-      const snapshot = await callChatLaunchAction<ChatLaunchSnapshot>(pin, "startLaunch", { args: withPreset });
+      const snapshot = await callChatLaunchAction<ChatLaunchSnapshot>(pin, "startLaunch", {
+        args: args.kind === "cli" ? { ...withPreset, inputOrigin: await sessionInputOriginFor(pin) } : withPreset,
+      });
       // Not a cloud start: later calls by its id go straight to the runtime.
       if (snapshot?.launchId && !snapshot.cloud) rememberRuntimeLaunch(snapshot.launchId);
       return snapshot;
@@ -10517,6 +10520,7 @@ const adeBridge = {
       pin?: OpenProjectBinding | null,
     ): Promise<AgentChatLaunchCliResult> => {
       agentChatSummaryCache.clear();
+      args = Object.assign({}, args, { inputOrigin: await sessionInputOriginFor(pin) });
       if (pin) {
         const pinned = await callPinnedRuntimeAction<AgentChatLaunchCliResult>(pin, "chat", "launchCli", { args });
         agentChatSummaryCache.clear();
@@ -13804,8 +13808,6 @@ const adeBridge = {
       callProviderLogins<ProviderLoginSyncStatus>("setCloud", args, pin),
     setCloudAll: (args: { on: boolean }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>
       callProviderLogins<ProviderLoginSyncStatus>("setCloudAll", args, pin),
-    setCloudBalance: (args: { provider: "claude"; on: boolean }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>
-      callProviderLogins<ProviderLoginSyncStatus>("setCloudBalance", args, pin),
     remove: (args: { key: string }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>
       callProviderLogins<ProviderLoginSyncStatus>("remove", args, pin),
     // These three act on the pinned computer (its login files, its next sign-in).
@@ -14098,14 +14100,22 @@ const adeBridge = {
       ).then(normalizeProviderInstanceListResult),
   },
   pty: {
+    createAuthTerminal: (args: AuthTerminalCreateArgs, pin: OpenProjectBinding | null) =>
+      callPinnedOrBoundRuntimeActionOr<PtyCreateResult>(pin, "pty", "createAuthTerminal", { args },
+        () => ipcRenderer.invoke(IPC.ptyCreateAuthTerminal, args)),
+    authTerminal: (args: AuthTerminalRequest, pin: OpenProjectBinding | null) =>
+      callPinnedOrBoundRuntimeActionOr<AuthTerminalFrame>(pin, "pty", "authTerminal", { args },
+        () => ipcRenderer.invoke(IPC.ptyAuthTerminal, args)),
     create: async (args: PtyCreateArgs, pin?: OpenProjectBinding | null): Promise<PtyCreateResult> => {
+      const stamped = args.runtimeCliLaunch?.initialPrompt
+        ? { ...args, inputOrigin: await sessionInputOriginFor(pin) } : args;
       if (pin) {
-        return callPinnedRuntimeAction<PtyCreateResult>(pin, "pty", "create", { args });
+        return callPinnedRuntimeAction<PtyCreateResult>(pin, "pty", "create", { args: stamped });
       }
       const runtime = await callProjectRuntimeActionIfBound<PtyCreateResult>(
         "pty",
         "create",
-        { args },
+        { args: stamped },
       );
       return runtime.handled
         ? runtime.result
@@ -14126,6 +14136,7 @@ const adeBridge = {
       args: PtySendToSessionArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<PtySendToSessionResult> => {
+      args = Object.assign({}, args, { inputOrigin: await sessionInputOriginFor(pin) });
       if (pin) {
         return callPinnedRuntimeAction<PtySendToSessionResult>(pin, "pty", "sendToSession", { args });
       }
@@ -15804,16 +15815,6 @@ const adeBridge = {
     /** The models a chat on ADE Cloud can run: account-level, no pin. */
     modelCatalog: (): Promise<CloudModelCatalog | null> => ipcRenderer.invoke(IPC.cloudModelCatalog),
     cloudSignInStatus: (): Promise<CloudSignInStatus | null> => ipcRenderer.invoke(IPC.cloudSignInStatus),
-    cloudSignInClaudeStart: (args?: CloudSignInClaudeStartArgs): Promise<CloudSignInStatus | null> =>
-      ipcRenderer.invoke(IPC.cloudSignInClaudeStart, {
-        forEmail: args?.forEmail ?? null,
-        renewKey: args?.renewKey ?? null,
-        labelEmail: args?.labelEmail ?? null,
-      }),
-    cloudSignInClaudeKeep: (): Promise<CloudSignInStatus | null> => ipcRenderer.invoke(IPC.cloudSignInClaudeKeep),
-    cloudSignInClaudeCode: (code: string): Promise<CloudSignInStatus | null> =>
-      ipcRenderer.invoke(IPC.cloudSignInClaudeCode, { code }),
-    cloudSignInClaudeCancel: (): Promise<CloudSignInStatus | null> => ipcRenderer.invoke(IPC.cloudSignInClaudeCancel),
     cloudSignInSaveKey: (id: CloudSignInId, key: string): Promise<CloudSignInStatus | null> =>
       ipcRenderer.invoke(IPC.cloudSignInSaveKey, { id, key }),
     cloudSignInRemove: (id: CloudSignInId): Promise<CloudSignInStatus | null> =>

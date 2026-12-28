@@ -78,7 +78,7 @@ enum CloudNoComputerPreviews {
           messageId: "m2",
           state: "waiting_for_sign_in",
           text: "Now update the changelog.",
-          signIn: CloudNoComputerFixtureData.decode(#"{"provider":"claude","label":"Claude","kind":"url_paste","jobId":"j1","url":"https://example.com/sign-in/fake","needsPastedCode":true}"#)
+          signIn: CloudNoComputerFixtureData.decode(#"{"provider":"claude","label":"Claude","kind":"terminal"}"#)
         ),
       ]))
     case "duo-cloud-deleting-soon":
@@ -172,7 +172,7 @@ enum CloudNoComputerFixtureData {
   static var catalog: CloudModelCatalog {
     decode(#"""
     {"providers":[
-      {"provider":"claude","label":"Claude","remoteSignIn":"url_paste","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-haiku-4-5","displayName":"Claude Haiku 4.5"},{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
+      {"provider":"claude","label":"Claude","remoteSignIn":"terminal","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-haiku-4-5","displayName":"Claude Haiku 4.5"},{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
       {"provider":"codex","label":"Codex","remoteSignIn":"device","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
       {"provider":"qwen","label":"Qwen","remoteSignIn":"api_key","defaultModelId":"qwen/qwen3-coder","models":[{"id":"qwen/qwen3-coder","displayName":"Qwen3 Coder"}]},
       {"provider":"antigravity","label":"Antigravity","remoteSignIn":"desktop","defaultModelId":"antigravity/gemini-3-pro","models":[{"id":"antigravity/gemini-3-pro","displayName":"Gemini 3 Pro"}]}
@@ -185,7 +185,7 @@ enum CloudNoComputerFixtureData {
   static var freeCatalog: CloudModelCatalog {
     decode(#"""
     {"providers":[
-      {"provider":"claude","label":"Claude","remoteSignIn":"url_paste","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
+      {"provider":"claude","label":"Claude","remoteSignIn":"terminal","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
       {"provider":"codex","label":"Codex","remoteSignIn":"device","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
       {"provider":"opencode","label":"OpenCode","remoteSignIn":"api_key","defaultModelId":"opencode/opencode/big-pickle","models":[
         {"id":"opencode/ade-free/deepseek-v4.1-flash-1214","displayName":"DeepSeek V4.1 Flash 1214","free":{"source":"ade-free","badge":"ad-supported"}},
@@ -211,7 +211,7 @@ enum CloudNoComputerFixtureData {
       fields = #""state":"failed","error":"GitHub refused the clone: the repository is private and the computer has no access.""#
     default:
       stages = #"[{"id":"computer","status":"done"},{"id":"join","status":"done"},{"id":"clone","status":"done"}]"#
-      fields = #""state":"waiting_for_sign_in","signIn":{"provider":"claude","label":"Claude","kind":"url_paste","jobId":"j1","url":"https://example.com/sign-in/fake","needsPastedCode":true}"#
+      fields = #""state":"waiting_for_sign_in","signIn":{"provider":"claude","label":"Claude","kind":"terminal"}"#
     }
     let record = #"{"launchId":"l_\#(state)",\#(fields),"projectOrigin":"github.com/octocat/hello-world","laneName":"\#(laneName)","instanceId":"i_\#(state)"\#(recordExtra),"stages":\#(stages),"request":{"chat":{"provider":"claude","modelId":"anthropic/claude-sonnet-4-5","prompt":"Fix the README typo"}}}"#
     return AccountCloudLaunchStore.Entry(
@@ -228,7 +228,7 @@ enum CloudNoComputerFixtureData {
 }
 
 /// The first provider sign-in of a cloud start (`duo-cloud-sign-in-<variant>`),
-/// each with a fake link and a fake code: `claude` (every way out, nothing
+/// `claude` (private terminal, every way out, nothing
 /// charged), `devin` (a changed page, a Medium computer's charge), `device`,
 /// `api_key`, `old` (an older server: no new field), `ended` (failed in the
 /// step, with the end note) on the launch card; `checking`, `refused` and
@@ -237,14 +237,16 @@ enum CloudNoComputerFixtureData {
 private enum CloudSignInFixture {
   @MainActor
   static func view(_ variant: String) -> AnyView? {
-    let soon = Date().timeIntervalSince1970 * 1000 + 30 * 60_000 + 30_000
+    let soon = Date().timeIntervalSince1970 * 1000 + 15 * 60_000 + 30_000
     // The server's label for its first free model (`SWITCH_FREE_MODEL`).
     let ways = #""freeModel":{"modelId":"opencode/ade-free/deepseek-v4.1-flash","label":"DeepSeek V4.1 Flash 1017"},"ownComputer":true"#
     let free = #""charge":{"free":true,"sentence":"Nothing is charged if you cancel here."}"#
-    let claude = #"{"provider":"claude","label":"Claude","kind":"url_paste","jobId":"j1","url":"https://example.com/sign-in/fake","needsPastedCode":true,"expiresAt":\#(soon),\#(ways),\#(free)}"#
+    let devin = #"{"provider":"devin","label":"Devin","kind":"url_paste","jobId":"j1","url":"https://example.com/sign-in/fake","needsPastedCode":true,"expiresAt":\#(soon),\#(ways),\#(free)}"#
     switch variant {
     case "claude":
-      return card(signIn: claude, provider: "claude")
+      let deadline = Date().timeIntervalSince1970 * 1000 + 15 * 60_000
+      let terminal = #"{"provider":"claude","label":"Claude","kind":"terminal","expiresAt":\#(deadline),\#(ways),\#(free)}"#
+      return card(signIn: terminal, provider: "claude", cloning: true)
     case "devin":
       return card(signIn: #"{"provider":"devin","label":"Devin","kind":"url_paste","jobId":"j2","url":"https://example.com/sign-in/fake","needsPastedCode":true,"reason":"The sign-in page changed. Open it again.","expiresAt":\#(soon - 12 * 60_000),"charge":{"free":false,"sentence":"This Medium computer uses credits while it waits."}}"#, provider: "devin")
     case "device":
@@ -252,21 +254,21 @@ private enum CloudSignInFixture {
     case "api_key":
       return card(signIn: #"{"provider":"qwen","label":"Qwen","kind":"api_key","signInId":"qwen","reason":"Save your Qwen API key. \#(Brand.cloudName) keeps it for every cloud computer.",\#(free)}"#, provider: "qwen")
     case "old":
-      return card(signIn: #"{"provider":"claude","label":"Claude","kind":"url_paste","jobId":"j1","url":"https://example.com/sign-in/fake","needsPastedCode":true}"#, provider: "claude")
+      return card(signIn: #"{"provider":"devin","label":"Devin","kind":"url_paste","jobId":"j1","url":"https://example.com/sign-in/fake","needsPastedCode":true}"#, provider: "devin")
     case "ended":
       return card(signIn: nil, provider: "claude", fields: #""state":"failed","error":"The sign-in wasn't done in time, so the chat didn't start.","endNote":"Nothing was charged for the wait.""#)
     case "checking":
-      return step(claude, .checking)
+      return step(devin, .checking)
     case "refused":
-      return step(claude, .refused("That code didn't work. Open sign-in again and paste the new code."))
+      return step(devin, .refused("That code didn't work. Open sign-in again and paste the new code."))
     case "accepted":
-      return step(claude, .accepted)
+      return step(devin, .accepted)
     case "consent":
       // "Start with … instead" answered `free_models_consent`, and a fresh
       // account read says no yes yet: the step's own consent sheet.
       let account: CloudPhoneAccount? = try? JSONDecoder().decode(CloudPhoneAccount.self, from: Data(#"{"plan":"free","hours":{"includedMilli":600000,"usedMilli":0,"leftMilli":600000,"percentUsed":0,"state":"none"},"freeModels":{"modelIds":["opencode/ade-free/deepseek-v4.1-flash"],"available":true,"format":"below_reply"}}"#.utf8))
       AccountCloudStore.shared.seedPreview(access: nil, account: account)
-      return step(claude, .idle, consentOpen: true)
+      return step(devin, .idle, consentOpen: true)
     default:
       return nil
     }
@@ -274,16 +276,26 @@ private enum CloudSignInFixture {
 
   /// The launch card, as the chat's page shows it.
   @MainActor
-  private static func card(signIn: String?, provider: String, fields: String? = nil) -> AnyView {
-    let stages = signIn == nil
+  private static func card(signIn: String?, provider: String, fields: String? = nil, cloning: Bool = false) -> AnyView {
+    let stages = cloning
+      ? #"[{"id":"computer","status":"done"},{"id":"join","status":"done"},{"id":"clone","status":"running"},{"id":"sign_in","status":"running"}]"#
+      : signIn == nil
       ? #"[{"id":"computer","status":"done"},{"id":"join","status":"done"},{"id":"clone","status":"done"},{"id":"agent","status":"failed"}]"#
       : #"[{"id":"computer","status":"done"},{"id":"join","status":"done"},{"id":"clone","status":"done"}]"#
-    let state = fields ?? #""state":"waiting_for_sign_in","signIn":\#(signIn ?? "null")"#
+    let state = fields ?? #""state":"\#(cloning ? "joined" : "waiting_for_sign_in")","signIn":\#(signIn ?? "null")"#
     let record = #"{"launchId":"l_sign_in",\#(state),"projectOrigin":"github.com/octocat/hello-world","laneName":"Fix the README typo","instanceId":"i_sign_in","stages":\#(stages),"request":{"chat":{"provider":"\#(provider)","prompt":"Fix the README typo"}}}"#
     let entry = AccountCloudLaunchStore.Entry(
       launchId: "sign-in", origin: "github.com/octocat/hello-world", prompt: "Fix the README typo",
       provider: provider, modelId: nil, record: CloudNoComputerFixtureData.decode(record), startError: nil, body: nil
     )
+    if cloning {
+      AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.catalog, catalogError: nil, entries: [entry])
+      return AnyView(NavigationStack {
+        WorkCloudLaunchPendingScreen(launchId: entry.launchId, onChatReady: { _, _ in .notListed })
+      }
+      .environmentObject(WorkPreviewData.dictationController)
+      .environmentObject(WorkPreviewData.syncService))
+    }
     return AnyView(frame {
       WorkCloudLaunchSetupCard(entry: entry)
     }
@@ -574,7 +586,7 @@ private struct CloudFreeNewChatFixture: View {
     AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.freeCatalog, catalogError: nil, entries: [])
     AccountCloudLaunchStore.shared.noteAccountSignIns(CloudNoComputerFixtureData.decode(#"""
     {"signIns":[{"id":"anthropic","label":"Anthropic API key","providers":["claude"],"method":"key","keyName":"API key","keyUrl":null,"saved":false,"savedAt":null}],
-     "claudePasses":0,"unknown":false,"carried":{"claude":false,"codex":false,"antigravity":false},"carriedOn":{"enabled":true,"providers":{}}}
+     "unknown":false,"carried":{"claude":false,"codex":false,"antigravity":false},"carriedOn":{"enabled":true,"providers":{}}}
     """#), readAt: AccountCloudLaunchStore.shared.signInsStamp())
   }
 

@@ -1,16 +1,16 @@
 import type { OpenProjectBinding } from "../../shared/types";
 import { activeCloudRunnerForChat, adeCloudInstanceIdForBinding } from "./adeCloudLaneIndex";
-import { cloudAccountNow, cloudAccountPhonePricedNow } from "./cloudAccountStore";
+import { cloudAccountGeneration, cloudAccountNow, cloudAccountPhonePricedNow } from "./cloudAccountStore";
 import { cloudPhoneHeldBy } from "./cloudPhoneLive";
 import { noteChatCardAnchor, notePersonActive } from "./sponsoredPresence";
 
 /** Where a person's message counts as Pricing v3's proof: the chat, its cloud computer, the iPhone it holds. */
-export type CloudAdsProofTarget = { sessionId: string | null; instanceId: string | null; phoneId: string | null };
+export type CloudAdsProofTarget = { sessionId: string | null; instanceId: string | null; phoneId: string | null; cli?: boolean };
 
 /**
  * Pricing v3's proof that a person sent a message in a chat that uses DAEX
  * Cloud (`POST /cloud/sponsored/sent`): only from the person's own send in
- * the app (never a CLI, an automation or an outside agent), only for a chat
+ * the app (including a confirmed interactive CLI turn), only for a chat
  * on a cloud computer or holding the cloud iPhone, and only while the account
  * has `pricing` (read at the send, never remembered). Account level, no pin:
  * `instanceId` is the chat's own computer. One id per send. Never blocks or
@@ -27,12 +27,25 @@ export function noteCloudAdsSent(target: CloudAdsProofTarget, sessionId: string,
   // No id of the send: nothing a wake's proof or a repeat could match, so no proof.
   if (!messageId || target.sessionId !== sessionId || (!target.instanceId && !target.phoneId)) return;
   if (!cloudAccountNow()?.pricing) return;
-  void window.ade?.cloud?.sponsoredSent?.({
+  const send = () => window.ade?.cloud?.sponsoredSent?.({
+    ...(target.cli ? { cli: true } : {}),
     instanceId: target.instanceId,
     ...(target.phoneId ? { phoneId: target.phoneId } : {}),
     chatId: sessionId,
     messageId,
-  })?.catch(() => undefined);
+  });
+  // The controller and host report independently. Only a CLI whose
+  // confirmation has not landed yet needs a bounded retry.
+  void (async () => {
+    const generation = cloudAccountGeneration();
+    let answer = await send();
+    for (const delay of [500, 2_000]) {
+      if (!target.cli || answer?.reason !== "not_cloud") return;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (generation !== cloudAccountGeneration()) return;
+      answer = await send();
+    }
+  })().catch(() => undefined);
 }
 
 /**

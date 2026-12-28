@@ -2096,6 +2096,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var scheduledWorkPaused: Bool? = nil
   /// Earliest armed, unpaused wake reported by the host. Older hosts omit it.
   var nextWakeAt: String? = nil
+  /// Short human-readable purpose of the earliest armed, unpaused wake. Older hosts omit it.
+  var nextWakePurpose: String? = nil
   /// When the turn-end check (Jev) read the last reply as waiting on the chat's
   /// own work (subagents, CI, a watcher it started). Live only, cleared when the
   /// next turn starts. Older hosts omit it.
@@ -2255,6 +2257,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.scheduledWork == rhs.scheduledWork,
       lhs.scheduledWorkPaused == rhs.scheduledWorkPaused,
       lhs.nextWakeAt == rhs.nextWakeAt,
+      lhs.nextWakePurpose == rhs.nextWakePurpose,
       lhs.awaitingOwnWorkAt == rhs.awaitingOwnWorkAt,
       lhs.autoContinueAtUsageLimit == rhs.autoContinueAtUsageLimit,
       lhs.usageLimitParkedUntil == rhs.usageLimitParkedUntil,
@@ -4263,6 +4266,7 @@ enum AgentChatNoticeKind: String, Codable, Equatable {
   case providerHealth = "provider_health"
   case queueRecovery = "queue_recovery"
   case threadError = "thread_error"
+  case subagentAnswerUnsent = "subagent_answer_unsent"
   case warning
   case error
   case config
@@ -4359,6 +4363,7 @@ func normalizedSystemNoticeKind(from status: String?) -> AgentChatNoticeKind? {
   case AgentChatNoticeKind.ctoContextRefreshed.rawValue: return .ctoContextRefreshed
   case AgentChatNoticeKind.claudeRootFullAccess.rawValue: return .claudeRootFullAccess
   case AgentChatNoticeKind.modelFallback.rawValue: return .modelFallback
+  case AgentChatNoticeKind.subagentAnswerUnsent.rawValue: return .subagentAnswerUnsent
   default: return nil
   }
 }
@@ -5060,6 +5065,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// so `AgentChatEvent.userMessage` does not grow. A scene reads it: only a
   /// message the reader wrote answers a scene.
   var userMessageWrittenByAde: Bool = false
+  /// A child result carries its own turn id. Keep the enclosing wake on the parent too.
+  var userMessageTurnId: String? = nil
+  /// The host can name the same generated result after any provider tool.
+  var isGeneratedMedia = false
   /// True for a `user_message` that DAEX or another agent put in the chat: its
   /// queued form is not the person's (`derivePendingWorkSteers`).
   var userMessageIsAutomatic: Bool = false
@@ -5471,6 +5480,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     isLegacySubagentCompletedFrame = rawEvent?.type == "subagent.completed"
     stopSource = rawEvent?.stopSource
     stopReason = rawEvent?.stopReason
+    userMessageTurnId = rawEvent?.type == "user_message" ? rawEvent?.turnId : nil
+    isGeneratedMedia = rawEvent?.type == "generated_media"
     userMessageWrittenByAde = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAdeAuthor == true
     userMessageIsAutomatic = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAutomatic == true
     userMessageFromSideChat = rawEvent?.type == "user_message" && rawEvent?.metadataMarksSideChat == true
@@ -6855,7 +6866,10 @@ extension AgentChatEvent {
       // A PR Watch / Ship wake: ADE wrote this message, not the user. It shows
       // as its card, with the exact text the agent read folded underneath.
       let wakeContainer = try? container.decodeIfPresent(AgentChatPrWatchWakeContainer.self, forKey: .metadata)
-      if let wakeCard = wakeContainer?.prWatchWake?.card ?? wakeContainer?.terminalWatchWake?.card {
+      if var wakeCard = wakeContainer?.prWatchWake?.card ?? wakeContainer?.terminalWatchWake?.card {
+        // The enclosing message identifies the turn that this watch woke.
+        // Keep it when converting to a card, as the saved transcript does.
+        wakeCard.turnId = eventTurnId ?? wakeCard.turnId
         var card = makeWorkAdeCardModel(from: wakeCard)
         card.wakeText = text
         self = .adeCard(card: card)
@@ -8088,6 +8102,7 @@ struct AgentChatModelInfo: Codable, Equatable, Identifiable {
   var retiringNote: String? = nil
   /// Who supplies a Copilot custom model ("Contoso · Azure OpenAI").
   var copilotCustomSource: String? = nil
+  var credentialId: String? = nil
 }
 
 /// One Copilot Auto profile as the account's Copilot reports it (desktop
@@ -8635,6 +8650,7 @@ struct ComputerUseArtifactReviewMetadata: Codable, Equatable {
 }
 
 struct TerminalResumeLaunchConfig: Codable, Equatable {
+  var instanceId: String? = nil
   var permissionMode: String?
   var claudePermissionMode: String?
   var codexApprovalPolicy: String?
@@ -8643,6 +8659,7 @@ struct TerminalResumeLaunchConfig: Codable, Equatable {
 }
 
 struct TerminalResumeMetadata: Codable, Equatable {
+  var instanceId: String? = nil
   var provider: String
   var targetKind: String
   var targetId: String?
@@ -8703,6 +8720,7 @@ struct TerminalSpawnLineage: Codable, Equatable {
 /// Why a tracked agent CLI waits on its sign-in (desktop `TerminalSignInNeed`).
 /// Only what the row needs; extra fields are ignored.
 struct TerminalSignInNeed: Codable, Equatable {
+  var since: String? = nil
   var provider: String? = nil
   /// `no-login`, `signed-out-screen` or `refused`.
   var reason: String? = nil
@@ -9256,6 +9274,8 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// `AgentChatSessionSummary` / `RemoteRosterChat` so cross-machine rows keep
   /// pending/overdue wake state even when `chatSummaries[id]` is nil.
   var nextWakeAt: String? = nil
+  /// Short human-readable purpose of the next scheduled wake, when known. Older hosts omit it.
+  var nextWakePurpose: String? = nil
   /// When the turn-end check (Jev) read the last reply as waiting on the chat's
   /// own work. Mirrored from `AgentChatSessionSummary` / `RemoteRosterChat`.
   var awaitingOwnWorkAt: String? = nil
@@ -9365,6 +9385,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.toolUse == rhs.toolUse,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
       lhs.nextWakeAt == rhs.nextWakeAt,
+      lhs.nextWakePurpose == rhs.nextWakePurpose,
       lhs.awaitingOwnWorkAt == rhs.awaitingOwnWorkAt,
       lhs.turnOpenWorkCount == rhs.turnOpenWorkCount,
       lhs.launchRail == rhs.launchRail,
@@ -9446,6 +9467,7 @@ extension TerminalSessionSummary {
     case toolUse
     case currentTurnStartedAt
     case nextWakeAt
+    case nextWakePurpose
     case awaitingOwnWorkAt
     case turnOpenWorkCount
   }
@@ -9525,6 +9547,7 @@ extension TerminalSessionSummary {
     toolUse = try? container.decodeIfPresent([SessionToolUse].self, forKey: .toolUse)
     currentTurnStartedAt = try? container.decodeIfPresent(String.self, forKey: .currentTurnStartedAt)
     nextWakeAt = try? container.decodeIfPresent(String.self, forKey: .nextWakeAt)
+    nextWakePurpose = try? container.decodeIfPresent(String.self, forKey: .nextWakePurpose)
     awaitingOwnWorkAt = try? container.decodeIfPresent(String.self, forKey: .awaitingOwnWorkAt)
     turnOpenWorkCount = try? container.decodeIfPresent(Int.self, forKey: .turnOpenWorkCount)
   }
@@ -10268,6 +10291,7 @@ struct TerminalScreenSnapshot: Codable, Equatable {
 }
 
 struct TerminalSnapshot: Codable, Equatable {
+  var cliAdTurn: TerminalCliTurn?
   var sessionId: String
   var transcript: String
   var status: String?
@@ -13261,8 +13285,12 @@ enum WorkCliTypeOutcome: Equatable {
 /// The `chat.typeIntoCli` arguments. `clientMessageId` names one message: a
 /// send repeated after a lost answer carries the same id, and the computer
 /// types the message once (it keeps typed and queued answers by this id).
-func workCliTypeArgs(sessionId: String, text: String, clientMessageId: String) -> [String: Any] {
-  ["sessionId": sessionId, "text": text, "holdUntilFree": true, "clientMessageId": clientMessageId]
+func workCliTypeArgs(
+  sessionId: String, text: String, attachments: [AgentChatFileRef] = [], clientMessageId: String
+) -> [String: Any] {
+  var args: [String: Any] = ["sessionId": sessionId, "text": text, "holdUntilFree": true, "clientMessageId": clientMessageId]
+  if !attachments.isEmpty { args["attachments"] = chatAttachmentArgs(attachments) }
+  return args
 }
 
 /// Reads the host's `{ outcome }` answer, or the offline queue's `{ queued }`.

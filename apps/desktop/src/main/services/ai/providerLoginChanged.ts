@@ -19,7 +19,7 @@ import { clearDroidCliModelsCache } from "../chat/droidModelsDiscovery";
 import { invalidateCliAuthStatusCache } from "./authDetector";
 import { resetAcpAuthProbeCache } from "./acpAuthProbe";
 import { resetProviderRuntimeHealth, type ProviderRuntimeHealthProvider } from "./providerRuntimeHealth";
-import { invalidateCachedClaudeCredentials } from "./providerCredentialSources";
+import { clearKeptKeychainAnswers } from "./providerCredentialSources";
 import { clearProviderAccountCache } from "../usage/providerAccountIdentity";
 import { restartProviderRuntimesWhenIdle, type ProviderLoginRestartOptions } from "../providerLogins/providerLoginHooks";
 
@@ -95,7 +95,7 @@ export function noteProviderLoginChanged(
   const id = provider.trim().toLowerCase();
   invalidateCliAuthStatusCache();
   if (isRuntimeHealthProvider(id)) resetProviderRuntimeHealth(id);
-  if (id === "claude") invalidateCachedClaudeCredentials();
+  if (id === "claude") clearKeptKeychainAnswers();
   if (id === "claude" || id === "codex") clearProviderAccountCache();
   if (isAcpProvider(id)) resetAcpAuthProbeCache(id);
   if (id === "antigravity") {

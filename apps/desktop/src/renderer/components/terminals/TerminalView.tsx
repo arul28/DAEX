@@ -4407,12 +4407,8 @@ export function TerminalView({
       data-ade-terminal-visible={isVisible ? "true" : "false"}
       data-ade-terminal-active={isActive ? "true" : "false"}
       data-ade-terminal-session-id={sessionId}
-      className={cn(
-        "relative h-full min-h-0 min-w-0 w-full overflow-hidden rounded-xl bg-surface-recessed",
-        exited == null && "ade-terminal-active-glow shadow-[0_0_12px_-4px_rgba(34,197,94,0.2)]",
-        exited != null && "shadow-card",
-        className
-      )}
+      style={{ backgroundColor: termTheme?.background }}
+      className={cn("relative h-full min-h-0 min-w-0 w-full overflow-hidden", className, "rounded-none")}
     >
       <div ref={containerRef} className="ade-terminal-host h-full w-full m-0 p-0 border-0 overflow-hidden" />
       {inRouter ? (
@@ -4458,4 +4454,36 @@ export function TerminalView({
       ) : null}
     </div>
   );
+}
+
+/** A sign-in has no session, transcript, link handlers, or cached renderer. */
+export function AuthTerminalView({ bind, send, resize }: {
+  bind: (terminal: Terminal | null) => void;
+  send: (data: string) => void;
+  resize: (cols: number, rows: number) => void;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!host.current) return;
+    const term = new Terminal({
+      fontFamily: DEFAULT_TERMINAL_FONT_FAMILY, fontSize: 13, scrollback: 200,
+      theme: { background: "#0B0C0E", foreground: "#F4F4F5", cursor: "#D97757" },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host.current);
+    term.onData(send);
+    term.onResize(({ cols, rows }) => resize(cols, rows));
+    const observer = new ResizeObserver(() => fit.fit());
+    observer.observe(host.current);
+    bind(term);
+    fit.fit();
+    term.focus();
+    return () => {
+      observer.disconnect();
+      bind(null);
+      term.dispose();
+    };
+  }, [bind, resize, send]);
+  return <div className="ade-sis-claude-terminal ph-no-capture" data-ph-mask="" ref={host} />;
 }

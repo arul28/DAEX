@@ -235,6 +235,7 @@ export function projectChatOntoSession(
     ...session,
     currentTurnStartedAt: chat.currentTurnStartedAt ?? null,
     nextWakeAt: chat.nextWakeAt,
+    ...(chat.nextWakePurpose ? { nextWakePurpose: chat.nextWakePurpose } : {}),
     ...(chat.activePrWatch ? { activePrWatch: chat.activePrWatch } : {}),
     ...(chat.awaitingOwnWorkAt ? { awaitingOwnWorkAt: chat.awaitingOwnWorkAt } : {}),
     usageLimitParkedUntil: chat.usageLimitParkedUntil ?? null,

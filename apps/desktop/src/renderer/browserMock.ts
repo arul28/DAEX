@@ -1,6 +1,7 @@
 import type { AdeCardDevicePick } from "../shared/adeCard";
 import type { DevicePickKind, DevicePickPlace, DevicePickScope } from "../shared/devicePicks";
-import type { AgentChatEventEnvelope } from "../shared/types";
+import type { AgentChatEventEnvelope, PendingInputRequest } from "../shared/types";
+import { isTrackedAgentCliToolType } from "../shared/types/sessions";
 import { BRAND } from "../shared/brand";
 import { emptyAppStoreConnectStatus } from "../shared/appStoreConnect";
 import { APPLE_PLAN_PREF_SLOTS } from "../shared/applePlan";
@@ -106,7 +107,7 @@ import {
   type ChatThreadCommentCreateArgs,
   type ChatThreadCommentUpdateArgs,
 } from "../shared/threadComments";
-import { chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, toQueuedMessage } from "../shared/chatLaunch";
+import { buildLaneSetupCard, chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, toQueuedMessage } from "../shared/chatLaunch";
 // The fixture must demo the link the product actually opens, so it reads the
 // same source the host stamps onto every snapshot.
 import { usageProviderAccountUrl } from "../shared/types/usage";
@@ -207,6 +208,7 @@ import {
 import { createMockExternalSessionsApi } from "./browserMockExternalSessions";
 import { applyBrowserMockToolsPane } from "./browserMockToolsPane";
 import { applyBrowserMockToolUse } from "./browserMockToolUse";
+import { applyBrowserMockDeleteUx } from "./browserMockDeleteUx";
 import { attachBrowserRuntimeBridge } from "./browserRuntimeBridge";
 import { rendererPlatformAttribute } from "./lib/platform";
 import { applyHostedWebZoom } from "./lib/webZoom";
@@ -230,6 +232,7 @@ import { markPrivacyPolicyNoticeSeen } from "./lib/privacyPolicyNotice";
 import { markUnaskedShown } from "./onboarding/unaskedBudget";
 import { MOCK_STREAM_URL, createMockAndroidEmulator } from "./browserMockAndroid";
 import { createMockMacScreen } from "./browserMockMacScreen";
+import { mockClaudeAuthTerminals, mockClaudeChatId, mockClaudeLaunch, mockClaudeLaunchSnapshot, mockClaudePreview } from "./browserMockClaudeAuth";
 import { MOCK_PROMO_MILLI, applyBrowserMockCloud } from "./browserMockCloud";
 import { applyBrowserMockGithubConnect } from "./browserMockGithubConnect";
 import { applyBrowserMockProjectFlows } from "./browserMockProjectFlows";
@@ -1404,7 +1407,7 @@ const adeDbSnapshotByPath = import.meta.glob<any>(
 
 const ADE_DB_SNAPSHOT =
   adeDbSnapshotByPath["./browser-mock-ade-snapshot.generated.json"] ?? null;
-const USE_ADE_DB_SNAPSHOT = Boolean(ADE_DB_SNAPSHOT?.project);
+const USE_ADE_DB_SNAPSHOT = !mockClaudePreview && Boolean(ADE_DB_SNAPSHOT?.project);
 /**
  * The public demo (`scripts/demo/build-demo-snapshot.mjs`) marks its snapshot
  * `demo: true`. The preview then starts like a real, settled install: no
@@ -2038,6 +2041,7 @@ const MOCK_ASC_APPS = [
 
 const MOCK_APP_STORE_MULTI_TEAM = browserMockFlag("mockAppStoreMultiTeam");
 let mockAppStoreCardResolved = false;
+const answeredCliCards = new Set<string>();
 
 /**
  * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5,
@@ -2343,6 +2347,10 @@ async function browserMockConnectMachine(machineKey: string): Promise<any> {
   }
   if (machineKey === BROWSER_MOCK_REMOTE_WORK_MACHINE_KEY) {
     return { ok: true, address: { kind: "remote", machineKey, targetId: BROWSER_MOCK_REMOTE_WORK_TARGET_ID, name: "MacBook Pro (97)" } };
+  }
+  const lane = mockCloudLaneTargets().find(target => target.pairedMachine.machineKey === machineKey);
+  if (lane) {
+    return { ok: true, address: { kind: "remote", machineKey, targetId: lane.id, name: BRAND.CLOUD_NAME, hostname: lane.hostname } };
   }
   if (machineKey === "mk_studio_mac") {
     return { ok: true, address: { kind: "remote", machineKey, targetId: "mock-remote", name: "Studio Mac" } };
@@ -4065,6 +4073,14 @@ const MOCK_SESSIONS: any[] = (browserMockFlag("mockNoChats") ? [] : [
   .map((session) => (browserMockFlag("mockNeedsYou") && session.id === "mock-session-claude-1"
     ? { ...session, attentionRequestedAt: new Date().toISOString() }
     : session));
+if (mockClaudePreview && !MOCK_SESSIONS.some(session => session.id === mockClaudeChatId)) {
+  const template = BUILTIN_MOCK_SESSIONS[0];
+  MOCK_SESSIONS.unshift({
+    ...template, id: mockClaudeChatId, startedAt: new Date().toISOString(),
+    title: "Claude · Checkout redesign", goal: "Review the checkout flow on mobile.",
+    resumeMetadata: { ...template.resumeMetadata, targetId: mockClaudeChatId },
+  });
+}
 const ADE_DB_CHAT_TRANSCRIPTS: Record<
   string,
   { events?: any[]; path?: string | null }
@@ -4279,6 +4295,11 @@ function getBrowserMockReadFilePayload(
     languageId: languageIdForBrowserMockPath(normalized),
     isBinary: false,
   };
+}
+
+function mockTrackedCliSession(sessionId: string) {
+  const session = MOCK_SESSIONS.find((row) => row.id === sessionId);
+  return session?.tracked && isTrackedAgentCliToolType(session.toolType) ? session : null;
 }
 
 function isMockChatToolType(toolType: unknown): boolean {
@@ -5435,7 +5456,7 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
           kind: "structured_question",
           title: card.receipt ?? card.question,
           description: card.receipt ?? card.question,
-          blocking: variant !== "receipt",
+          blocking: key !== "preview" && variant !== "receipt",
           allowsFreeform: false,
           canProceedWithoutAnswer: variant === "receipt",
           turnId: "mock-question-turn",
@@ -6089,7 +6110,7 @@ function setBrowserMockDemoChatRunning(sessionId: string, running: boolean): voi
  * surfaces that list machines can show "ADE Cloud" instead.
  */
 // Read once: the app routes away from the first URL and drops its query.
-const BROWSER_MOCK_CLOUD_LANE_MACHINE = browserMockFlag("mockCloudLaneMachine");
+const BROWSER_MOCK_CLOUD_LANE_MACHINE = mockClaudePreview || browserMockFlag("mockCloudLaneMachine");
 const MOCK_CLOUD_LANE_ORIGIN = "git@github.com:acme-labs/browser-preview.git";
 
 /** The lane and chat the cloud computer of `?mockCloudLaneMachine=1` reports. */
@@ -9792,8 +9813,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         if (BROWSER_MOCK_DEMO && !browserMockFirstRun()) return { ...state, completedAt: state.completedAt ?? new Date().toISOString() };
         // `?mockFirstRun` previews first-run setup on top of the gate.
         if (browserMockFirstRun()) return { ...state, completedAt: null, dismissedAt: null };
-        // The gate's previews and the ADE Cloud dashboard preview (`?mockCloud=`) skip the welcome.
-        return (browserMockGateState() || browserMockFlag("mockCloud")) && !state.completedAt && !state.dismissedAt
+        // The gate's previews and preview scenarios (`?mockCloud=`, `?mockDeleteUx=`) skip the welcome.
+        return (browserMockGateState() || browserMockFlag("mockCloud") || browserMockFlag("mockDeleteUx")) && !state.completedAt && !state.dismissedAt
           ? { ...state, dismissedAt: new Date().toISOString() }
           : state;
       },
@@ -10318,7 +10339,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           connectedAt: Date.now(),
           // The Studio froze just before this reconnect (from its hello).
           // `?mockHealthyMachines` leaves the freeze out.
-          ...(browserMockFlag("mockHealthyMachines")
+          ...(mockClaudePreview || browserMockFlag("mockHealthyMachines")
             ? {}
             : { hostStall: { durationMs: 12_400, endedAt: Date.now() - 2 * 60_000, loadAverage1m: 21.3, cpuCount: 8 } }),
           // ?mockStorageWait: a project folder there waits on a macOS permission prompt.
@@ -11802,10 +11823,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       readTranscriptTail: async (args: any = {}) => {
         const sessionId = String(args?.sessionId ?? "").trim();
-        const lines = getMockChatTranscriptEvents(sessionId).map((entry) =>
-          JSON.stringify(entry),
-        );
-        const raw = lines.join("\n");
+        // xterm hydrates from this tail. CLI cards arrive separately via listPendingInputs.
+        const cli = mockTrackedCliSession(sessionId);
+        const raw = cli
+          ? (cli.lastOutputPreview ?? "")
+          : getMockChatTranscriptEvents(sessionId).map((entry) => JSON.stringify(entry)).join("\n");
         const maxBytes = Number.isFinite(args?.maxBytes)
           ? Math.max(0, Math.floor(args.maxBytes))
           : raw.length;
@@ -12345,6 +12367,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         const session = MOCK_SESSIONS.find((row) => row.id === sessionId);
         return mockAgentChatSummaryFromSession(session) ?? null;
       },
+      listPendingInputs: async ({ sessionId }: { sessionId: string }) => {
+        if (!mockTrackedCliSession(sessionId)) return { requests: [] };
+        const pending = new Map<string, PendingInputRequest>();
+        for (const { event } of browserMockApplePlanCardEvents(sessionId, now) ?? []) {
+          if (event.type === "approval_request" && event.detail?.request) pending.set(event.itemId, event.detail.request);
+          if (event.type === "pending_input_resolved") pending.delete(event.itemId);
+        }
+        return { requests: [...pending.values()].filter((request) => !answeredCliCards.has(`${sessionId}:${request.itemId}`)) };
+      },
       getFallbackChain: async (args: any = {}) => mockFallbackChainView(String(args?.sessionId ?? "")),
       setFallbackChain: async (args: any = {}) => setMockFallbackChain(args),
       create: async (args: any = {}) => createBrowserMockDemoChat(args),
@@ -12375,7 +12406,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         setClaudeOutputStyle: { id: "mock", provider: "claude", claudeOutputStyle: "Default" }, listClaudeSessions: [],
         getClaudeSessionInfo: null, getClaudeSessionMessages: [], getMainTranscript: null, getSubagentTranscript: null,
         getContextUsage: null, rewindFiles: { canRewind: false, filesChanged: [], insertions: 0, deletions: 0, dryRun: true },
-        fileSearch: [], getTurnFileDiff: null, listSubagents: [], listPendingInputs: { requests: [] }, killDroidWorker: undefined,
+        fileSearch: [], getTurnFileDiff: null, listSubagents: [], killDroidWorker: undefined,
         getSessionCapabilities: {
           supportsSubagentInspection: false,
           supportsSubagentControl: false,
@@ -12845,13 +12876,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         browserMockDevicePick = { place, label: chosen?.label ?? place, scope };
         return { sessionId, kind, question: BROWSER_MOCK_DEVICE_QUESTION[kind], current: browserMockDevicePick, places: BROWSER_MOCK_DEVICE_PLACES[kind], scopes: ["chat", "lane", "project", "everywhere"], defaultScope: scope };
       },
-      respondToInput: async (args?: { requestId?: string }) => {
+      respondToInput: async (args?: { requestId?: string; sessionId?: string; itemId?: string }) => {
         const mode = browserMockPendingInputMode();
         if (mode === "slow") {
           await new Promise((resolve) => window.setTimeout(resolve, 4_000));
         } else if (mode === "fail") {
           await new Promise((resolve) => window.setTimeout(resolve, 600));
           throw new Error("Cloud computer failed to wake: connection timed out.");
+        }
+        if (args?.sessionId && args.itemId && mockTrackedCliSession(args.sessionId)) {
+          answeredCliCards.add(`${args.sessionId}:${args.itemId}`);
         }
         if (args?.requestId === "mock-asc-connect-card") {
           mockAppStoreCardResolved = true;
@@ -14003,6 +14037,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         setDataSubscriptions: undefined,
       }),
       ...stubEvents<Ade["pty"]>("onData", "onExit"),
+      ...mockClaudeAuthTerminals(),
       getShellSettings: async () => ({ ...MOCK_TERMINAL_SHELL_SETTINGS }),
       setDefaultShell: async (args: { shellId?: string | null } | null | undefined) => {
         MOCK_TERMINAL_SHELL_SETTINGS.defaultShellId = args?.shellId ?? null;
@@ -15278,6 +15313,21 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockConnectCard(w.ade); // `?mockConnect=`: how connecting from the chat card goes
   applyBrowserMockAntigravitySignIn(w.ade); // `?mockAntigravitySignIn=`: the Antigravity sign-in states
   applyBrowserMockTrackers(w.ade); // `?mockTracker=`: states of the Linear and Jira pages
+  if (mockClaudePreview) {
+    const url = new URL(window.location.href);
+    if (mockClaudeLaunch) {
+      const launch = mockClaudeLaunchSnapshot();
+      browserMockChatLaunches.set(launch.launchId, launch);
+      // CLI launches have no synthetic chat row. Show the same lane setup
+      // event a parent chat gets, backed by the live launch in chatLaunch.list.
+      browserMockSentEvents.set(mockClaudeChatId, [{
+        sessionId: mockClaudeChatId, timestamp: launch.startedAt,
+        event: { type: "ade_card", ...buildLaneSetupCard(launch, Date.now()) },
+      }]);
+    }
+    url.searchParams.set("sessionId", mockClaudeChatId);
+    window.history.replaceState(window.history.state, "", url);
+  }
   applyBrowserMockCloud(w.ade, MOCK_SESSIONS); // `?mockCloud=`: the ADE Cloud dashboard
   applyBrowserMockUpstream(w.ade); // `&mockUpstream=`: DAEX Upstream
   applyBrowserMockGithubConnect(w.ade); // `?mockGithubConnect=`: Connect GitHub and its repositories
@@ -15289,6 +15339,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockToolsPane(w.ade, { sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
   // `?mockToolUse=`: the tools each session uses now (row, chat and CLI header marks).
   applyBrowserMockToolUse(w.ade, { sessions: MOCK_SESSIONS });
+  applyBrowserMockDeleteUx(w.ade, { lanes: MOCK_LANES, sessions: MOCK_SESSIONS }); // `?mockDeleteUx=1`: synthetic delete/manage UX fixture
   void attachBrowserRuntimeBridge();
   if (browserMockBrainDownScenario() === "updating") {
     // After the mock project has opened; that open clears transition errors.

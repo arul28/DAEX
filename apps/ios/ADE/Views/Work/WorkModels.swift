@@ -95,6 +95,7 @@ enum WorkToolCardStatus: String, Equatable {
 }
 
 struct WorkToolCardModel: Identifiable, Hashable {
+  var isGeneratedMedia = false
   let id: String
   let toolName: String
   let status: WorkToolCardStatus
@@ -287,7 +288,7 @@ struct WorkPendingApprovalModel: Identifiable, Equatable {
   var title: String? = nil
   /// The agent card descriptor (`providerMetadata.agentCard`): any provider's
   /// tool, command or file approval, or an MCP sign-in link, drawn on the
-  /// agent card frame. Nil on an older host: the strip above.
+  /// agent card frame. Older requests use a display-only fallback.
   var agentCard: WorkAgentCardModel? = nil
   var singleUseApproval: WorkSingleUseApproval? = nil
 }
@@ -481,6 +482,22 @@ struct WorkConnectCardModel: Hashable {
   let staysOnComputer: Bool
 }
 
+/// Resolved by the owning session, launch or card action, never by answering a question.
+enum WorkPendingSessionCard: Equatable {
+  case openSession(String)
+  case signIn(Launch)
+  case display(WorkAdeCardModel)
+  case unavailable
+
+  struct Launch: Decodable, Equatable {
+    let launchId: String
+    let instanceId: String?
+    let machineKey: String?
+    let laneName: String?
+    let signIn: CloudLaunchSignIn
+  }
+}
+
 struct WorkPendingQuestionModel: Identifiable, Hashable {
   let id: String
   var questions: [WorkPendingQuestion]
@@ -495,7 +512,7 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   /// render "{Provider} asks" and tint per-provider. Optional because some
   /// legacy `structured_question` envelopes don't carry it.
   var source: String? = nil
-  /// Codex `isBlocking: false` steering. Missing/true locks the composer.
+  /// A non-blocking question leaves the composer available. Older hosts default to blocking.
   var blocking: Bool = true
   /// The host marked this card throw-away-able (`providerMetadata.dismissible`).
   ///
@@ -507,6 +524,7 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var isCloudApproval: Bool = false
   /// Native DAEX Cloud approval card metadata, when present.
   var cloudLaneApproval: WorkCloudLaneApprovalCardModel? = nil
+  var claudeCloudSignIn: [String: String]? = nil
   /// The Apple plan card (`providerMetadata.applePlanChoice`), when present.
   var applePlanCard: WorkApplePlanCardModel? = nil
   /// A scout's texting setup card (`providerMetadata.scoutTextingRequest`), when present.
@@ -649,6 +667,13 @@ func workCardAskerName(_ scout: CtoBotAvatarContext?, provider: String?) -> Stri
   return workChatSurfaceProviderName(provider)
 }
 
+/// Approval and Apple Plan cards share the same attribution in both header sizes.
+func workCardAskerLine(_ scout: CtoBotAvatarContext?, provider: String?) -> String {
+  let name = workCardAskerName(scout, provider: provider)
+  if (scout?.name ?? "").isEmpty && name == "Agent" { return "Your agent asks" }
+  return "\(name) asks"
+}
+
 func workModelHandoffNoticeMessage(fromProvider: String, toProvider: String) -> String {
   let from = workChatSurfaceProviderName(fromProvider)
   let to = workChatSurfaceProviderName(toProvider)
@@ -697,14 +722,22 @@ func workCombineSteeringInput(session: Bool?, chatSummary: Bool?) -> Bool {
 }
 
 extension WorkPendingQuestionModel {
+  /// Apple plans come from the DAEX service. The session identifies the
+  /// requesting agent when the wire source only identifies that service.
+  var askerSource: String? {
+    let source = self.source?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if applePlanCard != nil, let source, ["ade", "daex"].contains(source.lowercased()) { return nil }
+    return source
+  }
+
   /// Header verb shown beside the provider logo: "{Provider} asks".
   var providerHeaderVerb: String {
-    workChatPendingInputHeaderVerb(source: source, fallbackProvider: nil, kind: "question", blocking: blocking)
+    workChatPendingInputHeaderVerb(source: askerSource, fallbackProvider: nil, kind: "question", blocking: blocking)
   }
 
   func providerHeaderVerb(fallbackProvider: String?, scout: CtoBotAvatarContext? = nil) -> String {
     workChatPendingInputHeaderVerb(
-      source: source,
+      source: askerSource,
       fallbackProvider: fallbackProvider,
       kind: "question",
       blocking: blocking,
@@ -2323,22 +2356,24 @@ struct WorkSubagentSelection: Identifiable, Equatable {
 /// dedicated `chat.setSpawnKind` advertise check is the gate.
 func workCanDemoteChatToPeer(
   isChat: Bool,
+  isAgentCli: Bool = false,
   spawnKind: AgentChatSpawnKind?,
   parentSessionId: String?,
   hostSupportsSpawnKindUpdate: Bool
 ) -> Bool {
-  guard hostSupportsSpawnKindUpdate, isChat, spawnKind == .subagent else { return false }
+  guard hostSupportsSpawnKindUpdate, isChat || isAgentCli, spawnKind == .subagent else { return false }
   let parent = parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return !parent.isEmpty
 }
 
 func workCanPromoteChatToSubagent(
   isChat: Bool,
+  isAgentCli: Bool = false,
   spawnKind: AgentChatSpawnKind?,
   parentSessionId: String?,
   hostSupportsSpawnKindUpdate: Bool
 ) -> Bool {
-  guard hostSupportsSpawnKindUpdate, isChat, spawnKind == .peer else { return false }
+  guard hostSupportsSpawnKindUpdate, isChat || isAgentCli, spawnKind == .peer else { return false }
   let parent = parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return !parent.isEmpty
 }
@@ -2447,6 +2482,7 @@ struct WorkChatTimelineSnapshot: Equatable {
   /// The tool card of the call that started the chat's team, once per chat
   /// (desktop's transcript team card): it offers the team board.
   var firstTeamStartToolCardId: String? = nil
+  var leadTurns: WorkLeadTurns? = nil
 
   static let empty = WorkChatTimelineSnapshot(
     signature: 0,
@@ -3027,8 +3063,8 @@ final class WorkArtifactLoadScope {
 
 /// Main-actor coalesced handle for one in-flight proof media load. Individual
 /// callers (e.g. a recycled SwiftUI row) cancel only their own wait without
-/// aborting a sibling view's load; if all waiters leave before network work
-/// starts (still queued behind the concurrency gate), the load cancels early.
+/// aborting a sibling view's load. The last waiter stops the download,
+/// including the remaining slices of an in-progress video.
 @MainActor
 final class WorkArtifactInFlightLoad {
   let token: UUID
@@ -3038,7 +3074,7 @@ final class WorkArtifactInFlightLoad {
   private var task: Task<Void, Never>?
   private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
   private var finished = false
-  private var startedNetworkWork = false
+  var isCancelled: Bool { task?.isCancelled == true }
 
   init(
     token: UUID = UUID(),
@@ -3056,14 +3092,10 @@ final class WorkArtifactInFlightLoad {
     self.task = task
   }
 
-  func markStartedNetworkWork() {
-    startedNetworkWork = true
-  }
-
   func wait() async {
     if finished { return }
     if Task.isCancelled {
-      cancelIfUnusedBeforeNetwork()
+      cancelIfUnused()
       return
     }
     let waiterId = UUID()
@@ -3074,7 +3106,7 @@ final class WorkArtifactInFlightLoad {
           return
         }
         if Task.isCancelled {
-          cancelIfUnusedBeforeNetwork()
+          cancelIfUnused()
           continuation.resume()
           return
         }
@@ -3090,11 +3122,11 @@ final class WorkArtifactInFlightLoad {
   private func cancelWaiter(_ id: UUID) {
     guard let continuation = waiters.removeValue(forKey: id) else { return }
     continuation.resume()
-    cancelIfUnusedBeforeNetwork()
+    cancelIfUnused()
   }
 
-  private func cancelIfUnusedBeforeNetwork() {
-    if waiters.isEmpty, !finished, !startedNetworkWork {
+  private func cancelIfUnused() {
+    if waiters.isEmpty, !finished {
       task?.cancel()
     }
   }
@@ -3179,6 +3211,10 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var textPhase: String? = nil
   /// True for a user message that ADE wrote for the user, not the reader.
   var userMessageWrittenByAde = false
+  /// A child result carries its own turn id. Keep the enclosing wake on the parent too.
+  var userMessageTurnId: String? = nil
+  /// The host can name the same generated result after any provider tool.
+  var isGeneratedMedia = false
   /// True for a user message that DAEX or another agent put in the chat.
   var userMessageIsAutomatic = false
   /// True for a user message a side chat sent to this chat (`metadata.sideChat`).

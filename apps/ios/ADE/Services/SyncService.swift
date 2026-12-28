@@ -6150,10 +6150,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Bumped when an async disk seed populates `githubPrSnapshotCacheByScope`
   /// for the active scope so `PRsTabView` paints cached rows immediately.
   @Published private(set) var githubPrSnapshotCacheRevision: Int = 0
-  /// Serializes compact PR snapshot disk writes against account-reset cleanup
+  /// Serializes Work and PR cache writes against account-reset cleanup
   /// so a queued write from a signed-out account can never recreate or overwrite
   /// a later account's cache file.
-  private final class PrSnapshotDiskWriter: @unchecked Sendable {
+  private final class ConditionalDiskWriter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.ade.ios.pr-snapshot-disk-cache", qos: .utility)
     private let lock = NSLock()
     private var generation: UInt64 = 0
@@ -6175,7 +6175,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       }
     }
 
-    func write(_ saved: SavedGitHubPrSnapshot, to url: URL, expectedGeneration: UInt64) {
+    func remove(_ url: URL) {
+      let expectedGeneration = currentGeneration()
+      queue.async { [weak self] in
+        guard self?.currentGeneration() == expectedGeneration else { return }
+        try? FileManager.default.removeItem(at: url)
+      }
+    }
+
+    func write<Value: Encodable & Sendable>(_ saved: Value, to url: URL, expectedGeneration: UInt64) {
       queue.async { [weak self] in
         guard let self, self.currentGeneration() == expectedGeneration else { return }
         do {
@@ -6184,12 +6192,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           guard self.currentGeneration() == expectedGeneration else { return }
           try data.write(to: url, options: .atomic)
         } catch {
-          syncConnectLog.info("failed to write GitHub PR snapshot cache: \(error.localizedDescription, privacy: .public)")
+          syncConnectLog.info("failed to write conditional cache: \(error.localizedDescription, privacy: .public)")
         }
       }
     }
   }
-  private let prSnapshotDiskWriter = PrSnapshotDiskWriter()
+  private let conditionalDiskWriter = ConditionalDiskWriter()
 
   /// Repo-scoped GitHub PR list shared by the Lanes and Work tabs so a lane (a
   /// branch) can surface a PR opened directly on GitHub — not only PRs mapped
@@ -6619,6 +6627,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// delete leaves that lane out, and one that started after it decides.
   var cloudDeletedLaneTicks: [String: UInt64] = [:]
   var cloudLaneDeleteTick: UInt64 = 0
+  /// Cloud lanes this phone archived or restored on the account, by lane id,
+  /// each on that same clock, until a read that started after it answers.
+  var cloudLaneArchiveEdits: [String: CloudLaneArchiveEdit] = [:]
   /// Names, pins, snoozes and settles this phone put on saved chats, each with
   /// its tick on that same clock: a read that started before one keeps it.
   var cloudSavedChatChanges: [(tick: UInt64, change: CloudSavedChatChange)] = []
@@ -6955,11 +6966,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// reply can apply the same rows again. Saved to a file as well, so a
   /// relaunch can ask conditionally too (`loadSavedWorkSessionsCache`).
   private var workSessionsConditionalCache: (key: String, signature: String, sessions: [TerminalSessionSummary])? {
-    didSet { if !workSessionsCacheIsBeingRead { saveWorkSessionsCache(workSessionsConditionalCache) } }
+    didSet {
+      if let previous = oldValue?.key, previous != workSessionsConditionalCache?.key {
+        workSessionsCacheLoadedKeys.remove(previous)
+      }
+    }
   }
-  /// The list being set came from its file, so it is not written back.
-  private var workSessionsCacheIsBeingRead = false
-  /// Lists whose saved copy was already read this launch (one read per list).
+  /// Avoid repeated lookups of an absent file. Revisit evicted lists on return.
   private var workSessionsCacheLoadedKeys: Set<String> = []
   /// Saved lists read or being read that no request has taken in yet.
   private var savedWorkSessionsReads: [String: SavedWorkSessionsRead] = [:]
@@ -9686,6 +9699,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if wasHydrating { startInitialHydrationTask(for: connectionGeneration) }
       scheduleHostedProjectReconcile(trigger: .hello)
     }
+    resumeCacheRefreshes()
   }
 
   /// The socket serves this phone's project now: what a hello does for a
@@ -15405,8 +15419,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       .appendingPathComponent("ade-conditional-reads", isDirectory: true)
   }
 
-  private func workSessionsCacheURL() -> URL? {
-    guard let key = savedConditionalReadKey("work"), let dir = Self.workSessionsCacheDirectory else { return nil }
+  private func workSessionsCacheURL(cacheKey: String) -> URL? {
+    guard !cacheKey.hasPrefix("|"), let dir = Self.workSessionsCacheDirectory else { return nil }
+    let key = "ade.sync.conditional.work.v1|\(cacheKey)"
     return dir.appendingPathComponent("work-\(DpopKeyService.sha256Hex(key)).json")
   }
 
@@ -15452,13 +15467,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   /// The saved work list named `cacheKey` (the active host and project),
-  /// read once per launch, when memory does not already hold that list.
+  /// read when memory does not already hold that list.
   private func savedWorkSessionsRead(cacheKey: String) -> SavedWorkSessionsRead? {
     guard workSessionsConditionalCache?.key != cacheKey,
           !workSessionsCacheLoadedKeys.contains(cacheKey)
     else { return nil }
     if let read = savedWorkSessionsReads[cacheKey] { return read }
-    guard let url = workSessionsCacheURL() else { return nil }
+    guard let url = workSessionsCacheURL(cacheKey: cacheKey) else { return nil }
     let read = SavedWorkSessionsRead(url: url)
     savedWorkSessionsReads[cacheKey] = read
     return read
@@ -15475,9 +15490,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     savedWorkSessionsReads[cacheKey] = nil
     workSessionsCacheLoadedKeys.insert(cacheKey)
     guard let saved, saved.key == cacheKey, workSessionsConditionalCache?.key != cacheKey else { return }
-    workSessionsCacheIsBeingRead = true
     workSessionsConditionalCache = (key: saved.key, signature: saved.signature, sessions: saved.sessions)
-    workSessionsCacheIsBeingRead = false
   }
 
   private func forgetWorkSessionsCache() {
@@ -15486,21 +15499,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     savedWorkSessionsReads = [:]
   }
 
-  private func saveWorkSessionsCache(_ cache: (key: String, signature: String, sessions: [TerminalSessionSummary])?) {
-    guard let url = workSessionsCacheURL() else { return }
-    guard let cache else {
-      try? FileManager.default.removeItem(at: url)
+  private func saveWorkSessionsCache(key: String, signature: String?, sessions: [TerminalSessionSummary]) {
+    savedWorkSessionsReads[key] = nil
+    workSessionsConditionalCache = signature.map { (key: key, signature: $0, sessions: sessions) }
+    guard let url = workSessionsCacheURL(cacheKey: key) else { return }
+    guard let signature else {
+      conditionalDiskWriter.remove(url)
       return
     }
-    let saved = SavedWorkSessions(key: cache.key, signature: cache.signature, sessions: cache.sessions)
-    // Only the writer makes the folder, and only here: an account reset
-    // deletes it, so a write already on its way fails instead of saving the
-    // old account's list again.
-    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    Task.detached(priority: .utility) {
-      guard let data = try? JSONEncoder().encode(saved) else { return }
-      try? data.write(to: url, options: .atomic)
-    }
+    let saved = SavedWorkSessions(key: key, signature: signature, sessions: sessions)
+    conditionalDiskWriter.write(saved, to: url, expectedGeneration: conditionalDiskWriter.currentGeneration())
   }
 
   /// `work.listSessions` arguments and the cache key of the list they name,
@@ -15629,12 +15637,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
               removedIds: delta["removedIds"] as? [String] ?? [],
               order: delta["order"] as? [String]
             )
-            workSessionsConditionalCache = (key: cacheKey, signature: signature, sessions: sessions)
+            saveWorkSessionsCache(key: cacheKey, signature: signature, sessions: sessions)
           } else {
             // "Not modified" or a delta for a list this app no longer holds (a
             // concurrent refresh replaced it): ask once more without a
             // signature, which always answers with the full list.
-            workSessionsConditionalCache = nil
+            saveWorkSessionsCache(key: cacheKey, signature: nil, sessions: [])
             let fullRaw = try await sendCommand(
               action: "work.listSessions",
               args: [
@@ -15658,9 +15666,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
               decoder: decoder
             )
             try requireCurrentHydrationProjectScope(scope)
-            workSessionsConditionalCache = (fullObject?["signature"] as? String).map {
-              (key: cacheKey, signature: $0, sessions: sessions)
-            }
+            saveWorkSessionsCache(key: cacheKey, signature: fullObject?["signature"] as? String, sessions: sessions)
           }
         } else {
           // An object without a list is not an answer to this request: it
@@ -15673,12 +15679,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
             decoder: decoder
           )
           try requireCurrentHydrationProjectScope(scope)
-          workSessionsConditionalCache = signature.map { (key: cacheKey, signature: $0, sessions: sessions) }
+          saveWorkSessionsCache(key: cacheKey, signature: signature, sessions: sessions)
         }
       } else {
         sessions = try await decodeHydrationPayloadOffMain(raw, as: [TerminalSessionSummary].self, domainLabel: "work session", decoder: decoder)
         try requireCurrentHydrationProjectScope(scope)
-        workSessionsConditionalCache = nil
+        saveWorkSessionsCache(key: cacheKey, signature: nil, sessions: [])
       }
       // The decode above runs off the main actor; the project may have changed.
       try requireCurrentHydrationProjectScope(scope)
@@ -16974,11 +16980,25 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   func fetchLanes(includeArchived: Bool = false) async throws -> [LaneSummary] {
-    await readDatabaseOffMain { $0.fetchLanes(includeArchived: includeArchived) }
+    guard accountDecidesWorkspaceArchive else {
+      return await readDatabaseOffMain { $0.fetchLanes(includeArchived: includeArchived) }
+    }
+    return await readDatabaseOffMain { $0.fetchLanes(includeArchived: true) }
+      .map(withAccountArchive)
+      .filter { includeArchived || $0.archivedAt == nil }
   }
 
   func fetchLaneListSnapshots(includeArchived: Bool = true) async throws -> [LaneListSnapshot] {
-    await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: includeArchived) }
+    guard accountDecidesWorkspaceArchive else {
+      return await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: includeArchived) }
+    }
+    return await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: true) }
+      .map { snapshot in
+        var next = snapshot
+        next.lane = withAccountArchive(snapshot.lane)
+        return next
+      }
+      .filter { includeArchived || $0.lane.archivedAt == nil }
   }
 
   /// Each request names the exact checkout. The signature belongs to the
@@ -17192,6 +17212,39 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// All lane ids in the workspace owner's open project (archived included).
   func localLaneIds() -> [String] {
     database.fetchLaneIds()
+  }
+
+  /// Visible live chats in a lane (mirrors desktop `laneVisibleChats`), reading the open
+  /// machine's local DB or remote fleet roster for the lane's computer.
+  func laneDeleteVisibleChats(for laneId: String, at place: SyncPlace?) -> [TerminalSessionSummary] {
+    let rawLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    let isOpen = place.map { $0.isSame(as: openProjectPlace) } ?? (workParseRemoteLaneId(laneId) == nil)
+    let source: [TerminalSessionSummary]
+    if isOpen {
+      source = localSessions().filter { $0.laneId == rawLaneId }
+    } else if let machineKey = place?.machineKey ?? workParseRemoteLaneId(laneId)?.machineKey {
+      let projects = machineKey == workspaceMachineKey
+        ? rosterProjectsIncludingOlderChats
+        : ((machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? []))
+          .first { $0.machineKey == machineKey }?.projects ?? []
+      let targetProjectId = place?.projectId ?? workParseRemoteLaneId(laneId)?.checkoutProjectId
+      source = projects
+        .filter { targetProjectId == nil || $0.projectId == targetProjectId }
+        .flatMap(\.chats)
+        .filter { $0.laneId == rawLaneId }
+        .map { $0.asTerminalSessionSummary(laneName: rawLaneId) }
+    } else {
+      source = []
+    }
+    let sideChats = Set(source.compactMap { nonEmptyTrimmed($0.sideChatSessionId) })
+    var seen = Set<String>()
+    return source.filter { session in
+      guard session.archivedAt == nil else { return false }
+      let owner = nonEmptyTrimmed(session.chatSessionId)
+      return (owner == nil || owner == session.id)
+        && !sideChats.contains(session.id)
+        && seen.insert(session.id).inserted
+    }
   }
 
   /// The open project's lanes on this phone, archived ones included.
@@ -19692,7 +19745,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     prsTabVisitedProjectId = nil
     deferredPrHydrationConnectionGeneration = nil
     deferredPrHistoryProjectId = nil
-    prSnapshotDiskWriter.invalidateAndRemoveDirectory(Self.workSessionsCacheDirectory)
+    conditionalDiskWriter.invalidateAndRemoveDirectory(Self.workSessionsCacheDirectory)
   }
 
   private func applyLaneGithubPrItems(
@@ -19752,8 +19805,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if persist, let url = githubPrSnapshotCacheURL(for: scopeKey) {
       let compact = Self.compactPersistedGitHubPrSnapshot(merged)
       let saved = SavedGitHubPrSnapshot(key: scopeKey, snapshot: compact)
-      let writeGeneration = prSnapshotDiskWriter.currentGeneration()
-      prSnapshotDiskWriter.write(saved, to: url, expectedGeneration: writeGeneration)
+      let writeGeneration = conditionalDiskWriter.currentGeneration()
+      conditionalDiskWriter.write(saved, to: url, expectedGeneration: writeGeneration)
     }
   }
 
@@ -21862,12 +21915,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// A message for a running agent CLI. The host types it only at a free
   /// prompt: a busy CLI keeps it there until its turn ends (`held`). Offline,
   /// the command is queued here and goes out when the machine reconnects.
-  func typeIntoCli(sessionId: String, text: String, clientMessageId: String) async throws -> WorkCliTypeOutcome {
+  func typeIntoCli(sessionId: String, text: String, attachments: [AgentChatFileRef] = [], clientMessageId: String) async throws -> WorkCliTypeOutcome {
     try requireInvokableRemoteAction("chat.typeIntoCli")
     let scope = chatCommandScope(for: sessionId)
     let response = try await sendCommand(
       action: "chat.typeIntoCli",
-      args: workCliTypeArgs(sessionId: sessionId, text: text, clientMessageId: clientMessageId),
+      args: workCliTypeArgs(sessionId: sessionId, text: text, attachments: attachments, clientMessageId: clientMessageId),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
@@ -22151,6 +22204,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     deleteRemoteBranch: Bool = false,
     remoteName: String = "origin",
     force: Bool = false,
+    /// When true, allow deleting even when a different branch is currently checked out.
+    allowBranchMismatch: Bool = false,
+    /// Additional local branches touched by this lane to delete alongside its primary branch.
+    extraLocalBranches: [String] = [],
+    /// Additional remote branches on `remoteName` to delete alongside its primary branch.
+    extraRemoteBranches: [String] = [],
     /// The branch and the remote commit that the person saw. An older computer ignores them.
     expectedBranch: String? = nil,
     expectedRemoteCommit: String? = nil,
@@ -22180,7 +22239,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       "remoteName": remoteName,
       "force": force,
     ]
-    if let expectedBranch { args["expectedBranch"] = expectedBranch }
+    if allowBranchMismatch { args["allowBranchMismatch"] = true }
+    if !extraLocalBranches.isEmpty { args["extraLocalBranches"] = extraLocalBranches }
+    if !extraRemoteBranches.isEmpty { args["extraRemoteBranches"] = extraRemoteBranches }
+    if let expectedBranch {
+      args["expectedBranch"] = expectedBranch
+      args["expectedBranchRef"] = expectedBranch
+    }
     if let expectedRemoteCommit { args["expectedRemoteCommit"] = expectedRemoteCommit }
     let response = try await sendCommand(
       action: "lanes.delete",
@@ -22391,7 +22456,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     deleteBranch: Bool = true,
     deleteRemoteBranch: Bool = false,
     remoteName: String = "origin",
-    force: Bool = false
+    force: Bool = false,
+    allowBranchMismatch: Bool = false,
+    extraLocalBranches: [String] = [],
+    extraRemoteBranches: [String] = [],
+    expectedBranch: String? = nil,
+    expectedRemoteCommit: String? = nil
   ) -> Bool {
     guard !pendingLaneDeletionIds.contains(laneId) else { return false }
     // A namespaced lane names its own machine and copy, and needs no open project.
@@ -22415,7 +22485,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           deleteBranch: deleteBranch,
           deleteRemoteBranch: deleteRemoteBranch,
           remoteName: remoteName,
-          force: force
+          force: force,
+          allowBranchMismatch: allowBranchMismatch,
+          extraLocalBranches: extraLocalBranches,
+          extraRemoteBranches: extraRemoteBranches,
+          expectedBranch: expectedBranch,
+          expectedRemoteCommit: expectedRemoteCommit
         )
       } catch {
         self.laneDeletionFailure = LaneDeletionFailure(
@@ -25135,6 +25210,20 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
+  /// CLI cards live only in the host process. Never persist a response
+  /// (possibly a secret) for replay against a later process.
+  func respondToCliInput(_ request: AgentChatRespondToInputRequest) async throws {
+    let scope = chatCommandScope(for: request.sessionId)
+    let result = try await sendCommand(
+      action: "chat.respondToInput",
+      args: try encodedCommandArgs(from: request),
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath,
+      queueWhenOffline: false
+    )
+    try throwIfCommandRefused(result, fallback: "Couldn’t submit the answer.")
+  }
+
   func respondToChatInput(
     sessionId: String,
     itemId: String,
@@ -25204,6 +25293,25 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
+  }
+
+  /// A CLI has lineage but no managed chat. The dedicated command returns
+  /// its lineage projection, whereas chat.updateSession returns a terminal row.
+  func setWorkSessionReporting(_ session: TerminalSessionSummary, reports: Bool, expectedParent: String? = nil) async throws {
+    let kind = reports ? "subagent" : "peer"
+    guard terminalIsAgentCli(session) else {
+      _ = try await updateChatSession(sessionId: session.id, spawnKind: kind)
+      return
+    }
+    guard let parent = expectedParent ?? workOrchestrationParentId(session, summary: nil) else {
+      throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "Refresh this session before changing reporting."])
+    }
+    let scope = chatCommandScope(for: session.id)
+    let result = try await sendCommand(
+      action: "chat.setSpawnKind", args: ["sessionId": session.id, "spawnKind": kind, "expectedParentSessionId": parent],
+      targetProjectId: scope.projectId, targetProjectRootPath: scope.rootPath, queueWhenOffline: false
+    )
+    try throwIfCommandRefused(result, fallback: "Couldn’t change reporting for this session.")
   }
 
   func updateChatSession(
@@ -31624,9 +31732,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     supportsStackLayeredBypass = featureEnabled("prsStackLayeredBypass", "prs_stack_layered_bypass")
     supportsRosterFocus = featureEnabled("rosterFocusV1", "roster_focus_v1")
     servesRoster = featureEnabled("roster")
-    resetCacheRefreshes()
     let previousCacheMode = usesMobileCache
     usesMobileCache = featureEnabled("mobileCacheV1")
+    // A host handoff initiated elsewhere leaves this phone on its checkout.
+    // Keep its dirty lists, including requests the departing host abandoned.
+    resetCacheRefreshes(keepHints: onOpenSocket && previousCacheMode && usesMobileCache
+      && inPlaceProjectSwitch?.accepted != true)
     supportsChangesetAck = !usesMobileCache && featureEnabled("changesetAck", "changeset_ack")
     if onOpenSocket && previousCacheMode != usesMobileCache { startRelayLoop() }
     terminalStream.acknowledgementsEnabled = featureEnabled("terminalInputAck", "terminal_input_ack")
@@ -32443,6 +32554,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     case "terminal_data":
       if let dict = payload as? [String: Any], let sessionId = dict["sessionId"] as? String, let chunk = dict["data"] as? String {
         guard terminalStream.subscribed.contains(sessionId) else { break }
+        if chunk.isEmpty, let turn = TerminalCliTurn.decode(dict) {
+          terminalStream.handlers[sessionId]?(.cliTurn(turn))
+          break
+        }
         handleTerminalDataChunk(sessionId: sessionId, chunk: chunk, endOffset: (dict["offset"] as? NSNumber)?.intValue)
       }
     case "terminal_input_ack":
@@ -32537,6 +32652,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     cacheRefreshTasks.removeAll()
   }
 
+  // A phone can keep its selection while another device moves the host.
+  // Wait for the matching project before consuming a pending refresh.
+  private var canReadHostedCache: Bool {
+    !outboundChangesetsArePaused && hostedProjectIsActive != false
+      && (!isProjectSwitching || socketServesProject(id: activeProjectId, rootPath: activeProjectRootPath))
+  }
+
   // A hint never owns data. Revalidate each affected list independently so a
   // slow PR response cannot delay Work. During a request, subsequent hints set
   // one trailing read. Continuous traffic cannot restart the debounce timer.
@@ -32545,10 +32667,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let tables = Set(batch["tables"] as? [String] ?? [])
     // These hints describe the database served on this socket. An optimistic
     // selection can already show another checkout while the old host drains.
-    guard all || !tables.isEmpty, !outboundChangesetsArePaused,
-          hostedProjectIsActive != false,
-          !isProjectSwitching || socketServesProject(id: activeProjectId, rootPath: activeProjectRootPath)
-    else { return }
+    guard all || !tables.isEmpty, canReadHostedCache else { return }
     if all || tables.contains(where: Self.tableAffectsProofArtifactsProjection) {
       proofArtifactsProjectionRevision += 1
     }
@@ -32577,7 +32696,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   // The Hub suspends network reads. resetCacheRefreshes discards these hints
   // on a project or connection change so they cannot follow a different owner.
   private func resumeCacheRefreshes() {
-    guard usesMobileCache, !dirtyCacheDomains.isEmpty, !isAccountProjectScope,
+    guard usesMobileCache, !dirtyCacheDomains.isEmpty, !isAccountProjectScope, canReadHostedCache,
           let scope = try? captureHydrationProjectScope() else { return }
     for domain in dirtyCacheDomains { revalidateCache(domain, scope: scope) }
   }
@@ -32602,7 +32721,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
             if let initial = self.hydrationTask { await initial.value }
             try self.requireCurrentHydrationProjectScope(scope)
           }
-          guard self.usesMobileCache, self.canSendLiveRequests(),
+          guard self.usesMobileCache, self.canSendLiveRequests(), self.canReadHostedCache,
                 !self.shouldShowProjectHub, !self.isAccountProjectScope else { return }
           self.dirtyCacheDomains.remove(domain)
           switch domain {
@@ -38413,7 +38532,7 @@ extension SyncService {
     guard !wanted.isEmpty, await canSendLiveRequestsAfterResuming(actsInOpenProject: false),
           let project = rosterProjects.first(where: { $0.projectId == projectId }),
           project.chatTotal != nil,
-          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
+          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted, "includeAncestors": true]),
           page.projectId == projectId,
           !page.chats.isEmpty
     else { return false }
@@ -38848,6 +38967,7 @@ extension SyncService {
         wokeAt: session.wokeAt,
         wokeReason: session.wokeReason,
         nextWakeAt: session.nextWakeAt ?? (status == .ended ? nil : summary?.nextWakeAt),
+        nextWakePurpose: session.nextWakePurpose ?? (status == .ended ? nil : summary?.nextWakePurpose),
         currentTurnStartedAt: session.currentTurnStartedAt ?? (liveTurn ? summary?.currentTurnStartedAt : nil),
         startedAt: session.startedAt.isEmpty ? summary?.startedAt : session.startedAt,
         launchedBySessionId: session.launchedBySessionId ?? summary?.launchedBySessionId,

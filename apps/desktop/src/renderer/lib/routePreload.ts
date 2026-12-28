@@ -13,6 +13,41 @@ type RoutePreloader = () => Promise<unknown>;
 
 const preloaders = new Map<string, RoutePreloader>();
 
+/** Share a warmup across hovers. Only a later explicit open can retry a failed download. */
+export function createRouteChunkLoader<T>(
+  loadModule: () => Promise<T>,
+  warm: (load: () => Promise<T>) => Promise<T>,
+) {
+  let request: Promise<T> | undefined;
+  let opened = false;
+  let retryOnOpen = false;
+
+  function preload(): Promise<T> {
+    if (!request) {
+      request = warm(loadModule);
+      void request.catch((error: unknown) => {
+        // Vite remembers failed CSS as already loaded. Retrying could render an unstyled page.
+        const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+        retryOnOpen = !opened && !/Unable to preload CSS for/i.test(message);
+      });
+    }
+    return request;
+  }
+
+  function load(): Promise<T> {
+    // If the warmup is still pending, share its reporting promise with React.lazy.
+    // Once React has seen a failure the error boundary owns recovery.
+    opened = true;
+    if (!request || retryOnOpen) {
+      retryOnOpen = false;
+      request = loadModule();
+    }
+    return request;
+  }
+
+  return { preload, load };
+}
+
 /** Register the loader of the page at `path` (for example "/lanes"). */
 export function registerRoutePreload(path: string, preload: RoutePreloader): void {
   preloaders.set(path, preload);

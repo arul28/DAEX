@@ -144,23 +144,109 @@ async function readSessions(source: LeadSource): Promise<TerminalSessionSummary[
 const pending = new Map<string, Promise<TerminalSessionSummary[]>>();
 
 export async function readLeadSource(source: LeadSource, current: () => readonly LeadSource[]) {
-  requireSource(source, current());
+  const beforeWait = requireSource(source, current());
   const key = source.pin.key;
   while (pending.has(key)) {
     await withinCheck(pending.get(key)!.catch(() => undefined));
     requireSource(source, current());
   }
+  // Snapshot every session ID already in the local cache before this authoritative
+  // read begins. A remote machine's cached slice lags behind deletions; any session
+  // already known locally that is absent from the owning computer's authoritative
+  // `answer` is stale and must never be resurrected into the review.
+  const beforeStart = requireSource(source, current());
+  const knownBeforeIds = new Set<string>();
+  for (const session of source.sessions) knownBeforeIds.add(session.id);
+  for (const session of beforeWait.sessions) knownBeforeIds.add(session.id);
+  for (const session of beforeStart.sessions) knownBeforeIds.add(session.id);
+
   const request = readSessions(source);
   pending.set(key, request);
   const forget = () => { if (pending.get(key) === request) pending.delete(key); };
   void request.then(forget, forget);
   const answer = await withinCheck(request);
   const now = requireSource(source, current());
-  // A live row can arrive while the list is in flight. Include it in the review,
-  // but only the owning computer's answer can authorize an individual deletion.
-  const sessions = new Map(now.sessions.map((session) => [session.id, session]));
-  for (const session of answer) sessions.set(session.id, session);
+  // Start from the owning computer's authoritative answer. Only merge a row from
+  // `now.sessions` when it was NOT already known before the read (i.e. it genuinely
+  // arrived while the read was in flight), so newly spawned chats still surface for
+  // review while deleted chats are never resurrected from stale remote slices.
+  const sessions = new Map(answer.map((session) => [session.id, session]));
+  for (const session of now.sessions) {
+    if (!sessions.has(session.id) && !knownBeforeIds.has(session.id)) {
+      sessions.set(session.id, session);
+    }
+  }
   return { answer, source: { ...source, sessions: [...sessions.values()] } };
+}
+
+/**
+ * Reads the IDs of chats confirmed in Recently Deleted on a live computer.
+ * Returns `null` for non-live sources or if the list cannot be read (fail closed:
+ * an unreadable list must never classify a missing chat as confirmed deleted).
+ */
+export async function readConfirmedDeletedChatIds(source: LeadSource): Promise<ReadonlySet<string> | null> {
+  if (source.state !== "live") return null;
+  const listDeleted = window.ade.agentChat?.listDeleted;
+  if (typeof listDeleted !== "function") return null;
+  try {
+    const result = await withinCheck(listDeleted({}, source.pin));
+    const chats = Array.isArray(result?.chats) ? result.chats : null;
+    if (!chats) return null;
+    return new Set(chats.map((chat) => chat.id));
+  } catch (error) {
+    console.warn("[leads] reading Recently Deleted chats for reconciliation failed", error);
+    return null;
+  }
+}
+
+/**
+ * Load all sources for Delete Lead without waking sleeping/unavailable boxes.
+ *
+ * The Lead's own computer (`owner`) must always be verified. Any *other*
+ * computer that is currently `"unavailable"` (e.g. a DAEX Cloud computer that
+ * is waking/transitioning or whose cloud lane index hasn't hydrated yet) or
+ * fails verification degrades to `"off"` when the Lead's own computer is not
+ * `"gone"`, leaving everything on that computer safely untouched instead of
+ * blocking Delete Lead. When `owner.state === "gone"`, deleting the Lead at
+ * rest can cascade across other gone computers, so strict verification stays.
+ */
+export async function resolveLeadSourcesForDelete(
+  pin: OpenProjectBinding | null,
+  current: () => readonly LeadSource[],
+  read: (
+    source: LeadSource,
+    now: () => readonly LeadSource[],
+  ) => Promise<{ answer: readonly TerminalSessionSummary[]; source: LeadSource }> = readLeadSource,
+  onRead?: (source: LeadSource, answer: readonly TerminalSessionSummary[]) => void,
+): Promise<LeadSource[]> {
+  const original = current();
+  const owner = original.find((source) => source.pin.key === pin?.key);
+  if (!owner || owner.state === "off") throw new Error("The Lead's computer isn't connected.");
+  if (owner.state === "unavailable") requireSource(owner, original);
+
+  const canDegradeNonOwner = owner.state !== "gone";
+  return Promise.all(
+    original.map(async (source): Promise<LeadSource> => {
+      if (source.state === "off") return source;
+      const isOwner = source.pin.key === owner.pin.key;
+      if (source.state === "unavailable") {
+        if (!isOwner && canDegradeNonOwner) return { ...source, state: "off" };
+        const result = await read(source, current);
+        onRead?.(source, result.answer);
+        return result.source;
+      }
+      try {
+        const result = await read(source, current);
+        onRead?.(source, result.answer);
+        return result.source;
+      } catch (error) {
+        if (!isOwner && canDegradeNonOwner && source.state !== "gone") {
+          return { ...source, state: "off" };
+        }
+        throw error;
+      }
+    }),
+  );
 }
 
 /** Follow only subagent edges. A chat taken over by a person starts another family. */
@@ -214,7 +300,9 @@ export function buildLeadLaneRows(lead: TerminalSessionSummary, leadPin: OpenPro
       const lane = source.lanes.find((item) => item.id === laneId);
       const first = group[0]!;
       const primary = (lane?.laneType ?? first.laneType) === "primary" && !whole;
-      const kind = own || primary || source.state === "gone" ? "chats"
+      // Main checkout can never be deleted; when a Lead lives in its own worktree
+      // lane, allow deleting that lane right from Delete Lead too.
+      const kind = primary || source.state === "gone" ? "chats"
         : whole ? "cloud" : source.cloud || !lane ? "unknown" : "lane";
       const chats = group.flatMap((session): LeadRowChat[] => {
         const role = session.id === lead.id ? "lead" : crew.has(session.id) ? "crew" : "other";

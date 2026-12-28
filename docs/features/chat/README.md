@@ -50,7 +50,7 @@ files are listed in the provider docs; renderer chat files in
 | `shared/chatSessionRuntimeProjection.ts`, `shared/titleDelimiters.ts` | The Work-row fields a chat's live state decides; the one cleanup for every chat and CLI title. |
 | `main/services/chat/agentCliWakes.ts`, `agentCliTyping.ts`, `main/services/pty/cliStatusInspector.ts` | Wakes and typed text for tracked agent CLIs; idle-terminal check. |
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `missedLeadReports.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
-| `shared/lead.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom working footer, mirrored child cards, Delete Lead cleanup, and graduation to permanent Scouts. |
+| `shared/lead.ts`, `shared/leadOperationalState.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), shared operational state (`leadOperationalState.ts`), calm 6-phase Lead turns with bare-icon filled-shape avatar morphs, tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom status line, mirrored child cards, zero-wake Delete Lead cleanup, and graduation to permanent Scouts. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
 | `main/services/chat/chatStorageWait.ts`, `storageEventGate.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, a running agent's events that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
@@ -136,14 +136,23 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   every step** in the chat's menu brings them back. While the provider compacts context,
   the Lead's working line says **Compacting** in either view. A request for input takes
   priority. The transcript keeps the completed reduction or failure and retry. The sponsored line sits last, under the
-  working line. The header
-  shows only avatar + title; active Lead or crew work displays a compact animated working
-  footer above the composer (`LeadWorkingFooter`): one short phrase from the Lead's concrete
-  step, its `statusNote`, the active crew's latest reported phase or a count of working
-  threads. A quiet wake can update this line without adding a reply. Three dots after it move (CSS only, opacity only, still under reduced motion) while the Lead or its
-  crew works; with nothing at work there are none and the line says what the Lead waits for
-  ("Waiting for PR #12"). A child that only waits (a timer, a pull request, a monitor) is not at work
-  and not in the count (`summarizeLeadCrew`). A Lead gets an automatic status line after its opening turn too.
+  working line. The header shows only avatar + title; operational state is derived once in
+  `shared/leadOperationalState.ts` and shared by the sidebar shelf, tooltips, thread status
+  line (`LeadWorkingFooter`), web client, and iOS. During a Lead's own turn, the filled Lead
+  avatar morphs cleanly (zero outline tracing or sweeping highlights) into a bare Lead-colored
+  icon representing one of six calm phases (`Thinking`, `Checking`, `Editing`, `Testing`,
+  `Reviewing`, `Delegating`, plus `Compacting`/`Retrying`), with live elapsed time, optional
+  `· N helpers` / `· N failed` indicators, and expandable tool details on click. When the Lead
+  is idle while helpers actively work, the filled Lead avatar stays visible beside a single
+  steady aggregate (`4 agents working · 2 testing, 1 editing, 1 reviewing`, or `<Name> · <activity>`
+  for one) with waiting counts separated (`· M waiting`) and stepped opacity dots (still under
+  reduced motion). Pure passive waiting (PR watches, scheduled checks with purpose + next time
+  like `Checking Apple review at 1:32 PM`, or running monitors) renders a quiet static icon with
+  no busy animation; a truly idle Lead removes the status line completely. Historical child
+  failures recovered by subsequent Lead turns never leave the Lead red, while genuine unresolved
+  failures and needs-you approvals remain visible and consistent across sidebar and thread.
+  Delete Lead (`resolveLeadSourcesForDelete`) strictly verifies the Lead's own computer while
+  degrading unrelated unreachable/unavailable non-owner Cloud boxes to `off` without waking them.
 - **What it says at rest:** `leadRestLine` (`shared/leadRestLine.ts`) is read when the row is saved or uploaded, not when
   the Lead last wrote: "Needs you", "Waiting for N threads", what it waits for, or "Done" without a note. It is saved in
   its own field (`restLine`) beside the Lead's own words (`statusNote`), which a restore gives back unchanged. Only the
@@ -1837,7 +1846,7 @@ When a chat's provider is not downloaded or signed out, the error carries an
   sign-in `api_retry` of a turn is not one: Claude Code refreshes a token that
   ran out and sends the request again, so only a second one in the same turn,
   a failed refresh, or an auth error result ends it. On macOS DAEX
-  first checks the keychain item (`probeClaudeKeychainLogin`); an unanswering
+  checks only the Keychain item attributes (`probeClaudeKeychainLogin`). An unanswering
   keychain retries once after 15 s rather than showing a sign-out.
 
 ### Work draft launches and draft persistence
@@ -2203,9 +2212,23 @@ machine (`cliSessionLifecycle.ts`).
 (`agentCliSessionActions.ts`), running on the terminal's machine. Plain shells
 are refused with a pointer to `daex terminal write`.
 
+The Desktop and Web prompt box, `daex chat send --attach <path>`
+(`chat.messageSession`) and `chat.steer` share the same attachment handling.
+Relative paths resolve in the CLI's lane on its machine. The composer uploads
+local files and pasted images to that machine first. The host copies files
+from the project into the lane's attachment store when needed and appends
+quoted `@path` references to the prompt. Desktop and Web keep file references
+with each queued message, including when the message moves to the continuation
+draft after the CLI exits. The host stages them when the user resumes. On iOS
+both Queue and Steer send the uploaded file references to the same host.
+
+The prompt box offers Queue for providers with free-prompt detection. Other
+providers take the line immediately. A blocking DAEX card holds queued typing
+on the host even when the box is hidden. Non-blocking cards leave typing live.
+
 | Command | On a tracked agent CLI |
 | --- | --- |
-| `send` | Typed at a free prompt (`deliverWakeToSession`); busy → a durable queued wait (`delivery: "queued"`, cancel with `daex chat wait --cancel`). No attachments. |
+| `send` | Typed at a free prompt (`deliverWakeToSession`); busy → a durable queued wait (`delivery: "queued"`, cancel with `daex chat wait --cancel`). |
 | `steer` | Typed now, even mid-turn. |
 | `interrupt` | Presses the CLI's own stop key (`pty/agentCliKeys.ts`): Esc; Esc twice for OpenCode and Devin; Ctrl-C for Cursor, Copilot and Grok. Nothing at a free prompt. |
 | `restart` | Stops, waits up to 5 s, resumes in the same row. |
@@ -3191,8 +3214,9 @@ never changed). Other providers have one identity per machine.
 ## Harness presets
 
 A **harness preset** pairs a harness with a source of intelligence (account,
-stored key, or a Claude/Codex subscription through DAEX's proxy) plus model,
-effort and subagent pins. No permission mode. Full doc:
+stored key, or supported proxy subscription) plus model, effort and subagent
+pins. Claude accounts work only in Claude Code. A Claude subscription on
+DAEX Cloud requires a CLI session. Presets carry no permission mode. See
 [harness presets](../onboarding-and-settings/harness-presets.md).
 
 - `presetId` (or `credentialId`) travels on create args, session, summary and

@@ -313,6 +313,8 @@ export function readTranscriptFileSync(transcriptPath: string, sessionId: string
 }
 
 type TranscriptFileReadOptions = {
+  /** Stop at the initial size for hydration, which independently checks for changes. */
+  snapshot?: boolean;
   lineMayMatch?: (line: Buffer) => boolean;
   /** Read only the newest bytes, from the first whole row in them. */
   newestBytes?: number;
@@ -327,7 +329,7 @@ async function fileIdentity(transcriptPath: string): Promise<string> {
 
 /**
  * `readTranscriptFileSync` for a caller that can wait: other work runs between
- * chunks. Rows written while it reads are read too, up to the moment it
+ * chunks. Unless snapshot is set, rows appended are read too, up to the moment it
  * returns. A file that is rewritten meanwhile (`compactTranscriptFile`) is
  * read again from its start.
  */
@@ -356,6 +358,7 @@ async function readTranscriptFileOnce(
   let insideFirstRow = offset > 0;
   for (;;) {
     if (offset >= size) {
+      if (options.snapshot) return collector.finish();
       size = await readHistoryFileSize(transcriptPath);
       if (offset >= size) return collector.finish();
     }

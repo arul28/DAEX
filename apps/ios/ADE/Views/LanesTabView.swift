@@ -38,6 +38,8 @@ struct LanesRootInputs: Equatable {
   /// Cloud lanes ADE kept without a computer (rows of the list), newest first.
   var cloudProjectOrigin: String?
   var keptCloudLanes: [CloudLaneWithoutComputer] = []
+  /// The project's cloud lanes that the account lists as archived, newest first.
+  var archivedCloudLanes: [ArchivedCloudLane] = []
   /// Lane launches ("New computer") of this project the phone still shows.
   var keptCloudLaneLaunchCount = 0
   /// Each DAEX Cloud computer and whether it is up: a lane's page, its menu
@@ -85,9 +87,11 @@ struct LanesRootInputs: Equatable {
     workspaceListsWork = sync.workspaceMachineListsWork
     let origin = sync.cloudProjectOrigin
     cloudProjectOrigin = origin
+    archivedCloudLanes = origin.map { sync.archivedCloudLanes(origin: $0) } ?? []
+    let archived = Set(archivedCloudLanes.map(\.laneId))
     keptCloudLanes = origin.map { origin in
       AccountCloudStore.shared.lanesWithoutComputer
-        .filter { $0.projectOrigin == origin }
+        .filter { $0.projectOrigin == origin && !archived.contains($0.laneId) }
         .sorted { ($0.since ?? 0) > ($1.since ?? 0) }
     } ?? []
     keptCloudLaneLaunchCount = origin.map { AccountCloudLaunchStore.shared.openLaneLaunches(origin: $0).count } ?? 0
@@ -190,7 +194,6 @@ struct LanesTabView: View, Equatable {
   @State var primaryBranches: [GitBranchSummary] = []
   @State var primaryBranchLaneId: String?
   @State var primaryBranchError: String?
-  @State var detailSheetTarget: LaneDetailSheetTarget?
   /// "Wake and move" on a lane at rest: its live detail opens the move.
   @State var moveAfterWakeLaneId: String?
   @State var batchManageLaneIds: [String] = []
@@ -475,54 +478,6 @@ struct LanesTabView: View, Equatable {
           }
         )
       }
-    }
-    .sheet(item: $detailSheetTarget) { target in
-      NavigationStack {
-        if let fleetKey = cloudLaneFleetKey(target.laneId, sync: syncService),
-           laneRestsOnCloud(target.laneId, sync: syncService),
-           let subject = cloudLaneAtRestSubject(fleetKey: fleetKey, lane: target.snapshot.lane, sync: syncService) {
-          // A lane whose ADE Cloud computer is asleep: what the account keeps
-          // for it, with no wake.
-          CloudLaneAtRestScreen(subject: subject, onAwake: {
-            detailSheetTarget = nil
-            await reloadAfterLaneAction(target.laneId, refreshRemote: true)
-          }, onAwakeToMove: {
-            moveAfterWakeLaneId = target.laneId
-            detailSheetTarget = nil
-            await reloadAfterLaneAction(target.laneId, refreshRemote: true)
-          })
-          .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-              Button("Done") { detailSheetTarget = nil }
-            }
-          }
-        } else if let (machine, snapshot) = remoteLanes.lane(target.laneId) {
-          // A lane of another copy: its siblings and its reads are that copy's.
-          LaneDetailScreen(
-            laneId: target.laneId,
-            initialSnapshot: snapshot,
-            allLaneSnapshots: machine.snapshots,
-            initialPage: .git,
-            machineName: snapshot.placeName(machine.name) ?? machine.name,
-            moveAfterWake: moveAfterWake(target.laneId),
-            onRefreshRoot: { await remoteLanes.refresh(sync: syncService, fleet: machineFleet, asksAgain: true) }
-          )
-        } else {
-          LaneDetailScreen(
-            laneId: target.laneId,
-            initialSnapshot: target.snapshot,
-            allLaneSnapshots: laneSnapshots,
-            initialPage: .git,
-            machineName: workspaceMachineName,
-            moveAfterWake: moveAfterWake(target.laneId),
-            onRefreshRoot: { await reload(refreshRemote: true, includeDecorations: false) }
-          )
-        }
-      }
-      .cloudLaneActionsHost()
-      // A lane's share sheet, asked from the lane page inside this sheet.
-      // Inset sheets always present as a sheet rather than applying root-window fold math.
-      .laneShareSheetHost(allowsColumn: false)
     }
     .modifier(WorkMenuQuestions(question: $menuQuestion, onSetEmoji: { applyLaneEmoji($1, to: $0.id) }) {
       await reload(refreshRemote: true)

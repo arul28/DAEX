@@ -19,6 +19,8 @@ import {
   writeSavedContinueAfterRestart,
 } from "../../../../../ade-cli/src/services/runtime/continueAfterRestartStore";
 import { readSavedUpdateTrack } from "../../../../../ade-cli/src/services/runtime/updateTrackStore";
+import { createAuthTerminal } from "../ipc/ptyIpc";
+import { denyAuthTerminal } from "../pty/authTerminals";
 import { codedError, encodeCodedErrorMessage, isErrnoLikeCode } from "../../../shared/codedError";
 import { LaneShareError } from "../../../../../ade-cli/src/services/sync/laneShareError";
 import type { LaneShareCaller } from "../../../shared/laneShareRights";
@@ -221,7 +223,9 @@ import type {
   LaneListSnapshot,
   LanePreviewInfo,
   ListSessionsArgs,
+  PtyCreateArgs,
   PtyDisposeArgs,
+  PtySendToSessionArgs,
   ListLanesArgs,
   UpdateSessionMetaArgs,
   ReadTranscriptTailArgs,
@@ -273,6 +277,7 @@ import {
   type LaneDependencyStatusDeps,
 } from "../lanes/laneDependencyStatus";
 import {
+  parseAgentChatFileRefs,
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
   parseChatLaunchIdArgs,
@@ -383,6 +388,7 @@ import {
   toRuntimeFileWatchArgs,
 } from "./actionArgs";
 import { createSessionBoardMoveActions } from "./sessionBoardMove";
+import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
 import { noteSessionInputOrigin } from "../chat/sessionInputOrigins";
 import { answerProjectSecretRequestWithSaved, requestProjectSecretFromUser } from "../secrets/projectSecretRequest";
 import { runWithSecrets } from "../secrets/secretExec";
@@ -1432,7 +1438,10 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     // New-lane launches (shared/types/chatLaunch.ts). Brain-owned end to end;
     // payloads go through the same parser as the sync `chat.startLaunch` …
     // commands (chat/chatLaunchArgs.ts), and the service auto-picks an empty model.
-    startLaunch: (args?: unknown) => launches().start(parseChatLaunchArgs(args)),
+    startLaunch: (args?: unknown) => {
+      const { inputOrigin, ...launch } = readObjectActionArg(args, "chat.startLaunch");
+      return launches().start(parseChatLaunchArgs(launch), undefined, parseSessionInputOrigin(inputOrigin) ? { origin: "desktop" } : undefined);
+    },
     getLaunch: (args?: unknown) =>
       runtime.chatLaunchService?.get(parseChatLaunchIdArgs(args, "chat.getLaunch")) ?? null,
     listLaunches: () => runtime.chatLaunchService?.list() ?? [],
@@ -1450,7 +1459,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       );
     },
     launchCli: async (
-      args: AgentChatLaunchCliArgs,
+      args: AgentChatLaunchCliArgs & { inputOrigin?: unknown },
     ): Promise<AgentChatLaunchCliResult> => {
       const spawnCallerId = args?.runtimeActor?.kind === "agent"
         ? args.runtimeActor.chatSessionId?.trim() || null
@@ -1460,6 +1469,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         : null;
       try {
         const result = await launchAgentChatCli(args, {
+          openingSubmit: parseSessionInputOrigin(args.inputOrigin) ? { origin: "desktop" } : undefined,
           laneService: requireService(
             runtime.laneService,
             "Lane service not available.",
@@ -1711,7 +1721,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     messageSession: async (args?: unknown) => {
       const record = readObjectActionArg(args, "chat.messageSession");
       const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
-      const text = requireNonEmptyString(record.text, "text");
+      const text = readSendText(record);
       if (typeof agentChatService.messageSession !== "function") {
         throw new Error("Chat messageSession is not available in this runtime.");
       }
@@ -1739,9 +1749,11 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       return agentChatService.typeIntoAgentCliWhenFree({
         sessionId,
         text,
+        attachments: parseAgentChatFileRefs(record.attachments),
         holdUntilFree: record.holdUntilFree === true,
-        // A `now` line: typed at once, with the sender's stamp on its Enter.
-        ...(record.when === "now" ? { when: "now" as const, inputOrigin } : {}),
+        // Both the Work box and older direct lines carry the preload stamp.
+        inputOrigin,
+        ...(record.when === "now" ? { when: "now" as const } : {}),
         ...(typeof record.clientMessageId === "string" && record.clientMessageId.trim()
           ? { clientMessageId: record.clientMessageId.trim().slice(0, 128) }
           : {}),
@@ -5079,18 +5091,23 @@ function buildTerminalDomainService(runtime: AdeRuntime): TerminalDomainService 
       return runtime.ptyService.listTerminals(args as Parameters<typeof runtime.ptyService.listTerminals>[0]);
     },
     read(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.readTerminal(args as Parameters<typeof runtime.ptyService.readTerminal>[0]);
     },
     preview(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.previewTerminal(args as Parameters<typeof runtime.ptyService.previewTerminal>[0]);
     },
     async write(args) {
+      denyAuthTerminal(args);
       return await runtime.ptyService.writeTerminal(args as Parameters<typeof runtime.ptyService.writeTerminal>[0]);
     },
     resize(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.resizeTerminal(args as Parameters<typeof runtime.ptyService.resizeTerminal>[0]);
     },
     signal(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.signalTerminal(args as Parameters<typeof runtime.ptyService.signalTerminal>[0]);
     },
     activeForChat(args) {
@@ -5102,6 +5119,7 @@ function buildTerminalDomainService(runtime: AdeRuntime): TerminalDomainService 
     // Terminal watches run where the chat runs. A runtime without one (no chat
     // service) answers plainly instead of advertising a watch nobody delivers.
     async watch(args) {
+      denyAuthTerminal(args);
       const parsed = readTerminalWatchArgs(args);
       const verifiedRemote = readVerifiedRemoteTerminalWatcher(args);
       return await requireTerminalWatchService(runtime).watch(
@@ -6383,6 +6401,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       }
       return { kind: "chat", id: chatSessionId, label: summary?.title?.trim() || holder.sessions?.get(chatSessionId)?.title?.trim() || null };
     },
+    isTrackedCli: async (id) => (await chatHolding(id))?.chat.isTrackedAgentCliSession?.(id) === true,
     isAutomationRun: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
@@ -6607,7 +6626,6 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   const cloudSignIns = buildCloudSignInActions({
     vaults: () => cloudSignInVaults(runtime),
     passVault: () => (runtime.accountVaultStore && runtime.accountAuthService?.getStatus().signedIn === true ? claudePassVaultFromStore(runtime.accountVaultStore) : null),
-    accountId: () => runtime.accountAuthService?.getStatus().userId ?? null,
     // Which providers people sign in for cloud machines. A six-hour dedupe per
     // provider: at most 36 accepted events a day.
     onSaved: (id) => runtime.productAnalyticsService?.capture({
@@ -7705,6 +7723,17 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
+      create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
+        return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
+      },
+      async sendToSession({ inputOrigin, ...args }: PtySendToSessionArgs & { inputOrigin?: unknown }) {
+        if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");
+        const text = (args.expandMentions || args.attachments?.length) && runtime.agentChatService
+          ? await runtime.agentChatService.expandCliContinuation(args)
+          : args.text;
+        return runtime.ptyService.sendToSession({ ...args, text }, undefined, parseSessionInputOrigin(inputOrigin) ? "desktop" : undefined);
+      },
+      createAuthTerminal: (args: unknown) => createAuthTerminal(runtime.ptyService, args),
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true
           ? runtime.ptyService.disposeWithExitReceipt(args)

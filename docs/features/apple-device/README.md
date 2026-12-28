@@ -209,6 +209,8 @@ picks the route: when `--ask` runs out of time it returns
 For `preview` and `test` the card is "Where should iPhone work run?", the one
 every iPhone build, run and test shares: see
 [Devices and machines](../sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick).
+Naming a Mac with `--target` or `--machine` alone inspects the plan. Only
+`--ask` can open the picker. The person's saved choice takes precedence.
 The rest of this section is about the other intents' cards. The card outlives the turn (also on Codex, whose turn end
 otherwise cancels ADE cards) and one chat holds one open plan card: a newer
 ask closes the older one as replaced. "Use this next time" works on any

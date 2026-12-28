@@ -632,6 +632,23 @@ describe("createSyncRemoteCommandService", () => {
         { teardownEnv: expect.any(Function) },
       );
       expect(laneService.delete.mock.calls[2]![0]).not.toHaveProperty("checkedLeadLaneId");
+
+      // Multi-branch & branch-mismatch delete args forward cleanly across mobile/web sync RPC.
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        laneId: "lane-1",
+        allowBranchMismatch: true,
+        extraLocalBranches: ["feat/hotfix", "  ", 42],
+        extraRemoteBranches: ["feat/hotfix"],
+      }));
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          laneId: "lane-1",
+          allowBranchMismatch: true,
+          extraLocalBranches: ["feat/hotfix"],
+          extraRemoteBranches: ["feat/hotfix"],
+        }),
+        { teardownEnv: expect.any(Function) },
+      );
     });
   });
 
@@ -889,6 +906,7 @@ describe("createSyncRemoteCommandService", () => {
           command: "codex",
           startupCommand: expect.stringContaining("codex"),
         }),
+        undefined,
       );
       const createCall = ptyService.create.mock.calls.at(-1)?.[0];
       expect(createCall?.args).toEqual(expect.arrayContaining(["--model", "gpt-5.5", "-c", "model_reasoning_effort=\"xhigh\"", "-c", "service_tier=\"default\""]));
@@ -962,6 +980,7 @@ describe("createSyncRemoteCommandService", () => {
         expect.not.objectContaining({
           startupCommand: "rm -rf nope",
         }),
+        undefined,
       );
       expect(ptyService.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -969,6 +988,7 @@ describe("createSyncRemoteCommandService", () => {
           title: "Shell",
           toolType: "shell",
         }),
+        undefined,
       );
       const call = ptyService.create.mock.calls.at(-1)?.[0];
       expect(call?.command).toBeTruthy();

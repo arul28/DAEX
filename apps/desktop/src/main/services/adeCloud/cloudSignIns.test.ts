@@ -4,7 +4,6 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyCloudSignIns } from "./cloudSignInBoot";
 import { buildCloudSignInActions } from "./cloudSignInActions";
-import { claudePassSignedInHere, withClaudePassEnv } from "../claudePass/claudePassLaunch";
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -44,32 +43,33 @@ describe("applyCloudSignIns", () => {
   });
 });
 
-it("refuses pass capture, keeps legacy records removable and never lends a token to a launch", async () => {
+it("refuses pass capture and removes legacy records without reading their values", async () => {
   let legacy: string | null = CLAUDE_TOKEN;
+  const reads: string[] = [];
   const passes = new Set(["claude-pass/0123456789ab", "claude-pass/corrupt"]);
   const actions = buildCloudSignInActions({
     vaults: () => (key) => ({
-      get: async () => ({ ok: true, value: key === "cloud-claude-token" ? legacy : null }),
+      get: async () => {
+        reads.push(key);
+        return { ok: true, value: key === "cloud-claude-token" ? legacy : null };
+      },
       set: async () => { throw new Error("unexpected write"); },
       remove: async () => { if (key === "cloud-claude-token") legacy = null; return true; },
     }),
     passVault: () => ({
       list: () => [...passes].map((key) => ({ key, deleted: false })),
-      get: () => CLAUDE_TOKEN,
       remove: (key) => passes.delete(key),
     }),
-    accountId: () => "user",
-    localAccounts: () => [],
-    usageSnapshot: async () => null,
   });
   await expect(actions.cloud_sign_in_start({ id: "claude" })).rejects.toThrow(/retired/);
+  await expect(actions.cloud_sign_in_code({ code: "unused" })).rejects.toThrow(/retired/);
+  await expect(actions.cloud_sign_in_keep()).rejects.toThrow(/retired/);
+  await expect(actions.cloud_sign_in_save_key({ id: "claude", key: CLAUDE_TOKEN })).rejects.toThrow(/Claude/);
   const status = await actions.cloud_sign_in_status();
-  expect(status.passes?.length).toBeGreaterThan(0);
+  expect(status.saved.some((entry) => entry.id === "claude")).toBe(false);
   expect(JSON.stringify(status)).not.toContain(CLAUDE_TOKEN);
-  const env = { ANTHROPIC_BASE_URL: "https://example.org" };
-  expect(withClaudePassEnv(env)).toBe(env);
-  expect(claudePassSignedInHere()).toBe(false);
   await actions.cloud_sign_in_remove({ id: "claude" });
   expect(passes.size).toBe(0);
   expect(legacy).toBeNull();
+  expect(reads).not.toContain("cloud-claude-token");
 });

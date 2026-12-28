@@ -669,15 +669,12 @@ struct WorkSessionLaneMenuActions {
   var isColorAvailable: ((LaneSummary) -> Bool)? = nil
   var isManageAvailable: ((LaneSummary) -> Bool)? = nil
   /// Per lane: it lives on an ADE Cloud computer that is asleep. Such a lane
-  /// has no colour row (it needs the computer), and "Manage lane" becomes
-  /// "Manage computer" (account actions, no wake).
+  /// has no colour row (it needs the computer); Manage lane works from the
+  /// account, with no wake.
   var restsOnCloud: (LaneSummary) -> Bool = { _ in false }
   /// Per lane: its ADE Cloud computer still exists (a saved-only lane's was
   /// deleted, so it has nothing to manage).
   var hasCloudComputer: (LaneSummary) -> Bool = { _ in false }
-  /// Per lane: it has its own DAEX Cloud computer, so the account can delete
-  /// it, awake or asleep.
-  var canDelete: (LaneSummary) -> Bool = { _ in false }
   /// Per lane: its computer renames branches.
   var canRenameBranch: (LaneSummary) -> Bool = { _ in false }
   /// The lane's share target, or nil when the phone can't share it now.
@@ -694,7 +691,10 @@ struct WorkSessionLaneMenuActions {
   var onRenameBranch: (LaneSummary) -> Void = { _ in }
   var onManage: (LaneSummary) -> Void = { _ in }
   var onWakeComputer: (LaneSummary) -> Void = { _ in }
-  var onDelete: (LaneSummary) -> Void = { _ in }
+
+  func canManage(_ lane: LaneSummary) -> Bool {
+    restsOnCloud(lane) || (isManageAvailable?(lane) ?? manageAvailable)
+  }
 }
 
 /// "Wake computer", first in the menu of a lane or a chat whose DAEX Cloud
@@ -791,28 +791,11 @@ struct WorkLaneContextMenuContent: View {
         Label("Rename branch…", systemImage: "arrow.triangle.branch")
       }
     }
-    if resting {
-      if actions.hasCloudComputer(lane) {
-        Button {
-          actions.onManage(lane)
-        } label: {
-          Label("Manage computer", systemImage: "slider.horizontal.3")
-        }
-      }
-    } else if actions.isManageAvailable?(lane) ?? actions.manageAvailable {
+    if actions.canManage(lane) {
       Button {
         actions.onManage(lane)
       } label: {
         Label("Manage lane", systemImage: "slider.horizontal.3")
-      }
-    }
-    if actions.canDelete(lane) {
-      Section {
-        Button(role: .destructive) {
-          actions.onDelete(lane)
-        } label: {
-          Label("Delete lane", systemImage: "trash")
-        }
       }
     }
   }
@@ -1115,18 +1098,18 @@ struct WorkSessionListRow: View {
 
   fileprivate var canDemoteToPeer: Bool {
     workCanDemoteChatToPeer(
-      isChat: isChat,
-      spawnKind: chatSummary?.spawnKind,
-      parentSessionId: chatSummary?.orchestrationParentSessionId,
+      isChat: isChat, isAgentCli: terminalIsAgentCli(session),
+      spawnKind: workSpawnKind(session, summary: chatSummary),
+      parentSessionId: workOrchestrationParentId(session, summary: chatSummary),
       hostSupportsSpawnKindUpdate: spawnKindUpdateAvailable
     )
   }
 
   fileprivate var canPromoteToSubagent: Bool {
     workCanPromoteChatToSubagent(
-      isChat: isChat,
-      spawnKind: chatSummary?.spawnKind,
-      parentSessionId: chatSummary?.orchestrationParentSessionId,
+      isChat: isChat, isAgentCli: terminalIsAgentCli(session),
+      spawnKind: workSpawnKind(session, summary: chatSummary),
+      parentSessionId: workOrchestrationParentId(session, summary: chatSummary),
       hostSupportsSpawnKindUpdate: spawnKindUpdateAvailable
     )
   }
@@ -1521,7 +1504,7 @@ struct WorkSessionListRow: View {
           Label("Workstream group", systemImage: "square.stack.3d.up")
         }
       }
-      if isChat {
+      if isChat || !includesSelect {
         ADEMenu {
           Button {
             PushNotificationService.shared.setMuted(!isMuted, sessionId: session.id)
@@ -1645,8 +1628,9 @@ struct WorkSessionListRow: View {
   /// Section 5 — the agent itself: restart, Lead promotion/customization, promote / demote.
   @ViewBuilder
   fileprivate var agentMenuSection: some View {
-    if isChat && (restartAvailable || leadMenu != nil || canDemoteToPeer || canPromoteToSubagent
-      || moreMenu.onFallbackChain != nil || moreMenu.onOpenParent != nil) {
+    if canDemoteToPeer || canPromoteToSubagent
+      || ((isChat || terminalIsAgentCli(session)) && moreMenu.onOpenParent != nil)
+      || (isChat && (restartAvailable || leadMenu != nil || moreMenu.onFallbackChain != nil)) {
       Section {
         if let onOpenParent = moreMenu.onOpenParent {
           Button {
@@ -1655,7 +1639,7 @@ struct WorkSessionListRow: View {
             Label("Open \(parentChatTitle ?? "the chat that started it")", systemImage: "arrow.up.left")
           }
         }
-        if let leadMenu {
+        if isChat, let leadMenu {
           if session.isLead {
             Button {
               leadMenu.onCustomize(session)
@@ -1690,7 +1674,7 @@ struct WorkSessionListRow: View {
             Label("Fallback chain…", systemImage: "arrow.triangle.swap")
           }
         }
-        if restartAvailable {
+        if isChat && restartAvailable {
           Button {
             onRestartAgent(session)
           } label: {
@@ -1739,15 +1723,7 @@ struct WorkSessionListRow: View {
         LaneShareMenuButton(target: shareTarget)
       }
       if let lane, let laneMenu {
-        if laneMenu.restsOnCloud(lane) {
-          if laneMenu.hasCloudComputer(lane) {
-            Button {
-              laneMenu.onManage(lane)
-            } label: {
-              Label("Manage computer", systemImage: "slider.horizontal.3")
-            }
-          }
-        } else if laneMenu.manageAvailable {
+        if laneMenu.canManage(lane) {
           Button {
             laneMenu.onManage(lane)
           } label: {
@@ -1858,6 +1834,7 @@ struct WorkSessionActionsMenuContent: View {
   /// or the open chat), so this menu observes nothing itself.
   let row: WorkSessionListRow
   var includesSelect: Bool
+  var onRestartCli: (() -> Void)? = nil
 
   var body: some View {
     if workIsPendingChatCreationSession(row.session) {
@@ -1908,6 +1885,9 @@ struct WorkSessionActionsMenuContent: View {
       row.lifecycleMenuSection(status: status)
       row.handoffMenuSection
       row.agentMenuSection
+      if let onRestartCli {
+        Button("Restart agent session", systemImage: "arrow.clockwise", action: onRestartCli)
+      }
       row.laneMenuSection
       row.copyMenuSection
       row.destructiveMenuSection(status: status)

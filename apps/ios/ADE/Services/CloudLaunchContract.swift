@@ -376,7 +376,9 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
   /// A free model's Free page group and tag (`CloudCatalogModel.free`); nil when the model is not free.
   let free: CloudCatalogFree?
 
-  private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free }
+  var credentialId: String? = nil
+
+  private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free, credentialId }
 
   init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?) {
     self.id = id
@@ -395,6 +397,7 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
     defaultReasoningEffort = c.lenient(String.self, forKey: .defaultReasoningEffort)
     fast = c.lenient(Bool.self, forKey: .fast) ?? false
     free = c.lenient(CloudCatalogFree.self, forKey: .free)
+    credentialId = nonEmptyTrimmed(c.lenient(String.self, forKey: .credentialId))
   }
 }
 
@@ -478,20 +481,17 @@ struct CloudAccountSignIns: Decodable, Equatable {
   /// Provider sign-ins carried from ADE desktop to ADE Cloud, by provider
   /// (`carried.antigravity`). Empty when the server left it out.
   let carried: [String: Bool]
-  /// How many Claude passes the account keeps.
-  let claudePasses: Int
   /// Of `carried`, what reaches DAEX Cloud (`CloudCarriedSignInsOn`): nil from
   /// a server that leaves it out, which reads every carried sign-in as on.
   let carriedOn: CloudCarriedSignInsOn?
 
-  private enum CodingKeys: String, CodingKey { case signIns, unknown, carried, claudePasses, carriedOn }
+  private enum CodingKeys: String, CodingKey { case signIns, unknown, carried, carriedOn }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     signIns = c.lenient([CloudAccountSignIn].self, forKey: .signIns) ?? []
     unknown = c.lenient(Bool.self, forKey: .unknown) ?? false
     carried = c.lenient([String: Bool].self, forKey: .carried) ?? [:]
-    claudePasses = c.lenient(Int.self, forKey: .claudePasses) ?? 0
     carriedOn = c.lenient(CloudCarriedSignInsOn.self, forKey: .carriedOn)
   }
 }
@@ -658,6 +658,11 @@ extension CloudServerClient {
   /// Zen's), on the same computer (`POST /cloud/launches/:id/free-model`).
   /// An account call, with no pin.
   /// Refusals: `launch_not_waiting`, `free_models_unavailable`, `free_models_consent`.
+  func switchLaunchModel(_ launchId: String, provider: String, modelId: String) async throws -> CloudLaunchRecord {
+    let body = try JSONEncoder().encode(["provider": provider, "modelId": modelId])
+    return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/model", query: Self.launchQuery(), body: body))
+  }
+
   func startLaunchOnFreeModel(_ launchId: String) async throws -> CloudLaunchRecord {
     try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/free-model", query: Self.launchQuery(), body: Data("{}".utf8)))
   }

@@ -4654,7 +4654,7 @@ describe("ADE Cloud server launcher", () => {
     const milliFor = (minutes: number) => Math.round((minutes * MIN * 1000) / HOUR);
     const signIn = (at: number) => ({
       provider: "codex", label: "Codex", kind: "device", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
-      userCode: "ABCD-1234", needsPastedCode: false, signInId: null, reason: null, expiresAt: at + 30 * MIN,
+      userCode: "ABCD-1234", needsPastedCode: false, signInId: null, reason: null, expiresAt: at + 15 * MIN,
     });
     const stages = (body: Row) => harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, body);
     const at = (minutes: number) => { clock = NOW + minutes * MIN; };
@@ -4677,7 +4677,7 @@ describe("ADE Cloud server launcher", () => {
       expect((await stages({ state: "waiting_for_sign_in", signIn: signIn(clock), stages: [{ id: "computer", status: "done" }, { id: "clone", status: "done" }, { id: "sign_in", status: "running" }] })).status).toBe(200);
     };
     const expire = async (error: string) => {
-      at(33);
+      at(18);
       expect((await stages({ state: "failed", error })).status).toBe(200);
       await endFailed();
     };
@@ -4687,9 +4687,9 @@ describe("ADE Cloud server launcher", () => {
       harness.insert("cloud_sponsored_testers", { user_id: OWNER, added_at: NOW });
       harness.insert("cloud_free_model_consent", { user_id: OWNER, consent: "granted", email_hash: "f".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
     };
-    const opensToday = (count: number) => {
+    const opensToday = (count: number, charged = 0) => {
       for (let index = 0; index < count; index += 1) {
-        harness.insert("cloud_launches", { launch_id: `earlier-${index}`, user_id: OWNER, state: "cancelled", kind: "chat", sign_in_free_at: NOW - HOUR, sign_in_free_opened_at: NOW - HOUR + index, created_at: NOW - HOUR, updated_at: NOW - HOUR, expires_at: NOW + DAY });
+        harness.insert("cloud_launches", { launch_id: `earlier-${index}`, user_id: OWNER, state: index < charged ? "done" : "cancelled", sign_in_charged_at: index < charged ? NOW - 1 : null, kind: "chat", sign_in_free_at: NOW - HOUR, sign_in_free_opened_at: NOW - HOUR + index, created_at: NOW - HOUR, updated_at: NOW - HOUR, expires_at: NOW + DAY });
       }
     };
 
@@ -4701,12 +4701,12 @@ describe("ADE Cloud server launcher", () => {
         at(15);
         expect((await restarted()).status).toBe(200);
         // Still the same wait: the step and its end stay, and nothing of an end ran (no charge, the window open).
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 33 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 18 * MIN);
         at(16);
         expect((await stages({ state: "waiting_for_sign_in", signIn: signIn(clock) })).status).toBe(200);
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 33 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 18 * MIN);
         // The first end plus the grace: the free window's own end.
-        at(35);
+        at(20);
         await endFailed();
         expect(harness.row("select state, error from cloud_launches where launch_id = ?", LAUNCH)).toEqual({ state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT });
       }, 0],
@@ -4716,10 +4716,10 @@ describe("ADE Cloud server launcher", () => {
         // A report with the clone already done (a repository cloned before), sign-in not started yet.
         at(16);
         expect((await stages({ state: "joined", stages: [{ id: "computer", status: "done" }, { id: "join", status: "done" }, { id: "clone", status: "done" }, { id: "sign_in", status: "pending" }] })).status).toBe(200);
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 33 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 18 * MIN);
         at(17);
         expect((await stages({ state: "waiting_for_sign_in", signIn: signIn(clock) })).status).toBe(200);
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 33 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 18 * MIN);
         at(18);
         await cancel();
       }, 0],
@@ -4754,15 +4754,16 @@ describe("ADE Cloud server launcher", () => {
         at(20);
         expect((await signedIn()).status).toBe(200);
       }, milliFor(20)],
-      ["a finished sign-in, then a later wait for a sign-in again, gets a fresh 30 minutes", () => {}, async () => {
+      ["a finished sign-in, then a later wait for a sign-in again, gets a fresh 15 minutes", () => {}, async () => {
         at(10);
         expect((await signedIn()).status).toBe(200);
         at(12);
         expect((await stages({ state: "waiting_for_sign_in", signIn: signIn(clock) })).status).toBe(200);
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 42 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 27 * MIN);
         at(13);
         await cancel();
       }, milliFor(13)],
+      ["a completed and charged wait leaves the third cancellation free", () => opensToday(3, 1), async () => { at(10); await cancel(); }, 0],
       ["a fourth wait the same day is charged", () => opensToday(3), async () => { at(10); await cancel(); }, milliFor(10)],
       ...(["use", "activity"] as const).map((route): [string, () => void, () => Promise<void>, number] => [
         `a terminal reported through /${route} charges from that moment`, () => {}, async () => {
@@ -4798,7 +4799,7 @@ describe("ADE Cloud server launcher", () => {
     const sweep = () => failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
     const serverTimeout = async () => { at(36); await sweep(); };
     const ownTimeout = async () => {
-      at(33);
+      at(18);
       expect((await stages({ state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT })).status).toBe(200);
       at(34);
       await sweep();
@@ -5435,16 +5436,16 @@ describe("ADE Cloud server launcher", () => {
 
     it("the next day's reconcile charges no minute of a free wait back", async () => {
       await startWaiting();
-      at(33);
+      at(18);
       expect((await stages({ state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT })).status).toBe(200);
       await endFailed();
-      expect(harness.row("select free_ms from cloud_computer_days where instance_id = ?", MADE)).toEqual({ free_ms: 33 * MIN });
+      expect(harness.row("select free_ms from cloud_computer_days where instance_id = ?", MADE)).toEqual({ free_ms: 18 * MIN });
       harness.insert("cloud_settings", { key: "last_daily_day", value: "2026-11-08", updated_at: NOW });
       const network = harness.net.fetchStub;
       vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input);
         // The provider bills every awake minute of the day, the free wait too.
-        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 33, total_micros: 100_000 }] : [] }), { status: 200 });
+        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 18, total_micros: 100_000 }] : [] }), { status: 200 });
         return network(input, init);
       });
       clock = NOW + DAY;
@@ -5677,7 +5678,7 @@ describe("ADE Cloud account data and event wakes", () => {
     ["on a later page", new Response(JSON.stringify({ settings: [], truncated: true }), { status: 200 }), undefined],
   ])("a carried sign-in's switch for DAEX Cloud, setting %s", async (_label, setting, carriedOn) => {
     seedAccount(harness, OWNER);
-    const keys = ["codex/0123456789ab.default", "antigravity/0123456789ab.default"].map((key) => ({ scope: "all", kind: "provider_login", key, updatedAt: "2026-11-01T00:00:00.000Z" }));
+    const keys = ["codex/0123456789ab.default", "antigravity/0123456789ab.default", "claude/0123456789ab.default", "claude-pass/0123456789ab"].map((key) => ({ scope: "all", kind: "provider_login", key, updatedAt: "2026-11-01T00:00:00.000Z" }));
     Object.assign(harness.env, {
       PUSH_RELAY_URL: RELAY,
       ACTIVITY_RELAY: {
@@ -5693,7 +5694,7 @@ describe("ADE Cloud account data and event wakes", () => {
     const response = await harness.send(OWNER, "GET", "/cloud/sign-ins");
     expect(response.status).toBe(200);
     const body = (await response.json()) as { carried?: Row; carriedOn?: Row };
-    // What was carried reads the same whatever the switch says.
+    // The setting never makes a stale Claude login or pass a carried sign-in.
     expect(body.carried).toEqual({ codex: true, antigravity: true });
     expect(body.carriedOn).toEqual(carriedOn);
   });
@@ -13039,7 +13040,7 @@ describe("Pricing v3's ad price", () => {
     provide(harness, id, "running");
     saveChat("chat-x", id, "key-x");
     const seen = () => harness.exec("update machines set last_seen_at = ? where machine_key = 'key-x'", clock);
-    // `turn`: the agent's turn runs. A waiting sign-in (`claude setup-token`) keeps the brain busy with no agent.
+    // `turn`: the agent's turn runs. A private sign-in terminal (`claude auth login`) keeps the brain busy with no agent.
     const report = (turn: boolean, reportedAt: number) => {
       const busy = turn || busyWithoutAgent;
       // From the computer's own network (a report sets it), never the person's.
@@ -14582,7 +14583,7 @@ describe("Pricing v3's ad price", () => {
       expect((await ask({ chatId: "chat-peer", turnId: "t-peer" })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ chatId: "chat-sub", turnId: "t-sub" })).reason).toBe("not_cloud");
 
-      // Person-started launch chat passes before cloud_chat_copies uploads; agent-started/automation/CLI launches wait for copy verification.
+      // Person-started chat and CLI launches pass before upload. Agent-started lanes wait for a copy.
       harness.insert("cloud_launches", {
         launch_id: "launch-first", user_id: OWNER, state: "done", kind: "lane", size_id: "small",
         instance_id: INSTANCE, session_id: "chat-brand-new", request_json: JSON.stringify({}),
@@ -14600,7 +14601,7 @@ describe("Pricing v3's ad price", () => {
       });
       expect((await ask({ chatId: "chat-brand-new", turnId: "t-new" })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ chatId: "chat-agent-new", turnId: "t-agent-new" })).reason).toBe("not_cloud");
-      expect((await ask({ chatId: "chat-cli-new", turnId: "t-cli-new" })).reason).toBe("not_cloud");
+      expect((await ask({ chatId: "chat-cli-new", turnId: "t-cli-new", messages: [], format: "cli_top" })).ad).toMatchObject({ brand: "Neon" });
 
       // Cloud iPhone ended before reply finished ("Side chat v2"): linked chat within 2h still gets reply card; >2h or unlinked rejected.
       harness.insert("cloud_phones", {
@@ -15382,16 +15383,16 @@ describe("Pricing v3's ad price", () => {
     });
 
     it("a Mac's free sign-in wait that ends inside a minute charges that minute once", async () => {
-      // A launch's free sign-in wait from t0 (its window open to 30 minutes); the sign-in finishes 20.5 minutes in.
-      const until = t0 + 30 * MINUTE;
+      // The sign-in finishes 8.5 minutes into the Mac's 10-minute wait.
+      const until = t0 + 10 * MINUTE;
       seedMac({ awake_since: until, free_wake_started_at: t0, free_wake_until: until });
       harness.insert("cloud_launches", { launch_id: "launch-mac", user_id: OWNER, state: "waiting_for_sign_in", kind: "chat", instance_id: MAC, sign_in_free_at: t0, sign_in_free_opened_at: t0, created_at: t0, updated_at: t0, expires_at: t0 + DAY });
       const before = usedMilli(harness);
-      clock = t0 + 20.5 * MINUTE;
+      clock = t0 + 8.5 * MINUTE;
       await chargeSignInWait(harness.env, harness.row("select * from cloud_launches where launch_id = 'launch-mac'") as never, clock);
-      // The wait's 20 whole minutes; the minute begun goes on in the open stretch.
-      expect(usedMilli(harness) - before).toBe(20 * 500);
-      expect(computer(harness, MAC).awake_since).toBe(t0 + 20 * MINUTE);
+      // The wait's eight whole minutes. The current minute stays in the open stretch.
+      expect(usedMilli(harness) - before).toBe(8 * 500);
+      expect(computer(harness, MAC).awake_since).toBe(t0 + 8 * MINUTE);
       // NoMac ends it 30 minutes in: 30 minutes in all, none twice.
       endAt(t0 + 30 * MINUTE);
       await tickAt(t0 + 31 * MINUTE);

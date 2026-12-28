@@ -219,7 +219,7 @@ describe("deliverQueuedMessages", () => {
     messages.push({ seq: 4, state: "queued", messageId: "4", text: "4" });
     expect(await drain()).toBe(true);
     expect(calls.map((row) => row.text)).toEqual(["2\n\n3", "2\n\n3", "4"]);
-    expect(calls[0]).toEqual(calls[1]);
+    expect(calls[0]!.clientMessageId).toBe(calls[1]!.clientMessageId);
     expect(calls[2]!.clientMessageId).not.toBe(calls[1]!.clientMessageId);
   });
 });

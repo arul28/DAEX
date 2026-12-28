@@ -4,6 +4,42 @@ import UIKit
 // The provider sign-in step a DAEX Cloud launch or a woken chat waits on,
 // and the words around it. Showing it never wakes a computer.
 
+/// Shared by a pending launch, a sign-in hold and a child waiting on its Lead.
+struct ClaudeSignInCard<Content: View>: View {
+  var machineName: String = Brand.cloudName
+  var showsDescription = true
+  var onClose: (() -> Void)? = nil
+  @ViewBuilder let content: () -> Content
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 9) {
+        WorkProviderLogo(provider: "claude", tint: providerTint("claude"), size: 22)
+        Text("Sign in to Claude").font(.subheadline.weight(.semibold))
+        Spacer(minLength: 0)
+        if let onClose {
+          Button(action: onClose) {
+            Image(systemName: "xmark").font(.caption.bold()).frame(width: 30, height: 30)
+          }
+          .accessibilityLabel("Not now")
+        }
+      }
+      .foregroundStyle(.white)
+      .padding(.horizontal, 14).frame(minHeight: 46)
+      .background(LinearGradient(colors: [Color(white: 0.15), Color(white: 0.09)], startPoint: .topLeading, endPoint: .bottomTrailing))
+      VStack(alignment: .leading, spacing: 10) {
+        if showsDescription {
+          Text("Sign in on \(machineName) to continue.")
+            .font(.footnote).foregroundStyle(ADEColor.textSecondary)
+        }
+        content()
+      }
+      .padding(14)
+    }
+    .adeKitCard(padding: nil)
+  }
+}
+
 /// What a model whose sign-in happens only in ADE desktop says (Antigravity
 /// and every `remoteSignIn == "desktop"` provider). The login carries from
 /// the desktop to ADE Cloud, so the model stays selectable.
@@ -17,9 +53,7 @@ func cloudDesktopSignInSentence(label: String) -> String {
 func cloudSignInLead(_ signIn: CloudLaunchSignIn) -> String? {
   switch signIn.kind {
   case "url_paste":
-    return signIn.provider.lowercased() == "claude"
-      ? "Open sign-in, then paste the code it shows here. It needs a Claude subscription."
-      : "Open sign-in, then paste the code it shows here."
+    return "Open sign-in, then paste the code it shows here."
   case "device":
     return signIn.userCode == nil ? nil : "Open the page and type this code:"
   default:
@@ -27,7 +61,7 @@ func cloudSignInLead(_ signIn: CloudLaunchSignIn) -> String? {
   }
 }
 
-/// "You have 30 minutes.": the minutes left of the wait, rounded down. Worked
+/// "You have 15 minutes.": the minutes left of the wait, rounded down. Worked
 /// out when the step renders for another reason; there is no countdown.
 func cloudSignInTimeLine(expiresAt: Double?, now: Date = Date()) -> String? {
   guard let expiresAt else { return nil }
@@ -46,6 +80,7 @@ struct CloudSignInStepDetail: View {
   /// The launch this step belongs to: it enables "Start with … instead".
   /// Nil for a woken chat's step.
   var launchId: String? = nil
+  let isCli: Bool
   /// The code or key went through: read the launch or the chat again.
   var onDone: @MainActor () async -> Void = {}
 
@@ -74,13 +109,19 @@ struct CloudSignInStepDetail: View {
   @State private var freeModelBusy = false
   @State private var freeModelError: String?
   @State private var consentOpen = false
+  @State private var terminalHost: ProviderAccountsHost?
+  @State private var showTerminal = false
+  @State private var connecting = false
+  @State private var verified = false
+  private var isTerminal: Bool { signIn.kind == "terminal" || signIn.provider == "claude" }
   /// Dropped on send: the keyboard would hide the answer under the field.
   @FocusState private var fieldFocused: Bool
 
-  init(signIn: CloudLaunchSignIn, instanceId: String?, launchId: String? = nil, codeState: CodeState = .idle, consentOpen: Bool = false, onDone: @escaping @MainActor () async -> Void = {}) {
+  init(signIn: CloudLaunchSignIn, instanceId: String?, launchId: String? = nil, isCli: Bool = false, codeState: CodeState = .idle, consentOpen: Bool = false, onDone: @escaping @MainActor () async -> Void = {}) {
     self.signIn = signIn
     self.instanceId = instanceId
     self.launchId = launchId
+    self.isCli = isCli
     self.onDone = onDone
     _codeState = State(initialValue: codeState)
     _consentOpen = State(initialValue: consentOpen)
@@ -101,7 +142,14 @@ struct CloudSignInStepDetail: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      if signIn.kind == "desktop" {
+      if isTerminal {
+        if verified {
+          Label("Signed in to Claude · Waiting for setup…", systemImage: "checkmark.circle")
+            .font(.caption).foregroundStyle(.green)
+        } else {
+          ClaudeSignInCard(showsDescription: false) { terminalStep }
+        }
+      } else if signIn.kind == "desktop" {
         line(cloudDesktopSignInSentence(label: signIn.label))
       } else {
         if let lead = cloudSignInLead(signIn) {
@@ -190,6 +238,65 @@ struct CloudSignInStepDetail: View {
     }
   }
 
+  private var terminalStep: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      TimelineView(.periodic(from: .now, by: 1)) { tick in
+        let remaining = signIn.expiresAt.map { expires in
+          let seconds = max(0, Int(expires / 1000 - tick.date.timeIntervalSince1970))
+          return String(format: "%d:%02d left", seconds / 60, seconds % 60)
+        }
+        Text([remaining, signIn.charge?.sentence].compactMap { $0 }.joined(separator: " · "))
+          .font(.caption.monospacedDigit()).foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      HStack {
+        Button(connecting ? "Connecting…" : "Sign in to Claude") {
+          guard let instanceId else { return }
+          connecting = true
+          error = nil
+          Task {
+            defer { connecting = false }
+            terminalHost = await syncService.claudeAuthHost(instanceId: instanceId)
+            if terminalHost == nil { error = "Waiting for the cloud computer to connect. Try again shortly." }
+            else { showTerminal = true }
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        .disabled(connecting || instanceId == nil)
+        Spacer(minLength: 4)
+        if let launchId, let providers = launches.catalog?.providers {
+          Menu("Switch model") {
+            ForEach(providers.filter { $0.provider != "claude" }, id: \.provider) { provider in
+              let models = provider.models.filter { !isCli || !workIsAdeFreeModel($0.id) }
+              if !models.isEmpty {
+                Menu(provider.label) {
+                  ForEach(models, id: \.id) { model in
+                    Button(model.displayName) {
+                      Task {
+                        do {
+                          try await launches.switchModel(launchId, provider: provider.provider, modelId: model.id, using: syncService)
+                        } catch { self.error = "Couldn’t switch models. Try again." }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }.font(.footnote)
+        }
+      }
+      if let error { line(error, tone: ADEColor.danger) }
+    }
+    .sheet(isPresented: $showTerminal) {
+      if let terminalHost {
+        ClaudeTerminalSignInSheet(host: terminalHost, machineName: Brand.cloudName) { _ in
+          verified = true
+          Task { await onDone() }
+        }
+      }
+    }
+  }
+
   /// What came of the code (or key) sent; the field stays for another try.
   @ViewBuilder private var codeLine: some View {
     switch codeState {
@@ -232,7 +339,7 @@ struct CloudSignInStepDetail: View {
       }
       .padding(.top, 2)
     }
-    if signIn.ownComputer {
+    if !isTerminal && signIn.ownComputer {
       line("Signed in on your own computer? Turn on Share my sign-ins in Settings › \(Brand.cloudName), and this step goes away.", muted: true)
     }
     if let sentence = signIn.charge?.sentence {

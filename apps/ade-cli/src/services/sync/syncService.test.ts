@@ -84,6 +84,7 @@ function createService(
     } as any,
     agentChatService: {
       listSessions: vi.fn(async () => []),
+      subscribeToEvents: vi.fn(() => () => {}),
     } as any,
     ...overrides,
   });
@@ -253,6 +254,44 @@ describe("createSyncService", () => {
         project.db.close();
       }
     });
+  });
+
+  it("keeps fresh device rows unchanged on host refresh but repairs a stale listener port", async () => {
+    const projectRoot = makeTempRoot("ade-sync-refresh-");
+    cleanupRoots.push(projectRoot);
+    const db = await openKvDb(path.join(projectRoot, ".ade", "kv.sqlite"), createLogger() as any);
+    db.sync.isAvailable = () => true;
+    const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
+    vi.stubEnv("ADE_SYNC_HOST_LOCK_PATH", path.join(projectRoot, "sync-host.lock"));
+    const service = createService(db, projectRoot, { sharedSyncListener: listener, hostDiscoveryEnabled: false });
+    const registry = service.getDeviceRegistryService();
+    const readDevice = () => registry.getDevice(registry.getLocalDeviceId());
+    try {
+      const port = await listener.ensureListening([0]);
+      await service.initialize();
+      const disabled = readDevice();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 1_000);
+      await service.reevaluateHostRole();
+      expect(readDevice()).toEqual(disabled);
+
+      await service.setHostStartupEnabled(true);
+      expect(service.getHostService()?.getPort()).toBe(port);
+      const running = readDevice();
+      expect(running?.lastPort).toBe(port);
+      vi.setSystemTime(Date.now() + 1_000);
+      await service.reevaluateHostRole();
+      expect(readDevice()).toEqual(running);
+      registry.touchLocalDevice({ lastPort: port === 9999 ? 9998 : 9999 });
+      await service.reevaluateHostRole();
+      expect(readDevice()?.lastPort).toBe(port);
+    } finally {
+      vi.useRealTimers();
+      await service.dispose();
+      await listener.close();
+      vi.unstubAllEnvs();
+      db.close();
+    }
   });
 
   it("takes an attachment upload for a project this machine does not host", async () => {

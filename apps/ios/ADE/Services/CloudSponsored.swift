@@ -92,7 +92,7 @@ struct CloudSponsoredState: Decodable, Equatable {
   }
 
   /// What Gravity gets, as the question, the notice and Settings say it.
-  static let sends = "To pick them, \(Brand.name) sends our ad partner your last message and the reply (or the agent's search), your IP address, your device type and a hashed copy of your account email. Sponsored cards are for people 18 or older."
+  static let sends = CloudAdPriceWords.dataLine
   /// The second confirm before a yes (`confirmYes`).
   static let turnOnConfirm = "\(sends) You can turn them off any time in Settings › \(Brand.cloudName)."
   /// Why cards are off when a browser's Global Privacy Control turned them off (`gpcOff`).
@@ -642,8 +642,9 @@ extension CloudServerClient {
     let phoneId: String?
     let chatId: String
     let messageId: String
+    let cli: Bool
 
-    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, messageId }
+    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, messageId, cli }
 
     func encode(to encoder: Encoder) throws {
       var c = encoder.container(keyedBy: CodingKeys.self)
@@ -651,6 +652,7 @@ extension CloudServerClient {
       try c.encodeIfPresent(phoneId, forKey: .phoneId)
       try c.encode(chatId, forKey: .chatId)
       try c.encode(messageId, forKey: .messageId)
+      if cli { try c.encode(true, forKey: .cli) }
     }
   }
   private struct CloudSponsoredAdRequest: Encodable {
@@ -737,7 +739,8 @@ extension CloudServerClient {
     turnStartedAt: Date? = nil,
     messages: [CloudSponsoredMessage],
     device: CloudSponsoredDevice,
-    format: CloudSponsoredFormat
+    format: CloudSponsoredFormat,
+    cli: Bool = false
   ) async throws -> CloudSponsoredAdAnswer {
     let body = try JSONEncoder().encode(CloudSponsoredAdRequest(
       instanceId: instanceId,
@@ -749,9 +752,9 @@ extension CloudServerClient {
       freeModels: freeModels == true ? true : nil,
       stopped: stopped ? true : nil,
       turnStartedAt: turnStartedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) },
-      messages: messages,
+      messages: cli ? [] : messages,
       device: device,
-      format: format.rawValue,
+      format: cli ? "cli_top" : format.rawValue,
       surface: cloudSponsoredSurface,
       renderer: cloudSponsoredRenderer
     ))
@@ -760,7 +763,7 @@ extension CloudServerClient {
 
   /// `POST /cloud/sponsored/ad`: one card for a finished reply, in the
   /// format it will be drawn in. Asking again for the same turn answers the same card.
-  func sponsoredAd(instanceId: String?, phoneId: String? = nil, chatId: String, turn: CloudSponsoredTurn, device: CloudSponsoredDevice, format: CloudSponsoredFormat) async throws -> CloudSponsoredAdAnswer {
+  func sponsoredAd(instanceId: String?, phoneId: String? = nil, chatId: String, turn: CloudSponsoredTurn, device: CloudSponsoredDevice, format: CloudSponsoredFormat, cli: Bool = false) async throws -> CloudSponsoredAdAnswer {
     try await sponsoredAd(
       instanceId: instanceId,
       phoneId: phoneId,
@@ -771,15 +774,21 @@ extension CloudServerClient {
       turnStartedAt: turn.startedAt,
       messages: turn.messages,
       device: device,
-      format: format
+      format: format,
+      cli: cli
     )
   }
 
   /// `POST /cloud/sponsored/sent`: a person sent a message in a chat that uses
   /// DAEX Cloud (Pricing v3's proof). 404 while Pricing v3 doesn't reach the account.
-  func sponsoredSent(instanceId: String?, phoneId: String?, chatId: String, messageId: String) async throws {
-    let body = try JSONEncoder().encode(SentBody(instanceId: instanceId, phoneId: phoneId, chatId: chatId, messageId: messageId))
-    _ = try await send("POST", "cloud/sponsored/sent", body: body)
+  func sponsoredSent(instanceId: String?, phoneId: String?, chatId: String, messageId: String, cli: Bool = false) async throws {
+    struct Receipt: Decodable { let reason: String? }
+    let body = try JSONEncoder().encode(SentBody(instanceId: instanceId, phoneId: phoneId, chatId: chatId, messageId: messageId, cli: cli))
+    for delay in [0, 500, 2_000] {
+      if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+      let data = try await send("POST", "cloud/sponsored/sent", body: body)
+      guard cli, try JSONDecoder().decode(Receipt.self, from: data).reason == "not_cloud" else { break }
+    }
   }
 
   /// `POST /cloud/sponsored/started`: a person pressed Start, Wake or Try
@@ -1084,10 +1093,11 @@ final class CloudSponsoredStore: ObservableObject {
     messages: [CloudSponsoredMessage],
     format: CloudSponsoredFormat,
     dockVisible: @escaping @MainActor () -> Bool = { false },
-    pausedRecovery: Bool = false
+    pausedRecovery: Bool = false,
+    cli: Bool = false
   ) {
     let key = Self.turnKey(chatId: sessionId, turnId: turnId)
-    guard !messages.isEmpty, !hiddenTurns.contains(key), !hasConfirmedTurn(key), sentAsks.insert(key).inserted else { return }
+    guard cli || !messages.isEmpty, !hiddenTurns.contains(key), !hasConfirmedTurn(key), sentAsks.insert(key).inserted else { return }
     // Keep warm-up format separate from `askedFormats` so a stopped `.inline` turn with no reply row can fall back to `.belowReply`.
     let resolvedFormat = askedFormats[key] ?? format
     sendInFlight.insert(key)
@@ -1121,7 +1131,8 @@ final class CloudSponsoredStore: ObservableObject {
           freeModels: pausedRecovery ? true : nil,
           messages: messages,
           device: .current,
-          format: displayNow ? .abovePrompt : resolvedFormat
+          format: displayNow ? .abovePrompt : resolvedFormat,
+          cli: cli
         )
         if displayNow, resets == resetCount, !hiddenTurns.contains(key), let ad = answer.shownAd {
           displayedAtSend.insert(key)

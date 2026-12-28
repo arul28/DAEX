@@ -94,13 +94,7 @@ import {
   type ProviderInstanceProvider,
 } from "../../../shared/types/providerInstances";
 import { getMachineProviderInstanceStore, sameLoginOwner } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { claudePassKeyOfAccountId } from "../../../shared/types/providerLogins";
-import {
-  claudePassUsageWindows,
-  claudePassUseOf,
-  claudePassVerifiedEmail,
-} from "../claudePass/claudePassUse";
-import type { ClaudePassCheck } from "../../../shared/cloudSignIns";
+import { isClaudePassAccountId } from "../../../shared/types/providerLogins";
 import { machineProviderUsageHomes } from "./providerUsageHomes";
 import {
   accountBalanceModelWeight,
@@ -852,7 +846,7 @@ export async function recheckSignedOutLogins(
   const wanted = args.instanceId?.trim();
   const store = getMachineProviderInstanceStore();
   const targets = store.list("claude").filter((instance) => (
-    (wanted ? instance.id === wanted : instance.loginBroken === true) && !store.cloudPassOf(instance.id)
+    (wanted ? instance.id === wanted : instance.loginBroken === true) && !isClaudePassAccountId(instance.id)
   ));
   const restored: string[] = [];
   await Promise.all(targets.map(async (instance) => {
@@ -1177,28 +1171,6 @@ async function pollQuotaInstances(
   return mergeInstancePollResults(provider, entries, context.previousSnapshot);
 }
 
-function claudePassOfInstance(instanceId: string): { key: string; email: string | null; check: ClaudePassCheck } | null {
-  try {
-    return getMachineProviderInstanceStore().cloudPassOf(instanceId);
-  } catch {
-    return null;
-  }
-}
-
-function isClaudePassAccount(instanceId: string): boolean {
-  return claudePassOfInstance(instanceId) !== null;
-}
-
-function claudePassUsageIdentity(pass: { email: string | null; check: ClaudePassCheck }): ProviderAccountIdentity {
-  const email = claudePassVerifiedEmail(pass);
-  return email ? { email } : {};
-}
-
-function claudePassMachines(pass: { key: string }, machineLabel: string): UsageAccount["machines"] {
-  const use = claudePassUseOf(pass.key);
-  return [{ label: machineLabel, ...(use.state === "seen" ? { checkedAt: new Date(use.lastSeenAt).toISOString() } : {}) }];
-}
-
 function withoutEmail(account: UsageAccount): UsageAccount {
   const { email: _email, ...rest } = account;
   return rest;
@@ -1231,7 +1203,7 @@ function mergeClaudeWindows(previous: UsageWindow[], updates: UsageWindow[]): Us
 /** Feed a native turn's SDKRateLimitInfo here with the instance the turn used. */
 export function noteLiveClaudeRateLimit(instanceId: string | null | undefined, info: unknown): boolean {
   const id = instanceId?.trim();
-  if (!id || claudePassKeyOfAccountId(id) || !isRecord(info)) return false;
+  if (!id || isClaudePassAccountId(id) || !isRecord(info)) return false;
   const type = info.rateLimitType;
   if (type !== "five_hour" && type !== "seven_day" && type !== "seven_day_opus"
     && type !== "seven_day_sonnet" && type !== "seven_day_overage_included" && type !== "overage") return false;
@@ -1345,10 +1317,7 @@ async function pollClaudeInstance(
   context: UsageProviderPollContext,
   instance: QuotaInstance,
 ): Promise<UsageProviderPollResult | null> {
-  if (isClaudePassAccount(instance.id)) {
-    const windows = claudePassUsageWindows(instance.id);
-    return windows.length ? { windows, extraUsage: null, errors: [] } : null;
-  }
+  if (isClaudePassAccountId(instance.id)) return null;
   const id = usageAccountId({ provider: "claude", instanceId: instance.id });
   const previous = context.previousSnapshot?.windows.filter((window) => window.provider === "claude"
     && (window.accountId ? window.accountId === id : instance.isDefault)) ?? [];
@@ -3430,15 +3399,10 @@ async function stampProviderAccounts(
       // a scoped home reports a signed-in machine as signed out), and every
       // other row is read from its own home (stamping the base email on a
       // promoted secondary shows one account under another's address).
-      // A Claude pass has no account file: its identity is the email Claude
-      // named at the check, never a typed one, so peers' readings of that
-      // account pool onto it (smart balance before its first turn).
-      const pass = key === "claude" ? claudePassOfInstance(instance.id) : null;
-      const diskIdentity = pass
-        ? claudePassUsageIdentity(pass)
-        : isBaseProviderInstance({ id: instance.id, provider: key })
-          ? baseIdentity
-          : await readInstanceAccountIdentity(key, instance);
+      if (key === "claude" && isClaudePassAccountId(instance.id)) continue;
+      const diskIdentity = isBaseProviderInstance({ id: instance.id, provider: key })
+        ? baseIdentity
+        : await readInstanceAccountIdentity(key, instance);
       // When a local login broke (for example Claude CLI cleared its own
       // oauthAccount after an expired token), keep the registry's last known
       // email so peer quota pooling and the signed-out banner still know which
@@ -3446,7 +3410,7 @@ async function stampProviderAccounts(
       const localIdentity = !diskIdentity.email && instance.loginBroken && instance.account?.email
         ? { ...instance.account, ...diskIdentity }
         : diskIdentity;
-      const sdk = key === "claude" && !pass ? claudeReads.get(id)?.reading : undefined;
+      const sdk = key === "claude" ? claudeReads.get(id)?.reading : undefined;
       const identity = sdk?.accountEmail || sdk?.accountPlan
         ? { email: sdk.accountEmail ?? localIdentity.email, plan: sdk.accountPlan ?? localIdentity.plan }
         : localIdentity;
@@ -3467,8 +3431,7 @@ async function stampProviderAccounts(
         instanceId: instance.id,
         label: instance.label,
         ...(instance.accentColor ? { accentColor: instance.accentColor } : {}),
-        // A pass's reading is as old as its last turn, not as the poll that copied it.
-        machines: pass ? claudePassMachines(pass, machineLabel) : machines,
+        machines,
         ...(url ? { url } : {}),
         ...(resetCredits ? { resetCredits } : {}),
       });
@@ -6795,10 +6758,9 @@ export function createUsageTrackingService({
     const pending = options.triggerDemand ? noteRemoteQuotaDemand() : [];
     return {
       windows: lastSnapshot.windows.slice(0, MAX_LIVE_QUOTA_WINDOWS),
-      // A Claude pass gives peers no email, as before: its own numbers reach
-      // the person's computers through its status, named as the pass's.
+      // Keep emails from retired accounts out of peer snapshots.
       accounts: (lastSnapshot.accounts ?? []).slice(0, MAX_LIVE_QUOTA_ACCOUNTS)
-        .map((account) => (account.email && claudePassKeyOfAccountId(account.instanceId) ? withoutEmail(account) : account)),
+        .map((account) => (account.email && isClaudePassAccountId(account.instanceId?.trim()) ? withoutEmail(account) : account)),
       ...(pending.length ? { pending } : {}),
     };
   }

@@ -290,6 +290,51 @@ final class CloudSizesTests: XCTestCase {
 
   /// The end of a move is told to the asking chat on the new computer: the old one is deleted, so an
   /// answer sent there never arrives and the agent waits for it.
+  func testSessionActionsSurviveParentTurnWithoutBecomingAnswerableQuestions() {
+    func request(_ id: String, _ metadata: String, _ sequence: Int) -> WorkChatEnvelope {
+      let detail = #"{"request":{"kind":"structured_question","blocking":true,"questions":[],"providerMetadata":\#(metadata)}}"#
+      return WorkChatEnvelope(
+        sessionId: "parent", timestamp: "", sequence: sequence,
+        event: .approvalRequest(description: id, detail: detail, itemId: id, turnId: "t")
+      )
+    }
+    let events = [
+      request("open", #"{"cliWaitSessionId":"child"}"#, 1),
+      request("launch", #"{"cliWaitSessionId":"launch","cloudLaunchSignIn":{"launchId":"launch","instanceId":"box","machineKey":null,"laneName":null,"signIn":{"provider":"codex","kind":"device","jobId":"job"}}}"#, 2),
+      request("hold", #"{"cliCard":{"cardId":"handoff","variant":"tool_handoff","toolHold":{"kind":"ios","holdId":"h","phase":"waiting"}}}"#, 3),
+      request("size", #"{"cliCard":{"cardId":"cloud-tier-request:r","variant":"cloud_tier_request","rows":[{"key":"tier_request_size","text":"Large","detail":"large"},{"key":"tier_request_computer","text":"Computer","detail":"box"}]}}"#, 4),
+      WorkChatEnvelope(
+        sessionId: "parent", timestamp: "", sequence: 5,
+        event: .done(status: "completed", summary: "", usage: nil, turnId: "t", model: nil, modelId: nil)
+      ),
+    ]
+    let items = derivePendingWorkInputs(from: events)
+    guard items.count == 4,
+          case .sessionCard(_, _, .openSession("child")) = items[0],
+          case .sessionCard(_, _, .signIn(let launch)) = items[1],
+          case .sessionCard(_, _, .display(let hold)) = items[2],
+          case .sessionCard(_, _, .display(let size)) = items[3] else {
+      return XCTFail("Session actions must keep their own destination and never submit a generic answer")
+    }
+    XCTAssertEqual(launch.instanceId, "box")
+    XCTAssertEqual(launch.signIn.jobId, "job")
+    XCTAssertEqual(hold.toolHold?.holdId, "h")
+    XCTAssertEqual(WorkCloudTierRequestFacts(size)?.requestId, "r")
+    XCTAssertFalse(workChatComposerBlocksFreeformInput(items))
+    let next = derivePendingWorkInputs(from: events + [
+      WorkChatEnvelope(
+        sessionId: "parent", timestamp: "", sequence: 6,
+        event: .pendingInputResolved(itemId: "open", resolution: "accepted", turnId: "t")
+      ),
+      WorkChatEnvelope(
+        sessionId: "parent", timestamp: "", sequence: 7,
+        event: .approvalRequest(description: "Proceed?", detail: nil, itemId: "approval", turnId: "next")
+      ),
+    ])
+    XCTAssertEqual(next.map(\.itemId), ["launch", "hold", "size", "approval"])
+    XCTAssertTrue(workChatComposerBlocksFreeformInput(next))
+  }
+
   func testTheAskingChatIsToldOnTheComputerItMovedTo() throws {
     func chat(_ key: String, project: String = "p1") -> CloudTierRequestChat {
       CloudTierRequestChat(machineKey: key, projectId: project, rootPath: project.isEmpty ? "" : "/home/daex/repo", pin: nil)
@@ -406,6 +451,23 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertEqual(grouped.workGroup?.id, "g1")
     XCTAssertEqual(grouped.workGroup?.name, "Sizes")
     XCTAssertNil(try session("").workGroup)
+  }
+
+  @MainActor
+  func testCloudCLISwitchUsesTheServerSelectionWhileSignInCatchesUp() throws {
+    var entry = AccountCloudLaunchStore.Entry(launchId: "l1", prompt: "", provider: "claude", modelId: "claude-sonnet-5")
+    XCTAssertEqual(entry.shownModelId, "claude-sonnet-5")
+    let json = """
+    {"launchId":"l1","kind":"lane","state":"waiting_for_sign_in",
+     "signIn":{"kind":"terminal","provider":"claude","label":"Claude","needsPastedCode":false},
+     "request":{"cli":{"provider":"codex","modelId":"gpt-5"}}}
+    """
+    let record = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(json.utf8))
+    AccountCloudLaunchStore.take(record, into: &entry)
+    XCTAssertEqual(entry.kind, "cli")
+    XCTAssertEqual(entry.shownProvider, "codex")
+    XCTAssertEqual(entry.shownModelId, "gpt-5")
+    XCTAssertEqual(workCloudLaunchProviderLabel(entry, catalog: nil), "Codex")
   }
 
   /// A launch whose computer went away: a deleted lane leaves the lists and is no failure; a computer that

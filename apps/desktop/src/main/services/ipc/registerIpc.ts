@@ -975,6 +975,7 @@ import type { createRuntimeDiagnosticsService } from "../lanes/runtimeDiagnostic
 import type { LaneWorktreeLockService } from "../lanes/laneWorktreeLockService";
 import type { createSessionService } from "../sessions/sessionService";
 import type { SessionDeltaService } from "../sessions/sessionDeltaService";
+import { createAuthTerminal } from "./ptyIpc";
 import type { createPtyService } from "../pty/ptyService";
 import {
   computeAppResourceUsageSnapshot,
@@ -10088,6 +10089,7 @@ export function registerIpc({
     }
     const agentChatService = ctx.agentChatService;
     return launchAgentChatCli(withoutRendererRuntimeActor(arg), {
+      openingSubmit: { origin: "desktop" },
       laneService: ctx.laneService,
       ptyService: ctx.ptyService,
       logger: ctx.logger,
@@ -10178,9 +10180,10 @@ export function registerIpc({
     return await ensureAgentChatContext().agentChatService.typeIntoAgentCliWhenFree({
       sessionId: arg?.sessionId ?? "",
       text: arg?.text ?? "",
+      attachments: arg?.attachments,
       holdUntilFree: arg?.holdUntilFree === true,
       ...(typeof arg?.clientMessageId === "string" ? { clientMessageId: arg.clientMessageId } : {}),
-    });
+    }, { trustedOrigin: "desktop" });
   });
 
   handle(IPC.agentChatHandoff, async (_event, arg: AgentChatHandoffArgs): Promise<AgentChatHandoffResult> => {
@@ -10684,9 +10687,10 @@ export function registerIpc({
     return ensureAgentChatContext().agentChatService.deleteThreadComment(arg);
   });
 
-  handle(IPC.agentChatUpdateSession, async (_event, arg: AgentChatUpdateSessionArgs): Promise<AgentChatSession> => {
-    const ctx = ensureAgentChatContext();
-    return await ctx.agentChatService.updateSession(withoutRendererRuntimeActor(arg));
+  handle(IPC.agentChatUpdateSession, async (_event, arg: AgentChatUpdateSessionArgs) => {
+    const { agentChatService } = ensureAgentChatContext();
+    const args = withoutRendererRuntimeActor(arg);
+    return await agentChatService.updateAgentCliSession(args) ?? await agentChatService.updateSession(args);
   });
 
   handle(
@@ -12579,8 +12583,10 @@ export function registerIpc({
     return service;
   };
 
+  handle(IPC.ptyCreateAuthTerminal, (_event, args) => createAuthTerminal(requirePtyService(), args));
+  handle(IPC.ptyAuthTerminal, (_event, args) => requirePtyService().authTerminal(args));
   handle(IPC.ptyCreate, async (_event, arg: PtyCreateArgs): Promise<PtyCreateResult> => {
-    return await requirePtyService().create(arg);
+    return await requirePtyService().create(arg, arg.runtimeCliLaunch?.initialPrompt ? { openingSubmit: { origin: "desktop" } } : undefined);
   });
 
   handle(IPC.ptyResumeSession, async (_event, arg: PtyResumeSessionArgs): Promise<PtyResumeSessionResult> => {
@@ -12601,7 +12607,11 @@ export function registerIpc({
 
   handle(IPC.ptySendToSession, async (_event, arg: PtySendToSessionArgs): Promise<PtySendToSessionResult> => {
     const ctx = getCtx();
-    const result = await requirePtyService().sendToSession(arg);
+    if (arg.attachments?.length && !ctx.agentChatService) throw new Error("Agent chat service not available.");
+    const text = (arg.expandMentions || arg.attachments?.length) && ctx.agentChatService
+      ? await ctx.agentChatService.expandCliContinuation(arg)
+      : arg.text;
+    const result = await requirePtyService().sendToSession({ ...arg, text }, undefined, "desktop");
     if (result.resumed) {
       try {
         ctx.agentChatService?.notifyParentOfCliChildSpawn?.(result.sessionId, { resumed: true });
@@ -14211,6 +14221,7 @@ export function registerIpc({
     // Its items in this computer's brain, also with no project here: then the
     // brain opens only those (`accountVault.call`).
     vaultBridge: createAccountVaultBridge({ ...vaultBridgeOptions, machineFallback: true }),
+    gitVaultBridge: accountVaultBridge,
     // ADE Cloud's sign-in setting: the end warning names only keys that are on for ADE Cloud.
     readCloudSignInSetting: async () => {
       const result = await accountSettingsSyncService.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);

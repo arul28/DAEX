@@ -16,6 +16,8 @@ let cloudServerLog = Logger(subsystem: "com.ade.ios", category: "cloud")
 final class CloudSavedRosters {
   struct Inputs: Equatable {
     var chats: [CloudSavedChatRow] = []
+    /// Lanes the lists leave out, as a computer's own roster does.
+    var archivedLaneIds: Set<String> = []
     var instances: [CloudServerInstance] = []
     var overviews: [String: CloudProjectOverview] = [:]
     var scoutChatIds: Set<String> = []
@@ -1400,6 +1402,7 @@ extension SyncService {
     unlistedBorrowersAsked = []
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
+    cloudLaneArchiveEdits = [:]
     cloudSavedChatChanges = []
     accountSessionEdits = AccountSessionEdits()
     sessionEditOrder.forget()
@@ -1600,7 +1603,7 @@ extension SyncService {
   /// For an answer that came after a wait. Signed out or another account since
   /// `owner`: nothing of it may show or stay on this phone, so it throws, and
   /// the screen that asked stops there too.
-  private func requireStillSignedIn(as owner: AccountPairingAuthorization?) throws {
+  func requireStillSignedIn(as owner: AccountPairingAuthorization?) throws {
     if let owner, AccountService.shared.isPairingCommitAuthorized(owner) { return }
     throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: "The account changed before this finished."])
   }
@@ -1761,14 +1764,18 @@ extension SyncService {
       return await Self.fetchCloudInstances(client: client)
     }()
     async let chatsTask: [CloudSavedChatRow]? = Self.fetchCloudSavedChats(client: client)
-    async let overviewTask: Void = {
-      if let origin {
-        await CloudAtRestStore.shared.refreshOverview(origin: origin, client: client)
+    // A lane just archived or restored is read back at once, in its own project.
+    let archiveOrigins = Set(cloudLaneArchiveEdits.values.compactMap(\.origin))
+    async let overviewTask: Set<String> = {
+      var read = Set<String>()
+      for origin in archiveOrigins.union([origin].compactMap { $0 }) {
+        if await CloudAtRestStore.shared.refreshOverview(origin: origin, client: client, force: archiveOrigins.contains(origin)) { read.insert(origin) }
       }
+      return read
     }()
     // Which saved chats are a scout's (`knownIdentitySessionIds`).
     async let scoutsTask: Void = BotsStore.shared.loadOnce()
-    let (instances, chats, _, _, _) = await (instancesTask, chatsTask, overviewTask, accountState, scoutsTask)
+    let (instances, chats, readOrigins, _, _) = await (instancesTask, chatsTask, overviewTask, accountState, scoutsTask)
     if !Task.isCancelled,
        AccountService.shared.isPairingCommitAuthorized(owner),
        let currentOrigin = cloudProjectOrigin,
@@ -1852,6 +1859,9 @@ extension SyncService {
       }
     }
     guard instances != nil || chats != nil else { return }
+    if instances != nil, !AccountCloudStore.shared.lanesWithoutComputerUnread {
+      dropCloudLaneArchiveEdits(readIn: readOrigins, startedAt: startTick)
+    }
     readUnlistedBorrowers()
     // Every computer that saves chats is an ADE Cloud computer: its work
     // always lists. A connected computer's cloud list says the same.
@@ -2345,6 +2355,20 @@ extension SyncService {
     }
   }
 
+  /// Pin the login to the launch computer even if the phone is driving another machine.
+  func claudeAuthHost(instanceId: String, origin: String? = nil) async -> ProviderAccountsHost? {
+    _ = await connectLaunchedCloudComputer(instanceId: instanceId, chatId: nil, origin: origin)
+    return connectedClaudeHost(instanceId: instanceId)
+  }
+
+  private func connectedClaudeHost(instanceId: String) -> ProviderAccountsHost? {
+    guard let key = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else { return nil }
+    let fleetKey = cloudFleetKey(accountMachineKey: key)
+    if workspaceMachineKey == fleetKey, routeReaches(currentAddress, accountMachineKey: key) { return self }
+    guard let link = machineFleet?.connection(for: fleetKey), routeReaches(link.liveAddress, accountMachineKey: key) else { return nil }
+    return link
+  }
+
   /// Whether a link's route `address` is the computer `accountMachineKey`:
   /// a relay route names its machine key; a direct route must be an address
   /// that computer published.
@@ -2554,6 +2578,7 @@ extension SyncService {
   private func currentCloudSavedRosters() -> CloudSavedRosters {
     cloudSavedRosters.update(CloudSavedRosters.Inputs(
       chats: cloudSavedChats,
+      archivedLaneIds: Set(accountArchivedLanes.keys),
       instances: cloudServerInstances,
       overviews: CloudAtRestStore.shared.overviews,
       scoutChatIds: knownIdentitySessionIds
@@ -2568,7 +2593,8 @@ extension SyncService {
       box: saved.laneComputers[machineKey],
       instance: saved.computers[machineKey],
       sessions: saved.sessionsByMachine[machineKey.lowercased()] ?? [],
-      scoutChatIds: saved.inputs.scoutChatIds
+      scoutChatIds: saved.inputs.scoutChatIds,
+      archivedLaneIds: saved.inputs.archivedLaneIds
     )
     saved.projectsByMachine[machineKey] = built
     return built
@@ -2583,8 +2609,12 @@ extension SyncService {
     box: CloudServerInstance?,
     instance: CloudServerInstance?,
     sessions: [CloudSessionRow],
-    scoutChatIds: Set<String>
+    scoutChatIds: Set<String>,
+    archivedLaneIds: Set<String>
   ) -> [RemoteRosterProject] {
+    func isArchived(_ laneId: String?) -> Bool {
+      laneId.map(archivedLaneIds.contains) == true
+    }
     var projects: [RemoteRosterProject] = []
     var indexByOrigin: [String: Int] = [:]
     // Beside each project: the ids it lists and where each of its lanes is.
@@ -2616,7 +2646,7 @@ extension SyncService {
       projects[index].lanes.append(lane)
     }
     // A saved chat does not say it is the CTO's or a scout's.
-    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) where !scoutChatIds.contains(row.chatId) {
+    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) where !scoutChatIds.contains(row.chatId) && !isArchived(row.laneId) {
       guard let origin = row.projectKey.flatMap({ nonEmptyTrimmed($0) })?.lowercased() else { continue }
       let entry = projectIndex(for: origin, projectId: nonEmptyTrimmed(row.projectId), root: nonEmptyTrimmed(row.projectRoot))
       let laneId = nonEmptyTrimmed(row.laneId) ?? "saved-chats"
@@ -2672,7 +2702,7 @@ extension SyncService {
         ))
       }
     }
-    if let box, let laneId = box.laneId, let origin = box.projectOrigin {
+    if let box, let laneId = box.laneId, let origin = box.projectOrigin, !isArchived(laneId) {
       let entry = projectIndex(for: origin, projectId: nil, root: nil)
       if let index = laneIndexes[entry][laneId] {
         if projects[entry].lanes[index].branchRef == nil { projects[entry].lanes[index].branchRef = box.laneBranch }
@@ -2687,7 +2717,7 @@ extension SyncService {
     }
     // The saved copies of its CLI and shell sessions: read-only rows. Their
     // ids never name a live session, so a tap opens the copy.
-    for copy in sessions {
+    for copy in sessions where !isArchived(copy.laneId) {
       guard let origin = copy.projectKey.flatMap({ nonEmptyTrimmed($0) }) else { continue }
       let entry = projectIndex(for: origin, projectId: nil, root: nil)
       let laneId = nonEmptyTrimmed(copy.laneId) ?? "saved-chats"

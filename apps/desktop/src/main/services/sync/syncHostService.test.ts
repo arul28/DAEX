@@ -2149,7 +2149,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
       },
     }));
     await waitFor(() => writeBySessionId.mock.calls.length === 1);
-    expect(writeBySessionId).toHaveBeenCalledWith("session-1", "npm test\r");
+    expect(writeBySessionId).toHaveBeenCalledWith("session-1", "npm test\r", "mobile");
 
     client.ws.send(encodeSyncEnvelope({
       type: "terminal_resize",

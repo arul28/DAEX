@@ -766,7 +766,8 @@ struct WorkModelPickerSheet: View {
                 plusModels: plusModels,
                 onShowPlans: { showsCloudPlans = true },
                 syncService: syncService,
-                cheapestFirst: showsAdeFreeTab
+                cheapestFirst: showsAdeFreeTab,
+                cloudChat: cloudCatalog != nil && cursorAvailabilityMode == .chat
               )
               .task(id: freeSetupTaskKey) { await checkFreeSetupIfNeeded() }
             }
@@ -2046,6 +2047,7 @@ struct ModelPickerContentPane: View {
   let syncService: SyncService
   /// The rows are DAEX Free Models, in that order.
   var cheapestFirst = false
+  var cloudChat = false
 
   private var catalogGroupKey: String? {
     if case .providerGroup(let key, _) = selection { return key }
@@ -2181,7 +2183,8 @@ struct ModelPickerContentPane: View {
           lockDimmed: freeModelsLockDimmed,
           skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
           barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
-          suppressAdSupportedBadge: cheapestFirst
+          suppressAdSupportedBadge: cheapestFirst,
+          cloudCliOnly: cloudChat && model.credentialId == nil && providerFamilyKey(model.provider) == "claude"
         )
       }
       .adeKitCard(padding: nil)
@@ -2609,6 +2612,7 @@ struct ModelPickerListRow: View {
   /// True on the dedicated DAEX Free Models tab where the whole list is ad-supported,
   /// preventing repetitive per-row `Ads` / `Ad-supported` pills from truncating model names.
   var suppressAdSupportedBadge = false
+  var cloudCliOnly = false
 
   private var meteredOut: Bool { barEmpty && adeFree != nil && !skipsBar && lockLine == nil }
   @State private var rememberedLinearEffort: String? = nil
@@ -2764,6 +2768,13 @@ struct ModelPickerListRow: View {
               .accessibilityHidden(true)
           }
         }
+        if cloudCliOnly {
+          Text("CLI only on Cloud")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(ADEColor.textSecondary)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(ADEColor.textMuted.opacity(0.10), in: Capsule())
+        }
         if let caption {
           HStack(spacing: 6) {
             Text(caption)
@@ -2807,6 +2818,7 @@ struct ModelPickerListRow: View {
   ) -> String {
     [
       model.displayName,
+      cloudCliOnly ? "CLI only on Cloud" : nil,
       adeFree?.isNew == true ? "New" : nil,
       badge?.label,
       newerVersionName.map { "Previous version. \($0) is the newer version" },

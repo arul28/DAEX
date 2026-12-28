@@ -1,16 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useMemo, useRef, useState } from "react";
 import { adeCloudLaneComputerForMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { ArrowClockwise, ArrowUp, Play, SpinnerGap } from "@phosphor-icons/react";
 import type { CloudChatQueuedMessage } from "../../../../../account-directory/src/cloud/contract";
-import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
-import { noteAdeCloudQueuedSend, useAdeCloudChatQueue } from "../../state/adeCloudChatQueue";
+import { useAdeCloudChatQueue } from "../../state/adeCloudChatQueue";
 import { PendingSteerItem } from "../chat/AgentChatComposer";
-import { CloudQueuedMessages, draftWithPutBack } from "../chat/CloudQueuedMessages";
+import { CloudCliSendStatus, putBackCliMessage, sendSavedCliMessage, usePendingCliSend } from "./CloudCliSendStatus";
+import { useCliInputDraft, writeCliInputDraft } from "./cliInputBoxState";
 import { ChatComposerShell } from "../chat/ChatComposerShell";
-import { WorkSurfaceHeader } from "../work/WorkSurfaceHeader";
+import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
 import { useCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
 import { cloudLanePower } from "../cloudLane/cloudLaneStatus";
-import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
+import { queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { savedTerminalAnsi } from "../../../shared/savedTerminalAnsi";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../../shared/cloudSavedChats";
 import { savedAgoLabel, useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
@@ -88,57 +88,20 @@ function SavedCliSendBox({ machineKey, sessionId }: {
 }): JSX.Element {
   const input = useRef<HTMLTextAreaElement>(null);
   const cancelling = useRef(new Set<string>());
-  const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
+  const [draft] = useCliInputDraft(sessionId);
+  const sending = usePendingCliSend(sessionId)?.sending;
+  const setDraft = (text: string) => writeCliInputDraft(sessionId, text);
   const [error, setError] = useState<string | null>(null);
-  const [unsupported, setUnsupported] = useState(false);
   const queue = useAdeCloudChatQueue({ pin: null, savedMachineKey: machineKey, sessionId, onScreen: true });
   const messages = queue.messages.filter(queuedMessageOpen);
   const next = messages.find((message) => message.state === "queued");
-  // Only one HTTP request at a time so rapid submits get server sequence
-  // numbers in compose order. A lost response keeps its original id at head.
-  const pending = useRef<Array<{ text: string; messageId: string }>>([]);
-  const inFlight = useRef(false);
-
-  const flush = async () => {
-    if (inFlight.current) return;
-    const sendMessage = window.ade?.cloud?.sendChatMessage;
-    if (!sendMessage) {
-      setUnsupported(true);
-      return;
-    }
-    inFlight.current = true;
-    setSending(true);
-    setError(null);
-    try {
-      while (pending.current.length) {
-        const { messageId, text } = pending.current[0]!;
-        const answer = await sendMessage({ machineKey, chatId: sessionId, messageId, text });
-        if (answer.state === "unsupported") {
-          setUnsupported(true);
-          return;
-        }
-        if (answer.state === "refused") {
-          setError(answer.message);
-          return;
-        }
-        pending.current.shift();
-        noteAdeCloudQueuedSend({ machineKey, chatId: sessionId }, answer, { text });
-      }
-    } catch (error) {
-      setError(error instanceof Error && error.message ? error.message : BRAND.NAME + " couldn't send that. Try again.");
-    } finally {
-      inFlight.current = false;
-      setSending(false);
-    }
-  };
 
   const send = () => {
     const text = draft.trim();
     if (!text) return;
-    pending.current.push({ messageId: newClientSendId(), text });
+    setError(null);
+    sendSavedCliMessage(machineKey, sessionId, text);
     setDraft("");
-    void flush();
   };
 
   const cancel = async (message: CloudChatQueuedMessage, edit = false) => {
@@ -148,7 +111,7 @@ function SavedCliSendBox({ machineKey, sessionId }: {
     try {
       await queue.cancel(message.messageId);
       if (edit) {
-        setDraft((current) => draftWithPutBack(current, message.text));
+        putBackCliMessage(sessionId, message.text);
         input.current?.focus();
       }
     } catch (error) {
@@ -159,36 +122,10 @@ function SavedCliSendBox({ machineKey, sessionId }: {
     }
   };
 
-  if (unsupported) {
-    return (
-      <div className="shrink-0 border-t border-border/40 px-4 py-2.5 text-[11.5px] text-muted-fg/75">
-        This {BRAND.CLOUD_NAME} can't take a message for a CLI yet. Use the Cloud button to wake the computer.
-      </div>
-    );
-  }
-
   return (
     <div className="mx-auto w-full max-w-[var(--chat-column,46rem)] shrink-0 px-3 pb-3 pt-2" data-testid="saved-cli-send" data-ph-mask="">
-      <CloudQueuedMessages
-        failed={queue.failed}
-        onPutBack={(message) => {
-          setDraft((current) => draftWithPutBack(current, message.text));
-          queue.dismiss(message.messageId);
-        }}
-        onDismiss={queue.dismiss}
-      />
+      <CloudCliSendStatus sessionId={sessionId} queue={queue} />
       {error ? <div className="mb-2 px-2 text-xs text-red-300" role="alert">{error}</div> : null}
-      {!sending && pending.current.length > 0 ? (
-        <div className="mb-1 flex items-center gap-2 px-2 text-xs">
-          <span className="min-w-0 flex-1 truncate" data-ph-mask="">{pending.current[0]?.text}</span>
-          <Button size="sm" variant="ghost" onClick={() => void flush()}>Retry</Button>
-          <Button size="sm" variant="ghost" onClick={() => {
-            const text = pending.current.splice(0).map((row) => row.text).join("\n\n");
-            setDraft((value) => draftWithPutBack(value, text));
-            setError(null);
-          }}>Put back</Button>
-        </div>
-      ) : null}
       <ChatComposerShell mode="standard">
         {messages.length > 0 ? (
           <div className="px-2 pb-1 pt-2">
@@ -254,14 +191,7 @@ function SavedCliSendBox({ machineKey, sessionId }: {
  * The read-only view of one saved terminal copy. Reading it never wakes the
  * computer. Only a send or an explicit Wake starts it.
  */
-export function SavedTerminalCopyView({
-  session,
-  runtimePin,
-}: {
-  session: Pick<TerminalSessionSummary, "id" | "title" | "toolType" | "lastActivityAt" | "laneId" | "status">;
-  /** The Work row's pin: the lane's cloud button reads (never wakes) the computer here. */
-  runtimePin: OpenProjectBinding | null;
-}): JSX.Element | null {
+export function SavedTerminalCopyView({ session, ...header }: ComponentProps<typeof CliSessionWorkSurfaceHeader>): JSX.Element | null {
   useEffect(() => {
     notifyDesktopWindowReady();
   }, []);
@@ -301,12 +231,12 @@ export function SavedTerminalCopyView({
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden" data-testid="saved-terminal-copy">
-      <WorkSurfaceHeader
-        title={session.title ?? (isShell ? "Shell" : "CLI")}
-        laneId={laneId}
-        trailingActions={(
+      <CliSessionWorkSurfaceHeader
+        {...header}
+        session={session}
+        savedActions={(
           <>
-            <SessionCloudLaneButton pulseWhenWaking={!isShell} session={{ ...session, laneId }} runtimePin={runtimePin} />
+            <SessionCloudLaneButton pulseWhenWaking={!isShell} session={{ ...session, laneId }} runtimePin={header.runtimePin ?? null} />
             {isShell ? (
               <Button
                 size="sm"

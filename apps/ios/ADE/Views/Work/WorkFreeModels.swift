@@ -389,11 +389,10 @@ let workFreeModelFallbackDefaultId = "opencode/opencode/big-pickle"
 
 /// What the account has to run a chat with on DAEX Cloud (`CloudSignInFacts`
 /// in `shared/freeModels.ts`): DAEX Cloud's sign-ins not all switched off, a
-/// saved DAEX Cloud key, a Claude pass, a carried sign-in that reaches DAEX Cloud.
+/// saved DAEX Cloud key, a carried sign-in that reaches DAEX Cloud.
 struct WorkCloudSignInFacts: Equatable {
   let signInsEnabled: Bool
   let savedKey: Bool
-  let claudePass: Bool
   let signInOn: Bool
 
   /// From `GET /cloud/sign-ins` (`cloudSignInFactsOfSignIns`). Nil when not
@@ -404,7 +403,6 @@ struct WorkCloudSignInFacts: Equatable {
     guard let signIns, !signIns.unknown, !signIns.carried.isEmpty else { return nil }
     signInsEnabled = signIns.carriedOn?.enabled ?? true
     savedKey = signIns.signIns.contains(where: { $0.saved })
-    claudePass = signIns.claudePasses > 0
     signInOn = (signIns.carriedOn?.providers ?? signIns.carried).values.contains(true)
   }
 }
@@ -415,7 +413,7 @@ struct WorkCloudSignInFacts: Equatable {
 /// DAEX Cloud chat on a free model.
 func workCloudNothingSignedIn(_ facts: WorkCloudSignInFacts?) -> Bool? {
   guard let facts, facts.signInsEnabled else { return nil }
-  return !facts.savedKey && !facts.claudePass && !facts.signInOn
+  return !facts.savedKey && !facts.signInOn
 }
 
 /// The server can exempt a hosted model from the bar while it has capacity.

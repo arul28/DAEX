@@ -688,18 +688,6 @@ extension WorkSessionDestinationContent {
     syncService.isCloudFleetKey(sessionCloudMachineKey)
   }
 
-  /// Where the chat reads the account's sign-ins: the chat machine's live
-  /// connection, then the machine the phone drives. Account-wide, so either
-  /// answers the same; a read only uses a connection that is already up, so
-  /// it never wakes a cloud computer.
-  var adeCloudSignInReadHosts: [ProviderAccountsHost] {
-    guard providerSignInIsAdeCloud else { return [] }
-    var hosts: [ProviderAccountsHost] = []
-    if let remote = syncService.remoteChatConnection(for: sessionId) { hosts.append(remote) }
-    hosts.append(syncService)
-    return hosts
-  }
-
   /// The chat's machine, by name, for the sign-in card.
   var providerSignInMachineName: String {
     if let remote = syncService.remoteChatConnection(for: sessionId) { return remote.hostName ?? "its computer" }
@@ -1451,7 +1439,7 @@ extension WorkSessionDestinationContent {
     // Coalesce per (owner, artifactId, uri): individual views cancel only their
     // own wait so scrolling one row off-screen never aborts a sibling's load.
     while let existing = artifactContentLoadTasks[artifact.id] {
-      if existing.uri != artifact.uri || existing.ownerKey != expectedOwnerKey {
+      if existing.isCancelled || existing.uri != artifact.uri || existing.ownerKey != expectedOwnerKey {
         existing.cancel()
         artifactContentLoadTasks.removeValue(forKey: artifact.id)
         break
@@ -1498,13 +1486,13 @@ extension WorkSessionDestinationContent {
     registerLookup: Bool = false
   ) -> Bool {
     if let owned = artifacts.first(where: { $0.id == artifact.id }) {
-      return owned.uri == artifact.uri
+      return owned.uri == artifact.uri && owned.createdAt == artifact.createdAt
     }
     if let cited = citedProofArtifacts[artifact.id] {
-      return cited.uri == artifact.uri
+      return cited.uri == artifact.uri && cited.createdAt == artifact.createdAt
     }
     if let ownerCached = syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: artifact.id) {
-      guard ownerCached.uri == artifact.uri else { return false }
+      guard ownerCached.uri == artifact.uri, ownerCached.createdAt == artifact.createdAt else { return false }
       if registerLookup {
         // Register owner-scoped cross-chat citations so subsequent list
         // refreshes preserve their loaded previews and in-flight downloads.
@@ -1566,7 +1554,6 @@ extension WorkSessionDestinationContent {
             maxConcurrent: { maxConcurrentProofMediaDownloads() }
           ) {
             guard scope.isActive, !Task.isCancelled else { throw CancellationError() }
-            handle.markStartedNetworkWork()
             let fetched = try await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey)
             // Decoded here, off the main thread, not at its first draw.
             return await workSavedProofImage(cacheKey) ?? fetched
@@ -1610,7 +1597,6 @@ extension WorkSessionDestinationContent {
         maxConcurrent: { maxConcurrentProofMediaDownloads() }
       ) {
         guard scope.isActive, !Task.isCancelled else { return }
-        handle.markStartedNetworkWork()
 
         if isVideo {
           // Pulled in slices: a long recording is larger than the whole-file read
@@ -1939,11 +1925,13 @@ extension WorkSessionDestinationContent {
           title: trimmedTitle,
           manuallyNamed: true
         )
-        _ = try? await syncService.updateChatSession(
-          sessionId: sessionId,
-          title: trimmedTitle,
-          manuallyNamed: true
-        )
+        if !isTerminalSession {
+          _ = try? await syncService.updateChatSession(
+            sessionId: sessionId,
+            title: trimmedTitle,
+            manuallyNamed: true
+          )
+        }
       }
       if var currentSession = session {
         currentSession.title = trimmedTitle
@@ -2090,7 +2078,11 @@ extension WorkSessionDestinationContent {
       return
     }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      if isTerminalSession {
+        try await syncService.deleteWorkSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      } else {
+        try await syncService.deleteChatSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      }
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }
@@ -2177,7 +2169,7 @@ extension WorkSessionDestinationContent {
         currentSession.pinned = nextPinned
         session = currentSession
       }
-      await refreshSessionRowFromLocalStore()
+      if !isRemoteOnlyChat { await refreshSessionRowFromLocalStore() }
       errorMessage = nil
     } catch {
       ADEHaptics.error()
@@ -2628,6 +2620,12 @@ extension WorkSessionDestinationContent {
   func restartAgentSession(stopFirst: Bool) async {
     do {
       _ = try await syncService.restartChatSession(sessionId: sessionId, stopFirst: stopFirst)
+      if isTerminalSession {
+        terminalHeader.relaunchRevision += 1
+        errorMessage = nil
+        ADEHaptics.success()
+        return
+      }
       ADEHaptics.success()
       errorMessage = nil
       await refreshChatStateAfterAction(forceRemote: true)

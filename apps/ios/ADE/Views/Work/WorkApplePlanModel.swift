@@ -708,7 +708,7 @@ enum WorkApplePlanCardFixtures {
   }
 
   /// The open card's `approval_request` detail, as the brain sends it.
-  static func detailText(_ variant: String) -> (question: String, detail: String?) {
+  static func detailText(_ variant: String, blocking: Bool? = nil) -> (question: String, detail: String?) {
     let card = Self.card(variant)
     let question = card["question"] as? String ?? ""
     let options = (card["options"] as? [[String: Any]] ?? []).map { ["label": $0["label"] ?? "", "value": $0["id"] ?? "", "description": $0["subtitle"] ?? ""] }
@@ -720,7 +720,7 @@ enum WorkApplePlanCardFixtures {
       "title": question,
       "description": question,
       // The question about where work runs leaves the text box open.
-      "blocking": card["where"] == nil,
+      "blocking": blocking ?? (card["where"] == nil),
       "allowsFreeform": false,
       "providerMetadata": ["applePlanChoice": card],
       "questions": [["id": WorkApplePlanAnswerKey.option, "header": "Apple target", "question": question, "allowsFreeform": false, "options": options]],

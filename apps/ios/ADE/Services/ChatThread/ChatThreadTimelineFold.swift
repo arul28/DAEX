@@ -127,10 +127,17 @@ struct ChatThreadTimelineFold {
       switch envelope.event {
       case .approvalRequest(let description, let detail, let itemId, let turnId):
         let subagent = workPendingSubagent(detail: detail)
-        let question = pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId)
+        let detailObject = workJSONObject(from: detail)
+        let request = detailObject?["request"] as? [String: Any]
+        let sessionCard = request.flatMap { pendingWorkSessionCard($0, itemId: itemId) }
+        let question = sessionCard == nil ? detailObject.flatMap {
+          pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId, detailObject: $0)
+        } : nil
         let item: WorkPendingInputItem
         var wrappedTexts: Set<String>? = nil
-        if let modelSelection = pendingWorkModelSelectionFromApproval(description: description, detail: detail, itemId: itemId) {
+        if let sessionCard {
+          item = sessionCard
+        } else if let modelSelection = pendingWorkModelSelectionFromApproval(description: description, detail: detail, itemId: itemId) {
           item = .modelSelection(modelSelection)
         } else if let planApproval = pendingWorkPlanApprovalFromApproval(description: description, detail: detail, itemId: itemId) {
           item = .planApproval(planApproval)
@@ -157,16 +164,13 @@ struct ChatThreadTimelineFold {
             )
           ))
         }
-        let metadata = subagent.flatMap { _ in
-          let request = workJSONObject(from: detail)?["request"] as? [String: Any]
-          return request?["providerMetadata"] as? [String: Any]
-        }
+        let metadata = subagent == nil ? nil : request?["providerMetadata"] as? [String: Any]
         let occurrence = beginRequest(envelope, itemId)
         upsert(RequestRecord(
           item: item, turnId: turnId, occurrence: occurrence,
           subagent: subagent,
           hasTimeLimit: metadata.flatMap(workReadAgentCardTimeLimit) != nil,
-          outlivesStart: workApprovalOutlivesTurnStart(detail: detail, parsedQuestion: question),
+          outlivesStart: sessionCard != nil || workApprovalOutlivesTurnStart(detail: detail, parsedQuestion: question),
           outlivesStop: workApprovalOutlivesStoppedTurn(detail: detail, parsedQuestion: question),
           wrappedQuestionTexts: wrappedTexts
         ))
@@ -219,7 +223,7 @@ struct ChatThreadTimelineFold {
           if status == "completed" {
             guard record.turnId == turnId else { continue }
             switch record.item {
-            case .question, .planApproval: continue
+            case .question, .planApproval, .sessionCard: continue
             default: swept.insert(id)
             }
           } else if !record.outlivesStop {
@@ -521,7 +525,8 @@ struct ChatThreadTimelineFold {
         from: reasoning.rows,
         suppressedItemIds: suppressedItemIds,
         taskList: taskList,
-        taskListSessionId: transcript.last?.sessionId
+        taskListSessionId: transcript.last?.sessionId,
+        isLead: isLead
       )
         .filter { $0.kind != "toolUseSummary" },
       timing: reasoningTiming
@@ -546,7 +551,7 @@ struct ChatThreadTimelineFold {
       turnEndMarkers: turnEnds.markers(sourceCountsByTurn: sourceList.countsByTurn),
       artifacts: artifacts,
       localEchoMessages: localEchoMessages,
-      leadInternalTurnIds: isLead ? workLeadInternalTurnIds(transcript) : nil
+      isLead: isLead
     )
 
     return makeWorkChatTimelineSnapshot(
@@ -571,8 +576,7 @@ struct ChatThreadTimelineFold {
       sourceList: sourceList,
       taskList: taskList,
       timeline: timeline,
-      isLead: isLead,
-      endedTurnIds: isLead ? workEndedTurnIds(from: sparse) : []
+      leadTurns: isLead ? WorkLeadTurns(transcript) : nil
     )
   }
 

@@ -992,8 +992,7 @@ struct PRsTabView: View, Equatable {
     return prs.first { $0.id == linkedPrId }
   }
 
-  /// The machine a row's lane is on, only when that is not the primary
-  /// computer. Lanes of other machines have namespaced ids.
+  /// A namespaced lane ID identifies the other computer that owns this row.
   private func laneMachine(for item: GitHubPrListItem) -> (name: String, isOffline: Bool)? {
     guard let laneId = item.linkedLaneId ?? linkedPullRequest(for: item)?.laneId,
       let remote = workParseRemoteLaneId(laneId),

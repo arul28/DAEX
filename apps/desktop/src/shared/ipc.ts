@@ -1027,6 +1027,8 @@ export const IPC = {
   builtInBrowserStartPreviewStream: "ade.builtInBrowser.startPreviewStream",
   builtInBrowserStopPreviewStream: "ade.builtInBrowser.stopPreviewStream",
   builtInBrowserEvent: "ade.builtInBrowser.event",
+  ptyCreateAuthTerminal: "ade.pty.createAuthTerminal",
+  ptyAuthTerminal: "ade.pty.authTerminal",
   ptyCreate: "ade.pty.create",
   ptyResumeSession: "ade.pty.resumeSession",
   ptySendToSession: "ade.pty.sendToSession",

@@ -61,6 +61,7 @@ func makeWorkTimelinePresentation(
   visibleCount: Int,
   assistantPreviewCache: WorkAssistantPreviewCache,
   streamingAssistantMessageId: String?,
+  lead: WorkLeadConversation? = nil,
   /// Finished turns the reader opened (`turn-fold:<turnId>` card expansion).
   /// Every other finished turn folds into one "Worked for …" row.
   expandedTurnIds: Set<String> = [],
@@ -68,7 +69,8 @@ func makeWorkTimelinePresentation(
   toolActivity: WorkTurnToolActivityIndex? = nil,
   windowStart: WorkTimelineWindowStart? = nil
 ) -> WorkTimelinePresentation {
-  let timeline = workApplyingTurnFolds(timeline, expandedTurnIds: expandedTurnIds, toolActivity: toolActivity)
+  let timeline = lead?.rows(in: timeline, toolActivity: toolActivity)
+    ?? workApplyingTurnFolds(timeline, expandedTurnIds: expandedTurnIds, toolActivity: toolActivity)
   let visibleCount = max(visibleCount, windowStart?.visibleCount(in: timeline) ?? 0)
   let rawVisibleEntries = visibleWorkTimelineEntries(from: timeline, visibleCount: visibleCount)
   let visibleEntries = workTimelineEntriesWithAssistantPreviews(

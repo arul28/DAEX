@@ -1201,8 +1201,8 @@ headers `authorization, content-type`.
 | `POST /cloud/launches/:id/messages/:msg/claim` | the computer | Takes one queued message to send (`{ claimId }`). 409 `message_taken` otherwise. |
 | `PUT /cloud/launches/:id/messages/:msg` | the computer | Says the claimed message was sent, or not. |
 | `GET /cloud/sign-ins` | web | What the account vault holds for ADE Cloud: saved or not, never a value. |
-| `PUT /cloud/sign-ins/:id` | web | Saves a key (`{ key }`) to the account vault; for `claude`, a Claude pass (`sk-ant-oat…`). |
-| `DELETE /cloud/sign-ins/:id` | web | Removes it (for `claude`, every pass). |
+| `PUT /cloud/sign-ins/:id` | web | Saves a supported API key (`{ key }`) to the account vault. For `claude` the server returns 410. |
+| `DELETE /cloud/sign-ins/:id` | web | Removes the key. For `claude` this purges legacy entries. |
 | `GET /cloud/models` | web, phone | Models per provider with a default, for a picker before any computer exists. OpenCode's are the live ones of the newest [model registry](#model-registry) snapshot (`listings`). |
 | `PUT /cloud/launches/:id/files/:file` | web, phone, desktop | A file for a launch or a queued message (`src/cloud/launchFiles.ts`, at most 10 of 25 MB per draft). An account holds at most 300 open drafts and 2 GB in them; the upload reserves its size before its body is read (migration 0068). 429 `uploads_full` past either, 410 `files_expired` for an expired draft. |
 
@@ -1215,9 +1215,10 @@ The server's own rules:
 | --- | --- |
 | Queued launch messages | The first message (`chat.prompt`, id `chat.messageId` or the launch id) is row 1, stored with the launch. Later sends are rows 2 and on, at most 20 before the chat starts. The text is plain in D1, like `request_json`. A claim is one conditional write, written before the send; only its claim id finishes it. A send the computer can't confirm is reported failed, never sent twice. |
 | Continue launches | `continueChat { machineKey, chatId, kind?: "chat" \| "cli" }`. One active launch per lane and chat (`cloud_launches_continue`); a second start answers the running one. For a CLI the agent comes from the tool type and `modelId` is "". The end of a launch fails its queued messages, but `delivered` stays (`chatMessagesDeliveredStatement`). A Retry answers 409 `computer_busy` while a newer launch continues the chat. |
-| Sign-in on the computer | `waiting_for_sign_in` with `signIn` (`CloudLaunchSignIn`): a device code, `url_paste` (to `POST /cloud/instances/:id/sign-ins/:job/code`), `api_key` (`PUT /cloud/sign-ins/:id`) or `desktop`. Claude is `url_paste` (`claude setup-token`; the pass goes to the vault). Cursor, OpenCode and Pi read account keys; Antigravity and Qwen sign in only on the desktop (`CLOUD_REMOTE_SIGN_IN`). The computer waits 30 minutes; the cron ends the launch at 45 and deletes its computer. |
+| Sign-in on the computer | `waiting_for_sign_in` with `signIn` (`CloudLaunchSignIn`) supports a device code, `url_paste`, `api_key`, `desktop` or `terminal`. Claude subscriptions run in the CLI only. The person completes `claude auth login` in a private terminal on that computer. The login stays there. See `CLOUD_REMOTE_SIGN_IN`. |
+| Sign-in wait | Setup and sign-in can overlap. Linux waits 15 minutes and Mac waits 10. Cron allows 45 minutes for a silent computer. On credit-based sizes, only uncharged waits count toward the three per account per UTC day. A successful launch charges the full wait. Other work during the wait starts charges from that point (`signInWait.ts`). |
 | Clone check | Before a create: a vault Git credential or the GitHub App sign-in (one `GET /repos/{owner}/{repo}`). App connected but not installed for a private repository: 403 `github_app_not_installed` with `installUrl`. A public repository goes on. |
-| The sign-ins route | The web's path to the vault on the push relay, through the `ACTIVITY_RELAY` binding with the caller's own bearer, so it reaches only the caller's vault (`integration/cloud-key-<id>`, `provider_login/claude-pass/<hex>`). A value passes through memory only. |
+| The sign-ins route | The web's path to the vault on the push relay, through the `ACTIVITY_RELAY` binding with the caller's own bearer, so it reaches only the caller's vault (`integration/cloud-key-<id>`). A value passes through memory only. |
 
 ## Saved chats and other saved copies
 
