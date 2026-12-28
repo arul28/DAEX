@@ -188,6 +188,30 @@ export function createProviderReady(
     } else if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
+    const tryStoredKey = async (): Promise<boolean> => {
+      if (!options?.useStoredKey || options.presetId || options.credentialId
+        || (instanceId && instanceId !== provider) || !isHarnessPresetBody(provider)) {
+        return false;
+      }
+      const { getApiCredentialSummary } = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
+      let key: ReturnType<typeof getApiCredentialSummary>;
+      try {
+        key = getApiCredentialSummary(credentialStoreProviderForHarness(provider), DEFAULT_API_CREDENTIAL_ID);
+      } catch {
+        return false;
+      }
+      if (key?.source === "store" && (await launchPlan(provider, { cli: options.cli, credentialId: key.credentialId })).status === "ready") {
+        options.useStoredKey(key.credentialId);
+        return true;
+      }
+      return false;
+    };
+    // For Codex SDK Chat (`cli === false`) on the default/base route, prefer and
+    // explicitly bind an eligible stored OPENAI_API_KEY before checking saved
+    // Codex disk logins so a ChatGPT subscription cannot shadow the API key.
+    if (provider === "codex" && options?.cli === false && await tryStoredKey()) {
+      return "ready";
+    }
     if (provider === "claude" || provider === "codex") {
       const { savedSignInPresent } = await import("../../../../desktop/src/main/services/ai/providerConnectionStatus");
       let loginEnv = env;
@@ -207,17 +231,22 @@ export function createProviderReady(
         if (instanceId && (instance?.provider !== "codex" || instance.id !== instanceId)) return "missing";
         loginEnv = { ...env, CODEX_HOME: (instance ?? store.getDefault("codex")).configHome };
       }
-      if (await savedSignInPresent(provider, loginEnv)) return "ready";
-    }
-    if (options?.useStoredKey && !options.presetId && !options.credentialId && (!instanceId || instanceId === provider)
-      && isHarnessPresetBody(provider)) {
-      const { getApiCredentialSummary } = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
-      const key = getApiCredentialSummary(credentialStoreProviderForHarness(provider), DEFAULT_API_CREDENTIAL_ID);
-      if (key?.source === "store" && (await launchPlan(provider, { cli: options.cli, credentialId: key.credentialId })).status === "ready") {
-        options.useStoredKey(key.credentialId);
+      if (provider === "codex" && options?.cli === false) {
+        // Codex SDK Chat on DAEX Cloud cannot use a ChatGPT subscription; only
+        // accept a non-subscription route (API key / non-OpenAI endpoint).
+        const { unattendedSubscriptionTurnRefusal } = await import("../../../../desktop/src/main/services/bots/unattendedClaude");
+        const checkEnv: NodeJS.ProcessEnv = { ...loginEnv };
+        if (instanceId && instanceId !== "codex") {
+          delete checkEnv.OPENAI_API_KEY;
+          delete checkEnv.CODEX_API_KEY;
+        }
+        if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return "ready";
+        return "missing";
+      } else if (await savedSignInPresent(provider, loginEnv)) {
         return "ready";
       }
     }
+    if (await tryStoredKey()) return "ready";
     if (spec && (!instanceId || instanceId === provider) && env[spec.env]?.trim()) return "ready";
     if (provider === "claude" || provider === "codex") return "missing";
     // An agent CLI not downloaded yet: its sign-in on disk (a shared one, a saved key) still reads.

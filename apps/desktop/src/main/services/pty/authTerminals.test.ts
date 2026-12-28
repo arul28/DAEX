@@ -219,11 +219,28 @@ it("stages Codex device-auth in a private temp CODEX_HOME, preserves existing au
     expect(fs.readFileSync(path.join(realHome, "auth.json"), "utf8")).toBe(laterAuth);
     await service.authTerminal({ ptyId: unattended.ptyId, dispose: true });
 
+    // 3b. Exit 0 while a stale in-flight verify() is running retries once after it clears and commits.
+    let resolveStale!: (value: null) => void;
+    readAccount.mockImplementationOnce(() => new Promise<null>((resolve) => { resolveStale = resolve; }));
+    const racing = await createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 });
+    const racingStaging = (spawn.mock.calls[3]![2] as Record<string, string>).CODEX_HOME!;
+    fs.writeFileSync(path.join(racingStaging, "auth.json"), "partial", "utf8");
+    const stalePoll = service.authTerminal({ ptyId: racing.ptyId, offset: 0, verify: true });
+    await vi.waitFor(() => expect(resolveStale).toBeTypeOf("function"));
+    const finalAuth = JSON.stringify({ tokens: { refresh_token: "committed-after-race" } });
+    fs.writeFileSync(path.join(racingStaging, "auth.json"), finalAuth, "utf8");
+    events.emit("exit", { exitCode: 0 });
+    resolveStale(null);
+    expect(await stalePoll).toMatchObject({ verified: false, email: null });
+    await vi.waitFor(() => expect(fs.readFileSync(path.join(realHome, "auth.json"), "utf8")).toBe(finalAuth));
+    await vi.waitFor(() => expect(fs.existsSync(racingStaging)).toBe(false));
+    await service.authTerminal({ ptyId: racing.ptyId, dispose: true });
+
     // 4. A login saved in the OS keyring cannot be staged, so the CLI that would revoke it never starts.
     fs.writeFileSync(path.join(realHome, "config.toml"), 'cli_auth_credentials_store = "keyring"\n', "utf8");
     savedLogin.mockResolvedValue("present");
     await expect(createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 })).rejects.toMatchObject({ code: "codex_keyring_login" });
-    expect(spawn).toHaveBeenCalledTimes(3);
+    expect(spawn).toHaveBeenCalledTimes(4);
   } finally {
     savedLogin.mockRestore();
     vi.unstubAllEnvs();

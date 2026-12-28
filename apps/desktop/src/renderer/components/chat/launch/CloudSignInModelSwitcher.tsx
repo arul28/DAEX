@@ -1,9 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ArrowsLeftRight } from "@phosphor-icons/react";
 import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
 import { getModelById } from "../../../../shared/modelRegistry";
 import { extractError } from "../../../lib/format";
 import { resolveChatRuntimeProvider } from "../../../lib/nativeLaunchControls";
+import { isWebClientMode } from "../../../lib/webClientMode";
 import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../../state/cloudModelCatalog";
 import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
@@ -21,6 +22,7 @@ export function CloudSignInModelSwitcher({
   launchId,
   currentModelId,
   cli = false,
+  codexKeySaved,
   freeModelId = null,
   freeModelLabel = null,
   emphasize = false,
@@ -30,6 +32,8 @@ export function CloudSignInModelSwitcher({
   launchId: string;
   currentModelId?: string | null;
   cli?: boolean;
+  /** Whether the account has a saved DAEX Cloud OpenAI API key (enables Codex in Chat mode). */
+  codexKeySaved?: boolean;
   /** Server's default free model id, used to guard legacy `/free-model` fallback so we never launch a different model than picked. */
   freeModelId?: string | null;
   /** Label of the server's default free model, used only when falling back to legacy `/free-model`. */
@@ -39,11 +43,38 @@ export function CloudSignInModelSwitcher({
   /** The server took the switch: the caller shows it in this step's place. */
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
+  const [detectedCodexKeySaved, setDetectedCodexKeySaved] = useState(false);
+  useEffect(() => {
+    if (cli || codexKeySaved !== undefined) return undefined;
+    let cancelled = false;
+    const read = async () => {
+      try {
+        if (isWebClientMode() && window.ade?.cloudLaunches?.signIns) {
+          const status = await window.ade.cloudLaunches.signIns();
+          if (!cancelled) setDetectedCodexKeySaved(status.signIns?.some((entry) => entry.id === "codex" && entry.saved) === true);
+          return;
+        }
+        const status = await window.ade?.cloud?.cloudSignInStatus?.();
+        if (!cancelled) setDetectedCodexKeySaved(status?.saved?.some((entry) => entry.id === "codex" && entry.saved) === true);
+      } catch {
+        // Unknown stays false so we never offer an unready Chat switch to Codex.
+      }
+    };
+    void read();
+    const off = window.ade?.cloud?.onCloudSignInChanged?.(() => { void read(); });
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [cli, codexKeySaved]);
+  const codexAllowedInChat = codexKeySaved ?? detectedCodexKeySaved;
   const { catalog, error: catalogError, retry } = useCloudModelCatalog(true);
   const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog && {
     ...catalog,
-    providers: catalog.providers.filter(provider => cli || (provider.provider !== "claude" && provider.provider !== "codex")),
-  }).filter((id) => !cli || !isAdeFreeModelId(id)), [catalog, cli]);
+    providers: catalog.providers.filter(
+      (provider) => cli || (provider.provider !== "claude" && (provider.provider !== "codex" || codexAllowedInChat)),
+    ),
+  }).filter((id) => !cli || !isAdeFreeModelId(id)), [catalog, cli, codexAllowedInChat]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -143,6 +174,7 @@ export function CloudSignInModelSwitcher({
         skipRuntimeCatalogFilter={true}
         offersAdeFreeModels={!cli}
         allowCliOnlyModels={cli}
+        cloudCodexKeySaved={codexAllowedInChat}
         compact={true}
         disabled={triggerDisabled}
         onChange={(nextModelId) => { void handleSelectModel(nextModelId); }}

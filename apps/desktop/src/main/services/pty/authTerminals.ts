@@ -242,7 +242,16 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
       // The CLI can write to its folder until it ends, after a cancel or a verified login too.
       if (committed || !terminals.has(ptyId)) cleanupStaging();
       // Save an approved login now: a suspended phone or a closed tab does not ask for it.
-      else if (stagingDir && exitCode === 0) void entry.verify().catch(() => {});
+      // If an earlier verify() was already in flight before auth.json finished writing,
+      // wait for it to clear and run one fresh verify() before giving up.
+      else if (stagingDir && exitCode === 0) {
+        void (async () => {
+          const first = await entry.verify().catch(() => ({ verified: false, email: null }));
+          if (!first.verified && !committed && terminals.has(ptyId)) {
+            await entry.verify().catch(() => {});
+          }
+        })();
+      }
     });
     try {
       await pty.started;

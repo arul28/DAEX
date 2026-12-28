@@ -1621,8 +1621,7 @@ struct WorkStructuredQuestionCard: View {
                 machineName: metadata["machineName"] ?? Brand.cloudName,
                 instanceId: metadata["accountId"],
                 expectedEmail: metadata["expectedEmail"],
-                allowApiKey: metadata["launchId"] != nil,
-                fallbackToDefaultAccount: true,
+                allowApiKey: metadata["launchId"] != nil && (metadata["accountId"] == nil || metadata["accountId"] == signInProvider),
                 onKeySaved: {
                   if let launchId = metadata["launchId"] {
                     Task { await AccountCloudLaunchStore.shared.refresh(launchId, using: SyncMenuSafePublisher.shared.service) }

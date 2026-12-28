@@ -1106,7 +1106,6 @@ private struct TerminalSignInHold: View {
             host: activeHost,
             machineName: machine,
             instanceId: safeInstanceId,
-            fallbackToDefaultAccount: true,
             onKeySaved: { savedClaudeKey = true }
           ) { _ in
             release(signedIn: true)

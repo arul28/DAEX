@@ -116,7 +116,6 @@ export function ClaudeLoginPromptButton({
         provider={provider}
         pin={runtimePin}
         instanceId={isClaudePassAccountId(instanceId) ? null : instanceId}
-        fallbackToDefaultAccount
         machineName={runtimePin?.displayName || "this computer"}
         onClose={(ok, savedKey) => {
           setOpening(false);

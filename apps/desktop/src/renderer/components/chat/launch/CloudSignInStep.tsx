@@ -226,7 +226,7 @@ function CloudSignInStepBody({
         provider={terminalProvider}
         instanceId={instanceId}
         accountId={signIn.providerInstanceId}
-        allowApiKey={Boolean(launchId)}
+        allowApiKey={Boolean(launchId) && (!signIn.providerInstanceId || signIn.providerInstanceId === terminalProvider)}
         onKeySaved={onChanged}
         machineKey={machineKey}
         testId={testId}
@@ -530,8 +530,7 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
           instanceId={accountId}
           expectedEmail={expectedEmail}
           machineName={open.displayName}
-          allowApiKey={allowApiKey}
-          fallbackToDefaultAccount
+          allowApiKey={Boolean(allowApiKey) && (!accountId || accountId === provider)}
           onClose={(ok, savedKey) => {
             setOpen(null);
             if (savedKey) onKeySaved?.();

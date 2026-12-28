@@ -240,6 +240,7 @@ export type ModelPickerContentProps = {
   onOpenSignIn?: (family?: ProviderFamily, authTypes?: readonly AuthType[]) => void;
   hideSignInFamilies?: readonly ProviderFamily[];
   cloudChatMode?: boolean;
+  cloudCodexKeySaved?: boolean;
   allowCliOnlyModels?: boolean;
   /**
    * Whether this picker offers the Custom rail entry at all.
@@ -377,6 +378,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   hideSignInFamilies,
   hidePermissionRail = false,
   cloudChatMode = false,
+  cloudCodexKeySaved = false,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
@@ -1801,7 +1803,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                           onCopilotContextTierChange: rowCopilotContextTierChange,
                         } : {})}
                         omitProviderInDetail={providerScopedList && m.family === activeProviderFamily}
-                        cloudCliOnly={cloudChatMode && !m.credentialId && (resolveProviderGroupForModel(m) === "claude" || resolveProviderGroupForModel(m) === "codex")}
+                        cloudCliOnly={cloudChatMode && !m.credentialId && (
+                          resolveProviderGroupForModel(m) === "claude"
+                          || (resolveProviderGroupForModel(m) === "codex" && !cloudCodexKeySaved)
+                        )}
                         freeBadge={freeModelEntry(m)?.badge ?? null}
                         {...(isNoBar ? { adeFreeNoBar: true } : {})}
                         {...(isMeteredAtZero && adeFreeResetLabel ? { adeFreeExhaustedLine: adeFreeResetLabel } : {})}

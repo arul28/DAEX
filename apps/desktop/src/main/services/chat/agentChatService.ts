@@ -73199,12 +73199,14 @@ export function createAgentChatService(args: {
     }
 
     let effectiveCredentialId = requestedCredentialId?.trim() ?? "";
-    if (!trimmedPresetId && !effectiveCredentialId && effectiveProvider === "codex" && isAdeCloudComputer()) {
-      const storedCredentialId = await resolveCloudStoredOpenAiCredential(requestedInstanceId);
-      if (storedCredentialId) effectiveCredentialId = storedCredentialId;
+    if (isAdeCloudComputer() && (effectiveProvider === "claude" || effectiveProvider === "codex")) {
+      if (!trimmedPresetId && !effectiveCredentialId && effectiveProvider === "codex") {
+        const storedCredentialId = await resolveCloudStoredOpenAiCredential(requestedInstanceId);
+        if (storedCredentialId) effectiveCredentialId = storedCredentialId;
+      }
+      const cloudRefusal = await cloudSubscriptionRefusal(effectiveProvider, trimmedPresetId, effectiveCredentialId, requestedInstanceId);
+      if (cloudRefusal) throw new AdeExpectedError(cloudRefusal, "user");
     }
-    const cloudRefusal = await cloudSubscriptionRefusal(effectiveProvider, trimmedPresetId, effectiveCredentialId, requestedInstanceId);
-    if (cloudRefusal) throw new AdeExpectedError(cloudRefusal, "user");
 
     // Enforce the same live-redirect eligibility rule as `ensureIdentitySession`
     // and `updateSession` so direct `createSession` calls (including presets)

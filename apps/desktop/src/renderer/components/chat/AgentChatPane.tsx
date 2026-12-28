@@ -29851,6 +29851,7 @@ function AgentChatPaneContent({
             surfaceMode={surfaceMode}
             fixedModelLabel={selectedSession?.devinCloud ? devinCloudVersionLabel(selectedSession.devinCloud.version) : null}
             cloudChatMode={adeCloudMode && workDraftKind === "chat"}
+            cloudCodexKeySaved={cloudCodexHasSavedKey}
             modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? fallbackChainMark : null}
             // The CTO identity surface is steer-only: the composer reads this
             // to drop "queue" from the active-turn send options.

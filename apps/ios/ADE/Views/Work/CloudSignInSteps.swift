@@ -282,8 +282,9 @@ struct CloudSignInStepDetail: View {
 
   @ViewBuilder private var switchMenu: some View {
     if launchId != nil, let providers = launches.catalog?.providers {
+      let codexKeySaved = launches.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) == true
       Menu("Switch model") {
-        ForEach(providers.filter { isCli || ($0.provider != "claude" && $0.provider != "codex") }, id: \.provider) { provider in
+        ForEach(providers.filter { isCli || ($0.provider != "claude" && ($0.provider != "codex" || codexKeySaved)) }, id: \.provider) { provider in
           let models = provider.models.filter {
             $0.id != entry?.shownModelId && (!isCli || !workIsAdeFreeModel($0.id))
           }
@@ -356,8 +357,9 @@ struct CloudSignInStepDetail: View {
     .sheet(isPresented: $showTerminal) {
       let token = attempt
       if let terminalHost {
+        let canUseApiKey = launchId != nil && (signIn.providerInstanceId == nil || signIn.providerInstanceId == terminalProvider)
         ClaudeTerminalSignInSheet(provider: terminalProvider, host: terminalHost, machineName: Brand.cloudName,
-                                  instanceId: signIn.providerInstanceId, onKeySaved: {
+                                  instanceId: signIn.providerInstanceId, allowApiKey: canUseApiKey, onKeySaved: {
           guard token == attempt else { return }
           Task { await onDone() }
         }) { _ in

@@ -148,7 +148,6 @@ export function CliSignInSlot({
             pin={binding}
             machineName={machineName}
             instanceId={instanceId}
-            fallbackToDefaultAccount
             onClose={(ok, savedKey) => {
               setTerminalSheetKey(null);
               if (savedKey) showToast({ tone: "success", title: "API key saved", message: "Select it in the model picker of a new chat." });

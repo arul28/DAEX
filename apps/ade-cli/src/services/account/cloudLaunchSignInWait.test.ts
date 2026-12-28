@@ -128,6 +128,53 @@ describe("Codex Cloud boot sign-in wait contracts", () => {
     expect(await ready("codex", { instanceId: "codex-2" })).toBe("missing");
   });
 
+  it("prefers stored OPENAI_API_KEY over a ChatGPT login for Codex SDK chat while keeping CLI subscription-first", async () => {
+    const adeHome = path.join(dir, ".ade");
+    const codexHome = path.join(dir, ".codex");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ tokens: { refresh_token: "sub-tok" } }), "utf8");
+    const env = { HOME: dir, ADE_HOME: adeHome, CODEX_HOME: codexHome };
+    const apiKeyStore = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
+    const harnessLaunch = await import("../../../../desktop/src/main/services/chat/harnessPresetLaunch");
+    const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary");
+    const brainSpy = vi.spyOn(harnessLaunch, "resolveLaunchBrain");
+    const ready = createProviderReady(async () => [], env);
+
+    // Without a stored key, Codex SDK chat does not accept a ChatGPT subscription login,
+    // while Codex CLI accepts the subscription login immediately.
+    summarySpy.mockReturnValue(null);
+    expect(await ready("codex", { cli: false, useStoredKey: vi.fn() })).toBe("missing");
+    const cliUsedKey = vi.fn();
+    expect(await ready("codex", { cli: true, useStoredKey: cliUsedKey })).toBe("ready");
+    expect(cliUsedKey).not.toHaveBeenCalled();
+
+    // With BOTH a ChatGPT subscription login AND a stored OpenAI key:
+    // - SDK chat binds the stored key explicitly via useStoredKey
+    // - CLI remains subscription-first (does not call useStoredKey)
+    // - Named secondary account codex-2 stays isolated from the default key
+    summarySpy.mockReturnValue({
+      provider: "openai",
+      credentialId: "default",
+      label: "OpenAI API key",
+      source: "store",
+      envVar: "OPENAI_API_KEY",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    } as any);
+    brainSpy.mockReturnValue({ status: "ready", provider: "codex", instanceId: null, env: {} } as any);
+
+    const chatUsedKey = vi.fn();
+    expect(await ready("codex", { cli: false, useStoredKey: chatUsedKey })).toBe("ready");
+    expect(chatUsedKey).toHaveBeenCalledWith("default");
+
+    const cliUsedKeyBoth = vi.fn();
+    expect(await ready("codex", { cli: true, useStoredKey: cliUsedKeyBoth })).toBe("ready");
+    expect(cliUsedKeyBoth).not.toHaveBeenCalled();
+
+    const secondaryUsedKey = vi.fn();
+    expect(await ready("codex", { cli: false, instanceId: "codex-2", useStoredKey: secondaryUsedKey })).toBe("missing");
+    expect(secondaryUsedKey).not.toHaveBeenCalled();
+  });
+
   it("awaits waitForProviderLoginSync('codex') on Codex SDK chat launches and passes synced storedKey", async () => {
     let synced = false;
     const syncCalls: string[] = [];
