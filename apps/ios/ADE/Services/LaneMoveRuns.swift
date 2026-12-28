@@ -20,7 +20,7 @@ private let laneMoveLog = Logger(subsystem: "com.ade.ios", category: "lane-move"
 // follow-up and still deletes the computer.
 
 /// The machine and project one lane-move call goes to. `machineKey` is the
-/// fleet key; nil is the phone's primary machine (a phone with no account
+/// fleet key; nil is the phone's workspace owner (a phone with no account
 /// machine keys).
 struct LaneMoveRoute: Codable, Equatable, Hashable {
   var machineKey: String?

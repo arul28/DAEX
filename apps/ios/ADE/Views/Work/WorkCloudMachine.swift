@@ -88,7 +88,7 @@ func cloudJoinedMachineKeys(_ instances: [CloudServerInstance], accountMachineKe
 @MainActor
 func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudStore) -> CloudLaneState? {
   guard let fleetKey, sync.isCloudFleetKey(fleetKey) else { return nil }
-  if sync.machineFleet?.isLive(fleetKey) == true || (fleetKey == sync.focusedMachineKey && sync.presentedLink.showsLive) {
+  if sync.machineFleet?.isLive(fleetKey) == true || (fleetKey == sync.workspaceMachineKey && sync.presentedLink.showsLive) {
     return .awake
   }
   if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut, box.unavailable == nil {

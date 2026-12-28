@@ -117,4 +117,7 @@ func removeSavedScreens() {
   WorkSignedOutAgents.removeAll()
   ChatReaderPlaceStore.removeAll()
   WorkProofShapes.removeAll()
+  workPurgeMarkdownRenderCaches()
+  rosterResetProjectIndexCache()
+  clearWorkRemoteRepoMemos()
 }

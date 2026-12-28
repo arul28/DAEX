@@ -16,12 +16,12 @@ extension SyncService {
     )
   }
 
-  /// The machine key `account.getMachineInventory` wants for the focused host:
+  /// The machine key `account.getMachineInventory` wants for the workspace owner:
   /// its account-directory key when the directory row is known, else the saved
   /// profile key. The host reads its own local store either way; the key only
   /// names which machine the answer is about.
-  var focusedHostInventoryMachineKey: String? {
-    AccountService.shared.machine(forFleetKey: focusedMachineKey)?.machineKey
-      ?? focusedMachineKey
+  var workspaceHostInventoryMachineKey: String? {
+    AccountService.shared.machine(forFleetKey: workspaceMachineKey)?.machineKey
+      ?? workspaceMachineKey
   }
 }

@@ -197,14 +197,14 @@ extension LanesTabView {
           Text("All computers")
         }
       }
-      if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) {
+      if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.workspaceMachineKey) {
         Button {
-          machineFilter = .focused
+          machineFilter = .projectLink
         } label: {
-          if machineFilter == .focused {
-            Label(focusedMachineName, systemImage: "checkmark")
+          if machineFilter == .projectLink {
+            Label(workspaceMachineName, systemImage: "checkmark")
           } else {
-            Text(focusedMachineName)
+            Text(workspaceMachineName)
           }
         }
       }
@@ -221,7 +221,7 @@ extension LanesTabView {
       }
       // ADE Cloud is one machine: every cloud lane's computer is one item, as the chips show it.
       if syncService.isAccountProjectScope
-        || syncService.isCloudFleetKey(syncService.focusedMachineKey)
+        || syncService.isCloudFleetKey(syncService.workspaceMachineKey)
         || remoteLanes.machines.contains(where: { syncService.isCloudFleetKey($0.machineKey) }) {
         let cloudFilter = LaneMachineFilter.machine(ADECloudMachine.id)
         Button {

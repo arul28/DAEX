@@ -270,7 +270,9 @@ logged.
 
 ## Integration with other sync surfaces
 
-- State effects arrive as replicated rows.
+- State effects arrive as replicated rows on CRDT peers (desktops and legacy
+  phones), or as compact `invalidation_batch` hints that trigger scoped
+  conditional reads on `mobileCacheV1` phones and invalidation-only browsers.
 - After a PTY command the controller sends `terminal_subscribe`. With
   `features.rosterTerminal`, a host streams another open project's terminal named
   by the envelope `projectId` (`syncTerminalStreams.ts`). One terminal input

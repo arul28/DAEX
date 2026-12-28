@@ -31,6 +31,17 @@ struct WorkProofCitationContext {
   var linkLive = false
   /// The chat's proof boxes (`WorkProofBoxes`).
   var boxes: WorkProofBoxes? = nil
+  /// Error from the last proof list refresh, when present.
+  var metadataError: String? = nil
+  /// Per-id failure from `resolveMissing` (distinguishes a failed/offline
+  /// lookup from an authoritative "not found" answer from the owning machine).
+  var missingErrors: [String: String] = [:]
+  /// Owning machine + project/bot + chat for scoping proof media caches and
+  /// rebinding citation loads across ownership transitions.
+  var ownerKey: WorkChatProofOwnerKey? = nil
+  /// Bumped when connectivity, capabilities, or ownership recover so failed
+  /// citations automatically re-resolve.
+  var retryGeneration: Int = 0
 }
 
 // MARK: - The room a picture takes
@@ -79,6 +90,8 @@ enum WorkProofShapes {
   static func removeAll() {
     loaded = []
     UserDefaults.standard.removeObject(forKey: defaultsKey)
+    WorkChatProofMetadataCache.shared.removeAll()
+    WorkProofCitationView.clearSavedImageCache()
   }
 
   nonisolated static func ratio(_ size: CGSize) -> CGFloat? {
@@ -153,6 +166,7 @@ struct WorkProofCitationView: View {
   /// picture.
   @State private var saved: CloudSavedChatProof?
   @State private var savedImage: UIImage?
+  @State private var savedOwnerKey: WorkChatProofOwnerKey?
   /// `saved` is a helper's copy: it says nothing of the chat's own computer.
   @State private var savedByHelper = false
   @State private var waking = false
@@ -165,9 +179,11 @@ struct WorkProofCitationView: View {
   private var mediaMaxHeight: CGFloat { compact ? 220 : 360 }
 
   var body: some View {
+    let ownerNamespace = workProofMediaOwnerNamespace(citations?.ownerKey) ?? ""
+    Group {
     if let citations, let artifact = citations.artifactsById[artifactId] ?? citations.lookup?(artifactId) {
       // Read before (this chat was open a moment ago): drawn in the first frame.
-      let content = citations.content[artifactId] ?? Self.keptPicture(artifact)
+      let content = citations.content[artifactId] ?? Self.keptPicture(artifact, ownerKey: citations.ownerKey)
       let failed = Self.isError(content)
       // A cloud chat's saved picture is the picture: shown first, awake or
       // not, so it never wakes the computer. A video plays only from it.
@@ -182,13 +198,17 @@ struct WorkProofCitationView: View {
             media(artifact: artifact, content: content, load: citations.load)
           }
         }
-        .task(id: "\(artifactId)|\(artifact.uri)") {
+        .task(id: "\(artifactId)|\(artifact.uri)|\(artifact.createdAt)|\(ownerNamespace)|\(citations.retryGeneration)") {
           // The account first; only a proof it has no picture for (or a video) is asked of the computer.
           await askSaved()
           if saved?.source != .image { await citations.load(artifact, .preview) }
         }
         .task(id: "\(artifactId)|\(failed)|\(citations.linkLive)") {
           if failed || !citations.linkLive { await askSaved(fresh: !citations.linkLive) }
+        }
+        .onChange(of: citations.linkLive) { wasLive, isLive in
+          guard !wasLive, isLive, failed, saved?.source != .image else { return }
+          Task { await citations.load(artifact, .retry) }
         }
         captionRows(artifact)
       }
@@ -229,7 +249,7 @@ struct WorkProofCitationView: View {
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
-        } else if citations?.resolveMissing != nil && !resolvedMissingAttempt {
+        } else if citations?.resolveMissing != nil && (!resolvedMissingAttempt || retrying) {
           // The room the picture will take, and the line its caption will.
           VStack(alignment: .leading, spacing: 6) {
             box(nil) { spinner }
@@ -240,11 +260,54 @@ struct WorkProofCitationView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .accessibilityElement(children: .ignore)
           .accessibilityLabel(caption.isEmpty ? "Loading proof" : "Loading \(caption)")
+        } else if citations?.resolveMissing != nil {
+          HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+              .foregroundStyle(ADEColor.warning)
+              .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(caption.isEmpty ? "Couldn’t load proof" : "Couldn’t load \"\(caption)\"")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text(citationFailureMessage ?? "The computer hasn’t returned this proof yet.")
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let resolve = citations?.resolveMissing {
+              Button("Retry") {
+                retrying = true
+                Task {
+                  await askSaved(fresh: true)
+                  if saved == nil || (saved?.source == .video && citations?.linkLive == true) {
+                    await resolve(artifactId)
+                  }
+                  if saved == nil, !Task.isCancelled { await askHelpers(fresh: true) }
+                  retrying = false
+                }
+              }
+              .font(.footnote.weight(.semibold))
+              .buttonStyle(.bordered)
+              .controlSize(.regular)
+              .frame(minHeight: 44)
+              .disabled(retrying)
+              .adeInspectable("Work.Proof.Citation.Retry")
+            }
+          }
+          .padding(10)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(ADEColor.recessedBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+              .strokeBorder(ADEColor.border.opacity(0.3))
+          )
+          .adeInspectable("Work.Proof.Citation.RetryCard")
         } else {
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
               .foregroundStyle(ADEColor.warning)
-            Text(missingText)
+            Text(caption.isEmpty ? "Proof unavailable here" : "Proof unavailable here · \(caption)")
               .font(.footnote)
               .foregroundStyle(ADEColor.textSecondary)
           }
@@ -268,7 +331,7 @@ struct WorkProofCitationView: View {
           }
         }
       }
-      .task(id: "\(artifactId)|\(citations?.linkLive ?? false)") {
+      .task(id: "\(artifactId)|\(ownerNamespace)|\(citations?.linkLive ?? false)|\(citations?.retryGeneration ?? 0)") {
         resolvedMissingAttempt = false
         await askSaved(fresh: citations?.linkLive == false)
         // A saved picture needs nothing more; a video plays only from an awake computer.
@@ -277,6 +340,7 @@ struct WorkProofCitationView: View {
         }
         // Found by the host, this view is gone and its task cancelled.
         if saved == nil, !Task.isCancelled { await askHelpers() }
+        guard !Task.isCancelled else { return }
         resolvedMissingAttempt = true
         // A Lead can cite a picture moments before its helper's computer saved it.
         for wait in [15, 60] where saved == nil {
@@ -285,6 +349,14 @@ struct WorkProofCitationView: View {
         }
       }
     }
+    }
+    .onChange(of: citations?.ownerKey) { oldOwner, newOwner in
+      guard oldOwner != newOwner else { return }
+      saved = nil
+      savedImage = nil
+      savedByHelper = false
+      savedOwnerKey = newOwner
+    }
   }
 
   private static func isError(_ content: WorkLoadedArtifactContent?) -> Bool {
@@ -292,9 +364,12 @@ struct WorkProofCitationView: View {
     return false
   }
 
-  private static func keptPicture(_ artifact: ComputerUseArtifactSummary) -> WorkLoadedArtifactContent? {
+  private static func keptPicture(
+    _ artifact: ComputerUseArtifactSummary,
+    ownerKey: WorkChatProofOwnerKey?
+  ) -> WorkLoadedArtifactContent? {
     guard !workArtifactIsVideo(artifact) else { return nil }
-    return workKeptProofImage(workProofImageCacheKey(artifact)).map { .image($0) }
+    return workKeptProofImage(workProofImageCacheKey(artifact, ownerKey: ownerKey)).map { .image($0) }
   }
 
   // MARK: Room
@@ -345,18 +420,30 @@ struct WorkProofCitationView: View {
 
   /// Asks the account for the saved copy until it has one; nil (not a cloud chat, nothing saved) leaves the view as it was.
   private func askSaved(fresh: Bool = false) async {
+    let ownerKey = citations?.ownerKey
+    if savedOwnerKey != ownerKey {
+      saved = nil
+      savedImage = nil
+      savedByHelper = false
+      savedOwnerKey = ownerKey
+    }
     guard saved == nil, let ask = citations?.savedProof else { return }
-    if let found = await ask(artifactId, fresh) { await show(found, byHelper: false) }
+    if let found = await ask(artifactId, fresh) { await show(found, byHelper: false, ownerKey: ownerKey) }
   }
 
   /// The same, of the copies the chat's helpers saved.
   private func askHelpers(fresh: Bool = false) async {
+    let ownerKey = citations?.ownerKey
     guard let found = await citations?.helperProof?(artifactId, fresh) else { return }
-    await show(found, byHelper: true)
+    await show(found, byHelper: true, ownerKey: ownerKey)
   }
 
-  private func show(_ found: CloudSavedChatProof, byHelper: Bool) async {
-    guard let image = await Self.savedPicture(found, artifactId: artifactId), !Task.isCancelled else { return }
+  private func show(_ found: CloudSavedChatProof, byHelper: Bool, ownerKey: WorkChatProofOwnerKey?) async {
+    guard let image = await Self.savedPicture(found, artifactId: artifactId, ownerKey: ownerKey),
+          !Task.isCancelled,
+          citations?.ownerKey == ownerKey
+    else { return }
+    savedOwnerKey = ownerKey
     savedImage = image
     savedByHelper = byHelper
     saved = found
@@ -370,9 +457,18 @@ struct WorkProofCitationView: View {
     return cache
   }()
 
+  static func clearSavedImageCache() {
+    savedImageCache.removeAllObjects()
+  }
+
   /// Decoded off the main thread. New bytes for an id come with another size.
-  private static func savedPicture(_ proof: CloudSavedChatProof, artifactId: String) async -> UIImage? {
-    let key = "\(artifactId):\(proof.data.count)" as NSString
+  private static func savedPicture(
+    _ proof: CloudSavedChatProof,
+    artifactId: String,
+    ownerKey: WorkChatProofOwnerKey?
+  ) async -> UIImage? {
+    let ownerPrefix = workProofMediaOwnerNamespace(ownerKey).map { "\($0):" } ?? ""
+    let key = "\(ownerPrefix)\(artifactId):\(proof.data.count)" as NSString
     if let cached = savedImageCache.object(forKey: key) { return cached }
     guard let image = await workDecodedProofImageOffMain(proof.data) else { return nil }
     let cost = max(1, Int(image.size.width * image.size.height * image.scale * image.scale) * 4)
@@ -451,9 +547,20 @@ struct WorkProofCitationView: View {
     }
   }
 
-  private var missingText: String {
-    let cited = caption.isEmpty ? "" : " It was cited as \"\(caption)\"."
-    return "\(Brand.name) has no proof with the id \(artifactId).\(cited)"
+  private var citationFailureMessage: String? {
+    guard let citations else { return nil }
+    if let specific = citations.missingErrors[artifactId]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !specific.isEmpty {
+      return specific
+    }
+    if let listError = citations.metadataError?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !listError.isEmpty {
+      return listError
+    }
+    if citations.resolveMissing != nil, !citations.linkLive {
+      return "Can’t reach the computer to load this proof."
+    }
+    return nil
   }
 
   @ViewBuilder

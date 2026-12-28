@@ -36,7 +36,7 @@ private final class WorkSponsoredDockLiveContext {
 /// Directly above the prompt box: shows
 /// 1. a running turn's mid-turn timed card (`phase: "timed"`), OR
 /// 2. a card claimed at Send or the latest finished reply’s docked card, OR
-/// 3. a parent chat's routed card (`phase: "routed"`, yielding to any primary card) when its agent spun up a DAEX Cloud lane.
+/// 3. a parent chat's routed card (`phase: "routed"`, yielding to any workspace card) when its agent spun up a DAEX Cloud lane.
 struct WorkSponsoredDockSlot: View {
   /// The ADE Cloud lane computer of a chat that may show cards; nil elsewhere.
   let instanceId: String?
@@ -436,7 +436,7 @@ struct WorkSponsoredDockSlot: View {
         waitSec = 30
         continue
       }
-      // Match the exact renderer gate so we never request/prove a routed card while a primary card holds or is pending for this chat's dock.
+      // Match the exact renderer gate so we never request/prove a routed card while a workspace card holds or is pending for this chat's dock.
       guard !liveContext.hasPrimaryCard,
             !liveContext.primaryReplyPending,
             store.placeFree(forChat: sessionId, yields: true),
@@ -461,7 +461,7 @@ struct WorkSponsoredDockSlot: View {
           format: .abovePrompt
         )
         if answer.reason == "needs_text" {
-          // Re-check primary card gate before the proof-writing context request.
+          // Re-check workspace card gate before the proof-writing context request.
           guard !liveContext.hasPrimaryCard,
                 !liveContext.primaryReplyPending,
                 store.placeFree(forChat: sessionId, yields: true),

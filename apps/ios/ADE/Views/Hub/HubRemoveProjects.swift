@@ -103,7 +103,7 @@ struct HubRemovalCopy: Hashable, Identifiable {
   /// phone's key for it.
   let computerKey: String
   let computerName: String
-  /// The phone's key for the computer (the focused machine's key or a fleet
+  /// The phone's key for the computer (the workspace owner's key or a fleet
   /// key): the link a removal is sent on. Nil when the phone has no link.
   let phoneKey: String?
   /// That computer's registry id of the folder.
@@ -210,7 +210,7 @@ struct HubHiddenEntry: Codable, Identifiable, Equatable {
 
 // MARK: - Sending a removal
 
-/// Removes one folder's entry on its own computer: the focused machine's
+/// Removes one folder's entry on its own computer: the workspace owner's
 /// link when it is that computer, else that computer's fleet link. The pin
 /// is the copy's `phoneKey`; the call never falls back to another machine.
 @MainActor
@@ -218,8 +218,8 @@ func hubRemoveCopy(_ copy: HubRemovalCopy, sync: SyncService, fleet: MachineFlee
   guard let phoneKey = copy.phoneKey else {
     throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: machineConnectionUnreachableMessage])
   }
-  if phoneKey == sync.focusedMachineKey {
-    try await sync.removeProjectFromFocusedMachine(projectId: copy.projectId, rootPath: copy.rootPath)
+  if phoneKey == sync.workspaceMachineKey {
+    try await sync.removeProjectFromWorkspaceMachine(projectId: copy.projectId, rootPath: copy.rootPath)
     return
   }
   guard let connection = fleet?.connection(for: phoneKey), connection.presentedLink.showsLive else {

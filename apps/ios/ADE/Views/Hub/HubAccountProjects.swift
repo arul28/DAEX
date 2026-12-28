@@ -2,7 +2,7 @@ import SwiftUI
 
 // The account's projects on the Hub. The account list says which projects
 // exist; the machines say where each one has a folder and what runs there.
-// A Hub card that a machine already shows (the focused machine's catalog, or
+// A Hub card that a machine already shows (the workspace owner's catalog, or
 // another machine's roster) is matched to its account project; a project no
 // card shows becomes a card of its own, so an account with no computer, or
 // with every computer offline, still lists its projects.
@@ -173,15 +173,30 @@ func hubRepoIdentity(originUrl: String?) -> String? {
 /// of github.com read as `github.com`). A roster's normalized origin
 /// (`github.com/owner/name`, no scheme) names the host first.
 func workRepoHost(originUrl: String?) -> String? {
-  guard let raw = originUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+  guard let rawStr = originUrl, !rawStr.isEmpty else { return nil }
+  let raw: Substring = (rawStr.first?.isWhitespace == true || rawStr.last?.isWhitespace == true)
+    ? Substring(rawStr.trimmingCharacters(in: .whitespacesAndNewlines))
+    : rawStr[...]
+  guard !raw.isEmpty else { return nil }
   let host: String?
-  if raw.contains("://") {
-    host = URL(string: raw)?.host?.lowercased()
+  if let schemeEnd = raw.range(of: "://") {
+    let rest = raw[schemeEnd.upperBound...]
+    let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+    let authority = rest[..<authorityEnd]
+    let simpleAsciiHost = !authority.isEmpty && authority.utf8.allSatisfy { b in
+      (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46
+    }
+    if simpleAsciiHost {
+      host = authority.lowercased()
+    } else {
+      host = URL(string: String(raw))?.host?.lowercased()
+    }
   } else if let colon = raw.firstIndex(of: ":") {
     let beforeColon = raw[..<colon]
-    host = beforeColon.split(separator: "@").last.map { String($0).lowercased() }
-  } else if raw.contains("/") {
-    host = raw.split(separator: "/").first.map { String($0).lowercased() }
+    host = beforeColon.split(separator: "@").last.map { $0.lowercased() }
+  } else if let slash = raw.firstIndex(of: "/") {
+    let first = raw[..<slash]
+    host = first.isEmpty ? nil : first.lowercased()
   } else {
     host = nil
   }
@@ -364,18 +379,18 @@ struct HubAccountStatusInputs: Equatable {
   var governedByAccount: Bool
   var listPhase: AccountProjectStore.Phase
   var listHasSavedCopy: Bool
-  var focusedState: RemoteConnectionState
-  var focusedDisconnectedByUser: Bool
+  var workspaceLinkState: RemoteConnectionState
+  var workspaceOwnerDisconnected: Bool
   /// "Updating Studio…" while it installs an update.
-  var focusedUpdatingLine: String? = nil
-  var focusedMachineName: String?
-  var focusedLastSeen: String?
-  /// The focused machine is one of the account's ADE Cloud computers: it
+  var workspaceUpdatingLine: String? = nil
+  var workspaceMachineName: String?
+  var workspaceLastSeen: String?
+  /// The workspace owner is one of the account's ADE Cloud computers: it
   /// wakes on its own, so nobody has to start ADE on it.
-  var focusedIsCloud: Bool = false
+  var workspaceLinkIsCloud: Bool = false
   var anyFleetMachineLive: Bool
   var anyFleetMachineConnecting: Bool
-  /// The phone holds a pairing it can reconnect with (primary or fleet).
+  /// The phone holds a pairing it can reconnect with (any connection).
   var hasPairedComputer: Bool
   var accountHasComputers: Bool
   var hasCards: Bool
@@ -389,23 +404,23 @@ func hubAccountNotice(_ inputs: HubAccountStatusInputs) -> HubAccountNotice? {
   if inputs.governedByAccount, inputs.listPhase == .offline, inputs.listHasSavedCopy {
     return .savedProjects
   }
-  if inputs.focusedState == .connected || inputs.anyFleetMachineLive { return nil }
-  if let line = inputs.focusedUpdatingLine { return .updating(line: line) }
+  if inputs.workspaceLinkState == .connected || inputs.anyFleetMachineLive { return nil }
+  if let line = inputs.workspaceUpdatingLine { return .updating(line: line) }
   // Connections establish quietly in the background while project cards stay
   // immediately tappable.
-  if inputs.focusedState == .connecting || inputs.anyFleetMachineConnecting {
+  if inputs.workspaceLinkState == .connecting || inputs.anyFleetMachineConnecting {
     return nil
   }
   // A failed connect names its computer even before the phone saved a
   // pairing (an Open from a project's sheet), so the line matches the header.
-  let failedAttempt = inputs.focusedState == .error && inputs.focusedMachineName != nil
+  let failedAttempt = inputs.workspaceLinkState == .error && inputs.workspaceMachineName != nil
   if inputs.hasPairedComputer || failedAttempt {
     return .noComputerOnline(
-      machineName: inputs.focusedMachineName,
-      lastSeen: inputs.focusedLastSeen,
-      failed: inputs.focusedState == .error,
-      byUser: inputs.focusedDisconnectedByUser,
-      cloud: inputs.focusedIsCloud
+      machineName: inputs.workspaceMachineName,
+      lastSeen: inputs.workspaceLastSeen,
+      failed: inputs.workspaceLinkState == .error,
+      byUser: inputs.workspaceOwnerDisconnected,
+      cloud: inputs.workspaceLinkIsCloud
     )
   }
   // This phone not connected to the account's computers is no problem to
@@ -417,9 +432,9 @@ func hubAccountNotice(_ inputs: HubAccountStatusInputs) -> HubAccountNotice? {
 
 /// Pure: what an empty grid says.
 func hubAccountEmptyKind(_ inputs: HubAccountStatusInputs) -> HubAccountEmptyKind {
-  let computerConnecting = inputs.focusedState == .connecting || inputs.anyFleetMachineConnecting
+  let computerConnecting = inputs.workspaceLinkState == .connecting || inputs.anyFleetMachineConnecting
   guard inputs.governedByAccount else {
-    return inputs.focusedState == .connected ? .machineEmpty : .connecting
+    return inputs.workspaceLinkState == .connected ? .machineEmpty : .connecting
   }
   if !inputs.listHasSavedCopy {
     switch inputs.listPhase {
@@ -550,7 +565,7 @@ struct HubAccountEmptyCard: View {
 /// Native first-run start view for zero-project / zero-computer iPhone accounts:
 /// sits directly on the atmospheric canvas (no nested wireframe card), lists
 /// recent GitHub repos in a native grouped list when connected (1 tap straight
-/// into the focused composer). Without GitHub it leads with a new project,
+/// into the workspace composer). Without GitHub it leads with a new project,
 /// which needs no GitHub, and offers Connect GitHub and a computer below it.
 struct HubGuidedStartCard: View {
   #if DEBUG

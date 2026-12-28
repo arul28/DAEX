@@ -157,10 +157,10 @@ final class LanesRootModel: ObservableObject {
     forgetRestoredLaneIfGone()
   }
 
-  /// A restored lane names the focused computer, which has not told yet whether
+  /// A restored lane names the workspace owner, which has not told yet whether
   /// it is the open project's or another copy's.
   private func isWaitingForCheckouts(of laneId: String) -> Bool {
-    workParseRemoteLaneId(laneId)?.machineKey == sync.focusedMachineKey && !sync.focusedCheckoutsAreKnown
+    workParseRemoteLaneId(laneId)?.machineKey == sync.workspaceMachineKey && !sync.workspaceCheckoutsAreKnown
   }
 
   /// The tab is about to be drawn and has no rows: the phone's saved ones, in
@@ -185,7 +185,7 @@ final class LanesRootModel: ObservableObject {
   /// before they were read.
   func show(lanes: [LaneListSnapshot], pullRequests next: [PullRequestListItem], areAllSent: Bool) {
     readLanes = laneSnapshotsByHubRule(
-      laneSnapshotsWithoutCloudMainCheckout(lanes, machineKey: sync.focusedMachineKey, sync: sync),
+      laneSnapshotsWithoutCloudMainCheckout(lanes, machineKey: sync.workspaceMachineKey, sync: sync),
       roster: sync.activeProject.flatMap { sync.rosterProject(for: $0) }
     )
     LaneEdits.shared.settle(with: readLanes)
@@ -199,7 +199,7 @@ final class LanesRootModel: ObservableObject {
     forgetRestoredLaneIfGone()
   }
 
-  /// The badge counts follow the focused roster (the Hub's rule) between reads.
+  /// The badge counts follow the workspace roster (the Hub's rule) between reads.
   func recountFromRoster(revision: Int) {
     guard hasRead, countedRoster != revision else { return }
     countedRoster = revision
@@ -343,11 +343,11 @@ final class LanesRootModel: ObservableObject {
 
   /// A host-side lane delete may take several minutes. Keep its stale local
   /// snapshot out of navigation and list affordances while SyncService owns
-  /// that cleanup request. Past its reconnect window the focused machine's
+  /// that cleanup request. Past its reconnect window the workspace owner's
   /// lanes are not listed, so the open-lane tray and the filter counts drop
   /// them too.
   var visibleLaneSnapshots: [LaneListSnapshot] {
-    guard sync.focusedMachineListsWork else { return [] }
+    guard sync.workspaceMachineListsWork else { return [] }
     return laneSnapshots.filter { !sync.isLaneDeletionPending($0.lane.id) }
   }
 
@@ -355,22 +355,22 @@ final class LanesRootModel: ObservableObject {
   /// is one machine: its chip keeps every cloud lane's computer.
   func machineFilterKeeps(_ machineKey: String) -> Bool {
     // The open computer's other checkouts show with its own lanes.
-    if machineKey == sync.focusedMachineKey { return showsFocusedMachineLanes }
+    if machineKey == sync.workspaceMachineKey { return showsWorkspaceMachineLanes }
     switch machineFilter {
     case .all: return true
-    case .focused: return false
+    case .projectLink: return false
     case .machine(let key):
       return key == ADECloudMachine.id ? sync.isCloudFleetKey(machineKey) : key == machineKey
     }
   }
 
-  var showsFocusedMachineLanes: Bool {
+  var showsWorkspaceMachineLanes: Bool {
     // Off past its reconnect window: its lanes are not listed.
-    guard sync.focusedMachineListsWork else { return false }
+    guard sync.workspaceMachineListsWork else { return false }
     switch machineFilter {
-    case .all, .focused: return true
+    case .all, .projectLink: return true
     case .machine(let key):
-      return key == ADECloudMachine.id && sync.isCloudFleetKey(sync.focusedMachineKey)
+      return key == ADECloudMachine.id && sync.isCloudFleetKey(sync.workspaceMachineKey)
     }
   }
 
@@ -388,7 +388,7 @@ final class LanesRootModel: ObservableObject {
     let remoteCounted = remoteLanes.machines.flatMap { machine -> [LaneListSnapshot] in
       machineFilterKeeps(machine.machineKey) ? machine.snapshots : []
     }
-    let counted = (showsFocusedMachineLanes ? visible : []) + remoteCounted
+    let counted = (showsWorkspaceMachineLanes ? visible : []) + remoteCounted
     var counts: [LaneQuickFilter: Int] = [:]
     for filter in LaneQuickFilter.allCases {
       counts[filter] = counted.reduce(0) { $0 + (filter.matches($1) ? 1 : 0) }
@@ -411,7 +411,7 @@ final class LanesRootModel: ObservableObject {
       githubPrs: sync.laneGithubPrItems
     )
     let grouping = buildLaneStateGrouping(
-      snapshots: (showsFocusedMachineLanes ? filtered : []) + remoteFilteredForGrouping,
+      snapshots: (showsWorkspaceMachineLanes ? filtered : []) + remoteFilteredForGrouping,
       pullRequests: pullRequests,
       prTagsByLaneId: prTags
     )

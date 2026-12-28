@@ -122,7 +122,7 @@ struct BotBrainPage: View {
         cursorAvailabilityMode: .chat,
         lanes: [],
         commandScope: .personal,
-        personalMachineKey: cloudAtRest || home.fleetKey == syncService.focusedMachineKey ? nil : home.fleetKey,
+        personalMachineKey: cloudAtRest || home.fleetKey == syncService.workspaceMachineKey ? nil : home.fleetKey,
         isBusy: busy,
         modelFilter: { botProviderAllowed($0.provider) },
         cloudCatalog: cloudAtRest ? (cloudLaunches.catalog ?? .pending) : nil,

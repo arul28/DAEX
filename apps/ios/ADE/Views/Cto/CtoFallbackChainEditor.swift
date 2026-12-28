@@ -71,14 +71,14 @@ func ctoChainReadAccounts(
   #if DEBUG
   if isFixture { return ProviderAccountsPreviewData.accounts.filter { $0.provider == provider.rawValue } }
   #endif
-  // The owner's own computer, not the focused one: the chain runs there.
+  // The owner's own computer, not the workspace owner: the chain runs there.
   guard let host = owner.accountsHost, host.supportsProviderAccounts else { return nil }
   return try? await ProviderAccountsClient(host: host).list(provider)
 }
 
 /// The machine the Brain page's pickers read models from: the CTO's home,
 /// as `ctoChainLoadAccounts` reads its accounts. None while that home is
-/// another machine that is not connected, never the focused one's models.
+/// another machine that is not connected, never the workspace owner's models.
 @MainActor
 func ctoModelCatalogMachine(owner: FallbackChainOwner = .cto) -> WorkFreeModelsMachine {
   guard SyncService.shared != nil else { return .automatic }

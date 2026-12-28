@@ -113,8 +113,8 @@ struct CloudSessionCopyScreen: View {
         // A send wakes through the account. Reconnect to a confirmed
         // awake machine without asking for a second wake.
         guard !closed, let fleetKey, sync.cloudServerInstance(fleetKey: fleetKey)?.isAwake == true else { return }
-        if fleetKey == sync.focusedMachineKey {
-          await sync.dialFocusedLinkForPerson()
+        if fleetKey == sync.workspaceMachineKey {
+          await sync.dialWorkspaceLinkForPerson()
         } else if sync.machineFleet?.hasLink(fleetKey) == false {
           _ = await sync.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(20), wake: false)
         }

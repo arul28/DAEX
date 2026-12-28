@@ -18,7 +18,7 @@ struct PrAutoMapSheet: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   let item: GitHubPrListItem
-  /// Least busy first. Empty means the focused machine only.
+  /// Least busy first. Empty means the workspace owner only.
   let machines: [PrLaneMachine]
   let canCreate: Bool
   let onCreate: (PrLaneMachine?) -> Void

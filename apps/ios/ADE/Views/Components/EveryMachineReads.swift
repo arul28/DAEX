@@ -21,9 +21,9 @@ struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
   var machineKey: String? = nil
 
   /// The open project, not another copy of it.
-  var isFocused: Bool { id.isEmpty }
+  var usesProjectLink: Bool { id.isEmpty }
 
-  /// The open project and the focused machine's other checkouts while the phone
+  /// The open project and the workspace owner's other checkouts while the phone
   /// is connected to it, then every checkout on each live machine with a copy of the open repository, from the same source as the
   /// Lanes tab's other-machine rows. A machine that is not live (offline, or an
   /// ADE Cloud computer that is asleep) is left out, so reading the list never
@@ -33,11 +33,11 @@ struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
   static func everyLiveCopy(sync: SyncService) -> [ProjectCopyMachine] {
     var machines: [ProjectCopyMachine] = []
     if sync.presentedLink.showsLive {
-      machines.append(ProjectCopyMachine(id: "", name: sync.focusedMachineDisplayName, projectId: nil, rootPath: nil))
+      machines.append(ProjectCopyMachine(id: "", name: sync.workspaceMachineDisplayName, projectId: nil, rootPath: nil))
     }
-    let others = sync.presentedLink.showsLive ? sync.focusedMachineOtherCheckouts() : []
+    let others = sync.presentedLink.showsLive ? sync.workspaceMachineOtherCheckouts() : []
     let remote = sync.listedRemoteReposForActiveProject().filter { sync.machineFleet?.isLive($0.machineKey) == true }
-    let folders = secondCopyFolders(of: others + remote, focusedMachineKey: sync.focusedMachineKey)
+    let folders = secondCopyFolders(of: others + remote, workspaceMachineKey: sync.workspaceMachineKey)
     for repo in others + remote {
       var copy = ProjectCopyMachine(repo: repo)
       if let folder = folders[repo.id] { copy.name += " (\(folder))" }
@@ -48,10 +48,10 @@ struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
 
   /// The folder a list that shows every copy of the project says for a
   /// machine's second one ("dev/ade-2"), by `WorkRemoteMachineRepo.id`. The
-  /// first copy goes by the machine's name alone; on the focused machine that
+  /// first copy goes by the machine's name alone; on the workspace owner that
   /// is the open project.
-  static func secondCopyFolders(of repos: [WorkRemoteMachineRepo], focusedMachineKey: String?) -> [String: String] {
-    var named = Set([focusedMachineKey].compactMap { $0 })
+  static func secondCopyFolders(of repos: [WorkRemoteMachineRepo], workspaceMachineKey: String?) -> [String: String] {
+    var named = Set([workspaceMachineKey].compactMap { $0 })
     var folders: [String: String] = [:]
     for repo in repos where !named.insert(repo.machineKey).inserted {
       folders[repo.id] = repo.rootPath.map { $0.split(whereSeparator: { $0 == "/" || $0 == "\\" }).suffix(2).joined(separator: "/") }

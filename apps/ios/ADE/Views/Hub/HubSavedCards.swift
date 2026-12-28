@@ -66,7 +66,7 @@ struct HubSavedCards: Codable {
   var filterCounts: [String: Int]
   var agentCounts: [String: Int]
   var layoutKey: String?
-  var focusedKey: String?
+  var workspaceLinkKey: String?
   /// The computers that were live: the launch waits for their answers.
   var computers: [String]
   var place: Place

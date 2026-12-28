@@ -32,7 +32,7 @@ func overlayActiveProjectRoster(
   sessions.reserveCapacity(localSessions.count + rosterChats.count)
   // Index once for both turn state and lineage. Include shells and CLI sessions: the replica's
   // `runtime_state` of a terminal row changes only on a full session refresh,
-  // so a quiet shell read "Working" on the focused computer for minutes while
+  // so a quiet shell read "Working" on the workspace owner for minutes while
   // its brain (and every other computer's view, which reads the roster)
   // already said it was idle.
   var rosterById: [String: RemoteRosterChat] = [:]
@@ -149,7 +149,7 @@ struct WorkSessionGroup: Identifiable, Equatable {
   /// What the header counts when it is not its own rows: the Working shelf counts its lanes' chats.
   var countOverride: Int? = nil
   /// The section's identity in the list. A lane keeps it when its computer
-  /// becomes the focused one, which only drops the computer from the lane's id
+  /// becomes the workspace owner, which only drops the computer from the lane's id
   /// (`workListSectionIds`).
   var listId: String
 
@@ -250,7 +250,7 @@ struct WorkSessionGroup: Identifiable, Equatable {
 }
 
 /// Gives every lane section the id it keeps while its computer comes and goes
-/// as the focused one: the lane's own id, without the computer. Two computers'
+/// as the workspace owner: the lane's own id, without the computer. Two computers'
 /// lanes with one id keep their full ids.
 func workListSectionIds(_ groups: [WorkSessionGroup]) -> [WorkSessionGroup] {
   func plainId(_ group: WorkSessionGroup) -> String {
@@ -522,7 +522,7 @@ func buildWorkRootSessionPresentation(
   seenAtBySessionId: [String: Date] = [:],
   laneReturnState: WorkLaneReturnState = .empty,
   workGroupReturnState: WorkLaneReturnState = .empty,
-  focusedMachineKey: String? = nil,
+  workspaceMachineKey: String? = nil,
   /// `WorkRemoteMachineMerge.sharedChatIds`.
   sharedChatIds: Set<String> = [],
   now: Date = Date()
@@ -548,7 +548,7 @@ func buildWorkRootSessionPresentation(
     sessions: mergedSessions + parentOnlySessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
-    focusedMachineKey: focusedMachineKey,
+    workspaceMachineKey: workspaceMachineKey,
     sharedChatIds: sharedChatIds
   )
   let unfilteredNesting = workIndexNestedSubagents(
@@ -1794,14 +1794,14 @@ func workSessionGroupsByStatus(
 /// Such rows stood at the top of Work as "Orphaned sessions: <lane id>" with a
 /// warning that no refresh could clear.
 ///
-/// - A row in a lane the focused computer's roster lists (a lane no roster
+/// - A row in a lane the workspace owner's roster lists (a lane no roster
 ///   chat uses yet, such as one holding only a shell) is filed under that
 ///   lane: it joins the returned lanes.
 /// - A row in an archived lane is filed under that lane by name, as a
 ///   history-only group: the lane is returned apart, so it never becomes a
 ///   lane to start a chat in or act on.
 /// - A row in a lane being deleted keeps its place ("Updating lane…").
-/// - Any other row with no lane is left out once the focused computer's
+/// - Any other row with no lane is left out once the workspace owner's
 ///   roster is live (received on this connection, not the copy saved from an
 ///   earlier one): no computer lists its lane, so there is nothing to file it
 ///   under and nowhere to open it. Until then it stays, so a slow first load
@@ -1813,7 +1813,7 @@ func workFileSessionsWithoutLane(
   rosterLanes: [LaneSummary],
   archivedLanes: [LaneSummary],
   deletingLaneIds: Set<String>,
-  focusedRosterLive: Bool
+  workspaceRosterLive: Bool
 ) -> (sessions: [TerminalSessionSummary], lanes: [LaneSummary], archivedLanes: [LaneSummary]) {
   let knownLaneIds = Set(lanes.map(\.id))
   let rosterById = Dictionary(rosterLanes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -1833,7 +1833,7 @@ func workFileSessionsWithoutLane(
     } else if let archived = archivedById[laneId] {
       if filedLaneIds.insert(laneId).inserted { filedArchivedLanes.append(archived) }
       kept.append(session)
-    } else if !focusedRosterLive {
+    } else if !workspaceRosterLive {
       kept.append(session)
     }
   }
@@ -2075,12 +2075,11 @@ extension WorkProjectViewState {
 }
 
 extension WorkProjectViewState {
-  /// The same view after `machineKey` became the focused computer: the open
-  /// project's lanes lose the computer from their ids, and in the Machine
-  /// filter it is the primary one. The lanes of its other checkouts
-  /// (`isLaneOfOtherCheckout`) keep naming it, as their rows do.
+  /// Opening the project on `machineKey` makes its own lane IDs local.
+  /// Other checkouts keep their machine tags. The Machine filter keeps
+  /// referring to the same computers.
   func rekeyed(
-    forFocusedMachine machineKey: String,
+    forWorkspaceMachine machineKey: String,
     isLaneOfOtherCheckout: (String) -> Bool
   ) -> WorkProjectViewState {
     func plain(_ laneId: String) -> String {
@@ -2098,9 +2097,7 @@ extension WorkProjectViewState {
         return marker
       }
     ))
-    next.machineFilter = workSerializeMachineFilter(Set(
-      workParseMachineFilter(machineFilter).map { $0 == machineKey ? workPrimaryMachineFilterId : $0 }
-    ))
+    // Machine filters already name the owner and survive checkout changes.
     return next
   }
 }

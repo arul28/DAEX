@@ -1,7 +1,7 @@
 import Foundation
 import OSLog
 
-// Lanes of the focused repository on the other paired machines, the way the
+// Lanes of the open repository on the other paired machines, the way the
 // desktop shows every machine in every tab (`laneMachineRouting.ts`).
 //
 // A lane owns its machine. On the phone a lane of another machine keeps a
@@ -14,9 +14,9 @@ import OSLog
 // falls through to the open project: the same lane id can name a different
 // lane there.
 //
-// A machine can have several checkouts of the repository. On the focused
+// A machine can have several checkouts of the repository. On the workspace
 // machine the open project is one of them; the lanes of the others are tagged
-// too, with the focused machine's own key.
+// too, with the workspace owner's own key.
 //
 // Two of those checkouts can hold a lane with the same id: a folder copied with
 // its `.ade`. Only then does a list add the checkout's project to the lane id,
@@ -27,8 +27,36 @@ import OSLog
 // goes: match a kept id by its machine, plain id and checkout
 // (`workParseRemoteLaneId`), never by the text alone.
 //
-// Lanes of other machines live in memory only. `ade.db` replicates the focused
-// machine's project and has no machine column.
+// A detail survives navigation and restart under the owner and checkout.
+// Only the display id changes when opening another copy.
+
+/// Keyed by the owner even when the routing layer uses a plain lane id.
+struct LaneDetailAddress: Equatable, Sendable {
+  let machine: String
+  let project: String
+  let id: String
+  let routed: Bool
+
+  var plainId: String { workParseRemoteLaneId(id)?.laneId ?? id }
+  var key: String {
+    [machine, project, plainId].map { "\($0.utf8.count):\($0)" }.joined()
+  }
+  var displayId: String { routed ? id : plainId }
+
+  // This slow path runs only when reading a saved answer across a routing
+  // change. Keep all nested lane references consistent with the new display id.
+  func rebase(_ json: String) -> String? {
+    guard let root = try? JSONSerialization.jsonObject(with: Data(json.utf8)) else { return nil }
+    let checkout = workParseRemoteLaneId(id)?.checkoutProjectId
+    let mapped = syncMapLaneIds(root) { value in
+      guard !value.isEmpty else { return value }
+      let lane = workParseRemoteLaneId(value)?.laneId ?? value
+      return routed ? workRemoteLaneId(machineKey: machine, laneId: lane, checkoutProjectId: checkout) : lane
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: mapped) else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+}
 
 /// A command whose args name lanes of one other machine.
 struct SyncRemoteLaneTarget {
@@ -118,11 +146,13 @@ func syncTagRemoteLaneIds(
       ? workRemoteLaneId(machineKey: machineKey, laneId: id, checkoutProjectId: projectId)
       : tagged
   }
-  if let list = value as? [Any] {
-    return list.map {
-      syncTagRemoteLaneIds(in: $0, machineKey: machineKey, projectId: projectId, namedLaneIds: namedLaneIds)
-    }
-  }
+  return syncMapLaneIds(value, tag)
+}
+
+/// Walk only fields the lane protocol identifies. Names, paths and other ids
+/// can have the same spelling as a lane.
+private func syncMapLaneIds(_ value: Any, _ tag: (String) -> String) -> Any {
+  if let list = value as? [Any] { return list.map { syncMapLaneIds($0, tag) } }
   guard var object = value as? [String: Any] else { return value }
   let isLane = object["laneType"] != nil && object["worktreePath"] != nil
   for (key, child) in object {
@@ -133,9 +163,7 @@ func syncTagRemoteLaneIds(
     } else if isLane, key == "id", let text = child as? String {
       object[key] = tag(text)
     } else if child is [Any] || child is [String: Any] {
-      object[key] = syncTagRemoteLaneIds(
-        in: child, machineKey: machineKey, projectId: projectId, namedLaneIds: namedLaneIds
-      )
+      object[key] = syncMapLaneIds(child, tag)
     }
   }
   return object
@@ -239,7 +267,7 @@ extension SyncCopyLaneIds {
 /// nothing names either: the id cannot say which, and a guess could change the
 /// wrong copy.
 /// `answeredBy` gives the projects that answered about a lane (`SyncLaneCheckouts`).
-/// `openProject` is for the focused machine, whose open project is not in
+/// `openProject` is for the workspace owner, whose open project is not in
 /// `checkouts`: a lane of it answers nil, and there is no fallback, because an
 /// unknown lane there is the open project's.
 func syncLaneCheckout(
@@ -378,7 +406,7 @@ func syncActiveProjectRepoHost(accountHost: String?, rosterOriginUrl: String?) -
   nonEmptyTrimmed(accountHost)?.lowercased() ?? workRepoHost(originUrl: rosterOriginUrl)
 }
 @MainActor private var syncAutoPairRunning = false
-private let syncLaneMachineListsNoCheckout = NSError(
+let syncLaneMachineListsNoCheckout = NSError(
   domain: "ADE",
   code: 14,
   userInfo: [NSLocalizedDescriptionKey: "This lane's machine no longer lists this project."]
@@ -388,11 +416,11 @@ private let syncFleetAutoPairLog = Logger(subsystem: "com.ade.ios", category: "f
 // MARK: - Lanes of other machines (see SyncService+RemoteLanes.swift)
 
 extension SyncService {
-  /// Every other paired machine's checkouts of the focused repository, as the
+  /// Every other paired machine's checkouts of the open repository, as the
   /// fleet's rosters report them, each machine's main one first
   /// (`workRemoteMachineRepos`). It also picks the machines the open project
-  /// keeps live, so it covers machines that are offline now. The focused
-  /// machine's own other checkouts are not in it (`focusedMachineOtherCheckouts`).
+  /// keeps live, so it covers machines that are offline now. The workspace
+  /// machine's own other checkouts are not in it (`workspaceMachineOtherCheckouts`).
   func remoteReposForActiveProject() -> [WorkRemoteMachineRepo] {
     remoteReposForActiveProject(machines: machineFleet?.machines ?? [])
   }
@@ -406,37 +434,37 @@ extension SyncService {
 
   /// The same for Work and Lanes, which also keep, dimmed, a computer that
   /// dropped and is still dialed (`MachineRowState`), and which list the
-  /// focused computer's other checkouts first, for as long as its own rows show.
+  /// workspace owner's other checkouts first, for as long as its own rows show.
   func shownRemoteReposForActiveProject() -> [WorkRemoteMachineRepo] {
-    (focusedRowState == .off ? [] : focusedMachineOtherCheckouts())
+    (workspaceRowState == .off ? [] : workspaceMachineOtherCheckouts())
       + remoteReposForActiveProject(machines: machineFleet?.shownMachines ?? [])
   }
 
-  /// The other folders of the open repository on the focused computer: a
+  /// The other folders of the open repository on the workspace owner: a
   /// second clone's lanes and chats. The Hub draws them on the open project's
   /// card, so they show with it. Each is read and commanded in its own project
-  /// over the focused link, which takes a computer that can do that
+  /// over the project link, which takes a computer that can do that
   /// (`supportsCrossProjectChat`).
-  func focusedMachineOtherCheckouts() -> [WorkRemoteMachineRepo] {
+  func workspaceMachineOtherCheckouts() -> [WorkRemoteMachineRepo] {
     // Read on every publish, and most computers list one project or none.
     guard rosterProjects.count > 1, supportsCrossProjectChat, !isAccountProjectScope,
-          let machineKey = focusedMachineKey, let activeProject
+          let machineKey = workspaceMachineKey, let activeProject
     else { return [] }
     let match = activeProjectMatch(activeProject)
-    return focusedMachineCheckouts(
+    return workspaceMachineCheckouts(
       machineKey: machineKey,
-      machineName: focusedMachineDisplayName,
+      machineName: workspaceMachineDisplayName,
       identity: match.identity,
       account: match.account
     )
   }
 
   /// Whether `projectId` or `rootPath` is one of `machineKey`'s checkouts of
-  /// the open repository, and not another project there. On the focused
+  /// the open repository, and not another project there. On the workspace
   /// computer that is a checkout other than the open one.
   func isCheckoutOfActiveProject(machineKey: String, projectId: String, rootPath: String?) -> Bool {
     let root = nonEmptyTrimmed(rootPath)
-    let repos = machineKey == focusedMachineKey ? focusedMachineOtherCheckouts() : remoteReposForActiveProject()
+    let repos = machineKey == workspaceMachineKey ? workspaceMachineOtherCheckouts() : remoteReposForActiveProject()
     return repos.contains { repo in
       repo.machineKey == machineKey
         && (repo.projectId == projectId || (root != nil && root == repo.rootPath))
@@ -480,7 +508,7 @@ extension SyncService {
     return (identity, account)
   }
 
-  /// The focused project's account project, for `workRemoteMachineRepos`: its
+  /// The open project's account project, for `workRemoteMachineRepos`: its
   /// copies match after a GitHub rename, the main copy wins, and an address
   /// on another host does not match. Every caller passes it, so the Work
   /// list, lane links and new lanes use the same folder. Nil for a folder
@@ -496,19 +524,19 @@ extension SyncService {
     }
   }
 
-  /// Stands in for the name of a primary machine that the phone knows no name for.
+  /// Stands in for the name of a workspace owner that the phone knows no name for.
   static let unnamedComputer = "This computer"
 
-  /// The primary (focused) machine's name for machine lists and chips: the
+  /// the workspace owner (workspace) machine's name for machine lists and chips: the
   /// account's name for it ("windows") when it has one, as Settings shows it,
   /// else the computer's own host name.
-  var focusedMachineDisplayName: String {
-    isCloudFleetKey(focusedMachineKey) ? ADECloudMachine.name : focusedMachineAccountName ?? Self.unnamedComputer
+  var workspaceMachineDisplayName: String {
+    isCloudFleetKey(workspaceMachineKey) ? ADECloudMachine.name : workspaceMachineAccountName ?? Self.unnamedComputer
   }
 
-  /// `focusedMachineDisplayName` without the placeholder: nil when the phone
-  /// knows no name for the primary machine.
-  var focusedMachineAccountName: String? {
+  /// `workspaceMachineDisplayName` without the placeholder: nil when the phone
+  /// knows no name for the workspace owner.
+  var workspaceMachineAccountName: String? {
     accountMachinePresentationName(
       hostIdentity: activeHostProfile?.machineIdentity,
       fallback: nonEmptyTrimmed(hostName) ?? activeHostProfile?.hostName,
@@ -519,15 +547,15 @@ extension SyncService {
   /// The computer a lane lives on, by the name every list shows: whose screen,
   /// simulator or app a live view is.
   func laneMachineName(laneId: String) -> String {
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != workspaceMachineKey {
       return machineFleet?.machine(for: remote.machineKey)?.name ?? "that computer"
     }
-    return isCloudFleetKey(focusedMachineKey) ? ADECloudMachine.name : focusedMachineAccountName ?? "your computer"
+    return isCloudFleetKey(workspaceMachineKey) ? ADECloudMachine.name : workspaceMachineAccountName ?? "your computer"
   }
 
   /// Whether the lane lives on a DAEX Cloud computer.
   func isCloudLane(_ laneId: String) -> Bool {
-    isCloudFleetKey(workParseRemoteLaneId(laneId)?.machineKey ?? focusedMachineKey)
+    isCloudFleetKey(workParseRemoteLaneId(laneId)?.machineKey ?? workspaceMachineKey)
   }
 
   /// A person watches one of the lane's live screens on this phone. Only a DAEX
@@ -586,22 +614,22 @@ extension SyncService {
   /// The paired machines (fleet keys) with a copy of the open project: the
   /// account's copies first (the main copy first), awake DAEX Cloud lane
   /// computers for this repository, then every machine whose roster lists the
-  /// repository. The focused machine and sleeping/deleted cloud computers are
+  /// repository. The workspace owner and sleeping/deleted cloud computers are
   /// left out so resting cloud lanes never starve live machines of fleet slots.
   func activeProjectCopyMachineKeys() -> [String] {
     // An account project open with no computer's copy counts too: its
     // online copies on other computers still serve its lanes.
     guard activeProject != nil, machineFleet != nil else { return [] }
-    let focused = focusedMachineKey
+    let projectLink = workspaceMachineKey
     let machines = AccountService.shared.machines
     let waking = wakingCloudMachineKeys
     var keys: [String] = []
     for machineKey in activeProjectCandidateAccountMachineKeys() {
       guard let machine = machines.first(where: { $0.machineKey.lowercased() == machineKey.lowercased() }),
-            let key = startOnPhoneKey(for: machine), key != focused else { continue }
+            let key = startOnPhoneKey(for: machine), key != projectLink else { continue }
       keys.append(key)
     }
-    keys += remoteReposForActiveProject().map(\.machineKey).filter { $0 != focused }
+    keys += remoteReposForActiveProject().map(\.machineKey).filter { $0 != projectLink }
     var seen = Set<String>()
     return keys.filter { key in
       guard seen.insert(key).inserted else { return false }
@@ -613,7 +641,7 @@ extension SyncService {
     }
   }
 
-  /// Pairs, next to the primary, each online account computer that holds a
+  /// Pairs, next to the workspace owner, each online account computer that holds a
   /// copy of the open project (or an awake DAEX Cloud lane for it) and that
   /// this phone never paired: the same silent account pairing Start on uses.
   /// Once per computer per app run, one at a time, and only while the live
@@ -678,7 +706,7 @@ extension SyncService {
       for machine in candidates {
         guard room > 0 else { break }
         syncAutoPairedAccountMachines.insert(machine.machineKey)
-        switch await pairAccountMachineAlongsidePrimary(machine, authorization: authorization, keepConnected: false) {
+        switch await pairAccountMachineAlongside(machine, authorization: authorization, keepConnected: false) {
         case .success:
           syncAutoPairFailedHeartbeat[machine.machineKey] = nil
           // Only a pairing that worked takes a slot; a failed one leaves it.
@@ -701,7 +729,7 @@ extension SyncService {
     }
   }
 
-  /// `machineKey`'s main checkout of the focused repository, if it has one:
+  /// `machineKey`'s main checkout of the open repository, if it has one:
   /// where new lanes and chats go. A lane that exists is asked for by its id
   /// (`remoteLaneRepo(laneId:)`), because it can be in another checkout there.
   func remoteLaneRepo(machineKey: String) -> WorkRemoteMachineRepo? {
@@ -709,7 +737,7 @@ extension SyncService {
   }
 
   /// The checkout a namespaced lane lives in: one of its machine's checkouts,
-  /// or one of the focused machine's other checkouts. Nil for a lane of the
+  /// or one of the workspace owner's other checkouts. Nil for a lane of the
   /// open project, when its machine no longer lists the repository, and when two
   /// checkouts list the lane. A lane no checkout is known to hold answers with
   /// the machine's main one. To send something where nil means the open project,
@@ -729,40 +757,40 @@ extension SyncService {
   /// A checkout's project as its own computer's roster tells it, to open it
   /// there (`openProjectAndWait`).
   func checkoutProject(machineKey: String, projectId: String) -> MobileProjectSummary? {
-    let projects = machineKey == focusedMachineKey ? rosterProjects : machineFleet?.machine(for: machineKey)?.projects
+    let projects = machineKey == workspaceMachineKey ? rosterProjects : machineFleet?.machine(for: machineKey)?.projects
     return projects?.first { $0.projectId == projectId }?.asRemoteMachineProjectSummary
   }
 
   /// The listed checkout a machine-marked project id names, to read its lanes.
   func requireCheckout(markedProjectId: String?) throws -> WorkRemoteMachineRepo {
-    guard let repo = (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+    guard let repo = (workspaceMachineOtherCheckouts() + remoteReposForActiveProject())
       .first(where: { $0.markedProjectId == markedProjectId }) else { throw syncLaneMachineListsNoCheckout }
     return repo
   }
 
   /// Whether `repo` still has older chats to page in, on the link that reads it:
-  /// the focused one for a checkout there, else that computer's own.
+  /// the workspace owner for a checkout there, else that computer's own.
   func hasMoreOlderChats(in repo: WorkRemoteMachineRepo) -> Bool {
-    repo.machineKey == focusedMachineKey
+    repo.machineKey == workspaceMachineKey
       ? hasMoreOlderRosterChats(projectId: repo.projectId)
       : machineFleet?.connection(for: repo.machineKey)?.hasMoreOlderRosterChats(projectId: repo.projectId) == true
   }
 
   func isLoadingOlderChats(in repo: WorkRemoteMachineRepo) -> Bool {
-    repo.machineKey == focusedMachineKey
+    repo.machineKey == workspaceMachineKey
       ? rosterOlderChats[repo.projectId]?.loading == true
       : machineFleet?.connection(for: repo.machineKey)?.isLoadingOlderRosterChats(projectId: repo.projectId) == true
   }
 
   func hasLoadedOlderChats(in repo: WorkRemoteMachineRepo) -> Bool {
-    repo.machineKey == focusedMachineKey
+    repo.machineKey == workspaceMachineKey
       ? rosterOlderChats[repo.projectId] != nil
       : machineFleet?.connection(for: repo.machineKey)?.hasLoadedOlderRosterChats(projectId: repo.projectId) == true
   }
 
   /// The next page of `repo`'s older chats.
   func loadOlderChats(in repo: WorkRemoteMachineRepo) async {
-    if repo.machineKey == focusedMachineKey {
+    if repo.machineKey == workspaceMachineKey {
       await loadOlderRosterChats(projectId: repo.projectId)
     } else {
       await machineFleet?.connection(for: repo.machineKey)?.loadOlderRosterChats(projectId: repo.projectId, all: false)
@@ -780,7 +808,7 @@ extension SyncService {
     SyncCopyLaneIds(ofCopies: Dictionary(grouping: repos, by: \.machineKey).mapValues { copies in
       copies.map { workKnownLaneIds($0).union(read($0)) }
         // The open project is a copy too, and no list of checkouts has it.
-        + (copies[0].machineKey == focusedMachineKey ? [openProjectLaneIds()] : [])
+        + (copies[0].machineKey == workspaceMachineKey ? [openProjectLaneIds()] : [])
     })
   }
 
@@ -800,32 +828,32 @@ extension SyncService {
     let others = copies.filter { $0.projectId != projectId }
     guard others.count < copies.count else { return [] }
     let known = others.reduce(into: Set<String>()) { $0.formUnion(workKnownLaneIds($1)) }
-    return machineKey == focusedMachineKey ? known.union(openProjectLaneIds()) : known
+    return machineKey == workspaceMachineKey ? known.union(openProjectLaneIds()) : known
   }
 
-  /// A machine's checkouts of the open repository; on the focused one, all but
+  /// A machine's checkouts of the open repository; on the workspace owner, all but
   /// the open project.
   func checkoutsOfActiveProject(on machineKey: String) -> [WorkRemoteMachineRepo] {
-    (machineKey == focusedMachineKey ? focusedMachineOtherCheckouts() : remoteReposForActiveProject())
+    (machineKey == workspaceMachineKey ? workspaceMachineOtherCheckouts() : remoteReposForActiveProject())
       .filter { $0.machineKey == machineKey }
   }
 
-  /// The focused computer has told which folders of the repository it has: its
+  /// The workspace owner has told which folders of the repository it has: its
   /// roster came on this connection, or it is one that lists no other project.
-  var focusedCheckoutsAreKnown: Bool {
+  var workspaceCheckoutsAreKnown: Bool {
     rosterLiveOnConnection || (connectionState == .connected && !supportsCrossProjectChat)
   }
 
-  /// The open project (`screenScope`), once `focusedCheckoutsAreKnown`: from then
+  /// The open project (`screenScope`), once `workspaceCheckoutsAreKnown`: from then
   /// on an id saved with this computer's name says whose lane it is.
-  var knownCheckoutsScope: String? { focusedCheckoutsAreKnown ? screenScope : nil }
+  var knownCheckoutsScope: String? { workspaceCheckoutsAreKnown ? screenScope : nil }
 
-  /// The open project's own id of a lane id that names the focused computer.
+  /// The open project's own id of a lane id that names the workspace owner.
   /// Nil for another copy's lane, and while the computer has not told which
   /// copies it has: the id could be any copy's then.
   func ownLaneId(_ laneId: String) -> String? {
-    guard activeProjectId != nil, focusedCheckoutsAreKnown,
-          let remote = workParseRemoteLaneId(laneId), remote.machineKey == focusedMachineKey,
+    guard activeProjectId != nil, workspaceCheckoutsAreKnown,
+          let remote = workParseRemoteLaneId(laneId), remote.machineKey == workspaceMachineKey,
           !isLaneOfOtherCheckout(laneId) else { return nil }
     return remote.laneId
   }
@@ -864,8 +892,8 @@ extension SyncService {
   /// another machine no longer lists the repository.
   func laneCheckout(for target: SyncRemoteLaneTarget, namedProjectId: String?) throws -> WorkRemoteMachineRepo? {
     let answeredBy = { SyncLaneCheckouts.shared.allProjectIds(laneId: $0) }
-    if target.machineKey == focusedMachineKey {
-      let others = focusedMachineOtherCheckouts()
+    if target.machineKey == workspaceMachineKey {
+      let others = workspaceMachineOtherCheckouts()
       guard !others.isEmpty || target.checkoutProjectId != nil else { return nil }
       let open = activeProject.flatMap { rosterProject(for: $0) }
       lazy var openLaneIds = openProjectLaneIds()
@@ -875,7 +903,7 @@ extension SyncService {
         namedProjectId: namedProjectId,
         answeredBy: answeredBy,
         openProject: (
-          ids: Set([activeProject?.id, open?.projectId].compactMap { $0 }),
+          ids: Set([activeProject?.id, open?.projectId, isAccountProjectScope ? nil : activeProjectId].compactMap { $0 }),
           holds: { openLaneIds.contains($0) }
         )
       )
@@ -890,25 +918,34 @@ extension SyncService {
   }
 
   /// A namespaced lane of a checkout that is not the open project: another
-  /// machine's, or another folder's on the focused one. Its rows and its detail
+  /// machine's, or another folder's on the workspace owner. Its rows and its detail
   /// are not in `ade.db`. A lane two folders list is not taken for the open
   /// project's either.
   func isLaneOfOtherCheckout(_ laneId: String) -> Bool {
     guard let remote = workParseRemoteLaneId(laneId) else { return false }
-    if remote.machineKey != focusedMachineKey { return true }
+    if remote.machineKey != workspaceMachineKey { return true }
     do { return try laneRepo(laneId: laneId) != nil } catch { return true }
   }
 
-  /// The key of a lane's detail in `remoteLaneDetails`: its id with its
-  /// checkout, so two copies' details stay apart. Nil for a lane of the open
-  /// project, whose detail is in `ade.db`.
-  func remoteLaneDetailKey(_ laneId: String) -> String? {
-    guard let remote = workParseRemoteLaneId(laneId), isLaneOfOtherCheckout(laneId) else { return nil }
-    return workRemoteLaneId(
-      machineKey: remote.machineKey,
-      laneId: remote.laneId,
-      checkoutProjectId: remote.checkoutProjectId ?? remoteLaneRepo(laneId: laneId)?.projectId
-    )
+  /// Resolve before any suspension. Ambiguous copies never share a disk entry.
+  func laneDetailAddress(_ id: String) throws -> LaneDetailAddress {
+    if let target = try syncRemoteLaneTarget(args: ["laneId": id]) {
+      if let copy = SyncRemoteWorkCopyProjects.shared.project(laneId: id) {
+        return LaneDetailAddress(machine: target.machineKey, project: copy.projectId, id: id, routed: true)
+      }
+      if let repo = try laneCheckout(for: target, namedProjectId: target.checkoutProjectId) {
+        return LaneDetailAddress(machine: repo.machineKey, project: repo.projectId, id: id, routed: true)
+      }
+      // `laneCheckout` returns nil only when a namespaced lane belongs to the
+      // workspace owner's open project; never assume the open project for another machine.
+      guard let workspaceMachineKey, target.machineKey == workspaceMachineKey else {
+        throw syncLaneMachineListsNoCheckout
+      }
+    }
+    guard let project = openProjectPlace.projectId ?? activeProjectId, !isAccountProjectScope else {
+      throw syncLaneMachineListsNoCheckout
+    }
+    return LaneDetailAddress(machine: workspaceMachineKey ?? "", project: project, id: id, routed: false)
   }
 
   /// `remoteLaneRepo`, or the error every lane route of another machine
@@ -953,7 +990,7 @@ extension SyncService {
 /// The project each work copy lane the phone has named lives in on its
 /// machine, keyed by the namespaced lane id (`registerRemoteWorkCopyLane`).
 ///
-/// A work copy (`remote-work-…`) is not a lane of the focused repository's
+/// A work copy (`remote-work-…`) is not a lane of the open repository's
 /// checkout there: it belongs to the project the chat's brain resolved for the
 /// call (`AgentChatRemoteWorkUse.projectId`). `routeOrStripFleetTarget` reads
 /// this so the copy's `apple.*`, `android.*` and `workTools.*` calls reach that
@@ -994,19 +1031,19 @@ extension SyncService {
   /// the copy's lane namespaced to that machine's fleet key, so every
   /// lane-routed call (`apple.*`, `android.*`, `workTools.*`, `macDesktop.*`)
   /// goes to that machine and its live sockets dial it. Also namespaced when
-  /// that machine is the focused one; the router strips it there.
+  /// that machine is the workspace owner; the router strips it there.
   ///
   /// Nil when the phone cannot reach the machine: the account does not list it
   /// (its `machineKey` is the account directory's), or it is not paired with
   /// this phone. Nothing is sent then; the call never falls back to the
-  /// focused machine, where the same lane id means nothing.
+  /// workspace owner, where the same lane id means nothing.
   func registerRemoteWorkCopyLane(_ device: WorkRemoteWorkDevice) -> String? {
     guard let deviceId = AccountService.shared.machines
       .first(where: { $0.machineKey == device.machineKey })?.deviceId
       .flatMap(nonEmptyTrimmed)
     else { return nil }
     let fleetKey = HiddenMachineStore.fleetKey(deviceId: deviceId)
-    guard fleetKey == focusedMachineKey || machineFleet?.connection(for: fleetKey) != nil else { return nil }
+    guard fleetKey == workspaceMachineKey || machineFleet?.connection(for: fleetKey) != nil else { return nil }
     let laneId = workRemoteLaneId(machineKey: fleetKey, laneId: device.workCopyLaneId)
     SyncRemoteWorkCopyProjects.shared.note(
       laneId: laneId,
@@ -1019,7 +1056,7 @@ extension SyncService {
 // MARK: - PRs of other machines (see Views/PRs/PrRemoteMachines.swift)
 
 extension SyncService {
-  /// One other machine's PR rows for its checkout of the focused repository,
+  /// One other machine's PR rows for its checkout of the open repository,
   /// with namespaced lane ids. Throws when that machine is not live.
   func fetchRemotePullRequestRows(repo: WorkRemoteMachineRepo, timeoutNanoseconds: UInt64) async throws -> [PrRemoteSummaryRow] {
     let raw = try await sendCommand(

@@ -162,8 +162,8 @@ private final class FilesLaneChanges: ObservableObject {
   func open(_ laneId: String?) {
     self.laneId = laneId
     var saved: LaneDetailPayload?
-    if let laneId, workParseRemoteLaneId(laneId) == nil {
-      saved = sync.firstFrameRead { $0.fetchLaneDetail(laneId: laneId) }?.value
+    if let laneId, let address = try? sync.laneDetailAddress(laneId) {
+      saved = sync.firstFrameRead { $0.cachedLaneDetail(at: address) }?.value
     }
     show(saved)
   }
