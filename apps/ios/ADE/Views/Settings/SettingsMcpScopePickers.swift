@@ -390,13 +390,13 @@ struct SettingsMcpComputersGrid: View {
         ? "All current and future computers except those unchecked above."
         : "All current and future computers except those unchecked above (\(Brand.cloudName) is excluded)."
     case .only:
-      if showsVaultSecurityHint {
-        let excluded = allowsCloud ? "excluded computers" : "excluded computers and \(Brand.cloudName)"
-        return "Credentials sync only to the selected computers (\(excluded) aren't sent them). New computers won't get it."
+      if allowsCloud {
+        return "Includes current and future \(Brand.cloudName) computers. Other computers need to be selected individually."
       }
-      return allowsCloud
-        ? "Only the selected computers can use this connection. New computers won't get it."
-        : "Only the selected computers can use this connection (\(Brand.cloudName) is excluded). New computers won't get it."
+      if showsVaultSecurityHint {
+        return "Credentials sync only to the selected computers. \(Brand.cloudName) and new computers are excluded."
+      }
+      return "Only the selected computers can use this connection. \(Brand.cloudName) and new computers are excluded."
     }
   }
 
