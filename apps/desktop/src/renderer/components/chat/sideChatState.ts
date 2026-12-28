@@ -34,6 +34,8 @@ type SideChatEntry =
 const SIDE_CHAT_TRUST_MS = 30_000;
 
 const entries = new Map<string, SideChatEntry>();
+// Only the newest start for a chat can publish its result or return a refused draft.
+const pendingStarts = new Map<string, symbol>();
 
 /**
  * What this window last heard of each main chat's side chat while it runs:
@@ -195,8 +197,12 @@ export async function requestSideChat(args: {
   reuse: AgentChatSideChatReuse;
   /** The side chat this window shows now, if any. */
   shownSideSessionId: string | null;
+  /** Only for a current request whose question the side chat did not keep. */
+  onUnsent?: () => void;
 }): Promise<AgentChatStartSideChatResult> {
   const { mainSessionId, prompt, runtimePin, reuse, shownSideSessionId } = args;
+  const token = Symbol();
+  pendingStarts.set(mainSessionId, token);
   const startsNew = !shownSideSessionId || reuse === "fresh";
   const previousChoice = choices.get(mainSessionId);
   const hadChoice = choices.delete(mainSessionId);
@@ -213,6 +219,7 @@ export async function requestSideChat(args: {
       reuse,
       ...(reuse === "fresh" && shownSideSessionId ? { expectedSideSessionId: shownSideSessionId } : {}),
     }, chatPin));
+    if (pendingStarts.get(mainSessionId) !== token) return result;
     noteSideChat(mainSessionId, result.session.id);
     noteSideChatStatus(mainSessionId, { turnsBehind: result.turnsBehind });
     if (result.needsChoice) {
@@ -221,11 +228,13 @@ export async function requestSideChat(args: {
     }
     return result;
   } catch (error) {
+    if (pendingStarts.get(mainSessionId) !== token) throw error;
     const message = plainErrorText(error, `${BRAND.NAME} couldn't open the side chat.`);
     // The side chat opened (its pointer arrived) but the question did not go:
     // keep showing it, and say so, rather than cover it with a failed start.
     const entry = entries.get(mainSessionId);
-    if (startsNew && entry?.kind === "open") {
+    const opened = startsNew && entry?.kind === "open";
+    if (opened) {
       // The side chat opened but the question did not go: keep it to send again.
       if (prompt) {
         unsentQuestions.set(mainSessionId, { prompt, error: message, runtimePin });
@@ -250,7 +259,10 @@ export async function requestSideChat(args: {
       unsentQuestions.set(mainSessionId, { ...previousUnsent, error: message });
       emit();
     }
+    if (!opened && reuse === "ask") args.onUnsent?.();
     throw error;
+  } finally {
+    if (pendingStarts.get(mainSessionId) === token) pendingStarts.delete(mainSessionId);
   }
 }
 

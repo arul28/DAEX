@@ -21551,6 +21551,7 @@ function AgentChatPaneContent({
       return true;
     }
     const pin = chatRuntimePinRef.current;
+    const draftKey = composerDraftStorageKeyRef.current;
     setError(null);
     updateComposerDraft("");
     const view = resolveSideChatView(mainSessionId, selectedSession?.sideChatSessionId ?? null);
@@ -21558,17 +21559,20 @@ function AgentChatPaneContent({
     workSidebar.setTool("side-chat");
     // A side chat behind this chat holds the question and asks whether to
     // continue it or start fresh (the Side chat tool draws the choice).
-    void requestSideChat({ mainSessionId, prompt, runtimePin: pin, reuse: "ask", shownSideSessionId })
-      .catch((startError: unknown) => {
-        // A new side chat's failure shows in the Side chat tool.
-        if (!shownSideSessionId) return;
-        setError(errorMessage(startError));
-        // The question went nowhere: put it back, unless the user has typed
-        // something new or moved to another chat meanwhile.
-        if (!draftValueRef.current.trim() && selectedSessionIdRef.current === mainSessionId) {
-          updateComposerDraft(draftText);
-        }
-      });
+    let unsent = false;
+    void requestSideChat({
+      mainSessionId, prompt, runtimePin: pin, reuse: "ask", shownSideSessionId,
+      onUnsent: () => { unsent = true; },
+    }).catch((startError: unknown) => {
+      // An opened side chat already offers Send again. Never put its question in both places.
+      if (!unsent || !paneMountedRef.current || selectedSessionIdRef.current !== mainSessionId
+        || composerDraftStorageKeyRef.current !== draftKey) return;
+      if (shownSideSessionId) setError(errorMessage(startError));
+      const latest = latestComposerDraftSnapshotRef.current;
+      if (latest?.storageKey === draftKey && !attachmentsRef.current.length && !draftHasContent(latest.snapshot)) {
+        updateComposerDraft(draftText);
+      }
+    });
     return true;
   }, [isBoundScopePane, selectedSession, selectedSessionId, sessionProvider, updateComposerDraft, workSidebar]);
 
