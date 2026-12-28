@@ -781,7 +781,7 @@ extension CloudServerClient {
 
   /// `POST /cloud/sponsored/sent`: a person sent a message in a chat that uses
   /// DAEX Cloud (Pricing v3's proof). 404 while Pricing v3 doesn't reach the account.
-  func sponsoredSent(instanceId: String?, phoneId: String?, chatId: String, messageId: String, cli: Bool) async throws {
+  func sponsoredSent(instanceId: String?, phoneId: String?, chatId: String, messageId: String, cli: Bool = false) async throws {
     struct Receipt: Decodable { let reason: String? }
     let body = try JSONEncoder().encode(SentBody(instanceId: instanceId, phoneId: phoneId, chatId: chatId, messageId: messageId, cli: cli))
     for delay in [0, 500, 2_000] {
