@@ -14,6 +14,8 @@ export type UsageProviderPollContext = {
   reason: UsageRefreshReason;
   /** Last published snapshot, used to retain facts for a preserved account. */
   previousSnapshot?: UsageSnapshot;
+  /** Current active, normal or idle cadence for reusing live turn readings. */
+  pollIntervalMs?: number;
   /**
    * A usage surface is on screen (a demand lease from `noteQuotaDemand`
    * holds). A reader that costs a process start per read (Antigravity) reads

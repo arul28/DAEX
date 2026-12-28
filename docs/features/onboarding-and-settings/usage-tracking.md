@@ -14,8 +14,9 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
   per-provider quota polls. `providerQuotaParsers.ts`: payload normalization.
   `extraProviderQuota.ts`, `museLiveQuota.ts`, `antigravityLiveQuota.ts`:
   Cursor, Copilot, Grok, OpenCode, Kimi, Muse and Antigravity.
-- `claudeCliUsageProbe.ts`: the Claude CLI `/usage` fallback (see **Claude
-  CLI `/usage` probe** below).
+- `claudeSdkUsageProbe.ts` asks Claude Code for plan limits.
+  `claudeStatusLineUsage.ts` accepts live CLI readings and
+  `claudeCliUsageProbe.ts` handles older builds without the control request.
 - `sharedUsageTracking.ts`: one tracker per DAEX home. `bootedUsageScope.ts`:
   unbound windows borrow a booted brain scope.
 - `accountBalance.ts`: smart balance. `windowAutoStart.ts`: auto-start windows.
@@ -38,7 +39,7 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
   report; contract `shared/usageResearch.ts`.
 - `usageStatsStore.ts`: project-DB aggregates and `usage_events`. `localDay.ts`:
   day keys in the user's timezone.
-- `claudeResetCredits.ts`, `shared/usageResetCredit.ts`: banked resets.
+- `shared/usageResetCredit.ts` describes banked resets.
 - `main/services/router/`: the model router (shadow).
 - `shared/types/usage.ts`, `shared/types/turnUsage.ts`,
   `shared/turnUsagePresentation.ts`, `shared/usageLiveQuota.ts`,
@@ -78,9 +79,8 @@ in `preload.ts`). A window with no local project borrows a booted brain scope
   `updatedAt`, `lastAttemptAt`, error kind and next retry. Errors are classified
   (auth, forbidden, conflict, rate limit, timeout, network, invalid response,
   unavailable); `Retry-After` and backoff apply per account.
-- **Claude**: background polls never prompt the Keychain (see
-  [Claude credential hygiene](#claude-credential-hygiene)); an explicit refresh
-  may run a bounded CLI fallback, except after a 403/429.
+- **Claude** uses [Claude Code control requests](#claude-credential-hygiene)
+  and recent readings from the account's own turns.
 - **Codex**: HTTP success returns at once; app-server RPC runs only for 401
   recovery or an unrecognized schema. Windows are classified by their advertised
   duration, position only as a fallback. `spendControlReached` is carried
@@ -330,10 +330,11 @@ number is never echoed back as this machine's.
 
 ## Claude CLI `/usage` probe
 
-When the OAuth usage endpoint cannot answer (an expired or unreadable login, an
-unrecognized payload, a network error) the poller starts `claude` in a PTY in
-`<adeHome>/cache/claude-usage-probe` and reads its `/usage` panel
-(`claudeCliUsageProbe.ts`).
+Only a missing SDK method or an unsupported `get_usage` request triggers
+the compatibility fallback. The poller starts `claude` in a PTY in
+`<adeHome>/cache/claude-usage-probe` and reads its `/usage` panel.
+Timeouts, transport failures, sign-outs and throttling never start a second
+process.
 
 - **Never on the brain's thread.** The PTY spawns through the machine's
   supervised PTY host process (`pty/backgroundPty.ts`), the same host terminals
@@ -357,49 +358,50 @@ unrecognized payload, a network error) the poller starts `claude` in a PTY in
 
 ## Claude credential hygiene
 
-Anthropic rotates the refresh token on every refresh and the Claude CLI keeps
-the only copy, so **DAEX never spends a Claude refresh token**: it reads logins
-(`readClaudeLogin`: `ok`, `expired`, `signed_out`, `unreadable`) and lets the CLI
-renew.
+Claude Code owns authentication. DAEX usage tracking never reads Claude's
+Keychain items or credentials file and never calls the OAuth usage endpoint.
+The pinned Agent SDK starts the pinned Claude Code executable with an open
+prompt stream that sends no messages. It requests `initializationResult()`
+and `get_usage` with `skipBehaviors: true`. The probe has a ten-second
+deadline, disables session persistence, tools and MCP, and closes the query
+and its process tree on every exit.
 
-- Background polls do not touch the default login's Keychain item until a poll
-  in this process has read it. A scoped account (`CLAUDE_CONFIG_DIR`) reads its
-  own namespaced item (`Claude Code-credentials` plus the first 8 hex of the
-  directory's SHA-256), never the default's token.
-- An expired token is reported, not refreshed. A background poll may run the
-  CLI fallback at most every 30 minutes per account
-  (`refreshClaudeLoginInBackground`) so idle accounts stay readable; on macOS
-  the base account is left out until its Keychain item was read.
-- A 401 drops only the cached access token
-  (`invalidateCachedClaudeCredentials`).
-- When a Claude turn, prewarm, or CLI poll fails authentication on this
-  computer (`reportProviderAccountAuthFailure`), DAEX immediately marks that
-  account `signed_out` locally — even when another computer supplies live
-  peer readings (`readingFrom`). The top-bar chip names the signed-out
-  account and jumps straight to its Settings card (`Sign in`), the computer
-  list omits this computer as signed in, and `daex usage` keeps
-  `state: "signed_out"`. A subsequent successful turn or prewarm clears the
-  mark (`reportProviderAccountAuthRestored`).
-- "Couldn't refresh Claude — showing last reading" means a fresh poll returned
-  no windows while unexpired windows exist (a transient 5xx, timeout or 429); it
-  self-heals.
+The base login runs without `CLAUDE_CONFIG_DIR`. Each additional login
+uses its own config home, even after promotion to default. The SDK supplies
+email and plan. Non-secret account metadata in `.claude.json` remains a
+fallback. A confirmed sign-out marks that login broken on this computer.
+A working API key or external backend has no plan meter. An inconclusive
+check keeps the last unexpired windows. A newer turn or completed login wins
+over an older check.
+
+Concurrent callers share one probe per account. A fresh turn within the
+current poll interval suppresses another probe. A failed account backs off
+independently of healthy siblings. Peers exchange dated windows through
+the existing live quota read, which does not start sleeping computers.
+
+- Call `noteLiveClaudeRateLimit(instanceId, info)` with the native session's
+  resolved provider instance and its SDK `rate_limit_info`. The SDK event
+  uses a fraction. `get_usage` reports percentages.
+- A CLI integration can call `ingestClaudeStatusLineUsage(instanceId, json)`
+  with [Claude Code status line data](https://code.claude.com/docs/en/statusline).
+  It reads the five-hour and seven-day percentages and Unix reset times only.
+  The usage service never installs a hook or changes user settings.
+- Model-specific limits appear in the weekly breakdown. When a monthly
+  extra-usage percentage is available, its account window travels to peers.
+  The SDK supplies no monthly reset instant, so DAEX estimates it as the next
+  UTC month boundary. The spending detail card describes the default account.
 
 ## Banked resets
 
-Codex and Claude report banked reset credits (`parseCodexResetCredits`,
-`parseClaudeResetCredits`) onto `UsageAccount.resetCredits`. `availableCount`
-gates the spend (`ade.usage.consumeResetCredit`); `groups` says what each kind
-does.
+The pinned Claude Code SDK has no reset-credit inventory or claim operation.
+DAEX omits Claude credits, including old cached offers, and refuses local and
+forwarded claims. Manage Claude resets in Claude Code.
 
-- **Kinds**: `fable` (gives back what Fable used this week, not the whole
-  week), `session` (5-hour), `weekly`, `full`. Claude's rule decides the kind:
-  `gives_back_weekly` first, then `type`, then `clears`. A Codex credit is
-  `full` (and its expiry accepts Unix seconds or ISO timestamps). Every kind
-  with a live `usable_now` grant is spendable and carries its own grant id in
-  the main process; `next` stays on one spendable group for older clients that
-  still gate on `next`. Fable's `percent_used` is Fable's own scoped cap rather
-  than a share of the weekly limit, so no weekly percentage or before/after
-  weekly bar is shown for Fable.
+Codex still reports full resets through `parseCodexResetCredits`.
+`UsageAccount.resetCredits.availableCount` gates spending. The expiry
+accepts Unix seconds or ISO timestamps. The shared contract retains other
+reset kinds for compatibility with older clients.
+
 - **Blocked**: a reset that cannot be spent now stays listed with `blocked`
   (`needs_limit`, `cooldown`, `blocked_five_hour` and so on). The client shows
   it greyed with the reason. Spent (`resets_left: 0`) and expired grants drop.
@@ -422,20 +424,12 @@ does.
   account row (`useResetSpend`), so the result still shows after the last
   reset is used and the panel closes. The chat's "a reset credit is banked"
   notice asks first too.
-- **The spend names the kind** the person confirmed (`kind` on
-  `consumeResetCredit`, through IPC, the runtime action, the peer call and the
-  phone). Claude claims that kind's own grant id and refuses if that kind is no
-  longer available or unrecognized — it never spends another kind. An older host
-  that only spent `next` refuses a mismatched `kind`, and an older client that
-  only enables `next` still spends that exact kind safely.
-
+- The spend names the kind the person confirmed. Codex accepts only a full reset.
 - The spend goes to the machine that produced the row. When this machine cannot
   read a login's credits, the freshest peer's count is shown
   (`UsageAccount.resetCreditsOn`) and the spend runs on that peer
   (`consumeOwnResetCredit`), carrying the email so a re-signed folder refuses.
   A peer that holds only waiting resets lends them too, so the person sees them.
-- A Claude spend holds its pending claim (grant id and request id) until Claude
-  answers, so a retry repeats the exact request.
 - A failed read is not a confirmed zero; last known credits stay.
 - **Codex app-server reads hold stdin open** until every response id arrives
   (`runCodexAppServerJsonRpc`); closing it early aborts the request and once

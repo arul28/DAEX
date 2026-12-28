@@ -1,56 +1,7 @@
+import type { SDKControlGetUsageResponse } from "@anthropic-ai/claude-agent-sdk";
 import type { ExtraUsage, UsageProvider, UsageResetCredits, UsageWindow, UsageWindowType } from "../../../shared/types";
 import { asRecord, finiteNumberFromNumeric, finiteNumberOrNull, isRecord, toOptionalString } from "../shared/utils";
 import { usageAccountId } from "./usageAccountId";
-
-export interface ClaudeUsageResponse {
-  five_hour?: ClaudeUsageBucket;
-  fiveHour?: ClaudeUsageBucket;
-  seven_day?: ClaudeUsageBucket;
-  sevenDay?: ClaudeUsageBucket;
-  seven_day_sonnet?: ClaudeUsageBucket;
-  sevenDaySonnet?: ClaudeUsageBucket;
-  seven_day_opus?: ClaudeUsageBucket | null;
-  sevenDayOpus?: ClaudeUsageBucket | null;
-  seven_day_oauth_apps?: ClaudeUsageBucket | null;
-  sevenDayOAuthApps?: ClaudeUsageBucket | null;
-  seven_day_cowork?: ClaudeUsageBucket | null;
-  sevenDayCowork?: ClaudeUsageBucket | null;
-  extra_usage?: ClaudeExtraUsage | null;
-  extraUsage?: ClaudeExtraUsage | null;
-  rate_limit_tier?: string;
-  /**
-   * Newer per-scope limits. `weekly_scoped` entries are a model's own weekly cap
-   * (e.g. Fable: "up to 50% of your weekly limit"), and are how the endpoint
-   * reports model limits now that `seven_day_opus`/`seven_day_sonnet` are gone.
-   */
-  limits?: Array<{
-    kind?: string;
-    percent?: number | null;
-    resets_at?: string | null;
-    scope?: { model?: { display_name?: string } | null } | null;
-  }> | null;
-}
-
-type ClaudeUsageBucket = {
-  percent_used?: number;
-  used_percent?: number;
-  percentUsed?: number;
-  usedPercent?: number;
-  utilization?: number;
-  resets_at?: string;
-  resetsAt?: string;
-};
-
-type ClaudeExtraUsage = {
-  is_enabled?: boolean;
-  isEnabled?: boolean;
-  monthly_limit?: number;
-  monthlyLimit?: number;
-  used_credits?: number;
-  usedCredits?: number;
-  utilization?: number | null;
-  currency?: string;
-};
 
 export function computeResetsInMs(resetsAt: string): number {
   if (!resetsAt) return 0;
@@ -503,84 +454,86 @@ export function parseOpenCodeConsoleGoStatus(
   ].filter((window): window is UsageWindow => window != null);
 }
 
-export function parseClaudeWindows(data: ClaudeUsageResponse): { windows: UsageWindow[]; extraUsage: ExtraUsage | null } {
-  const windows: UsageWindow[] = [];
-  const fiveHour = data.five_hour ?? data.fiveHour;
-  const sevenDay = data.seven_day ?? data.sevenDay;
-  const sevenDaySonnet = data.seven_day_sonnet ?? data.sevenDaySonnet;
-  const sevenDayOpus = data.seven_day_opus ?? data.sevenDayOpus;
-  const sevenDayOAuthApps = data.seven_day_oauth_apps ?? data.sevenDayOAuthApps;
-  const sevenDayCowork = data.seven_day_cowork ?? data.sevenDayCowork;
+type ClaudeLimits = NonNullable<SDKControlGetUsageResponse["rate_limits"]> & { spend?: unknown };
 
-  if (fiveHour) {
-    const resetsAt = fiveHour.resets_at ?? fiveHour.resetsAt ?? "";
-    windows.push({
-      provider: "claude",
-      windowType: "five_hour",
-      percentUsed: usagePercent(fiveHour),
-      resetsAt,
-      resetsInMs: computeResetsInMs(resetsAt),
-    });
-  }
+function claudePercent(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(value, 100) : null;
+}
 
-  if (sevenDay) {
-    const resetsAt = sevenDay.resets_at ?? sevenDay.resetsAt ?? "";
-    const modelBreakdown: Record<string, number> = {};
-    if (sevenDaySonnet) modelBreakdown.sonnet = usagePercent(sevenDaySonnet);
-    if (sevenDayOpus) modelBreakdown.opus = usagePercent(sevenDayOpus);
-    for (const limit of Array.isArray(data.limits) ? data.limits : []) {
-      const model = limit?.scope?.model?.display_name?.trim();
-      if (limit?.kind !== "weekly_scoped" || !model || typeof limit.percent !== "number" || !Number.isFinite(limit.percent)) continue;
-      modelBreakdown[model] = Math.max(0, Math.min(100, limit.percent));
-    }
-    windows.push({
-      provider: "claude",
-      windowType: "weekly",
-      percentUsed: usagePercent(sevenDay),
-      resetsAt,
-      resetsInMs: computeResetsInMs(resetsAt),
-      modelBreakdown: Object.keys(modelBreakdown).length > 0 ? modelBreakdown : undefined,
-    });
-  }
-
-  if (sevenDayOAuthApps) {
-    const resetsAt = sevenDayOAuthApps.resets_at ?? sevenDayOAuthApps.resetsAt ?? "";
-    windows.push({
-      provider: "claude",
-      windowType: "weekly_oauth_apps",
-      percentUsed: usagePercent(sevenDayOAuthApps),
-      resetsAt,
-      resetsInMs: computeResetsInMs(resetsAt),
-    });
-  }
-
-  if (sevenDayCowork) {
-    const resetsAt = sevenDayCowork.resets_at ?? sevenDayCowork.resetsAt ?? "";
-    windows.push({
-      provider: "claude",
-      windowType: "weekly_cowork",
-      percentUsed: usagePercent(sevenDayCowork),
-      resetsAt,
-      resetsInMs: computeResetsInMs(resetsAt),
-    });
-  }
-
-  const extra = data.extra_usage ?? data.extraUsage;
-  let extraUsage: ExtraUsage | null = null;
-  if (extra) {
-    const isEnabled = extra.is_enabled ?? extra.isEnabled ?? false;
-    const usedCents = extra.used_credits ?? extra.usedCredits ?? 0;
-    const limitCents = extra.monthly_limit ?? extra.monthlyLimit ?? 0;
-    extraUsage = {
-      provider: "claude",
-      isEnabled,
-      usedCreditsUsd: usedCents / 100,
-      monthlyLimitUsd: limitCents / 100,
-      utilization: typeof extra.utilization === "number" ? extra.utilization : null,
-      currency: extra.currency ?? "usd",
+function claudeExtraUsage(data: ClaudeLimits): ExtraUsage | null {
+  // Some CLI releases send money in minor units with an explicit scale.
+  const spend = asRecord(data.spend);
+  const used = asRecord(spend?.used);
+  const limit = asRecord(spend?.limit);
+  const currency = toOptionalString(used?.currency);
+  const exponent = finiteNumberOrNull(used?.exponent);
+  const amount = finiteNumberOrNull(used?.amount_minor);
+  const cap = finiteNumberOrNull(limit?.amount_minor);
+  if (spend?.enabled === true && currency && currency === toOptionalString(limit?.currency)
+    && exponent !== null && Number.isInteger(exponent) && exponent >= 0 && exponent <= 9 && exponent === limit?.exponent
+    && amount !== null && amount >= 0 && cap !== null && cap > 0) {
+    return {
+      provider: "claude", isEnabled: true, currency,
+      usedCreditsUsd: amount / 10 ** exponent, monthlyLimitUsd: cap / 10 ** exponent,
+      utilization: claudePercent(amount / cap * 100),
     };
   }
+  const extra = data.extra_usage;
+  if (!extra || typeof extra.is_enabled !== "boolean") return null;
+  const cents = finiteNumberOrNull(extra.used_credits);
+  const monthly = finiteNumberOrNull(extra.monthly_limit);
+  return {
+    provider: "claude", isEnabled: extra.is_enabled,
+    usedCreditsUsd: Math.max(0, cents ?? 0) / 100,
+    monthlyLimitUsd: Math.max(0, monthly ?? 0) / 100,
+    utilization: cents !== null && cents >= 0 && monthly !== null && monthly > 0
+      ? claudePercent(cents / monthly * 100) : claudePercent(extra.utilization),
+    currency: toOptionalString(extra.currency) ?? "usd",
+  };
+}
 
+/** get_usage uses percentages, even below 1%. A null utilization is unknown. */
+export function parseClaudeWindows(data: ClaudeLimits): { windows: UsageWindow[]; extraUsage: ExtraUsage | null } {
+  const windows: UsageWindow[] = [];
+  const models = new Map<string, number>();
+  const addModel = (name: unknown, value: unknown) => {
+    const percent = claudePercent(value);
+    if (typeof name === "string" && name.trim() && percent !== null) models.set(name.trim(), percent);
+  };
+  addModel("sonnet", data.seven_day_sonnet?.utilization);
+  addModel("opus", data.seven_day_opus?.utilization);
+  for (const row of Array.isArray(data.model_scoped) ? data.model_scoped : []) {
+    addModel(row?.display_name, row?.utilization);
+  }
+  for (const [windowType, bucket] of [
+    ["five_hour", data.five_hour],
+    ["weekly", data.seven_day],
+    ["weekly_oauth_apps", data.seven_day_oauth_apps],
+  ] as const) {
+    const percentUsed = claudePercent(bucket?.utilization);
+    if (percentUsed === null) continue;
+    const resetsAt = typeof bucket?.resets_at === "string" && Number.isFinite(Date.parse(bucket.resets_at))
+      ? bucket.resets_at : "";
+    windows.push({
+      provider: "claude", windowType, percentUsed, resetsAt, resetsInMs: computeResetsInMs(resetsAt),
+      windowDurationMs: (windowType === "five_hour" ? 5 : 7 * 24) * 3_600_000,
+      ...(windowType === "weekly" && models.size ? { modelBreakdown: Object.fromEntries(models) } : {}),
+    });
+  }
+  const extraUsage = claudeExtraUsage(data);
+  // The detail card is provider-wide. Only windows travel to peers and carry
+  // an account id. The SDK gives a monthly cap but no reset timestamp, so use
+  // the UTC calendar month to bound how long peers may carry this reading.
+  if (extraUsage?.isEnabled && extraUsage.utilization !== null) {
+    const now = new Date();
+    const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+    const end = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+    windows.push({
+      provider: "claude", windowType: "monthly", label: "Extra usage",
+      percentUsed: extraUsage.utilization, resetsAt: new Date(end).toISOString(),
+      resetsInMs: end - now.getTime(), windowDurationMs: end - start,
+    });
+  }
   return { windows, extraUsage };
 }
 
