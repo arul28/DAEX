@@ -37851,7 +37851,7 @@ extension SyncService {
     guard !wanted.isEmpty, await canSendLiveRequestsAfterResuming(actsInOpenProject: false),
           let project = rosterProjects.first(where: { $0.projectId == projectId }),
           project.chatTotal != nil,
-          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
+          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted, "includeAncestors": true]),
           page.projectId == projectId,
           !page.chats.isEmpty
     else { return false }

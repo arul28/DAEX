@@ -891,20 +891,26 @@ struct WorkRootListScreen: View, Equatable {
     let missing = sessionPresentation.missingForeignParents
     guard !missing.isEmpty, inputs.remoteMachineReposProjectId == syncService.activeProjectId else { return [] }
     let focused = syncService.focusedMachineKey
-    return missing.keys.sorted().compactMap { machine in
+    return missing.keys.sorted().flatMap { machine -> [ParentRead] in
       var projects = inputs.remoteMachineRepos.filter { $0.machineKey == machine }.map(\.projectId)
       if machine == focused, inputs.primaryListsWork, let active = syncService.activeProject,
          let project = syncService.rosterProject(for: active) {
         projects.append(project.projectId)
       }
-      guard projects.count == 1, let project = projects.first, let ids = missing[machine] else { return nil }
+      guard projects.count == 1, let project = projects.first, let ids = missing[machine] else { return [] }
       if machine == focused {
-        guard syncService.hasMoreOlderRosterChats(projectId: project) else { return nil }
+        guard syncService.hasMoreOlderRosterChats(projectId: project) else { return [] }
       } else {
         guard let link = syncService.machineFleet?.connection(for: machine),
-              link.hasMoreOlderRosterChats(projectId: project) else { return nil }
+              link.hasMoreOlderRosterChats(projectId: project) else { return [] }
       }
-      return ParentRead(machine: machine, project: project, ids: Array(ids.sorted().prefix(100)))
+      // An empty response for deleted parents leaves the task key unchanged.
+      // Schedule every batch now so those IDs cannot hide a later match.
+      let sorted = ids.sorted()
+      let batchSize = 100
+      return stride(from: 0, to: sorted.count, by: batchSize).map { start in
+        ParentRead(machine: machine, project: project, ids: Array(sorted.dropFirst(start).prefix(batchSize)))
+      }
     }
   }
 

@@ -88,7 +88,7 @@ function setUp(options: {
   const told: string[] = [];
   const notes: string[] = [];
   const lines = new Map<string, AdeCardPayload>();
-  const state = { rate: 5 as number | null, reads: 0, studioOn: true };
+  const state = { rate: 5 as number | null, reads: 0, studioOn: true, studioName: "Mac Studio", otherMac: "" };
   const price = () => ({ kind: "credits" as const, label: state.rate === null ? "Uses credits" : `${state.rate} credits/min`, ratePerMin: state.rate, requiresSpendConsent: true });
   const places = async (): Promise<WherePlace[]> => {
     state.reads += 1;
@@ -100,12 +100,16 @@ function setUp(options: {
         option: {
           ...base,
           id: `machine:${STUDIO}`,
-          label: "Mac Studio",
+          label: state.studioName,
           machineKey: STUDIO,
           ...(options.canAlwaysAllowStudio ? { canAlwaysAllowChecks: true } : {}),
           ...(state.studioOn ? {} : { unavailable: "Offline", setup: ["Turn it on."] }),
         },
       },
+      ...(state.otherMac ? [{
+        place: "machine:abcdef1234567890", priceKey: null,
+        option: { ...base, id: "machine:abcdef1234567890", machineKey: "abcdef1234567890", label: state.otherMac },
+      }] : []),
       { place: "cloud-iphone", priceKey: applePlanPriceKey(price()), option: { ...base, id: "cloud-iphone", label: "DAEX Cloud iPhone", costKind: "credits", costBadge: price().label, requiresSpendConsent: true } },
     ];
   };
@@ -280,6 +284,8 @@ describe("the person's device pick", () => {
       "Why are you asking me? Didn't I say use my Mac Studio?", "Why did you ask again?", "Stop asking me",
       "Didn't I already tell you to use Mac Studio?", "Why did that popup show up?", "I already said not Cloud iPhone",
       "Old message:\n  > Use Cloud iPhone", "> retry", `> use @mac:${STUDIO}`,
+      "You said, please open the picker again.", "I declined. “Please reopen the picker.”",
+      "I declined. If you need it, please open the picker again.",
     ]) {
       at.service.host.onPersonMessage("main", message);
       await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
@@ -299,8 +305,8 @@ describe("the person's device pick", () => {
     at.service.host.onPersonMessage("main", "You said to use \"Mac Studio\".");
     await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     at.service.host.onPersonMessage("main", "ok use the mac studio");
-    expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })?.place).toBe(`machine:${STUDIO}`);
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
+    expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })?.place).toBe(`machine:${STUDIO}`);
     expect(at.cards).toHaveLength(3);
     // Asking to change and getting a No holds even the old saved place until the person writes again.
     await expect(at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "Old Mac" })).rejects.toThrow(/Mac Studio/);
@@ -341,9 +347,12 @@ describe("the person's device pick", () => {
     "> Use Cloud iPhone",
     "Use “Mac Studio” for builds, use Cloud iPhone for tests",
     "Use “Mac Studio” for builds and use Cloud iPhone for tests",
+    "Use MacBook for builds and Cloud iPhone for tests",
+    "Use Cloud iPhone for tests, MacBook for builds",
   ])(
     "keeps the paid card unanswered for %s", async (message) => {
       const at = setUp();
+      if (message.includes("MacBook")) at.state.studioName = "MacBook";
       const run = at.use("main", "cloud-iphone");
       const card = await at.card();
       const answer = vi.spyOn(card, "answer");
@@ -353,6 +362,29 @@ describe("the person's device pick", () => {
       await expect(run).resolves.toBe("device_pick_no");
     },
   );
+
+  it("requires the declined name to still identify the same available Mac after restart", async () => {
+    const before = setUp();
+    const run = before.use("main", "cloud-iphone");
+    await (await before.card()).answer(null);
+    await expect(run).resolves.toBe("device_pick_no");
+    const resumed = setUp({ restartOf: before });
+    resumed.state.otherMac = "Mac Studio";
+    for (const name of ["Build Mac", "Mac Studio"]) {
+      resumed.state.studioName = name;
+      resumed.service.host.onPersonMessage("main", "Use Mac Studio for this lane");
+      await expect(resumed.use("helper", "here")).resolves.toBe("device_pick_no");
+      expect(resumed.service.resolve({ kind: "ios", chatSessionId: "next", laneId: "L1" })).toBeNull();
+    }
+    resumed.state.otherMac = "";
+    resumed.service.host.onPersonMessage("main", "Use Mac Studio for this lane");
+    resumed.service.host.onPersonMessage("main", "Stop");
+    await expect(resumed.use("helper", "here")).resolves.toBe("device_pick_no");
+    resumed.service.host.onPersonMessage("main", "I declined earlier. Please open the picker again.");
+    const retry = resumed.use("main", "cloud-iphone");
+    await (await resumed.card()).answer(null);
+    await expect(retry).resolves.toBe("device_pick_no");
+  });
 
   it("recognizes a fresh named choice after restart without reusing a declined price", async () => {
     const before = setUp();
@@ -396,12 +428,15 @@ describe("the person's device pick", () => {
     at.service.host.onPersonMessage("main", "use the cloud iphone for this project");
     await expect(run).resolves.toBe("runs");
     expect(at.service.resolve({ kind: "ios", chatSessionId: "far", laneId: "L2" })).toMatchObject({ place: "cloud-iphone", scope: "project" });
-    const free = setUp();
-    const mac = free.use("main", `machine:${STUDIO}`);
-    await free.card();
-    free.service.host.onPersonMessage("main", "“Mac Studio”");
-    await vi.waitFor(() => expect(free.open("main")).toHaveLength(0));
-    await expect(mac).resolves.toBe("runs");
+    for (const [name, message] of [["Mac Studio", "“Mac Studio”"], ["MacBook", "Use MacBook"]] as const) {
+      const free = setUp();
+      free.state.studioName = name;
+      const mac = free.use("main", `machine:${STUDIO}`);
+      await free.card();
+      free.service.host.onPersonMessage("main", message);
+      await vi.waitFor(() => expect(free.open("main")).toHaveLength(0));
+      await expect(mac).resolves.toBe("runs");
+    }
   });
 
   it("a picked computer that is off or gone asks for another place once, and only for the pick itself", async () => {

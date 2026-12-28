@@ -1669,7 +1669,12 @@ export const SYNC_ROSTER_CHAT_PAGE_MAX = 500;
 export type SyncRosterChatsRequestPayload = {
   projectId: string;
   before?: { lastActivityAt: string | null; id: string } | null;
+  /** Up to SYNC_ROSTER_CHAT_PAGE_MAX named chats. Exact matches only by default. */
   ids?: string[];
+  /** For an ids lookup, append up to SYNC_ROSTER_CHAT_PAGE_MAX distinct
+   * ancestor summaries from the same project. Best effort, no cursor.
+   * Older hosts may return just the requested chats. */
+  includeAncestors?: boolean;
   limit?: number;
 };
 

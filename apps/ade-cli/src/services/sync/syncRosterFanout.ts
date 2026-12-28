@@ -6,6 +6,7 @@ import type {
   AgentChatEventEnvelope,
   SyncRosterChat,
   SyncRosterChatsPayload,
+  SyncRosterChatsRequestPayload,
   SyncRosterDeltaPayload,
   SyncRosterProject,
   SyncRosterProjectPatch,
@@ -105,6 +106,7 @@ export const ROSTER_CHAT_PAGE_REUSE_MS = 1_000;
  * column. Follow every surviving link once, even on a cycle. */
 function includeRosterAncestors(
   ids: Set<string>, byId: ReadonlyMap<string, SyncRosterChat>, alreadySent?: ReadonlySet<string>,
+  maxParents = Infinity,
 ): SyncRosterChat[] {
   const parents: SyncRosterChat[] = [];
   // Set iteration visits newly inserted ancestors too.
@@ -118,6 +120,7 @@ function includeRosterAncestors(
       if (!parent) continue;
       ids.add(parentId);
       parents.push(parent);
+      if (parents.length >= maxParents) return parents;
     }
   }
   return parents;
@@ -205,12 +208,12 @@ function compareChatRecency(
 /**
  * One `roster_chats_request` answer from a built roster: the chats the head
  * rows leave out, most recent first, after `before`; or the chats named by
- * `ids`. A page also carries the parents of its rows that are not head rows,
- * so a subagent does not show without its parent.
+ * `ids`. Cursor pages include parents outside the head rows. Exact lookups
+ * only expand parents on request and have a separate cap for those extras.
  */
 export function rosterChatsPage(
   projects: SyncRosterProject[],
-  request: { projectId?: unknown; before?: unknown; ids?: unknown; limit?: unknown } | null | undefined,
+  request: Partial<Record<keyof SyncRosterChatsRequestPayload, unknown>> | null | undefined,
 ): SyncRosterChatsPayload {
   const projectId = typeof request?.projectId === "string" ? request.projectId.trim() : "";
   const project = projectId ? projects.find((entry) => entry.projectId === projectId) : undefined;
@@ -224,7 +227,9 @@ export function rosterChatsPage(
         .map((id) => id.trim()),
     );
     const chats = project.chats.filter((chat) => wanted.has(chat.id));
-    const parents = includeRosterAncestors(wanted, new Map(project.chats.map((chat) => [chat.id, chat])));
+    if (request.includeAncestors !== true) return { projectId, chats, hasMore: false, total };
+    const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
+    const parents = includeRosterAncestors(wanted, byId, undefined, SYNC_ROSTER_CHAT_PAGE_MAX);
     return { projectId, chats: [...chats, ...parents], hasMore: false, total };
   }
   const limitValue = typeof request?.limit === "number" && Number.isFinite(request.limit) ? Math.floor(request.limit) : SYNC_ROSTER_CHAT_PAGE_DEFAULT;

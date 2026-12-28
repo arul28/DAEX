@@ -181,7 +181,7 @@ type OpenAsk = {
   close?: ((saved: ResolvedDevicePick) => void) | null;
 };
 /** `askers`: who asked, so a pick made after the card closed still reaches them. */
-type Hold = DevicePickHold & { until: number; askers: Map<string, Asker> };
+type Hold = DevicePickHold & { until: number; askers: Map<string, Asker>; pendingChoice?: Promise<void> };
 
 export function createDevicePickService(deps: DevicePickServiceDeps) {
   const now = deps.now ?? Date.now;
@@ -563,6 +563,9 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const target = normalizeDevicePlace(input.target, store.selfKey()) ?? input.target;
     const root = store.rootOf(chatSessionId);
     const key = keyOf(root, kind);
+    // A helper can start in the same turn as the person's new choice.
+    const pending = holds.get(key)?.pendingChoice;
+    if (pending) await pending;
     const held = heldAnswer(root, kind);
     const activeAsk = open.get(key) ?? null;
     const restoredCard = activeAsk ? null : openCard(root, kind);
@@ -870,6 +873,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const target = targetOf(sessionId, kind);
     const root = store.rootOf(sessionId);
     const key = keyOf(root, kind);
+    const pending = holds.get(key)?.pendingChoice;
+    if (pending) await pending;
     const held = heldAnswer(root, kind);
     if (held) return heldOutcome(kind, held.state);
     const before = store.resolve(target);
@@ -909,6 +914,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const place = placeOfSource(kind, source);
     if (!place) return;
     const automation = await chats.isAutomationRun(sessionId).catch(() => false);
+    const pending = !automation && holds.get(keyOf(store.rootOf(sessionId), kind))?.pendingChoice;
+    if (pending) await pending;
     const held = automation ? null : heldAnswer(store.rootOf(sessionId), kind);
     if (held) throw refusal(heldOutcome(kind, held.state));
     const pick = store.resolve(targetOf(sessionId, kind));
@@ -994,6 +1001,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     for (const kind of DEVICE_PICK_KINDS) {
       const key = keyOf(root, kind);
       const held = heldAnswer(root, kind);
+      // A newer message supersedes any name lookup still in flight.
+      if (held) delete held.pendingChoice;
       const target: DevicePickTarget = { kind, chatSessionId: sessionId, laneId: chats.laneOf(sessionId) };
       const last = lastAsked.get(key);
       const recent = last && now() - last.at < TYPED_AFTER_CLOSE_MS ? last : null;
@@ -1010,15 +1019,40 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       const said = choices && typed ? choices.find((entry) => entry.option.id === typed.optionId) : null;
       // A refusal is shared with helpers. Discussing it or quoting an old
       // order must not reopen the picker or restore a wider paid choice.
-      if (held?.state === "no" && !orderedKey && !said && !requestsDevicePickRetry(text)) continue;
-      clearHold(root, kind);
-      settled.delete(key);
-      // A declined card cannot supply a price for a later typed request.
-      // Let the next use confirm the current price with a fresh card.
-      if (held?.state === "no") {
-        lastAsked.delete(key);
-        if (said?.option.requiresSpendConsent) continue;
+      const release = () => {
+        clearHold(root, kind);
+        settled.delete(key);
+        if (held?.state === "no") lastAsked.delete(key);
+      };
+      if (held?.state === "no" && said && typed) {
+        // A declined price never authorizes a later purchase. The next
+        // use must ask again at the current price.
+        if (said.option.requiresSpendConsent || said.priceKey !== null) {
+          named.push(release);
+          continue;
+        }
+        // A saved label can outlive the computer's name. Only lift the
+        // refusal if the same words still uniquely select the same place.
+        named.push(() => {
+          const check: Promise<void> = deps.places(target, { fresh: true }).then((places) => {
+            if (held.pendingChoice !== check || holds.get(key) !== held
+              || store.rootOf(sessionId) !== root || chats.laneOf(sessionId) !== target.laneId) return;
+            const fresh = readTypedDevicePick(text, typedOptions(places.map((entry) => entry.option), false), { requireName: !recent });
+            const current = fresh && places.find((entry) => entry.option.id === fresh.optionId);
+            if (!current || current.option.unavailable || current.option.requiresSpendConsent || current.priceKey !== null
+              || !sameDevicePlace(current.place, said.place)) return;
+            const saved = savePick(target, current, typed.scope ?? defaultDevicePickScope(kind, Boolean(target.laneId)));
+            release();
+            noteUse(target, saved, { fresh: true });
+            tellAskers(held, saved, kind);
+          }).catch((error: unknown) => deps.warn("device_pick.typed_order_failed", { error: error instanceof Error ? error.message : String(error) }))
+            .finally(() => { if (held.pendingChoice === check) delete held.pendingChoice; });
+          held.pendingChoice = check;
+        });
+        continue;
       }
+      if (held?.state === "no" && !orderedKey && !requestsDevicePickRetry(text)) continue;
+      release();
       const card = openCard(root, kind);
       if (card) {
         const typed = readTypedDevicePick(text, typedOptions(card.card.options, !elsewhere));

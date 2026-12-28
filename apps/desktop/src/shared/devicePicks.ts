@@ -509,9 +509,12 @@ function matchDevicePick(message: string, usable: readonly TypedPickOption[], re
   }
   const clauses = text.split(/[.,;:!\n]+/).map(words);
   const ordered = usable.filter((option) => clauses.some((clause) => ordersPlace(clause, option)));
-  if (ordered.length === 1 && /\b(?:and|but|or)\b/.test(text)) {
-    const rest = text.split(/\b(?:and|but|or)\b/).slice(1).map(words);
-    if (usable.some((option) => option !== ordered[0] && rest.some((clause) => ordersPlace(clause, option)))) return null;
+  if (ordered.length === 1) {
+    // In "use A for builds and B for tests" the verb applies to both.
+    // An implied verb may veto a pick, never grant one.
+    const parts = text.split(/\b(?:and|but|or)\b|[.,;:!\n]+/).map(words);
+    if (parts.length > 1 && usable.some((option) => option !== ordered[0]
+      && parts.some((part) => ordersPlace(part, option) || ordersPlace(["use", ...part], option)))) return null;
   }
   if (ordered.length) return ordered.length === 1 ? { optionId: ordered[0]!.id, scope } : null;
   // Long after a refusal, require an order (above) or an exact label.
@@ -557,18 +560,27 @@ export function isTypedNo(message: string): boolean {
 /** Discussion of a prior choice isn't an answer, including when a quoted
  * instruction would be a complete answer on its own. Check before plain()
  * removes apostrophes and the order parser splits the message into clauses. */
-function discussesDevicePick(message: string): boolean {
+function quotesDevicePick(message: string): boolean {
   return /(?:^|\s)>/.test(message)
-    || /["“”‘`]|(?:^|\s)'[^'\n]+'/.test(message)
+    || /["“”‘`]|(?:^|\s)'[^'\n]+'/.test(message);
+}
+
+function discussesDevicePick(message: string): boolean {
+  return quotesDevicePick(message)
     || /\b(?:said|told|says?|declined?|rejected?|refused?|didnt|wasnt|already asked)\b/.test(plain(message));
 }
 
 /** A retry only releases the hold. It cannot approve a place or price. */
 export function requestsDevicePickRetry(message: string): boolean {
-  if (discussesDevicePick(message)) return false;
-  const text = plain(message);
+  // Keep quotations intact, but let a new sentence explicitly reopen
+  // the picker after the person explains a previous refusal.
+  if (quotesDevicePick(message)) return false;
+  const text = plain(message).replace(/^i said no[.!]+\s+/, "");
   if (NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return false;
-  return text.split(/[.!?,？\n]+/).some((part) => {
+  const requests = text.split(/[.!?？\n]+/)
+    .filter((sentence) => !discussesDevicePick(sentence))
+    .flatMap((sentence) => sentence.split(","));
+  return requests.some((part) => {
     const request = part.trim().replace(/^(?:(?:please|go ahead and|can you|could you|ok|okay|yes|just)\s+)+/, "");
     return /^(?:show|open|reopen) (?:me )?(?:the )?(?:picker|card|dialog)\b/.test(request)
       || /^(?:try again|retry|go ahead|proceed)(?: please| now)?$/.test(request)
