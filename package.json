@@ -9,7 +9,7 @@
     "apps/webhook-relay"
   ],
   "devDependencies": {
-    "@vitest/runner": "4.1.10",
+    "@vitest/runner": "4.1.11",
     "@vitest/snapshot": "4.1.10",
     "@vitest/spy": "4.1.10",
     "typescript-native": "npm:typescript@7.1.2"
