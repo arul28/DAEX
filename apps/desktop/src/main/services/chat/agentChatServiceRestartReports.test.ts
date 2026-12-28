@@ -15,10 +15,13 @@ import {
   readPersistedChatState,
   storedWakeup,
   tmpRoot,
+  waitForFakeTimers,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
 import { gzipSync } from "node:zlib";
 import * as transcript from "./chatTranscriptFileRead";
+import { LEAD_WAKE_BATCH_HOLD_MS } from "./parentWakeBatcher";
+import { STALE_RUNNING_SESSION_RESCAN_DELAY_MS } from "../sessions/sessionService";
 import {
   BACKGROUND_WORK_LOST_RESUME_REASON,
   MAX_CONSECUTIVE_RESTART_RESUMES,
@@ -618,13 +621,38 @@ describe("a restart that cuts off a managed subagent", () => {
       expect(run.wakes(second.events)).toBe(0);
     });
 
-    it("tells a Lead of its paused children in one wake", async () => {
+    it("tells a Lead of its paused children in one wake per recovery sweep", async () => {
       const run = await cutOff({ children: 30, lead: true });
       run.host.paused = true;
       await run.stop(run.before);
       run.provider.turn = "finish";
       const { events } = await run.start(false, true);
-      await settle(300_000);
+      // Transcript reads use real I/O, but the yield between children uses the fake
+      // clock. Keep the gathering window open until each sweep has delivered its cards.
+      const waitForResults = (count: number, steps: number) => waitForFakeTimers(async () => {
+        await filesIdle();
+        const children = new Set(events.flatMap(({ sessionId, event }) =>
+          sessionId === run.parentId && event.type === "subagent_result" ? [event.agentId] : []));
+        expect(children.size).toBe(count);
+      }, { realYield: true, stepMs: 1, steps });
+
+      const startupDelay = 3_000;
+      await vi.advanceTimersByTimeAsync(startupDelay);
+      const firstSweepStartedAt = Date.now();
+      await waitForResults(25, 2_000);
+      await vi.advanceTimersByTimeAsync(LEAD_WAKE_BATCH_HOLD_MS);
+      await filesIdle();
+      await vi.advanceTimersByTimeAsync(100);
+      await filesIdle();
+      expect(run.wakes(events)).toBe(1);
+      expect(run.reports(events)).toHaveLength(25);
+
+      // The rescan timer starts when the first sweep finishes. Skip only to
+      // its earliest start, then step through the remaining reads as above.
+      const rescanDelay = Math.max(0, STALE_RUNNING_SESSION_RESCAN_DELAY_MS + 5_000 - startupDelay);
+      await vi.advanceTimersByTimeAsync(Math.max(0, firstSweepStartedAt + rescanDelay - Date.now()));
+      await waitForResults(30, 4_000);
+      await settle(60_000);
       expect(run.reports(events).sort()).toEqual(run.children.map((_, index) => `${index}:stopped`).sort());
       expect(childTurns(run, events)).toBe(0);
       // The startup sweep recovers 25, and the other 5 two minutes later.
