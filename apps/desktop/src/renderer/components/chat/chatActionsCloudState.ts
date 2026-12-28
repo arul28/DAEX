@@ -486,9 +486,13 @@ export function resolveSavedChatSummary(args: {
     // particular, never attach a saved position to an older held list.
     const { scheduledWork, scheduledWorkCoverage, ...other } = saved.fields;
     fill(other);
-    if (scheduledWork && (next.scheduledWork == null
-      || (scheduledWorkCoverage?.throughSequence ?? -1) > (next.scheduledWorkCoverage?.throughSequence ?? -1))) {
+    const held = next.scheduledWorkCoverage;
+    const newer = scheduledWorkCoverage && (!held || scheduledWorkCoverage.changedAt > held.changedAt
+      || (scheduledWorkCoverage.changedAt === held.changedAt
+        && (scheduledWorkCoverage.throughSequence ?? -1) > (held.throughSequence ?? -1)));
+    if (scheduledWork && (next.scheduledWork == null || newer)) {
       next.scheduledWork = scheduledWork;
+      next.scheduledWorkPaused = saved.fields.scheduledWorkPaused;
       next.scheduledWorkCoverage = scheduledWorkCoverage;
     }
   }

@@ -196,20 +196,29 @@ export function mergeManagedScheduledWorkSnapshots(
   // Older hosts lack the position. A delivered one-shot action has a unique
   // ID, so an inventory still waiting for that action predates its delivery.
   // Provider timers and crons can reuse IDs and cannot prove that ordering.
-  const delivery = throughSequence == null && managed.size > 0
-    ? rows.find((row) => row.durable && row.origin === "action" && isFiredOneShotWakeup(row)
-      && managed.get(row.id)?.status === "scheduled")
-    : undefined;
-  const deliveredAt = delivery ? Date.parse(delivery.firedAt ?? delivery.lastRunAt ?? delivery.updatedAt) : null;
+  let deliveredAt = Infinity;
+  if (!coverage && managed.size > 0) {
+    for (const row of rows) {
+      if (!row.durable || row.origin !== "action" || !isFiredOneShotWakeup(row)
+        || managed.get(row.id)?.status !== "scheduled") continue;
+      const time = Date.parse(row.firedAt ?? row.lastRunAt ?? row.updatedAt);
+      if (Number.isFinite(time)) deliveredAt = Math.min(deliveredAt, time);
+    }
+  }
   const afterInventory = (row: ChatScheduledWorkSnapshot) => row.durable === true && (
     throughSequence != null
       ? row.sequence != null && row.sequence > throughSequence
-      : deliveredAt != null && Date.parse(row.updatedAt) >= deliveredAt
+      : coverage ? !managed.has(row.id) && Date.parse(row.updatedAt) > coverage.changedAt
+        : Date.parse(row.updatedAt) >= deliveredAt
   );
   // The scheduler can cancel work while the chat is unloaded, even after
   // the last persisted event. A later reuse of the same ID starts a new row.
   const removed = (row: ChatScheduledWorkSnapshot) => {
     if (!coverage) return managed.size > 0 && !afterInventory(row);
+    // Action events follow a successful scheduler write, so a complete
+    // inventory still settles them after terminal history expires. Provider
+    // events can precede a failed mirror write and need an explicit end.
+    if (row.origin === "action" && coverage.complete && !afterInventory(row)) return true;
     const end = coverage.endedAt[row.id];
     return typeof end === "number" && end >= Date.parse(row.updatedAt);
   };
@@ -234,6 +243,7 @@ export function mergeManagedScheduledWorkSnapshots(
       // Cancel only on the same schedule, never on a replacement.
       if (SCHEDULED_WORK_PENDING_STATUSES.has(event.status)
         && event.kind === item.kind && event.cron === item.cron
+        && (event.prompt == null || event.prompt.trim() === item.prompt.trim())
         && (event.kind === "cron" || event.nextRunAt === item.nextRunAt)) {
         event.createdAt = item.createdAt;
         event.cancellable = item.cancellable;

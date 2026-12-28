@@ -4557,10 +4557,15 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   scheduledWorkPaused?: boolean;
   /** KV-backed durable schedules. This is the management source of truth. */
   scheduledWork?: AgentChatScheduledWorkItem[];
-  /** Read with scheduledWork. A provider can announce a timer before it
-   * reaches the scheduler, so only a recorded end removes a missing timer. */
+  /** Read with scheduledWork. Only scheduler-created actions are guaranteed
+   * to be present before their transcript announcement. */
   scheduledWorkCoverage?: {
+    /** Omitted while unloaded, when the persisted transcript cursor can lag. */
     throughSequence?: number;
+    /** False when the device cache had to omit active timers. */
+    complete: boolean;
+    /** Host clock at scheduler startup or the latest transition in this chat. */
+    changedAt: number;
     /** Host time in milliseconds, keyed by timer ID, from retained scheduler history. */
     endedAt: Record<string, number>;
   };

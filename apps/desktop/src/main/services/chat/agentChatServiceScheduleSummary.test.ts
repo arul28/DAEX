@@ -117,6 +117,32 @@ describe("Chat Actions schedule and transcript arriving out of order", () => {
     }
   });
 
+  it("keeps an unloaded cancellation after scheduler history expires and respects an unloaded pause", async () => {
+    const { service, sessionId, events, arm, db } = await openChat();
+    const cancelled = await arm();
+    const paused = await arm();
+    service.forceDisposeAll();
+    const restarted = createService({ db }).service;
+    try {
+      await restarted.cancelScheduledWork({ sessionId, scheduleId: cancelled.item.id });
+      await restarted.setScheduledWorkItemPaused({ sessionId, scheduleId: paused.item.id, paused: true });
+    } finally {
+      restarted.forceDisposeAll();
+    }
+
+    vi.setSystemTime(SCHEDULE_TEST_START + 8 * 86_400_000);
+    const later = createService({ db }).service;
+    try {
+      await later.listScheduledWork({ sessionId });
+      const after = await later.getSessionSummary(sessionId);
+      expect(after?.scheduledWorkCoverage?.endedAt).toEqual({});
+      expect(mergeManagedScheduledWorkSnapshots(events, after?.scheduledWork, after?.scheduledWorkCoverage))
+        .toMatchObject([{ id: paused.item.id, status: "paused" }]);
+    } finally {
+      later.forceDisposeAll();
+    }
+  });
+
   it("keeps the last timer cancelled when the transcript has not received its cancellation yet", async () => {
     const { service, sessionId, events, arm } = await openChat();
     try {

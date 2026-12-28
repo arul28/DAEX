@@ -82,23 +82,33 @@ export function savedSummaryOf(summary: AgentChatSessionSummary): string | null 
   }
   const work = summary.scheduledWork ?? [];
   if (work.length === 0 && Object.keys(fields).length === 0) return null;
-  // Keep the end records only if they fit. An omitted timer is never
-  // evidence of cancellation, even when not one active row fits.
+  // Fit active rows first. Reserve space for the longer "false" flag so
+  // even a cache with zero rows can distinguish clipping from an empty list.
+  const coverage = summary.scheduledWorkCoverage;
+  if (coverage) fields.scheduledWorkCoverage = { ...coverage, complete: false, endedAt: {} };
   const header = () => JSON.stringify({ fields, ...(goalCut ? { goalCut } : {}) } satisfies Omit<StoredSummary, "work">);
   let rest = header();
-  if (rest.length + 10 > MAX_PART_CHARS && summary.scheduledWorkCoverage) {
-    fields.scheduledWorkCoverage = { throughSequence: summary.scheduledWorkCoverage.throughSequence, endedAt: {} };
-    rest = header();
-  }
   if (rest.length + 10 > MAX_PART_CHARS) return null;
   const texts = textsWithin(fromTheEnd(work), MAX_PART_CHARS - rest.length - 10, (item) => ({
     ...item, title: cutSavedText(item.title), prompt: cutSavedText(item.prompt),
     ...(item.reason ? { reason: cutSavedText(item.reason) } : {}),
     ...(item.outcomeSummary ? { outcomeSummary: cutSavedText(item.outcomeSummary) } : {}),
   })).reverse();
-  // Legacy hosts use a non-empty list as a complete inventory. A prefix
-  // would suppress the rest of the transcript, so fall back to events.
-  if (texts.length < work.length && !summary.scheduledWorkCoverage) texts.length = 0;
+  if (coverage) {
+    let room = MAX_PART_CHARS - rest.length - 10 - texts.reduce((sum, text) => sum + text.length + 1, 0);
+    const endedAt: Record<string, number> = Object.create(null);
+    for (const [id, end] of Object.entries(coverage.endedAt).sort((a, b) => b[1] - a[1])) {
+      const size = JSON.stringify(id).length + 2 + String(end).length;
+      if (size > room) continue;
+      endedAt[id] = end;
+      room -= size;
+    }
+    fields.scheduledWorkCoverage = { ...coverage, complete: coverage.complete && texts.length === work.length, endedAt };
+    rest = header();
+  } else if (texts.length < work.length) {
+    // Legacy hosts use a non-empty list as a complete inventory.
+    texts.length = 0;
+  }
   return `{"work":[${texts.join(",")}],${rest.slice(1)}`;
 }
 

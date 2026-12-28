@@ -117,11 +117,11 @@ describe("chatActionsCache", () => {
     }));
     const events = work.map((item, index) => ({
       sessionId: item.sessionId, timestamp: createdAt, sequence: index + 1,
-      event: { type: "scheduled_work_update" as const, ...item },
+      event: { type: "scheduled_work_update" as const, origin: "action" as const, ...item },
     }));
     const value = {
       ...summary("Check the build"), scheduledWork: work,
-      scheduledWorkCoverage: { throughSequence: events.length, endedAt: {} },
+      scheduledWorkCoverage: { throughSequence: events.length, complete: true, changedAt: Date.parse(createdAt), endedAt: {} },
     };
     await cache.answered("chat", 100, value);
     const saved = (await cache.readSavedChatPart("user-a", "chat", "summary"))!.fields;
@@ -133,6 +133,19 @@ describe("chatActionsCache", () => {
     const clipped = (await cache.readSavedChatPart("user-a", "chat", "summary"))!.fields;
     expect(clipped.scheduledWork).toEqual([]);
     expect(mergeManagedScheduledWorkSnapshots(events, clipped.scheduledWork, clipped.scheduledWorkCoverage)).toHaveLength(work.length);
+
+    // A chat with a long cancellation history still keeps the active row
+    // and the newest ends when the two together exceed the device budget.
+    const endedAt = Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`action:${"z".repeat(75)}${i}`, i]));
+    await cache.answered("chat", 300, {
+      ...value, scheduledWork: [work[0]!], scheduledWorkCoverage: { ...value.scheduledWorkCoverage, endedAt },
+    });
+    const full = (await cache.readSavedChatPart("user-a", "chat", "summary"))!.fields;
+    expect(full.scheduledWork).toEqual([work[0]]);
+    expect(full.scheduledWorkCoverage?.complete).toBe(true);
+    const ends = Object.values(full.scheduledWorkCoverage!.endedAt);
+    expect(ends).toContain(399);
+    expect(ends).not.toContain(0);
   });
 
   it("keeps the size limit over the records of every window, oldest use first", async () => {

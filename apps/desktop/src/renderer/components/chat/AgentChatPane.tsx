@@ -829,7 +829,8 @@ import {
 import { shouldShowClaudeCacheTtl } from "../../lib/claudeCacheTtl";
 import {
   invalidateAgentChatSessionListCache,
-  listAgentChatSessionsCached,
+  listAgentChatSessionsRead,
+  nextChatReadSequence,
 } from "../../lib/agentChatSessionListCache";
 import { getAgentChatSlashCommandsCached, peekAgentChatSlashCommandsCache } from "../../lib/agentChatSlashCommandsCache";
 import {
@@ -8001,10 +8002,10 @@ function AgentChatPaneContent({
   );
   const listReadRef = useRef(listRead);
   listReadRef.current = listRead;
-  const listReadSeqRef = useRef(0);
+  const answeredLaneReadRef = useRef<{ laneId: string; pinKey?: string; seq: number } | null>(null);
   /** Taken when a summary or proof read starts. `seq` is the order in which they start. */
   const beginListRead = useCallback(() => ({
-    ...listReadRef.current, seq: ++listReadSeqRef.current, atMs: Date.now(), account: accountReadStamp(),
+    ...listReadRef.current, seq: nextChatReadSequence(), atMs: Date.now(), account: accountReadStamp(),
   }), []);
   const answeredSummaryReadRef = useRef<{ sessionId: string; seq: number } | null>(null);
   /**
@@ -11668,7 +11669,7 @@ function AgentChatPaneContent({
     return true;
   }, []);
 
-  const lockedSummaryInFlightRef = useRef<{ sessionId: string; pinKey: string | null; generation: number; forced: boolean; promise: Promise<AgentChatSessionSummary | null> } | null>(null);
+  const lockedSummaryInFlightRef = useRef<{ sessionId: string; pinKey: string | null; generation: number; promise: Promise<AgentChatSessionSummary | null> } | null>(null);
   const runLockedSessionSummaryRead = useCallback(async (options?: { force?: boolean }) => {
     if (!lockSessionId) {
       setSessions(keepEmptyArray);
@@ -11760,21 +11761,21 @@ function AgentChatPaneContent({
     setSelectedSessionId(lockSessionId);
     return summary;
   }, [beginListRead, initialSessionSummary, lockSessionId, noteLiveSummary, resetLockedSummaryRetry, scheduleLockedSummaryRetry, setSelectedSessionId, takeSummaryRead]);
-  const refreshLockedSessionSummary = useCallback((options?: { force?: boolean; afterScheduleChange?: boolean }) => {
+  const refreshLockedSessionSummary = useCallback((options?: { force?: boolean }) => {
     if (!lockSessionId || launchAwaitingSessionRef.current) return runLockedSessionSummaryRead(options);
     const pinKey = chatRuntimePinRef.current?.key ?? null;
     const { generation } = listReadRef.current;
     const inFlight = lockedSummaryInFlightRef.current;
     // Even a forced read started before a schedule notification can describe
     // the old timer. Start a fresh read and let takeSummaryRead order replies.
-    if (!options?.afterScheduleChange && inFlight?.sessionId === lockSessionId && inFlight.pinKey === pinKey
-      && inFlight.generation === generation && (!options?.force || inFlight.forced)) {
+    if (!options?.force && inFlight?.sessionId === lockSessionId && inFlight.pinKey === pinKey
+      && inFlight.generation === generation) {
       return inFlight.promise;
     }
     const promise = runLockedSessionSummaryRead(options).finally(() => {
       if (lockedSummaryInFlightRef.current?.promise === promise) lockedSummaryInFlightRef.current = null;
     });
-    lockedSummaryInFlightRef.current = { sessionId: lockSessionId, pinKey, generation, forced: Boolean(options?.force), promise };
+    lockedSummaryInFlightRef.current = { sessionId: lockSessionId, pinKey, generation, promise };
     return promise;
   }, [lockSessionId, runLockedSessionSummaryRead]);
   const refreshLockedSessionSummaryRef = useRef(refreshLockedSessionSummary);
@@ -11791,7 +11792,7 @@ function AgentChatPaneContent({
     };
   }, [lockSessionId, resetLockedSummaryRetry]);
 
-  const refreshSessions = useCallback(async (options?: { force?: boolean; afterScheduleChange?: boolean }) => {
+  const refreshSessions = useCallback(async (options?: { force?: boolean }) => {
     if (lockedSingleSessionMode && lockSessionId) {
       await refreshLockedSessionSummary(options);
       return;
@@ -11828,28 +11829,33 @@ function AgentChatPaneContent({
 
     // The lane's chats live on the chat's machine.
     const read = beginListRead();
-    const allRows = await listAgentChatSessionsCached(
-      { laneId },
-      options?.force ? { force: true } : undefined,
-      chatRuntimePinRef.current,
-    );
-    const rows = allRows.filter((session) => !session.archivedAt);
-    // Local and remote reads can both finish out of order. Only saving a
-    // copy for an away computer depends on read.tracked.
+    const pin = chatRuntimePinRef.current;
+    const { rows: allRows, seq } = await listAgentChatSessionsRead({ laneId }, options, pin);
+    if (laneIdRef.current !== laneId || pin?.key !== chatRuntimePinRef.current?.key || !isAccountReadCurrent(read.account)) return;
+    const last = answeredLaneReadRef.current;
+    if (last?.laneId === laneId && last.pinKey === pin?.key && seq < last.seq) return;
+    answeredLaneReadRef.current = { laneId, pinKey: pin?.key, seq };
+    // A newer single-chat answer supersedes only that row. The lane read
+    // can still carry new siblings, archives and a pending selection.
     const openId = selectedSessionIdRef.current;
-    const openRow = rows.find((row) => row.sessionId === openId);
-    if (openId && !takeSummaryRead(openId, read, openRow != null && options?.force === true)) return;
-    if (openRow && options?.force) noteLiveSummary(openRow, read);
+    const openRow = allRows.find((row) => row.sessionId === openId && !row.archivedAt);
+    const keepOpen = openId && !takeSummaryRead(openId, { seq }, openRow != null);
+    if (!keepOpen && openRow && options?.force) noteLiveSummary(openRow, read);
+    const rows = allRows.filter((row) => !row.archivedAt && !(keepOpen && row.sessionId === openId));
     const nextArchived = sortSessionSummariesByRecency(
-      allRows.filter((session) => Boolean(session.archivedAt)),
+      allRows.filter((row) => row.archivedAt && !(keepOpen && row.sessionId === openId)),
       localTouchBySessionRef.current,
     );
     // This list is re-read on every session change anywhere in the lane. An
     // unchanged list must keep its identity: a new array re-renders the whole
     // pane, composer included.
     setArchivedSessions((prev) => reuseStructurallyEqualArray(nextArchived, prev));
-    const nextRows = sortSessionSummariesByRecency(rows, localTouchBySessionRef.current);
-    setSessions((prev) => reuseStructurallyEqualArray(nextRows, prev));
+    const withHeldRow = (held: AgentChatSessionSummary[]) => {
+      const current = keepOpen && held.find((row) => row.sessionId === openId);
+      return sortSessionSummariesByRecency(current ? [...rows, current] : rows, localTouchBySessionRef.current);
+    };
+    const nextRows = withHeldRow(sessionsRef.current);
+    setSessions((prev) => reuseStructurallyEqualArray(keepOpen ? withHeldRow(prev) : nextRows, prev));
     const retainedSessionIds = buildRetainedChatSessionIds({
       rows: nextRows,
       selectedSessionId: selectedSessionIdRef.current,
@@ -11966,6 +11972,7 @@ function AgentChatPaneContent({
     const chatMachineUnreachable = listMachine?.kind === "remote" && remoteConnectionMarkNow(listMachine.targetId) === "";
     setSelectedSessionId((current) => {
       const pendingSelectedSessionId = pendingSelectedSessionIdRef.current;
+      if (keepOpen && current === openId && !pendingSelectedSessionId) return current;
       const nextSelectedSessionId = resolveNextSelectedSessionId({
         chatMachineUnreachable,
         rows: nextRows,
@@ -15114,7 +15121,7 @@ function AgentChatPaneContent({
       refreshSessionsTimerRef.current = null;
       const force = forceScheduleReadRef.current;
       forceScheduleReadRef.current = false;
-      void refreshSessions({ force, afterScheduleChange: force }).catch(() => {});
+      void refreshSessions({ force }).catch(() => {});
     }, 120);
   }, [refreshSessions]);
 
@@ -15168,6 +15175,14 @@ function AgentChatPaneContent({
       if (timer != null) window.clearTimeout(timer);
     };
   }, [isTileVisible, renderedSessionId, selectedChatCold]);
+
+  const refreshAfterScheduleChange = (sessionId: string) => {
+    // Older reads must not undo the confirmed mutation before refresh.
+    takeSummaryRead(sessionId, beginListRead(), true);
+    invalidateCurrentChatSessionList();
+    forceScheduleReadRef.current = true;
+    scheduleSessionsRefresh();
+  };
 
   const patchSessionSummary = useCallback((
     sessionId: string,
@@ -28127,7 +28142,7 @@ function AgentChatPaneContent({
         ), async (pin) => {
           const result = await agentChatApiRef.current.setScheduledWorkPaused({ sessionId: selectedSessionId, paused }, pin);
           patchSessionSummary(selectedSessionId, { scheduledWorkPaused: result.paused, nextWakeAt: result.nextWakeAt });
-          scheduleSessionsRefresh();
+          refreshAfterScheduleChange(selectedSessionId);
         });
       } : undefined}
       onCancelScheduledWork={selectedSessionId ? (schedule) => {
@@ -28143,12 +28158,22 @@ function AgentChatPaneContent({
             throw cancelError;
           });
           const gone = result.providerCancellationConfirmed || result.schedule.status === "cancelled";
-          patchSessionSummary(selectedSessionId, ({ scheduledWork = [] }) => ({
+          // Use the host event timestamp so a different client clock cannot
+          // mask a later provider timer reusing the same ID.
+          const lastUpdate = selectedEvents.findLast(({ event }) => event.type === "scheduled_work_update" && event.id === schedule.id);
+          const endedAt = Date.parse(lastUpdate?.timestamp ?? schedule.updatedAt);
+          patchSessionSummary(selectedSessionId, ({ scheduledWork = [], scheduledWorkCoverage }) => ({
+            ...(gone && scheduledWorkCoverage && Number.isFinite(endedAt) ? {
+              scheduledWorkCoverage: {
+                ...scheduledWorkCoverage,
+                endedAt: { ...scheduledWorkCoverage.endedAt, [schedule.id]: endedAt },
+              },
+            } : {}),
             scheduledWork: gone
               ? scheduledWork.filter((item) => item.id !== schedule.id)
               : scheduledWork.map((item) => (item.id === schedule.id ? result.schedule : item)),
           }));
-          scheduleSessionsRefresh();
+          refreshAfterScheduleChange(selectedSessionId);
         });
       } : undefined}
       onStopBackgroundTask={selectedSessionId ? (snapshot) => {
