@@ -3720,19 +3720,19 @@ struct WorkChatSessionView: View, Equatable {
     subagentSnapshots.filter { $0.needsInput && !$0.hasOpenCard && workChatInfoChildSessionId($0) != nil }
   }
 
-  /// What a Lead at rest with a crew or a watch waits for. Mirrors the
-  /// desktop's `showsLeadWaiting` and `summarizeLeadCrew`.
+  /// What a Lead at rest with a real watch or waiting helper waits for. Returns
+  /// nil when truly idle so the thread follows ordinary post-message behavior
+  /// with no custom Done or "Waiting for your next message" footer.
   private var leadRestingLine: String? {
     guard !leadComputerAway else { return nil }
     if let leadWaitsLine { return leadWaitsLine }
     let threads = subagentSnapshots.filter { workChatInfoChildSessionId($0) != nil }
     let waits = threads.compactMap(\.childWaitsLine)
-    if waits.count > 1 { return "Waiting for \(waits.count) chats" }
+    if waits.count > 1 { return "Waiting on \(waits.count) helpers" }
     if let only = waits.first {
-      return only == workNextCheckWaitsLine ? "Waiting for a chat's next check" : only
+      return only == workNextCheckWaitsLine ? "Waiting for a helper's next check" : only
     }
-    guard !threads.isEmpty, !threads.contains(where: { $0.status == .failed }) else { return nil }
-    return "Waiting for your next message"
+    return nil
   }
 
   /// One quiet line above the composer while the Lead or its crew works, and at

@@ -3651,17 +3651,17 @@ func workLeadStatusLine(
   if let step, !workLeadVagueSteps.contains(step) { return step }
   // The Lead's note tells of its own turn: while only the crew works, it is from before.
   if isLeadRunning, let note = workLeadUsableNote(statusNote) { return note }
-  if crew.count > 1 { return "Working on \(crew.count) chats" }
+  if crew.count > 1 { return "\(crew.count) agents working" }
   if let only = crew.first {
-    if let note = workLeadUsableNote(only.childStatusNote) { return note }
     let title = workSubagentMeaningfulName(only)
       .replacingOccurrences(of: #"^\s*running\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
-    let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 42)
-    if name.isEmpty { return "Working on 1 chat" }
-    // A subagent's name says what it does; a thread's title only names it.
-    return workChatInfoChildSessionId(only) != nil && name.count <= 30 ? "Working on \(name)" : name
+    let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 36)
+    if let note = workLeadUsableNote(only.childStatusNote) {
+      return name.isEmpty ? note : "\(name) · \(note)"
+    }
+    return name.isEmpty ? "1 agent working" : "\(name) · working"
   }
-  return step ?? "Thinking…"
+  return step ?? "Thinking"
 }
 
 /// A Lead's live status, directly above the composer: its face and one line.
@@ -3705,12 +3705,19 @@ struct WorkLeadWorkingFooter: View {
       onOpen?()
     } label: {
       HStack(spacing: 8) {
-        LeadAvatarView(
-          lead: lead,
-          seed: seed,
-          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : atRest ? LeadAvatarAppearance(state: .waiting) : .working,
-          size: 30
-        )
+        if atRest && !needsYou {
+          Image(systemName: status.hasPrefix("Watching") || status.hasPrefix("Shipping") ? "arrow.triangle.pull" : "alarm")
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ADEColor.textMuted)
+            .frame(width: 22, height: 22)
+        } else {
+          LeadAvatarView(
+            lead: lead,
+            seed: seed,
+            appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
+            size: 30
+          )
+        }
         VStack(alignment: .leading, spacing: 1) {
           textLayout {
             Text(line)

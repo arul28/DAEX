@@ -431,7 +431,11 @@ export function canonicalSessionState(args: CanonicalSessionInputs): CanonicalSe
     // is live: a brain restart detaches every resting chat, the watch survives
     // it, and its next wake brings the chat back.
     if (chat) {
-      if (args.lastTurnFailedAt && !chatTurnLive) {
+      if (
+        args.lastTurnFailedAt
+        && !chatTurnLive
+        && isPersistedTurnFailureCurrent({ lastTurnFailedAt: args.lastTurnFailedAt, lastActivityAt: args.lastActivityAt })
+      ) {
         return { phase: "failed", badge: BADGE_BY_KIND.failed, liveness: null };
       }
       if (args.status === "detached" && !args.prWatchActive) {
@@ -449,8 +453,14 @@ export function canonicalSessionState(args: CanonicalSessionInputs): CanonicalSe
   // Chat rows keep status "running" even when a turn dies — surface the
   // persisted failure marker ahead of the calm running/ready states. A live
   // turn is exempt: the marker describes the turn that ENDED, and this one has
-  // not.
-  if (chat && args.lastTurnFailedAt && !chatTurnLive) {
+  // not. Also drop markers strictly older than `lastActivityAt` so an
+  // out-of-order remote snapshot or recovered turn never leaves a chat red.
+  if (
+    chat
+    && args.lastTurnFailedAt
+    && !chatTurnLive
+    && isPersistedTurnFailureCurrent({ lastTurnFailedAt: args.lastTurnFailedAt, lastActivityAt: args.lastActivityAt })
+  ) {
     return { phase: "failed", badge: BADGE_BY_KIND.failed, liveness: null };
   }
   // A live agent CLI whose own turn signal said the turn ended on an error

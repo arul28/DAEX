@@ -135,6 +135,8 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// The chat's next scheduled wake, from a booted host. A finished chat with a
   /// pending wake files under Waiting. Optional: older hosts omit it.
   var nextWakeAt: String? = nil
+  /// Short human-readable purpose of the next scheduled wake, when known. Optional.
+  var nextWakePurpose: String? = nil
   /// CTO/identity sessions have a dedicated surface and must not enter the
   /// ordinary project roster. The field is optional so older hosts remain
   /// decodable; clients use it to reject stale or legacy leaked rows.
@@ -1416,6 +1418,7 @@ extension RemoteRosterChat {
     session.toolUse = toolUse?.uses
     session.currentTurnStartedAt = currentTurnStartedAt
     session.nextWakeAt = nonEmptyRosterValue(nextWakeAt)
+    session.nextWakePurpose = nonEmptyRosterValue(nextWakePurpose)
     session.awaitingOwnWorkAt = nonEmptyRosterValue(awaitingOwnWorkAt)
     session.turnOpenWorkCount = turnOpenWorkCount
     // The roster says "waiting on you" without the pending item the owning

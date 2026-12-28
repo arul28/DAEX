@@ -77,19 +77,20 @@ func workLeadStatus(
   let activeCrewCount = crew?.runningCount ?? 0
   let atWork = isLeadRunning || activeCrewCount > 0
   let needsYou = phase == .needsYou || (crew?.needsYouCount ?? 0) > 0
-  // Matches desktop `summarizeLeadCrew`: `needsYou > running > failed`, so an
-  // active crew or actionable prompt outranks an older failed child.
-  let hasFailed = (phase == .failed || crew?.status == .failed) && !needsYou && !atWork
+  let hasFailed = ((phase == .failed && !interrupted) || crew?.status == .failed) && !needsYou && !atWork
+  let isWaiting = !atWork && !needsYou && !hasFailed && (
+    canonical.restingOnPrWatch
+      // A thread that only waits is not at work, and the Lead waits for it.
+      || (crew?.status == .running && activeCrewCount == 0)
+      || workScheduledWakeIsPending(workEffectiveNextWakeAt(session: session, summary: summary), now: now)
+  )
   let appearance = deriveLeadAvatarAppearance(
     isLeadRunning: isLeadRunning,
     activeCrewCount: activeCrewCount,
     needsYou: needsYou,
     hasFailed: hasFailed,
-    isWaiting: canonical.restingOnPrWatch
-      // A thread that only waits is not at work, and the Lead waits for it.
-      || (crew?.status == .running && activeCrewCount == 0)
-      || workScheduledWakeIsPending(workEffectiveNextWakeAt(session: session, summary: summary), now: now),
-    isDone: !atWork && !needsYou && !hasFailed
+    isWaiting: isWaiting,
+    isDone: !atWork && !needsYou && !hasFailed && !isWaiting
       && (phase == .ready || phase == .idle) && !interrupted && !neverPrompted
   )
   let urgency: WorkLeadUrgency
@@ -114,21 +115,55 @@ func workLeadLineAtRest(restLine: String?, statusNote: String?, asleep: Bool = f
 }
 
 /// What a chat at rest waits for on its own: a pull request it watches or its
-/// next scheduled check. Mirrors desktop `leadWaitsForLine`.
+/// next scheduled check (with purpose and local time when known).
+/// Mirrors desktop `deriveLeadPassiveWait` / `formatScheduledWakeLabel`.
 func workSessionWaitsLine(
   session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?,
   now: Date
 ) -> String? {
   if let watch = summary?.activePrWatch {
-    if watch.count > 1 { return "Waiting for \(watch.count) pull requests" }
-    return watch.githubPrNumber.map { "Waiting for PR #\($0)" } ?? "Waiting for a pull request"
+    if watch.count > 1 { return "Watching \(watch.count) PRs" }
+    return watch.githubPrNumber.map { "Watching PR #\($0)" } ?? "Watching pull request"
   }
-  guard let wakeAt = workParsedDate(workEffectiveNextWakeAt(session: session, summary: summary)), wakeAt > now else { return nil }
+  let rawNextWakeAt = workEffectiveNextWakeAt(session: session, summary: summary)
+  guard workScheduledWakeIsPending(rawNextWakeAt, now: now),
+        let wakeAt = workParsedDate(rawNextWakeAt) else { return nil }
+  let purpose = workNormalizeWakePurpose(
+    summary?.nextWakePurpose
+      ?? session.nextWakePurpose
+      ?? summary?.scheduledWork?.first(where: { $0.status == "scheduled" && $0.paused != true })?.reason
+  )
+  let timeText = wakeAt > now ? workLeadClockTime(wakeAt, now: now) : nil
+  let atClause = timeText.map { $0.hasPrefix("tomorrow ") ? $0 : "at \($0)" }
+  if let purpose, let atClause { return "\(purpose) \(atClause)" }
+  if let purpose { return purpose }
+  if let atClause { return "Next check \(atClause)" }
   return workNextCheckWaitsLine
 }
 
-let workNextCheckWaitsLine = "Waiting for its next check"
+private func workNormalizeWakePurpose(_ raw: String?) -> String? {
+  guard let trimmed = nonEmptyTrimmed(raw) else { return nil }
+  let collapsed = trimmed.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+    .trimmingCharacters(in: CharacterSet(charactersIn: ".… "))
+  guard !collapsed.isEmpty else { return nil }
+  let generic: Set<String> = ["scheduled wake", "scheduled check", "scheduled work", "wake", "wake-up", "wakeup", "check", "check again", "timer", "cron", "loop"]
+  if generic.contains(collapsed.lowercased()) { return nil }
+  return collapsed.count <= 56 ? collapsed : String(collapsed.prefix(55)) + "…"
+}
+
+private func workLeadClockTime(_ target: Date, now: Date) -> String {
+  let calendar = Calendar.current
+  let time = target.formatted(date: .omitted, time: .shortened)
+  if calendar.isDate(target, inSameDayAs: now) { return time }
+  if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+     calendar.isDate(target, inSameDayAs: tomorrow) {
+    return "tomorrow at \(time)"
+  }
+  return "\(target.formatted(.dateTime.weekday(.abbreviated))) \(time)"
+}
+
+let workNextCheckWaitsLine = "Waiting for next check"
 
 /// The status line of a Lead's row or tile: its own note while its turn runs,
 /// else the line at rest.

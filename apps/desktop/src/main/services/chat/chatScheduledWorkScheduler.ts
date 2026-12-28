@@ -490,6 +490,12 @@ export type ChatScheduledWorkScheduler = {
     globallyPaused?: boolean,
     skip?: (schedule: ChatScheduledWorkRecord) => boolean,
   ): number | null;
+  /** Earliest fire time and its human-readable reason/purpose, when known. */
+  nextWakeInfo?(
+    sessionId: string,
+    globallyPaused?: boolean,
+    skip?: (schedule: ChatScheduledWorkRecord) => boolean,
+  ): { wakeAt: number; purpose: string | null } | null;
   /** `nextWakeAt` of every session that has one, in one pass over the schedules. */
   nextWakeTimes(globallyPaused?: boolean, skip?: (schedule: ChatScheduledWorkRecord) => boolean): Map<string, number>;
   claimNativeFire(sessionId: string, turnId: string, scheduleId?: string): ChatScheduledWorkRecord | null;
@@ -2141,6 +2147,21 @@ export function createChatScheduledWorkScheduler(
         if (wakeAt != null) next = next == null ? wakeAt : Math.min(next, wakeAt);
       }
       return next;
+    },
+
+    nextWakeInfo(sessionId, globallyPaused = options.isGlobalPaused(), skip): { wakeAt: number; purpose: string | null } | null {
+      if (globallyPaused || pausedSessionIds.has(sessionId)) return null;
+      let best: { wakeAt: number; purpose: string | null } | null = null;
+      for (const schedule of schedules.values()) {
+        if (schedule.sessionId !== sessionId) continue;
+        const wakeAt = wakeTimeOf(schedule, skip);
+        if (wakeAt == null) continue;
+        if (!best || wakeAt < best.wakeAt) {
+          const reason = schedule.reason?.trim() || null;
+          best = { wakeAt, purpose: reason };
+        }
+      }
+      return best;
     },
 
     nextWakeTimes(globallyPaused = options.isGlobalPaused(), skip): Map<string, number> {

@@ -1,13 +1,14 @@
 import React, { useState } from "react";
 import { Alarm, CheckCircle, CircleDashed, Plus, XCircle } from "@phosphor-icons/react";
 import type { SessionLeadConfig } from "../../../shared/lead";
+import { leadSidebarStatusLine } from "../../../shared/leadOperationalState";
 import { leadLineAtRest } from "../../../shared/leadRestLine";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
 import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { cn } from "../ui/cn";
-import { LeadAvatar, deriveLeadAvatarState, useFreshlyDone } from "./LeadAvatar";
+import { LeadAvatar, deriveLeadAvatarState } from "./LeadAvatar";
 import type { LeadCrewSummary } from "./leadApi";
 
 export type WorkLeadShelfItem = LeadCrewSummary & {
@@ -23,22 +24,7 @@ export type WorkLeadShelfItem = LeadCrewSummary & {
 const SHELF_COLLAPSED_COUNT = 6;
 
 function leadPreviewStatusLine(item: WorkLeadShelfItem): string {
-  const prs = item.prCount > 0 ? ` · ${item.prCount} ${item.prCount === 1 ? "PR" : "PRs"}` : "";
-  if (item.needsYou) {
-    return item.activeCrewCount > 0 ? `Needs you · ${item.activeCrewCount} still working` : "Needs you";
-  }
-  if (item.isLeadRunning) {
-    const activity = item.session.activityStatus?.value === "compacting" ? "Compacting…" : "Coordinating…";
-    return item.activeCrewCount > 0 ? `${activity} · ${item.activeCrewCount} active` : activity;
-  }
-  if (item.activeCrewCount > 0) return `Monitoring · ${item.activeCrewCount} active${prs}`;
-  if (item.hasFailed) return "Attention needed · Failed";
-  if (item.isWaiting) return item.waitsFor ?? "Waiting";
-  if (item.isDone) return `Done${prs}`;
-  if (item.totalCrewCount > 0) {
-    return `${item.totalCrewCount} ${item.totalCrewCount === 1 ? "thread" : "threads"} managed`;
-  }
-  return "Idle";
+  return leadSidebarStatusLine(item, { prCount: item.prCount });
 }
 
 /** The sidebar's own color behind the mark: it cuts the mark out of the avatar and draws no edge. */
@@ -89,25 +75,28 @@ function LeadShelfBadge({ item }: { item: WorkLeadShelfItem }) {
     tone = "text-amber-400";
     mark = <span className="m-0.5 h-2.5 w-2.5 rounded-full bg-current" />;
   } else if (item.activeCrewCount > 0) {
-    label = `Working, ${item.activeCrewCount} active`;
-    tone = "text-sky-400";
+    // Keep genuine unresolved failures visible even alongside active helpers.
+    label = item.hasFailed
+      ? `Working, ${item.activeCrewCount} active, ${item.unresolvedFailedThreads.length} failed`
+      : `Working, ${item.activeCrewCount} active`;
+    tone = item.hasFailed ? "text-rose-400" : "text-sky-400";
     mark = <CrewCountRing count={item.activeCrewCount} />;
   } else if (item.isLeadRunning) {
-    label = "Working";
-    tone = "text-sky-400";
+    label = item.hasFailed ? "Working, unresolved failure" : "Working";
+    tone = item.hasFailed ? "text-rose-400" : "text-sky-400";
     mark = <CircleDashed size={BADGE_ICON_SIZE} weight="bold" aria-hidden />;
   } else if (item.hasFailed) {
     label = "Failed";
     tone = "text-rose-400";
     mark = <XCircle size={BADGE_ICON_SIZE} weight="fill" aria-hidden />;
-  } else if (item.isDone) {
-    label = "Done";
-    tone = "text-emerald-400";
-    mark = <CheckCircle size={BADGE_ICON_SIZE} weight="fill" aria-hidden />;
   } else if (item.isWaiting) {
     label = "Waiting";
     tone = "text-muted-fg/70";
     mark = <Alarm size={BADGE_ICON_SIZE} weight="regular" aria-hidden />;
+  } else if (item.isDone) {
+    label = "Done";
+    tone = "text-emerald-400";
+    mark = <CheckCircle size={BADGE_ICON_SIZE} weight="fill" aria-hidden />;
   } else {
     return null;
   }
@@ -134,13 +123,12 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
   onContextMenu,
 }: LeadShelfTileProps) {
   const title = primarySessionLabel(item.session);
-  const freshlyDone = useFreshlyDone(item.isDone, item.session.lastActivityAt);
-  const { state, mood } = deriveLeadAvatarState({ ...item, isDone: freshlyDone });
+  const { state, mood } = deriveLeadAvatarState({ ...item, isDone: false });
   const highlighted = selected || multiSelected;
   const statusLine = item.machineName
     ? `${leadPreviewStatusLine(item)} · on ${item.machineName}`
     : leadPreviewStatusLine(item);
-  // A saved copy's line is one to show already (`savedChatSession`).
+  // Last note is context only; operational state above is always authoritative.
   const note = item.isLeadRunning || item.session.cloudSavedCopy ? item.session.statusNote?.trim() || null : leadLineAtRest(item.session);
   const description = note && !statusLine.startsWith(note) ? `${statusLine} — ${note}` : statusLine;
 
