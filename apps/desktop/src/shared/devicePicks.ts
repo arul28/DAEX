@@ -169,11 +169,13 @@ export function normalizeChatDevicePicks(value: unknown): ChatDevicePicks | unde
   return Object.keys(out).length ? out : undefined;
 }
 
-/** A person's No (until they write again) or closed card (briefly), kept with the chat across restarts. */
+/** A person's No or briefly closed card, kept with the chat across restarts. */
 export type DevicePickHold = {
   state: "no" | "closed";
-  /** Epoch ms when a closed hold expires; null for No (holds until the person writes again). */
+  /** Epoch ms when a closed hold expires; null for No (until a new choice or retry). */
   until: number | null;
+  /** Only the identities a person can name again. No price or recommendation. */
+  choices?: { place: DevicePlaceId; label: string; paid: boolean }[];
 };
 
 export type ChatDevicePickHolds = Partial<Record<DevicePickKind, DevicePickHold>>;
@@ -188,7 +190,14 @@ export function readDevicePickHold(value: unknown): DevicePickHold | null {
       ? raw.until
       : null;
   if (raw.state === "closed" && until === null) return null;
-  return { state: raw.state, until };
+  const choices = raw.state === "no" && Array.isArray(raw.choices) ? raw.choices.flatMap((choice: unknown) => {
+    if (!choice || typeof choice !== "object") return [];
+    const { place, label, paid } = choice as Record<string, unknown>;
+    const id = typeof place === "string" ? normalizeDevicePlace(place, null) : null;
+    if (!id || id === DEVICE_PLACE_HERE || typeof label !== "string" || !label.trim() || typeof paid !== "boolean") return [];
+    return [{ place: id, label: label.trim(), paid }];
+  }) : [];
+  return { state: raw.state, until, ...(choices.length ? { choices } : {}) };
 }
 
 /** A chat's stored device-pick holds read back: unknown kinds and broken entries are dropped. */
@@ -437,7 +446,8 @@ function ordersPlace(clause: readonly string[], option: TypedPickOption): boolea
   const name = nameWords(option.label);
   // "Arul's Mac Studio" is also "my Mac Studio"; a place that costs credits is said in full.
   const short = option.paid ? [] : name.map((_, at) => name.slice(at));
-  const phrases = [words(option.label), name, ...short, ...placeWords(option.id)].filter((phrase) => phrase.length > 1);
+  const label = words(option.label);
+  const phrases = [label, name, ...short, ...placeWords(option.id)].filter((phrase) => phrase.length > 1);
   const startsAt = (at: number, phrase: readonly string[]) => phrase.every((word, i) => clause[at + i] !== undefined && sameWord(clause[at + i]!, word));
   const endsWell = (at: number) => at >= clause.length || AFTER_PLACE.has(clause[at]!)
     || (clause[at] === "for" && (AFTER_FOR.has(clause[at + 1] ?? "") || (clause[at + 1] === "the" && AFTER_FOR.has(clause[at + 2] ?? ""))))
@@ -448,6 +458,8 @@ function ordersPlace(clause: readonly string[], option: TypedPickOption): boolea
       if (!startsAt(at, order)) continue;
       let place = at + order.length;
       while (["the", "my", "your", "our", "a"].includes(clause[place] ?? "")) place += 1;
+      // A single-word machine name such as MacBook must match exactly.
+      if (!option.paid && option.machineKey && label.length === 1 && clause[place] === label[0] && endsWell(place + 1)) return true;
       if (phrases.some((phrase) => startsAt(place, phrase) && endsWell(place + phrase.length))) return true;
     }
     if (placeWords(option.id).includes(HERE_WORDS[0]!)
@@ -469,15 +481,23 @@ export function readTypedDevicePick(
   message: string, options: readonly TypedPickOption[], { requireName = false } = {},
 ): TypedPickAnswer | null {
   if (message.length > 2_000) return null;
-  let usable = options.filter((option) => !option.unavailable && option.id !== "check-again");
+  const usable = options.filter((option) => !option.unavailable && option.id !== "check-again");
   // Formatting the name of a free computer is common. Only unwrap the
   // label itself, never a quoted command, price or recommendation.
   const quoted = message.match(/"[^"\n]+"|“[^”\n]+”|‘[^’\n]+’|`[^`\n]+`|(?<!\w)'[^'\n]+'/);
   if (quoted) {
     const name = quoted[0].slice(1, -1);
-    usable = usable.filter((option) => !option.paid && plain(option.label) === plain(name));
-    message = message.replace(quoted[0], () => name);
+    const matches = usable.filter((option) => plain(option.label) === plain(name));
+    if (matches.length !== 1 || matches[0]!.paid) return null;
+    // Keep every destination in contention. Quoting one name must not
+    // conceal a conflicting order or authorize a different place.
+    const answer = matchDevicePick(message.replace(quoted[0], () => name), usable, requireName);
+    return answer?.optionId === matches[0]!.id ? answer : null;
   }
+  return matchDevicePick(message, usable, requireName);
+}
+
+function matchDevicePick(message: string, usable: readonly TypedPickOption[], requireName: boolean): TypedPickAnswer | null {
   const text = plain(message);
   if (!text || !usable.length || discussesDevicePick(message) || /[?？]/.test(text) || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
   const scope = typedScope(text);
@@ -487,7 +507,12 @@ export function readTypedDevicePick(
     const hit = key ? usable.filter((option) => option.machineKey?.toLowerCase() === key) : [];
     return hit.length === 1 ? { optionId: hit[0]!.id, scope } : null;
   }
-  const ordered = usable.filter((option) => text.split(/[.,;:!\n]+/).some((clause) => ordersPlace(words(clause), option)));
+  const clauses = text.split(/[.,;:!\n]+/).map(words);
+  const ordered = usable.filter((option) => clauses.some((clause) => ordersPlace(clause, option)));
+  if (ordered.length === 1 && /\b(?:and|but|or)\b/.test(text)) {
+    const rest = text.split(/\b(?:and|but|or)\b/).slice(1).map(words);
+    if (usable.some((option) => option !== ordered[0] && rest.some((clause) => ordersPlace(clause, option)))) return null;
+  }
   if (ordered.length) return ordered.length === 1 ? { optionId: ordered[0]!.id, scope } : null;
   // Long after a refusal, require an order (above) or an exact label.
   // A partial name or a bare yes cannot replace that refusal.
@@ -533,7 +558,8 @@ export function isTypedNo(message: string): boolean {
  * instruction would be a complete answer on its own. Check before plain()
  * removes apostrophes and the order parser splits the message into clauses. */
 function discussesDevicePick(message: string): boolean {
-  return /["“”‘`]|(?:^|\s)'[^'\n]+'/.test(message)
+  return /(?:^|\s)>/.test(message)
+    || /["“”‘`]|(?:^|\s)'[^'\n]+'/.test(message)
     || /\b(?:said|told|says?|declined?|rejected?|refused?|didnt|wasnt|already asked)\b/.test(plain(message));
 }
 
