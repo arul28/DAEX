@@ -7,6 +7,7 @@ import { isClaudeRuntimeAuthError } from "../ai/claudeRuntimeProbe";
 import { loadClaudeSdk } from "../ai/claudeSdkLoader";
 import { requireInstalledPinnedProviderExecutable } from "../ai/pinnedProviderTools";
 import { resolveCliSpawnInvocation, terminateProcessTreeAsync } from "../shared/processExecution";
+import { OffThreadChild, offThreadSpawnEnabled, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
 import { getErrorMessage, isRecord } from "../shared/utils";
 import { claudeUsageEnv } from "./claudeCliUsageProbe";
 import { formatClaudePlan } from "./providerAccountIdentity";
@@ -104,7 +105,7 @@ export async function probeClaudeSdkUsage(configHome?: string): Promise<ClaudeUs
     await aborted;
   }
   let stream: Query | undefined;
-  let child: ChildProcess | undefined;
+  let child: ChildProcess | OffThreadChild | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error("Claude usage timed out")), TIMEOUT_MS);
@@ -126,6 +127,18 @@ export async function probeClaudeSdkUsage(configHome?: string): Promise<ClaudeUs
         persistSession: false,
         spawnClaudeCodeProcess(options) {
           const invocation = resolveCliSpawnInvocation(options.command, options.args, options.env);
+          if (offThreadSpawnEnabled()) {
+            // On Windows process creation can block the brain's event loop.
+            const spawned = spawnOffThread(invocation.command, invocation.args, {
+              cwd: options.cwd, env: options.env,
+              detached: process.platform !== "win32",
+              windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+              keepStdinOpen: true,
+            });
+            spawned.stderr.resume();
+            child = spawned;
+            return spawned as unknown as SpawnedProcess;
+          }
           child = spawn(invocation.command, invocation.args, {
             cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "ignore"],
             detached: process.platform !== "win32",
@@ -155,7 +168,8 @@ export async function probeClaudeSdkUsage(configHome?: string): Promise<ClaudeUs
     // Keep the tree handle until the kill is dispatched. On Windows taskkill
     // needs the leader alive to find descendants, including a command wrapper.
     try {
-      if (child) await terminateProcessTreeAsync(child, "SIGKILL");
+      if (child instanceof OffThreadChild) terminateOffThreadChildTree(child, "SIGKILL");
+      else if (child) await terminateProcessTreeAsync(child, "SIGKILL");
     } finally {
       abortController.abort();
       try { stream?.close(); } catch { /* Already terminated. */ }

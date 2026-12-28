@@ -2,6 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as processExecution from "../shared/processExecution";
+import { OffThreadChild, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
 import { probeClaudeSdkUsage } from "./claudeSdkUsageProbe";
 
 const query = vi.hoisted(() => vi.fn());
@@ -159,6 +160,7 @@ describe("Claude Code usage control channel", () => {
 
   it("terminates the actual spawned child before closing a failed SDK query", async () => {
     const terminate = vi.spyOn(processExecution, "terminateProcessTreeAsync");
+    const terminateOffThread = vi.spyOn(OffThreadChild.prototype, "killTree");
     let child: ChildProcess | undefined;
     let exited: Promise<unknown[]> | undefined;
     query.mockImplementationOnce(({ options }) => {
@@ -172,13 +174,57 @@ describe("Claude Code usage control channel", () => {
     initializationResult.mockRejectedValueOnce(new Error("initialization failed"));
     try {
       expect(await probeClaudeSdkUsage()).toMatchObject({ errorKind: "unavailable" });
+      if (child && child.pid === undefined) await once(child, "spawn");
       expect(child?.pid).toBeDefined();
-      expect(terminate).toHaveBeenCalledWith(child, "SIGKILL");
-      expect(terminate.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[0]!);
+      if (offThreadSpawnEnabled()) {
+        expect(terminateOffThread).toHaveBeenCalledWith("SIGKILL");
+        expect(terminateOffThread.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[0]!);
+        expect(terminate).not.toHaveBeenCalled();
+      } else {
+        expect(terminate).toHaveBeenCalledWith(child, "SIGKILL");
+        expect(terminate.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[0]!);
+      }
       await exited;
       expect(child?.exitCode !== null || child.signalCode !== null).toBe(true);
     } finally {
       terminate.mockRestore();
+      terminateOffThread.mockRestore();
+      if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+  });
+
+  it("uses the off-thread worker when enabled and terminates its child before close", async () => {
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    const resolveInvocation = vi.spyOn(processExecution, "resolveCliSpawnInvocation").mockReturnValue({
+      command: process.execPath, args: ["-e", "process.stdin.resume()"], windowsVerbatimArguments: false,
+    });
+    const terminate = vi.spyOn(processExecution, "terminateProcessTreeAsync");
+    const terminateOffThread = vi.spyOn(OffThreadChild.prototype, "killTree");
+    let child: ChildProcess | undefined;
+    let exited: Promise<unknown[]> | undefined;
+    query.mockImplementationOnce(({ options }) => {
+      const spawned = options.spawnClaudeCodeProcess({
+        command: process.execPath, args: ["-e", "process.stdin.resume()"], cwd: process.cwd(), env: options.env,
+      });
+      expect(spawned).toBeInstanceOf(OffThreadChild);
+      child = spawned as unknown as ChildProcess;
+      exited = once(spawned as unknown as ChildProcess, "exit");
+      return stream;
+    });
+    initializationResult.mockRejectedValueOnce(new Error("initialization failed"));
+    try {
+      expect(await probeClaudeSdkUsage()).toMatchObject({ errorKind: "unavailable" });
+      expect(terminateOffThread).toHaveBeenCalledWith("SIGKILL");
+      expect(terminateOffThread.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[0]!);
+      expect(terminate).not.toHaveBeenCalled();
+      await exited;
+      expect(child?.exitCode !== null || child?.signalCode !== null).toBe(true);
+    } finally {
+      terminate.mockRestore();
+      terminateOffThread.mockRestore();
+      resolveInvocation.mockRestore();
+      Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
       if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }
   });
