@@ -3671,7 +3671,7 @@ function renderEvent(
               </button>
             ) : null}
             {copyText.trim() || event.metadata?.hideFullPrompt === true
-              ? <MessageCopyButton value={copyText} />
+              ? <MessageCopyButton value={copyText} className="text-white/90 hover:text-white" />
               : null}
           </div>
           {(() => {
