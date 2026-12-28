@@ -1166,7 +1166,12 @@ function normalizeDraft(args: {
             : null;
       if (targetProvider !== "claude" && targetProvider !== "codex") return;
       const root = resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId || execution.targetLaneId || null);
-      const message = unattendedSubscriptionRefusal(targetProvider, harnessPreflightEnv(targetProvider, route?.env), root);
+      const message = unattendedSubscriptionRefusal(
+        targetProvider,
+        harnessPreflightEnv(targetProvider, route?.env),
+        root,
+        { codexConfigToml: route?.codexConfigToml },
+      );
       if (message) issues.push({ level: "error", path, message });
     } catch (error) {
       issues.push({ level: "error", path, message: getErrorMessage(error) });

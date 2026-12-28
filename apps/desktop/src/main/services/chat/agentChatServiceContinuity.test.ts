@@ -369,6 +369,12 @@ describe("DAEX Cloud computers a chat borrowed", () => {
 });
 
 describe("once-per-thread sections across a brain restart", () => {
+  beforeEach(() => {
+    vi.stubEnv("CODEX_HOME", path.join(tmpRoot, ".codex"));
+    vi.stubEnv("OPENAI_API_KEY", "test-cto-key");
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   async function createCtoServices() {
     const adeDir = path.join(tmpRoot, ".ade");
     fs.mkdirSync(adeDir, { recursive: true });
@@ -1119,47 +1125,54 @@ describe("explicit provider-thread continuity recovery", () => {
     // no action left, so the next message is what frees it.
     { via: "the next message", superseded: true },
   ])("gives a CTO in continuity recovery a fresh thread in the same chat via $via", async ({ via, superseded }) => {
-    const session = await createPersistedCodexThread();
-    writePersistedChatState(session.id, {
-      ...readPersistedChatState(session.id),
-      identityKey: "cto",
-      continuityRecovery: {
-        state: "required",
-        reason: "unknown",
-        provider: "codex",
-        originalThreadId: "thread-1",
-        at: new Date().toISOString(),
-        detail: "thread thread-1 already has an active writer",
-        ...(superseded ? { supersededBySessionId: "older-recovered-chat" } : {}),
-      },
-    });
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const sessionCount = mockState.sessions.size;
+    vi.stubEnv("OPENAI_API_KEY", "test-cto-key");
+    let activeService: ReturnType<typeof createService>["service"] | null = null;
+    try {
+      const session = await createPersistedCodexThread();
+      writePersistedChatState(session.id, {
+        ...readPersistedChatState(session.id),
+        identityKey: "cto",
+        continuityRecovery: {
+          state: "required",
+          reason: "unknown",
+          provider: "codex",
+          originalThreadId: "thread-1",
+          at: new Date().toISOString(),
+          detail: "thread thread-1 already has an active writer",
+          ...(superseded ? { supersededBySessionId: "older-recovered-chat" } : {}),
+        },
+      });
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      activeService = service;
+      const sessionCount = mockState.sessions.size;
 
-    if (via === "the next message") {
-      await service.sendMessage({ sessionId: session.id, text: "Still there?" }, { awaitDispatch: true });
-      await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true));
-      // The old, locked thread is never asked for again.
-      expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume")).toBe(false);
-      expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(true);
-    } else {
-      const result = await service.recoverContinuity({ sessionId: session.id, mode: "start_new_chat" });
-      expect(result).toMatchObject({ ok: true, mode: "start_new_chat" });
-      expect(result.newSessionId).toBeUndefined();
-      const persisted = readPersistedChatState(session.id);
-      expect(persisted.threadId).toBeUndefined();
+      if (via === "the next message") {
+        await service.sendMessage({ sessionId: session.id, text: "Still there?" }, { awaitDispatch: true });
+        await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true));
+        // The old, locked thread is never asked for again.
+        expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume")).toBe(false);
+        expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(true);
+      } else {
+        const result = await service.recoverContinuity({ sessionId: session.id, mode: "start_new_chat" });
+        expect(result).toMatchObject({ ok: true, mode: "start_new_chat" });
+        expect(result.newSessionId).toBeUndefined();
+        const persisted = readPersistedChatState(session.id);
+        expect(persisted.threadId).toBeUndefined();
+      }
+      expect(readPersistedChatState(session.id).continuityRecovery).toBeUndefined();
+      expect(mockState.sessions.size).toBe(sessionCount);
+      // The old thread's card is settled in the transcript, so a reopened chat
+      // draws it resolved rather than the failure (or the "(recovered)" link).
+      const lastNotice = events.filter((entry) => entry.event.type === "system_notice"
+        && typeof entry.event.detail === "object"
+        && entry.event.detail?.kind === "continuity_recovery").at(-1)?.event;
+      expect(lastNotice).toMatchObject({ detail: { state: "reconstructed", originalThreadId: "thread-1" } });
+      expect((lastNotice as { detail?: { supersededBySessionId?: string } } | undefined)?.detail?.supersededBySessionId).toBeUndefined();
+    } finally {
+      activeService?.forceDisposeAll();
+      vi.unstubAllEnvs();
     }
-    expect(readPersistedChatState(session.id).continuityRecovery).toBeUndefined();
-    expect(mockState.sessions.size).toBe(sessionCount);
-    // The old thread's card is settled in the transcript, so a reopened chat
-    // draws it resolved rather than the failure (or the "(recovered)" link).
-    const lastNotice = events.filter((entry) => entry.event.type === "system_notice"
-      && typeof entry.event.detail === "object"
-      && entry.event.detail?.kind === "continuity_recovery").at(-1)?.event;
-    expect(lastNotice).toMatchObject({ detail: { state: "reconstructed", originalThreadId: "thread-1" } });
-    expect((lastNotice as { detail?: { supersededBySessionId?: string } } | undefined)?.detail?.supersededBySessionId).toBeUndefined();
-    service.forceDisposeAll();
   });
 
   it.each([

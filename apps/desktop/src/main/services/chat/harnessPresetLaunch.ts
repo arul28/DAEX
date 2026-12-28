@@ -167,6 +167,8 @@ export type HarnessPresetLaunchPlan = {
   claudeAgents?: Record<string, ClaudeBuiltinAgentOverride>;
   /** The preset-owned `CODEX_HOME` ADE created and wrote `config.toml` into. */
   codexConfigHome?: string;
+  /** Generated Codex proxy `config.toml` content (used by dry preflight checks before writeConfig runs). */
+  codexConfigToml?: string;
   /** Provider block for OpenCode's config, when the preset is a key on OpenCode. */
   openCodeProvider?: HarnessPresetOpenCodeProvider;
   /** The ADE-owned OpenCode config file containing that provider block. */
@@ -630,6 +632,7 @@ export function resolveHarnessPresetPlan(
     const env: Record<string, string> = { ...proxy.env, ...extras.env };
     const configureSubscriptionConfig = () => {
       let codexConfigHome: string | undefined;
+      let codexConfigToml: string | undefined;
       let openCodeProvider: HarnessPresetOpenCodeProvider | undefined;
       let openCodeConfigPath: string | undefined;
       if (proxy.codexConfigToml) {
@@ -638,11 +641,12 @@ export function resolveHarnessPresetPlan(
         // CODEX_HOME moves the whole directory, leaving the user's own sign-in
         // exactly where it was.
         codexConfigHome = presetConfigHome(adeHome, preset.id);
+        codexConfigToml = buildCodexProxyConfigToml(proxy.codexConfigToml, sourceSubagentLaunch);
         if (writeConfig) {
           ensurePrivateDirectory(codexConfigHome, security);
           writePrivateFile(
             path.join(codexConfigHome, "config.toml"),
-            buildCodexProxyConfigToml(proxy.codexConfigToml, sourceSubagentLaunch),
+            codexConfigToml,
             security,
           );
         }
@@ -676,7 +680,7 @@ export function resolveHarnessPresetPlan(
           : path.join(presetConfigHome(adeHome, preset.id), "opencode.json");
         env.OPENCODE_CONFIG = openCodeConfigPath;
       }
-      return { codexConfigHome, openCodeProvider, openCodeConfigPath };
+      return { codexConfigHome, codexConfigToml, openCodeProvider, openCodeConfigPath };
     };
     const guardedConfig = writeConfig
       ? guardedPrivateHomeWrite(configureSubscriptionConfig)
@@ -689,7 +693,7 @@ export function resolveHarnessPresetPlan(
         unsupported: guardedConfig.unsupported,
       };
     }
-    const { codexConfigHome, openCodeProvider, openCodeConfigPath } = guardedConfig.value;
+    const { codexConfigHome, codexConfigToml, openCodeProvider, openCodeConfigPath } = guardedConfig.value;
     return {
       ...base,
       ...sourceSubagentFields,
@@ -699,6 +703,7 @@ export function resolveHarnessPresetPlan(
       env,
       ...(extras.claudeAgents ? { claudeAgents: extras.claudeAgents } : {}),
       ...(codexConfigHome ? { codexConfigHome } : {}),
+      ...(codexConfigToml ? { codexConfigToml } : {}),
       ...(openCodeProvider ? { openCodeProvider } : {}),
       ...(openCodeConfigPath ? { openCodeConfigPath } : {}),
       ...(notes.length ? { notes } : {}),

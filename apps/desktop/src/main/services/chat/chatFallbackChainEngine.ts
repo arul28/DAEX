@@ -579,6 +579,12 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       const live = (id: string) => !fallbackRunSkip({
         provider, instanceId: id, modelKey, limitedKey, limitedModelKey, limited: state.limited, nowMs, failure,
       });
+      const current = sessionRun(managed);
+      const priorCodex = provider === "codex"
+        ? (current.provider === "codex" ? current
+          : state.origin?.provider === "codex" ? state.origin
+          : state.limited.find((run) => run.provider === "codex"))
+        : undefined;
       if (step.account?.kind === "account") {
         const instance = readInstance(step.account.instanceId);
         if (!instance || instance.provider !== provider || !instance.signedIn) {
@@ -613,21 +619,15 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
         if (!picked) return skip("no_account_with_room", `no other ${usageLimitResumeProviderLabel(provider)} account has room`);
         instanceId = picked;
       } else {
-        const defaultId = deps.currentDefaultInstanceId(provider) ?? null;
-        const instance = defaultId ? readInstance(defaultId) : null;
+        // Codex never rotates across accounts automatically: keep the chat's
+        // existing Codex workspace (if any) instead of jumping to the default.
+        const targetId = priorCodex?.instanceId ?? deps.currentDefaultInstanceId(provider) ?? null;
+        const instance = targetId ? readInstance(targetId) : null;
         if (!instance?.signedIn) return skip("account_signed_out", `${usageLimitResumeProviderLabel(provider)} is not signed in on this machine`);
         instanceId = instance.id;
       }
-      if (provider === "codex") {
-        // Also cover failures other than limits and a chain that left Codex
-        // for another provider before coming back to a different workspace.
-        const current = sessionRun(managed);
-        const prior = current.provider === "codex" ? current
-          : state.origin?.provider === "codex" ? state.origin
-          : state.limited.find((run) => run.provider === "codex");
-        if (prior && prior.instanceId !== instanceId) {
-          return skip("unavailable", "DAEX does not switch Codex accounts automatically");
-        }
+      if (priorCodex && priorCodex.instanceId !== instanceId) {
+        return skip("unavailable", "DAEX does not switch Codex accounts automatically");
       }
     }
     const blocked = fallbackRunSkip({ provider, instanceId, modelKey, limitedKey, limitedModelKey, limited: state.limited, nowMs, failure });

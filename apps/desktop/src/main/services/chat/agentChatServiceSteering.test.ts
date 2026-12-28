@@ -1497,47 +1497,40 @@ describe("createAgentChatService", () => {
     });
 
     it("never queues a scheduled wake on the CTO thread — its steer queue cap is zero", async () => {
-      const { service } = createService({ onEvent: () => {} });
-      const cto = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4-codex",
-        identityKey: "cto",
-      });
-      await service.sendMessage({
-        sessionId: cto.id,
-        text: "Finish the foreground work.",
-      }, { awaitDispatch: true });
+      vi.stubEnv("CODEX_HOME", path.join(tmpRoot, ".codex"));
+      vi.stubEnv("OPENAI_API_KEY", "test-cto-key");
+      try {
+        const { service } = createService({ onEvent: () => {} });
+        const cto = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4-codex", identityKey: "cto" });
+        await service.sendMessage({ sessionId: cto.id, text: "Finish the foreground work." }, { awaitDispatch: true });
 
-      // The same wake on any other chat stages for the turn boundary. On the
-      // CTO it is redirected into the live turn, because a coordinator that
-      // parks its inputs stops coordinating until the turn ends.
-      const result = await service.messageSession({
-        sessionId: cto.id,
-        text: "Check PR CI after the current turn.",
-        kind: "wake",
-        metadata: {
-          scheduledWake: {
-            scheduleId: "cto-wake-1",
-            kind: "wakeup",
-            firedAt: "2026-07-09T09:00:00.000Z",
-            reason: "Check PR CI",
+        // The same wake on any other chat stages for the turn boundary. On the
+        // CTO it is redirected into the live turn, because a coordinator that
+        // parks its inputs stops coordinating until the turn ends.
+        const result = await service.messageSession({
+          sessionId: cto.id,
+          text: "Check PR CI after the current turn.",
+          kind: "wake",
+          metadata: {
+            scheduledWake: { scheduleId: "cto-wake-1", kind: "wakeup", firedAt: "2026-07-09T09:00:00.000Z", reason: "Check PR CI" },
           },
-        },
-      });
+        });
 
-      expect(result).toMatchObject({ routedAction: "steer", delivery: "delivered", queued: false });
-      expect(mockState.codexRequestPayloads).toEqual(expect.arrayContaining([
-        expect.objectContaining({
-          method: "turn/steer",
-          params: expect.objectContaining({
-            input: expect.arrayContaining([
-              expect.objectContaining({ text: expect.stringContaining("Check PR CI after the current turn.") }),
-            ]),
+        expect(result).toMatchObject({ routedAction: "steer", delivery: "delivered", queued: false });
+        expect(mockState.codexRequestPayloads).toEqual(expect.arrayContaining([
+          expect.objectContaining({
+            method: "turn/steer",
+            params: expect.objectContaining({
+              input: expect.arrayContaining([
+                expect.objectContaining({ text: expect.stringContaining("Check PR CI after the current turn.") }),
+              ]),
+            }),
           }),
-        }),
-      ]));
-      expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
+        ]));
+        expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it("defers scheduled Codex wakes but steers subagent completions into the active turn", async () => {

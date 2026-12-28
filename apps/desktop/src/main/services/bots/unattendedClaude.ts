@@ -97,8 +97,18 @@ function claudeEnvironmentRefusal(env: NodeJS.ProcessEnv): string | null | undef
   return undefined;
 }
 
+export type UnattendedSubscriptionCheckOptions = {
+  /** Dry-resolved Codex config.toml when writeConfig=false has not written it to CODEX_HOME yet. */
+  codexConfigToml?: string;
+};
+
 /** Synchronous preflight for draft validation and save (Claude and Codex). */
-export function unattendedSubscriptionRefusal(provider: string, env: NodeJS.ProcessEnv, projectRoot?: string): string | null {
+export function unattendedSubscriptionRefusal(
+  provider: string,
+  env: NodeJS.ProcessEnv,
+  projectRoot?: string,
+  options?: UnattendedSubscriptionCheckOptions,
+): string | null {
   if (provider === "claude") {
     const refusal = claudeEnvironmentRefusal(env);
     if (refusal !== undefined) return refusal;
@@ -106,7 +116,10 @@ export function unattendedSubscriptionRefusal(provider: string, env: NodeJS.Proc
   }
   if (provider === "codex") {
     const home = codexConfigHome({ env });
-    return codexAllows(env, readConfigSync(path.join(home, "auth.json")), readConfigSync(path.join(home, "config.toml")))
+    const configRaw = options?.codexConfigToml !== undefined
+      ? options.codexConfigToml
+      : readConfigSync(path.join(home, "config.toml"));
+    return codexAllows(env, readConfigSync(path.join(home, "auth.json")), configRaw)
       ? null : UNATTENDED_CODEX_NOTICE;
   }
   return null;
@@ -117,6 +130,7 @@ export async function unattendedSubscriptionTurnRefusal(
   provider: string,
   env: NodeJS.ProcessEnv,
   projectRoot?: string,
+  options?: UnattendedSubscriptionCheckOptions,
 ): Promise<string | null> {
   if (provider === "claude") {
     const refusal = claudeEnvironmentRefusal(env);
@@ -125,8 +139,10 @@ export async function unattendedSubscriptionTurnRefusal(
   }
   if (provider === "codex") {
     const home = codexConfigHome({ env });
-    const [auth, config] = await Promise.all(["auth.json", "config.toml"].map((name) =>
-      fs.promises.readFile(path.join(home, name), "utf8").catch(missingFile)));
+    const auth = await fs.promises.readFile(path.join(home, "auth.json"), "utf8").catch(missingFile);
+    const config = options?.codexConfigToml !== undefined
+      ? options.codexConfigToml
+      : await fs.promises.readFile(path.join(home, "config.toml"), "utf8").catch(missingFile);
     return codexAllows(env, auth, config) ? null : UNATTENDED_CODEX_NOTICE;
   }
   return null;

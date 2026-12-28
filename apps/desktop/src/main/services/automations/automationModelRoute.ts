@@ -45,5 +45,5 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
   const descriptor: ModelDescriptor = base && resolveProviderGroupForModel(base) === plan.provider
     ? base
     : { ...createCredentialModelDescriptorBase(model, plan.provider), id: model };
-  return { selection, descriptor, env: plan.env };
+  return { selection, descriptor, env: plan.env, codexConfigToml: plan.codexConfigToml };
 }

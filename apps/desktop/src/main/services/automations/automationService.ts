@@ -5033,6 +5033,7 @@ export function createAutomationService({
       provider,
       harnessPreflightEnv(provider, route?.env),
       laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
+      { codexConfigToml: route?.codexConfigToml },
     );
     if (refusal) throw new AdeExpectedError(refusal, "user");
   };

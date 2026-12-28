@@ -7,7 +7,7 @@ import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shar
 import { createChatSpendCapGate, type RefusedSend } from "./chatSpendCapGate";
 
 describe("unattended Claude and Codex turns without a spend cap", () => {
-  function setup(env: NodeJS.ProcessEnv = {}, launchEnv?: NodeJS.ProcessEnv, laneWorktreePath?: string) {
+  function setup(env: NodeJS.ProcessEnv = {}, launchEnv?: NodeJS.ProcessEnv, laneWorktreePath?: string, codexConfigToml?: string) {
     const events: AgentChatEvent[] = [];
     const gate = createChatSpendCapGate({
       check: null,
@@ -17,7 +17,9 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
         CODEX_HOME: path.join(os.tmpdir(), "absent-codex-home"),
         ...env,
       },
-      resolveLaunchPlan: () => launchEnv ? { env: launchEnv } : null,
+      resolveLaunchPlan: () => (launchEnv || codexConfigToml !== undefined)
+        ? { env: launchEnv, ...(codexConfigToml !== undefined ? { codexConfigToml } : {}) }
+        : null,
       lookupInstance: () => null,
       emitEvent: (_, event) => events.push(event),
       emitRefusedUserMessage: vi.fn(),
@@ -110,6 +112,10 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
       fs.writeFileSync(config, 'model_provider = "work" # active\n[model_providers."work"]\n' + custom);
       expect(await turn()).toBeNull();
       fs.unlinkSync(config);
+      // Dry-resolved Codex proxy route: config.toml not written on disk yet, passed via codexConfigToml.
+      const proxyToml = 'model_provider = "ade_proxy"\n[model_providers.ade_proxy]\nbase_url = "http://127.0.0.1:43123/v1"\nexperimental_bearer_token = "proxy-secret"\n';
+      expect(await setup({}, { CODEX_HOME: path.join(root, "unwritten-proxy-home") }, undefined, proxyToml).turn({ provider: "codex", surface: "automation" })).toBeNull();
+      expect(await setup({}, { CODEX_HOME: path.join(root, "unwritten-proxy-home") }, undefined, 'model_provider = "openai"\n').turn({ provider: "codex", surface: "automation" })).toBe(UNATTENDED_CODEX_NOTICE);
       fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ tokens, OPENAI_API_KEY: "sk-key" }));
       expect(await turn()).toBeNull();
     } finally {

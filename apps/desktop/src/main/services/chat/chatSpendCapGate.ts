@@ -38,7 +38,7 @@ export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
   check: ChatSpendCapCheck | null | undefined;
   logger: { info: (event: string, meta?: Record<string, unknown>) => void; warn: (event: string, meta?: Record<string, unknown>) => void };
   /** The chat's harness preset launch plan, or null with none. */
-  resolveLaunchPlan: (managed: M) => { instanceId?: string | null; env?: NodeJS.ProcessEnv } | null;
+  resolveLaunchPlan: (managed: M) => { instanceId?: string | null; env?: NodeJS.ProcessEnv; codexConfigToml?: string } | null;
   /** The provider login a Claude or Codex chat runs on. */
   lookupInstance: (provider: "claude" | "codex", instanceId: string | null) => ProviderInstance | null | undefined;
   emitEvent: (managed: M, event: AgentChatEvent) => void;
@@ -161,7 +161,7 @@ export function createChatSpendCapGate<M extends { session: GateSession; laneWor
           ...env,
           ...providerInstanceLaunchEnv(unattendedProvider, instance),
           ...plan?.env,
-        }, managed.laneWorktreePath);
+        }, managed.laneWorktreePath, { codexConfigToml: plan?.codexConfigToml });
         if (refusal) return refuseTurn(managed, sent, refusal);
       }
       if (!deps.check) return null;

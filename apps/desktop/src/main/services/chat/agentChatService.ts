@@ -16841,9 +16841,11 @@ export function createAgentChatService(args: {
       const wantedId = accountId?.trim();
       const wantedEmail = email?.trim().toLowerCase();
       if (wantedId) {
-        const exact = signedIn.find((instance) =>
-          instance.account?.id?.trim() === wantedId
-          && (!wantedEmail || instance.account.email?.trim().toLowerCase() === wantedEmail));
+        const exact = signedIn.find((instance) => {
+          if (instance.account?.id?.trim() !== wantedId) return false;
+          const localEmail = instance.account?.email?.trim().toLowerCase();
+          return !wantedEmail || !localEmail || localEmail === wantedEmail;
+        });
         if (exact || provider === "codex") return exact?.id ?? null;
       }
       if (!wantedEmail) return null;
@@ -33625,7 +33627,6 @@ export function createAgentChatService(args: {
       const store = getMachineProviderInstanceStore();
       resolved = store.resolve(provider, requestedId);
       if (!resolved.fellBack) return null;
-      if (provider === "codex") return "This Codex account was removed. Choose an account for this chat before continuing.";
       removed = store.removedAccount(provider, requestedId);
       instances = store.list(provider);
     } catch (error) {
@@ -33640,6 +33641,7 @@ export function createAgentChatService(args: {
       || pendingUsageLimitMoves.has(sessionId)
       || usageLimitHandoffInFlight.has(sessionId)
     ) return null;
+    if (provider === "codex") return "This Codex account was removed. Choose an account for this chat before continuing.";
     const removedEmail = removed?.label?.includes("@") ? removed.label.trim().toLowerCase() : null;
     const sameEmailTarget = removedEmail
       ? instances.find((instance) => (

@@ -580,11 +580,18 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * login), else the first other account. Never one signed in to a removed
    * login in its own home.
    */
+  function hasKnownAccount(
+    provider: ProviderInstanceProvider,
+    account: StoredInstance["account"],
+  ): boolean {
+    return Boolean(account?.email || account?.plan || (provider === "codex" && account?.id));
+  }
+
   function pickStandIn(provider: ProviderInstanceProvider, file: RegistryFile): StoredInstance | undefined {
     const others = file.instances.filter((instance) => instance.provider === provider && instance.id !== provider
       && !isClaudePassAccountId(instance.id)
       && !isRemovedOwnLogin(file, provider, instance.account));
-    const known = others.filter((instance) => Boolean(instance.account?.email || instance.account?.plan));
+    const known = others.filter((instance) => hasKnownAccount(instance.provider, instance.account));
     return known.find((instance) => !loginBrokenOf(instance)) ?? known[0] ?? others[0];
   }
 
@@ -667,7 +674,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         ownLoginRemoved: true,
       };
     }
-    const known = Boolean(stored.account?.email || stored.account?.plan);
+    const known = hasKnownAccount(stored.provider, stored.account);
     const loginBroken = known && loginBrokenOf(stored);
     const signedIn = known && !loginBroken;
     const siblings = allRecords(file).filter((record) => record.provider === stored.provider);

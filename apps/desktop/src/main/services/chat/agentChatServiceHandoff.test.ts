@@ -4296,11 +4296,11 @@ describe("createAgentChatService", () => {
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
 
       const store = getMachineProviderInstanceStore();
-      const addWorkspace = async (label: string, account_id?: string) => {
+      const addWorkspace = async (label: string, account_id?: string, email: string | null = "same@example.com") => {
         const instance = store.create({ provider: "codex", label }).instance;
         fs.mkdirSync(instance.configHome, { recursive: true });
-        const claims = Buffer.from(JSON.stringify({ email: "same@example.com" })).toString("base64url");
-        fs.writeFileSync(path.join(instance.configHome, "auth.json"), JSON.stringify({ tokens: { account_id, id_token: `h.${claims}.s` } }));
+        const claims = email ? Buffer.from(JSON.stringify({ email })).toString("base64url") : null;
+        fs.writeFileSync(path.join(instance.configHome, "auth.json"), JSON.stringify({ tokens: { account_id, ...(claims ? { id_token: `h.${claims}.s` } : {}) } }));
         await store.refreshAccounts("codex");
         return instance.id;
       };
@@ -4309,7 +4309,8 @@ describe("createAgentChatService", () => {
       await expect(accept()).rejects.toThrow(/workspace/);
       await addWorkspace("Legacy");
       await expect(accept()).rejects.toThrow(/workspace/);
-      const work = await addWorkspace("Work", "acct-work");
+      // Destination workspace matched by accountId even before email is known.
+      const work = await addWorkspace("Work", "acct-work", null);
       const summary = await service.getSessionSummary((await accept()).session.id);
       expect(summary?.instanceId).toBe(work);
       expect(summary?.fallbackChain).toMatchObject({ end: "stop", returnWhenReset: true });
