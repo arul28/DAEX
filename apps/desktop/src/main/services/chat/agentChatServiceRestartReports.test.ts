@@ -308,7 +308,7 @@ describe("a restart that cuts off a managed subagent", () => {
     run.provider.turn = "finish";
     const { service, events } = await run.start(false);
     // Loads the child, which holds its stop for the continue, and ends it at once.
-    void service.getChatTranscript({ sessionId: run.childId });
+    await service.getChatTranscript({ sessionId: run.childId });
     await service[end]({ sessionId: run.childId });
     await settle(120_000);
     expect(run.reports(events)).toEqual(["0:stopped"]);
