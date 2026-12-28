@@ -199,7 +199,9 @@ export function ProviderContextPanel({
   providerLogo,
   pin,
   canReveal,
+  collapsible = false,
 }: {
+  collapsible?: boolean;
   providerId: string;
   providerLabel: string;
   /** The provider's small mark, for its own part of the breakdown. */
@@ -208,6 +210,7 @@ export function ProviderContextPanel({
   /** True when the page shows this computer, so its files can be opened here. */
   canReveal: boolean;
 }) {
+  const [expanded, setExpanded] = useState(false);
   // undefined while loading; null when this machine's ADE has no such list.
   const [inventory, setInventory] = useState<ProviderContextInventory | null | undefined>(undefined);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -266,8 +269,16 @@ export function ProviderContextPanel({
   const whole = Math.max(total, listed);
   const itemCount = inventory?.items.length ?? 0;
 
-  return (
-    <section className="kit-card" aria-label="Initial context window breakdown">
+  const fileCount = new Set(inventory?.items.flatMap((item) => [item, ...(item.children ?? [])])
+    .flatMap((item) => item.path ? [item.path] : [])).size;
+  const heading = collapsible ? (
+    <button className="kit-card-head ade-pv-context-heading" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <Stack size={14} /> Starting context
+      <span>{inventory ? `${fileCount} ${fileCount === 1 ? "file" : "files"} · ${inventory.measured ? "" : "≈"}${formatTokens(total)} tokens`
+        : loadError ? "Unavailable" : "Checking…"}</span>
+      <CaretDown size={14} weight="bold" />
+    </button>
+  ) : (
       <header className="kit-card-head">
         <Stack size={14} />
         Initial context window
@@ -284,8 +295,8 @@ export function ProviderContextPanel({
           <ArrowsClockwise size={13} />
         </button>
       </header>
-
-      {!inventory ? (
+  );
+  const body = !inventory ? (
         loadError ? (
           <div className="kit-card-body ade-pv-ctx-error" role="alert">
             <WarningCircle size={14} weight="fill" />
@@ -360,7 +371,18 @@ export function ProviderContextPanel({
             <span className="kit-num">{inventory.cwd}</span>
           </div>
         </>
-      )}
+      );
+  return (
+    <section className="kit-card" aria-label={collapsible ? "Starting context" : "Initial context window breakdown"}>
+      {heading}
+      {collapsible ? (
+        <div className="ade-pv-context-reveal" aria-hidden={!expanded} ref={(node) => { if (node) node.inert = !expanded; }}>
+          <div>
+            {body}
+            {inventory ? <button type="button" className="kit-btn" onClick={() => void load()} disabled={loading}>Check again</button> : null}
+          </div>
+        </div>
+      ) : body}
     </section>
   );
 }

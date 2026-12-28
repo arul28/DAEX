@@ -1498,9 +1498,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     web: "hidden",
     group: "Connections",
   },
-  // The web client hides every provider page (sign-in, keys and permissions
-  // run on the machine itself), but the machine's Claude and Codex logins are
-  // managed over sync, so the browser gets them as one card of its own.
+  // Web has an accounts index. Claude also has its own per-computer page.
   {
     id: "agents.accounts",
     label: "AI accounts",
@@ -1526,7 +1524,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "agents",
     anchor: "ai-provider-claude",
     scope: "machine",
-    web: "hidden",
+    web: "machine",
     group: "Connections",
   },
   {
@@ -2719,6 +2717,9 @@ export function settingsScopeForAnchor(anchor: string): SettingScope | null {
 export function settingsEntryPath(entry: SettingEntry, machineId?: string): `/${string}` {
   // A card on a computer's own page needs a computer; the list has no such card.
   const id = machineId ?? (entry.onMachinePage ? THIS_MACHINE_ID : null);
+  if (entry.id === "agents.provider.claude" && id) {
+    return `/settings?tab=agents&on=${encodeURIComponent(id === "ade-cloud" ? "cloud" : id)}#${entry.anchor}`;
+  }
   const machine = id && isMachineSelectableSettingsTab(entry.tab) ? `&machine=${encodeURIComponent(id)}` : "";
   return `/settings?tab=${entry.tab}${machine}#${entry.anchor}`;
 }

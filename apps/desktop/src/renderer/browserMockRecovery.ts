@@ -221,7 +221,7 @@ export function createBrowserMockRecoveryBridges(): Record<string, unknown> {
   // notice. Only while a scenario is up: the preview has no other diagnostics
   // bridge, so this one carries the whole group (the app shell and the crash
   // boundary read the rest of it).
-  const diagnostics = scenario || BRAIN_DOWN || REPORT_SCENARIO
+  const diagnostics = scenario || BRAIN_DOWN || REPORT_SCENARIO || urlParam("mockWhere") === "claude"
     ? { diagnostics: createBrowserMockReportBridge() }
     : {};
 

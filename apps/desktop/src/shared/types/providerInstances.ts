@@ -42,13 +42,14 @@ export const PROVIDER_INSTANCE_ENV_KEY: Record<ProviderInstanceProvider, string>
 /** One local account for one provider. */
 export type ProviderInstance = {
   compaction?: ProviderCompactionSettings;
+  /** A name for this account on this computer. Never used as its identity. */
+  nickname?: string;
   /** Stable machine-local id. The default instance's id IS the provider slug. */
   id: string;
   provider: ProviderInstanceProvider;
   /**
    * What every surface calls the account: its signed-in email (see
-   * `providerAccountName`), never its id. Set by the host; accounts have no
-   * names of their own.
+   * `providerAccountName`), never its id. Set by the host.
    */
   label: string;
   /** `#rrggbb`, chosen by the user to tell accounts apart at a glance. */
@@ -315,6 +316,7 @@ export type ProviderInstanceSetSettingsArgs = {
  * alone, and null clears it.
  */
 export type ProviderInstanceSettingsPatch = Omit<Partial<ProviderInstanceSettings>, "compaction" | "ownLoginRemoved"> & {
+  nickname?: string | null;
   compaction?: ProviderCompactionSettings | null;
   subagentPromptCacheTtl?: "1h" | null;
   mainPromptCacheTtl?: ClaudePromptCacheTtl | null;

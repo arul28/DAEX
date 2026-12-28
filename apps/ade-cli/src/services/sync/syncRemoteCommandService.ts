@@ -9395,6 +9395,41 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       });
     }
   };
+  // Hosted Claude settings. A machine pin has no project id on the sync
+  // connection. Only the context inventory needs a particular project copy.
+  const claudeController = { viewerAllowed: false, controllerAllowed: true, queueable: false };
+  register("ai.getMachineStatus", claudeController, async (payload, context) =>
+    runAiStatusWithTimeout(
+      () => buildAiSettingsStatus(args.aiIntegrationService, { force: payload.force === true }),
+      context.signal,
+    ), "runtime");
+  register("ai.getProviderMachineSettings", claudeController, async () => {
+    const { getProviderMachineSettingsSnapshot } = await import("../../../../desktop/src/main/services/ai/providerMachineSettings");
+    return getProviderMachineSettingsSnapshot();
+  }, "runtime");
+  register("ai.setProviderMachineSettings", claudeController, async payload => {
+    const { updateProviderMachineSettings } = await import("../../../../desktop/src/main/services/ai/providerMachineSettings");
+    const patch = payload.patch;
+    if (!isRecord(patch) || !Object.keys(patch).length || Object.entries(patch).some(([key, value]) =>
+      (key !== "claudeKeepChatHistory" && key !== "claudeAllowOwnWorktrees") || typeof value !== "boolean")) {
+      throw new Error("Choose a Claude history or worktree setting.");
+    }
+    return updateProviderMachineSettings({ patch });
+  }, "runtime");
+  register("ai.verifyProviderSignIn", claudeController, async payload => {
+    if (payload.provider !== "claude") throw new Error("Choose Claude Code.");
+    return requireService(args.aiIntegrationService, "AI integration service not available.").verifyProviderSignIn("claude");
+  }, "runtime");
+  register("ai.getProviderContextInventory", claudeController, async payload => {
+    if (payload.provider !== "claude") throw new Error("Choose Claude Code.");
+    const { getProviderContextInventory } = await import("../../../../desktop/src/main/services/ai/providerContextInventory");
+    return getProviderContextInventory({
+      projectRoot: requireProjectRoot(args, "ai.getProviderContextInventory"),
+      agentChatService: args.agentChatService ?? null,
+      logger: args.logger,
+    }, { provider: "claude" });
+  });
+  register("ai.listClaudeApiKeys", claudeController, async () => listApiCredentials("anthropic"), "runtime");
   register("ai.addProviderApiKey", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async payload => {
     const provider = requireString(payload.provider, "Choose a provider.");
     const key = requireString(payload.key, "Enter an API key.");

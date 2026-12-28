@@ -80,6 +80,7 @@ import { createProviderAccountsNamespace } from "./providerAccounts";
 import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
+import { isMachineScopePin } from "../../../shared/machineScope";
 import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
 import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
 import type { ExportHistoryArgs, ExportHistoryResult, ListOperationsArgs, OperationRecord } from "../../../shared/types/git";
@@ -676,7 +677,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       const force = record.force === true;
       const refreshOpenCodeInventory = record.refreshOpenCodeInventory === true;
       return await commands.call(
-        "ai.getStatus",
+        isMachineScopePin(pin) ? "ai.getMachineStatus" : "ai.getStatus",
         {
           ...(force ? { force: true } : {}),
           ...(refreshOpenCodeInventory ? { refreshOpenCodeInventory: true } : {}),
@@ -732,6 +733,8 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // that machine, not in this browser.
     getProviderContextInventory: async (args: GetProviderContextInventoryArgs, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("ai.getProviderContextInventory", pin, infra);
+      // A machine-only binding has no project folder to inventory.
+      if (isMachineScopePin(pin)) return null;
       return await call<ProviderContextInventory | null>("ai.getProviderContextInventory", args, null);
     },
     pinnedToolDownload: async (args: { provider: string }, pin?: RuntimePinArg) => {
@@ -802,6 +805,18 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     getToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     ensureToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     onToolsCacheEvent: () => () => {},
+    getProviderMachineSettings: async (pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.getProviderMachineSettings", pin, client);
+      return commands.call("ai.getProviderMachineSettings", {}, { fallback: () => { throw new Error("Machine settings unavailable."); } });
+    },
+    setProviderMachineSettings: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.setProviderMachineSettings", pin, client);
+      return commands.call("ai.setProviderMachineSettings", asRecord(args), mutation);
+    },
+    listClaudeApiKeys: async (pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.listClaudeApiKeys", pin, client);
+      return commands.call("ai.listClaudeApiKeys", {}, { fallback: () => { throw new Error("Key summaries unavailable."); } });
+    },
     addProviderApiKey: async (args: ApiCredentialStoreArgs, pin?: RuntimePinArg) => {
       assertWebMachinePinRoutable("ai.addProviderApiKey", pin, client);
       const result = await commands.call<{ saved: boolean }>("ai.addProviderApiKey", asRecord(args), mutation);
@@ -816,15 +831,19 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     },
     listApiKeys: async () => [],
     verifyApiKey: async () => ({ ok: false, error: "unsupported" }),
-    // The host does not serve this check to the web client; the tile keeps
-    // what the status read said.
-    verifyProviderSignIn: async (args: { provider: string }) => ({
-      provider: args.provider,
-      state: "unknown" as const,
-      reason: `Checking a sign-in needs the ${BRAND.NAME} desktop app.`,
-      account: null,
-      checkedAt: new Date().toISOString(),
-    }),
+    verifyProviderSignIn: async (args: { provider: string }, pin?: RuntimePinArg) => {
+      if (args.provider === "claude") {
+        assertWebMachinePinRoutable("ai.verifyProviderSignIn", pin, client);
+        return commands.call("ai.verifyProviderSignIn", args, mutation);
+      }
+      return {
+        provider: args.provider,
+        state: "unknown" as const,
+        reason: `Checking a sign-in needs the ${BRAND.NAME} desktop app.`,
+        account: null,
+        checkedAt: new Date().toISOString(),
+      };
+    },
     updateConfig: async (config: Partial<AiConfig>) => {
       await call("ai.updateConfig", config, undefined, false);
     },
