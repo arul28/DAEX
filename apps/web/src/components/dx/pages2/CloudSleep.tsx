@@ -3,7 +3,7 @@ import { ArrowRight, Laptop, Moon } from "lucide-react";
 import { HeroSky } from "../../cloud/HeroSky";
 import { CloudMark } from "../../cloud/CloudMark";
 import { ProviderMark, providerById } from "../../home/providers";
-import { ALL_PLAN_MODELS, FREE_MODEL_LOGOS, PLUS_MODELS, freeModelNames } from "../../../lib/freeModels";
+import { ALL_PLAN_MODELS, FREE_MODEL_LOGOS, PLUS_MODELS, UNLIMITED_FREE_MODELS, freeModelNames } from "../../../lib/freeModels";
 import { Container } from "../Section";
 import { ScoutScene } from "../ScoutsShowcase";
 import { Parallax, Title, useMounted } from "../../../app/pages/product/kit";
@@ -53,7 +53,7 @@ export function CloudSleep() {
         </div>
         <ScoutScene className="mt-9 md:mt-11" />
         <Link
-          to="/models#free"
+          to="/free"
           data-from="right" className="dx-glide group mt-5 flex flex-col gap-4 rounded-[20px] bg-white/[0.08] p-4 ring-1 ring-white/[0.12] backdrop-blur-md transition-colors hover:bg-white/[0.12] sm:px-5 sm:py-4 md:mt-6 xl:flex-row xl:items-center xl:justify-between"
         >
           <span className="flex flex-col gap-3.5 sm:flex-row sm:items-center">
@@ -69,7 +69,7 @@ export function CloudSleep() {
                 <span className="dx-free">Free Models</span> too, no AI account or key
               </span>
               <span className="mt-0.5 block text-[14px] leading-snug text-white/70">
-                A fresh allowance every day, supported by ads.
+                {ALL_PLAN_MODELS.length} models ({UNLIMITED_FREE_MODELS.length} unlimited) with a fresh daily allowance, supported by ads.
               </span>
               {PLUS_MODELS.length > 0 && (
                 <span className="mt-0.5 block text-[14px] leading-snug text-white/85">
@@ -86,7 +86,7 @@ export function CloudSleep() {
               <span className="whitespace-nowrap rounded-full bg-white/[0.09] px-3 py-1 text-[13px] font-medium text-white/85 ring-1 ring-white/[0.1]">+{ALL_PLAN_MODELS.length - 2} more</span>
             )}
             <span className="inline-flex items-center gap-1.5 pl-1 text-[14.5px] font-semibold text-[color:var(--dx-lilac)] group-hover:text-white">
-              Explore models <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
+              See all free models <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
             </span>
           </span>
         </Link>

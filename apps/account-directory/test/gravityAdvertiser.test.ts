@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeGravityAttribution } from "../../desktop/src/shared/gravityAttribution";
-import { deleteGravityAdvertiserAccount, reportGravityConversion, routeFirstAgentRun, runGravityAdvertiserCron } from "../src/cloud/gravityAdvertiser";
+import { deleteGravityAdvertiserAccount, reportGravityConversion, routeFirstAgentRun, runGravityAdvertiserCron, SECOND_DAY_RETURN_MIN_GAP_MS } from "../src/cloud/gravityAdvertiser";
 import { handleSignupAnalyticsRequest, type SignupAnalyticsEnv } from "../src/signupAnalytics";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -210,6 +210,39 @@ describe("Gravity advertiser conversions", () => {
     expect(runs[0]).toMatchObject({ action_source: "app", event_time: Math.floor(NOW / 1000), user_data: { ...CLICK, em: ["Person@Example.com"] } });
     expect(runs[0]).not.toHaveProperty("event_source_url");
     expect(d1.rows("select user_id from ad_first_agent_runs")).toEqual([{ user_id: "user_organic" }]);
+  });
+
+  it("reports ReturnedSecondDay once when an attributed account runs an agent 20+ hours after its first run, and respects opt-out", async () => {
+    const runAt = (userId: string, atMs: number) =>
+      routeFirstAgentRun(new Request("https://directory.test/cloud/first-agent-run", { method: "POST" }), "/cloud/first-agent-run", env, userId, undefined, atMs);
+
+    await handleSignupAnalyticsRequest(delivery(signup(kept())), env);
+    expect((await runAt(USER, NOW))?.status).toBe(204);
+    // Same day (< 20h after first run): does not report ReturnedSecondDay yet.
+    expect((await runAt(USER, NOW + SECOND_DAY_RETURN_MIN_GAP_MS - 60_000))?.status).toBe(204);
+    expect(sent.map((body) => (body.data as Array<Record<string, unknown>>)[0]?.event_name)).toEqual([
+      "CompleteRegistration",
+      "FirstAgentRun",
+    ]);
+
+    // 20+ hours later: reports ReturnedSecondDay once, as an app event.
+    const day2 = NOW + SECOND_DAY_RETURN_MIN_GAP_MS;
+    expect((await runAt(USER, day2))?.status).toBe(204);
+    expect((await runAt(USER, day2 + 24 * 3_600_000))?.status).toBe(204);
+    const returns = sent.map((body) => (body.data as Array<Record<string, unknown>>)[0]).filter((event) => event?.event_name === "ReturnedSecondDay");
+    expect(returns).toHaveLength(1);
+    expect(returns[0]).toMatchObject({ action_source: "app", event_time: Math.floor(day2 / 1000), user_data: { ...CLICK, em: ["Person@Example.com"] } });
+    expect(returns[0]).not.toHaveProperty("event_source_url");
+
+    // Opted-out account does not queue or send ReturnedSecondDay (tested with a fresh user so outbox dedupe cannot mask it).
+    const optedOutUser = "user_gravity_opted_out";
+    const optedOutSignup = signup(kept());
+    await handleSignupAnalyticsRequest(delivery({ ...optedOutSignup, data: { ...optedOutSignup.data, id: optedOutUser } }, "msg_opted_out"), env);
+    expect((await runAt(optedOutUser, NOW))?.status).toBe(204);
+    d1.exec("insert into cloud_sponsored_consent (user_id, consent, decided_at) values (?, 'declined', ?)", optedOutUser, NOW + 60_000);
+    expect((await runAt(optedOutUser, day2))?.status).toBe(204);
+    expect(sent.filter((body) => (body.data as Array<Record<string, unknown>>)[0]?.event_name === "ReturnedSecondDay")).toHaveLength(1);
+    expect(d1.rows("select event_key from ad_conversion_outbox where user_id = ? and event_key like 'ReturnedSecondDay:%'", optedOutUser)).toEqual([]);
   });
 
   it("gives up on an event Gravity rejects, and account deletion removes the click and its reports", async () => {

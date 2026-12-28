@@ -118,8 +118,10 @@ product analytics and never goes to PostHog. The pieces:
   person-started agent turn on any signed-in computer (desktop and brain,
   `firstAgentRunReport.ts`, skipped while product analytics is off) calls
   `POST /cloud/first-agent-run`, which reports the custom `FirstAgentRun`
-  (`action_source: "app"`) once. Only accounts with a
-  kept click are reported, never one whose ads are off
+  (`action_source: "app"`) once, and reports `ReturnedSecondDay`
+  (`action_source: "app"`) once when a later person-started run arrives at least
+  20 hours after `first_agent_run_at`. Only accounts with a
+  kept click (or US/CA organic mark) are reported, never one whose ads are off
   (`cloud_sponsored_consent` declined) or an internal one. Sends go through
   `ad_conversion_outbox` and the minute cron, retried inside Gravity's 48-hour
   dedupe window. Switches: `GRAVITY_ADVERTISER` (`on`), the secret
@@ -195,6 +197,63 @@ link. Put the question you want to read at a glance first: dashboards show the
 first question's answer as `$survey_response`, and each question's scrubbed
 answer goes under `$survey_response_<question id>`. Do not use PostHog targeting,
 URL or event conditions; DAEX's rules above decide who sees a survey.
+
+## Dashboard guide
+
+In project `510983`, start with these managed dashboards. The cohort tables
+count PostHog people, apply the project's test-account filters and use rolling
+30-day windows. A run means a settled `$ai_generation` with `feature = chat`
+and `trigger = user`, including failures and cancellations. A completion also
+requires `outcome = completed`. Timestamps measure when the turn settled.
+
+| Question | Dashboard | What to read |
+| --- | --- | --- |
+| Do Gravity sign-ups use DAEX? | ADE · Marketing acquisition | Compare first-day runs and completions with hours 24–48. Both days requires a run in each window. Only sign-ups with 48 hours of follow-up enter the denominator. |
+| Which campaigns bring people back or convert? | ADE · Sign-ups & activation | Gravity acquisition follows sign-up → run → completed own-plan turn → another run after that on a later date at least 20 hours after the first run → paid plan change. The first run can qualify as own. All returns and all paid include people who skipped steps. |
+| Where do people stop in the first hour? | ADE · Sign-ups & activation | Compare any run with the ordered empty Home path. No projects approximates zero-GitHub onboarding. A missing attempt can mean another route or missing telemetry. |
+| Did a provider sign-in succeed? | ADE · Sign-ups & activation | Compare people shown and signed in for the same provider within an hour. Other columns count events. Code entry is optional. A free-model switch records the original provider and can then record an OpenCode sign-in. OpenCode stays in raw counts only. |
+| Do samples help? | ADE - Zero-GitHub onboarding & Artifacts health | Compare full-day rows for the first assigned empty Home per person in the window. The 24-hour funnel requires an attempt after exposure and a run after the attempt. Sample selections measure inserts, not sends. Home blocks show reasons. |
+| Who returns and pays? | ADE · Retention & churn | Compare days 1–7 with exact day 7. The Cloud table counts each account once by its last observed plan and counts changes by destination. Stripe is authoritative for current subscribers. |
+| Which traffic drives failures? | ADE · Agent turns (LLM analytics) and ADE · Triage | Compare user and scheduled turns by OpenCode source, then check affected people by error kind. Triage also shows Free Models usage, refusals, daily milestones, Cloud saves, restores, cleanup and resource pressure. |
+
+### Reading the cohorts
+
+- The four attributed campaigns are `gravity-free`, `gravity-cloud`,
+  `gravity-mac` and `gravity-ios`. Organic/other includes missing attribution.
+  The campaign funnel includes recent sign-ups with less time to return.
+  Use the 48-hour comparison for equal follow-up. Its start is December 18,
+  2026, the first observed Gravity sign-up date. The run cohorts start on
+  December 5 and the Home cohort on December 24, the first full days with
+  those signals. Older clients can still lack them.
+- Own plan is a proxy from a completed turn on a named external provider or
+  OpenCode BYO, Go or paid Zen. Unknown OpenCode sources stay unclassified.
+  Free includes DAEX and Zen free. The free-only rows separate people who
+  used DAEX from those who used only Zen. Day-zero groups use the first 24
+  hours and remain fixed. D7 measures a run in hours 168–192, with a full
+  eight days observed. Small groups and self-selection limit comparisons.
+- Paid means Plus, Pro or Max without `comp = true`. The server omits
+  `comp` for ordinary plans. A plan change can be a paid-to-paid switch.
+- Order is measured per person. Without a shared launch or turn marker, a
+  later event can belong to another attempt. The Free Models split uses
+  model IDs from `adeFreeModels.ts` and `GRAVITY_MODELS` in `freeModels.ts`.
+  Hosted-capable models can fall back to a metered key. Unknown IDs stay
+  visible. Refusal reports are capped per account, code and scope. Compare
+  accounts before reports. Missing restore rows mean no observed events.
+
+### Dashboard maintenance
+
+The provisioner creates and updates managed objects. Removing a spec entry
+leaves its existing tile in PostHog. After review, the following five tiles
+can be detached manually from their original dashboards. Preserve any other
+dashboard attachments.
+
+| Dashboard | Retired tile | Remaining coverage |
+| --- | --- | --- |
+| Marketing acquisition | Weekly marketing visitors | Real website visitors filters bots and link previews. |
+| Sign-ups & activation | In-project tour outcomes | Zero-GitHub onboarding includes trigger and surface. |
+| Retention & churn | In-app survey responses | Feedback already breaks down responses by survey. |
+| GitHub star prompt | Star prompt events per week | The funnel and first vs second showing retain conversion and dismissals. |
+| Zero-GitHub onboarding & Artifacts health | In-app surveys shown, sent, and dismissed by surface | Feedback now splits the survey funnel by surface. |
 
 ## Weekly review
 

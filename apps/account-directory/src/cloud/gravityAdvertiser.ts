@@ -26,6 +26,10 @@
  *   signed in to the account first finishes an agent turn a person started
  *   (`POST /cloud/first-agent-run`, `routeFirstAgentRun`), so a campaign can
  *   optimize for people who use DAEX, not just sign up. Only the first counts.
+ * - `ReturnedSecondDay` (a custom event, `action_source: "app"`) when the
+ *   account later finishes another person-started agent turn at least
+ *   `SECOND_DAY_RETURN_MIN_GAP_MS` (20 hours) after `first_agent_run_at`,
+ *   reported once through the same route so ads can be scored by retention.
  * Nothing is reported for an account that turned ads off (its
  * `cloud_sponsored_consent` is `declined`: under US state law that is its
  * "sale/sharing" opt-out), for an internal account, or once the click is
@@ -71,13 +75,17 @@ export type GravityAdvertiserEnv = Pick<CloudEmailEnv, "CLERK_SECRET_KEY"> & {
   WEB_CLIENT_ORIGIN?: string;
 };
 
-export type GravityConversionName = "CompleteRegistration" | "Subscribe" | "FirstAgentRun";
+export type GravityConversionName = "CompleteRegistration" | "Subscribe" | "FirstAgentRun" | "ReturnedSecondDay";
+
+/** Minimum gap after an account's first agent run before another run counts as returning on a second day. */
+export const SECOND_DAY_RETURN_MIN_GAP_MS = 20 * 60 * 60_000;
 
 /** Each conversion's `event_id` prefix, and where it happened: the agent run is in the app, the rest on the web. */
 const CONVERSIONS: Record<GravityConversionName, { idPrefix: string; source: "website" | "app" }> = {
   CompleteRegistration: { idPrefix: "signup", source: "website" },
   Subscribe: { idPrefix: "subscribe", source: "website" },
   FirstAgentRun: { idPrefix: "first-agent-run", source: "app" },
+  ReturnedSecondDay: { idPrefix: "returned-second-day", source: "app" },
 };
 
 const GATEWAY_URL = "https://api.trygravity.com/gateway/events";
@@ -300,8 +308,15 @@ export async function queueGravityConversion(
     if (!found) return;
     if (await optedOut(env, args.userId)) return;
     // Only the first paid plan counts (a cancel and a new plan later is not a
-    // new customer), and only the first agent run (every computer reports it).
-    const firstColumn = args.eventName === "Subscribe" ? "subscribed_at" : args.eventName === "FirstAgentRun" ? "first_agent_run_at" : null;
+    // new customer), and only the first agent run and first second-day return
+    // (every computer reports them).
+    const firstColumn = args.eventName === "Subscribe"
+      ? "subscribed_at"
+      : args.eventName === "FirstAgentRun"
+        ? "first_agent_run_at"
+        : args.eventName === "ReturnedSecondDay"
+          ? "returned_second_day_at"
+          : null;
     const conversion = CONVERSIONS[args.eventName];
     const externalId = await gravityExternalId(args.userId);
     const eventId = `${conversion.idPrefix}-${(await sha256Hex(`daex-gravity-event-v1:${args.userId}:${args.eventKey}`)).slice(0, 40)}`;
@@ -340,7 +355,7 @@ export async function queueGravityConversion(
     const results = firstColumn
       ? await env.DB.batch([
         insert,
-        env.DB.prepare(`update ad_attributions set ${firstColumn} = ? where user_id = ? and ${firstColumn} is null`).bind(nowMs, args.userId),
+        env.DB.prepare(`update ad_attributions set ${firstColumn} = ? where user_id = ? and ${firstColumn} is null`).bind(args.eventTimeMs, args.userId),
       ])
       : [await insert.run()];
     if (!results[0]?.meta?.changes) return;
@@ -509,8 +524,10 @@ async function queueMissedFirstPaidPlans(env: GravityAdvertiserEnv, nowMs: numbe
 
 /**
  * `POST /cloud/first-agent-run`: a computer signed in to this account
- * finished its first agent turn a person started (the desktop app and the
- * brain, `firstAgentRunReport.ts`). Always 204 with no body, so the answer
+ * finished an agent turn a person started (the desktop app and the brain,
+ * `firstAgentRunReport.ts`). Reports `FirstAgentRun` once, and once a later
+ * run arrives at least `SECOND_DAY_RETURN_MIN_GAP_MS` after `first_agent_run_at`,
+ * reports `ReturnedSecondDay` once. Always 204 with no body, so the answer
  * never says whether a Gravity ad brought the account. Null for any other
  * path.
  */
@@ -524,16 +541,26 @@ export async function routeFirstAgentRun(
 ): Promise<Response | null> {
   if (path !== CLOUD_PATHS.firstAgentRun) return null;
   if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
+  let reportedEvent: "FirstAgentRun" | "ReturnedSecondDay" = "FirstAgentRun";
   try {
-    await queueGravityConversion(env, waitUntil, { userId, eventName: "FirstAgentRun", eventKey: "first-agent-run", eventTimeMs: nowMs }, nowMs);
-    // Its sign-up may not be recorded yet (a late webhook): the time waits for it, unless this run is already reported.
-    await env.DB.prepare(`
-      insert or ignore into ad_first_agent_runs (user_id, ran_at)
-      select ?, ? where not exists (select 1 from ad_attributions where user_id = ? and first_agent_run_at is not null)
-    `).bind(userId, nowMs, userId).run();
+    const attr = await env.DB.prepare(
+      "select first_agent_run_at, returned_second_day_at from ad_attributions where user_id = ?",
+    ).bind(userId).first<{ first_agent_run_at: number | null; returned_second_day_at: number | null }>();
+    if (!attr) {
+      // Its sign-up may not be recorded yet (a late webhook): keep the earliest run time unless already reported.
+      await env.DB.prepare(`
+        insert or ignore into ad_first_agent_runs (user_id, ran_at)
+        select ?, ? where not exists (select 1 from ad_attributions where user_id = ? and first_agent_run_at is not null)
+      `).bind(userId, nowMs, userId).run();
+    } else if (attr.first_agent_run_at === null) {
+      await queueGravityConversion(env, waitUntil, { userId, eventName: "FirstAgentRun", eventKey: "first-agent-run", eventTimeMs: nowMs }, nowMs);
+    } else if (attr.returned_second_day_at === null && nowMs - attr.first_agent_run_at >= SECOND_DAY_RETURN_MIN_GAP_MS) {
+      reportedEvent = "ReturnedSecondDay";
+      await queueGravityConversion(env, waitUntil, { userId, eventName: "ReturnedSecondDay", eventKey: "returned-second-day", eventTimeMs: nowMs }, nowMs);
+    }
   } catch (error) {
     // Not saved: the computer tries again on a later turn. The same answer for every account, ad-brought or not.
-    reportCloudFailure("cloud.gravity_advertiser.report_failed", { event: "FirstAgentRun", message: error instanceof Error ? error.message : "unknown" });
+    reportCloudFailure("cloud.gravity_advertiser.report_failed", { event: reportedEvent, message: error instanceof Error ? error.message : "unknown" });
     return fail("unavailable", "Try again later.", 503);
   }
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });

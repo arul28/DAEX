@@ -4,6 +4,13 @@ import type { AgentChatTurnSettledEvent } from "../chat/agentChatService";
 
 /** After a failed report, the next settled turn waits this long before trying again. */
 const RETRY_AFTER_MS = 10 * 60_000;
+/**
+ * Once a report succeeds for an account in this process, wait at least this
+ * long before reporting another settled turn so long-running apps also credit
+ * a second-day return (`ReturnedSecondDay`) without missing the 20-hour
+ * server threshold after a mid-day restart, second computer, or clock skew.
+ */
+const REPORT_COOLDOWN_MS = 4 * 60 * 60_000;
 
 /** The account service, as `cloudAccess` takes it (no import across the app boundary). */
 type Account = Parameters<typeof accountTokenWithin>[0];
@@ -16,7 +23,7 @@ function signedInAs(account: Account): string | null {
 }
 
 /** Process-wide: a host builds a reporter per project, and the report is per account. */
-const state = { reported: new Set<string>(), inFlight: false, retryAt: 0, unsupported: false };
+const state = { reportedAt: new Map<string, number>(), inFlight: false, retryAt: 0, unsupported: false };
 
 /**
  * Tells the account server once that the signed-in account ran an agent
@@ -27,9 +34,9 @@ const state = { reported: new Set<string>(), inFlight: false, retryAt: 0, unsupp
  *
  * Counts only a completed chat turn a person started: not an automation, a
  * scheduled wake or a restart resume. Nothing is sent while product analytics
- * is off. One report per account per process once the server has it; a
- * failure tries again on a turn at least ten minutes later, and an older
- * server without the route (404) ends it for the process.
+ * is off. Reports at most once every four hours per account per process once
+ * the server has it; a failure tries again on a turn at least ten minutes
+ * later, and an older server without the route (404) ends it for the process.
  */
 export function createFirstAgentRunReporter(deps: {
   analyticsEnabled: () => boolean;
@@ -52,7 +59,7 @@ export function createFirstAgentRunReporter(deps: {
           return token;
         },
       }).reportFirstAgentRun();
-      state.reported.add(userId);
+      state.reportedAt.set(userId, now());
     } catch (error) {
       // Another account signed in meanwhile: nothing was sent for it, and the first stays unreported for a later turn.
       if (error instanceof AccountChangedError) return;
@@ -74,7 +81,9 @@ export function createFirstAgentRunReporter(deps: {
       if (!deps.analyticsEnabled()) return;
       const account = deps.account();
       const userId = account ? signedInAs(account) : null;
-      if (!account || !userId || state.reported.has(userId)) return;
+      if (!account || !userId) return;
+      const lastReportedAt = state.reportedAt.get(userId);
+      if (lastReportedAt !== undefined && now() - lastReportedAt < REPORT_COOLDOWN_MS) return;
       const baseUrl = deps.baseUrl();
       if (!baseUrl) return;
       state.inFlight = true;

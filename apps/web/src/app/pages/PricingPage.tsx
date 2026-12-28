@@ -1,6 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { ArrowRight, BookOpen, Plus } from "lucide-react";
 import { LINKS } from "../../lib/links";
+import { ALL_PLAN_MODELS, DAILY_FREE_MODELS, PLUS_MODELS, UNLIMITED_FREE_MODELS } from "../../lib/freeModels";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import {
   ADS_FREE_PLAN_SENTENCE,
@@ -112,7 +114,10 @@ function Faq({ pricing }: { pricing: LivePricing }) {
         <>
           The ad price runs in the US, Canada, the UK and Australia
           {withAds?.ads ? `, where ${BRAND.CLOUD_NAME} costs ${withAds.ads.discountPct}% less with ads on` : ""}.{" "}
-          {ADS_FREE_PLAN_SENTENCE} Free Models (GPT-6, DeepSeek and GLM, with a fresh allowance every day and no AI account or key) are available in the US, Canada, the UK and Australia for now.
+          {ADS_FREE_PLAN_SENTENCE}{" "}
+          <Link to="/free" className="font-semibold text-[color:var(--dx-violet-ink)] underline">Free Models</Link>{" "}
+          ({ALL_PLAN_MODELS.length} models on every plan — {UNLIMITED_FREE_MODELS.length} unlimited hosted models plus{" "}
+          {DAILY_FREE_MODELS.length} with a fresh daily allowance, and {PLUS_MODELS.length} more with 2× the daily bar on paid plans; no AI account or key) are available in the US, Canada, the UK and Australia for now.
         </>
       ),
     },
