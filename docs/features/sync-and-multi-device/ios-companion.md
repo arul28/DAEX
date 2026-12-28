@@ -1069,8 +1069,9 @@ drift).
   when the host says `reportingTakenOver: true`. A host that does not send the
   field leaves its peers as rows of their own. Roster pages include the parent
   chain. While the phone loads local rows, the roster can fill missing parent
-  links. A saved CLI copy can still connect a worker to its Lead. Search lists
-  matching chats individually, even when the Lead also matches.
+  links. A saved CLI copy can still connect a worker to its Lead. If a lane
+  filter hides the Lead, a visible helper still groups its own workers.
+  Search lists matching chats individually, even when the Lead also matches.
 - **Lead conversations** keep replies, milestones, proof, questions, approvals
   and problems visible. Routine checks, crew reports and the starts of scheduled
   tasks stay out of the conversation. A short last reply appears when the turn

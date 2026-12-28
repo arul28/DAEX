@@ -21,7 +21,7 @@ import {
   type LeadAvatarSpec,
 } from "./lead";
 import { leadLineAtRest, leadRestLine } from "./leadRestLine";
-import { buildWorkNesting, indexNestedSubagents, type SpawnNestingSession } from "./sessionSpawnNesting";
+import { buildWorkNesting, filedSubagentsOf, indexNestedSubagents, type SpawnNestingSession } from "./sessionSpawnNesting";
 
 function makeSession(overrides: Partial<SpawnNestingSession> & { id: string; laneId: string }): SpawnNestingSession {
   return {
@@ -398,6 +398,18 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(index.nestedChildToRootParentId.get("child-a")).toBe("lead-root");
     expect(index.nestedChildToRootParentId.get("grandchild-a")).toBe("lead-root");
     expect(index.nestedChildIds.has("peer-a")).toBe(false);
+
+    expect(filedSubagentsOf([lead, child, grandchild, peer], child.id, nowMs).map(row => row.id))
+      .toEqual([grandchild.id]);
+
+    // Lane and status filters can hide either link in the same chain.
+    const parentSessions = new Map([lead, child, grandchild].map((row) => [row.id, row]));
+    for (const parent of [child, lead]) {
+      const filtered = buildWorkNesting([parent, grandchild], {
+        parentSessions, visibleParentIds: new Set([parent.id, grandchild.id]), nowMs,
+      });
+      expect([...filtered.nestedChildToRootParentId]).toEqual([[grandchild.id, parent.id]]);
+    }
   });
 
   it("keeps everything a Lead's crew starts under the Lead, except what a person took out", () => {
