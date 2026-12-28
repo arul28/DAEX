@@ -1,4 +1,4 @@
-export type SubscriptionProxyProvider = "claude" | "codex";
+export type SubscriptionProxyProvider = "codex";
 
 export type SubscriptionProxyLogin = {
   loginId: string;

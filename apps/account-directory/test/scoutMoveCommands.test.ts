@@ -68,6 +68,8 @@ describe.runIf(process.platform === "linux")("a Scout's data on a move", () => {
   const bots = ".ade/bots";
   const lanes = ".ade/linux-desktop/lanes";
   const GOES = {
+    ".claude/projects/-repo-credentials/session.jsonl": "resume",
+    ".ade/provider-homes/claude/work/projects/-repo/session.jsonl": "resume",
     "app/src/main.ts": "code",
     [`${bots}/state/.ade/ade.db`]: "being written",
     [`${bots}/state/.ade/ade.db-wal`]: "",
@@ -85,6 +87,12 @@ describe.runIf(process.platform === "linux")("a Scout's data on a move", () => {
     [`${lanes}/${SCOUT}/profiles/chromium/Default/Extensions/x/cache2/x.js`]: "an extension",
   };
   const STAYS = {
+    ".claude.json": JSON.stringify({ oauthAccount: { emailAddress: "old@example.test" } }),
+    ".claude/.credentials.json": "private",
+    ".claude/.credentials.json.bak": "private",
+    ".claude/oauth.json": "private",
+    ".ade/provider-homes/claude/work/.credentials.json": "private",
+    ".daex/provider-homes/claude/work/.credentials.json": "private",
     [`${bots}/cloud-home-${SCOUT}.json`]: "the old computer's claim",
     [`${bots}/state/.ade/secrets/sync-site-id`]: "old",
     [`${bots}/state/.ade/sock/x`]: "",

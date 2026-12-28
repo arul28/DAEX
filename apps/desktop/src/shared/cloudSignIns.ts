@@ -1,17 +1,5 @@
-/**
- * Sign-ins for cloud machines. A new cloud machine has no provider sign-in,
- * and signing in on each one is a step per machine. Instead the person signs
- * in once here: Claude with Claude Code's own `claude setup-token` (a
- * long-lived subscription token made for headless machines), the others with
- * the API key each provider's CLI reads from its environment. ADE keeps them
- * in the person's account vault; each cloud computer's brain reads them from
- * there and puts each in the variable ADE's own status reads for that
- * provider (authDetector.ts), or Codex's auth file
- * (providerLogins/providerLoginApplyPass.ts). They never go in a computer's
- * instance env: the Worker and the host would see them.
- */
-
-import type { ProviderLoginProvider } from "./types/providerLogins";
+/** Cloud API keys may follow the account. Claude signs in separately on each computer. */
+import { CLAUDE_PASS_KEY_PREFIX, type ProviderLoginProvider } from "./types/providerLogins";
 import { BRAND } from "./brand";
 
 /** One sign-in kept for new machines. Pi shares OpenCode's OpenRouter key. */
@@ -54,7 +42,7 @@ export const CLOUD_SIGN_INS: readonly CloudSignInSpec[] = [
     env: "CLAUDE_CODE_OAUTH_TOKEN",
     keyName: "Claude sign-in",
     keyUrl: null,
-    note: `Uses your Claude plan. You sign in once in the browser; ${BRAND.NAME} keeps the long-lived token Claude Code makes for this.`,
+    note: "Sign in to Claude Code on each computer.",
   },
   {
     id: "codex",
@@ -173,6 +161,15 @@ export const CLOUD_SIGN_IN_KEY_KIND = "integration";
 export const CLAUDE_PASS_VAULT_KIND = "provider_login";
 /** The single Claude item of older versions (kind `integration`); still read as saved. */
 export const LEGACY_CLAUDE_SIGN_IN_KEY = "cloud-claude-token";
+
+export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Sign in to Claude Code on each computer.";
+
+/** Only sign-in records are retired. An API key or unrelated secret may also be named claude. */
+export function isRetiredClaudeSignIn(kind: string, key: string): boolean {
+  if (kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("claude/")) return true;
+  return (kind === CLAUDE_PASS_VAULT_KIND || kind === CLOUD_SIGN_IN_KEY_KIND)
+    && (key.startsWith(CLAUDE_PASS_KEY_PREFIX) || key === LEGACY_CLAUDE_SIGN_IN_KEY || key === "claude");
+}
 
 /** One sign-in's vault key. Claude's keeps the name it had when it was the only one. */
 export function cloudSignInVaultKey(id: CloudSignInId): string {

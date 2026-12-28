@@ -26,7 +26,7 @@ import {
 } from "./agentChatService.testHarness";
 import { writeJsonWithPrevious } from "../state/durableFile";
 import { openFreshKvDb } from "../../../test/freshKvDb";
-import { afterEach, describe, expect, it, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
 import { symlinksSupported } from "../../../test/symlinks";
 import { ChatRuntimeOwnedElsewhereError, resolveAdeHomeForOwnership } from "./chatRuntimeOwnership";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
@@ -1794,6 +1794,13 @@ describe("createAgentChatService", () => {
   });
 
   describe("scout cleanup, askBot child-settle hold, and mirrored child cards", () => {
+    beforeEach(() => {
+      vi.stubEnv("ANTHROPIC_API_KEY", "test-scout-key");
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+    });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
     it("deleteProjectCtoChats deletes the CTO chat, bound automation rules, and pending asks while preserving project work chats", async () => {
       const deleteRulesBoundToChat = vi.fn(() => ({ deleted: 1, ok: true }));
       const forgetSession = vi.fn(() => true);
@@ -1979,25 +1986,18 @@ describe("createAgentChatService", () => {
 
     it("holds a scout's askBot relay reply until spawned child subagents finish and wake the scout", async () => {
       const scoutBotId = "cto_aaaaaaaaaaaaaaaaaaaa";
+      const scoutRecord = {
+        botId: scoutBotId,
+        host: { kind: "project" as const, projectId: "proj-1", origin: null },
+        state: null,
+        memory: null,
+        accountCopy: null,
+      } as never;
       const onTurnSettled = vi.fn();
       const { service } = createService({
         botServices: {
-          get: (id: string) => (id === scoutBotId
-            ? {
-                botId: scoutBotId,
-                host: { kind: "project" as const, projectId: "proj-1", origin: null },
-                state: null,
-                memory: null,
-                accountCopy: null,
-              } as never
-            : null),
-          list: () => [{
-            botId: scoutBotId,
-            host: { kind: "project" as const, projectId: "proj-1", origin: null },
-            state: null,
-            memory: null,
-            accountCopy: null,
-          } as never],
+          get: (id: string) => (id === scoutBotId ? scoutRecord : null),
+          list: () => [scoutRecord],
           sessionBotId: () => null,
         },
         botAskRelay: {

@@ -1,6 +1,7 @@
 import React, { useMemo } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { resolveChatProviderForDescriptor, type ModelDescriptor, type ProviderFamily } from "../../../shared/modelRegistry";
+import { UNATTENDED_CLAUDE_NOTICE, usesClaudeCode } from "../../../shared/unattendedModel";
 import { botMayRunOnProvider } from "../../../shared/botBrain";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
@@ -92,7 +93,7 @@ export function BotBrainPicker({
     [availableModelIds, catalogScopeKey, modelsFromAccount],
   );
   return (
-    <span className="flex items-center gap-2">
+    <span className="flex flex-wrap items-center gap-2">
       <ModelPicker
         value={modelId}
         emptyLabel={emptyLabel}
@@ -120,6 +121,7 @@ export function BotBrainPicker({
           onChange={(effort) => onChange(modelId, effort)}
         />
       ) : null}
+      {usesClaudeCode(modelId) && <span className="basis-full text-xs text-muted-fg">{UNATTENDED_CLAUDE_NOTICE}</span>}
     </span>
   );
 }

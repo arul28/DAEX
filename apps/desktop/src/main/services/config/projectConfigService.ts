@@ -536,6 +536,8 @@ function coerceModelConfig(value: unknown): ModelConfig | undefined {
   return {
     ...(asString(value.provider)?.trim() ? { provider: asString(value.provider)!.trim() as ModelConfig["provider"] } : {}),
     modelId,
+    ...(asString(value.presetId)?.trim() ? { presetId: asString(value.presetId)!.trim() } : {}),
+    ...(asString(value.credentialId)?.trim() ? { credentialId: asString(value.credentialId)!.trim() } : {}),
     ...(asString(value.thinkingLevel)?.trim()
       ? { thinkingLevel: asString(value.thinkingLevel)!.trim() as ModelConfig["thinkingLevel"] }
       : asString(legacyOrchestratorModel?.thinkingLevel)?.trim()
