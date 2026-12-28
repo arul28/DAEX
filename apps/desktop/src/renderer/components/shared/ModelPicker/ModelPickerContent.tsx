@@ -33,6 +33,7 @@ import { cn } from "../../ui/cn";
 import { MenuSettingsFooter } from "../../ui/MenuSettingsFooter";
 import { POPOVER_SURFACE_CLASS } from "../../ui/paneMenuTokens";
 import { cursorProviderAvailable } from "../../../lib/platform";
+import { resolveProviderGroupForModel } from "../../../../shared/modelRegistry";
 import { ModelListRow } from "./ModelListRow";
 import {
   formatTokenCount,
@@ -237,6 +238,7 @@ export type ModelPickerContentProps = {
   refreshErrorProvider?: AgentChatModelCatalogRefreshProvider | null;
   onOpenSignIn?: (family?: ProviderFamily, authTypes?: readonly AuthType[]) => void;
   hideSignInFamilies?: readonly ProviderFamily[];
+  cloudChatMode?: boolean;
   allowCliOnlyModels?: boolean;
   /**
    * Whether this picker offers the Custom rail entry at all.
@@ -373,6 +375,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   onOpenSignIn,
   hideSignInFamilies,
   hidePermissionRail = false,
+  cloudChatMode = false,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
@@ -1777,6 +1780,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                           onCopilotContextTierChange: rowCopilotContextTierChange,
                         } : {})}
                         omitProviderInDetail={providerScopedList && m.family === activeProviderFamily}
+                        cloudCliOnly={cloudChatMode && !m.credentialId && resolveProviderGroupForModel(m) === "claude"}
                         freeBadge={freeModelEntry(m)?.badge ?? null}
                         {...(isNoBar ? { adeFreeNoBar: true } : {})}
                         {...(isMeteredAtZero && adeFreeResetLabel ? { adeFreeExhaustedLine: adeFreeResetLabel } : {})}

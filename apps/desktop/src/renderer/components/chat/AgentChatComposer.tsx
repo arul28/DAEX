@@ -308,6 +308,7 @@ import {
   projectSecretComposerNote,
 } from "../../../shared/projectSecretRequest";
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
+import { CloudClaudeSignIn } from "./launch/CloudSignInStep";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ApplePlanComposer } from "./ApplePlanCard";
 import { PublishProjectCard } from "./PublishProjectCard";
@@ -2785,6 +2786,7 @@ function AgentChatComposerImpl({
   onSendSteerInterrupt,
   onOpenAiSettings,
   aboveComposerSlot,
+  cloudChatMode = false,
   sendBlockedReason = null,
   onSendBlocked,
   sendBlockExempt,
@@ -3243,6 +3245,7 @@ function AgentChatComposerImpl({
    * It never hides what the person typed.
    */
   aboveComposerSlot?: React.ReactNode;
+  cloudChatMode?: boolean;
   /**
    * Send is off for this reason (the target can't take the message now, e.g.
    * its provider is not signed in). The typed text stays; Enter does nothing
@@ -10083,6 +10086,7 @@ function AgentChatComposerImpl({
       {!hideModelControls && parallelChatMode && parallelConfiguringIndex != null && parallelModelSlots[parallelConfiguringIndex] ? (
         <>
           <ModelPicker
+            cloudChatMode={cloudChatMode}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
               onParallelSlotModelChange?.(parallelConfiguringIndex, next, options)}
@@ -10148,6 +10152,7 @@ function AgentChatComposerImpl({
             className="ade-chat-composer-model-slot shrink [&_button:disabled]:pointer-events-none"
           >
           <ModelPicker
+            cloudChatMode={cloudChatMode}
             // The picker's own box shrinks with the slot; without this it keeps
             // the whole name's width and spills under Copilot's mid-turn
             // context chip.
@@ -10265,7 +10270,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -11652,6 +11657,16 @@ function AgentChatComposerImpl({
           </div>
         </div>
         );
+
+        const login = askQuestionRequest?.providerMetadata?.claude_cloud_sign_in as { instanceId?: string; launchId?: string; accountId?: string } | undefined;
+        if (askQuestionRequest && typeof login?.instanceId === "string") {
+          return <div className="flex flex-col gap-2 p-3" key={pendingCardKey}>
+            <span className="text-xs text-muted-fg">{askQuestionRequest.subagent?.name ?? "Cloud computer"} · {askQuestionRequest.description}</span>
+            <CloudClaudeSignIn instanceId={login.instanceId} accountId={login.accountId} onSignedIn={() => {
+              if (!login.launchId) void onApproval("accept", null, { login: ["verified"] }, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId);
+            }} />
+          </div>;
+        }
 
         if (askQuestionRequest && nativeCard?.kind === "secret") {
           const secretRequestCard = nativeCard.card;

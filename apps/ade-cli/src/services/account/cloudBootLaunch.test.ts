@@ -1362,7 +1362,7 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
           status: async () => ({ jobId: "job-1", state: "pending", url: "https://example.com", userCode: null, needsPastedCode: true, reason: null, codeSent: false, verdict: null }),
         },
       },
-      "claude",
+      "codex",
       {
         show: async (signIn) => {
           shown.push(signIn);
@@ -1378,7 +1378,7 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(started).toHaveLength(0);
   });
 
-  it("shows the sign-in card once the bounded sync wait expires and the provider is still missing", async () => {
+  it("Claude waits for a native terminal login without starting a code job or syncing another machine’s login", async () => {
     const shown: unknown[] = [];
     let checks = 0;
 
@@ -1389,8 +1389,7 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
           checks += 1;
           return checks >= 3 ? "ready" : "missing";
         },
-        // Never settles on its own: the bounded initial wait must still let sign-in proceed.
-        waitForProviderLoginSync: () => new Promise<void>(() => {}),
+        waitForProviderLoginSync: async () => { throw new Error("Unexpected login sync"); },
       },
       "claude",
       {
@@ -1405,7 +1404,7 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     );
 
     expect(outcome).toEqual({ kind: "ready", waited: true });
-    expect(shown).toHaveLength(1);
+    expect(shown).toEqual([expect.objectContaining({ kind: "terminal", provider: "claude", jobId: null, url: null, needsPastedCode: false })]);
   });
 });
 

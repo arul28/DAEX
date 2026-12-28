@@ -855,6 +855,7 @@ struct WorkNewChatScreen: View {
   @State private var fallbackPageId = UUID()
   @State var errorMessage: String?
   @State private var modelPickerPresented = false
+  @State private var showClaudeCloudDetails = false
   /// The DAEX Free Models sheet the first message of a DAEX Cloud chat opened.
   @State private var cloudFreeModelsAsk: WorkCloudFreeModelsAsk?
   @Environment(\.duoLayout) private var duoLayout
@@ -1104,6 +1105,68 @@ struct WorkNewChatScreen: View {
 
   /// Whether the chat starts on ADE Cloud (through the account server).
   var isCloudSelected: Bool { selectedMachineKey == ADECloudMachine.id }
+  var cloudClaude: Bool { isCloudSelected && provider == "claude" && selectedPreset == nil }
+
+  private var cloudClaudeControls: some View {
+    ScrollView(.horizontal, showsIndicators: false) {
+      HStack(spacing: 10) {
+        Text("Claude runs as CLI on Cloud").foregroundStyle(ADEColor.textSecondary)
+        Button { showClaudeCloudDetails = true } label: {
+          Image(systemName: "questionmark.circle")
+        }
+        .accessibilityLabel("Why does Claude run as CLI on Cloud?")
+        .popover(isPresented: $showClaudeCloudDetails) {
+          Text("Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
+            .font(.subheadline).padding().frame(maxWidth: 300)
+            .presentationCompactAdaptation(.popover)
+        }
+        if sessionMode != .cli {
+          Button("Switch to CLI") { sessionMode = .cli }
+        }
+        Button(sessionMode == .cli ? "Offload from here" : "Run locally + offload") {
+          offload(WorkOffloadTarget(name: Brand.cloudName, token: cloudMac ? "@cloud:mac" : "@cloud:linux"), runLocally: sessionMode != .cli)
+        }
+        Button(sessionMode == .cli ? "Switch model" : "Pick another model") { modelPickerPresented = true }
+      }
+      .font(.caption.weight(.medium))
+      .padding(.horizontal, 14)
+      .frame(minHeight: 32)
+    }
+  }
+
+  private var offloadTargets: [WorkOffloadTarget] {
+    var targets = [
+      WorkOffloadTarget(name: "\(Brand.cloudName) · Linux", token: "@cloud:linux"),
+      WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac")
+    ]
+    for machine in machineOptions where machine.isLive && !machine.isCloud {
+      guard let key = machine.machineKey, !syncService.isCloudFleetKey(key) else { continue }
+      let accountKey = AccountService.shared.accountMachineKey(forFleetKey: key) ?? key
+      let device = AccountService.shared.machines.first { $0.machineKey == accountKey }?.deviceId
+      let id = workMachineMentionId(machineKey: accountKey, deviceId: device)
+      targets.append(WorkOffloadTarget(name: machine.name, token: "@mac:" + id))
+    }
+    return targets
+  }
+
+  private func offload(_ target: WorkOffloadTarget, runLocally: Bool = false) {
+    if runLocally {
+      guard let own = machineOptions.first(where: { $0.isPrimary && !focusedIsCloudComputer })
+        ?? machineOptions.first(where: { $0.isLive && !$0.isCloud && !$0.isPrimary }) else {
+        errorMessage = "Connect a computer to keep your chat there."
+        return
+      }
+      selectMachine(own)
+      sessionMode = .chat
+    }
+    let draft = firstMessage.text
+    let token = target.token
+    let title = token == "@cloud:linux" ? "\(Brand.cloudName) · Linux" : token == "@cloud:mac" ? "\(Brand.cloudName) · Mac" : target.name
+    WorkComposerMentionTitleCache.remember(token: token, title: title)
+    let line = "Offload relevant work to \(token).\n"
+    firstMessage.text = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? line : line + "\n" + draft
+    if runOnPresented { composerFocusedBeforeSheet = true } else { composerFocused = true }
+  }
 
   /// What DAEX Cloud's pick means for this start (`NewChatCloudPick`).
   var cloudPick: NewChatCloudPick {
@@ -1369,6 +1432,7 @@ struct WorkNewChatScreen: View {
         }
 
         launchSelectionRow
+        if cloudClaude { cloudClaudeControls }
 
         if let errorMessage {
           Text(errorMessage)
@@ -1501,6 +1565,9 @@ struct WorkNewChatScreen: View {
     }
     // A machine with nothing signed in starts the chat on a free model.
     .task(id: freeDefaultTaskKey) { await applyFreeDefaultIfNeeded() }
+    .onChange(of: cloudClaude ? modelId : nil, initial: true) { _, pick in
+      if pick != nil { sessionMode = .cli }
+    }
     .onChange(of: sessionMode) { _, mode in
       guard mode == .cli else { return }
       if workIsAdeFreeModel(modelId) {
@@ -2664,6 +2731,8 @@ struct WorkNewChatScreen: View {
       onMissingLanes: onRefreshLanes,
       runOnRows: { runOnRows },
       onPickRunOn: pickRunOn,
+      offloadTargets: offloadTargets,
+      onOffload: { offload($0) },
       place: { AnyView(placeSheet) },
       importPage: { AnyView(importPage) },
       copySheet: $copySheet,
@@ -3210,7 +3279,7 @@ struct WorkNewChatScreen: View {
       preset: selectedPreset,
       busy: isSending,
       // Send stays off while ADE Cloud can't take this start (the web's rule).
-      canStart: !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
+      canStart: (!cloudClaude || sessionMode == .cli) && !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
       attachmentsAvailable: attachmentsAvailable,
       canUploadAttachments: canUploadAttachments,
       runtimeMode: $runtimeMode,
@@ -3558,6 +3627,8 @@ private struct WorkNewChatStartSheets: ViewModifier {
   let onMissingLanes: @MainActor () async -> Void
   let runOnRows: () -> [WorkRunOnRow]
   let onPickRunOn: (WorkRunOnRow) -> Void
+  let offloadTargets: [WorkOffloadTarget]
+  let onOffload: (WorkOffloadTarget) -> Void
   let place: () -> AnyView
   let importPage: () -> AnyView
   @Binding var copySheet: WorkCopyFirstPick?
@@ -3569,7 +3640,7 @@ private struct WorkNewChatStartSheets: ViewModifier {
       .sheet(isPresented: $placePresented, onDismiss: onClosed) { place() }
       .workRunOnSheet(
         isPresented: $runOnPresented, computer: computer, onDismiss: onClosed,
-        rows: runOnRows, onPick: onPickRunOn
+        rows: runOnRows, onPick: onPickRunOn, offloadTargets: offloadTargets, onOffload: onOffload
       )
       .navigationDestination(isPresented: $importPresented) { importPage() }
       .onChange(of: placePresented) { _, isOpen in

@@ -658,6 +658,11 @@ extension CloudServerClient {
   /// Zen's), on the same computer (`POST /cloud/launches/:id/free-model`).
   /// An account call, with no pin.
   /// Refusals: `launch_not_waiting`, `free_models_unavailable`, `free_models_consent`.
+  func switchLaunchModel(_ launchId: String, provider: String, modelId: String) async throws -> CloudLaunchRecord {
+    let body = try JSONEncoder().encode(["provider": provider, "modelId": modelId])
+    return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/model", query: Self.launchQuery(), body: body))
+  }
+
   func startLaunchOnFreeModel(_ launchId: String) async throws -> CloudLaunchRecord {
     try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/free-model", query: Self.launchQuery(), body: Data("{}".utf8)))
   }

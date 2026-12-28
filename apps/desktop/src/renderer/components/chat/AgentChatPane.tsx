@@ -690,7 +690,9 @@ import { assertSendTaken, CHAT_QUEUE_FULL_MESSAGE } from "../../../shared/chatQu
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
 import { newerLaunchDefaults, publishLaunchDefaults, readAccountLaunchDefaults } from "./accountLaunchDefaults";
-import { AdeCloudTray, CloudSizeButton, CloudTurnCutShortStrip, useCloudLaneWithoutComputerForChat } from "./AdeCloudComposerParts";
+import { machineMentionId } from "../../../shared/accountMachineSnapshot";
+import { formatChatMentionToken } from "../../../shared/chatMentions";
+import { ClaudeCloudCliNote, AdeCloudTray, CloudSizeButton, CloudTurnCutShortStrip, useCloudLaneWithoutComputerForChat } from "./AdeCloudComposerParts";
 import { useChatLaneMoveSource } from "../laneMove/useChatLaneMoveSource";
 import { cloudLaneRestartBranchRef, cloudLaneRestartOs, cloudLaneRestartProblem, cloudLaneRestartTier } from "../cloudLane/CloudLaneWithoutComputer";
 import type { CloudAccountState } from "../../../shared/adeCloud";
@@ -5670,6 +5672,7 @@ function AgentChatPaneContent({
   draftIsLead = false,
   onLaunchCliSession,
   onShowChatDraft,
+  onShowCliDraft,
   onOpenShellSession,
   onImportedSession,
   onOpenExistingImportedSession,
@@ -5780,6 +5783,7 @@ function AgentChatPaneContent({
   draftIsLead?: boolean;
   onLaunchCliSession?: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
   onShowChatDraft?: () => void;
+  onShowCliDraft?: () => void;
   onOpenShellSession?: (
     laneId: string,
     pin?: OpenProjectBinding | null,
@@ -10112,6 +10116,9 @@ function AgentChatPaneContent({
     if (!selectedSessionId && !selectedSession && draftLaunchTarget) return draftLaunchTarget.harness;
     return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors));
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget]);
+  const claudeSubscriptionDraft = sessionProvider === "claude" && !draftCredentialId && (
+    !activeHarnessPresetId || draftLaunchTarget?.source.kind === "account" || draftLaunchTarget?.source.kind === "subscription"
+  );
   // The provider the transcript reads. `selectedSession` trails a prop-driven
   // switch by one render, so for that render the list was handed the outgoing
   // chat's provider, and every row it had just mounted rendered again once the
@@ -19465,6 +19472,7 @@ function AgentChatPaneContent({
     // A chat or a CLI session: a draft ADE Cloud can't run never falls through
     // to another machine (`cloudSend.notice` below keeps Send off).
     const cloudSend = adeCloudModeRef.current ? adeCloudSendRef.current : null;
+    if (cloudSend && kind === "chat" && claudeSubscriptionDraft) return;
     // A picked computer with no copy of the project yet: the tab's machine and its lanes do not apply.
     const copyTarget = cloudSend ? null : draftCopyTargetRef.current;
     if (!cloudSend && !copyTarget && draftMachineUnavailableRef.current) {
@@ -19932,6 +19940,7 @@ function AgentChatPaneContent({
     launchDraftIntoNewLane,
     modelId,
     onLaunchCliSession,
+    claudeSubscriptionDraft,
     openHarnessSettings,
     openLaunchedDraftSession,
     patchDraftLaunchJob,
@@ -25154,6 +25163,18 @@ function AgentChatPaneContent({
     && adeCloud.doBlock == null;
   const adeCloudMode = (adeCloudPicked || adeCloudTabDraft || adeCloudStartOnDraft) && adeCloud.available;
   adeCloudModeRef.current = adeCloudMode;
+  const cloudClaudeCli = adeCloudMode && showDraftLaunchControls && !selectedSessionId
+    && !parallelChatMode && claudeSubscriptionDraft;
+  // Switch once on a new pick. Explicitly returning to Chat keeps the draft paused.
+  const lastCloudClaudePick = useRef<string | null>(null);
+  const cloudClaudePaused = cloudClaudeCli && workDraftKind !== "cli";
+  const cloudClaudeBlock = cloudClaudePaused ? "Switch to CLI, offload or pick another model." : null;
+  useEffect(() => {
+    if (!isTileVisible) return;
+    const pick = cloudClaudeCli ? modelId || "claude" : null;
+    if (pick && lastCloudClaudePick.current !== pick && cloudClaudePaused) onShowCliDraft?.();
+    lastCloudClaudePick.current = pick;
+  }, [cloudClaudeCli, cloudClaudePaused, isTileVisible, modelId, onShowCliDraft]);
   adeCloudAccountRef.current = adeCloud.account;
   // A new chat on ADE Cloud lists the account server's catalog (`GET /cloud/models`;
   // see `resolveAdeCloudDraftModelIds`).
@@ -25744,7 +25765,7 @@ function AgentChatPaneContent({
     keepLaneOnMachine(null);
     handleDraftMachineChange(nextMachineId);
   }, [chooseDraftSetupRow, clearDraftCopyPick, draftSetupOwnsRow, handleDraftLaneSelectionChange, handleDraftMachineChange, keepLaneOnMachine, markDraftCloudChosen, setCursorCloudMode, workDraftProjectStateKey]);
-  const useThisComputerForDraft = useCallback(() => {
+  const chooseThisComputerForDraft = useCallback(() => {
     markDraftCloudChosen();
     clearDraftCopyPick();
     setCursorCloudMode(false);
@@ -25754,6 +25775,29 @@ function AgentChatPaneContent({
     handleDraftMachineChange(THIS_MACHINE_ID);
     setError(null);
   }, [clearDraftCopyPick, handleDraftMachineChange, markDraftCloudChosen, setCursorCloudMode, setError]);
+  const offloadDraft = (token: string, name: string, runLocally = false) => {
+    const draft = draftStore.get();
+    if (runLocally) {
+      chooseThisComputerForDraft();
+      onShowChatDraft?.();
+    }
+    updateComposerMentionLabel(token, token.startsWith("@cloud:") ? BRAND.CLOUD_NAME : name);
+    const line = "Offload relevant work to " + token + ".\n";
+    updateComposerDraft(draft.trim() ? line + "\n" + draft : line);
+    setComposerCaretToEndRequest(current => current + 1);
+    setComposerFocusRequest(current => current + 1);
+  };
+  const offloadTargets = [
+    ...(adeCloud.available ? [
+      { name: BRAND.CLOUD_NAME + " · Linux", token: "@cloud:linux" },
+      { name: BRAND.CLOUD_NAME + " · Mac", token: "@cloud:mac" },
+    ] : []),
+    ...[...laneMachineOptions, ...draftCloneMachineOptions].flatMap(option => {
+      const key = option.targetId && draftMachineKeyByTargetId.get(option.targetId);
+      return key && !option.reconnecting && option.id !== THIS_MACHINE_ID
+        ? [{ name: option.name, token: formatChatMentionToken("machine", machineMentionId({ machineKey: key, deviceId: null })) }] : [];
+    }),
+  ];
   // The picked machine is gone: ADE Cloud takes the draft (a new lane there).
   const useAdeCloudForDraft = useCallback(() => {
     handleDraftShelfMachineChange(ADE_CLOUD_MACHINE_ID);
@@ -27569,7 +27613,7 @@ function AgentChatPaneContent({
   const homePrimaryLane = useMemo(() => homeHandoffWork && !adeCloudMode
     ? findPrimaryDraftLane(draftShelfLanes.filter((lane) => lane.laneType == null || lane.laneType === "primary"))
     : null, [homeHandoffWork, adeCloudMode, draftShelfLanes]);
-  const homeHandoffSendBlockedReason = sendBlockedReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null;
+  const homeHandoffSendBlockedReason = cloudClaudeBlock ?? sendBlockedReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null;
   const homeHandoffReady = hasComposerSurface
     && preferencesReady
     && !loading
@@ -29568,6 +29612,7 @@ function AgentChatPaneContent({
             onJumpToThreadComment={requestThreadCommentFocus}
             surfaceMode={surfaceMode}
             fixedModelLabel={selectedSession?.devinCloud ? devinCloudVersionLabel(selectedSession.devinCloud.version) : null}
+            cloudChatMode={adeCloudMode && workDraftKind === "chat"}
             modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? fallbackChainMark : null}
             // The CTO identity surface is steer-only: the composer reads this
             // to drop "queue" from the active-turn send options.
@@ -29655,7 +29700,7 @@ function AgentChatPaneContent({
             attachmentPersistenceUnavailableReason={draftAttachmentUnavailableReason}
             attachmentTransferPending={draftAttachmentTransferPending}
             onUseThisComputer={draftMachineRecoveryAvailable
-              ? useThisComputerForDraft
+              ? chooseThisComputerForDraft
               : undefined}
             contextAttachments={contextAttachments}
             allowAttachmentOnlySubmit={
@@ -29764,10 +29809,20 @@ function AgentChatPaneContent({
             onRemoveAppControlContext={removeAppControlContext}
             onRemoveBuiltInBrowserContext={removeBuiltInBrowserContext}
             onOpenAiSettings={openProviderSignIn}
-            aboveComposerSlot={composerAboveSlot}
-            sendBlockedReason={sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
+            aboveComposerSlot={cloudClaudeCli ? (
+              <>
+                {composerAboveSlot}
+                <ClaudeCloudCliNote
+                  paused={cloudClaudePaused}
+                  onCli={() => onShowCliDraft?.()}
+                  onOffload={() => offloadDraft(adeCloud.os === "mac" ? "@cloud:mac" : "@cloud:linux", BRAND.CLOUD_NAME, cloudClaudePaused)}
+                  onSwitchModel={handleListChooseProviderFailureModel}
+                />
+              </>
+            ) : composerAboveSlot}
+            sendBlockedReason={cloudClaudeBlock ?? sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
             onSendBlocked={handleSendBlocked}
-            sendBlockExempt={sendRunsWithoutSignIn}
+            sendBlockExempt={cloudClaudePaused ? undefined : sendRunsWithoutSignIn}
             onOpenLinearSettings={openLinearSettings}
             launchPromptClipboardEnabled={launchPromptClipboardEnabled}
             launchPromptClipboardNoticeEnabled={launchPromptClipboardNoticeEnabled}
@@ -30496,7 +30551,7 @@ function AgentChatPaneContent({
               dismiss: { onDismiss: () => setError(null) },
               actions: [
                 ...(draftMachineRecoveryAvailable
-                  ? [{ label: "Use this computer", onClick: useThisComputerForDraft }]
+                  ? [{ label: "Use this computer", onClick: chooseThisComputerForDraft }]
                   : []),
                 ...(draftCloudRecoveryAvailable && !adeCloudMode
                   ? [{ label: `Use ${BRAND.CLOUD_NAME}`, onClick: useAdeCloudForDraft }]
@@ -31038,6 +31093,8 @@ function AgentChatPaneContent({
                                   the rows already on screen instead of
                                   pushing every row up. */}
                               <DraftMachinePicker
+                                offloadTargets={offloadTargets}
+                                onOffload={offloadDraft}
                                 machines={draftShelfMachineOptions}
                                 selectedMachineId={draftShelfMachineValue}
                                 onChange={handleDraftShelfMachineChange}

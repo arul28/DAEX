@@ -4654,7 +4654,7 @@ describe("ADE Cloud server launcher", () => {
     const milliFor = (minutes: number) => Math.round((minutes * MIN * 1000) / HOUR);
     const signIn = (at: number) => ({
       provider: "codex", label: "Codex", kind: "device", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
-      userCode: "ABCD-1234", needsPastedCode: false, signInId: null, reason: null, expiresAt: at + 30 * MIN,
+      userCode: "ABCD-1234", needsPastedCode: false, signInId: null, reason: null, expiresAt: at + 15 * MIN,
     });
     const stages = (body: Row) => harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, body);
     const at = (minutes: number) => { clock = NOW + minutes * MIN; };
@@ -4677,7 +4677,7 @@ describe("ADE Cloud server launcher", () => {
       expect((await stages({ state: "waiting_for_sign_in", signIn: signIn(clock), stages: [{ id: "computer", status: "done" }, { id: "clone", status: "done" }, { id: "sign_in", status: "running" }] })).status).toBe(200);
     };
     const expire = async (error: string) => {
-      at(33);
+      at(18);
       expect((await stages({ state: "failed", error })).status).toBe(200);
       await endFailed();
     };
@@ -4701,12 +4701,12 @@ describe("ADE Cloud server launcher", () => {
         at(15);
         expect((await restarted()).status).toBe(200);
         // Still the same wait: the step and its end stay, and nothing of an end ran (no charge, the window open).
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 33 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 18 * MIN);
         at(16);
         expect((await stages({ state: "waiting_for_sign_in", signIn: signIn(clock) })).status).toBe(200);
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 33 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 18 * MIN);
         // The first end plus the grace: the free window's own end.
-        at(35);
+        at(20);
         await endFailed();
         expect(harness.row("select state, error from cloud_launches where launch_id = ?", LAUNCH)).toEqual({ state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT });
       }, 0],
@@ -4716,10 +4716,10 @@ describe("ADE Cloud server launcher", () => {
         // A report with the clone already done (a repository cloned before), sign-in not started yet.
         at(16);
         expect((await stages({ state: "joined", stages: [{ id: "computer", status: "done" }, { id: "join", status: "done" }, { id: "clone", status: "done" }, { id: "sign_in", status: "pending" }] })).status).toBe(200);
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 33 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 18 * MIN);
         at(17);
         expect((await stages({ state: "waiting_for_sign_in", signIn: signIn(clock) })).status).toBe(200);
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 33 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 18 * MIN);
         at(18);
         await cancel();
       }, 0],
@@ -4754,15 +4754,19 @@ describe("ADE Cloud server launcher", () => {
         at(20);
         expect((await signedIn()).status).toBe(200);
       }, milliFor(20)],
-      ["a finished sign-in, then a later wait for a sign-in again, gets a fresh 30 minutes", () => {}, async () => {
+      ["a finished sign-in, then a later wait for a sign-in again, gets a fresh 15 minutes", () => {}, async () => {
         at(10);
         expect((await signedIn()).status).toBe(200);
         at(12);
         expect((await stages({ state: "waiting_for_sign_in", signIn: signIn(clock) })).status).toBe(200);
-        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 42 * MIN);
+        expect(((await read()).signIn as { expiresAt?: number } | null)?.expiresAt).toBe(NOW + 27 * MIN);
         at(13);
         await cancel();
       }, milliFor(13)],
+      ["a completed and charged wait leaves the third cancellation free", () => {
+        opensToday(3);
+        harness.exec("update cloud_launches set state = 'done', sign_in_charged_at = ? where launch_id = 'earlier-1'", NOW - 1);
+      }, async () => { at(10); await cancel(); }, 0],
       ["a fourth wait the same day is charged", () => opensToday(3), async () => { at(10); await cancel(); }, milliFor(10)],
       ...(["use", "activity"] as const).map((route): [string, () => void, () => Promise<void>, number] => [
         `a terminal reported through /${route} charges from that moment`, () => {}, async () => {
@@ -4798,7 +4802,7 @@ describe("ADE Cloud server launcher", () => {
     const sweep = () => failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
     const serverTimeout = async () => { at(36); await sweep(); };
     const ownTimeout = async () => {
-      at(33);
+      at(18);
       expect((await stages({ state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT })).status).toBe(200);
       at(34);
       await sweep();
@@ -5435,16 +5439,16 @@ describe("ADE Cloud server launcher", () => {
 
     it("the next day's reconcile charges no minute of a free wait back", async () => {
       await startWaiting();
-      at(33);
+      at(18);
       expect((await stages({ state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT })).status).toBe(200);
       await endFailed();
-      expect(harness.row("select free_ms from cloud_computer_days where instance_id = ?", MADE)).toEqual({ free_ms: 33 * MIN });
+      expect(harness.row("select free_ms from cloud_computer_days where instance_id = ?", MADE)).toEqual({ free_ms: 18 * MIN });
       harness.insert("cloud_settings", { key: "last_daily_day", value: "2026-11-08", updated_at: NOW });
       const network = harness.net.fetchStub;
       vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input);
         // The provider bills every awake minute of the day, the free wait too.
-        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 33, total_micros: 100_000 }] : [] }), { status: 200 });
+        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 18, total_micros: 100_000 }] : [] }), { status: 200 });
         return network(input, init);
       });
       clock = NOW + DAY;

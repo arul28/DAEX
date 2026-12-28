@@ -434,6 +434,7 @@ struct WorkChatMention: Equatable {
     /// One of the account's machines, by machine key. Read-only by contract:
     /// the expansion tells the agent it may only read from it.
     case machine
+    case cloud
     case mcp
     /// A scout on the account, by its id (`@bot:<id>`): the mention asks it.
     case bot
@@ -447,6 +448,7 @@ struct WorkChatMention: Equatable {
       case .terminal: return "term"
       case .pullRequest: return "pr"
       case .machine: return "mac"
+      case .cloud: return "cloud"
       case .mcp: return "mcp"
       case .bot: return "bot"
       }
@@ -459,6 +461,7 @@ struct WorkChatMention: Equatable {
       case "term": return .terminal
       case "pr": return .pullRequest
       case "mac": return .machine
+      case "cloud": return .cloud
       case "mcp": return .mcp
       case "bot": return .bot
       default: return nil
@@ -487,7 +490,7 @@ struct WorkChatMention: Equatable {
       case .lane: return .lane
       case .terminal: return .terminal
       case .pullRequest: return .pullRequest
-      case .machine: return .machine
+      case .machine, .cloud: return .machine
       case .mcp: return .mcp
       case .bot: return .bot
       }
@@ -509,6 +512,7 @@ struct WorkChatMention: Equatable {
     case .lane: return "Lane \(short)"
     case .terminal: return "Terminal \(short)"
     case .pullRequest: return "PR \(short)"
+    case .cloud: return Brand.cloudName + (id == "mac" ? " · Mac" : " · Linux")
     case .machine: return "Machine \(short)"
     case .mcp: return "MCP \(id)"
     case .bot: return "\(Brand.botNoun.prefix(1).uppercased())\(Brand.botNoun.dropFirst()) \(short)"
@@ -527,7 +531,7 @@ enum WorkChatMentionDetector {
   // and the token must sit at a word boundary so emails and `foo@chat:bar`
   // substrings never match.
   private static let regex = try! NSRegularExpression(
-    pattern: "(?:^|[\\s(\\[{,])@(chat|lane|term|pr|mac|mcp|bot):([A-Za-z0-9._-]+)",
+    pattern: "(?:^|[\\s(\\[{,])@(chat|lane|term|pr|mac|cloud|mcp|bot):([A-Za-z0-9._-]*[A-Za-z0-9_-])",
     options: []
   )
 
@@ -1882,7 +1886,7 @@ struct WorkComposerSuggestion: Identifiable, Equatable {
       case .lane: return .lanes
       case .terminal: return .terminals
       case .pullRequest: return .pullRequests
-      case .machine: return .machines
+      case .machine, .cloud: return .machines
       case .mcp: return .mcpServers
       case .bot: return .bots
       case nil: return .files

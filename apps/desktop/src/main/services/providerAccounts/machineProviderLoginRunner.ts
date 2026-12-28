@@ -5,6 +5,24 @@ import { createProviderLoginRunner, type ProviderLoginRunner } from "./providerL
 
 let runner: ProviderLoginRunner | null = null;
 
+export function claudeTerminalConfigHome(id?: string | null): string | undefined {
+  if (id == null || id === "claude") return undefined;
+  const instance = getMachineProviderInstanceStore().get(id);
+  if (!instance || instance.provider !== "claude" || instance.id !== id) {
+    throw new Error("This Claude account is no longer available.");
+  }
+  return instance.configHome;
+}
+
+export async function refreshClaudeTerminalLogin(configHome?: string): Promise<void> {
+  const store = getMachineProviderInstanceStore();
+  const instanceId = configHome ? store.list("claude").find(item => item.configHome === configHome)?.id : "claude";
+  if (!instanceId) return;
+  await recheckSignedOutLogins({ provider: "claude", instanceId, afterLogin: true }).catch(() => []);
+  await store.refreshAccounts("claude");
+  noteProviderLoginChanged("claude", { restart: { instanceIds: [instanceId] } });
+}
+
 /**
  * The one login runner for this machine's provider accounts, shared by the
  * local IPC handlers and the `provider_instances` actions a pinned Settings

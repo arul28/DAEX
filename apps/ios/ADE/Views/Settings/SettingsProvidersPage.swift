@@ -12,7 +12,7 @@ import SwiftUI
 ///
 /// A row opens that provider's one page, which holds every computer's state
 /// for it, the sign-in this phone can run, the logins of Claude and Codex with
-/// their smart switching, and the account's sign-ins or Claude passes.
+/// their smart switching, and the account's sign-ins.
 ///
 /// Below the list: the cloud place, whose chats use the account's sign-ins,
 /// and the Custom providers the account saved from the desktop.
@@ -1427,7 +1427,7 @@ struct SettingsCustomProviderRow: View {
 
 /// One provider on every computer, on one page: what it is on each of them,
 /// the sign-in this phone can run where it can, the logins of Claude and Codex
-/// with their smart switching, and the account's sign-ins or Claude passes.
+/// with their smart switching, and the account's sign-ins.
 ///
 /// Provider-first, as the desktop's `ProviderDetailPage` is: the page is about
 /// the provider, and the computers are rows inside it. The maker's banner
@@ -1498,12 +1498,6 @@ struct SettingsProviderDetailPage: View {
       modelsSection
       accountsSection
 
-      // The passes and the account's sign-ins, on the provider's own page:
-      // without them the person had to look in a second place for the thing
-      // that makes this provider work in the cloud.
-      if provider.id == "claude", cloudOffered, let status = logins.status {
-        ProviderClaudePassesSection(status: status)
-      }
       ProviderMachineSignIns(
         model: logins,
         provider: provider.id,

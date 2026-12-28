@@ -550,7 +550,7 @@ export function captureGithubAppConnect(
  * - `cancelled`: the person cancelled the start in the step.
  * - `free_model`: the chat started on DAEX Free Models instead.
  */
-export type CloudSignInStep = "shown" | "code_sent" | "code_refused" | "signed_in" | "timed_out" | "cancelled" | "free_model";
+export type CloudSignInStep = "shown" | "code_sent" | "code_refused" | "signed_in" | "timed_out" | "cancelled" | "free_model" | "switched_model";
 /** Which screen acted; `computer` for the computer's own reports. */
 export type CloudSignInClient = "desktop" | "web" | "ios" | "computer";
 

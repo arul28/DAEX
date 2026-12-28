@@ -417,3 +417,34 @@
   white-space: nowrap;
   border: 0;
 }
+
+.ade-sis-claude-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  font-size: clamp(11px, 2.9vw, 13px);
+}
+.ade-sis-claude-actions button {
+  white-space: nowrap;
+  padding: 7px clamp(5px, 1.5vw, 11px);
+  border-radius: 7px;
+  font-weight: 550;
+}
+.ade-sis-claude-actions button:first-child {
+  background: #d97757;
+  color: #19110e;
+}
+.ade-sis-claude-actions button:last-child { margin-left: auto; border: 1px solid var(--sis-rule); }
+.ade-sis-claude-actions button:disabled { opacity: .48; }
+.ade-sis-claude-actions button:enabled:hover { box-shadow: inset 0 0 0 1px #d97757; }
+.ade-sis-claude-actions button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.ade-sis-claude-terminal {
+  height: clamp(280px, 46vh, 420px);
+  flex: none;
+  padding: 12px;
+  border: 1px solid var(--sis-rule);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #0b0c0e;
+}

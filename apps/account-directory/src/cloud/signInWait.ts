@@ -21,7 +21,7 @@ import { logCloud, reportCloudFailure, settleStatements, stretchChargeEnd, type 
  * - Someone used the computer during it (a chat, a CLI, a terminal): the time
  *   from that report on is charged (`endSignInFreeAt`).
  * - It ends by itself at the wait's end: the computer's `expiresAt` (held to
- *   the server's own length, `cloudSignInWaitMsFor`: 30 minutes, a cloud Mac
+ *   the server's own length, `cloudSignInWaitMsFor`: 15 minutes, a cloud Mac
  *   10) plus `CLOUD_SIGN_IN_END_GRACE_MS` for the failed report and the
  *   computer's delete, and never past `SIGN_IN_FREE_MAX_MS` from the
  *   computer's start. The meter runs again from there.
@@ -30,7 +30,7 @@ import { logCloud, reportCloudFailure, settleStatements, stretchChargeEnd, type 
 /** Free sign-in waits an account gets a UTC day; later ones are charged as before, and the step says so. */
 export const SIGN_IN_FREE_WAITS_PER_DAY = 3;
 /** The longest free window from the computer's first awake moment, whatever the wait (`SIGN_IN_WAIT_MS` in launches.ts, the end for a computer gone silent). */
-export const SIGN_IN_FREE_MAX_MS = 45 * 60_000;
+export const SIGN_IN_FREE_MAX_MS = 25 * 60_000;
 
 export const SIGN_IN_FREE_SENTENCE = "Nothing is charged if you cancel here.";
 export const SIGN_IN_ENDED_FREE_NOTE = "Nothing was charged for the wait.";
@@ -139,7 +139,7 @@ export async function openSignInFreeWait(env: CloudEnv, launch: SignInWaitLaunch
     if (computer.free_wake_started_at != null || computer.free_wake_until != null) return false;
     const dayStart = Date.parse(`${new Date(now).toISOString().slice(0, 10)}T00:00:00Z`);
     const used = await env.DB.prepare(`
-      select count(*) as n from cloud_launches where user_id = ? and sign_in_free_opened_at >= ?
+      select count(*) as n from cloud_launches where user_id = ? and sign_in_free_opened_at >= ? and sign_in_charged_at is null
     `).bind(launch.user_id, dayStart).first<{ n: number }>();
     if ((used?.n ?? 0) >= SIGN_IN_FREE_WAITS_PER_DAY) return false;
     // The claim counts the day's waits again in its own write: two computers that report their first wait
@@ -152,7 +152,7 @@ export async function openSignInFreeWait(env: CloudEnv, launch: SignInWaitLaunch
       env.DB.prepare(`
         update cloud_launches set sign_in_free_at = ?, sign_in_free_opened_at = ?
         where launch_id = ? and sign_in_free_opened_at is null
-          and (select count(*) from cloud_launches where user_id = ? and sign_in_free_opened_at >= ?) < ?
+          and (select count(*) from cloud_launches where user_id = ? and sign_in_free_opened_at >= ? and sign_in_charged_at is null) < ?
           and exists (select 1 from cloud_computers where instance_id = ? and awake_since = ? and free_wake_started_at is null and free_wake_until is null and deleted_at is null)
       `).bind(start, now, launch.launch_id, launch.user_id, dayStart, SIGN_IN_FREE_WAITS_PER_DAY, computer.instance_id, start),
       env.DB.prepare(`
@@ -257,11 +257,15 @@ export async function endSignInFreeAt(env: CloudEnv, computer: ComputerRow, at: 
 /** Whether a brain's activity report names work a person started (anything but the launch's own wait). */
 export function reportNamesWork(report: { runningAgents?: unknown; fullPriceWork?: unknown; openTerminals?: unknown; authOnlyTerminals?: unknown }): boolean {
   const agents = typeof report.runningAgents === "number" ? report.runningAgents : 0;
-  const work = Array.isArray(report.fullPriceWork) ? report.fullPriceWork.length : 0;
+  // Auth terminals are absent from the host's counts. Ignore one even if
+  // an older reporter includes its entry in the detailed work list.
+  const work = Array.isArray(report.fullPriceWork) && report.fullPriceWork.some(
+    entry => entry?.authOnly !== true && entry?.toolType !== "auth",
+  );
   const terminals = typeof report.openTerminals === "number" ? report.openTerminals : 0;
   const authOnly = typeof report.authOnlyTerminals === "number" && Number.isInteger(report.authOnlyTerminals)
     && report.authOnlyTerminals > 0 && report.authOnlyTerminals <= terminals ? report.authOnlyTerminals : 0;
-  return agents > 0 || work > 0 || terminals > authOnly;
+  return agents > 0 || work || terminals > authOnly;
 }
 
 const IOS_APP_AGENT = /^(?:DAEX|ADE)-iOS\//;

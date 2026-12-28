@@ -19,6 +19,8 @@ import {
   writeSavedContinueAfterRestart,
 } from "../../../../../ade-cli/src/services/runtime/continueAfterRestartStore";
 import { readSavedUpdateTrack } from "../../../../../ade-cli/src/services/runtime/updateTrackStore";
+import { createAuthTerminal } from "../ipc/ptyIpc";
+import { denyAuthTerminal } from "../pty/authTerminals";
 import { codedError, encodeCodedErrorMessage, isErrnoLikeCode } from "../../../shared/codedError";
 import { LaneShareError } from "../../../../../ade-cli/src/services/sync/laneShareError";
 import type { LaneShareCaller } from "../../../shared/laneShareRights";
@@ -5089,18 +5091,23 @@ function buildTerminalDomainService(runtime: AdeRuntime): TerminalDomainService 
       return runtime.ptyService.listTerminals(args as Parameters<typeof runtime.ptyService.listTerminals>[0]);
     },
     read(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.readTerminal(args as Parameters<typeof runtime.ptyService.readTerminal>[0]);
     },
     preview(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.previewTerminal(args as Parameters<typeof runtime.ptyService.previewTerminal>[0]);
     },
     async write(args) {
+      denyAuthTerminal(args);
       return await runtime.ptyService.writeTerminal(args as Parameters<typeof runtime.ptyService.writeTerminal>[0]);
     },
     resize(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.resizeTerminal(args as Parameters<typeof runtime.ptyService.resizeTerminal>[0]);
     },
     signal(args) {
+      denyAuthTerminal(args);
       return runtime.ptyService.signalTerminal(args as Parameters<typeof runtime.ptyService.signalTerminal>[0]);
     },
     activeForChat(args) {
@@ -5112,6 +5119,7 @@ function buildTerminalDomainService(runtime: AdeRuntime): TerminalDomainService 
     // Terminal watches run where the chat runs. A runtime without one (no chat
     // service) answers plainly instead of advertising a watch nobody delivers.
     async watch(args) {
+      denyAuthTerminal(args);
       const parsed = readTerminalWatchArgs(args);
       const verifiedRemote = readVerifiedRemoteTerminalWatcher(args);
       return await requireTerminalWatchService(runtime).watch(
@@ -7726,6 +7734,9 @@ export function getAdeActionDomainServices(
           : args.text;
         return runtime.ptyService.sendToSession({ ...args, text }, undefined, parseSessionInputOrigin(inputOrigin) ? "desktop" : undefined);
       },
+      // Never forward a second positional argument into create's internal options.
+      create: (args: Parameters<typeof runtime.ptyService.create>[0]) => runtime.ptyService.create(args),
+      createAuthTerminal: (args: unknown) => createAuthTerminal(runtime.ptyService, args),
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true
           ? runtime.ptyService.disposeWithExitReceipt(args)

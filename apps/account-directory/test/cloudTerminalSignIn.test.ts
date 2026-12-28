@@ -1,0 +1,66 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
+import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
+import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness } from "./cloudAccountHarness";
+import { mintToken } from "./jwks";
+
+describe("Claude CLI launch sign-in", () => {
+  const originalFetch = globalThis.fetch;
+  const id = "0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10";
+  const path = "/cloud/launches/" + id;
+  const launch = { kind: "cli", provider: "claude", modelId: "claude-sonnet-5", prompt: "Fix the login page." };
+  let harness: Harness;
+  let clock: number;
+  beforeEach(async () => {
+    const token = await mintToken({ sub: OWNER });
+    clock = NOW;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    harness = buildCloudHarness({ getToken: () => token, getClock: () => clock });
+    Object.assign(harness.env, { CLERK_SECRET_KEY: "sk_test", CLOUD_LAUNCH_JOIN_KEY: "join-key-test", WEB_CLIENT_ORIGIN: "https://app.ade.test" });
+    seedAccount(harness, OWNER);
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active', included_milli = 300000 where user_id = ?", OWNER);
+    const start = await harness.send(OWNER, "POST", "/cloud/launches", {
+      launchId: id, kind: "lane", sizeId: "medium", project: { origin: "https://github.com/Acme/Widgets.git" },
+      lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" }, launch,
+    });
+    expect(start.status).toBe(201);
+    clock += 3 * MINUTE;
+    const waiting = await harness.send(OWNER, "PUT", path + "/stages", {
+      state: "waiting_for_sign_in",
+      signIn: { provider: "claude", kind: "terminal", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
+        userCode: "ABCD-1234", needsPastedCode: true, expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
+      stages: [{ id: "clone", status: "running" }, { id: "sign_in", status: "running", detail: "Claude" }],
+    });
+    expect(waiting.status).toBe(200);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    globalThis.fetch = originalFetch;
+  });
+
+  it("keeps login data off the launch while clone is running", async () => {
+    const read = await harness.send(OWNER, "GET", path);
+    expect(await read.json()).toMatchObject({
+      signIn: { kind: "terminal", url: null, jobId: null, userCode: null, needsPastedCode: false, expiresAt: clock + 15 * MINUTE },
+      stages: expect.arrayContaining([expect.objectContaining({ id: "clone", status: "running" })]),
+    });
+  });
+
+  it("switches the original prompt to a chat on the same computer", async () => {
+    const switched = await harness.send(OWNER, "POST", path + "/model", { provider: "codex", modelId: "gpt-5" });
+    expect(switched.status).toBe(200);
+    expect(await switched.json()).toMatchObject({
+      kind: "chat", request: { chat: { provider: "codex", prompt: launch.prompt, switchedFrom: { provider: "claude" } } },
+    });
+  });
+
+  it("preserves the billing outcome when the computer reports a timeout", async () => {
+    clock += CLOUD_SIGN_IN_WAIT_MS;
+    const ended = await harness.send(OWNER, "PUT", path + "/stages", { state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT });
+    expect(ended.status).toBe(200);
+    const read = await harness.send(OWNER, "GET", path);
+    expect(await read.json()).toMatchObject({ state: "failed", signIn: null, endNote: SIGN_IN_ENDED_FREE_NOTE });
+  });
+});

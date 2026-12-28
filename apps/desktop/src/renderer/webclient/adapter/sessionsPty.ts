@@ -36,7 +36,7 @@ import {
   type SessionLifecyclePatch,
 } from "../../lib/sessionLifecycleOverlay";
 import { SessionLifecycleUnavailableError } from "./sessionLifecycleSupport";
-import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
+import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
 import { previewRowsFromTranscript } from "../../components/terminals/terminalPreviewRows";
 import { BRAND } from "../../../shared/brand";
 
@@ -677,6 +677,18 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   // reachable at all — a member that omits it lets JS drop the pin on the floor
   // and serves the call against whichever host this adapter happens to hold.
   const pty: Record<string, unknown> = {
+    releaseSignInHold: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebRuntimePinRoutable("pty.releaseSignInHold", pin, infra);
+      return commands.call("pty.releaseSignInHold", asRecord(args), mutation);
+    },
+    createAuthTerminal: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("pty.createAuthTerminal", pin, client);
+      return commands.call("pty.createAuthTerminal", asRecord(args), mutation);
+    },
+    authTerminal: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("pty.authTerminal", pin, client);
+      return commands.call("pty.authTerminal", asRecord(args), mutation);
+    },
     create: async (args: unknown, pin?: RuntimePinArg): Promise<PtyCreateResult> => {
       assertWebRuntimePinRoutable("pty.create", pin, infra);
       const record = asRecord(args);

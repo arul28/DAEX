@@ -119,6 +119,7 @@ export type ModelListRowProps = {
   /** The list is scoped to this row's provider, so the detail line need not name it. */
   omitProviderInDetail?: boolean;
   /** A free model's tag (`shared/freeModels.ts`); absent for every other model. */
+  cloudCliOnly?: boolean;
   freeBadge?: FreeModelBadgeKind | null;
   /**
    * The account must unlock this model first (ADE Free Models under the
@@ -167,6 +168,7 @@ export const ModelListRow = memo(function ModelListRow({
   copilotContextTier = "default",
   onCopilotContextTierChange,
   omitProviderInDetail = false,
+  cloudCliOnly = false,
   freeBadge = null,
   lockedLine = null,
   lockedDimmed = false,
@@ -377,7 +379,7 @@ export const ModelListRow = memo(function ModelListRow({
           aria-disabled={!isAvailable || meteredExhausted || (Boolean(lockedLine) && lockedDimmed) || undefined}
           aria-selected={isActive}
           aria-current={isFocused ? "true" : undefined}
-          aria-label={`${model.displayName}${sub ? `, ${sub}` : ""}${adeFreeNoBar ? ", unlimited" : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || meteredExhausted || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${meteredExhausted && adeFreeExhaustedLine ? `. ${adeFreeExhaustedLine}` : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
+          aria-label={`${model.displayName}${cloudCliOnly ? ", CLI only on Cloud" : ""}${sub ? `, ${sub}` : ""}${adeFreeNoBar ? ", unlimited" : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || meteredExhausted || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${meteredExhausted && adeFreeExhaustedLine ? `. ${adeFreeExhaustedLine}` : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
             // This label replaces the descendants' accessible names, so the
             // badge beside the chip is otherwise invisible to a screen reader —
             // and "the server gave you a different tier" is exactly the kind of
@@ -462,6 +464,7 @@ export const ModelListRow = memo(function ModelListRow({
                 </span>
               ) : null}
               {adeFreeNoBar ? <NoBarFreeModelBadge /> : null}
+              {cloudCliOnly && <span className="shrink-0 rounded bg-fg/[0.06] px-1.5 py-0.5 text-[10px] text-muted-fg">CLI only on Cloud</span>}
               {freeBadge && !(adeFreeNoBar && freeBadge === "ad-supported") ? <FreeModelBadge badge={freeBadge} /> : null}
               {lockedLine ? (
                 <LockSimple size={11} weight="bold" className="shrink-0 text-muted-fg/70" aria-hidden data-model-picker-locked="true" />

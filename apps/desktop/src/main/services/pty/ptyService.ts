@@ -94,6 +94,7 @@ import { noteLiveTurn, plannedStopRecordedFor, registerPlannedStopCliSource } fr
 import { trackedCliReopensAfterRestart } from "../../../shared/cliChildSession";
 import { CLI_NOT_REOPENED_NOTICE, isCliRestartMessage } from "../../../shared/chatAutoResume";
 import { createCliTurnRecorder, recordCliSessionsToReopen, resetCliCrashReopenCount, type CliReopenEntry } from "./cliReopenAfterRestart";
+import { createAuthTerminals, denyAuthTerminal } from "./authTerminals";
 import { ensureNodePtySpawnHelperExecutable } from "./nodePtySpawnHelper";
 import { CODEX_LARGE_PASTE_CHARS, codexComposerPasteState } from "./codexPasteSubmit";
 import { remoteWorkLaneIdFor } from "../remoteWork/remoteWorkCopyService";
@@ -3613,6 +3614,7 @@ export function createPtyService({
   loadPty: () => typeof ptyNs;
   disposePtyBackend?: () => void;
 }) {
+  const authTerminals = createAuthTerminals(clampDims);
   const ptys = new Map<string, PtyEntry>();
   const stoppingPtys = new Map<string, StoppingPty>();
 
@@ -9326,6 +9328,7 @@ export function createPtyService({
     ptyId?: string | null;
     chatSessionId?: string | null;
   }): string | null => {
+    denyAuthTerminal(args);
     const terminalId = cleanOptionalId(args.terminalId);
     if (terminalId) {
       if (!sessionService.get(terminalId)) {
@@ -10242,9 +10245,12 @@ export function createPtyService({
       movedAwayCliLock = lock;
     },
 
+    authTerminal: authTerminals.exchange,
+
     async create(
       args: PtyCreateArgs,
       internal: {
+        authOnly?: boolean;
         /**
          * Starting the CLI again after its sign-in (`relaunchCliAfterSignIn`),
          * with no sign-in check. `fresh`: the caller's new launch again, keeping
@@ -10261,6 +10267,8 @@ export function createPtyService({
         authOnly?: boolean;
       } = {},
     ): Promise<PtyCreateResult> {
+      if (internal.authOnly === true) return authTerminals.create(args);
+      denyAuthTerminal(args);
       const signInRelaunch = internal.signInRelaunch ?? null;
       const freshSignInRelaunch = signInRelaunch === "fresh";
       // A cloud computer's agent CLIs go in the lane it holds, like its chats. A shell may still name the main checkout,
@@ -13670,6 +13678,7 @@ export function createPtyService({
     },
 
     write({ ptyId, data, inputOrigin }: { ptyId: string; data: string; inputOrigin?: unknown }): boolean {
+      denyAuthTerminal(ptyId);
       const entry = ptys.get(ptyId);
       if (!entry) return false;
       // Enter in a CLI chat is a message sent: remember which desktop sent it
@@ -14186,6 +14195,7 @@ export function createPtyService({
     },
 
     async writeTerminal(args: ChatTerminalWriteArgs): Promise<{ ok: true }> {
+      denyAuthTerminal(args);
       if (!args || typeof args.data !== "string") {
         throw new Error("terminal.write requires string data.");
       }
@@ -14284,6 +14294,7 @@ export function createPtyService({
     },
 
     resizeTerminal(args: ChatTerminalResizeArgs): { ok: true; cols: number; rows: number } {
+      denyAuthTerminal(args);
       if (!args) throw new Error("terminal.resize requires terminalId, ptyId, or an active chat terminal.");
       const ptyId = cleanOptionalId(args.ptyId);
       let live: [string, PtyEntry] | null = null;
@@ -14307,6 +14318,7 @@ export function createPtyService({
     },
 
     signalTerminal(args: ChatTerminalSignalArgs): { ok: true } {
+      denyAuthTerminal(args);
       if (!args || (args.signal !== "SIGINT" && args.signal !== "SIGTERM" && args.signal !== "SIGKILL")) {
         throw new Error("terminal.signal requires SIGINT, SIGTERM, or SIGKILL.");
       }
@@ -14335,6 +14347,7 @@ export function createPtyService({
     },
 
     resize({ ptyId, cols, rows }: { ptyId: string; cols: number; rows: number }): void {
+      denyAuthTerminal(ptyId);
       const entry = ptys.get(ptyId);
       if (!entry) return;
       const safe = clampDims(cols, rows);
@@ -14937,6 +14950,7 @@ export function createPtyService({
     },
 
     async disposeWithExitReceipt({ ptyId, sessionId }: { ptyId: string; sessionId?: string }): Promise<PtyDisposeResult> {
+      denyAuthTerminal({ ptyId, sessionId });
       const existing = stoppingPtys.get(ptyId);
       if (existing && sessionId && existing.sessionId !== sessionId) {
         return { disposed: false, reason: "session-mismatch", processTreeExited: false };
@@ -14953,6 +14967,7 @@ export function createPtyService({
     },
 
     dispose({ ptyId, sessionId }: { ptyId: string; sessionId?: string }): PtyDisposeResult {
+      denyAuthTerminal({ ptyId, sessionId });
       const entry = ptys.get(ptyId);
       if (!entry) {
         if (!sessionId) return { disposed: false, reason: "missing" };
@@ -15145,6 +15160,7 @@ export function createPtyService({
      * (`cliReopenAfterRestart.ts`). A failed save never blocks the stop.
      */
     disposeAll(options?: { reopenAfterRestart?: boolean }): void {
+      authTerminals.disposeAll();
       // An orderly stop: no turn of this runtime is cut off by a crash.
       cliTurnRecorder?.close();
       cliHookHttp.close();

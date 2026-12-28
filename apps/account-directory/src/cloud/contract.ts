@@ -4885,6 +4885,7 @@ export type CloudCopyList = { copies: CloudCopyRecord[] };
 /**
  * What a launch waiting on a provider sign-in shows (`waiting_for_sign_in`).
  * By `kind` (`CloudRemoteSignInKind`):
+ * - `terminal`: open the provider CLI on this computer. No link or code travels here.
  * - `device`: open `url` and enter `userCode`; the computer sees it finish.
  * - `url_paste`: open `url`, then paste the code the page shows with
  *   `POST /cloud/instances/:instanceId/sign-ins/:jobId/code` (`{ code }`).
@@ -4943,10 +4944,10 @@ export const CLOUD_SIGN_IN_CODE_EXPIRED = "The code expired. Open the page again
  * How long a cloud start waits for its provider sign-in. The server writes the
  * launch's request, so it decides: a cloud Mac (`os: "mac"` in the request, a
  * scarce machine at many times a Medium's rate) waits 10 minutes, every other
- * computer 30. The computer's wait (`waitForSignIn`) and the server's free
+ * computer 15. The computer's wait (`waitForSignIn`) and the server's free
  * window (`signInWait.ts`) both read it; `expiresAt` carries it to the cards.
  */
-export const CLOUD_SIGN_IN_WAIT_MS = 30 * 60_000;
+export const CLOUD_SIGN_IN_WAIT_MS = 15 * 60_000;
 export const CLOUD_MAC_SIGN_IN_WAIT_MS = 10 * 60_000;
 export function cloudSignInWaitMsFor(request: unknown): number {
   const os = request && typeof request === "object" ? (request as { os?: unknown }).os : undefined;
@@ -5070,7 +5071,7 @@ export type CloudLaunchStagesUpdate = {
  *   desktop and the sign-in reaches ADE Cloud from there.
  * The person always signs in themselves; ADE never signs a provider in for them.
  */
-export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "api_key", "desktop"] as const;
+export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
 export type CloudAccountSignInId = "claude" | "codex" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
@@ -5188,7 +5189,7 @@ export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "muse", label: "Muse", remoteSignIn: "device", reason: null, accountSignIn: "muse" },
   { provider: "droid", label: "Droid", remoteSignIn: "device", reason: null, accountSignIn: "droid" },
   { provider: "devin", label: "Devin", remoteSignIn: "url_paste", reason: null, accountSignIn: "devin" },
-  { provider: "claude", label: "Claude", remoteSignIn: "url_paste", reason: null, accountSignIn: "claude" },
+  { provider: "claude", label: "Claude", remoteSignIn: "terminal", reason: null, accountSignIn: null },
   { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
   { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "OpenCode on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },

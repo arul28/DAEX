@@ -622,11 +622,19 @@ struct WorkRunOnRow: Identifiable, Equatable {
 /// Where the chat runs: DAEX Cloud, with the new computer's size inside its
 /// row, then every computer, one under the other with a check on the one in
 /// use. The arrow after the sizes opens the full list (Linux or Mac, X-Large).
+struct WorkOffloadTarget: Identifiable {
+  let name: String
+  let token: String
+  var id: String { token }
+}
+
 struct WorkRunOnSheet: View {
   let rows: [WorkRunOnRow]
   /// The computer a new DAEX Cloud lane starts; nil unless that is picked.
   let computer: CloudComputerChoice?
   let onPick: (WorkRunOnRow) -> Void
+  var offloadTargets: [WorkOffloadTarget] = []
+  var onOffload: (WorkOffloadTarget) -> Void = { _ in }
 
   @Environment(\.dismiss) private var dismiss
   @State private var contentHeight: CGFloat = 320
@@ -647,6 +655,27 @@ struct WorkRunOnSheet: View {
               }
             }
             .background(row.isSelected ? ADEColor.accent.opacity(0.10) : Color.clear)
+          }
+          if !offloadTargets.isEmpty {
+            Menu {
+              ForEach(offloadTargets) { target in
+                Button(target.name) {
+                  onOffload(target)
+                  dismiss()
+                }
+              }
+            } label: {
+              HStack(spacing: 12) {
+                Image(systemName: "arrow.up.forward.square")
+                VStack(alignment: .leading, spacing: 2) {
+                  Text("Offload work to…").font(.subheadline.weight(.medium))
+                  Text("Keep chat here, run tasks elsewhere").font(.caption).foregroundStyle(ADEColor.textSecondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption)
+              }
+              .padding(.horizontal, ADEKit.inset).padding(.vertical, 10)
+            }
           }
         }
         .padding(.horizontal, 16)
@@ -732,10 +761,12 @@ extension View {
     computer: CloudComputerChoice?,
     onDismiss: @escaping () -> Void = {},
     rows: @escaping () -> [WorkRunOnRow],
-    onPick: @escaping (WorkRunOnRow) -> Void
+    onPick: @escaping (WorkRunOnRow) -> Void,
+    offloadTargets: [WorkOffloadTarget] = [],
+    onOffload: @escaping (WorkOffloadTarget) -> Void = { _ in }
   ) -> some View {
     sheet(isPresented: isPresented, onDismiss: onDismiss) {
-      WorkRunOnSheet(rows: rows(), computer: computer, onPick: onPick)
+      WorkRunOnSheet(rows: rows(), computer: computer, onPick: onPick, offloadTargets: offloadTargets, onOffload: onOffload)
     }
   }
 }

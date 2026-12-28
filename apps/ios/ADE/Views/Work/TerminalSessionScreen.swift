@@ -79,6 +79,9 @@ struct TerminalSessionScreen: View {
   @State private var linkResuming = false
   /// The remote terminal's controller is active on the machine's light link.
   @State private var remoteTerminalActivated = false
+  @State private var signingIn = false
+  @State private var releasedHold: String?
+  @State private var releaseError: String?
   @State private var pasteboardHasStrings = false
   @State private var showReconnectingCaption = false
   @SavedSetting("ade.work.cliMessageBar") private var messageBarOn = true
@@ -133,6 +136,9 @@ struct TerminalSessionScreen: View {
       .onDisappear {
         controller.deactivate()
         remoteTerminalActivated = false
+      }
+      .onChange(of: session.signInNeeded) { _, need in
+        if need == nil { releasedHold = nil; releaseError = nil }
       }
       .onChange(of: syncService.connectionState) { (_, _: RemoteConnectionState) in refreshLinkLive() }
       .onChange(of: syncService.presentedLink) { (_, _: SyncPresentedLink) in refreshLinkLive() }
@@ -204,8 +210,62 @@ struct TerminalSessionScreen: View {
     .ignoresSafeArea(.container, edges: bottomIgnoredEdges)
   }
 
+  private var signInHost: ProviderAccountsHost? {
+    if remoteTerminal != nil { return remoteConnection }
+    guard syncService.focusedMachineKey == sessionMachineKey else { return nil }
+    return syncService
+  }
+
+  private var claudeSignIn: some View {
+    VStack(spacing: 6) {
+      if let releaseError {
+        Text(releaseError).font(.caption).foregroundStyle(.secondary)
+        Button("Retry resume") { Task { await resumeAfterSignIn() } }
+      } else {
+        Button("Sign in to Claude") { signingIn = true }
+          .buttonStyle(.borderedProminent)
+          .tint(Color(red: 217 / 255, green: 119 / 255, blue: 87 / 255))
+          .disabled(!linkLive || signInHost?.providerAccountsConnected != true)
+      }
+    }
+    .padding(10)
+    .sheet(isPresented: $signingIn) {
+      if let host = signInHost {
+        ClaudeTerminalSignInSheet(
+          host: host,
+          machineName: remoteConnection?.hostName ?? syncService.hostName ?? "This computer",
+          instanceId: session.resumeMetadata?.launch.instanceId ?? session.resumeMetadata?.instanceId
+        ) { _ in Task { await resumeAfterSignIn() } }
+      }
+    }
+  }
+
+  private func resumeAfterSignIn() async {
+    let args = ["sessionId": session.id, "action": "signed-in"]
+    do {
+      if let remoteTerminal {
+        guard let remoteConnection else { throw URLError(.notConnectedToInternet) }
+        _ = try await remoteConnection.sendCommand(
+          action: "pty.releaseSignInHold", args: args,
+          projectId: remoteTerminal.projectId, projectRootPath: remoteTerminal.rootPath
+        )
+      } else {
+        guard let host = signInHost else { throw URLError(.notConnectedToInternet) }
+        _ = try await host.runProviderAccountsCommand("pty.releaseSignInHold", args: args)
+      }
+      releaseError = nil
+      releasedHold = session.id
+      controller.makeTerminalView().becomeFirstResponder()
+    } catch {
+      releaseError = error.localizedDescription
+    }
+  }
+
   private var terminalStack: some View {
     VStack(spacing: 0) {
+      if session.signInNeeded?.provider == "claude", releasedHold != session.id {
+        claudeSignIn
+      }
       SwiftTermSessionView(controller: controller)
         .adeReplayMasked()
         // A little air between the text and the screen's (or the column's)

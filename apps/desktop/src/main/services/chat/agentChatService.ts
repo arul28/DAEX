@@ -4,6 +4,7 @@ import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAli
 import {
   buildMirroredChildPendingRequest,
   cliChildWaitRequest,
+  claudeCloudSignInRequest,
   isPassedOnCard,
   mirroredChildCardItemId,
   parseMirroredChildCardItemId,
@@ -15495,7 +15496,7 @@ export function createAgentChatService(args: {
     & Partial<Pick<ReturnType<typeof createPtyService>, "typeLineIntoAgentCli" | "getTrackedCliTurn" | "cliReportOrigin">>
     // The reply text a CLI's own events carried (OpenCode) and the line its
     // turn was asked with, for a child's report.
-    & Partial<Pick<ReturnType<typeof createPtyService>, "readCliReplyText" | "readCliTurnPrompt">>
+    & Partial<Pick<ReturnType<typeof createPtyService>, "readCliReplyText" | "readCliTurnPrompt" | "releaseSignInHold">>
     // A tracked CLI's turn boundaries: its finished turns report to its parent
     // and settle a waiting automation step.
     & TrackedCliTurnSignals
@@ -17385,6 +17386,22 @@ export function createAgentChatService(args: {
       : ADE_FREE_MODELS_PARENT_MESSAGE_REFUSED;
   };
 
+  const cloudClaudeRefusal = (provider: string, presetId: string, credentialId: string): string | null => {
+    if (provider !== "claude" || !isAdeCloudComputer()) return null;
+    // Resolve on this host. An account preset still uses a subscription, and a
+    // credential id alone is not evidence that an API key will be used.
+    if (presetId || credentialId) {
+      const source = presetId ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
+      if (!presetId || (source && source.kind !== "account" && source.kind !== "subscription")) {
+        const plan = resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false });
+        if (plan?.status === "ready" && plan.provider === provider && !plan.instanceId) return null;
+      }
+    } else if (process.env.ANTHROPIC_API_KEY?.trim()) {
+      return null;
+    }
+    return `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
+  };
+
   /**
    * Why this chat's turn must not run, or null when it may.
    *
@@ -17401,6 +17418,8 @@ export function createAgentChatService(args: {
     if (freeModelBlock) return freeModelBlock;
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
+    const refusal = cloudClaudeRefusal(managed.session.provider, presetId, credentialId);
+    if (refusal) return refusal;
     if (!presetId && !credentialId) return null;
     if (resolveSessionLaunchPlan(managed)) return null;
     const reason = launchPlanBlockBySession.get(managed.session.id);
@@ -36909,6 +36928,30 @@ export function createAgentChatService(args: {
         writeTurnVerdict(() => sessionService.markLastTurnFailed(managed.session.id, failedAtIso));
         if (turnsBlockedOnSignIn.delete(managed.session.id) && !hasLivePendingInput(managed)) {
           signInAttentionRaised.add(managed.session.id);
+          const instanceId = (process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim();
+          if (instanceId && managed.session.provider === "claude" && childCardRouteOf(managed.session.id)) {
+            const card = claudeCloudSignInRequest(instanceId, undefined, managed.session.instanceId);
+            const sequence = managed.lastUserMessageSequence;
+            const text = [...managed.recentConversationEntries].reverse().find(entry => entry.role === "user")?.text;
+            // Let the failed turn settle before opening an independent child
+            // question. The same mirror route handles a Lead on another host.
+            queueMicrotask(() => {
+              if (managed.deleted || managed.closed || sequence !== managed.lastUserMessageSequence) return;
+              void requestChatInput({
+                chatSessionId: managed.session.id, title: "Sign in to Claude", body: card.description!,
+                questions: card.questions, providerMetadata: card.providerMetadata, allowsFreeform: false,
+                timeoutMs: 15 * 60_000,
+                beforeAccept: async () => {
+                  if (!(await savedSignInPresent("claude"))) throw new Error("Claude hasn’t confirmed sign-in yet.");
+                },
+              }).then(async answer => {
+                if (answer.decision === "accept" && text && !managed.deleted && !managed.closed
+                  && sequence === managed.lastUserMessageSequence && signInAttentionRaised.has(managed.session.id)) {
+                  await sendMessage({ sessionId: managed.session.id, text });
+                }
+              }).catch(() => logger.warn("agent_chat.claude_sign_in_pending", { sessionId: managed.session.id }));
+            });
+          }
           writeTurnVerdict(() => sessionService.requestAttention(
             managed.session.id,
             SIGN_IN_NEEDED_ATTENTION,
@@ -70365,7 +70408,11 @@ export function createAgentChatService(args: {
       const signIn = ptyService?.enrichSessions?.([row])[0]?.signInNeeded;
       if (signIn) {
         const key = `cli-login:${signIn.since}`;
-        next.set(key, cliChildWaitRequest(childId, key, "Sign in needed"));
+        const instanceId = (process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim();
+        const metadata = row.resumeMetadata;
+        next.set(key, instanceId && signIn.provider === "claude"
+          ? claudeCloudSignInRequest(instanceId, undefined, metadata?.launch?.instanceId ?? metadata?.instanceId)
+          : cliChildWaitRequest(childId, key, "Sign in needed"));
       } else if (row.attentionRequestedAt && (row.attentionSource === "cli_prompt" || row.attentionSource === "agent_explicit")) {
         const key = `cli-wait:${row.attentionRequestedAt}`;
         next.set(key, cliChildWaitRequest(childId, key, row.attentionMessage || "Waiting for you in the terminal"));
@@ -72789,6 +72836,9 @@ export function createAgentChatService(args: {
         "user",
       );
     }
+
+    const cloudRefusal = cloudClaudeRefusal(effectiveProvider, trimmedPresetId, requestedCredentialId?.trim() ?? "");
+    if (cloudRefusal) throw new AdeExpectedError(cloudRefusal, "user");
 
     // Enforce the same live-redirect eligibility rule as `ensureIdentitySession`
     // and `updateSession` so direct `createSession` calls (including presets)
@@ -106432,6 +106482,14 @@ export function createAgentChatService(args: {
       const answeredIn = args.sessionId.trim();
       if (!child && cliChildWaits.get(mirrored.childSessionId)?.has(mirrored.childItemId)
         && childCardReaches(childCardRouteOf(mirrored.childSessionId), answeredIn)) {
+        const wait = cliChildWaits.get(mirrored.childSessionId)?.get(mirrored.childItemId);
+        if (wait?.providerMetadata?.claude_cloud_sign_in && args.decision === "accept") {
+          const row = sessionService.get(mirrored.childSessionId);
+          const need = row && ptyService?.enrichSessions?.([row])[0]?.signInNeeded;
+          if (need?.provider !== "claude" || mirrored.childItemId !== `cli-login:${need.since}`) throw new ChildCardNotWaitingError();
+          await ptyService?.releaseSignInHold?.({ sessionId: mirrored.childSessionId, action: "signed-in" });
+          return;
+        }
         if (await cliCardInputs.respond({ ...args, sessionId: mirrored.childSessionId, itemId: mirrored.childItemId })) return;
         throw new Error("Open the child session to answer there.");
       }

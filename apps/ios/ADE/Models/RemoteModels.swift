@@ -8638,6 +8638,7 @@ struct ComputerUseArtifactReviewMetadata: Codable, Equatable {
 }
 
 struct TerminalResumeLaunchConfig: Codable, Equatable {
+  var instanceId: String? = nil
   var permissionMode: String?
   var claudePermissionMode: String?
   var codexApprovalPolicy: String?
@@ -8646,6 +8647,7 @@ struct TerminalResumeLaunchConfig: Codable, Equatable {
 }
 
 struct TerminalResumeMetadata: Codable, Equatable {
+  var instanceId: String? = nil
   var provider: String
   var targetKind: String
   var targetId: String?

@@ -2369,6 +2369,16 @@ extension SyncService {
     }
   }
 
+  /// Pin the login to the launch computer even if the phone is driving another machine.
+  func claudeAuthHost(instanceId: String, origin: String? = nil) async -> ProviderAccountsHost? {
+    _ = await connectLaunchedCloudComputer(instanceId: instanceId, chatId: nil, origin: origin)
+    guard let key = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else { return nil }
+    let fleetKey = cloudFleetKey(accountMachineKey: key)
+    if focusedMachineKey == fleetKey, routeReaches(currentAddress, accountMachineKey: key) { return self }
+    guard let link = machineFleet?.connection(for: fleetKey), routeReaches(link.liveAddress, accountMachineKey: key) else { return nil }
+    return link
+  }
+
   /// Whether a link's route `address` is the computer `accountMachineKey`:
   /// a relay route names its machine key; a direct route must be an address
   /// that computer published.

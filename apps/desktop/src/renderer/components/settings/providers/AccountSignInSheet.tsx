@@ -11,6 +11,7 @@ import { isWebClientMode } from "../../../lib/webClientMode";
 import { isUnsupportedAdeActionError } from "../../../../shared/codedError";
 import { isProviderLoginLive, type OpenProjectBinding } from "../../../../shared/types";
 import type { ProviderInstance, ProviderInstanceProvider, ProviderLoginStatus } from "../../../../shared/types/providerInstances";
+import { ClaudeTerminalSignInSheet } from "./ClaudeTerminalSignInSheet";
 import { accountIdentityLine } from "./accounts/accountPresentation";
 import { pinnedProviderInstances } from "./accounts/useProviderInstances";
 import { providerActionMessage } from "./providerErrorMessage";
@@ -66,6 +67,7 @@ function AccountSignInSheet({
   machineName,
 }: AccountSignInSheetProps) {
   const resuming = Boolean(existingInstance);
+  const [terminalId, setTerminalId] = useState<string | null>(null);
   /** One of several computers: the person already said where, so nothing is asked first. */
   const queued = useContext(SignInQueueContext) != null;
   const [phase, setPhase] = useState<AccountPhase>(resuming || queued ? "signing" : "form");
@@ -141,7 +143,7 @@ function AccountSignInSheet({
   }, []);
 
   const startLogin = useCallback(async (id: string) => {
-    if (!api?.loginStart) throw new Error(`This ${BRAND.NAME} host cannot run a sign-in from Settings. Update ${BRAND.NAME} on that machine.`);
+    if (!api || (!api.loginStart && provider !== "claude")) throw new Error(`This ${BRAND.NAME} host cannot run a sign-in from Settings. Update ${BRAND.NAME} on that machine.`);
     const seq = ++startSeqRef.current;
     // A second start (a quick "Try again") supersedes the first; stop the one
     // still running so its CLI does not linger.
@@ -166,7 +168,11 @@ function AccountSignInSheet({
     // On another machine, or in the hosted web client, the browser is not on
     // the account's computer, so a sign-in that returns to its localhost fails.
     const browserOnHost = isThisMachine && !isWebClientMode();
-    const next = await api.loginStart({ id, ...(browserOnHost ? {} : { deviceAuth: true }) });
+    if (provider === "claude" && !browserOnHost) {
+      if (aliveRef.current && startSeqRef.current === seq) setTerminalId(id);
+      return;
+    }
+    const next = await api.loginStart!({ id, ...(browserOnHost ? {} : { deviceAuth: true }) });
     // A later start replaced this reply; its status is the real one.
     if (seq !== startSeqRef.current) {
       if (isProviderLoginLive(next)) void api.loginCancel?.({ loginId: next.loginId }).catch(() => undefined);
@@ -380,6 +386,10 @@ function AccountSignInSheet({
     ),
   };
 
+  if (terminalId) return (
+    <ClaudeTerminalSignInSheet pin={pin} machineName={machineName} instanceId={terminalId}
+      expectedEmail={expectedAccount} onClose={ok => onClose(changedRef.current || ok, ok)} />
+  );
   return (
     <SignInSheetFrame
       providerId={provider}

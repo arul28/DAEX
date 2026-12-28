@@ -14,7 +14,7 @@ import { mirroredChildCardItemId } from "./scoutMirroredChildCards";
  * everywhere with the first answer.
  */
 describe("cards of a Lead's crew", () => {
-  function crew() {
+  function crew(overrides: Record<string, unknown> = {}) {
     vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(() => ({
       send: vi.fn().mockResolvedValue(undefined),
       stream: vi.fn(async function* () { return; }),
@@ -23,7 +23,7 @@ describe("cards of a Lead's crew", () => {
       setPermissionMode: vi.fn().mockResolvedValue(undefined),
     }) as never);
     const events: AgentChatEventEnvelope[] = [];
-    const { service, sessionService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const { service, sessionService } = createService({ ...overrides, onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
     const chat = async (title: string, parent?: string, spawnKind: AgentChatSpawnKind = "subagent"): Promise<string> =>
       (await service.createSession({
         laneId: "lane-1", provider: "claude", model: "sonnet", title,
@@ -54,6 +54,37 @@ describe("cards of a Lead's crew", () => {
           : event.type === "pending_input_resolved" && event.itemId === itemId ? [event.resolution] : []);
     return { service, sessionService, events, chat, lead, setLead, cards, ask, told };
   }
+
+  it("routes a held Cloud CLI to its Lead and only releases it for a person's sign-in", async () => {
+    let announce!: (id: string, need: { provider: string; since: string } | null) => void;
+    const releaseSignInHold = vi.fn(async () => ({ released: true }));
+    const { lead, service, sessionService, cards } = crew({ ptyService: {
+      onSignInHold: (fn: typeof announce) => { announce = fn; },
+      enrichSessions: (rows: unknown[]) => rows,
+      releaseSignInHold,
+    } });
+    const top = await lead("Lead");
+    Object.assign(sessionService, { requestAttention: vi.fn() });
+    sessionService.create({ sessionId: "held-cli", laneId: "lane-1", toolType: "claude", title: "Worker" });
+    Object.assign(sessionService.get("held-cli"), { orchestrationParentSessionId: top, spawnKind: "subagent" });
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloud-computer");
+    try {
+      announce("held-cli", { provider: "claude", since: "first" });
+      expect(cards(top)).toMatchObject([{ providerMetadata: { claude_cloud_sign_in: { instanceId: "cloud-computer" } } }]);
+      const itemId = cards(top)[0]!.itemId!;
+      await expect(service.approveToolUse({ sessionId: top, itemId, decision: "accept" })).rejects.toThrow();
+      expect(releaseSignInHold).not.toHaveBeenCalled();
+      await service.respondToInput({ sessionId: top, itemId, decision: "accept" });
+      expect(releaseSignInHold).toHaveBeenCalledWith({ sessionId: "held-cli", action: "signed-in" });
+      expect(cards(top)).toEqual([]);
+      announce("held-cli", { provider: "claude", since: "second" });
+      announce("held-cli", null);
+      await vi.waitFor(() => expect(cards(top)).toEqual([]));
+      expect(releaseSignInHold).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it("shows a nested card once at the Lead, takes only the person's answer, and closes it everywhere with the first one", async () => {
     const { service, chat, lead, cards, ask, told } = crew();

@@ -670,11 +670,15 @@ struct WorkCloudLaunchSetupCard: View {
         }
         .padding(.top, 6)
       }
-      if !entry.isLane, steps.signIn == .waiting, let signIn = record?.signIn {
+      if let signIn = record?.signIn {
         CloudSignInStepDetail(signIn: signIn, instanceId: record?.instanceId, launchId: entry.launchId) {
           await launches.refresh(entry.launchId, using: syncService)
         }
         .padding(.top, 8)
+      } else if let record, ["joined", "running"].contains(record.state),
+                record.stages.contains(where: { $0.id == "sign_in" && $0.status == "done" && $0.detail?.lowercased() == "claude" }) {
+        Text("Signed in to Claude · Waiting for setup to finish…")
+          .font(.caption).foregroundStyle(.green)
       }
       if detailsExpanded {
         VStack(alignment: .leading, spacing: 0) {

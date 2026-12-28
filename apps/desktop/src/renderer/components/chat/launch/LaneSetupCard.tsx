@@ -536,7 +536,7 @@ export function LaneSetupCard({
   // A refusal with a page that fixes it (GitHub has no access to the repository): that page, beside Retry.
   const failureFix = failed ? snapshot.cloud?.fix ?? null : null;
   // The new computer waits for the chat's provider sign-in (the server launcher's `waiting_for_sign_in`).
-  const signIn = snapshot.phase === "running" ? snapshot.cloud?.signIn ?? null : null;
+  const signIn = !failed && snapshot.phase !== "cancelled" ? snapshot.cloud?.signIn ?? null : null;
   const textSize = compact ? "text-[11.5px]" : "text-[length:calc(var(--chat-font-size)*12/14)]";
   const metaSize = compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]";
   // In compact failure panels (the corner slide-out), collapse untouched trailing
@@ -649,6 +649,9 @@ export function LaneSetupCard({
         </div>
       ) : null}
 
+      {snapshot.phase === "running" && snapshot.cloud?.claudeSignedIn && !signIn && (
+        <p className="text-xs text-success-fg" role="status">Signed in to Claude · Waiting for setup to finish…</p>
+      )}
       {signIn ? (
         <CloudSignInStep
           signIn={signIn}

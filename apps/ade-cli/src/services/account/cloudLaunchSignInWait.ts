@@ -157,10 +157,6 @@ export function createProviderReady(
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
     if (spec && env[spec.env]?.trim()) return "ready";
-    if (provider === "claude") {
-      const { claudePassSignedInHere } = await import("../../../../desktop/src/main/services/claudePass/claudePassLaunch");
-      if (claudePassSignedInHere()) return "ready";
-    }
     if (provider === "claude" || provider === "codex") {
       const codexHome = provider === "codex" ? await defaultCodexHome() : null;
       const { savedSignInPresent } = await import("../../../../desktop/src/main/services/ai/providerConnectionStatus");
@@ -231,7 +227,7 @@ function signInOf(provider: string, started: CloudRemoteSignInStatus | null, sta
     userCode: started?.userCode ?? null,
     needsPastedCode: started?.needsPastedCode === true,
     signInId: row?.accountSignIn ?? null,
-    reason: startError ?? started?.reason ?? (row && !cloudRemoteSignInRuns(row) ? cloudRemoteSignInRefusal(row) : null),
+    reason: startError ?? started?.reason ?? (row && kind !== "terminal" && !cloudRemoteSignInRuns(row) ? cloudRemoteSignInRefusal(row) : null),
     ...(expiresAt != null ? { expiresAt } : {}),
   };
 }
@@ -342,9 +338,9 @@ export async function waitForSignIn(
   });
   if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
   // On a fresh boot or wake, wait (bounded) for the account's synced provider
-  // logins / Claude passes to finish applying before deciding a sign-in is
+  // logins to finish applying before deciding a sign-in is
   // needed and showing a sign-in card to the person.
-  if (deps.waitForProviderLoginSync) {
+  if (provider !== "claude" && deps.waitForProviderLoginSync) {
     const syncWaitMs = Math.max(0, hooks.initialSyncWaitMs ?? INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS);
     const finished = await withTimeout(
       deps.waitForProviderLoginSync(provider).then(() => true, (error: unknown) => {
@@ -417,7 +413,7 @@ export async function waitForSignIn(
   let restarts = 0;
   let nextRefresh = Date.now() + SIGN_IN_REFRESH_MS;
   while (Date.now() < deadline) {
-    await sleep(SIGN_IN_POLL_MS);
+    await sleep(provider === "claude" ? 2_000 : SIGN_IN_POLL_MS);
     if (hooks.signal?.aborted) {
       await stopSignIn();
       return { kind: "cancelled" };
@@ -440,7 +436,7 @@ export async function waitForSignIn(
       }
       await show();
     }
-    if (Date.now() >= nextRefresh) {
+    if (provider === "claude" || Date.now() >= nextRefresh) {
       nextRefresh = Date.now() + SIGN_IN_REFRESH_MS;
       if (startFailed && startRetries < SIGN_IN_RESTARTS) {
         startRetries += 1;
@@ -448,7 +444,7 @@ export async function waitForSignIn(
       }
       // A key or a desktop sign-in has no job to poll: a report that didn't land goes again here.
       if (!signIn.jobId) await show();
-      await deps.refreshVault?.().catch((error: unknown) => logger.warn("cloud_boot_launch.vault_refresh_failed", { ...meta, error: errorText(error) }));
+      if (provider !== "claude") await deps.refreshVault?.().catch((error: unknown) => logger.warn("cloud_boot_launch.vault_refresh_failed", { ...meta, error: errorText(error) }));
       if (await hooks.isCancelled?.()) {
         await stopSignIn();
         return { kind: "cancelled" };
@@ -468,7 +464,7 @@ export async function waitForSignIn(
         return { kind: "switched", ...switched };
       }
     }
-    if (await readiness(false) !== "missing") {
+    if (await readiness(false) === "ready") {
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

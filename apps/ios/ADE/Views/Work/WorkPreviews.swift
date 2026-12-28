@@ -2418,11 +2418,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A Muse chat before anything is sent: the machine says Muse has no login,
   /// so the card shows before a send.
   case chatSignInBeforeSend = "chat-signin-before-send"
-  /// A Claude chat on an ADE Cloud computer whose turn stopped because Claude
-  /// ended the account's pass: the pass card, not a sign-in on the computer.
-  /// See `WorkCloudClaudePassPreviewMachine`.
+  /// A Claude chat after sign-in expires on its cloud computer.
   case chatSignInCloudPass = "chat-signin-cloud-pass"
-  /// The same chat before anything is sent: the pass card holds the send.
+  /// The same chat before anything is sent.
   case chatSignInCloudPassBeforeSend = "chat-signin-cloud-pass-before-send"
   /// Settings › Account signed in, with three account machines. See
   /// `SettingsAccountPreviewHost`.
@@ -3093,9 +3091,9 @@ struct ADEPreviewScreenHost: View {
     case .chatSignInBeforeSend:
       WorkProviderSignInPreviewHost(beforeSend: true)
     case .chatSignInCloudPass:
-      WorkCloudClaudePassPreviewHost(beforeSend: false)
+      WorkCloudClaudeLoginPreviewHost(beforeSend: false)
     case .chatSignInCloudPassBeforeSend:
-      WorkCloudClaudePassPreviewHost(beforeSend: true)
+      WorkCloudClaudeLoginPreviewHost(beforeSend: true)
     case .settingsAccount:
       SettingsAccountPreviewHost()
     case .hubAccount:
@@ -5256,12 +5254,9 @@ private struct WorkProviderSignInPreviewHost: View {
   }
 }
 
-/// `chat-signin-cloud-pass`: a Claude chat on an ADE Cloud computer after
-/// Claude ended the account's pass. The card points at the pass, and its
-/// button opens Settings › Providers › ADE Cloud › Claude.
-private struct WorkCloudClaudePassPreviewHost: View {
+private struct WorkCloudClaudeLoginPreviewHost: View {
   let beforeSend: Bool
-  @StateObject private var machine = WorkCloudClaudePassPreviewMachine()
+  @StateObject private var machine = WorkCloudClaudeLoginPreviewMachine()
 
   private static let transcript: [WorkChatEnvelope] = {
     let sessionId = WorkPreviewData.chatSummary.sessionId
@@ -5293,46 +5288,23 @@ private struct WorkCloudClaudePassPreviewHost: View {
   }
 
   private var cloudChat: WorkChatSessionView {
-    var view = workPreviewChatSessionView(
+    workPreviewChatSessionView(
       transcript: beforeSend ? [] : Self.transcript,
       provider: "claude",
       providerSignInHost: machine,
-      providerSignInMachineName: "ADE Cloud"
+      providerSignInMachineName: Brand.cloudName
     )
-    view.providerSignInIsAdeCloud = true
-    view.adeCloudSignInReadHosts = [machine]
-    return view
   }
 }
 
-/// The account as an ADE Cloud computer reads it: sign-ins shared with ADE
-/// Cloud, and one Claude pass that Claude ended two days ago.
 @MainActor
-private final class WorkCloudClaudePassPreviewMachine: ObservableObject, ProviderAccountsHost {
+private final class WorkCloudClaudeLoginPreviewMachine: ObservableObject, ProviderAccountsHost {
   var supportsProviderAccounts: Bool { true }
   var canChangeProviderAccounts: Bool { true }
   var providerAccountsConnected: Bool { true }
 
   func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
-    guard action == "providerLogins.status" else { return [String: Any]() }
-    let endedAt = Date().addingTimeInterval(-2 * 86_400).timeIntervalSince1970 * 1000
-    return [
-      "thisComputer": ["capture": "on", "reason": NSNull(), "message": NSNull(), "label": "ADE Cloud", "cloudComputer": true],
-      "cloud": ["enabled": true, "inUse": [String: String]()],
-      "signIns": [Any](),
-      "providers": [Any](),
-      "claudePasses": [[
-        "key": "claude-pass/0123456789ab",
-        "unreadable": false,
-        "label": "Claude pass",
-        "email": "sam@example.com",
-        "on": true,
-        "newChats": true,
-        "endsInDays": 0,
-        "state": "ended",
-        "endedAt": endedAt,
-      ]],
-    ]
+    throw URLError(.notConnectedToInternet)
   }
 }
 

@@ -35,6 +35,7 @@ import { settingsEntryById } from "../../../shared/settingsManifest";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { checkProviderSignIn } from "../../lib/providerSignInCheck";
 import { openExternalUrl } from "../../lib/openExternal";
+import { ClaudeTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { providerBrand } from "../settings/providers/providerBrand";
@@ -584,6 +585,7 @@ export function ProviderSignInComposer({
     machineName: where,
     instanceId,
   });
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [region, setRegion] = useState<KimiLoginRegion>("global");
   const [code, setCode] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -701,6 +703,23 @@ export function ProviderSignInComposer({
       ? `${pageName} shows a code once you approve. Paste it below.`
       : `${host ?? "The sign-in page"} opens in your browser. Approve there.`;
 
+  if (need.provider === "claude" && !browserOnHost(runsHere)) {
+    return (
+      <ProviderCardFrame brandId="claude" heading="Sign in to Claude" provider="claude" signInCard
+        testId="claude-terminal-recovery" onKeyDown={cardEscapeHandler({ responding: terminalOpen, onDecline: onDismiss })}
+        tools={<button type="button" className="ade-icc-close" aria-label="Not now" onClick={onDismiss}><X size={13} /></button>}>
+        <p className="ade-icc-reason">Sign in on {where} to continue where you left off.</p>
+        <div className="ade-psc-footer">
+          <button type="button" autoFocus className="ade-icc-primary ade-icc-primary-brand" onClick={() => setTerminalOpen(true)}>Sign in to Claude</button>
+        </div>
+        {terminalOpen && <ClaudeTerminalSignInSheet pin={pin} machineName={machineName} instanceId={instanceId}
+          expectedEmail={accountEmail} onClose={ok => {
+            setTerminalOpen(false);
+            if (ok) onSignedIn();
+          }} />}
+      </ProviderCardFrame>
+    );
+  }
   return (
     <ProviderCardFrame
       rootRef={rootRef}

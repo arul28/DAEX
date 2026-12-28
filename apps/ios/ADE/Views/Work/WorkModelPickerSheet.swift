@@ -766,7 +766,8 @@ struct WorkModelPickerSheet: View {
                 plusModels: plusModels,
                 onShowPlans: { showsCloudPlans = true },
                 syncService: syncService,
-                cheapestFirst: showsAdeFreeTab
+                cheapestFirst: showsAdeFreeTab,
+                cloudChat: cloudCatalog != nil && cursorAvailabilityMode == .chat
               )
               .task(id: freeSetupTaskKey) { await checkFreeSetupIfNeeded() }
             }
@@ -2046,6 +2047,7 @@ struct ModelPickerContentPane: View {
   let syncService: SyncService
   /// The rows are DAEX Free Models, in that order.
   var cheapestFirst = false
+  var cloudChat = false
 
   private var catalogGroupKey: String? {
     if case .providerGroup(let key, _) = selection { return key }
@@ -2181,7 +2183,8 @@ struct ModelPickerContentPane: View {
           lockDimmed: freeModelsLockDimmed,
           skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
           barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
-          suppressAdSupportedBadge: cheapestFirst
+          suppressAdSupportedBadge: cheapestFirst,
+          cloudCliOnly: cloudChat && providerFamilyKey(model.provider) == "claude"
         )
       }
       .adeKitCard(padding: nil)
@@ -2609,6 +2612,7 @@ struct ModelPickerListRow: View {
   /// True on the dedicated DAEX Free Models tab where the whole list is ad-supported,
   /// preventing repetitive per-row `Ads` / `Ad-supported` pills from truncating model names.
   var suppressAdSupportedBadge = false
+  var cloudCliOnly = false
 
   private var meteredOut: Bool { barEmpty && adeFree != nil && !skipsBar && lockLine == nil }
   @State private var rememberedLinearEffort: String? = nil
@@ -2757,6 +2761,10 @@ struct ModelPickerListRow: View {
             .font(.system(size: 14.5, weight: isSelected ? .semibold : .medium))
             .foregroundStyle(looksAvailable ? ADEColor.textPrimary : ADEColor.textMuted)
             .lineLimit(1)
+          if cloudCliOnly {
+            ADEKitTag(text: "CLI only on Cloud", tone: .neutral, keepsCase: true)
+              .layoutPriority(1)
+          }
           if newer != nil { previousVersionTag }
           if adeFree?.isNew == true {
             ADEKitTag(text: "New", tone: .neutral, keepsCase: true)

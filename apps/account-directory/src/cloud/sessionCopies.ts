@@ -148,6 +148,7 @@ function pickText(record: Record<string, unknown>, key: string, max: number): st
 function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
+  if (record.authOnly === true || pickText(record, "toolType", 60) === "auth") return null;
   const kind = record.kind === "cli" || record.kind === "shell" ? record.kind : null;
   if (!kind) return null;
   const laneId = pickText(record, "laneId", 160);
@@ -325,6 +326,7 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   ]);
   // Only the owner's own computers save copies.
   if (!computer) return fail("not_found", "DAEX Cloud has no such computer.", 404);
+  if (body.value.authOnly === true || body.value.toolType === "auth") return unreadable();
   const input = readSessionRowInput(body.value.row);
   const format: CloudSessionCopyFormat | null = body.value.format === "text" || body.value.format === "xterm" ? body.value.format : null;
   if (!input || !format || typeof body.value.text !== "string") return unreadable();

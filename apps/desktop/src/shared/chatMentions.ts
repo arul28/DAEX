@@ -92,7 +92,7 @@ export const CHAT_MENTION_MAX_PER_MESSAGE = 12;
 // unambiguous, and the token must sit at a word boundary so emails and
 // `foo@chat:bar` substrings never match.
 const MENTION_TOKEN_SOURCE =
-  `(?:^|[\\s(\\[{,])@(${TOKEN_PREFIX_ALTERNATION}):([A-Za-z0-9._-]+)`;
+  `(?:^|[\\s(\\[{,])@(${TOKEN_PREFIX_ALTERNATION}):([A-Za-z0-9._-]*[A-Za-z0-9_-])`;
 
 /** Serialize one mention into its chip/draft token form. */
 export function formatChatMentionToken(kind: ChatMentionKind, id: string): string {

@@ -165,6 +165,8 @@ export function DraftMachinePicker({
   autoPickUnavailableReason = null,
   menuLabel = null,
   onPointerClose,
+  offloadTargets = [],
+  onOffload,
   showSettingsFooter = true,
   connectAccountMachines = false,
   onConnectingChange,
@@ -208,6 +210,8 @@ export function DraftMachinePicker({
    */
   onPointerClose?: () => void;
   /** A "Manage computers…" row at the foot of the menu. Off where Settings cannot open over the host. */
+  offloadTargets?: readonly { name: string; token: string }[];
+  onOffload?: (token: string, name: string) => void;
   showSettingsFooter?: boolean;
   /**
    * Also list the account's computers that are online but not connected here
@@ -511,6 +515,27 @@ export function DraftMachinePicker({
             })}
             {connectRowsAt === machines.length ? renderConnectRows() : null}
           </DropdownMenu.RadioGroup>
+          {onOffload && offloadTargets.length > 0 && (
+            <DropdownMenu.Sub>
+              <DropdownMenu.SubTrigger className={cn(MENU_ITEM_CLASS, ROW_CLASS, "py-1.5")}>
+                <span className="flex flex-1 flex-col">
+                  Offload work to…
+                  <span className="text-[10px] text-muted-fg">Keep chat here, run tasks elsewhere</span>
+                </span>
+                <span aria-hidden="true">›</span>
+              </DropdownMenu.SubTrigger>
+              <DropdownMenu.Portal container={portalContainer ?? undefined}>
+                <DropdownMenu.SubContent className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "min-w-48 p-1 font-sans")}>
+                  {offloadTargets.map(target => (
+                    <DropdownMenu.Item key={target.token} className={cn(MENU_ITEM_CLASS, ROW_CLASS)}
+                      onSelect={() => onOffload(target.token, target.name)}>
+                      {target.name}
+                    </DropdownMenu.Item>
+                  ))}
+                </DropdownMenu.SubContent>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Sub>
+          )}
           {showSettingsFooter ? (
             <MenuSettingsFooter variant="dropdown" entryId="machines.list" label="Manage computers…" />
           ) : null}

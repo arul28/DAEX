@@ -451,7 +451,8 @@ import {
   updateDraft,
 } from "../../../../desktop/src/main/services/chat/draftService";
 import { launchAgentChatCli } from "../../../../desktop/src/main/services/chat/agentChatCliLaunch";
-import { deleteApiKey } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../desktop/src/shared/types/apiCredentials";
+import { deleteApiKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
 import type { AgentCliLoginStartArgs } from "../../../../desktop/src/shared/types/agentCliLogin";
 import type { AntigravitySignInStartArgs } from "../../../../desktop/src/shared/types/config";
 import { resolveCodexComputerUseMcpConfig } from "../../../../desktop/src/main/utils/codexComputerUse";
@@ -515,6 +516,8 @@ import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../des
 import { deriveProjectId } from "../projects/projectRegistry";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { createPrService } from "../../../../desktop/src/main/services/prs/prService";
+import { createAuthTerminal } from "../../../../desktop/src/main/services/ipc/ptyIpc";
+import type { AuthTerminalRequest } from "../../../../desktop/src/shared/types";
 import type { createPtyService } from "../../../../desktop/src/main/services/pty/ptyService";
 import { resolveProviderInstanceForLaunch } from "../providerInstances/providerInstanceStore";
 import { resolveTrackedCliPreset } from "../../../../desktop/src/main/services/chat/harnessPresetLaunch";
@@ -5367,6 +5370,18 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       toolType: (parsed.toolType ?? "shell") as TerminalToolType,
     });
   });
+  const privateTerminal = { viewerAllowed: false, controllerAllowed: true, queueable: false };
+  register("pty.createAuthTerminal", privateTerminal, async payload => createAuthTerminal(args.ptyService, payload), "runtime");
+  register("pty.authTerminal", privateTerminal, async payload => args.ptyService.authTerminal(payload as AuthTerminalRequest), "runtime");
+
+  register("pty.releaseSignInHold", privateTerminal, async payload => {
+    if (payload.action !== "open-anyway" && payload.action !== "signed-in") throw new Error("Invalid sign-in action.");
+    return args.ptyService.releaseSignInHold({
+      sessionId: requireString(payload.sessionId, "Session id is required."),
+      action: payload.action,
+    });
+  });
+
   // Not queueable: a code block runs when the person confirms it, never later
   // on a reconnect.
   register("work.runShellBlock", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
@@ -9331,10 +9346,8 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   // change made from the web client resolved to its fallback and persisted
   // nothing while the UI reported success.
   //
-  // `ai.storeApiKey` is deliberately NOT registered: a secret never leaves
-  // the browser, so the web adapter rejects the save itself
-  // (`webclient/adapter/misc.ts`). Adding a key stays a desktop-only
-  // operation, and the web control says so.
+  // The legacy single-key replacement stays on desktop. The sign-in sheet's
+  // controller-only add below never replaces an existing credential.
   // Jev answers like the desktop action: null is "use your own logic", never an error.
   register("ai.jevDecide", { viewerAllowed: true }, async (payload) =>
     args.jevService ? args.jevService.decide(payload as unknown as Parameters<JevService["decide"]>[0]) : null);
@@ -9379,6 +9392,28 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       });
     }
   };
+  register("ai.addProviderApiKey", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async payload => {
+    const provider = requireString(payload.provider, "Choose a provider.");
+    const key = requireString(payload.key, "Enter an API key.");
+    const label = requireString(payload.label, "Name this key.");
+    const envVar = asTrimmedString(payload.envVar);
+    const protocol = payload.protocol;
+    if (envVar && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
+      throw new Error("Unsupported provider key.");
+    }
+    const hasDefault = listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
+    if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");
+    storeApiCredential({
+      provider, label, key,
+      ...(!hasDefault ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
+      ...(envVar ? { envVar } : {}),
+      ...(typeof payload.baseUrl === "string" ? { baseUrl: payload.baseUrl } : {}),
+      ...(protocol === "anthropic" || protocol === "openai-compatible" || protocol === "openai-responses" ? { protocol } : {}),
+      ...(Array.isArray(payload.models) ? { models: payload.models.filter((model): model is string => typeof model === "string") } : {}),
+    });
+    invalidateReadinessAfterSignIn();
+    return { saved: true };
+  }, "runtime");
   register("ai.cliLoginStart", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     (await cliLoginRunner()).start(payload as unknown as AgentCliLoginStartArgs), "runtime");
   register("ai.cliLoginStatus", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
