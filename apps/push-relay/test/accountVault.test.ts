@@ -245,6 +245,7 @@ describe("account vault", () => {
   it("permanently rejects uploads of retired Claude sign-ins from older clients", async () => {
     const items = [
       sealed({ kind: "provider_login", key: "claude-pass/0123456789ab" }),
+      sealed({ kind: "provider_login", key: "claude/0123456789ab.default" }),
       sealed({ kind: "integration", key: "cloud-claude-token" }),
       sealed({ kind: "integration", key: "claude" }),
     ];

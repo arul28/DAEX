@@ -92,6 +92,7 @@ export function proxyEnvForSubscription(
       env: {
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${resolved.port}`,
         ANTHROPIC_AUTH_TOKEN: resolved.apiKey,
+        CLAUDE_CODE_OAUTH_TOKEN: "",
         CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
         ANTHROPIC_MODEL: model,
       },

@@ -166,6 +166,7 @@ export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Sign in to Claude
 
 /** Only sign-in records are retired. An API key or unrelated secret may also be named claude. */
 export function isRetiredClaudeSignIn(kind: string, key: string): boolean {
+  if (kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("claude/")) return true;
   return (kind === CLAUDE_PASS_VAULT_KIND || kind === CLOUD_SIGN_IN_KEY_KIND)
     && (key.startsWith(CLAUDE_PASS_KEY_PREFIX) || key === LEGACY_CLAUDE_SIGN_IN_KEY || key === "claude");
 }

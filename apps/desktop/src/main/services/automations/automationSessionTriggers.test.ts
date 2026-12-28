@@ -11,7 +11,9 @@ import {
   triggerMatches,
 } from "./automationService";
 import type { AutomationRuleInput, TriggerContext } from "./automationService";
-import type { AutomationAction } from "../../../shared/types";
+import type { AutomationAction, AutomationRuleDraft } from "../../../shared/types";
+import { UNATTENDED_CLAUDE_NOTICE } from "../../../shared/unattendedModel";
+import { createAutomationPlannerService } from "./automationPlannerService";
 import { MovedAwayChatError } from "../../../shared/crossMachineMoveLock";
 
 type SqlValue = string | number | null | Uint8Array;
@@ -393,6 +395,54 @@ describe("webhook request placeholders", () => {
     const session: TriggerContext = { triggerType: "session.failed", session: { sessionId: "chat-1" } };
     expect(resolvePlaceholders("[{{trigger.body.action}}]", session)).toBe("[]");
     expect(resolvePlaceholders("{{trigger.session.sessionId}}", session)).toBe("chat-1");
+  });
+});
+
+describe("unattended session approval", () => {
+  it("refuses subscription-backed automation saves, including Cloud rules and inherited agent steps", () => {
+    const planner = createAutomationPlannerService({
+      logger: createLogger(),
+      projectRoot: process.cwd(),
+      projectConfigService: { get: () => ({ effective: { testSuites: [] } }) } as never,
+      laneService: {} as never,
+      automationService: { list: () => [], syncFromConfig: vi.fn() },
+    });
+    const draft: AutomationRuleDraft = {
+      name: "Review changes", enabled: true, mode: "review",
+      trigger: { type: "manual" }, triggers: [{ type: "manual" }],
+      execution: { kind: "agent-session", session: {} }, executor: { mode: "automation-bot" },
+      prompt: "Review changes", modelConfig: { modelId: "anthropic/claude-sonnet-5" },
+      reviewProfile: "quick", toolPalette: ["repo"], contextSources: [], guardrails: {},
+      outputs: { disposition: "comment-only" }, verification: { verifyBeforePublish: false, mode: "intervention" },
+      billingCode: "auto:review", actions: [],
+    };
+    const chain: AutomationRuleDraft = {
+      ...draft, execution: { kind: "built-in" }, actions: [{ type: "agent-session" }],
+    };
+    vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "");
+    vi.stubEnv("CLAUDE_CODE_USE_VERTEX", "");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription");
+    try {
+      const handoff = { type: "handoff", targetModelId: draft.modelConfig!.modelId } as const;
+      for (const rule of [draft, { ...draft, home: "ade-cloud" as const }, chain, { ...chain, actions: [handoff] }]) {
+        expect(() => planner.saveDraft({ draft: rule })).toThrow(UNATTENDED_CLAUDE_NOTICE);
+      }
+      expect(planner.validateDraft({ draft: {
+        ...chain, actions: [{ ...handoff, handoffMode: "fork" }],
+      } }).ok).toBe(true);
+      expect(planner.validateDraft({ draft: {
+        ...draft, execution: { kind: "agent-session", session: { chatSessionId: "existing" } },
+      } }).ok).toBe(true);
+      expect(planner.validateDraft({ draft: {
+        ...chain, actions: [{ type: "agent-session", modelConfig: { modelId: "openai/gpt-6.3-astra" } }],
+      } }).ok).toBe(true);
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
+      vi.stubEnv("ANTHROPIC_API_KEY", "api-key");
+      expect(planner.validateDraft({ draft }).ok).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

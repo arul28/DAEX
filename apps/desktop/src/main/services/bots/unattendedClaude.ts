@@ -1,4 +1,9 @@
-import { UNATTENDED_CLAUDE_NOTICE } from "../../../shared/unattendedModel";
+import { UNATTENDED_CLAUDE_NOTICE, usesClaudeCode } from "../../../shared/unattendedModel";
+
+/** Drafts and handoffs identify their target by model before a session exists. */
+export function unattendedClaudeModelRefusal(modelId: string | undefined): string | null {
+  return modelId && usesClaudeCode(modelId) ? unattendedClaudeRefusal("claude", process.env) : null;
+}
 
 /** Check the launch environment on the computer doing the work. A model name
  * alone cannot distinguish Claude Code on a subscription from an API route. */

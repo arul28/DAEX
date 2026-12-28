@@ -141,6 +141,7 @@ describe("buildKeySourceLaunch", () => {
     if (result.status !== "ready") return;
     expect(result.env.CLAUDE_CONFIG_DIR).toBe(presetConfigHome(adeHome, "hp_1"));
     expect(result.env.ANTHROPIC_AUTH_TOKEN).toBe("sk-abc");
+    expect(result.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
     expect(result.env.ANTHROPIC_BASE_URL).toBe("https://gw.example.com");
     expect(result.env).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(fs.existsSync(result.env.CLAUDE_CONFIG_DIR!)).toBe(true);
@@ -1220,6 +1221,7 @@ describe("previewHarnessLaunchPlan", () => {
       env: {
         ANTHROPIC_BASE_URL: "https://openrouter.ai/api",
         ANTHROPIC_API_KEY: "",
+        CLAUDE_CODE_OAUTH_TOKEN: "",
         ANTHROPIC_AUTH_TOKEN: "<redacted>",
         CLAUDE_CODE_SUBAGENT_MODEL: "haiku",
         CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1",

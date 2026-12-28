@@ -280,8 +280,14 @@ function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
   requireString(rawCreate.provider, "chat.startLaunch requires chat.create.provider.");
   if (typeof rawMessage.text !== "string") throw new Error("chat.startLaunch requires chat.message.text.");
   // An empty model is fine: the launch service auto-picks one (same as chat.create).
+  const automationId = asTrimmedString(rawCreate.automationId);
+  const automationRunId = asTrimmedString(rawCreate.automationRunId);
   const create: ChatLaunchChatArgs["create"] = {
     ...parseAgentChatCreateFields(rawCreate),
+    // Cloud runs open on the Work surface. The receiving brain needs their
+    // run identity to enforce unattended sign-in rules on every turn.
+    ...(automationId ? { automationId } : {}),
+    ...(automationRunId ? { automationRunId } : {}),
     ...(asTrimmedString(rawCreate.credentialId) ? { credentialId: asTrimmedString(rawCreate.credentialId)! } : {}),
     // A title the caller chose for the chat (`daex chat launch --title`); the
     // chat keeps it instead of an AI title. The launch's own `title` is only its label.

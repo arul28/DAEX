@@ -87,6 +87,7 @@ describe.runIf(process.platform === "linux")("a Scout's data on a move", () => {
     [`${lanes}/${SCOUT}/profiles/chromium/Default/Extensions/x/cache2/x.js`]: "an extension",
   };
   const STAYS = {
+    ".claude.json": JSON.stringify({ oauthAccount: { emailAddress: "old@example.test" } }),
     ".claude/.credentials.json": "private",
     ".claude/.credentials.json.bak": "private",
     ".claude/oauth.json": "private",

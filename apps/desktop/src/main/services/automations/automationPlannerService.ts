@@ -39,6 +39,7 @@ import { codexConfigApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import type { AgentChatCodexApprovalPolicy } from "../../../shared/types/chat";
 import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../../shared/cliLaunch";
 import { getModelById } from "../../../shared/modelRegistry";
+import { unattendedClaudeModelRefusal } from "../bots/unattendedClaude";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeAutomationAgentLimits,
@@ -1143,6 +1144,26 @@ function normalizeDraft(args: {
       level: "error",
       path: "execution.builtIn.actions",
       message: "Built-in automations require at least one task.",
+    });
+  }
+
+  // Reject before saving, including agent steps that inherit the rule's model.
+  // A bound session keeps its own login. The executing computer checks again
+  // at turn start because its credentials can differ or change after save.
+  const ruleModel = safeTrim(args.draft.modelConfig?.modelId);
+  const checkModel = (modelId: string | undefined, path: string) => {
+    const message = unattendedClaudeModelRefusal(modelId);
+    if (message) issues.push({ level: "error", path, message });
+  };
+  if (execution.kind === "agent-session") {
+    if (!execution.session?.chatSessionId) checkModel(ruleModel, "modelConfig.modelId");
+  } else {
+    normalizedActions.forEach((action, index) => {
+      if (action.type === "agent-session") {
+        checkModel(action.modelConfig?.modelId ?? ruleModel, `actions[${index}].modelConfig.modelId`);
+      } else if (action.type === "handoff" && (action.handoffMode !== "fork" || action.promptTemplate)) {
+        checkModel(action.targetModelId, `actions[${index}].targetModelId`);
+      }
     });
   }
 

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AgentChatEvent, AgentChatSession } from "../../../shared/types";
+import { UNATTENDED_CLAUDE_NOTICE } from "../../../shared/unattendedModel";
 import { createChatSpendCapGate, type RefusedSend } from "./chatSpendCapGate";
 
 describe("unattended Claude turns without a spend cap", () => {
@@ -24,7 +25,7 @@ describe("unattended Claude turns without a spend cap", () => {
   it("refuses standalone and Cloud automation runs and Scout retries before the provider starts", async () => {
     const { turn, events } = setup();
     for (const fields of [{ surface: "automation" }, { surface: "work", automationRunId: "run" }, { identityKey: "cto" }] as const) {
-      expect(await turn(fields)).toMatch(/Claude subscription/);
+      expect(await turn(fields)).toBe(UNATTENDED_CLAUDE_NOTICE);
       expect(events.at(-1)).toMatchObject({ type: "done", status: "failed" });
     }
     expect(await turn({ surface: "work" })).toBeNull();
@@ -46,7 +47,10 @@ describe("unattended Claude turns without a spend cap", () => {
     for (const env of [{ ANTHROPIC_API_KEY: "key" }, { CLAUDE_CODE_USE_BEDROCK: "1" }, { CLAUDE_CODE_USE_VERTEX: "true" }]) {
       expect(await setup(env).turn({ identityKey: "cto" })).toBeNull();
     }
-    const custom = setup({}, { ANTHROPIC_BASE_URL: "https://example.org" });
+    const custom = setup({ CLAUDE_CODE_OAUTH_TOKEN: "host-token" }, {
+      ANTHROPIC_BASE_URL: "https://example.org",
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+    });
     expect(await custom.turn({ surface: "automation" })).toBeNull();
     expect(await setup({ ANTHROPIC_AUTH_TOKEN: "sk-ant-oat01-example" }).turn({ identityKey: "cto" })).toMatch(/Claude subscription/);
   });

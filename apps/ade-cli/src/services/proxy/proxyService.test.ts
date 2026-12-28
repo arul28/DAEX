@@ -188,6 +188,7 @@ describe("proxyEnvForSubscription", () => {
       env: {
         ANTHROPIC_BASE_URL: "http://127.0.0.1:43123",
         ANTHROPIC_AUTH_TOKEN: "proxy-api-key",
+        CLAUDE_CODE_OAUTH_TOKEN: "",
         CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
         ANTHROPIC_MODEL: "sub-ab12cd34/gpt-5",
       },

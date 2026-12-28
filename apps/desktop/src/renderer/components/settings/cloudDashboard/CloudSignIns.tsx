@@ -135,8 +135,8 @@ export function CloudSignIns() {
     }));
   }, [account, cloud, descriptors, keyringIsThisComputer, saved]);
   const ready = rows.filter((row) => row.tile.state === "connected");
-  const pass = rows.find((row) => row.descriptor.id === "claude" && (row.tile.state === "sign-in" || row.tile.state === "unknown")) ?? null;
-  const rest = rows.filter((row) => row.tile.state !== "connected" && row !== pass);
+  const perComputer = rows.find((row) => row.descriptor.id === "claude");
+  const rest = rows.filter((row) => row.tile.state !== "connected" && row !== perComputer);
   const on = cloudSignInsOn(account);
   const githubSummary = useMemo(() => {
     const vaultStatus = account.state === "ok" ? account.status : null;
@@ -238,8 +238,8 @@ export function CloudSignIns() {
           <>
             <p className="adecd-lead">
               {ready.length
-                ? "Your cloud computers sign in with these accounts. A sign-in on any of your computers reaches them in about a minute."
-                : `No AI provider sign-in reaches ${BRAND.CLOUD_NAME} yet. Sign in to a provider on any of your computers and it reaches your cloud computers.`}
+                ? "Shared sign-ins reach your cloud computers in about a minute."
+                : `You haven’t shared any AI provider sign-ins with ${BRAND.CLOUD_NAME} yet.`}
             </p>
             <ul className="kit-panel adecd-signin-list">
               {githubRow}
@@ -255,19 +255,14 @@ export function CloudSignIns() {
                   </button>
                 </li>
               ))}
-              {pass ? (
-                <li key={pass.descriptor.id}>
-                  <button type="button" className="adecd-signin" onClick={() => open(pass.descriptor.id)}>
-                    <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(pass.descriptor, 22)}</span>
+              {perComputer ? (
+                <li key={perComputer.descriptor.id}>
+                  <button type="button" className="adecd-signin" onClick={() => open(perComputer.descriptor.id)}>
+                    <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(perComputer.descriptor, 22)}</span>
                     <span className="adecd-signin-text">
-                      <b>{pass.descriptor.label}</b>
-                      <span className="adecd-signin-wrap">Sign in to Claude Code separately on each computer.</span>
+                      <b>{perComputer.descriptor.label}</b>
+                      <span className="adecd-signin-wrap">{perComputer.tile.chipLabel}</span>
                     </span>
-                    <span
-                      className="kit-dot"
-                      data-state={pass.tile.facts[0]?.tone === "crit" ? "crit" : "warn"}
-                      aria-label={pass.tile.state === "unknown" ? "Not known" : "Not set up"}
-                    />
                   </button>
                 </li>
               ) : null}

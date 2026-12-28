@@ -54,7 +54,6 @@ function withoutHeld(state: AdeCloudSignInsState, held: ReadonlySet<string>): Ad
       status: {
         ...state.account.status,
         signIns: state.account.status.signIns.filter((signIn) => !held.has(signIn.key)),
-        claudePasses: state.account.status.claudePasses?.filter((pass) => !held.has(pass.key)),
       },
     }
     : state.account;
@@ -224,18 +223,13 @@ export function AdeCloudProvidersView({
   const line = adeCloudPageLine(account, cloud);
   const signInsOn = cloudSignInsOn(account);
 
-  // Claude's page also offers cleanup for retired passes.
   const opened = providerParam ? rows.find((row) => row.descriptor.id === providerParam) ?? null : null;
   if (opened?.descriptor.id === "claude") {
     return (
       <div className="ade-pv-page">
         {/* The anchor a provider page opens at (its top), as on a computer's page. */}
         <div id={`${PROVIDER_ANCHOR_PREFIX}claude`}>
-          <AdeCloudClaudePage
-            descriptor={opened.descriptor}
-            tile={opened.tile}
-            signIns={signIns}
-          />
+          <AdeCloudClaudePage descriptor={opened.descriptor} tile={opened.tile} accountPin={accountPin} />
         </div>
       </div>
     );

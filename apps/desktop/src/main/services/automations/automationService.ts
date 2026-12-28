@@ -114,7 +114,7 @@ import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
 import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
-import { unattendedClaudeRefusal } from "../bots/unattendedClaude";
+import { unattendedClaudeModelRefusal, unattendedClaudeRefusal } from "../bots/unattendedClaude";
 import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
@@ -4346,6 +4346,12 @@ export function createAutomationService({
       }
       const rendered = resolvePlaceholders(action.promptTemplate ?? "", trigger);
       const handoffNote = typeof rendered === "string" ? rendered.trim() : "";
+      // A brief or a prompted fork sends a turn in a new Work chat. Check
+      // before creating the lane, including rules saved by older clients.
+      if (mode === "brief" || handoffNote) {
+        const refusal = unattendedClaudeModelRefusal(targetModelId);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
       let targetLaneId: string | null = null;
       let createdLaneName: string | null = null;
       // Only set when THIS branch created the lane, so the compensating delete

@@ -530,11 +530,15 @@ function fallbackTile(input: AdeCloudTileInput): Omit<AdeCloudTile, "provider"> 
   }
 }
 
+export const CLAUDE_CLOUD_SIGN_IN = "Signs in on each cloud computer";
+
 /** One provider's tile on ADE Cloud. */
 export function adeCloudTile(input: AdeCloudTileInput): AdeCloudTile {
   const { provider, account } = input;
   const decide = (): Omit<AdeCloudTile, "provider"> => {
-    if (provider === "claude") return notSignedIn("C1", "Sign in to Claude Code separately on each computer");
+    if (provider === "claude") {
+      return { row: "C1", state: "unknown", chipLabel: CLAUDE_CLOUD_SIGN_IN, chipTone: undefined, facts: [], action: null };
+    }
     if (!cloudSignInsOn(account)) return notSignedIn("T1", `Sign-ins are off for ${BRAND.CLOUD_NAME}`);
     if (accountUnreadable(account)) return unknown("T2", `Couldn't read your ${BRAND.NAME} account`);
     if (account.state !== "ok") return CHECKING_TILE;
