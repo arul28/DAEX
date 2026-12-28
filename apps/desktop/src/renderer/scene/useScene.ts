@@ -13,14 +13,19 @@
 
 import { createContext, useCallback, useContext, useEffect, useSyncExternalStore } from "react";
 import { getAppearanceState, useAppearanceStore } from "../state/appearanceStore";
-import { DEFAULT_SCENE_PREFERENCES, type ScenePreferences, type SceneTexture } from "./scenePreferences";
+import { isWebClientMode } from "../lib/webClientMode";
+import { DEFAULT_SCENE_PREFERENCES, isWebDefaultScene, type ScenePreferences, type SceneTexture } from "./scenePreferences";
 import { BUNDLED_SCENES, findBundledScene, isUserSceneId, readScreenPixels, sceneFitsScreen, sceneSrcForScreen, type BundledScene, type ScreenPixels } from "./sceneLibrary";
 import { extractScenePalette, type ScenePalette } from "./scenePalette";
 import { listUserScenes, subscribeUserScenes, userSceneUrl, type UserSceneSummary } from "./userScenes";
+import { readWebDefaultPicture, subscribeWebDefaultPicture, WEB_DEFAULT_LIGHT_DIM, WEB_DEFAULT_PICTURE_POSITION, WEB_DEFAULT_PICTURE_URL } from "./webDefaultScene";
 
 export type ActiveScene =
-  /** The flat theme background (mode `plain`): no mesh is drawn and nothing moves. */
-  | { kind: "plain" }
+  /**
+   * The flat theme background (mode `plain`): no mesh is drawn and nothing moves.
+   * `pending`: the web client's default picture is about to replace it.
+   */
+  | { kind: "plain"; pending?: true }
   /**
    * The theme's animated mesh (mode `gradient`, or a picture that is gone).
    * `pending`: shuffle has not drawn its picture yet (it waits for the user
@@ -322,6 +327,8 @@ export function sceneWillShowPicture(prefs: ScenePreferences): boolean | null {
  */
 export const PagePictureContext = createContext<BundledScene | null>(null);
 
+const subscribeNothing = () => () => {};
+
 /**
  * `untouched` replaces the shipped default for a person who never picked a
  * scene (ADE Web's signed-out page opens on a picture, not the flat
@@ -337,6 +344,11 @@ export function useActiveScene(options: { untouched?: ScenePreferences } = {}): 
   // file sized for it.
   const screen = useScreenPixels();
   const own = useContext(PagePictureContext);
+  // The web client's default picture has its own loader (`webDefaultScene.ts`):
+  // the page is `plain` until the file is decoded.
+  const webDefault = !own && isWebDefaultScene(prefs);
+  const webPicture = useSyncExternalStore(webDefault ? subscribeWebDefaultPicture : subscribeNothing, readWebDefaultPicture);
+  const lightTheme = useAppearanceStore((s) => s.theme === "light");
   const usesUserLibrary = !own && (prefs.mode === "shuffle" || isUserSceneId(prefs.imageId));
 
   useEffect(() => {
@@ -345,7 +357,7 @@ export function useActiveScene(options: { untouched?: ScenePreferences } = {}): 
 
   // Shuffle waits for the user library so a user picture can win the draw.
   const waitingForLibrary = !own && prefs.mode === "shuffle" && !userScenesLoaded && !shufflePick;
-  const id = own || waitingForLibrary ? null : sceneIdFor(prefs);
+  const id = own || webDefault || waitingForLibrary ? null : sceneIdFor(prefs);
 
   const key = id ? entryKey(id, screen) : null;
   useEffect(() => {
@@ -364,6 +376,21 @@ export function useActiveScene(options: { untouched?: ScenePreferences } = {}): 
       showImage: true,
       texture: "none",
       dim: 0,
+      matchTheme: false,
+      palette: null,
+    };
+  }
+  if (webDefault) {
+    if (webPicture !== "shown") return webPicture === "pending" ? { kind: "plain", pending: true } : { kind: "plain" };
+    return {
+      kind: "image",
+      id: prefs.imageId!,
+      name: sceneName(prefs.imageId!),
+      url: WEB_DEFAULT_PICTURE_URL,
+      position: WEB_DEFAULT_PICTURE_POSITION,
+      showImage: true,
+      texture: prefs.texture,
+      dim: lightTheme ? WEB_DEFAULT_LIGHT_DIM : prefs.dim,
       matchTheme: false,
       palette: null,
     };
@@ -437,11 +464,15 @@ export function useSetScene(): (next: Partial<ScenePreferences>) => void {
 /**
  * Mirrors the scene onto <html>: `data-scene="image"` while a picture is on
  * screen (cards turn frosted, wordmarks step aside) and `"gradient"` otherwise.
- * Mount once, near the root.
+ * `data-scene-pending`: a picture is on its way, so the wordmarks step aside
+ * now and not when it arrives, which would move the prompt box under a typist.
+ * `data-scene-flat`: the web client, where cards over a picture are a more
+ * opaque tint with no live blur. Mount once, near the root.
  */
 export function useSceneDocumentSync(): ActiveScene {
   const scene = useActiveScene();
   const showingImage = scene.kind === "image" && scene.showImage;
+  const picturePending = scene.kind === "plain" && scene.pending === true;
   const shuffleOn = useAppearanceStore((s) => (s.interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES).mode === "shuffle");
   // Mounted once at the root, so the shuffle timer has exactly one owner.
   useEffect(() => {
@@ -453,5 +484,11 @@ export function useSceneDocumentSync(): ActiveScene {
     root.setAttribute("data-scene", showingImage ? "image" : "gradient");
     return () => root.removeAttribute("data-scene");
   }, [showingImage]);
+  useEffect(() => {
+    document.documentElement.toggleAttribute("data-scene-pending", picturePending);
+  }, [picturePending]);
+  useEffect(() => {
+    if (isWebClientMode()) document.documentElement.setAttribute("data-scene-flat", "");
+  }, []);
   return scene;
 }

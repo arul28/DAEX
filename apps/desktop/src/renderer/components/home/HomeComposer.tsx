@@ -409,7 +409,6 @@ export default function HomeComposer({
   onSendRequestTaken,
   autoFocus = false,
   firstPrompt = false,
-  onReady,
   className,
 }: {
   projectItems: readonly HomePickerProjectItem[];
@@ -441,7 +440,6 @@ export default function HomeComposer({
   onSendRequestTaken?: () => void;
   autoFocus?: boolean;
   firstPrompt?: boolean;
-  onReady?: (ready: boolean) => void;
   className?: string;
 }) {
   const navigate = useNavigate();
@@ -471,10 +469,6 @@ export default function HomeComposer({
   // Send pressed with nowhere to send: one line above the box, gone once a destination is picked.
   const [sendHint, setSendHint] = useState<string | null>(null);
   const [queuedSendWhileHydrating, setQueuedSendWhileHydrating] = useState(false);
-  useEffect(() => {
-    onReady?.(true);
-    return () => onReady?.(false);
-  }, [onReady]);
 
   const [focusRequest, setFocusRequest] = useState(() => (autoFocus ? 1 : 0));
   const [aiStatusEntry, setAiStatusEntry] = useState<{ scopeKey: string; status: AiSettingsStatus } | null>(null);

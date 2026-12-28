@@ -15,6 +15,10 @@
   transition: opacity 420ms ease;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .ade-scene-frame { transition: none; }
+}
+
 .ade-scene-image {
   position: absolute;
   inset: 0;
@@ -96,7 +100,7 @@
 }
 
 /* The picture is the hero: the wordmarks step aside while one is on screen. */
-html[data-scene="image"] .ade-draft-wordmark {
+html:is([data-scene="image"], [data-scene-pending]) .ade-draft-wordmark {
   display: none;
 }
 
@@ -123,8 +127,9 @@ html[data-scene="image"] .ade-chat-scene {
   background: transparent;
 }
 /* The transcript paints its own flat canvas; on a picture the plane is the
-   canvas, or an open chat turns into a solid slab while a new one is frosted. */
-html[data-scene="image"] .ade-chat-scene .ade-chat-timeline-pane { background: transparent; }
+   canvas, or an open chat turns into a solid slab while a new one is frosted.
+   The web client keeps the flat canvas: an opaque scroller is cheaper to scroll. */
+html[data-scene="image"]:not([data-scene-flat]) .ade-chat-scene .ade-chat-timeline-pane { background: transparent; }
 /* The Browser top tab: the frame and toolbar are a plane on the picture too;
    the page itself keeps its solid surface (sites draw on it). */
 html[data-scene="image"] .ade-chat-scene .ade-browser-frame {

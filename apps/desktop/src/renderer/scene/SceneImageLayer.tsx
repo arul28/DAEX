@@ -190,7 +190,7 @@ export function SceneImageLayer({ scene, variant = "page" }: { scene: ImageScene
       // of the picture shifted by this box's offset.
       measureNow();
       const elapsed = performance.now() - (shownAt.get(shownOnMount) ?? 0);
-      if (elapsed < FADE_MS) {
+      if (elapsed < FADE_MS && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
         frameRef.current?.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: FADE_MS, delay: -elapsed, easing: "ease" });
       }
     } else {

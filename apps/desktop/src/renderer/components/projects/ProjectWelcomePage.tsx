@@ -39,6 +39,8 @@ import { useAddProjectRequest, type AddProjectIntent, type AddProjectRequest } f
 import { useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
+import { ChatSceneBackdrop } from "../personalChats/ChatSceneBackdrop";
+import { DEFAULT_SCENE_PREFERENCES, isWebDefaultScene } from "../../scene/scenePreferences";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { webStoppedTabCopies } from "../app/webResumeOwnedTabs";
 import { Banner, type NoticeAction } from "../ui/notice";
@@ -72,7 +74,7 @@ import {
 } from "../home/homeProjectPickerModel";
 import { isHomeSendKey } from "../home/homeSendKey";
 import { useAppearanceStore } from "../../state/appearanceStore";
-import { scheduleAfterIdleAndTyping, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
+import { subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
   clearFirstRunPreferredProject,
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
@@ -142,51 +144,6 @@ const MergeWorktreeProjectDialog = lazy(() =>
   import("./MergeWorktreeProjectDialog").then((m) => ({ default: m.MergeWorktreeProjectDialog })),
 );
 
-/** The web default stays plain outside Home. Do not even assign an image
- * source until the composer is ready, the catalog is empty and input is idle. */
-function TwilightPicture() {
-  const [requested, setRequested] = useState(false);
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
-    const wide = window.matchMedia("(min-width: 1024px)");
-    const connection = (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } }).connection;
-    let cancel: (() => void) | undefined;
-    const update = () => {
-      cancel?.();
-      if (!wide.matches || connection?.saveData) {
-        setRequested(false);
-        setReady(false);
-        return;
-      }
-      // A parked tab can run timers before it has painted a single frame.
-      const frame = requestAnimationFrame(() => {
-        cancel = scheduleAfterIdleAndTyping(() => setRequested(true));
-      });
-      cancel = () => cancelAnimationFrame(frame);
-    };
-    update();
-    wide.addEventListener("change", update);
-    connection?.addEventListener?.("change", update);
-    return () => {
-      cancel?.();
-      wide.removeEventListener("change", update);
-      connection?.removeEventListener?.("change", update);
-    };
-  }, []);
-  if (!requested) return null;
-  return (
-    <img
-      className="ade-home-twilight-picture"
-      data-ready={ready}
-      alt=""
-      draggable={false}
-      decoding="async"
-      src={`${import.meta.env.BASE_URL}scenes/1920/twilight-sky.webp`}
-      onLoad={() => setReady(true)}
-    />
-  );
-}
-
 function recentKey(rp: RecentProjectSummary): string {
   return recentProjectLocationKey(rp);
 }
@@ -216,8 +173,7 @@ export function ProjectWelcomePage() {
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
   const [projectRequest, setProjectRequest] = useState<AddProjectRequest | null>(null);
-  const webTwilight = useAppearanceStore((s) => webMode && !s.interfacePreferences.scene?.choiceMade);
-  const [composerReady, setComposerReady] = useState(false);
+  const webTwilight = useAppearanceStore((s) => webMode && isWebDefaultScene(s.interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES));
   const openProjectWindow = useCallback((intent: AddProjectIntent) => setProjectRequest({ intent }), []);
   const openAddProject = useCallback(() => openProjectWindow("project-add"), [openProjectWindow]);
   useAddProjectRequest(setProjectRequest);
@@ -1229,8 +1185,9 @@ export function ProjectWelcomePage() {
       }}
     >
       <div aria-hidden className={webTwilight ? "ade-home-backdrop ade-twilight" : "ade-home-backdrop"}>
+        {/* The web default: a painted sky at once, and the picture over it once it is decoded. */}
         {webTwilight
-          ? firstPrompt && destinationsHydrated && composerReady && <TwilightPicture />
+          ? <ChatSceneBackdrop />
           : <WorkToolPickerBackdrop theme={theme} field="window" />}
       </div>
       {isDragOver ? (
@@ -1402,7 +1359,6 @@ export function ProjectWelcomePage() {
               ) : <div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
                 <HomeComposer
                   firstPrompt={firstPrompt}
-                  onReady={webTwilight ? setComposerReady : undefined}
                   projectItems={pickerItems}
                   selected={selectedComposerTarget}
                   onSelectTarget={handleSelectComposerTarget}
