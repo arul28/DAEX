@@ -92,15 +92,12 @@ func workLeadStatus(
   let atWork = isLeadRunning || activeCrewCount > 0
   let needsYou = phase == .needsYou || (crew?.needsYouCount ?? 0) > 0
   let leadOwnFailed = phase == .failed && !interrupted
-  // Clean recovery timestamp: while a Lead turn is still running, never treat
-  // its in-progress `lastActivityAt` as a clean completion — only `idleSinceAt`.
+  // Clean recovery timestamp: only a completed clean Lead turn (`idleSinceAt`)
+  // counts — never `lastActivityAt`, which advances on in-progress turns and
+  // idle bookkeeping (scheduled-work updates, metadata edits, etc.).
   let leadCleanRecoveryAt: Date? = {
     guard !leadOwnFailed && !interrupted else { return nil }
-    let idleAt = workParsedDate(summary?.idleSinceAt ?? session.chatIdleSinceAt)
-    if isLeadRunning { return idleAt }
-    let activityAt = workParsedDate(summary?.lastActivityAt ?? session.lastActivityAt)
-    if let idleAt, let activityAt { return max(idleAt, activityAt) }
-    return idleAt ?? activityAt
+    return workParsedDate(summary?.idleSinceAt ?? session.chatIdleSinceAt)
   }()
   let childFailedSuperseded: Bool = {
     guard let recovery = leadCleanRecoveryAt, let childFail = crew?.latestFailedAt else { return false }
@@ -111,7 +108,8 @@ func workLeadStatus(
   let hasFailed = hasUnresolvedFailure && !needsYou && !atWork
   let isWaiting = !atWork && !needsYou && !hasFailed && (
     canonical.restingOnPrWatch
-      // A thread that only waits is not at work, and the Lead waits for it.
+      // A thread that only waits (PR watch or pending scheduled wake) is not at work, and the Lead waits for it.
+      || (crew?.waitingCount ?? 0) > 0
       || (crew?.status == .running && activeCrewCount == 0)
       || workScheduledWakeIsPending(workEffectiveNextWakeAt(session: session, summary: summary), now: now)
   )

@@ -1628,6 +1628,10 @@ struct WorkChatSessionView: View, Equatable {
   var leadStatusNote: String? = nil
   /// What the Lead waits for on its own (`workSessionWaitsLine`).
   var leadWaitsLine: String? = nil
+  /// Genuine unresolved failure line for the Lead or its helpers; outranks pure passive waits.
+  var leadFailureLine: String? = nil
+  /// Compact unresolved failure tag shown alongside active work when needed.
+  var leadFailureShortTag: String? = nil
   /// The Lead's computer sleeps or is gone: nothing here says what it does now.
   var leadComputerAway = false
   /// Set when this chat runs enough threads to be offered to become a Lead.
@@ -3748,7 +3752,8 @@ struct WorkChatSessionView: View, Equatable {
         statusNote: leadStatusNote,
         crew: leadActiveCrew
       )
-      if let status = waiting.first.map(workSubagentMeaningfulName) ?? working ?? leadRestingLine {
+      let failureWhenIdle = waiting.isEmpty && working == nil ? leadFailureLine : nil
+      if let status = waiting.first.map(workSubagentMeaningfulName) ?? working ?? failureWhenIdle ?? leadRestingLine {
         let tap = leadFooterTap(waiting: waiting)
         WorkLeadWorkingFooter(
           lead: leadConfig,
@@ -3756,7 +3761,9 @@ struct WorkChatSessionView: View, Equatable {
           status: status,
           waitingCount: waiting.count,
           asks: waiting.first?.childAsk,
-          atRest: working == nil,
+          atRest: working == nil && failureWhenIdle == nil,
+          failed: failureWhenIdle != nil,
+          failureTag: working != nil ? leadFailureShortTag : nil,
           hint: tap.hint,
           onOpen: tap.action
         )

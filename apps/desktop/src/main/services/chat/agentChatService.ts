@@ -7588,6 +7588,7 @@ type ManagedChatSession = {
    * copy and every read path handles a stale marker itself.
    */
   turnFailureMarked: boolean;
+  lastTurnFailedAtIso?: string | null;
   /**
    * The newest turn ended `interrupted` (a Stop, every provider), so the
    * resting row reads Stopped, not Done. Set by that `done`, cleared when the
@@ -31924,7 +31925,11 @@ export function createAgentChatService(args: {
 
   const markSessionIdleWithFreshCache = (managed: ManagedChatSession): void => {
     const turnStartedAt = managed.session.currentTurnStartedAt;
-    const idleAt = nowIso();
+    // Keep `idleSinceAt` aligned with `lastTurnFailedAt` when a failed turn
+    // settles so same-turn teardown never makes `chatIdleSinceAt > lastTurnFailedAt`.
+    const idleAt = managed.turnFailureMarked && managed.lastTurnFailedAtIso
+      ? managed.lastTurnFailedAtIso
+      : nowIso();
     setSessionIdle(managed, { idleSinceAt: idleAt });
     maybeRefreshIdleStatusLine(managed, turnStartedAt);
     if (turnStartedAt && !lastTurnWasStopped(managed)) {
@@ -36862,9 +36867,16 @@ export function createAgentChatService(args: {
       };
       if (normalizedEvent.status === "failed") {
         managed.turnFailureMarked = true;
+        const idleMs = managed.session.idleSinceAt ? Date.parse(managed.session.idleSinceAt) : Number.NaN;
         const lastActivityMs = managed.session.lastActivityAt ? Date.parse(managed.session.lastActivityAt) : Number.NaN;
-        const failedAtMs = Number.isFinite(lastActivityMs) ? Math.max(Date.now(), lastActivityMs) : Date.now();
-        writeTurnVerdict(() => sessionService.markLastTurnFailed(managed.session.id, new Date(failedAtMs).toISOString()));
+        const floorMs = Math.max(
+          Date.now(),
+          Number.isFinite(idleMs) ? idleMs : 0,
+          Number.isFinite(lastActivityMs) ? lastActivityMs : 0,
+        );
+        const failedAtIso = new Date(floorMs).toISOString();
+        managed.lastTurnFailedAtIso = failedAtIso;
+        writeTurnVerdict(() => sessionService.markLastTurnFailed(managed.session.id, failedAtIso));
         if (turnsBlockedOnSignIn.delete(managed.session.id) && !hasLivePendingInput(managed)) {
           signInAttentionRaised.add(managed.session.id);
           writeTurnVerdict(() => sessionService.requestAttention(
@@ -36886,6 +36898,7 @@ export function createAgentChatService(args: {
         // the session-changed broadcast it would emit.
         if (normalizedEvent.status === "completed" || managed.turnFailureMarked) {
           managed.turnFailureMarked = false;
+          managed.lastTurnFailedAtIso = null;
           writeTurnVerdict(() => sessionService.clearLastTurnFailed(managed.session.id, {
             wakeSnoozed: doneFinishedWork(normalizedEvent),
           }));

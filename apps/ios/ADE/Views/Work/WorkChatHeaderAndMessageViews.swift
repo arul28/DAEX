@@ -3678,6 +3678,10 @@ struct WorkLeadWorkingFooter: View {
   var asks: String? = nil
   /// Neither the Lead nor its crew works: `status` says what it waits for.
   var atRest = false
+  /// Genuine unresolved failure shown at rest (outranks pure passive waiting).
+  var failed = false
+  /// Compact unresolved failure indicator kept visible alongside active work.
+  var failureTag: String? = nil
   let hint: String
   var onOpen: (() -> Void)? = nil
 
@@ -3689,10 +3693,14 @@ struct WorkLeadWorkingFooter: View {
 
   private static let holdSeconds: TimeInterval = 1.5
 
-  private var line: String { needsYou ? status : held?.line ?? status }
+  private var line: String { (needsYou || failed) ? status : held?.line ?? status }
   private var needsYou: Bool { waitingCount > 0 }
   private var ask: String { waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you" }
-  private var spoken: String { needsYou ? "\(status) \(ask)\(asks.map { ": \($0)" } ?? "")" : line }
+  private var spoken: String {
+    if needsYou { return "\(status) \(ask)\(asks.map { ": \($0)" } ?? "")" }
+    if let failureTag, !failed { return "\(line), \(failureTag)" }
+    return line
+  }
   /// Large text puts what asks the person on its own line, so it always fits.
   private var textLayout: AnyLayout {
     dynamicTypeSize.isAccessibilitySize
@@ -3705,7 +3713,7 @@ struct WorkLeadWorkingFooter: View {
       onOpen?()
     } label: {
       HStack(spacing: 8) {
-        if atRest && !needsYou {
+        if atRest && !needsYou && !failed {
           Image(systemName: status.hasPrefix("Watching") || status.hasPrefix("Shipping") ? "arrow.triangle.pull" : "alarm")
             .font(.footnote.weight(.medium))
             .foregroundStyle(ADEColor.textMuted)
@@ -3714,13 +3722,19 @@ struct WorkLeadWorkingFooter: View {
           LeadAvatarView(
             lead: lead,
             seed: seed,
-            appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
+            appearance: (needsYou || failed) ? LeadAvatarAppearance(state: .blocked) : .working,
             size: 30
           )
+        }
+        if failed && !needsYou {
+          Image(systemName: "xmark.circle.fill")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.danger)
         }
         VStack(alignment: .leading, spacing: 1) {
           textLayout {
             Text(line)
+              .foregroundStyle(failed && !needsYou ? ADEColor.danger : ADEColor.textSecondary)
               .truncationMode(.tail)
               .contentTransition(.opacity)
               // The phone has no tooltip, so large text gets a second line.
@@ -3730,6 +3744,10 @@ struct WorkLeadWorkingFooter: View {
               // Never clipped: it is what asks the person to act.
               Text(ask)
                 .foregroundStyle(ADEColor.activityText(for: .amber))
+                .fixedSize()
+            } else if let failureTag, !failed {
+              Text("· \(failureTag)")
+                .foregroundStyle(ADEColor.danger)
                 .fixedSize()
             }
           }

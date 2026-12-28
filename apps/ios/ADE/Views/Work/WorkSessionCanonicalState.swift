@@ -201,6 +201,7 @@ func workCanonicalSessionState(
   providerStructuredInput: Bool = false,
   lastOutputPreview: String? = nil,
   lastActivityAt: String? = nil,
+  idleSinceAt: String? = nil,
   exitCode: Int? = nil,
   settledAt: String? = nil,
   settleOverride: String? = nil,
@@ -280,7 +281,7 @@ func workCanonicalSessionState(
     if chat {
       if !lastTurnFailed.isEmpty
         && !chatTurnLive
-        && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailed, lastActivityAt: lastActivityAt) {
+        && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailed, lastActivityAt: idleSinceAt) {
         return CanonicalSessionState(phase: .failed)
       }
       // A brain restart detaches a resting chat, but its PR watch survives
@@ -303,7 +304,7 @@ func workCanonicalSessionState(
   if chat
     && !lastTurnFailed.isEmpty
     && !chatTurnLive
-    && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailed, lastActivityAt: lastActivityAt) {
+    && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailed, lastActivityAt: idleSinceAt) {
     return CanonicalSessionState(phase: .failed)
   }
   // A live agent CLI whose own turn signal said the turn ended on an error
@@ -866,6 +867,7 @@ func workCanonicalSessionState(
     providerStructuredInput: summary?.awaitingInput == true || session.attentionSource == "provider_structured",
     lastOutputPreview: session.lastOutputPreview,
     lastActivityAt: workSessionStaleActivityTimestamp(session: session, summary: summary),
+    idleSinceAt: summary?.idleSinceAt ?? session.chatIdleSinceAt,
     exitCode: session.exitCode,
     // A Lead stays open: an older host can still send a settle for one.
     settledAt: session.isLead ? nil : session.settledAt,

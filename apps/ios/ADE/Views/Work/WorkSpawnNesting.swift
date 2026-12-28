@@ -726,6 +726,7 @@ func workNestedSubagentMarks(
     var worst = WorkNestedStatus.none
     var statusCount = 0
     var runningCount = 0
+    var waitingCount = 0
     var needsYouCount = 0
     var latestFailedAt: Date? = nil
     for child in children {
@@ -744,8 +745,12 @@ func workNestedSubagentMarks(
         status = .none
       }
       if status == .running {
-        // A child that only watches a pull request is not at work.
-        if !row.restingOnPrWatch { runningCount += 1 }
+        // A child that only watches a pull request is passively waiting, not at work.
+        if row.restingOnPrWatch {
+          waitingCount += 1
+        } else {
+          runningCount += 1
+        }
       } else if status == .needsYou {
         needsYouCount += 1
       } else if status == .failed {
@@ -755,6 +760,8 @@ func workNestedSubagentMarks(
         if let failedAt, latestFailedAt == nil || failedAt > latestFailedAt! {
           latestFailedAt = failedAt
         }
+      } else if workScheduledWakeIsPending(workEffectiveNextWakeAt(session: child, summary: chatSummaries[child.id]), now: now) {
+        waitingCount += 1
       }
       if status > worst {
         worst = status
@@ -771,6 +778,7 @@ func workNestedSubagentMarks(
       status: worst,
       statusCount: statusCount,
       runningCount: runningCount,
+      waitingCount: waitingCount,
       needsYouCount: needsYouCount,
       latestFailedAt: latestFailedAt
     )
@@ -845,6 +853,8 @@ struct WorkNestedSubagentMark: Hashable {
   let statusCount: Int
   /// Active running children count, even when another child is `.needsYou` or `.failed`.
   let runningCount: Int
+  /// Passively waiting children (PR watch or pending scheduled wake), separated from `runningCount`.
+  let waitingCount: Int
   /// Children waiting on user input, even when another child is `.failed`.
   let needsYouCount: Int
   /// Latest failure timestamp among `.failed` children, used to ignore historical child failures
@@ -856,6 +866,7 @@ struct WorkNestedSubagentMark: Hashable {
     status: WorkNestedStatus,
     statusCount: Int,
     runningCount: Int,
+    waitingCount: Int = 0,
     needsYouCount: Int,
     latestFailedAt: Date? = nil
   ) {
@@ -863,6 +874,7 @@ struct WorkNestedSubagentMark: Hashable {
     self.status = status
     self.statusCount = statusCount
     self.runningCount = runningCount
+    self.waitingCount = waitingCount
     self.needsYouCount = needsYouCount
     self.latestFailedAt = latestFailedAt
   }

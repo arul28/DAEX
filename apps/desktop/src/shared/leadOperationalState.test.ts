@@ -190,11 +190,28 @@ describe("deriveLeadOperationalState", () => {
     expect(activeTurnState.hasFailed).toBe(true);
     expect(activeTurnState.unresolvedFailedThreads.map((t) => t.id)).toEqual(["child-new-fail"]);
 
-    // Own Lead failure remains visible in sidebar/state alongside active helpers:
-    const ownFailedWithHelper = deriveLeadOperationalState(leadWithGenuineFailure, [activeHelper], NOW_MS);
+    // Own Lead failure remains visible in sidebar/state alongside active helpers,
+    // and survives same-turn `done` / idle bookkeeping bumps to `lastActivityAt`:
+    const ownFailedWithBookkeeping = makeSession({
+      ...leadWithGenuineFailure,
+      lastActivityAt: "2026-12-27T12:09:30.000Z", // newer bookkeeping timestamp
+      chatIdleSinceAt: "2026-12-27T12:08:00.000Z", // aligned with failed turn end
+    });
+    const ownFailedWithHelper = deriveLeadOperationalState(ownFailedWithBookkeeping, [activeHelper], NOW_MS);
     expect(ownFailedWithHelper.hasFailed).toBe(true);
     expect(ownFailedWithHelper.leadOwnFailed).toBe(true);
     expect(leadSidebarStatusLine(ownFailedWithHelper)).toBe("iOS build · testing · last turn failed");
+
+    // Idle bookkeeping on a healthy Lead (e.g. scheduled-work update advancing `lastActivityAt`)
+    // must NOT clear an unresolved child failure newer than the Lead's last completed turn (`chatIdleSinceAt`):
+    const idleBookkeepingLead = makeSession({
+      ...healthyLead,
+      chatIdleSinceAt: "2026-12-27T12:00:00.000Z",
+      lastActivityAt: "2026-12-27T12:09:00.000Z",
+    });
+    const bookkeepingState = deriveLeadOperationalState(idleBookkeepingLead, [newChildFailure], NOW_MS);
+    expect(bookkeepingState.hasFailed).toBe(true);
+    expect(bookkeepingState.unresolvedFailedThreads.map((t) => t.id)).toEqual(["child-new-fail"]);
 
     // Usage-limit resume countdown on a child is NOT a red failure:
     const rateLimitedChild = makeSession({

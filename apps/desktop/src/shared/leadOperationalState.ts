@@ -457,17 +457,11 @@ function sessionFailureInstantMs(session: TerminalSessionSummary): number | null
     ?? parseIsoMs(session.lastActivityAt);
 }
 
-function leadCleanRecoveryInstantMs(
-  lead: TerminalSessionSummary,
-  isLeadTurnRunning: boolean,
-): number | null {
-  const idleMs = parseIsoMs(lead.chatIdleSinceAt);
-  // While a Lead turn is still running, its in-progress `lastActivityAt` is NOT
-  // a completed clean recovery point — only the previous idle completion counts.
-  if (isLeadTurnRunning) return idleMs;
-  const activityMs = parseIsoMs(lead.lastActivityAt);
-  if (idleMs != null && activityMs != null) return Math.max(idleMs, activityMs);
-  return idleMs ?? activityMs;
+function leadCleanRecoveryInstantMs(lead: TerminalSessionSummary): number | null {
+  // Only a completed clean turn (`chatIdleSinceAt`) counts as Lead recovery.
+  // Never use `lastActivityAt`, which advances on in-progress turns and idle
+  // bookkeeping (scheduled-work updates, metadata changes, etc.).
+  return parseIsoMs(lead.chatIdleSinceAt);
 }
 
 function pickEarliestLiveSchedule(
@@ -656,7 +650,7 @@ export function deriveLeadOperationalState(
   // If the Lead itself is neither failed nor explicitly interrupted, its last
   // clean completed turn supersedes historical child failures from earlier turns.
   const leadRecoveryMs = lead && !leadOwnFailed && lead.lastTurnInterrupted !== true
-    ? leadCleanRecoveryInstantMs(lead, isLeadTurnRunning)
+    ? leadCleanRecoveryInstantMs(lead)
     : null;
 
   const seenChildIds = new Set<string>();
