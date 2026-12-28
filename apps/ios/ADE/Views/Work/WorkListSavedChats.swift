@@ -83,6 +83,8 @@ enum WorkListSavedChats {
   static func removeAll() {
     shown.removeAll()
     lastScope = nil
+    clearWorkTimelineMemos()
+    clearWorkErrorAndMessageMemos()
     queue.sync {
       preloaded.removeAll()
       guard let directory else { return }

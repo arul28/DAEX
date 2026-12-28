@@ -1,9 +1,7 @@
 import SwiftUI
 
-/// One machine the New Chat page can start a chat on: the primary machine,
-/// another machine with a checkout of the focused repository, or ADE Cloud.
+/// A destination in New Chat. A nil routing key denotes the open checkout.
 struct WorkNewChatMachineOption: Identifiable, Equatable {
-  /// Nil for the primary (focused) machine; `ADECloudMachine.id` for ADE Cloud.
   let machineKey: String?
   let name: String
   let symbol: String
@@ -14,9 +12,8 @@ struct WorkNewChatMachineOption: Identifiable, Equatable {
   /// True when the refusal is specifically the free-plan GitHub hold: tapping
   /// the row connects GitHub directly instead of leaving a dead-end disabled row.
   var needsGitHubForFreeCredits: Bool = false
-  var isPrimary: Bool { machineKey == nil }
   var isCloud: Bool { machineKey == ADECloudMachine.id }
-  var id: String { machineKey ?? "primary" }
+  var id: String { machineKey ?? workOpenCheckoutFilterId }
 }
 
 /// Why DAEX Cloud is off for a project that is only a folder on a computer:
@@ -66,28 +63,25 @@ func workNewChatCloudOption(
 func workNewChatPrefersCloud(syncService: SyncService) -> Bool {
   if workNewChatProjectCloudRefusal(syncService: syncService) != nil { return false }
   if syncService.isAccountProjectScope { return true }
-  if syncService.isCloudFleetKey(syncService.focusedMachineKey) { return true }
+  if syncService.isCloudFleetKey(syncService.workspaceMachineKey) { return true }
   return syncService.cloudServerReadFinished && !syncService.accountHasOwnComputer(AccountService.shared.machines)
     && syncService.activeProject != nil && !syncService.presentedLink.showsLive
 }
 
-/// The options: the primary machine first (when a computer's project is
-/// open), then connected machines, then the ones that are not connected (a
-/// pick reconnects them), then ADE Cloud, always. Each cloud lane's own
-/// computer is never an option of its own: ADE Cloud is one machine.
+/// List live computers first, then saved destinations, with DAEX Cloud grouped.
 @MainActor
 func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) -> [WorkNewChatMachineOption] {
-  let primaryName = syncService.focusedMachineDisplayName
+  let workspaceOwnerName = syncService.workspaceMachineDisplayName
   var options: [WorkNewChatMachineOption] = []
-  // An account project with no computer's copy: the focused computer does
+  // An account project with no computer's copy: the workspace owner does
   // not hold it, so it is no option.
   // No computer known or connected: no phantom "This computer" to pick.
-  if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
-     syncService.focusedMachineKey != nil || syncService.presentedLink.showsLive {
+  if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.workspaceMachineKey),
+     syncService.workspaceMachineKey != nil || syncService.presentedLink.showsLive {
     options.append(WorkNewChatMachineOption(
       machineKey: nil,
-      name: primaryName,
-      symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: primaryName),
+      name: workspaceOwnerName,
+      symbol: machineSymbol(machineKey: syncService.workspaceMachineKey, name: workspaceOwnerName),
       isLive: syncService.presentedLink.showsLive
     ))
   }
@@ -103,9 +97,14 @@ func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) ->
       isLive: fleet.isLive(repo.machineKey)
     )
   }
-  options += others.filter(\.isLive) + others.filter { !$0.isLive }
+  options += others
+  options.sort {
+    if $0.isLive != $1.isLive { return $0.isLive }
+    let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+    return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+  }
   let names = distinctMachineNames(options.map { option in
-    (id: option.id, tagSource: option.machineKey ?? syncService.focusedMachineKey ?? option.id, name: option.name)
+    (id: option.id, tagSource: option.machineKey ?? syncService.workspaceMachineKey ?? option.id, name: option.name)
   })
   let named = options.map { option in
     guard let name = names[option.id], name != option.name else { return option }
@@ -179,17 +178,17 @@ extension View {
 }
 
 /// The lanes the DAEX Cloud option lists: each cloud computer's that
-/// the fleet lists, then the focused cloud computer's own. The fleet never
-/// lists the focused machine, so without them its lanes left the picker (and
+/// the fleet lists, then the workspace cloud computer's own. The fleet never
+/// lists the workspace owner, so without them its lanes left the picker (and
 /// a lane vanished once its computer slept). Each id names its computer.
-func workNewChatCloudLanes(listed: [LaneSummary], focusedCloudKey: String?, focusedLanes: [LaneSummary]) -> [LaneSummary] {
-  guard let focusedCloudKey else { return listed }
+func workNewChatCloudLanes(listed: [LaneSummary], workspaceCloudKey: String?, workspaceLanes: [LaneSummary]) -> [LaneSummary] {
+  guard let workspaceCloudKey else { return listed }
   var out = listed
   var seen = Set(listed.map { workParseRemoteLaneId($0.id)?.laneId ?? $0.id })
-  for lane in focusedLanes where lane.laneType != "primary" {
+  for lane in workspaceLanes where lane.laneType != "primary" {
     guard seen.insert(lane.id).inserted else { continue }
     var summary = lane
-    summary.id = workRemoteLaneId(machineKey: focusedCloudKey, laneId: lane.id)
+    summary.id = workRemoteLaneId(machineKey: workspaceCloudKey, laneId: lane.id)
     out.append(summary)
   }
   return out
@@ -298,7 +297,7 @@ struct WorkNewChatMachineDropdown: View {
           .accessibilityValue(selected.name)
       } else {
         ADEMenu {
-          let connected = options.filter { !$0.isCloud && ($0.isPrimary || $0.isLive) }
+          let connected = options.filter { !$0.isCloud && $0.isLive }
           if !connected.isEmpty {
             Section("Connected") {
               ForEach(connected) { option in
@@ -347,7 +346,7 @@ struct WorkNewChatMachineDropdown: View {
               }
             }
           }
-          let notLive = options.filter { !$0.isPrimary && !$0.isLive && !$0.isCloud }
+          let notLive = options.filter { !$0.isLive && !$0.isCloud }
           if !notLive.isEmpty {
             Section("Not connected · tap to reconnect") {
               ForEach(notLive) { option in

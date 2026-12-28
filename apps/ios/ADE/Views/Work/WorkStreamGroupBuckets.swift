@@ -342,7 +342,7 @@ func buildWorkStreamGroupBucketsWithFocus(
     sessions: unfiltered,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
-    focusedMachineKey: nil
+    workspaceMachineKey: nil
   )
   let resolvedNesting = unfilteredNesting ?? workIndexNestedSubagents(
     sessions: unfiltered,

@@ -272,7 +272,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   @Published private(set) var cliTurn: TerminalCliTurn?
   private(set) var sessionId = ""
   /// The connection of the session's own machine: `SyncService` for the
-  /// focused machine, or that machine's light link.
+  /// workspace owner, or that machine's light link.
   private weak var transport: TerminalStreamTransport?
   private var terminalView: ADESwiftTermView?
 

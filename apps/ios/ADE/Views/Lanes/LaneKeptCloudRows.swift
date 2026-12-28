@@ -58,7 +58,7 @@ extension LanesTabView {
     guard !inputs.keptCloudLanes.isEmpty else { return [] }
     switch machineFilter {
     case .all: break
-    case .focused: return []
+    case .projectLink: return []
     case .machine(let key): if key != ADECloudMachine.id { return [] }
     }
     var listed = Set<String>()
@@ -88,10 +88,10 @@ extension LanesTabView {
     guard !inputs.archivedCloudLanes.isEmpty else { return [] }
     switch machineFilter {
     case .all: break
-    case .focused: return []
+    case .projectLink: return []
     case .machine(let key): if key != ADECloudMachine.id { return [] }
     }
-    var listed = showsFocusedMachineLanes ? Set(laneSnapshots.filter { $0.lane.archivedAt != nil }.map(\.lane.id)) : []
+    var listed = showsWorkspaceMachineLanes ? Set(laneSnapshots.filter { $0.lane.archivedAt != nil }.map(\.lane.id)) : []
     for machine in remoteLanes.machines where machineFilterKeeps(machine.machineKey) {
       for snapshot in machine.snapshots where snapshot.lane.archivedAt != nil {
         listed.insert(workParseRemoteLaneId(snapshot.lane.id)?.laneId ?? snapshot.lane.id)

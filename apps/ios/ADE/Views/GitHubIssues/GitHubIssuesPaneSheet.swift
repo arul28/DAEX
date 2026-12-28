@@ -387,7 +387,7 @@ struct GitHubIssueDetailScreen: View {
     }
     .task(id: issue.number) { await load(readsIssue: !initialIsFresh) }
     .task(id: WriteAccessInputs(
-      machineKey: syncService.focusedMachineKey,
+      machineKey: syncService.workspaceMachineKey,
       connected: syncService.connectionState == .connected
     )) { await store.ensureWriteAccess() }
   }

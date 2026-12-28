@@ -84,9 +84,9 @@ extension SyncService {
 
   /// The open computer is a cloud computer at rest: its saved rows can't know
   /// what the account archived since.
-  var accountDecidesFocusedArchive: Bool {
-    guard let focusedMachineKey, isCloudFleetKey(focusedMachineKey) else { return false }
-    return isCloudFleetMachineResting(focusedMachineKey)
+  var accountDecidesWorkspaceArchive: Bool {
+    guard let workspaceMachineKey, isCloudFleetKey(workspaceMachineKey) else { return false }
+    return isCloudFleetMachineResting(workspaceMachineKey)
   }
 
   /// The row with the account's answer; as it was when the account names no such lane.

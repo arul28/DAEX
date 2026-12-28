@@ -335,16 +335,16 @@ struct ScoutsPageHost: View {
     #endif
   }
 
-  /// The name of a chat's machine (`machineKey` nil for the focused one).
+  /// The name of a chat's machine (`machineKey` nil for the workspace owner).
   private func machineName(_ machineKey: String?) -> String {
-    if let machineKey, machineKey != syncService.focusedMachineKey,
+    if let machineKey, machineKey != syncService.workspaceMachineKey,
        let name = machineFleet.machine(for: machineKey)?.name {
       return name
     }
     #if DEBUG
     if isFixture { return "Studio Mac" }
     #endif
-    return syncService.focusedMachineAccountName ?? syncService.hostName
+    return syncService.workspaceMachineAccountName ?? syncService.hostName
       ?? syncService.activeHostProfile?.hostName ?? "this computer"
   }
 }

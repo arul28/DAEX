@@ -31,7 +31,7 @@ extension SyncService {
   /// Whether the Lead's own computer can make it a scout. DAEX Cloud computers can't.
   func canSaveLeadAsScout(sessionId: String) -> Bool {
     let machineKey = remoteChatMachineKey(sessionId: sessionId)
-    return !isCloudFleetKey(machineKey ?? focusedMachineKey) && supportsBotAdopt(machineKey: machineKey)
+    return !isCloudFleetKey(machineKey ?? workspaceMachineKey) && supportsBotAdopt(machineKey: machineKey)
   }
 
   /// This chat's Lead in a fleet snapshot, from the chat's own copy when the
@@ -39,20 +39,20 @@ extension SyncService {
   func fleetLeadSnapshot(sessionId: String, machines: [MachineFleet.Machine]) -> WorkRemoteRosterLeadSnapshot {
     let copy = remoteMachineChat(sessionId: sessionId)
     let scope = chatCommandScope(for: sessionId)
-    // Another project on the focused computer: no other computer has its row.
+    // Another project on the workspace owner: no other computer has its row.
     if copy == nil, scope.projectId != nil || scope.rootPath != nil { return .unlisted }
     // Owned by the open project on this phone: never let a copied `.ade`
     // folder on another connected machine overwrite or demote it.
     if copy == nil, hasOpenProjectSessionRow(sessionId: sessionId) { return .unlisted }
     return workFleetRemoteRosterLeadSnapshot(
       sessionId: sessionId,
-      focusedMachineKey: focusedMachineKey,
+      workspaceMachineKey: workspaceMachineKey,
       machines: machines,
       copy: copy.flatMap { mayHaveMovedToAnotherCloudComputer($0) ? nil : $0 }
     )
   }
 
-  /// Collects every known session across `additional`, the focused machine's
+  /// Collects every known session across `additional`, the workspace owner's
   /// hub roster, and connected/resting fleet machines so Lead delete planning
   /// outside `WorkRootScreen` (Hub, notifications, deep links) never misses
   /// cross-machine or DAEX Cloud threads.
@@ -71,7 +71,7 @@ extension SyncService {
 
     func append(projects: [RemoteRosterProject], machineKey: String?) {
       for project in projects {
-        let isPlainActive = machineKey == focusedMachineKey
+        let isPlainActive = machineKey == workspaceMachineKey
           && isActiveProject(id: project.projectId, rootPath: project.rootPath)
         let laneNameById = Dictionary(project.lanes.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         for chat in project.chats where seen.insert(chat.id).inserted {
@@ -91,9 +91,9 @@ extension SyncService {
     }
 
     let others = ((machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? []))
-      .filter { $0.machineKey != focusedMachineKey }
+      .filter { $0.machineKey != workspaceMachineKey }
     if let home = leadHomeOutsideOpenProject(lead) {
-      let projects = home.machineKey == focusedMachineKey
+      let projects = home.machineKey == workspaceMachineKey
         ? rosterProjectsIncludingOlderChats
         : others.first { $0.machineKey == home.machineKey && !$0.usesSavedProjects }?.projects ?? []
       append(projects: projects.filter { $0.projectId == home.projectId }, machineKey: home.machineKey)
@@ -102,11 +102,11 @@ extension SyncService {
       for row in additional where !isWorkRemoteLaneId(row.laneId) && seen.insert(row.id).inserted { result.append(row) }
       append(
         projects: rosterProjectsIncludingOlderChats.filter { isActiveProject(id: $0.projectId, rootPath: $0.rootPath) },
-        machineKey: focusedMachineKey
+        machineKey: workspaceMachineKey
       )
     }
     for row in additional where seen.insert(row.id).inserted { result.append(row) }
-    append(projects: rosterProjectsIncludingOlderChats, machineKey: focusedMachineKey)
+    append(projects: rosterProjectsIncludingOlderChats, machineKey: workspaceMachineKey)
     for machine in others { append(projects: machine.projects, machineKey: machine.machineKey) }
     return result
   }
@@ -119,7 +119,7 @@ extension SyncService {
     // in another copy.
     guard isWorkRemoteLaneId(lead.laneId) || localSession(id: lead.id) == nil,
           let location = leadThreadLocation(lead),
-          location.machineKey != focusedMachineKey
+          location.machineKey != workspaceMachineKey
             || !isActiveProject(id: location.projectId, rootPath: location.rootPath)
     else { return nil }
     return (location.machineKey, location.projectId)
@@ -130,9 +130,9 @@ extension SyncService {
   private func sessionCopy(of session: TerminalSessionSummary) -> WorkSessionCopy {
     if let saved = cloudSessionCopyRef(rowId: session.id) {
       let machineKey = cloudFleetKey(accountMachineKey: saved.machineKey)
-      return WorkSessionCopy(machineKey: machineKey, isOpenProject: machineKey == focusedMachineKey)
+      return WorkSessionCopy(machineKey: machineKey, isOpenProject: machineKey == workspaceMachineKey)
     }
-    var copy = workSessionCopy(session, focusedMachineKey: focusedMachineKey)
+    var copy = workSessionCopy(session, workspaceMachineKey: workspaceMachineKey)
     guard !copy.isOpenProject else { return copy }
     if isCloudFleetKey(copy.machineKey) {
       copy.projectId = nil
@@ -158,7 +158,7 @@ extension SyncService {
   /// this phone does not know is never the one.
   private func remoteParentIs(_ deviceId: String, chatId: String, copy: WorkSessionCopy) -> Bool {
     guard copy.machineKey == HiddenMachineStore.fleetKey(deviceId: deviceId) else { return false }
-    let projects = copy.machineKey == focusedMachineKey
+    let projects = copy.machineKey == workspaceMachineKey
       ? rosterProjectsIncludingOlderChats
       : copy.machineKey.flatMap { machineFleet?.machine(for: $0) }?.projects ?? []
     return projects.filter { project in project.chats.contains { $0.id == chatId } }.count < 2
@@ -264,7 +264,7 @@ extension SyncService {
           localSession(id: thread.id) == nil || isWorkRemoteLaneId(thread.laneId),
           let location = leadThreadLocation(thread)
     else { return false }
-    if location.machineKey == focusedMachineKey,
+    if location.machineKey == workspaceMachineKey,
        isActiveProject(id: location.projectId, rootPath: location.rootPath) {
       return false
     }
@@ -326,7 +326,7 @@ struct WorkLeadPresentations: ViewModifier {
           store: BotsStore.shared,
           sessionId: lead.id,
           chatTitle: lead.session.title,
-          machineKey: lead.place.machineKey == syncService.focusedMachineKey ? nil : lead.place.machineKey,
+          machineKey: lead.place.machineKey == syncService.workspaceMachineKey ? nil : lead.place.machineKey,
           machineName: syncService.machineName(of: lead.place),
           place: lead.place,
           onMade: { _ in onMadeScout() }

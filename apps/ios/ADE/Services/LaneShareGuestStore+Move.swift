@@ -18,7 +18,7 @@ extension LaneShareGuestStore {
   func availableMoveDestinations(sync: SyncService) -> [LaneShareGuestMoveDestination] {
     var listed = Set<String>()
     return ProjectCopyMachine.everyLiveCopy(sync: sync).filter { machine in
-      listed.insert(machine.machineKey ?? sync.focusedMachineKey ?? "").inserted
+      listed.insert(machine.machineKey ?? sync.workspaceMachineKey ?? "").inserted
     }.map { machine in
       let supportsReceive = Self.machineSupports(action: "laneShare.moveReceivePrepare", on: machine, sync: sync)
       let supportsPack = Self.machineSupports(action: "laneShare.movePackStart", on: machine, sync: sync)
@@ -643,7 +643,7 @@ extension LaneShareGuestStore {
       timeoutNanoseconds: 45_000_000_000,
       targetProjectId: machine.projectId,
       targetProjectRootPath: machine.rootPath,
-      fallbackToActiveProjectScope: machine.isFocused
+      fallbackToActiveProjectScope: machine.usesProjectLink
     )
   }
 

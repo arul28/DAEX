@@ -77,7 +77,7 @@ final class SyncResumingWaiters {
 }
 
 extension SyncService {
-  /// Whether something tapped may be sent to the focused computer: its link is
+  /// Whether something tapped may be sent to the workspace owner: its link is
   /// up, or is being dialed again after a return to the app, and then the
   /// request waits for that dial (`waitForResumingLink`). A gate in front of a
   /// tap asks this. `canSendLiveRequests()` is the socket this instant, false

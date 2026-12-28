@@ -212,7 +212,7 @@ struct ADEUsageAccountDetailSheet: View {
   /// Each machine with the age of its reading ("Mac Studio · 2m ago"), so an
   /// old reading from another computer says so.
   private var readOnValue: String {
-    guard let machines = segment.account?.machines, !machines.isEmpty else { return "Your primary machine" }
+    guard let machines = segment.account?.machines, !machines.isEmpty else { return "Connected computer" }
     return machines.map { machine in
       guard adeUsageParseISODate(machine.checkedAt) != nil else { return machine.label }
       return "\(machine.label) · \(adeUsageRelativeTime(machine.checkedAt))"

@@ -1,4 +1,4 @@
-// The terminal stream state that the focused sync service and a machine's
+// The terminal stream state that the project connection and a machine's
 // light link share: subscriptions, byte offsets, handlers and queued input.
 
 import Foundation
@@ -77,8 +77,8 @@ struct TerminalStreamHandlerStack {
 }
 
 /// What the full-screen terminal needs from a connection. `SyncService`
-/// serves the focused machine; a `MachineConnection` serves a terminal of
-/// another machine over its light link, without a focus switch.
+/// serves the workspace owner; a `MachineConnection` serves a terminal of
+/// another machine over its light link, without a workspace change.
 @MainActor
 protocol TerminalStreamTransport: AnyObject {
   func attachTerminalStream(sessionId: String, handler: @escaping (TerminalStreamEvent) -> Void) -> UUID?
@@ -121,7 +121,7 @@ final class TerminalStreamClient {
   var subscribed: Set<String> = [] {
     didSet { onSubscribedChange?(subscribed) }
   }
-  /// Runs after every change to `subscribed`. The focused sync service
+  /// Runs after every change to `subscribed`. The project connection
   /// uses it to publish the set.
   var onSubscribedChange: ((Set<String>) -> Void)?
   /// Terminals with an accepted snapshot (input may queue). A new socket
@@ -571,7 +571,7 @@ final class TerminalStreamClient {
     }
   }
 
-  /// Forgets every session: the focused sync service does this when it
+  /// Forgets every session: the project connection does this when it
   /// leaves a project. Handlers stay attached.
   func forgetAllSessions() {
     requestTokens.removeAll()

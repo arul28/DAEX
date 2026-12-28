@@ -2893,8 +2893,20 @@ func workDecodedProofImageOffMain(_ data: Data) async -> UIImage? {
   await Task.detached(priority: .userInitiated) { workDecodedProofImage(data) }.value
 }
 
-func workProofImageCacheKey(_ artifact: ComputerUseArtifactSummary) -> String {
-  "work-artifact::\(artifact.id)::\(artifact.uri)"
+/// Stable owner namespace (`machineKey|ownerScope`) shared by proof image and
+/// video caches so two machines/checkouts never collide on the same artifact id
+/// and relative URI, while cross-chat citations in the same owner still hit cache.
+func workProofMediaOwnerNamespace(_ ownerKey: WorkChatProofOwnerKey?) -> String? {
+  guard let ownerKey else { return nil }
+  return "\(ownerKey.machineKey)|\(ownerKey.ownerScope)"
+}
+
+func workProofImageCacheKey(
+  _ artifact: ComputerUseArtifactSummary,
+  ownerKey: WorkChatProofOwnerKey? = nil
+) -> String {
+  let ownerPrefix = workProofMediaOwnerNamespace(ownerKey).map { "\($0)::" } ?? ""
+  return "work-artifact::\(ownerPrefix)\(artifact.id)::\(artifact.uri)::\(artifact.createdAt)"
 }
 
 /// The decoded picture if it is still in memory. No disk and no decoding, so a
@@ -2970,11 +2982,169 @@ func workArtifactSizeLabel(_ sizeBytes: Int) -> String {
 }
 
 /// Loads started under one scope stop when the chat view that started them
-/// goes away, so a download does not finish into a view that is gone.
+/// goes away, so a download does not finish into a view that is gone. Also
+/// bounds concurrent remote proof-media downloads so multiple proof cards do
+/// not saturate weak links or trip the host's WebSocket backpressure cap.
 @MainActor
 final class WorkArtifactLoadScope {
   private(set) var isActive = true
-  func end() { isActive = false }
+  private var activeNetworkDownloads = 0
+  private var queuedNetworkWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+  func end() {
+    guard isActive else { return }
+    isActive = false
+    let waiters = queuedNetworkWaiters
+    queuedNetworkWaiters.removeAll()
+    for waiter in waiters {
+      waiter.continuation.resume(throwing: CancellationError())
+    }
+  }
+
+  /// Runs one remote proof download under the concurrency cap (1 under reduced
+  /// sync load, 2 otherwise). Cache hits bypass this gate entirely; cancelled
+  /// waiters drop out of the queue immediately without stalling visible cards.
+  func withNetworkDownloadSlot<T>(
+    maxConcurrent: @MainActor () -> Int,
+    operation: @MainActor () async throws -> T
+  ) async throws -> T {
+    try await acquireNetworkSlot(maxConcurrent: maxConcurrent)
+    defer { releaseNetworkSlot(maxConcurrent: maxConcurrent) }
+    guard isActive, !Task.isCancelled else { throw CancellationError() }
+    return try await operation()
+  }
+
+  private func acquireNetworkSlot(maxConcurrent: @MainActor () -> Int) async throws {
+    guard isActive, !Task.isCancelled else { throw CancellationError() }
+    let limit = max(1, maxConcurrent())
+    if activeNetworkDownloads < limit {
+      activeNetworkDownloads += 1
+      return
+    }
+    let waiterId = UUID()
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        guard isActive, !Task.isCancelled else {
+          continuation.resume(throwing: CancellationError())
+          return
+        }
+        let currentLimit = max(1, maxConcurrent())
+        if activeNetworkDownloads < currentLimit, queuedNetworkWaiters.isEmpty {
+          activeNetworkDownloads += 1
+          continuation.resume()
+          return
+        }
+        queuedNetworkWaiters.append((waiterId, continuation))
+      }
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        self?.cancelNetworkWaiter(waiterId)
+      }
+    }
+  }
+
+  private func cancelNetworkWaiter(_ id: UUID) {
+    guard let index = queuedNetworkWaiters.firstIndex(where: { $0.id == id }) else { return }
+    let waiter = queuedNetworkWaiters.remove(at: index)
+    waiter.continuation.resume(throwing: CancellationError())
+  }
+
+  private func releaseNetworkSlot(maxConcurrent: @MainActor () -> Int) {
+    activeNetworkDownloads = max(0, activeNetworkDownloads - 1)
+    guard isActive else { return }
+    let limit = max(1, maxConcurrent())
+    while activeNetworkDownloads < limit, !queuedNetworkWaiters.isEmpty {
+      let next = queuedNetworkWaiters.removeFirst()
+      activeNetworkDownloads += 1
+      next.continuation.resume()
+    }
+  }
+}
+
+/// Main-actor coalesced handle for one in-flight proof media load. Individual
+/// callers (e.g. a recycled SwiftUI row) cancel only their own wait without
+/// aborting a sibling view's load. The last waiter stops the download,
+/// including the remaining slices of an in-progress video.
+@MainActor
+final class WorkArtifactInFlightLoad {
+  let token: UUID
+  let uri: String
+  let ownerKey: WorkChatProofOwnerKey?
+  let intent: WorkArtifactLoadIntent
+  private var task: Task<Void, Never>?
+  private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+  private var finished = false
+  var isCancelled: Bool { task?.isCancelled == true }
+
+  init(
+    token: UUID = UUID(),
+    uri: String,
+    ownerKey: WorkChatProofOwnerKey?,
+    intent: WorkArtifactLoadIntent
+  ) {
+    self.token = token
+    self.uri = uri
+    self.ownerKey = ownerKey
+    self.intent = intent
+  }
+
+  func attach(_ task: Task<Void, Never>) {
+    self.task = task
+  }
+
+  func wait() async {
+    if finished { return }
+    if Task.isCancelled {
+      cancelIfUnused()
+      return
+    }
+    let waiterId = UUID()
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        if finished {
+          continuation.resume()
+          return
+        }
+        if Task.isCancelled {
+          cancelIfUnused()
+          continuation.resume()
+          return
+        }
+        waiters[waiterId] = continuation
+      }
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        self?.cancelWaiter(waiterId)
+      }
+    }
+  }
+
+  private func cancelWaiter(_ id: UUID) {
+    guard let continuation = waiters.removeValue(forKey: id) else { return }
+    continuation.resume()
+    cancelIfUnused()
+  }
+
+  private func cancelIfUnused() {
+    if waiters.isEmpty, !finished {
+      task?.cancel()
+    }
+  }
+
+  func cancel() {
+    task?.cancel()
+    finish()
+  }
+
+  func finish() {
+    guard !finished else { return }
+    finished = true
+    let pending = waiters
+    waiters.removeAll()
+    for continuation in pending.values {
+      continuation.resume()
+    }
+  }
 }
 
 /// Lets go of a loaded video: deletes a one-load temp file, and unpins a file

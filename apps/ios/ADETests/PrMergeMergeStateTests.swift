@@ -380,10 +380,10 @@ final class PrMergeMergeStateTests: XCTestCase {
     XCTAssertEqual(reconciled[0].updatedAt, mapped.updatedAt)
   }
 
-  /// Another machine's lane fills only a row the focused machine does not
-  /// link; the focused link always wins, the first other machine wins over a
+  /// Another machine's lane fills only a row the workspace owner does not
+  /// link; the project link always wins, the first other machine wins over a
   /// later one, and no other machine's PR row id ever becomes `linkedPrId`.
-  func testRemoteLaneLinksFillOnlyRowsTheFocusedMachineDoesNotLink() {
+  func testRemoteLaneLinksFillOnlyRowsTheWorkspaceMachineDoesNotLink() {
     func link(_ machineKey: String, owner: String = "arul28", number: Int = 849) -> PrRemoteLaneLink {
       PrRemoteLaneLink(
         repoOwner: owner, repoName: "ADE", githubPrNumber: number,
@@ -391,9 +391,9 @@ final class PrMergeMergeStateTests: XCTestCase {
         laneName: "lane on \(machineKey)", machineKey: machineKey, machineName: machineKey
       )
     }
-    var focusedLinked = githubItem(state: "open")
-    focusedLinked.linkedPrId = "pr-849"
-    focusedLinked.linkedLaneId = "lane-849"
+    var workspaceLinked = githubItem(state: "open")
+    workspaceLinked.linkedPrId = "pr-849"
+    workspaceLinked.linkedLaneId = "lane-849"
     var external = githubItem(state: "open")
     external.scope = "external"
 
@@ -402,7 +402,7 @@ final class PrMergeMergeStateTests: XCTestCase {
       (githubItem(state: "open"), [link("mac-b", owner: "ARUL28")], workRemoteLaneId(machineKey: "mac-b", laneId: "lane-mac-b"), "lane on mac-b"),
       (githubItem(state: "open"), [link("mac-b"), link("pc-c")], workRemoteLaneId(machineKey: "mac-b", laneId: "lane-mac-b"), "lane on mac-b"),
       (githubItem(state: "open"), [link("mac-b", number: 850)], nil, nil),
-      (focusedLinked, [link("mac-b")], "lane-849", nil),
+      (workspaceLinked, [link("mac-b")], "lane-849", nil),
       (external, [link("mac-b")], nil, nil),
     ]
     for (index, testCase) in cases.enumerated() {
@@ -545,6 +545,497 @@ final class PrMergeMergeStateTests: XCTestCase {
 
     XCTAssertEqual(merged.checks.map(\.name), ["CI"])
     XCTAssertEqual(merged.files.map(\.filename), ["new.swift"])
+  }
+
+  // MARK: - mobileCacheV1 PR chat link snapshots & legacy precedence
+
+  func testMobileCachePrChatLinkSnapshotsOverrideStaleCrrAndClearOnLegacyHydration() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ade-pr-links-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: dir)
+    defer {
+      database.close()
+      try? FileManager.default.removeItem(at: dir)
+    }
+    XCTAssertNil(database.initializationError)
+
+    try database.executeSqlForTesting("""
+      insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at)
+      values ('project-1', '/tmp/project-1', 'ADE', 'main', '2026-03-17T00:00:00.000Z', '2026-03-17T00:00:00.000Z');
+      insert into lanes(id, project_id, name, lane_type, base_ref, branch_ref, worktree_path, status, created_at)
+      values ('lane-primary', 'project-1', 'Primary', 'primary', 'main', 'main', '/tmp/project-1', 'active', '2026-03-17T00:00:00.000Z');
+    """)
+    database.setActiveProjectId("project-1")
+
+    let wireJson = """
+      {
+        "id": "pr-links",
+        "laneId": "lane-primary",
+        "projectId": "project-1",
+        "repoOwner": "arul28",
+        "repoName": "ADE",
+        "githubPrNumber": 101,
+        "githubUrl": "https://github.com/arul28/ADE/pull/101",
+        "title": "PR with chat links",
+        "state": "open",
+        "baseBranch": "main",
+        "headBranch": "ade/pr-links",
+        "checksStatus": "passing",
+        "reviewStatus": "approved",
+        "additions": 3,
+        "deletions": 1,
+        "createdAt": "2026-03-17T00:10:00.000Z",
+        "updatedAt": "2026-03-17T00:12:00.000Z",
+        "chatSessionIds": ["chat-own", "chat-coord"],
+        "crossLaneChatSessionIds": ["chat-coord"],
+        "dismissedChatSessionIds": ["chat-unlinked"]
+      }
+      """
+    let decodedPr = try JSONDecoder().decode(PrSummary.self, from: Data(wireJson.utf8))
+    XCTAssertEqual(decodedPr.chatSessionIds, ["chat-own", "chat-coord"])
+    XCTAssertEqual(decodedPr.crossLaneChatSessionIds, ["chat-coord"])
+    XCTAssertEqual(decodedPr.dismissedChatSessionIds, ["chat-unlinked"])
+
+    // Stale legacy CRR rows that predate mobileCacheV1.
+    try database.executeSqlForTesting("""
+      insert into pull_request_chat_sessions(id, project_id, pr_id, lane_id, session_id, created_at, updated_at)
+      values ('crr-edge-1', 'project-1', 'pr-links', 'lane-primary', 'chat-stale-crr', '2026-03-17T00:00:00.000Z', '2026-03-17T00:00:00.000Z');
+      insert into pull_request_chat_session_dismissals(id, project_id, pr_id, session_id, created_at, updated_at)
+      values ('crr-dismiss-1', 'project-1', 'pr-links', 'chat-stale-dismiss', '2026-03-17T00:00:00.000Z', '2026-03-17T00:00:00.000Z');
+    """)
+
+    // mobileCacheV1 hydration persists authoritative link snapshots, overriding stale CRR rows.
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [decodedPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: false,
+      expectedProjectId: "project-1",
+      persistChatLinks: true
+    )
+
+    let cached = try XCTUnwrap(database.fetchPullRequestListItems().first(where: { $0.id == "pr-links" }))
+    XCTAssertEqual(cached.chatSessionIds, ["chat-own", "chat-coord"])
+    XCTAssertEqual(cached.crossLaneChatSessionIds, ["chat-coord"])
+    XCTAssertEqual(cached.dismissedChatSessionIds, ["chat-unlinked"])
+
+    // Unlinking the last chat omits chatSessionIds (nil); snapshot stays authoritative
+    // and must not resurrect the stale CRR row.
+    var unlinkedPr = decodedPr
+    unlinkedPr.chatSessionIds = nil
+    unlinkedPr.crossLaneChatSessionIds = nil
+    unlinkedPr.dismissedChatSessionIds = ["chat-unlinked", "chat-own"]
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [unlinkedPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: false,
+      expectedProjectId: "project-1",
+      persistChatLinks: true
+    )
+
+    let afterUnlink = try XCTUnwrap(database.fetchPullRequestListItems().first(where: { $0.id == "pr-links" }))
+    XCTAssertNil(afterUnlink.chatSessionIds)
+    XCTAssertNil(afterUnlink.crossLaneChatSessionIds)
+    XCTAssertEqual(afterUnlink.dismissedChatSessionIds, ["chat-unlinked", "chat-own"])
+
+    // Legacy CRR hydration clears the snapshot so live CRR rows are authoritative again.
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [unlinkedPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: false,
+      expectedProjectId: "project-1",
+      persistChatLinks: false
+    )
+
+    let legacy = try XCTUnwrap(database.fetchPullRequestListItems().first(where: { $0.id == "pr-links" }))
+    XCTAssertEqual(legacy.chatSessionIds, ["chat-stale-crr"])
+    XCTAssertEqual(legacy.dismissedChatSessionIds, ["chat-stale-dismiss"])
+  }
+
+  func testMobileCachePrHydrationPersistsMergeConflictsAndPrunesMissingRows() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ade-pr-conflicts-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: dir)
+    defer {
+      database.close()
+      try? FileManager.default.removeItem(at: dir)
+    }
+    XCTAssertNil(database.initializationError)
+
+    try database.executeSqlForTesting("""
+      insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at)
+      values ('project-1', '/tmp/project-1', 'ADE', 'main', '2026-03-17T00:00:00.000Z', '2026-03-17T00:00:00.000Z');
+      insert into lanes(id, project_id, name, lane_type, base_ref, branch_ref, worktree_path, status, created_at)
+      values ('lane-primary', 'project-1', 'Primary', 'primary', 'main', 'main', '/tmp/project-1', 'active', '2026-03-17T00:00:00.000Z');
+    """)
+    database.setActiveProjectId("project-1")
+
+    let wireJson = """
+      {
+        "id": "pr-conflict",
+        "laneId": "lane-primary",
+        "projectId": "project-1",
+        "repoOwner": "arul28",
+        "repoName": "ADE",
+        "githubPrNumber": 202,
+        "githubUrl": "https://github.com/arul28/ADE/pull/202",
+        "title": "Conflicting PR",
+        "state": "open",
+        "baseBranch": "main",
+        "headBranch": "ade/pr-conflict",
+        "checksStatus": "passing",
+        "reviewStatus": "approved",
+        "additions": 4,
+        "deletions": 2,
+        "createdAt": "2026-03-17T00:10:00.000Z",
+        "updatedAt": "2026-03-17T00:12:00.000Z",
+        "mergeConflicts": true
+      }
+      """
+    let conflictingPr = try JSONDecoder().decode(PrSummary.self, from: Data(wireJson.utf8))
+    XCTAssertEqual(conflictingPr.mergeConflicts, true)
+
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [conflictingPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: true,
+      expectedProjectId: "project-1",
+      persistChatLinks: true
+    )
+    XCTAssertEqual(database.fetchPullRequests().first?.mergeConflicts, true)
+    XCTAssertEqual(database.fetchPullRequestListItems().first?.mergeConflicts, true)
+    XCTAssertEqual(database.fetchActivePullRequestIds(), ["pr-conflict"])
+
+    // Legacy CRR hydration omitting mergeConflicts must keep stored conflict state.
+    var omittedConflictPr = conflictingPr
+    omittedConflictPr.mergeConflicts = nil
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [omittedConflictPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: false,
+      expectedProjectId: "project-1",
+      persistChatLinks: false
+    )
+    XCTAssertEqual(database.fetchPullRequestListItems().first?.mergeConflicts, true)
+
+    // mobileCacheV1 hydration authoritatively clears conflicts when false or nil.
+    var resolvedPr = conflictingPr
+    resolvedPr.mergeConflicts = false
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [resolvedPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: false,
+      expectedProjectId: "project-1",
+      persistChatLinks: true
+    )
+    XCTAssertEqual(database.fetchPullRequests().first?.mergeConflicts, false)
+    XCTAssertEqual(database.fetchPullRequestListItems().first?.mergeConflicts, false)
+
+    var mergedPr = resolvedPr
+    mergedPr.state = "merged"
+    mergedPr.mergedAt = "2026-03-17T01:00:00.000Z"
+    mergedPr.mergeConflicts = nil
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 1, prs: [mergedPr], snapshots: [], snapshotScope: "none"),
+      pruneStale: true,
+      expectedProjectId: "project-1",
+      persistChatLinks: true
+    )
+    XCTAssertNil(database.fetchPullRequestListItems().first?.mergeConflicts)
+    XCTAssertTrue(database.fetchActivePullRequestIds().isEmpty)
+
+    // Full response prunes rows absent from hydratable PRs.
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(refreshedCount: 0, prs: [], snapshots: [], snapshotScope: "none"),
+      pruneStale: true,
+      expectedProjectId: "project-1",
+      persistChatLinks: true
+    )
+    XCTAssertTrue(database.fetchPullRequests().isEmpty)
+  }
+
+  @MainActor
+  func testMobileCacheActivePrListReconcilesMissingOpenIdsWithoutGithubRefresh() async throws {
+    let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles", "ade.sync.remoteCommandDescriptors"]
+    let defaults = UserDefaults.standard
+    let savedDefaults = keys.map { defaults.data(forKey: $0) }
+    keys.forEach { defaults.removeObject(forKey: $0) }
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ade-pr-sync-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: dir)
+    let service = SyncService(database: database)
+    defer {
+      service.endOutboundEnvelopeCaptureForTesting()
+      service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+      database.close()
+      try? FileManager.default.removeItem(at: dir)
+      for (key, value) in zip(keys, savedDefaults) { defaults.set(value, forKey: key) }
+    }
+    XCTAssertNil(database.initializationError)
+
+    try database.executeSqlForTesting("""
+      insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at)
+      values ('project-1', '/tmp/project-1', 'ADE', 'main', '2026-03-17T00:00:00.000Z', '2026-03-17T00:00:00.000Z');
+      insert into lanes(id, project_id, name, lane_type, base_ref, branch_ref, worktree_path, status, created_at)
+      values ('lane-primary', 'project-1', 'Primary', 'primary', 'main', 'main', '/tmp/project-1', 'active', '2026-03-17T00:00:00.000Z');
+    """)
+
+    service.beginOutboundEnvelopeCaptureForTesting()
+    service.configureConnectedTransportForTesting()
+    try service.applyHelloPayloadForTesting([
+      "brain": ["deviceId": "cache-host", "deviceName": "Desktop"],
+      "serverDbSiteId": "cache-site",
+      "serverDbVersion": 700,
+      "features": ["mobileCacheV1": ["enabled": true]],
+    ])
+    // Let hello's initial hydration task exit cleanly while activeProjectId is nil.
+    await Task.yield()
+    service.setActiveProjectForTesting(projectId: "project-1", rootPath: "/tmp/project-1")
+    service.setNetworkPathForTesting(usesWiFi: false, usesCellular: true, usesWiredEthernet: false, isExpensive: true)
+    service.setRemoteCommandDescriptorsForTesting([
+      SyncRemoteCommandDescriptor(
+        action: "lanes.refreshSnapshots",
+        scope: "project",
+        policy: SyncRemoteCommandPolicy(viewerAllowed: true, queueable: false, readOnly: true)
+      ),
+      SyncRemoteCommandDescriptor(
+        action: "prs.list",
+        scope: "project",
+        policy: SyncRemoteCommandPolicy(viewerAllowed: true, queueable: false, readOnly: true)
+      ),
+      SyncRemoteCommandDescriptor(
+        action: "prs.refresh",
+        scope: "project",
+        policy: SyncRemoteCommandPolicy(viewerAllowed: true, queueable: false, readOnly: true)
+      ),
+    ])
+
+    func prDict(id: String, number: Int, state: String, mergedAt: String? = nil, mergeConflicts: Bool? = nil) -> [String: Any] {
+      var dict: [String: Any] = [
+        "id": id,
+        "laneId": "lane-primary",
+        "projectId": "project-1",
+        "repoOwner": "arul28",
+        "repoName": "ADE",
+        "githubPrNumber": number,
+        "githubUrl": "https://github.com/arul28/ADE/pull/\(number)",
+        "title": "PR \(number)",
+        "state": state,
+        "baseBranch": "main",
+        "headBranch": "ade/\(id)",
+        "checksStatus": "passing",
+        "reviewStatus": "approved",
+        "additions": 1,
+        "deletions": 0,
+        "createdAt": "2026-03-17T00:10:00.000Z",
+        "updatedAt": "2026-03-17T00:12:00.000Z",
+      ]
+      if let mergedAt { dict["mergedAt"] = mergedAt }
+      if let mergeConflicts { dict["mergeConflicts"] = mergeConflicts }
+      return dict
+    }
+
+    // Seed local cache with three open PRs and one historical merged PR.
+    try database.replacePullRequestHydration(
+      PullRequestRefreshPayload(
+        refreshedCount: 4,
+        prs: [
+          PrSummary(
+            id: "pr-keep", laneId: "lane-primary", projectId: "project-1",
+            repoOwner: "arul28", repoName: "ADE", githubPrNumber: 1,
+            githubUrl: "https://github.com/arul28/ADE/pull/1", githubNodeId: nil,
+            title: "PR 1", state: "open", baseBranch: "main", headBranch: "ade/pr-keep",
+            checksStatus: "passing", reviewStatus: "approved", additions: 1, deletions: 0,
+            lastSyncedAt: nil, createdAt: "2026-03-17T00:10:00.000Z", updatedAt: "2026-03-17T00:12:00.000Z",
+            mergeConflicts: true
+          ),
+          PrSummary(
+            id: "pr-merged", laneId: "lane-primary", projectId: "project-1",
+            repoOwner: "arul28", repoName: "ADE", githubPrNumber: 2,
+            githubUrl: "https://github.com/arul28/ADE/pull/2", githubNodeId: nil,
+            title: "PR 2", state: "open", baseBranch: "main", headBranch: "ade/pr-merged",
+            checksStatus: "passing", reviewStatus: "approved", additions: 1, deletions: 0,
+            lastSyncedAt: nil, createdAt: "2026-03-17T00:10:00.000Z", updatedAt: "2026-03-17T00:12:00.000Z"
+          ),
+          PrSummary(
+            id: "pr-deleted", laneId: "lane-primary", projectId: "project-1",
+            repoOwner: "arul28", repoName: "ADE", githubPrNumber: 3,
+            githubUrl: "https://github.com/arul28/ADE/pull/3", githubNodeId: nil,
+            title: "PR 3", state: "open", baseBranch: "main", headBranch: "ade/pr-deleted",
+            checksStatus: "passing", reviewStatus: "approved", additions: 1, deletions: 0,
+            lastSyncedAt: nil, createdAt: "2026-03-17T00:10:00.000Z", updatedAt: "2026-03-17T00:12:00.000Z"
+          ),
+          PrSummary(
+            id: "pr-history", laneId: "lane-primary", projectId: "project-1",
+            repoOwner: "arul28", repoName: "ADE", githubPrNumber: 4,
+            githubUrl: "https://github.com/arul28/ADE/pull/4", githubNodeId: nil,
+            title: "PR 4", state: "merged", baseBranch: "main", headBranch: "ade/pr-history",
+            checksStatus: "passing", reviewStatus: "approved", additions: 1, deletions: 0,
+            lastSyncedAt: nil, createdAt: "2026-03-17T00:10:00.000Z", updatedAt: "2026-03-17T00:12:00.000Z",
+            mergedAt: "2026-03-17T00:11:00.000Z"
+          ),
+        ],
+        snapshots: [],
+        snapshotScope: "none"
+      ),
+      pruneStale: true,
+      expectedProjectId: "project-1",
+      persistChatLinks: true
+    )
+
+    func prCommandIds(_ action: String) -> [String] {
+      service.capturedOutboundRequestIdsForTesting(type: "command").filter {
+        service.capturedCommandForTesting(requestId: $0)?.action == action
+      }
+    }
+
+    // The second request waits on SQLite and decoding off the main actor.
+    // Wait for the envelope itself, irrespective of the executor's speed.
+    func nextListId(_ index: Int, action: String = "prs.list") async throws -> String {
+      let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+      while ContinuousClock.now < deadline {
+        if let id = prCommandIds(action).dropFirst(index).first { return id }
+        await Task.yield()
+      }
+      return try XCTUnwrap(prCommandIds(action).dropFirst(index).first)
+    }
+
+    // 1. Authoritative activeOnly response drops pr-merged and pr-deleted:
+    //    must reconcile via a single full prs.list without calling prs.refresh.
+    service.resetOutboundEnvelopeCaptureForTesting()
+    let reconcileTask = Task { @MainActor in
+      try await service.refreshPullRequestSnapshots(listOnlyActive: true)
+    }
+    defer { reconcileTask.cancel() }
+    let firstListId = try await nextListId(0)
+    XCTAssertEqual(service.capturedCommandArgsForTesting(requestId: firstListId)?["activeOnly"] as? Bool, true)
+    service.completeCapturedRequestForTesting(requestId: firstListId, result: [
+      "signature": "active-sig-1",
+      "notModified": false,
+      "prs": [prDict(id: "pr-keep", number: 1, state: "open", mergeConflicts: false)],
+    ])
+
+    let fullListId = try await nextListId(1)
+    XCTAssertNil(service.capturedCommandArgsForTesting(requestId: fullListId)?["activeOnly"])
+    service.completeCapturedRequestForTesting(requestId: fullListId, result: [
+      "signature": "full-sig-1",
+      "notModified": false,
+      "prs": [
+        prDict(id: "pr-keep", number: 1, state: "open", mergeConflicts: false),
+        prDict(id: "pr-merged", number: 2, state: "merged", mergedAt: "2026-03-17T02:00:00.000Z"),
+        prDict(id: "pr-history", number: 4, state: "merged", mergedAt: "2026-03-17T00:11:00.000Z"),
+      ],
+    ])
+    try await reconcileTask.value
+
+    let afterReconcile = Dictionary(uniqueKeysWithValues: database.fetchPullRequestListItems().map { ($0.id, $0) })
+    XCTAssertEqual(Set(afterReconcile.keys), Set(["pr-keep", "pr-merged", "pr-history"]))
+    XCTAssertEqual(afterReconcile["pr-keep"]?.mergeConflicts, false)
+    XCTAssertEqual(afterReconcile["pr-merged"]?.state, "merged")
+    XCTAssertEqual(prCommandIds("prs.refresh").count, 0)
+
+    // 2. Subsequent activeOnly refresh where all open PRs remain active stays
+    //    on activeOnly without requesting full history or calling prs.refresh.
+    let steadyTask = Task { @MainActor in
+      try await service.refreshPullRequestSnapshots(listOnlyActive: true)
+    }
+    defer { steadyTask.cancel() }
+    let steadyListId = try await nextListId(2)
+    XCTAssertEqual(service.capturedCommandArgsForTesting(requestId: steadyListId)?["activeOnly"] as? Bool, true)
+    service.completeCapturedRequestForTesting(requestId: steadyListId, result: [
+      "signature": "active-sig-1",
+      "notModified": true,
+    ])
+    try await steadyTask.value
+
+    XCTAssertEqual(prCommandIds("prs.list").count, 3)
+    XCTAssertEqual(prCommandIds("prs.refresh").count, 0)
+
+    // A change while on the Hub must survive selecting the same project,
+    // even though the selection generation changes.
+    service.showProjectHub()
+    try await service.receiveEnvelopeForTesting(type: "invalidation_batch", payload: [
+      "fromDbVersion": 700, "toDbVersion": 701, "tables": ["pull_requests"], "fullRefresh": false,
+    ])
+    XCTAssertEqual(prCommandIds("prs.list").count, 3)
+    service.selectProject(MobileProjectSummary(
+      id: "project-1", displayName: "ADE", rootPath: "/tmp/project-1",
+      defaultBaseRef: "main", lastOpenedAt: "2026-03-17T00:00:00.000Z",
+      laneCount: 1, isAvailable: true, isCached: true
+    ))
+    let resumed = try await nextListId(3)
+    XCTAssertEqual(service.capturedCommandArgsForTesting(requestId: resumed)?["ifNoneMatch"] as? String, "active-sig-1")
+    XCTAssertTrue(prCommandIds("lanes.refreshSnapshots").isEmpty)
+    var incoming = prDict(id: "pr-late", number: 5, state: "open")
+    incoming["laneId"] = "lane-late"
+    var orphan = prDict(id: "pr-orphan", number: 6, state: "open")
+    orphan["laneId"] = "lane-gone"
+    service.completeCapturedRequestForTesting(requestId: resumed, result: [
+      "signature": "active-sig-2",
+      "prs": [prDict(id: "pr-keep", number: 1, state: "open"), incoming, orphan],
+    ])
+    // The PR list beat the lane identities. Recover once without GitHub,
+    // status or decoration requests, retaining merged history on cellular.
+    let laneRequest = try await nextListId(0, action: "lanes.refreshSnapshots")
+    let laneArgs = service.capturedCommandArgsForTesting(requestId: laneRequest)
+    XCTAssertEqual(laneArgs?["includeStatus"] as? Bool, false)
+    XCTAssertEqual(laneArgs?["includeConflictStatus"] as? Bool, false)
+    let lanes = ["lane-primary", "lane-late"].map { id -> [String: Any] in
+      ["id": id, "name": id, "laneType": id == "lane-primary" ? "primary" : "worktree",
+       "baseRef": "main", "branchRef": id, "worktreePath": "/tmp/" + id, "isEditProtected": false,
+       "tags": [String](), "createdAt": "2026-03-17T00:00:00.000Z",
+       "status": ["dirty": false, "ahead": 0, "behind": 0, "remoteBehind": 0, "rebaseInProgress": false] as [String: Any]]
+    }
+    service.completeCapturedRequestForTesting(requestId: laneRequest, result: ["refreshedCount": 2, "lanes": lanes])
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !database.fetchActivePullRequestIds().contains("pr-late") && ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    XCTAssertEqual(Set(database.fetchPullRequestListItems().map(\.id)), ["pr-keep", "pr-history", "pr-merged", "pr-late"])
+    XCTAssertEqual(prCommandIds("prs.refresh").count, 0)
+    XCTAssertEqual(prCommandIds("prs.list").count, 4)
+
+    // A subsequent 304 must not start a second recovery for the orphan.
+    let unchanged = Task { @MainActor in try await service.refreshPullRequestSnapshots(listOnlyActive: true) }
+    defer { unchanged.cancel() }
+    let unchangedId = try await nextListId(4)
+    service.completeCapturedRequestForTesting(requestId: unchangedId, result: [
+      "signature": "active-sig-2", "notModified": true,
+    ])
+    try await unchanged.value
+    XCTAssertEqual(prCommandIds("lanes.refreshSnapshots").count, 1)
+
+    // A normal lane read is already on the wire. Deliver the PR first.
+    let normal = Task { @MainActor in try await service.refreshLaneSnapshots() }
+    defer { normal.cancel() }
+    let normalId = try await nextListId(1, action: "lanes.refreshSnapshots")
+    let overlapping = Task { @MainActor in try await service.refreshPullRequestSnapshots(listOnlyActive: true) }
+    defer { overlapping.cancel() }
+    let overlappingId = try await nextListId(5)
+    // Another list requested during this refresh must use the signature
+    // of the rows committed by it, even when the lane reply is still pending.
+    let following = Task { @MainActor in try await service.refreshPullRequestSnapshots(listOnlyActive: true) }
+    defer { following.cancel() }
+    var other = prDict(id: "pr-overlap", number: 7, state: "open")
+    other["laneId"] = "lane-overlap"
+    service.completeCapturedRequestForTesting(requestId: overlappingId, result: [
+      "signature": "active-sig-3", "prs": [prDict(id: "pr-keep", number: 1, state: "open"), incoming, other],
+    ])
+    var added = lanes[1]
+    added["id"] = "lane-overlap"
+    added["name"] = "Overlap"
+    added["worktreePath"] = "/tmp/lane-overlap"
+    service.completeCapturedRequestForTesting(requestId: normalId, result: [
+      "refreshedCount": 3, "lanes": lanes + [added],
+    ])
+    try await normal.value
+    try await overlapping.value
+    XCTAssertTrue(database.fetchActivePullRequestIds().contains("pr-overlap"))
+    XCTAssertEqual(prCommandIds("lanes.refreshSnapshots").count, 2)
+    let followingId = try await nextListId(6)
+    XCTAssertEqual(service.capturedCommandArgsForTesting(requestId: followingId)?["ifNoneMatch"] as? String, "active-sig-3")
+    service.completeCapturedRequestForTesting(requestId: followingId, result: [
+      "signature": "active-sig-3", "notModified": true,
+    ])
+    try await following.value
+    XCTAssertEqual(prCommandIds("prs.list").count, 7)
+    XCTAssertTrue(prCommandIds("prs.refresh").isEmpty)
   }
 
   // MARK: - Helpers

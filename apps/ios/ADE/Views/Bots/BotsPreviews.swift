@@ -281,7 +281,7 @@ enum BotsPreviewData {
 struct BotsListPreviewScreen: View {
   @EnvironmentObject private var machineFleet: MachineFleet
   var empty = false
-  /// One computer of the person's own, focused, that is off.
+  /// One personal computer with an open checkout that is off.
   var ownComputerOff = false
   @StateObject private var live = BotScreenPreviewScreen.liveModel()
 

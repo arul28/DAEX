@@ -129,13 +129,46 @@ private func isSilentPast(_ lastActivityAt: String?, now: Date, thresholdSeconds
   return now.timeIntervalSince(at) >= thresholdSeconds
 }
 
+@inline(__always)
+private func workHasNonWhitespace(_ value: String?) -> Bool {
+  guard let value, !value.isEmpty else { return false }
+  for byte in value.utf8 {
+    if byte >= 128 {
+      return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    if byte != 32 && !(byte >= 9 && byte <= 13) {
+      return true
+    }
+  }
+  return false
+}
+
+@inline(__always)
+private func workNormalizedLowercasedToken(_ value: String) -> String {
+  guard !value.isEmpty else { return "" }
+  var isCleanLowerASCII = true
+  for byte in value.utf8 {
+    if byte < 33 || byte > 126 || (byte >= 65 && byte <= 90) {
+      isCleanLowerASCII = false
+      break
+    }
+  }
+  if isCleanLowerASCII { return value }
+  return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+}
+
 /// Whether a tool type is a chat provider (vs a raw terminal/CLI session).
 /// Mirrors desktop `isChatToolType` — explicit chat tools plus `*-chat`
 /// providers. `isChatSession(_:)` delegates here so both agree.
 func isWorkChatToolType(_ toolType: String?) -> Bool {
-  let raw = toolType?
-    .trimmingCharacters(in: .whitespacesAndNewlines)
-    .lowercased() ?? ""
+  guard let toolType, !toolType.isEmpty else { return false }
+  if toolType == "claude-chat" || toolType == "codex-chat" || toolType == "opencode-chat" || toolType == "cursor" {
+    return true
+  }
+  if toolType == "claude" || toolType == "codex" || toolType == "shell" || toolType == "terminal" {
+    return false
+  }
+  let raw = workNormalizedLowercasedToken(toolType)
   guard !raw.isEmpty else { return false }
   if raw == "codex-chat" || raw == "claude-chat" || raw == "opencode-chat" || raw == "cursor" {
     return true
@@ -147,9 +180,8 @@ func isWorkChatToolType(_ toolType: String?) -> Bool {
 /// desktop `isChatToolType || isTrackedAgentCliToolType`.
 func isWorkAgentToolType(_ toolType: String?) -> Bool {
   if isWorkChatToolType(toolType) { return true }
-  let raw = toolType?
-    .trimmingCharacters(in: .whitespacesAndNewlines)
-    .lowercased() ?? ""
+  guard let toolType, !toolType.isEmpty else { return false }
+  let raw = workNormalizedLowercasedToken(toolType)
   return workTrackedAgentCliToolTypes.contains(raw)
 }
 
@@ -171,7 +203,10 @@ enum SessionSettleOverride: String, Equatable {
   /// Tolerant parse of the persisted column — unknown/blank values mean "no
   /// override" rather than crashing or inventing a state.
   init?(persisted: String?) {
-    let raw = persisted?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    guard let persisted, !persisted.isEmpty else { return nil }
+    if persisted == "settled" { self = .settled; return }
+    if persisted == "active" { self = .active; return }
+    let raw = workNormalizedLowercasedToken(persisted)
     guard !raw.isEmpty, let parsed = SessionSettleOverride(rawValue: raw) else { return nil }
     self = parsed
   }
@@ -214,12 +249,12 @@ func workCanonicalSessionState(
   isChatTool: (String?) -> Bool = isWorkChatToolType
 ) -> CanonicalSessionState {
   let chat = isChatTool(toolType)
-  let statusLower = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  let runtimeLower = runtimeState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  let pending = pendingInputItemId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  let attentionRequested = attentionRequestedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  let settled = settledAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  let lastTurnFailed = lastTurnFailedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  let statusLower = workNormalizedLowercasedToken(status)
+  let runtimeLower = runtimeState.map(workNormalizedLowercasedToken)
+  let hasPending = workHasNonWhitespace(pendingInputItemId)
+  let hasAttentionRequested = workHasNonWhitespace(attentionRequestedAt)
+  let hasSettled = workHasNonWhitespace(settledAt)
+  let hasLastTurnFailed = workHasNonWhitespace(lastTurnFailedAt)
   let override = SessionSettleOverride(persisted: settleOverride)
   // A chat whose runtime reports a live turn is WORKING, whatever verdict a
   // previous turn left on the row. Chats persist `status: "running"` between
@@ -237,7 +272,7 @@ func workCanonicalSessionState(
   // 1. Deterministic attention beats everything — including the failure and
   // stale checks below (an agent explicitly asking is actionable regardless).
   // An escalated ask outranks BOTH override values.
-  if !pending.isEmpty || providerStructuredInput || !attentionRequested.isEmpty {
+  if hasPending || providerStructuredInput || hasAttentionRequested {
     return CanonicalSessionState(phase: .needsYou)
   }
 
@@ -249,7 +284,7 @@ func workCanonicalSessionState(
   // An "active" override suppresses a stale declared settle.
   let pinnedActive = override == .active
   let atRest = statusLower != "running" || runtimeLower == "idle"
-  if !pinnedActive && atRest && (override == .settled || !settled.isEmpty) {
+  if !pinnedActive && atRest && (override == .settled || hasSettled) {
     return CanonicalSessionState(phase: .settled)
   }
 
@@ -279,9 +314,9 @@ func workCanonicalSessionState(
     // Chats rest between turns unless their last turn failed or their backing
     // runtime detached, which is genuinely ended.
     if chat {
-      if !lastTurnFailed.isEmpty
+      if hasLastTurnFailed
         && !chatTurnLive
-        && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailed, lastActivityAt: idleSinceAt) {
+        && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailedAt, lastActivityAt: idleSinceAt) {
         return CanonicalSessionState(phase: .failed)
       }
       // A brain restart detaches a resting chat, but its PR watch survives
@@ -302,20 +337,18 @@ func workCanonicalSessionState(
   // persisted failure marker ahead of calm running/ready states. A live turn is
   // exempt: the marker describes the turn that ENDED, and this one has not.
   if chat
-    && !lastTurnFailed.isEmpty
+    && hasLastTurnFailed
     && !chatTurnLive
-    && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailed, lastActivityAt: idleSinceAt) {
+    && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailedAt, lastActivityAt: idleSinceAt) {
     return CanonicalSessionState(phase: .failed)
   }
   // A live agent CLI whose own turn signal said the turn ended on an error
   // (Pi's or agy's OSC 7501 `error`, OpenCode's `session.execution.failed`,
   // Claude's StopFailure): failed at its prompt, not done. The brain sets the
   // marker at that end and clears it when the next turn starts. Mirrors desktop.
-  if !chat && !lastTurnFailed.isEmpty && runtimeLower == "idle" {
+  if !chat && hasLastTurnFailed && runtimeLower == "idle" {
     return CanonicalSessionState(phase: .failed)
   }
-
-  let silentPastStale = isSilentPast(lastActivityAt, now: now, thresholdSeconds: sessionStaleAfterSeconds)
 
   // Idle chats between turns are ready (calm); idle agent CLIs stay calm here —
   // there is no deterministic ask. A resting session is stale only when it
@@ -327,7 +360,9 @@ func workCanonicalSessionState(
   // go stale. An older host sends no split, so its count is read as real jobs.
   if runtimeLower == "idle" {
     let onlyMonitorsBesideWatch = prWatchActive && backgroundWorkingCount == 0
-    if backgroundTaskCount > 0 && silentPastStale && !onlyMonitorsBesideWatch {
+    if backgroundTaskCount > 0 && !onlyMonitorsBesideWatch
+      && isSilentPast(lastActivityAt, now: now, thresholdSeconds: sessionStaleAfterSeconds)
+    {
       return CanonicalSessionState(phase: .stale)
     }
     if chat && prWatchActive {
@@ -339,7 +374,7 @@ func workCanonicalSessionState(
   }
 
   // 6. Stale: a live run silent past the threshold.
-  if silentPastStale {
+  if isSilentPast(lastActivityAt, now: now, thresholdSeconds: sessionStaleAfterSeconds) {
     return CanonicalSessionState(phase: .stale)
   }
 

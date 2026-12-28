@@ -266,7 +266,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     let index = workIndexNestedSubagents(
       sessions: all,
       chatSummaries: [:],
-      parentage: WorkSessionParents(sessions: all, chatSummaries: [:], focusedMachineKey: "machine:mac-studio"),
+      parentage: WorkSessionParents(sessions: all, chatSummaries: [:], workspaceMachineKey: "machine:mac-studio"),
       now: now,
       visibleParentIds: Set(all.map(\.id))
     )
@@ -364,7 +364,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     let projectedPeer = roster.chats[0].asTerminalSessionSummary(laneName: "L")
     let taken = workChatChildRoster(
       parentId: lead.id, sessions: [lead, cli, projectedPeer], chatSummaries: [worker.id: summary],
-      focusedMachineKey: nil, now: Date()
+      workspaceMachineKey: nil, now: Date()
     )
     XCTAssertFalse(taken.managedIds.contains(worker.id))
     var saved = cli
@@ -399,7 +399,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(work.topLevelDisplaySessionIds, [lead.id])
     let info = workChatChildRoster(
       parentId: lead.id, sessions: work.mergedSessions, parentOnlySessions: work.parentOnlySessions,
-      chatSummaries: [:], focusedMachineKey: nil, now: Date()
+      chatSummaries: [:], workspaceMachineKey: nil, now: Date()
     )
     XCTAssertEqual(info.managed.map(\.id), [worker.id])
     XCTAssertNil(info.childrenById[cli.id])
@@ -482,7 +482,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: "lead-1",
       sessions: [lead, managedChild, sameLaneChild],
       chatSummaries: [:],
-      focusedMachineKey: nil,
+      workspaceMachineKey: nil,
       now: now
     )
 
@@ -598,7 +598,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       AccountMachine.self,
       from: Data(#"{"machineKey":"mk-asleep","deviceId":"cloud-asleep-dev","name":"Asleep Cloud","online":false}"#.utf8)
     )
-    UserDefaults.standard.set(["machine:cloud-asleep-dev", "machine:cloud-focused-gone"], forKey: defaultsKey)
+    UserDefaults.standard.set(["machine:cloud-asleep-dev", "machine:cloud-checkout-gone"], forKey: defaultsKey)
     AccountService.shared.seedPreviewMachines([asleepAccountMachine])
 
     let baseURL = FileManager.default.temporaryDirectory
@@ -619,14 +619,14 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       discoveredLanAddresses: [],
       tailscaleAddress: nil
     )
-    let goneFocusedProfile = HostConnectionProfile(
-      hostIdentity: "cloud-focused-gone",
+    let goneWorkspaceProfile = HostConnectionProfile(
+      hostIdentity: "cloud-checkout-gone",
       hostName: "Gone Cloud",
       port: 8787,
       authKind: "paired",
       pairedDeviceId: nil,
       lastRemoteDbVersion: 0,
-      lastHostDeviceId: "cloud-focused-gone",
+      lastHostDeviceId: "cloud-checkout-gone",
       lastSuccessfulAddress: "127.0.0.1",
       savedAddressCandidates: [],
       discoveredLanAddresses: [],
@@ -635,7 +635,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     defer {
       service.disconnect(clearCredentials: false)
       service.clearReconnectProfileForTesting(macProfile)
-      service.clearReconnectProfileForTesting(goneFocusedProfile)
+      service.clearReconnectProfileForTesting(goneWorkspaceProfile)
       service.clearSavedProfilesForTesting()
       database.close()
       try? FileManager.default.removeItem(at: baseURL)
@@ -650,7 +650,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     service.configureReconnectProfileForTesting(macProfile, token: "token")
     service.configureConnectedTransportForTesting()
     service.cloudAccountKeyByFleetKey["machine:cloud-asleep-dev"] = "mk-asleep"
-    service.cloudAccountKeyByFleetKey["machine:cloud-focused-gone"] = "mk-focused-gone"
+    service.cloudAccountKeyByFleetKey["machine:cloud-checkout-gone"] = "mk-checkout-gone"
 
     let leadConfig = createDefaultLeadConfig(seed: "lead-del", promotedAt: "2026-12-24T09:00:00Z")
     let goneFleetKey = ADECloudMachine.savedFleetKeyPrefix + "mk-gone"
@@ -690,7 +690,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     let takenOver = makeSession(id: "t-taken", laneId: goneLane, spawnKind: .peer, parentId: leadOnGoneCloud.id)
     let helperOfTakenOver = makeSession(id: "t-taken-helper", laneId: goneLane, spawnKind: .subagent, parentId: takenOver.id)
 
-    // Unrouted sessions must resolve against their own machine/copy, not focusedMachineKey.
+    // Unrouted sessions must resolve against their own machine/copy, not workspaceMachineKey.
     XCTAssertEqual(service.cloudSessionRest(for: leadOnGoneCloud), .deleted)
     XCTAssertEqual(service.cloudSessionRest(for: threadOnGoneCloud), .deleted)
     XCTAssertEqual(service.cloudSessionRest(for: threadOnAsleepCloud), .asleep)
@@ -712,43 +712,43 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(plan.threads.map(\.id), [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id, helperOfThread.id])
     XCTAssertEqual(plan.deletedThreadIds, [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id, helperOfThread.id])
 
-    // Inverse: when focusedMachineKey is a deleted Cloud computer, an unrouted
+    // Inverse: when workspaceMachineKey is a deleted Cloud computer, an unrouted
     // thread on a live non-Cloud machine must NOT be marked `.deleted`.
     service.disconnect(clearCredentials: false)
-    service.configureReconnectProfileForTesting(goneFocusedProfile, token: "token")
-    let focusedGoneLead = makeSession(id: "lead-focused-gone", laneId: "lane-main", lead: leadConfig)
+    service.configureReconnectProfileForTesting(goneWorkspaceProfile, token: "token")
+    let workspaceGoneLead = makeSession(id: "lead-checkout-gone", laneId: "lane-main", lead: leadConfig)
     let threadOnRemoteMac = makeSession(
       id: "t-remote-mac",
       laneId: workRemoteLaneId(machineKey: "machine:remote-mac", laneId: "lane-mac"),
       spawnKind: .subagent,
-      parentId: "remote:cloud-focused-gone:\(focusedGoneLead.id)"
+      parentId: "remote:cloud-checkout-gone:\(workspaceGoneLead.id)"
     )
     let threadOnAsleepCloudOfLead = makeSession(
       id: "t-asleep-of-lead",
       laneId: workRemoteLaneId(machineKey: "machine:cloud-asleep-dev", laneId: "lane-b"),
       spawnKind: .subagent,
-      parentId: "remote:cloud-focused-gone:\(focusedGoneLead.id)"
+      parentId: "remote:cloud-checkout-gone:\(workspaceGoneLead.id)"
     )
     // Its parent is a Lead with the same id on a computer that this phone does not know.
     let threadOfUnknownComputer = makeSession(
       id: "t-of-unknown",
       laneId: workRemoteLaneId(machineKey: "machine:remote-mac", laneId: "lane-mac"),
       spawnKind: .subagent,
-      parentId: "remote:unknown-mac:\(focusedGoneLead.id)"
+      parentId: "remote:unknown-mac:\(workspaceGoneLead.id)"
     )
-    XCTAssertEqual(service.cloudSessionRest(for: focusedGoneLead), .deleted)
+    XCTAssertEqual(service.cloudSessionRest(for: workspaceGoneLead), .deleted)
     XCTAssertNil(service.cloudSessionRest(for: threadOnRemoteMac))
-    let focusedGonePlan = try XCTUnwrap(service.leadDeletePlan(
-      for: focusedGoneLead,
-      at: service.place(ofRow: focusedGoneLead),
-      sessions: [focusedGoneLead, threadOnRemoteMac, threadOnAsleepCloudOfLead, threadOfUnknownComputer],
+    let workspaceGonePlan = try XCTUnwrap(service.leadDeletePlan(
+      for: workspaceGoneLead,
+      at: service.place(ofRow: workspaceGoneLead),
+      sessions: [workspaceGoneLead, threadOnRemoteMac, threadOnAsleepCloudOfLead, threadOfUnknownComputer],
       chatSummaries: [:],
       listedCount: 0
     ))
-    XCTAssertTrue(focusedGonePlan.leadComputerGone)
-    XCTAssertEqual(focusedGonePlan.threads.map(\.id), [threadOnRemoteMac.id, threadOnAsleepCloudOfLead.id])
+    XCTAssertTrue(workspaceGonePlan.leadComputerGone)
+    XCTAssertEqual(workspaceGonePlan.threads.map(\.id), [threadOnRemoteMac.id, threadOnAsleepCloudOfLead.id])
     // Only these are deleted for good: a sleeping or a live computer's threads never are.
-    XCTAssertTrue(focusedGonePlan.deletedThreadIds.isEmpty)
+    XCTAssertTrue(workspaceGonePlan.deletedThreadIds.isEmpty)
   }
 
   func testSleepingCloudSavedCopyRosterPreservesOpenLeadIdentityWhileLiveDemoteClearsIt() throws {
@@ -788,7 +788,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     )
     let savedSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [sleepingCloudMachine]
     )
     XCTAssertEqual(savedSnapshot, .unlisted)
@@ -813,7 +813,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     )
     let liveDemoteSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [liveDemotedMachine]
     )
     XCTAssertEqual(liveDemoteSnapshot, .listed(nil))
@@ -833,7 +833,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     )
     let liveUpdateSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [liveUpdatedMachine]
     )
     XCTAssertEqual(liveUpdateSnapshot, .listed(updatedLead))
@@ -842,13 +842,13 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     // Live machine (`!usesSavedProjects`) must win even when an older saved Cloud copy appears earlier.
     let shadowUpdateSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [sleepingCloudMachine, liveUpdatedMachine]
     )
     XCTAssertEqual(shadowUpdateSnapshot, .listed(updatedLead))
     let shadowDemoteSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [sleepingCloudMachine, liveDemotedMachine]
     )
     XCTAssertEqual(shadowDemoteSnapshot, .listed(nil))
@@ -892,27 +892,27 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
     // 1. Clean rollback when the row still holds the optimistic write.
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadB)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
     // 2. Newer in-flight avatar/delta must NOT be clobbered by a failed older write's rollback.
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadC)
 
     // 3. Failed demote (`ifStill: .some(nil)`) restores `leadA` only when still nil,
     // and never clobbers a concurrent re-promotion (`leadC`).
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
     XCTAssertNil(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadC)
   }
 
@@ -1193,7 +1193,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertFalse(try db.updateSessionLeadIfNonNil(sessionId: "lead-1", to: lateGeneratedLead))
     XCTAssertNil(db.fetchSession(id: "lead-1")?.lead)
 
-    // Same non-nil guard on focused roster (`ifNonNil: true`) scoped to projectId.
+    // Same non-nil guard on workspace roster (`ifNonNil: true`) scoped to projectId.
     let demotedChat = RemoteRosterChat(
       id: "lead-1", laneId: "lane-1", title: "Lead", provider: "claude", model: nil,
       toolType: "claude-chat", status: .idle, lead: nil
@@ -1205,12 +1205,12 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     )
     sync.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [project]))
     XCTAssertFalse(
-      sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
+      sync.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
     )
     XCTAssertNil(sync.remoteMachineRosterChat(sessionId: "lead-1")?.lead)
-    sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: initialLead, projectId: "proj-1")
+    sync.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-1", lead: initialLead, projectId: "proj-1")
     XCTAssertTrue(
-      sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
+      sync.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
     )
     XCTAssertEqual(sync.remoteMachineRosterChat(sessionId: "lead-1")?.lead?.avatar.color, "#f97316")
   }

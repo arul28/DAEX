@@ -39069,7 +39069,8 @@ async function runServe(
       },
       projectCommandRouter: {
         resolveProjectId: ({ projectId, projectRootPath }) => {
-          const byId = projectId?.trim() ? projectRegistry.get(projectId.trim()) : null;
+          const trimmedId = projectId?.trim() || null;
+          const byId = trimmedId ? projectRegistry.getFollowingMoves(trimmedId) : null;
           const byRoot = projectRootPath?.trim() ? projectRegistry.findAtRootPath(projectRootPath.trim()) : null;
           // Both selectors given: the project the id names must live at that
           // root, or the command would run in a project the caller did not mean.
@@ -39095,6 +39096,16 @@ async function runServe(
             throw new Error(`Phone sync is not available for project ${payload.projectId}.`);
           }
           return await syncService.executeRemoteCommand(payload, context);
+        },
+        executeArtifactFileRequest: async (projectId, payload, context) => {
+          const { isSyncArtifactReadRequest } = await import("./services/sync/syncFileRequests");
+          if (!isSyncArtifactReadRequest(payload)) {
+            throw Object.assign(
+              new Error(`Unsupported routed file action: ${(payload as { action?: string })?.action ?? "unknown"}`),
+              { code: "project_not_open" },
+            );
+          }
+          return scopeRegistry.executeFileRequest(projectId, payload, context);
         },
       },
       captureRecoveryAnalytics: ({ outcome, surface }) => {

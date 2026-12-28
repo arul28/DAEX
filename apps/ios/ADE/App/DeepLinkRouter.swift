@@ -947,7 +947,7 @@ final class DeepLinkRouter {
       postSession(scope.accountMachineKey, nil)
     case .owned(let owner):
       // A chat another live machine already streams opens through that
-      // machine's roster connection, as an Activity tap does: no focus switch.
+      // machine's roster connection, as an Activity tap does: no workspace change.
       if let sync = SyncService.shared,
          sync.fleetChatTarget(for: WorkSessionNavigationRequest(
            sessionId: sessionId,
@@ -1363,10 +1363,10 @@ final class DeepLinkRouter {
       return
     }
 
-    let ownerKey = sync.focusedMachineKey
+    let ownerKey = sync.workspaceMachineKey
     let firstSelection = await sync.openProjectForHubChat(project)
     guard !Task.isCancelled else { return }
-    if !sync.isActiveProject(project), sync.focusedMachineKey == ownerKey {
+    if !sync.isActiveProject(project), sync.workspaceMachineKey == ownerKey {
       // A switch that the connection cut ("The connection to the machine was
       // interrupted") leaves the phone reconnecting to the same computer by
       // itself. Wait for that reconnect and switch once more, rather than
@@ -1377,12 +1377,12 @@ final class DeepLinkRouter {
       let selection = firstSelection ?? sync.currentProjectSelectionGeneration
       guard sync.currentProjectSelectionGeneration == selection else { return }
       let retryDeadline = Date().addingTimeInterval(Self.ownedLinkSwitchRetryTimeout)
-      while sync.connectionState != .connected, sync.focusedMachineKey == ownerKey, Date() < retryDeadline {
+      while sync.connectionState != .connected, sync.workspaceMachineKey == ownerKey, Date() < retryDeadline {
         try? await Task.sleep(nanoseconds: 500_000_000)
         guard !Task.isCancelled, sync.currentProjectSelectionGeneration == selection else { return }
       }
       guard sync.currentProjectSelectionGeneration == selection else { return }
-      if sync.connectionState == .connected, sync.focusedMachineKey == ownerKey, !sync.isActiveProject(project) {
+      if sync.connectionState == .connected, sync.workspaceMachineKey == ownerKey, !sync.isActiveProject(project) {
         let retrySelection = await sync.openProjectForHubChat(project)
         guard !Task.isCancelled else { return }
         // A project picked during the retry wins too.
@@ -1703,7 +1703,7 @@ extension SyncService {
     }) {
       return project.id
     }
-    // The open folder on the primary can name its project before the list
+    // The open folder on the workspace owner can name its project before the list
     // holds its copy.
     guard checkoutId == activeProjectId,
           accountMachineKey == currentAccountMachineIdentity()?.key else { return nil }

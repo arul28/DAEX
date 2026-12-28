@@ -30,7 +30,7 @@ extension FilesRootContent {
     if let workspace = selectedWorkspace, workspace.machineName != nil {
       guard let parsed = workParseRemoteLaneId(workspace.id) else { return true }
       // The open computer's other checkout answers over the open link.
-      if parsed.machineKey != syncService.focusedMachineKey {
+      if parsed.machineKey != syncService.workspaceMachineKey {
         return syncService.machineFleet?.isLive(parsed.machineKey) == true
       }
     }
@@ -75,7 +75,8 @@ extension FilesRootContent {
         applyWorkspaces(local: cached, localLanes: nil, final: false)
       }
     }
-    let previousSelectedWorkspaceId = selectedWorkspaceId
+    // Only the tab task loads proofs. A slow owner must not delay the tree.
+    if refreshRemote { proofRefresh &+= 1 }
     var localIsSent = false
     do {
       if refreshRemote {
@@ -110,10 +111,6 @@ extension FilesRootContent {
       remote: remote,
       final: true
     )
-    if previousSelectedWorkspaceId == selectedWorkspaceId {
-      await loadProofArtifacts()
-      lastHandledProofArtifactsReloadKey = proofArtifactsReloadKey
-    }
   }
 
   /// Merges this machine's and the other machines' lists and keeps the
@@ -178,7 +175,7 @@ extension FilesRootContent {
   /// other checkouts stay as its own lanes do.
   @MainActor
   private func workspaceRepos() -> [WorkRemoteMachineRepo] {
-    syncService.focusedMachineOtherCheckouts() + syncService.remoteReposForActiveProject().filter { repo in
+    syncService.workspaceMachineOtherCheckouts() + syncService.remoteReposForActiveProject().filter { repo in
       guard let machine = syncService.machineFleet?.machine(for: repo.machineKey) else { return false }
       if machine.isCloud { return isAwakeCloudMachine(repo.machineKey) }
       return machine.listsWork || machine.answeredRecently()
@@ -195,7 +192,7 @@ extension FilesRootContent {
   /// awake: the picker lists them and opens none. A deleted computer has none.
   @MainActor
   func cloudLanesAtRest() -> [FilesRemoteLane] {
-    if syncService.isCloudFleetKey(syncService.focusedMachineKey), inputs.connectionState == .connected { return [] }
+    if syncService.isCloudFleetKey(syncService.workspaceMachineKey), inputs.connectionState == .connected { return [] }
     let repos = syncService.listedRemoteReposForActiveProject().filter { repo in
       syncService.isCloudFleetKey(repo.machineKey)
         && !repo.machineKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix)
@@ -214,37 +211,29 @@ extension FilesRootContent {
   }
 
   @MainActor
-  func loadProofArtifacts() async {
-    guard let laneId = selectedWorkspace?.laneId else {
-      if !proofArtifacts.isEmpty {
-        proofArtifacts = []
-      }
-      if proofErrorMessage != nil {
-        proofErrorMessage = nil
-      }
+  func loadProofArtifacts(_ key: FilesProofArtifactsReloadKey) async {
+    guard let workspace = key.workspace else {
+      proofResult = nil
       return
     }
-
+    if proofResult?.workspace != workspace { proofResult = nil }
+    let result: FilesProofResult
     do {
-      let artifacts = try await syncService.fetchComputerUseArtifacts(ownerKind: "lane", ownerId: laneId)
-      let nextArtifacts = Array(artifacts.sorted { lhs, rhs in
-        lhs.createdAt > rhs.createdAt
-      }.prefix(6))
-      if proofArtifacts != nextArtifacts {
-        proofArtifacts = nextArtifacts
-      }
-      if proofErrorMessage != nil {
-        proofErrorMessage = nil
-      }
+      guard workspace.owner != nil else { throw syncLaneMachineListsNoCheckout }
+      let rows = try await syncService.fetchComputerUseArtifacts(ownerKind: "lane", ownerId: workspace.laneId)
+      result = FilesProofResult(
+        workspace: workspace,
+        artifacts: Array(rows.sorted { $0.createdAt > $1.createdAt }.prefix(6)), error: nil
+      )
+    } catch is CancellationError {
+      return
     } catch {
-      if !proofArtifacts.isEmpty {
-        proofArtifacts = []
-      }
-      let message = error.localizedDescription
-      if proofErrorMessage != message {
-        proofErrorMessage = message
-      }
+      result = FilesProofResult(workspace: workspace, artifacts: [], error: error.localizedDescription)
     }
+
+    // A switch cancels the previous task, including across A -> B -> A.
+    guard !Task.isCancelled, key == proofArtifactsReloadKey else { return }
+    if proofResult != result { proofResult = result }
   }
 
   @MainActor
@@ -324,7 +313,7 @@ private func filesRemoteLanes(
   let ids = sync.copyLaneIds(of: repos) { repo in
     (read[repo.id] ?? []).compactMap { workParseRemoteLaneId($0.id)?.laneId }
   }
-  let folders = ProjectCopyMachine.secondCopyFolders(of: repos, focusedMachineKey: sync.focusedMachineKey)
+  let folders = ProjectCopyMachine.secondCopyFolders(of: repos, workspaceMachineKey: sync.workspaceMachineKey)
   return repos.reduce(into: [:]) { byCopy, repo in
     let lanes = read[repo.id] ?? laneRemoteRosterSnapshots(repo).map(\.lane).filter { $0.archivedAt == nil }
     byCopy[repo.id] = lanes.map { lane in
@@ -356,8 +345,8 @@ func filesWorkspaceOfOtherCheckout(laneId: String, sync: SyncService) async thro
 /// With several checkouts on one, a read that failed gives its roster's lanes.
 @MainActor
 func filesRemoteMachineLanes(syncService: SyncService) async -> [String: [FilesRemoteLane]] {
-  let focusedLive = syncService.focusedMachineKey.map(syncService.isFocusedAndLive) == true
-  let repos = (focusedLive ? syncService.focusedMachineOtherCheckouts() : [])
+  let workspaceLinkLive = syncService.workspaceMachineKey.map(syncService.isWorkspaceOwnerLive) == true
+  let repos = (workspaceLinkLive ? syncService.workspaceMachineOtherCheckouts() : [])
     + syncService.listedRemoteReposForActiveProject().filter { repo in
       syncService.machineFleet?.isLive(repo.machineKey) == true
     }

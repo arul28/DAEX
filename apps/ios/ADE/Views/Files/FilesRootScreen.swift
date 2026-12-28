@@ -2,9 +2,40 @@ import Combine
 import SwiftUI
 import UIKit
 
-struct FilesProofArtifactsReloadKey: Hashable {
-  let workspaceId: String?
+struct FilesProofWorkspace: Equatable {
+  let scope: String
+  let id: String
+  let laneId: String
+  let owner: LaneDetailAddress?
+
+  @MainActor
+  init?(_ workspace: FilesWorkspace?, sync: SyncService) {
+    guard let workspace, let laneId = workspace.laneId else { return nil }
+    scope = sync.screenScope
+    id = workspace.id
+    self.laneId = laneId
+    let route = try? sync.laneDetailAddress(laneId)
+    owner = workspace.checkoutProjectId.map { $0 == route?.project } == false ? nil : route
+  }
+}
+
+struct FilesProofArtifactsReloadKey: Equatable {
+  let workspace: FilesProofWorkspace?
   let revision: Int
+  let refresh: Int
+  let reachable: Bool
+}
+
+struct FilesProofResult: Equatable {
+  let workspace: FilesProofWorkspace
+  let artifacts: [ComputerUseArtifactSummary]
+  let error: String?
+}
+
+struct FilesProofSelection: Identifiable {
+  let artifact: ComputerUseArtifactSummary
+  let owner: LaneDetailAddress
+  var id: String { owner.key + "|" + artifact.id }
 }
 
 /// Every `SyncService` value the Files browser draws from or keys work on.
@@ -28,7 +59,7 @@ struct FilesRootInputs: Equatable {
   var projectIconDataUrl: String?
   var hasHostProfile = false
   var needsRelayAuthorization = false
-  /// `SyncService.isReachingFocusedComputer`.
+  /// `SyncService.isReachingWorkspaceOwner`.
   var isReachingComputer = false
   /// Another computer's workspace is usable while that computer is live
   /// (`canUseLiveFileActions`). With the open computer's other folders of the
@@ -39,9 +70,9 @@ struct FilesRootInputs: Equatable {
   /// The other computers that are off (`showsOffline`), sorted.
   var offlineMachineKeys: [String] = []
   /// The open project's own computer. A DAEX Cloud computer is never off.
-  var focusedMachineIsOffline = false
-  var focusedMachineKey: String?
-  var focusedMachineName = ""
+  var workspaceOwnerIsOffline = false
+  var workspaceMachineKey: String?
+  var workspaceMachineName = ""
   /// Why that computer is not reached, while it is not.
   var connectionError: String?
 
@@ -65,19 +96,19 @@ struct FilesRootInputs: Equatable {
     projectIconDataUrl = sync.projects.first { $0.id == sync.activeProjectId }?.iconDataUrl
     hasHostProfile = sync.activeHostProfile != nil
     needsRelayAuthorization = sync.relayAuthorizationRequirement != nil
-    isReachingComputer = sync.isReachingFocusedComputer
+    isReachingComputer = sync.isReachingWorkspaceOwner
     liveMachineKeys = sync.machineFleet?.liveMachineKeys ?? []
-    if isConnected { liveMachineKeys += sync.focusedMachineOtherCheckouts().map(\.id) }
+    if isConnected { liveMachineKeys += sync.workspaceMachineOtherCheckouts().map(\.id) }
     let machineKeys = (sync.machineFleet?.machines ?? []).map(\.machineKey)
     machineLinks = Dictionary(
       machineKeys.map { ($0, sync.laneComputerLink(workRemoteLaneId(machineKey: $0, laneId: "any"))) },
       uniquingKeysWith: { first, _ in first }
     )
     offlineMachineKeys = (sync.machineFleet?.machines ?? []).filter(\.showsOffline).map(\.machineKey).sorted()
-    focusedMachineIsOffline = sync.focusedMachineShowsOffline
-    focusedMachineKey = sync.focusedMachineKey
-    focusedMachineName = sync.focusedMachineDisplayName
-    if focusedMachineIsOffline || connectionState != .connected || needsRelayAuthorization {
+    workspaceOwnerIsOffline = sync.workspaceMachineShowsOffline
+    workspaceMachineKey = sync.workspaceMachineKey
+    workspaceMachineName = sync.workspaceMachineDisplayName
+    if workspaceOwnerIsOffline || connectionState != .connected || needsRelayAuthorization {
       // Kept from the drop on, so the notice has its reason when it comes.
       // Each automatic try clears the text first: the last one stays until the
       // next, or the notice would change every half minute.
@@ -233,15 +264,14 @@ struct FilesRootContent: View, Equatable {
   @State var isSearchPresented = false
   /// Seed for the search field, set when a chat file link matched several files.
   @State var pendingSearchQuery = ""
-  @State var proofArtifacts: [ComputerUseArtifactSummary] = []
-  @State var proofErrorMessage: String?
-  @State var selectedProofArtifact: ComputerUseArtifactSummary?
+  @State var proofResult: FilesProofResult?
+  @State var proofRefresh = 0
+  @State var selectedProofArtifact: FilesProofSelection?
   @State var errorMessage: String?
   @State var refreshFeedbackToken = 0
   /// Bumped when the person picks a workspace, for the haptic.
   @State var workspacePicks = 0
   @State var lastFilesLocalProjectionReload = Date.distantPast
-  @State var lastHandledProofArtifactsReloadKey: FilesProofArtifactsReloadKey?
   /// The person asked for the project's own computer again.
   @State private var isReconnecting = false
 
@@ -257,7 +287,12 @@ struct FilesRootContent: View, Equatable {
   }
 
   var proofArtifactsReloadKey: FilesProofArtifactsReloadKey {
-    FilesProofArtifactsReloadKey(workspaceId: selectedWorkspaceId, revision: syncService.proofArtifactsProjectionRevision)
+    FilesProofArtifactsReloadKey(
+      workspace: FilesProofWorkspace(selectedWorkspace, sync: syncService),
+      revision: syncService.proofArtifactsProjectionRevision,
+      refresh: proofRefresh,
+      reachable: syncService.laneComputerLink(selectedWorkspace?.laneId) == .up
+    )
   }
 
   /// The tree asks its workspace's computer again once that can answer, and
@@ -268,17 +303,17 @@ struct FilesRootContent: View, Equatable {
 
   /// The workspace is on another computer, and that one is off.
   func isOnOfflineMachine(_ workspace: FilesWorkspace) -> Bool {
-    guard !isOnFocusedMachine(workspace), let remote = workParseRemoteLaneId(workspace.id) else { return false }
+    guard !isOnWorkspaceOwner(workspace), let remote = workParseRemoteLaneId(workspace.id) else { return false }
     return inputs.offlineMachineKeys.contains(remote.machineKey)
   }
 
   /// The project's own computer has it: in the open folder, or in another
   /// folder of the repository there, which the same link reads.
-  private func isOnFocusedMachine(_ workspace: FilesWorkspace) -> Bool {
+  private func isOnWorkspaceOwner(_ workspace: FilesWorkspace) -> Bool {
     guard workspace.machineName != nil, let remote = workParseRemoteLaneId(workspace.id) else {
       return workspace.machineName == nil
     }
-    return remote.machineKey == inputs.focusedMachineKey
+    return remote.machineKey == inputs.workspaceMachineKey
   }
 
   /// Why the workspace of an open file is not listed. Nil while it may come.
@@ -299,14 +334,14 @@ struct FilesRootContent: View, Equatable {
   /// The saved list stays, and says why it is not the computer's own. Not over
   /// a tree of another computer, which works.
   private var refreshFailure: String? {
-    guard inputs.focusedMachineIsOffline, let workspace = selectedWorkspace, isOnFocusedMachine(workspace) else { return nil }
-    return "Couldn’t refresh workspaces: \(focusedMachineFailure)"
+    guard inputs.workspaceOwnerIsOffline, let workspace = selectedWorkspace, isOnWorkspaceOwner(workspace) else { return nil }
+    return "Couldn’t refresh workspaces: \(workspaceMachineFailure)"
   }
 
-  private var focusedMachineFailure: String {
+  private var workspaceMachineFailure: String {
     if let error = inputs.connectionError { return error }
-    let isOffline = inputs.focusedMachineIsOffline || inputs.connectionState.isHostUnreachable
-    return "\(inputs.focusedMachineName) \(isOffline ? "is offline" : "did not answer")"
+    let isOffline = inputs.workspaceOwnerIsOffline || inputs.connectionState.isHostUnreachable
+    return "\(inputs.workspaceMachineName) \(isOffline ? "is offline" : "did not answer")"
   }
 
   private func retryWorkspaces(reconnects: Bool) {
@@ -378,7 +413,7 @@ struct FilesRootContent: View, Equatable {
   var filesNoWorkspaceState: some View {
     let needsPairing = !inputs.hasHostProfile
     // A computer that is off is dialed again and again behind the message.
-    let isConnecting = isReconnecting || (!inputs.needsRelayAuthorization && !inputs.focusedMachineIsOffline
+    let isConnecting = isReconnecting || (!inputs.needsRelayAuthorization && !inputs.workspaceOwnerIsOffline
       && (inputs.connectionState == .connecting || inputs.isReachingComputer))
     if isConnecting && !needsPairing {
       ADELoadingStateView(title: "Connecting…")
@@ -387,7 +422,7 @@ struct FilesRootContent: View, Equatable {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
       let isDisconnected = needsPairing
-        || inputs.focusedMachineIsOffline
+        || inputs.workspaceOwnerIsOffline
         || inputs.connectionState.isHostUnreachable
         || (!canUseLiveFileActions && filesStatus.phase == .disconnected)
       let state = noWorkspaceTexts(needsPairing: needsPairing, isDisconnected: isDisconnected)
@@ -429,7 +464,7 @@ struct FilesRootContent: View, Equatable {
       )
     }
     let listFailure = errorMessage ?? filesStatus.lastError
-    let failure = isDisconnected ? (inputs.connectionError ?? listFailure ?? focusedMachineFailure) : listFailure
+    let failure = isDisconnected ? (inputs.connectionError ?? listFailure ?? workspaceMachineFailure) : listFailure
     if let failure {
       return NoWorkspaceTexts(title: "Couldn’t load workspaces: \(failure)", action: "Retry")
     }
@@ -443,12 +478,16 @@ struct FilesRootContent: View, Equatable {
 
   @ViewBuilder
   private func filesTreeFooter(_ workspace: FilesWorkspace) -> some View {
-    if workspace.laneId != nil {
+    // Gate the very first frame of a switch, before any new load starts.
+    if let result = proofResult, result.workspace == FilesProofWorkspace(workspace, sync: syncService) {
       FilesProofListSection(
-        artifacts: proofArtifacts,
-        errorMessage: proofErrorMessage,
-        onRefresh: { Task { await loadProofArtifacts() } },
-        onOpenArtifact: { artifact in selectedProofArtifact = artifact },
+        artifacts: result.artifacts,
+        errorMessage: result.error,
+        onRefresh: { proofRefresh &+= 1 },
+        onOpenArtifact: { artifact in
+          guard let owner = result.workspace.owner, proofArtifactsReloadKey.workspace == result.workspace else { return }
+          selectedProofArtifact = FilesProofSelection(artifact: artifact, owner: owner)
+        },
         onCopyReference: { artifact in UIPasteboard.general.string = artifact.uri }
       )
     }
@@ -478,8 +517,8 @@ struct FilesRootContent: View, Equatable {
   }
 
   private func filesTreeStateCard(_ workspace: FilesWorkspace, failure: String?) -> some View {
-    let offline = failure != nil && isOnFocusedMachine(workspace)
-      && (inputs.connectionState.isHostUnreachable || inputs.focusedMachineIsOffline)
+    let offline = failure != nil && isOnWorkspaceOwner(workspace)
+      && (inputs.connectionState.isHostUnreachable || inputs.workspaceOwnerIsOffline)
     return ADEEmptyStateView(
       symbol: failure == nil ? "folder" : "exclamationmark.triangle.fill",
       title: failure == nil ? "Empty workspace" : "Couldn’t load files",
@@ -508,7 +547,7 @@ struct FilesRootContent: View, Equatable {
   /// off, no skeleton stands for rows that cannot come.
   private func treePhase(_ workspace: FilesWorkspace) -> FilesTreeModel.RootPhase {
     let phase = treeModel.rootPhase
-    let isOffline = isOnFocusedMachine(workspace) ? inputs.focusedMachineIsOffline : isOnOfflineMachine(workspace)
+    let isOffline = isOnWorkspaceOwner(workspace) ? inputs.workspaceOwnerIsOffline : isOnOfflineMachine(workspace)
     return phase == .loading && isOffline ? .failed("") : phase
   }
 
@@ -583,9 +622,8 @@ struct FilesRootContent: View, Equatable {
       // browser takes the place of the previous one's in this same frame.
       guard browser.adopt(scope: scope) else { return }
       errorMessage = nil
-      proofArtifacts = []
-      proofErrorMessage = nil
-      lastHandledProofArtifactsReloadKey = nil
+      proofResult = nil
+      selectedProofArtifact = nil
     }
     .onActiveTabChange(synced: { syncService.knownCheckoutsScope }) { _ in browser.takeOwnIds() }
     .modifier(FilesPlaceSaver(browser: browser))
@@ -604,6 +642,7 @@ struct FilesRootContent: View, Equatable {
     // Before the frame that names the workspace: never another one's rows.
     .onActiveTabChange(of: selectedWorkspace?.id) { workspaceId in
       if treeModel.workspaceId != workspaceId { treeModel.open(workspaceId) }
+      selectedProofArtifact = nil
     }
     .activeTabTask(id: treeReadKey) { _ in
       guard let workspaceId = selectedWorkspace?.id else { return }
@@ -617,13 +656,12 @@ struct FilesRootContent: View, Equatable {
     }
     .activeTabTask(id: filesNavigationRequestKey) { _ in await handleRequestedNavigation() }
     .activeTabTask(synced: { proofArtifactsReloadKey }) { key in
-      guard lastHandledProofArtifactsReloadKey != key else { return }
-      await loadProofArtifacts()
-      guard !Task.isCancelled else { return }
-      lastHandledProofArtifactsReloadKey = key
+      guard !Task.isCancelled, proofArtifactsReloadKey == key else { return }
+      if selectedProofArtifact?.owner != key.workspace?.owner { selectedProofArtifact = nil }
+      await loadProofArtifacts(key)
     }
-    .sheet(item: $selectedProofArtifact) { artifact in
-      FilesProofArtifactSheet(artifact: artifact)
+    .sheet(item: $selectedProofArtifact) { selection in
+      FilesProofArtifactSheet(artifact: selection.artifact, owner: selection.owner)
         .environmentObject(syncService)
     }
     .fullScreenCover(isPresented: $isSearchPresented) {
@@ -771,7 +809,7 @@ struct FilesRootContent: View, Equatable {
         workspaces: workspaces,
         lanes: lanes,
         selectedWorkspaceId: selectedWorkspaceBinding,
-        focusedMachineKey: syncService.focusedMachineKey,
+        workspaceMachineKey: syncService.workspaceMachineKey,
         offlineMachineKeys: Set(inputs.offlineMachineKeys),
         cloudLanesAtRest: { cloudLanesAtRest() }
       )

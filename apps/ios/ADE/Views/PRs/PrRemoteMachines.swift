@@ -3,14 +3,14 @@ import Foundation
 // PR ↔ lane links from the other paired machines, the way the desktop merges
 // every machine's PRs (`prMachines.tsx`).
 //
-// The PR list stays GitHub-sourced: the focused machine's GitHub snapshot is
-// the same repository everywhere. What the focused machine cannot know is that
+// The PR list stays GitHub-sourced: the workspace owner's GitHub snapshot is
+// the same repository everywhere. What the workspace owner cannot know is that
 // a PR's lane lives on another machine: that PR row sits in the other
 // machine's `.ade` database. Each live machine answers `prs.list` for its
 // checkout of the repository, and its lane ids come back namespaced
 // (`workRemoteLaneId`), so every lane call made with one of them goes to that
 // machine. Another machine's PR row id is never used: GitHub calls (merge,
-// close, review, labels, checks) stay on the focused machine, by the PR's
+// close, review, labels, checks) stay on the workspace owner, by the PR's
 // GitHub coordinates.
 //
 // Memory only: `ade.db` has no machine column. A machine whose link is down
@@ -42,19 +42,19 @@ struct PrRemoteSummaryRow: Decodable, Equatable {
 
 /// A machine a new lane from a PR can be created on.
 struct PrLaneMachine: Identifiable, Equatable {
-  /// The machine key, or "" for the focused machine.
+  /// The machine key, or "" for the workspace owner.
   let id: String
   let name: String
-  /// Where the create command goes. Nil for the focused machine.
+  /// Where the create command goes. Nil for the workspace owner.
   let target: LaneCreateTarget?
   /// Chats running in the project on that machine: fewer is shown first.
   let runningCount: Int
 }
 
-/// What the PR screens know about the machines holding the focused repository.
+/// What the PR screens know about the machines holding the open repository.
 struct PrMachineContext: Equatable {
-  var focusedName: String
-  var focusedMachineKey: String? = nil
+  var workspaceOwnerName: String
+  var workspaceMachineKey: String? = nil
   /// Names of the other machines with a checkout, by machine key. Empty when
   /// the project is on one machine only: then no screen names a machine.
   var remoteNames: [String: String] = [:]
@@ -62,12 +62,12 @@ struct PrMachineContext: Equatable {
   var createMachines: [PrLaneMachine] = []
   /// The other machines that are off (`showsOffline`).
   var offlineKeys: Set<String> = []
-  var focusedIsOffline = false
+  var workspaceIsOffline = false
   /// By lane id, for the lanes of a machine's second copy of the project: the
   /// machine and the copy's folder (`ProjectCopyMachine.secondCopyFolders`).
   var laneCopyNames: [String: String] = [:]
 
-  static let single = PrMachineContext(focusedName: "This machine")
+  static let single = PrMachineContext(workspaceOwnerName: "This machine")
 
   var spansMachines: Bool { !remoteNames.isEmpty }
 
@@ -75,8 +75,8 @@ struct PrMachineContext: Equatable {
   /// machine or there is no lane.
   func machineName(forLaneId laneId: String?) -> String? {
     guard spansMachines, let laneId, !laneId.isEmpty else { return nil }
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey { return remoteNames[remote.machineKey] }
-    return focusedName
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != workspaceMachineKey { return remoteNames[remote.machineKey] }
+    return workspaceOwnerName
   }
 
   /// What the lane picker adds to a lane: its machine, and its folder when that
@@ -89,15 +89,15 @@ struct PrMachineContext: Equatable {
   func offlineMachineName(forLaneId laneId: String?) -> String? {
     guard let laneId, let name = machineName(forLaneId: laneId) else { return nil }
     let key = workParseRemoteLaneId(laneId)?.machineKey
-    let isOffline = key == nil || key == focusedMachineKey ? focusedIsOffline : key.map(offlineKeys.contains) == true
+    let isOffline = key == nil || key == workspaceMachineKey ? workspaceIsOffline : key.map(offlineKeys.contains) == true
     return isOffline ? name : nil
   }
 }
 
 extension SyncService {
   /// `MachineFleet.Machine.showsOffline` for the computer the phone works on.
-  var focusedMachineShowsOffline: Bool {
-    focusedMachineKey != nil && !isCloudFleetKey(focusedMachineKey) && !focusedRowState.countsOnline
+  var workspaceMachineShowsOffline: Bool {
+    workspaceMachineKey != nil && !isCloudFleetKey(workspaceMachineKey) && !workspaceRowState.countsOnline
   }
 }
 
@@ -125,10 +125,10 @@ func prRemoteLinkKey(repoOwner: String, repoName: String, githubPrNumber: Int) -
 }
 
 /// The GitHub rows with the lanes other machines hold for them. A row the
-/// focused machine links (a PR row or a lane) keeps its own link: a stale copy
+/// workspace owner links (a PR row or a lane) keeps its own link: a stale copy
 /// elsewhere never overrides it. Among other machines the first link wins.
 /// The row's `linkedPrId` stays nil: another machine's PR row id would reach
-/// the focused machine, where it names nothing.
+/// the workspace owner, where it names nothing.
 func prApplyRemoteLaneLinks(
   _ items: [GitHubPrListItem],
   links: [PrRemoteLaneLink],
@@ -165,7 +165,7 @@ func prApplyRemoteLaneLinks(
 }
 
 /// The PRs tab's view of the other paired machines: each machine's PR ↔ lane
-/// links for its checkouts of the focused repository (the focused machine's
+/// links for its checkouts of the open repository (the workspace owner's
 /// too, for the ones that are not the open project), and a live one's lanes
 /// (for linking a PR to one). Reads run only while the tab is visible, at most
 /// one per machine at a time, each bounded, and never hold up the GitHub list.
@@ -179,7 +179,7 @@ final class PrRemoteMachinesModel: ObservableObject {
     let rootPath: String?
     let isLive: Bool
     /// The open computer: only its other checkouts' lanes and links.
-    let isFocused: Bool
+    let usesProjectLink: Bool
     var runningCount: Int
     /// Its lanes from the last roster, with namespaced ids. Empty when not live.
     var lanes: [LaneSummary]
@@ -197,7 +197,7 @@ final class PrRemoteMachinesModel: ObservableObject {
 
   @Published private(set) var machines: [Machine] = []
   /// `machines` without the open computer, which every list names already.
-  var otherMachines: [Machine] { machines.filter { !$0.isFocused } }
+  var otherMachines: [Machine] { machines.filter { !$0.usesProjectLink } }
   /// The last successful read of each machine: kept while a read fails, and
   /// for a day after the machine's last answer.
   /// Keyed by the checkout's `id`: a read belongs to one machine's checkout.
@@ -269,10 +269,10 @@ final class PrRemoteMachinesModel: ObservableObject {
   }
 
   private func refreshRead(sync: SyncService, fleet: MachineFleet, generation runGeneration: Int) async {
-    let repos = sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject()
+    let repos = sync.workspaceMachineOtherCheckouts() + sync.remoteReposForActiveProject()
     var results: [String: [PrRemoteSummaryRow]] = [:]
     await withTaskGroup(of: (String, [PrRemoteSummaryRow]?).self) { group in
-      for repo in repos where sync.isFocusedAndLive(repo.machineKey) || fleet.isLive(repo.machineKey) {
+      for repo in repos where sync.isWorkspaceOwnerLive(repo.machineKey) || fleet.isLive(repo.machineKey) {
         group.addTask { @MainActor in
           // A failed read keeps the last one; an offline machine is not an error.
           let rows = try? await sync.fetchRemotePullRequestRows(
@@ -290,7 +290,7 @@ final class PrRemoteMachinesModel: ObservableObject {
     // The project or the fleet may have changed while the reads ran; build
     // from the repos as they are now. A read of another checkout (the project
     // switched) matches no current key and is dropped.
-    let current = sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject()
+    let current = sync.workspaceMachineOtherCheckouts() + sync.remoteReposForActiveProject()
     let currentKeys = Set(current.map(\.id))
     lastRead = lastRead.filter { currentKeys.contains($0.key) }
     for (key, rows) in results where currentKeys.contains(key) {
@@ -301,13 +301,13 @@ final class PrRemoteMachinesModel: ObservableObject {
     let ids = sync.copyLaneIds(of: current) { [lastRead] repo in
       (lastRead[repo.id] ?? []).compactMap(\.laneId).map { workParseRemoteLaneId($0)?.laneId ?? $0 }
     }
-    let folders = ProjectCopyMachine.secondCopyFolders(of: current, focusedMachineKey: sync.focusedMachineKey)
+    let folders = ProjectCopyMachine.secondCopyFolders(of: current, workspaceMachineKey: sync.workspaceMachineKey)
     for repo in current {
-      let isFocused = repo.machineKey == sync.focusedMachineKey
-      let machine = isFocused ? nil : fleet.machine(for: repo.machineKey)
-      let isLive = isFocused ? sync.isFocusedAndLive(repo.machineKey) : machine?.state == .live
+      let usesProjectLink = repo.machineKey == sync.workspaceMachineKey
+      let machine = usesProjectLink ? nil : fleet.machine(for: repo.machineKey)
+      let isLive = usesProjectLink ? sync.isWorkspaceOwnerLive(repo.machineKey) : machine?.state == .live
       let key = repo.id
-      if !isLive, !isFocused, machine?.answeredRecently() != true { lastRead[key] = nil }
+      if !isLive, !usesProjectLink, machine?.answeredRecently() != true { lastRead[key] = nil }
       var lanes = laneRemoteRosterSnapshots(repo).map(\.lane)
       let names = Dictionary(lanes.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
       // Two copies on one machine can hold a lane with one id: the picker
@@ -319,7 +319,7 @@ final class PrRemoteMachinesModel: ObservableObject {
       let links: [PrRemoteLaneLink] = (lastRead[key] ?? []).compactMap { row in
         guard row.unmapped != true, let laneId = row.laneId, !laneId.isEmpty else { return nil }
         // The router namespaced the reply's lane ids; do it here too when an
-        // id came back plain, so it can never reach the focused machine.
+        // id came back plain, so it can never reach the workspace owner.
         let tagged = workParseRemoteLaneId(laneId) == nil
           ? workRemoteLaneId(machineKey: repo.machineKey, laneId: laneId)
           : laneId
@@ -350,7 +350,7 @@ final class PrRemoteMachinesModel: ObservableObject {
         projectId: repo.projectId,
         rootPath: repo.rootPath,
         isLive: isLive,
-        isFocused: isFocused,
+        usesProjectLink: usesProjectLink,
         runningCount: runningCount,
         lanes: isLive ? lanes : [],
         laneCopyNames: isLive ? laneCopyNames : [:],
